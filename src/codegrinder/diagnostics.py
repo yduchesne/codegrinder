@@ -88,7 +88,7 @@ def _last_checkpoint(prs: list[dict], entries: dict) -> tuple[str, str, str, str
     if not isinstance(stage, str):
         return pid, "UNKNOWN", "UNKNOWN", "INVALID (saved stage)"
     previous_step = stage
-    if is_completed(stage) or stage == "STOPPED":
+    if is_completed(stage) or stage in {"STOPPED", "BLOCKED"}:
         history = entry.get("history")
         if isinstance(history, list) and history:
             event = history[-1]
@@ -101,6 +101,8 @@ def _last_checkpoint(prs: list[dict], entries: dict) -> tuple[str, str, str, str
             if entry.get("merged_at") and entry.get("merge_commit")
             else "UNVERIFIED (no saved merge evidence)"
         )
+    elif stage == "BLOCKED":
+        outcome = "BLOCKED / ATTEMPT_BUDGET_EXHAUSTED"
     elif stage == "STOPPED":
         recorded = entry.get("last_step_result")
         if isinstance(recorded, dict) and recorded.get("execution_status") == "SUCCEEDED":
@@ -149,6 +151,8 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
         "CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN",
     }:
         return f"{pid} (LEGACY_CHECKPOINT_UNSAFE; manual reconciliation required)"
+    if entries.get(pid, {}).get("stage") == "BLOCKED":
+        return f"{pid} (BLOCKED; attempt budget exhausted)"
     if entries.get(pid, {}).get("stage") == "STOPPED":
         return f"{pid} (STOPPED; manual reconciliation required)"
     return f"{pid} (offline candidate; GitHub not queried)"
@@ -174,7 +178,8 @@ def explain(
         effort = settings.get("thinking", settings.get("reasoning_effort", "N/A"))
         lines.append(
             f"  {phase}: adapter={settings['adapter']}{provider} "
-            f"model={settings['model']} thinking={effort}"
+            f"model={settings['model']} thinking={effort} "
+            f"max_attempts={config.attempt_limits[phase]}"
         )
     lines.extend([
         "",
@@ -286,6 +291,18 @@ def explain(
             ])
         else:
             lines.append("  Last recorded step result: N/A (legacy or not started)")
+        counts = entry.get("step_attempt_counts")
+        if isinstance(counts, dict):
+            for phase in ("plan", "code", "review"):
+                value = counts.get(phase)
+                if type(value) is int and value >= 0:
+                    lines.append(
+                        f"  Step attempts {phase}: {value}/{config.attempt_limits[phase]}"
+                    )
+        if entry.get("stage") == "BLOCKED":
+            lines.append(
+                f"  Blocked reason: {entry.get('blocked_reason', 'UNKNOWN')}"
+            )
         record = entry.get("execution")
         if isinstance(record, dict):
             status = record.get("status")
