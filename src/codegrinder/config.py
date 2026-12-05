@@ -23,7 +23,7 @@ MAX_ATTEMPTS_BOUND = 100
 
 DEFAULTS = {
     "plan": {"adapter": "codex", "model": "gpt-6-sol", "reasoning_effort": "high"},
-    "code": {"adapter": "pi", "provider": "deepseek", "model": "deepseek-flash", "thinking": "high"},
+    "code": {"adapter": "pi", "provider": "deepseek", "model": "deepseek-flash", "reasoning_effort": "high"},
     "review": {"adapter": "codex", "model": "gpt-6-sol", "reasoning_effort": "high"},
 }
 
@@ -48,7 +48,10 @@ class GrindConfig:
         """Construct phase adapters; the orchestration engine remains vendor-neutral."""
         return (
             CodexAdapter(model=self.plan["model"], reasoning_effort=self.plan["reasoning_effort"]),
-            PiAdapter(provider=self.code["provider"], model=self.code["model"], thinking=self.code["thinking"]),
+            PiAdapter(
+                provider=self.code["provider"], model=self.code["model"],
+                reasoning_effort=self.code["reasoning_effort"],
+            ),
             CodexAdapter(model=self.review["model"], reasoning_effort=self.review["reasoning_effort"]),
         )
 
@@ -140,6 +143,12 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         supplied = steps.get(phase, {})
         if not isinstance(supplied, dict):
             raise ConfigurationError(f"CONFIG_INVALID: steps.{phase} must be a TOML table")
+        if "thinking" in supplied:
+            raise ConfigurationError(
+                "CONFIG_DEPRECATED_THINKING: steps.code.thinking is no longer supported; "
+                "use steps.code.reasoning_effort instead. Existing pinned workflows "
+                "must be completed or explicitly reconciled before migrating."
+            )
         extra = set(supplied) - (set(base) | {"max_attempts"})
         if extra:
             raise ConfigurationError(f"CONFIG_INVALID: unknown steps.{phase} settings: {sorted(extra)}")
@@ -160,8 +169,10 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         if phase == "code":
             if not MODEL_ID.fullmatch(values["provider"]):
                 raise ConfigurationError("CONFIG_INVALID_PROVIDER: steps.code.provider")
-            if values["thinking"] not in PI_EFFORTS:
-                raise ConfigurationError("CONFIG_INVALID_THINKING: steps.code.thinking")
+            if values["reasoning_effort"] not in PI_EFFORTS:
+                raise ConfigurationError(
+                    "CONFIG_INVALID_REASONING: steps.code.reasoning_effort"
+                )
         elif values["reasoning_effort"] not in CODEX_EFFORTS:
             raise ConfigurationError(f"CONFIG_INVALID_REASONING: steps.{phase}.reasoning_effort")
         resolved[phase] = values
