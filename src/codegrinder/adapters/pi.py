@@ -53,9 +53,21 @@ class PiAdapter:
     executable: str = "pi"
 
     def __post_init__(self) -> None:
-        if (not self.provider.strip() or not self.model.strip() or
-            self.reasoning_effort not in {"off", "minimal", "low", "medium", "high", "xhigh", "max"}):
-            raise ValueError("Invalid Pi adapter provider/model/reasoning_effort configuration")
+        if (not isinstance(self.provider, str) or not self.provider.strip()
+                or not isinstance(self.model, str) or not self.model.strip()):
+            raise ValueError(
+                "PI_IDENTITY_INVALID: 'provider' and 'model' must be "
+                "nonempty strings; 'provider' is required only for adapter='pi'"
+            )
+        if self.reasoning_effort not in {
+            "off", "minimal", "low", "medium", "high", "xhigh", "max",
+        }:
+            raise ValueError(
+                f"PI_REASONING_EFFORT_INVALID: {self.reasoning_effort!r}; "
+                "supported values: 'off', 'minimal', 'low', 'medium', "
+                "'high', 'xhigh', 'max'; "
+                "the selected provider/model may support fewer levels"
+            )
 
     def identity(self) -> dict[str, str]:
         return {

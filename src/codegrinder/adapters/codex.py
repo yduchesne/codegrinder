@@ -21,8 +21,14 @@ class CodexAdapter:
     executable: str = "codex"
 
     def __post_init__(self) -> None:
-        if not self.model.strip() or self.reasoning_effort not in {"low", "medium", "high", "xhigh"}:
-            raise ValueError("Invalid Codex adapter model/reasoning configuration")
+        if not isinstance(self.model, str) or not self.model.strip():
+            raise ValueError("CODEX_MODEL_INVALID: model must be a nonempty string")
+        if self.reasoning_effort not in {"low", "medium", "high", "xhigh"}:
+            raise ValueError(
+                f"CODEX_REASONING_EFFORT_INVALID: {self.reasoning_effort!r}; "
+                "supported values: 'low', 'medium', 'high', 'xhigh'; "
+                "the selected model may support fewer levels"
+            )
 
     def identity(self) -> dict[str, str]:
         return {"adapter": "codex", "model": self.model, "reasoning_effort": self.reasoning_effort}

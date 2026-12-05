@@ -298,7 +298,7 @@ class TestCodexCoding(unittest.TestCase):
         self.assertTrue(p2.terminated)
 
     def test_unsupported_effort_never_starts_a_coding_process(self):
-        with self.assertRaisesRegex(ValueError, "Invalid Codex adapter"):
+        with self.assertRaisesRegex(ValueError, "CODEX_REASONING_EFFORT_INVALID.*'low'.*'xhigh'"):
             CodexCodingAdapter(reasoning_effort="max")
 
 

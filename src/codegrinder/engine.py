@@ -400,7 +400,10 @@ class DefaultOrchestrator:
             raise StopWorkflow(
                 f"ADAPTER_PREFLIGHT_FAILED: phase={step} "
                 f"adapter={identity.get('adapter', '<unknown>')} "
-                f"model={identity.get('model', '<unknown>')} reason={code}"
+                f"model={identity.get('model', '<unknown>')} "
+                f"reasoning_effort={identity.get('reasoning_effort', '<unknown>')} "
+                f"reason={code}; check the selected provider/model's "
+                f"supported reasoning levels and authentication"
             )
         self.logs.emit(
             "ATTEMPT_ADAPTER_PREFLIGHT", step=step, state="PREFLIGHT",

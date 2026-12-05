@@ -155,7 +155,9 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         limit = supplied.get("max_attempts", DEFAULT_MAX_ATTEMPTS[phase])
         if type(limit) is not int or not 1 <= limit <= MAX_ATTEMPTS_BOUND:
             raise ConfigurationError(
-                f"CONFIG_INVALID: steps.{phase}.max_attempts must be an integer from 1 to {MAX_ATTEMPTS_BOUND}"
+                f"CONFIG_INVALID: steps.{phase}.max_attempts={limit!r}; "
+                f"supported values: integers from 1 through {MAX_ATTEMPTS_BOUND} "
+                f"(one-based Step Attempts)"
             )
         try:
             identity, rules = parse_step(phase, supplied, limit)
