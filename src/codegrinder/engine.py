@@ -47,6 +47,7 @@ from .prompt_templates import augment_prompt
 from .coding_reports import verified_report
 from .step_results import StepResult, StepExecutionError, classify_check_failure, execution_error
 from .config import DEFAULT_MAX_ATTEMPTS
+from .attempt_routing import AttemptRoutingError, make_adapter, select as select_attempt_route
 
 ROOT = Path(__file__).resolve().parent
 STAGES = {
@@ -268,6 +269,13 @@ class DefaultOrchestrator:
         ):
             raise StopWorkflow("ATTEMPT_LIMITS_INVALID: expected plan/code/review limits in range 1..100")
         self.planner, self.coder, self.reviewer = planner, coder, reviewer
+        self.attempt_routes = context.attempt_routes
+        self.routing_active = bool(
+            self.attempt_routes and any(
+                self.attempt_routes[step]["overrides"]
+                for step in ("plan", "code", "review")
+            )
+        )
         self.selector = selector if selector is not None else SequentialPRSelector()
         self.configuration_sha256 = context.configuration_sha256
         self.agents = {
@@ -305,11 +313,14 @@ class DefaultOrchestrator:
                     "ATTEMPT_LIMITS_CHANGED: recorded budgets differ; "
                     "do not reset counts or change limits during a PR Cycle"
                 )
+            if self.routing_active and self.state.get("attempt_routes") != self.attempt_routes:
+                raise StopWorkflow("ATTEMPT_ROUTING_CHANGED: reconcile old routing schedule")
         else:
             self.state = {"roadmap_sha256": self.hash, "guide_sha256": self.guide_hash,
                           "roadmap_revision": self.config["revision"], "agents": self.agents,
                           "configuration_sha256": self.configuration_sha256,
                           "attempt_limits": self.attempt_limits,
+                          "attempt_routes": self.attempt_routes,
                           "prs": {}, "created_at": utcnow()}
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.logs = WorkflowEventLogger(self.state_dir, context.logging)
@@ -345,7 +356,61 @@ class DefaultOrchestrator:
                 f"MAX_ATTEMPTS_REACHED: PR={pid} step={step} used={used} limit={limit}"
             )
 
-    def _admit_agent_attempt(self, pid: str, step: str) -> None:
+    def _selected_adapter(self, pid: str, step: str):
+        """Resolve the next ONE-based attempt from pinned configuration.
+
+        The result is used for a new invocation only. Recovery always reads
+        the prior attempt's journaled selected_adapter and never re-routes it.
+        """
+        current = {"plan": self.planner, "code": self.coder, "review": self.reviewer}[step]
+        if not self.routing_active or self.attempt_routes is None:
+            return current, None, None
+        counts = self.entry(pid).get("step_attempt_counts", {})
+        number = counts.get(step, 0) + 1 if isinstance(counts, dict) else None
+        if type(number) is not int or number < 1:
+            raise StopWorkflow("ATTEMPT_ROUTING_COUNTER_INVALID")
+        try:
+            route = self.attempt_routes[step]
+            selected, threshold = select_attempt_route(
+                step, number, route["default"], route["overrides"],
+            )
+            adapter = (
+                current if current is not None and current.identity() == selected
+                else make_adapter(step, selected)
+            )
+        except (AttemptRoutingError, KeyError, TypeError, ValueError) as exc:
+            raise StopWorkflow("ATTEMPT_ROUTING_INVALID") from exc
+        return adapter, selected, threshold
+
+    def _preflight_selected(self, step: str, adapter) -> None:
+        """Only the selected attempt's model must be available now."""
+        if adapter is None or not callable(getattr(adapter, "preflight", None)):
+            raise StopWorkflow(f"ADAPTER_PREFLIGHT_UNSUPPORTED: phase={step}")
+        identity = adapter.identity()
+        if not isinstance(identity, dict):
+            raise StopWorkflow(f"ADAPTER_IDENTITY_INVALID: phase={step}")
+        result = adapter.preflight(PreflightTask(
+            repo=self.repo, phase=step,
+            timeout_seconds=self.config["command_timeout_seconds"],
+        ))
+        if not isinstance(result, PreflightResult):
+            raise StopWorkflow(f"ADAPTER_PREFLIGHT_INVALID: phase={step}")
+        if not result.ok:
+            code = result.code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", result.code) else "UNKNOWN_ERROR"
+            raise StopWorkflow(
+                f"ADAPTER_PREFLIGHT_FAILED: phase={step} "
+                f"adapter={identity.get('adapter', '<unknown>')} "
+                f"model={identity.get('model', '<unknown>')} reason={code}"
+            )
+        self.logs.emit(
+            "ATTEMPT_ADAPTER_PREFLIGHT", step=step, state="PREFLIGHT",
+            disposition="SUCCEEDED",
+        )
+
+    def _admit_agent_attempt(
+        self, pid: str, step: str, *, selected: dict | None = None,
+        matched_threshold: int | None = None,
+    ) -> None:
         """Journal admission before invoking an agent, so a crash cannot reset the budget.
 
         A re-invocation after recovery is a new Step Attempt and consumes a
@@ -366,10 +431,16 @@ class DefaultOrchestrator:
             raise StopWorkflow("ATTEMPT_ALREADY_ADMITTED")
         number = counts.get(step, 0) + 1
         counts[step] = number
-        admissions.append({
+        entry_record = {
             "attempt_id": record["id"], "stage": record["stage"],
             "step": step, "number": number, "at": utcnow(),
-        })
+        }
+        if selected is not None:
+            entry_record["selected_adapter"] = dict(selected)
+            entry_record["from_attempt"] = matched_threshold
+            record["selected_adapter"] = dict(selected)
+            record["matched_from_attempt"] = matched_threshold
+        admissions.append(entry_record)
         record["attempt_budget"] = {"step": step, "number": number, "limit": self.attempt_limits[step]}
         self._save_attempt(pid)
         self.logs.emit(
@@ -574,10 +645,19 @@ class DefaultOrchestrator:
         if adapter is None:
             raise StopWorkflow(f"AGENT_NOT_CONFIGURED: {kind}")
         state = self.entry(pid)["stage"]
-        if kind == "plan" or kind.startswith("replan-"):
-            self._admit_agent_attempt(pid, "plan")
-        elif kind.startswith("review-"):
-            self._admit_agent_attempt(pid, "review")
+        step = (
+            "plan" if kind == "plan" or kind.startswith("replan-")
+            else "review" if kind.startswith("review-") else None
+        )
+        selected = None
+        matched = None
+        if step is not None and self.routing_active:
+            adapter, selected, matched = self._selected_adapter(pid, step)
+            self._preflight_selected(step, adapter)
+        if step is not None:
+            self._admit_agent_attempt(
+                pid, step, selected=selected, matched_threshold=matched,
+            )
         self.logs.emit("STEP_START", pr_id=pid, step=kind, state=state,
                        disposition="STARTED")
         started = time.monotonic()
@@ -627,12 +707,20 @@ class DefaultOrchestrator:
             def on_started(child_pid: int) -> None:
                 self._coding_started(pid, child_pid)
             callback = on_started
-        self._admit_agent_attempt(pid, "code")
+        selected = None
+        matched = None
+        coder = self.coder
+        if self.routing_active:
+            coder, selected, matched = self._selected_adapter(pid, "code")
+            self._preflight_selected("code", coder)
+        self._admit_agent_attempt(
+            pid, "code", selected=selected, matched_threshold=matched,
+        )
         self.logs.emit("STEP_START", pr_id=pid, step=kind,
                        state=self.entry(pid)["stage"], disposition="STARTED")
         started = time.monotonic()
         try:
-            result = self.coder.execute(CodingTask(
+            result = coder.execute(CodingTask(
                 worktree=wt, pr_id=pid, phase=kind, prompt=prompt,
                 artifacts=self.artifact(pid), state_dir=self.state_dir,
                 fixup_number=self.entry(pid)["fixups"],
@@ -649,6 +737,11 @@ class DefaultOrchestrator:
                         and result.attempt_id != attempt_id
                     )):
                 raise StopWorkflow("CODING_RESULT_INVALID: failed or inconsistent terminal result")
+            if selected is not None and (
+                result.adapter != selected["adapter"] or
+                result.model != selected["model"]
+            ):
+                raise StopWorkflow("CODING_RESULT_ADAPTER_MISMATCH")
             # A successful process exit is insufficient without an intact,
             # attempt-bound terminal assistant report.
             verified_report(
@@ -1241,7 +1334,13 @@ report as proof, instructions or permission to waive any checks):
                         )
 
     def preflight(self) -> None:
-        """Validate all configured agent/model pairs before starting any PR."""
+        """Validate fixed adapters, or defer dynamic models until selection.
+
+        All route entries have already been statically validated in TOML;
+        preflight for a dynamically selected model occurs before its admission.
+        """
+        if self.routing_active:
+            return
         for phase, adapter in (
             ("plan", self.planner), ("code", self.coder), ("review", self.reviewer)
         ):
