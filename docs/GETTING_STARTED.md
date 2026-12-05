@@ -32,15 +32,29 @@ that already has Git and GitHub CLI:
 ```bash
 # Install uv using its official instructions first.
 uv python install 3.14
+```
 
+Install Codegrinder from either `main` or a Git release tag:
+
+```bash
+# Option 1: Install from main.
 uv tool install --python 3.14 \
   "git+https://github.com/yduchesne/codegrinder.git@main"
 
+# Option 2: Install from a Git release tag (example: v0.1.0).
+uv tool install --python 3.14 \
+  "git+https://github.com/yduchesne/codegrinder.git@v0.1.0"
+```
+
+Choose one installation option. `@main` selects the current main-branch revision; a Git tag selects a specific release. Use an existing published tag for reproducible installs (`v0.1.0` is an example).
+
+Verify the installation:
+
+```bash
 grind --help
 ```
 
-For reproducible installs, use a **published** release tag instead of `@main`;
-do not assume an example tag exists. Use `uv tool update-shell` if the `grind`
+Use `uv tool update-shell` if the `grind`
 executable is not on `PATH`, then open a new terminal.
 
 ## 2. Authenticate each remote service and verify the selected models

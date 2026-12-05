@@ -100,24 +100,33 @@ up models, explaining state, running a PR, and merging manually—read
 
 ## Install the CLI
 
-Install from `main` using:
+Install Python first:
 
 ```bash
 uv python install 3.14
-uv tool install --python 3.14 "git+https://github.com/yduchesne/codegrinder.git@main"
-grind --help
 ```
 
-`uv tool install` creates a dedicated environment and places the `grind` executable in its tool-bin directory. You do **not** need to clone Codegrinder into every project where you will run it.
-
-For reproducible installs, prefer a **tagged release** after the maintainer has created one. For example, *once `v0.1.0` exists*:
+Install Codegrinder from either `main` or a Git release tag:
 
 ```bash
+# Option 1: Install from main.
+uv tool install --python 3.14 \
+  "git+https://github.com/yduchesne/codegrinder.git@main"
+
+# Option 2: Install from a Git release tag (example: v0.1.0).
 uv tool install --python 3.14 \
   "git+https://github.com/yduchesne/codegrinder.git@v0.1.0"
 ```
 
-These examples do not imply that `v0.1.0` is already published. A Git tag selects a specific release; `@main` selects the current main-branch revision at installation time. For an exact revision, substitute a full commit SHA after `@`.
+Choose one installation option. `@main` selects the current main-branch revision; a Git tag selects a specific release. Use an existing published tag for reproducible installs (`v0.1.0` is an example). For an exact revision, substitute a full commit SHA after `@`.
+
+Verify the installation:
+
+```bash
+grind --help
+```
+
+`uv tool install` creates a dedicated environment and places the `grind` executable in its tool-bin directory. You do **not** need to clone Codegrinder into every project where you will run it.
 
 If your shell cannot find `grind` after installation, inspect the directory with `uv tool dir --bin`, then run `uv tool update-shell` and restart your shell or add the reported directory to your `PATH`. On common Linux setups this is `~/.local/bin`.
 
