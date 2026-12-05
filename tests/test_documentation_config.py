@@ -1,0 +1,60 @@
+"""Protect user-facing TOML examples against drifting from the strict loader."""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from codegrinder.attempt_routing import select
+from codegrinder.config import load_config
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def fenced_toml(path: Path, heading: str) -> str:
+    doc = path.read_text(encoding="utf-8")
+    section = doc.split(heading + "\n", 1)[1]
+    return section.split("```toml\n", 1)[1].split("\n```", 1)[0]
+
+
+class TestDocumentedConfiguration(unittest.TestCase):
+    def load(self, text: str):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory)
+            (cwd / "grind.toml").write_text(text, encoding="utf-8")
+            return load_config(cwd=cwd)
+
+    def test_complete_configuration_example_is_accepted(self):
+        sample = fenced_toml(
+            ROOT / "docs" / "CONFIGURATION.md", "## Complete TOML structure",
+        )
+        conf = self.load(sample)
+        self.assertEqual("pi", conf.code["adapter"])
+        self.assertEqual({"plan": 3, "code": 3, "review": 3}, conf.attempt_limits)
+
+    def test_one_based_escalation_example_is_accepted(self):
+        sample = fenced_toml(
+            ROOT / "docs" / "CONFIGURATION.md",
+            "## Attempt routing: choose an agent by attempt number",
+        )
+        conf = self.load(sample)
+        rules = conf.attempt_routes["code"]["overrides"]
+        self.assertEqual([2], [item["from_attempt"] for item in rules])
+        first = select("code", 1, conf.code, rules)[0]
+        second = select("code", 2, conf.code, rules)[0]
+        third = select("code", 3, conf.code, rules)[0]
+        self.assertEqual("pi", first["adapter"])
+        self.assertEqual("codex", second["adapter"])
+        self.assertEqual(second, third)
+
+    def test_shipped_toml_example_is_accepted(self):
+        conf = self.load(
+            (ROOT / "grind.toml.example").read_text(encoding="utf-8"),
+        )
+        self.assertEqual("pi", conf.code["adapter"])
+        self.assertEqual([], conf.attempt_routes["code"]["overrides"])
+
+
+if __name__ == "__main__":
+    unittest.main()

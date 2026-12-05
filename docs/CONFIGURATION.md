@@ -52,6 +52,9 @@ model = "deepseek-flash"
 reasoning_effort = "high"
 max_attempts = 3
 
+# Optional: insert [[steps.code.overrides]] here to escalate to Codex
+# from coding attempt 2. See the "Attempt routing" section below.
+
 [steps.review]
 adapter = "codex"
 model = "gpt-6-sol"

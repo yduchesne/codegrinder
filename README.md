@@ -222,7 +222,7 @@ The roadmap controls manual vs protected auto-merge and specifies required CI ch
 ## Safety and limitations
 
 - **Unattended operation is not production-validated.** Run a disposable-repository integration pilot before enabling `Merge-Mode: auto`.
-- Codex planning/review use CLI read-only sandboxing, but Pi coding currently runs with the runner's filesystem permissions. Isolate the runner/container and keep GitHub credentials out of the coding agent's environment.
+- Codex planning/review use CLI read-only sandboxing. Codex coding uses its `workspace-write` sandbox, whereas Pi coding uses the runner's filesystem permissions. Neither arrangement is a full process/container security boundary: isolate the runner and keep GitHub credentials away from coding agents.
 - The coding agent is instructed not to commit/push, and the controller checks changed paths; this is **not** an OS-level sandbox or credential boundary.
 - Model IDs are checked for format, but actual model availability is provider/account-specific; a model rejected by the underlying harness produces a stop, not substitution.
 - Planning and review outputs are validated; not all semantic requirements can be mechanically verified.

@@ -22,7 +22,7 @@ install** Git, GitHub CLI, Codex CLI, or Pi for you.
 | `uv` | Install Python 3.14 and the isolated `grind` tool | [uv installation](https://docs.astral.sh/uv/getting-started/installation/), [tool management](https://docs.astral.sh/uv/guides/tools/) |
 | `git` | Find the checkout, manage branches/worktrees, commit and push | [Git installation](https://git-scm.com/book/en/v2/Getting-Started-Installing-Git), [Git documentation](https://git-scm.com/docs) |
 | `gh` | Create/query GitHub PRs and check merges/CI | [GitHub CLI](https://cli.github.com/manual/), [authentication](https://cli.github.com/manual/gh_auth_login) |
-| `codex` | Read-only plan and independent review | [Codex CLI](https://developers.openai.com/codex/cli/), [authentication](https://developers.openai.com/codex/auth/) |
+| `codex` | Read-only plan/review **and optional workspace-writing coding** | [Codex CLI](https://developers.openai.com/codex/cli/), [authentication](https://developers.openai.com/codex/auth/) |
 | `pi` | Coding agent with structured JSON output | [Pi quickstart](https://docs.pi.dev/latest/quickstart), [CLI reference](https://docs.pi.dev/latest/cli), [providers](https://docs.pi.dev/latest/providers) |
 | `grind` | Codegrinder's installed command | [Installation](INSTALLATION.md), [CLI/configuration](CONFIGURATION.md) |
 
