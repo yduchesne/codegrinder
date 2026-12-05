@@ -18,7 +18,7 @@ from codegrinder import engine
 from codegrinder.coding_reports import persist_report, report_path
 from codegrinder.interfaces import CodingResult, CodingTask, StructuredTask, WorkflowContext
 
-SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v1.md"
+SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
 VALID_PLAN = (
     "## Scope\n" + "Prepared implementation plan. " * 18
     + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions"
