@@ -116,7 +116,7 @@ class TestAttemptRouting(unittest.TestCase):
             ("plan", {"model": "bad model"}, "ROUTING_VALUE_INVALID"),
             ("plan", {"reasoning_effort": "max"}, "ROUTING_EFFORT_UNSUPPORTED"),
             ("code", {"reasoning_effort": "invalid"}, "ROUTING_EFFORT_UNSUPPORTED"),
-            ("code", {"adapter": "ghost"}, "ROUTING_DEFAULT_INCOMPLETE"),
+            ("code", {"adapter": "ghost"}, "ROUTING_UNSUPPORTED_ADAPTER"),
         ):
             with self.subTest(step=step, values=overrides), self.assertRaisesRegex(
                 AttemptRoutingError, error

@@ -37,7 +37,11 @@ def validate_spec(step: str, spec: object, *, path: str) -> dict[str, str]:
     if step not in STEPS or not isinstance(spec, dict):
         raise AttemptRoutingError(f"ROUTING_INVALID: {path}: invalid step or specification")
     name = spec.get("adapter")
-    if name not in {"pi", "codex"} or (name == "pi" and step != "code"):
+    if "adapter" not in spec:
+        raise AttemptRoutingError(f"ROUTING_FIELDS_INVALID: {path}: adapter is required")
+    if not isinstance(name, str) or name not in {"pi", "codex"} or (
+        name == "pi" and step != "code"
+    ):
         raise AttemptRoutingError(f"ROUTING_UNSUPPORTED_ADAPTER: {path}.adapter")
     required = {"adapter", "model", "reasoning_effort"}
     if name == "pi":
@@ -82,6 +86,10 @@ def parse_step(
         )
     values = dict(_DEFAULTS[step])
     selected_adapter = supplied.get("adapter", values["adapter"])
+    if not isinstance(selected_adapter, str) or selected_adapter not in {"pi", "codex"} or (
+        selected_adapter == "pi" and step != "code"
+    ):
+        raise AttemptRoutingError(f"ROUTING_UNSUPPORTED_ADAPTER: steps.{step}.adapter")
     if selected_adapter != values["adapter"]:
         # For a new provider, never inherit a Pi model or provider.
         needed = {"adapter", "model", "reasoning_effort"}
