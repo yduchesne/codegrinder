@@ -119,6 +119,7 @@ PR A — data and persistence contracts
 PR B — service API
 PR C — client integration
 PR D — correctness and performance qualification
+```
 
 This pattern reduces implementation ambiguity and makes regressions easier to isolate.
 
