@@ -136,17 +136,20 @@ path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
 adapter = "codex"
 model = "gpt-6-sol"
 reasoning_effort = "high"
+max_attempts = 3
 
 [steps.code]
 adapter = "pi"
 provider = "deepseek"
 model = "deepseek-flash"
 thinking = "high"
+max_attempts = 3
 
 [steps.review]
 adapter = "codex"
 model = "gpt-6-sol"
 reasoning_effort = "high"
+max_attempts = 3
 ```
 
 Step adapter settings inherit the defaults when omitted. `plan.roadmap` and `plan.guide` have no built-in path defaults: if absent, their paths must be supplied on the CLI. A configured table must have exactly one string key, `path`; nonexistent files are rejected when selected for execution. A CLI override does not require the overridden TOML path to exist. The Codex CLI model ID for **GPT-6 Sol** is `gpt-6-sol`, *not* `gpt-6`; DeepSeek's current Flash API model ID is `deepseek-flash` (not the compatibility alias `deepseek-v4-flash`). Pi selects the model via its own `--provider` and `--model` options. You must ensure that **your installed, authenticated Codex and Pi harnesses expose these exact model IDs**; configurations must use IDs valid for the selected harness, not display names. Codegrinder checks identifier syntax and passes exact IDs to the relevant CLI, stopping on an invocation error. It cannot infer account-specific model entitlements and will never replace an unavailable model with another one automatically. Use `pi --list-models` and Codex's model picker to check local availability before your first run.
