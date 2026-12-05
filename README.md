@@ -36,6 +36,7 @@ your first real PR. For failures, use
 - [Installation](docs/INSTALLATION.md) — `uv` installation plus each external CLI's installation, authentication, upgrades and uninstall
 - [Configuration](docs/CONFIGURATION.md) — `grind.toml`, models, providers, defaults, paths, overrides and logging
 - [Troubleshooting](docs/TROUBLESHOOTING.md) — authentication, models, verification failures, recovery and concurrency
+- [Terminology](docs/TERMINOLOGY.md) — authoritative definitions of Workflow, PR Cycle, Correction Cycle, Step, Step Attempt, stages, and outcomes
 - [Architecture](docs/ARCHITECTURE.md) — step outcomes, interfaces, lifecycle, durable state and recovery
 - [Releasing](docs/RELEASING.md) — maintainer versioning, CI gates, Git-tag releases and rollback
 - [Security and SBOM](docs/SECURITY_AND_SBOM.md) — development checks and supply-chain controls
