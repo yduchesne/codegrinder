@@ -123,6 +123,94 @@ class TestAttemptRouting(unittest.TestCase):
             ):
                 parse_step(step, overrides, 3)
 
+    def test_codex_rejects_provider_with_clear_pi_only_explanation(self):
+        invalid = {
+            **CODEX, "provider": "deepseek",
+        }
+        with self.assertRaises(AttemptRoutingError) as base:
+            parse_step("code", invalid, 3)
+        self.assertIn("ROUTING_FIELDS_INVALID", str(base.exception))
+        self.assertIn("steps.code.provider", str(base.exception))
+        self.assertIn("only valid for adapter='pi'", str(base.exception))
+        self.assertIn("adapter, model, reasoning_effort", str(base.exception))
+
+        with self.assertRaises(AttemptRoutingError) as override:
+            parse_step("code", {
+                "overrides": [{"from_attempt": 2, **invalid}],
+            }, 3)
+        self.assertIn("steps.code.overrides[0].provider", str(override.exception))
+        self.assertIn("Codex fields: adapter, model, reasoning_effort",
+                      str(override.exception))
+
+    def test_pi_override_missing_provider_lists_all_required_fields(self):
+        with self.assertRaises(AttemptRoutingError) as caught:
+            parse_step("code", {
+                "overrides": [
+                    {"from_attempt": 2, "adapter": "pi",
+                     "model": "deepseek-flash", "reasoning_effort": "high"}
+                ],
+            }, 3)
+        message = str(caught.exception)
+        self.assertIn("ROUTING_FIELDS_INVALID", message)
+        self.assertIn("steps.code.overrides[0]", message)
+        self.assertIn("missing required fields: ['provider']", message)
+        self.assertIn("allowed fields: adapter, model, provider, reasoning_effort",
+                      message)
+
+    def test_unsupported_effort_reports_adapter_path_value_and_permitted_values(self):
+        cases = (
+            ("plan", {"reasoning_effort": "max"}, "'low'", "'xhigh'"),
+            ("code", {"reasoning_effort": "extra-high"}, "'off'", "'max'"),
+            ("code", {"adapter": "codex", "model": "gpt-6-sol",
+                      "reasoning_effort": "max"}, "'low'", "'xhigh'"),
+        )
+        for step, supplied, first, last in cases:
+            with self.subTest(step=step, supplied=supplied):
+                with self.assertRaises(AttemptRoutingError) as caught:
+                    parse_step(step, supplied, 3)
+                message = str(caught.exception)
+                self.assertIn("ROUTING_EFFORT_UNSUPPORTED", message)
+                self.assertIn(f"steps.{step}.reasoning_effort", message)
+                self.assertIn(f"={supplied['reasoning_effort']!r}", message)
+                self.assertIn("supported values:", message)
+                self.assertIn(first, message)
+                self.assertIn(last, message)
+                self.assertIn("checked by selected-model preflight", message)
+
+    def test_wrong_adapter_and_threshold_errors_list_valid_alternatives(self):
+        with self.assertRaises(AttemptRoutingError) as wrong_adapter:
+            parse_step("review", {"adapter": "pi"}, 3)
+        self.assertIn("steps.review.adapter='pi'", str(wrong_adapter.exception))
+        self.assertIn("supported adapters for review: 'codex'",
+                      str(wrong_adapter.exception))
+
+        with self.assertRaises(AttemptRoutingError) as bad_number:
+            parse_step("code", {
+                "overrides": [{"from_attempt": 0, **CODEX}],
+            }, 3)
+        self.assertIn("from_attempt=0", str(bad_number.exception))
+        self.assertIn("ONE-BASED integer between 1 and max_attempts (3)",
+                      str(bad_number.exception))
+
+        with self.assertRaises(AttemptRoutingError) as order:
+            parse_step("code", {
+                "overrides": [
+                    {"from_attempt": 2, **CODEX},
+                    {"from_attempt": 2, **CODEX},
+                ],
+            }, 3)
+        self.assertIn("previous threshold 2", str(order.exception))
+        self.assertIn("strictly increasing", str(order.exception))
+
+    def test_arbitrary_model_uses_adapter_level_validation_not_guessed_capability(self):
+        identity, rules = parse_step("code", {
+            "adapter": "codex", "model": "new-unlisted-model",
+            "reasoning_effort": "xhigh",
+        }, 3)
+        self.assertEqual([], rules)
+        self.assertEqual("new-unlisted-model", identity["model"])
+        self.assertEqual("xhigh", identity["reasoning_effort"])
+
     def test_validation_of_injected_route_data_rejects_bad_runtime_shape(self):
         for step, attempt in (("plan", 0), ("plan", -1), ("code", True),
                               ("review", "2"), ("other", 1)):

@@ -21,6 +21,20 @@ class TestAdapterContracts(unittest.TestCase):
         self.assertIsInstance(codex, ReviewStep)
         self.assertIsInstance(pi, CodingStep)
 
+    def test_direct_adapter_errors_list_supported_effort_values(self):
+        with self.assertRaises(ValueError) as codex:
+            CodexAdapter(reasoning_effort="max")
+        self.assertIn("CODEX_REASONING_EFFORT_INVALID: 'max'", str(codex.exception))
+        self.assertIn("supported values: 'low', 'medium', 'high', 'xhigh'",
+                      str(codex.exception))
+        with self.assertRaises(ValueError) as pi:
+            PiAdapter(reasoning_effort="extra-high")
+        self.assertIn("PI_REASONING_EFFORT_INVALID: 'extra-high'", str(pi.exception))
+        self.assertIn("supported values: 'off', 'minimal', 'low', 'medium', "
+                      "'high', 'xhigh', 'max'", str(pi.exception))
+        with self.assertRaisesRegex(ValueError, "provider.*required.*pi"):
+            PiAdapter(provider="")
+
     def test_codex_preflight_probes_selected_model_and_auth(self):
         from codegrinder.interfaces import PreflightTask, PreflightCheck
         with tempfile.TemporaryDirectory() as tmp:

@@ -48,6 +48,23 @@ class TestDocumentedConfiguration(unittest.TestCase):
         self.assertEqual("codex", second["adapter"])
         self.assertEqual(second, third)
 
+    def test_adapter_specific_documentation_and_alternative_coding_configs(self):
+        doc = (ROOT / "docs" / "CONFIGURATION.md").read_text(encoding="utf-8")
+        section = doc.split("## Adapter-specific settings and accepted values\n", 1)[1]
+        section = section.split("## Attempt routing:", 1)[0]
+        self.assertIn("`provider` is Pi-only", section)
+        self.assertIn("invalid for Codex", section)
+        self.assertIn("`extra-high`", section.replace('"extra-high"', 'extra-high'))
+        self.assertIn("Model-specific compatibility", section.replace("**", ""))
+        blocks = section.split("```toml\n")[1:]
+        self.assertEqual(2, len(blocks))
+        pi = self.load(blocks[0].split("\n```", 1)[0])
+        codex = self.load(blocks[1].split("\n```", 1)[0])
+        self.assertEqual("pi", pi.code["adapter"])
+        self.assertEqual("deepseek", pi.code["provider"])
+        self.assertEqual("codex", codex.code["adapter"])
+        self.assertNotIn("provider", codex.code)
+
     def test_shipped_toml_example_is_accepted(self):
         conf = self.load(
             (ROOT / "grind.toml.example").read_text(encoding="utf-8"),
