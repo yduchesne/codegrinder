@@ -45,6 +45,7 @@ your first real PR. For failures, use
 
 - [Getting started](docs/GETTING_STARTED.md) — practical, complete first-PR walkthrough and official CLI references
 - [Installation](docs/INSTALLATION.md) — `uv` installation plus each external CLI's installation, authentication, upgrades and uninstall
+- [Roadmaps](docs/ROADMAP.md) — product-version planning, planned PR identifiers, status annotations, execution order and the roadmap format
 - [Configuration](docs/CONFIGURATION.md) — `grind.toml`, models, providers, defaults, paths, overrides and logging
 - [Troubleshooting](docs/TROUBLESHOOTING.md) — authentication, models, verification failures, recovery and concurrency
 - [Terminology](docs/TERMINOLOGY.md) — authoritative definitions of Workflow, PR Cycle, Correction Cycle, Step, Step Attempt, stages, and outcomes
@@ -78,7 +79,7 @@ grind --conf /path/to/project-agents.toml run \
 grind run --conf /path/to/project-agents.toml -g guide.md -r roadmap.md
 ```
 
-`run` processes the entire ordered roadmap, automatically resuming the next incomplete PR. Paths are resolved independently: `-g` / `--guide` overrides `[plan.guide].path`, while `-r` / `--roadmap` overrides `[plan.roadmap].path`. If a flag is absent, its corresponding TOML path is used; if neither is defined, `grind run` stops with an actionable error. Both CLI paths and TOML paths resolve relative to the current working directory when relative; absolute paths are used as supplied (both accept `~` expansion). The `--conf` file can be located anywhere: its directory does **not** change the base for `[plan.roadmap].path` or `[plan.guide].path`. The roadmap must use the *strict versioned Markdown format* shown in [`examples/roadmap.v2.md`](examples/roadmap.v2.md), not an unstructured prose roadmap.
+`run` processes the entire ordered roadmap, automatically resuming the next incomplete PR. Paths are resolved independently: `-g` / `--guide` overrides `[plan.guide].path`, while `-r` / `--roadmap` overrides `[plan.roadmap].path`. If a flag is absent, its corresponding TOML path is used; if neither is defined, `grind run` stops with an actionable error. Both CLI paths and TOML paths resolve relative to the current working directory when relative; absolute paths are used as supplied (both accept `~` expansion). The `--conf` file can be located anywhere: its directory does **not** change the base for `[plan.roadmap].path` or `[plan.guide].path`. The roadmap must follow the [roadmap authoring convention](docs/ROADMAP.md), not an unstructured prose roadmap.
 
 ### Initialize a project
 
@@ -249,7 +250,7 @@ to PENDING, IN_PROGRESS, DONE, BLOCKED, FAILED or STOPPED. The last three
 are operator holds: sequential execution stops at that PR without rewriting
 its saved checkpoint; even explicit PR selection and forced execution
 cannot override a hold on the selected PR. IN_PROGRESS requires a saved
-checkpoint. See [roadmap identifiers and statuses](docs/CONFIGURATION.md#pr-identifiers-and-roadmap-statuses)
+checkpoint. See [roadmap identifiers and statuses](docs/ROADMAP.md)
 for the exact grammar, aliases and decision table.
 
 **Roadmap status is not merge evidence.** Before `grind run` selects work,

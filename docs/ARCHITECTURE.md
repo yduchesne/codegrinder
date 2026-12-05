@@ -264,6 +264,10 @@ The separately resolved roadmap and authoring-guide paths come from `[plan.roadm
 
 ## Roadmap parsing, identity and status reconciliation
 
+The [roadmap authoring guide](ROADMAP.md) explains the product-version
+roadmap and its use in project tracking. This section describes the
+corresponding implementation and persistence contract.
+
 roadmap.py lexes the strict version-2 Markdown subset before interpreting
 structural headings; literal fences, comments and indented code cannot
 introduce phantom PRs or fields. pr_identifiers.py owns the shared ID
@@ -294,8 +298,8 @@ drives read-only diagnostics; no state is migrated by explain. No
 automatic roadmap rewrite, live status polling or status-driven worker
 cancellation is performed.
 
-See [the roadmap contract](CONFIGURATION.md#pr-identifiers-and-roadmap-statuses)
-for exact grammar and status aliases.
+See [Roadmaps](ROADMAP.md) for the user-facing convention, exact
+grammar, status aliases and examples.
 
 ## Project initialization
 

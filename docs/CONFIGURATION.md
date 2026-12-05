@@ -476,7 +476,8 @@ Correction Cycles and Step Attempts.
 
 ## Roadmap format v2 and migration
 
-Roadmap metadata now uses lowercase **kebab-case**, while human-readable
+For the complete roadmap convention, including a two-PR example, see
+[Roadmaps](ROADMAP.md). Roadmap metadata uses lowercase **kebab-case**, while human-readable
 Markdown section headings retain Title Case. New roadmaps must start with
 `version: 2` and contain these metadata keys:
 
@@ -519,103 +520,19 @@ new work.
 
 ### PR identifiers and roadmap statuses
 
-The supported Markdown subset is intentionally deterministic, not a general
-Markdown-to-roadmap inference engine. A roadmap has one H1 document title,
-required metadata, H2 PR headings, and the five required H3 fields (Goal,
-Dependencies, Acceptance, Allowed Paths, Checks), plus optional Status.
-
-```markdown
-## PERF-07-F: Optimize posting-list execution
-
-### Status
-pending
-```
-
-A PR ID contains 1–64 ASCII characters: the first is alphanumeric; later
-characters may also be periods, underscores or hyphens. IDs are preserved
-exactly and matched case-sensitively by dependencies and `grind run --pr`.
-Duplicate IDs and case-only collisions are rejected. The shared validator
-also rejects Git-invalid names containing two consecutive periods, a
-trailing period, or a case-insensitive `.lock` suffix; reserved filesystem
-device names (CON, PRN, AUX, NUL, COM1–COM9, LPT1–LPT9, including extensions);
-and the reserved case-insensitive `-force-` suffix followed by eight or more
-digits. This protects the generated Git branches, worktrees and artifact paths.
-Dependency IDs must exactly reference earlier PRs.
-
-Structural ATX headings must begin at column zero; spaces or tabs after
-the heading markers are allowed. One- to three-space-indented heading
-candidates are rejected as ambiguous rather than interpreted as nested or
-top-level headings. Four-space/tab-indented content is literal, not a
-structural heading. Top-level fenced code blocks in Goal may use backticks
-or tildes and preserve their literal content. Standalone HTML comments are
-ignored. Heading-looking text in fences, comments, blockquotes or indented
-code does not define PRs or fields. Unclosed fences/comments, malformed
-headings, nested list fences, unsupported raw HTML blocks, alternate
-inline status annotations in Goal and invalid structural fields fail
-closed. Single-line literal command/list text is preserved. List fields
-remain one bullet per item. Parsing errors identify the offending source line.
-
-Status is optional, can occur anywhere among the H3 fields, and must
-contain exactly one nonblank line (plain value or one dash bullet). No
-status is inferred from titles, free-form prose or checkboxes. Values are
-case-insensitive; surrounding whitespace is ignored.
-
-| Canonical status | Accepted aliases | Meaning |
-| --- | --- | --- |
-| PENDING | pending, planned, todo, to do, not started, not_started, open | Start or resume according to saved state |
-| IN_PROGRESS | in progress, in_progress, in-progress | Resume a saved checkpoint; untracked work requires reconciliation |
-| DONE | done, complete, completed, merged | Verify the corresponding GitHub merge; never assume completion |
-| BLOCKED | blocked | Operator hold |
-| FAILED | failed | Operator hold pending reconciliation |
-| STOPPED | stopped, aborted | Operator hold pending explicit continuation |
-| (omitted) | — | Unspecified; start or resume according to saved state |
-
-Unknown labels, including skipped, cancelled and deferred, are rejected.
-A hold does not mark a dependency satisfied or replace a runtime stage.
-Sequential selection stops at the first unfinished held PR. Explicit
-selection (including --force) cannot start a held target. An otherwise
-eligible independent PR may still be explicitly selected under the
-existing dependency and recovery rules. Clear a roadmap hold by changing
-its Status; this never clears an execution BLOCKED/STOPPED checkpoint,
-resets budgets, cancels an active worker or bypasses crash recovery.
-A hold conflicting with a completed checkpoint requires reconciliation.
-
-A DONE label requires unique, exact GitHub branch/base/merge evidence.
-An existing WAIT_MERGE checkpoint must agree with the reviewed head;
-a DONE annotation cannot jump a partially executed or terminal failed
-checkpoint to completion. Untracked DONE work is accepted only with
-verified merge evidence under the deterministic branch naming contract.
-Codegrinder never edits the roadmap or infers an external branch from its
-PR title.
+[Roadmaps: plan and track a product version](ROADMAP.md) is the
+authoritative user-facing reference for roadmap organization, Markdown
+syntax, PR identifiers, required PR fields, status aliases and how
+Codegrinder determines the next PR.
 
 ### Status edits and workflow fingerprints
 
-The durable checkpoint stores two SHA-256 values:
-
-| Field | Purpose |
-| --- | --- |
-| roadmap_sha256 | Exact roadmap input bytes, for provenance |
-| roadmap_definition_sha256 | Deterministic JSON serialization of the parsed execution definition, excluding only PR status annotations |
-
-The definition covers global metadata, ordered PR identifiers and titles,
-goals, dependencies, acceptance criteria, allowed paths and checks.
-Status-only edits and formatting that leave these parsed values unchanged
-are admitted on the next invocation, with raw hash changes recorded in
-roadmap_input_history. Attempts retain their original prompt/source
-fingerprints. Changing the underlying definition causes ROADMAP_CHANGED,
-even if the roadmap revision string was not changed. Guide, configuration,
-adapter identities and attempt budgets remain pinned.
-
-Existing checkpoints without roadmap_definition_sha256 are upgraded only
-when the exact original roadmap bytes still match roadmap_sha256 and pass
-current validation. If the bytes have changed, restore the original
-roadmap for migration or explicitly reconcile; do not guess the old
-definition or replace its hash. No automatic identifier renaming is done.
-An active runner uses its original in-memory input snapshot; status edits
-take effect on a new invocation, not as a live cancellation mechanism.
-grind explain shows actual parser errors, declared statuses, saved stages,
-offline effective statuses and fingerprint consistency without mutating
-state or contacting GitHub.
+See [Maintain the roadmap throughout the product version](ROADMAP.md#maintain-the-roadmap-throughout-the-product-version)
+for supported status edits and input compatibility. The precise
+persistence and recovery contract is described in
+[Architecture](ARCHITECTURE.md#roadmap-parsing-identity-and-status-reconciliation).
+Changes to execution requirements, guide, configuration, adapter
+identities and attempt budgets still require reconciliation.
 
 ## Merge policy: automatic first, manual second
 
@@ -923,7 +840,7 @@ for the full transition matrix and durable step-result contract.
 
 Unknown top-level keys or nested configuration keys, unsupported adapters, invalid model/provider ID syntax, invalid reasoning levels, malformed TOML, and invalid logging settings are refused. Explicit `--conf` pointing to a missing file is an error, but a missing **default** `./grind.toml` is allowed. For `run`, a missing required roadmap/guide or nonexistent selected path is an error. `explain` is more tolerant about missing optional paths because its job is diagnostics, but it still reports invalid configuration.
 
-The roadmap itself specifies PR dependencies, allowed paths, validation commands, required checks, and merge rules; per-agent attempt budgets are configured in TOML, not the roadmap; these are **workflow specifications**, not `grind.toml` keys. Refer to [the versioned roadmap example](../examples/roadmap.v2.md). Configuration, roadmap, and guide integrity are pinned when a run starts; editing them mid-workflow can require explicit reconciliation instead of seamless resume.
+The roadmap itself specifies PR dependencies, allowed paths, validation commands, required checks, and merge rules; per-agent attempt budgets are configured in TOML, not the roadmap; these are **workflow specifications**, not `grind.toml` keys. Refer to [Roadmaps](ROADMAP.md) for the complete format and status rules. The roadmap execution definition, configuration and guide are pinned when a run starts; status-only edits are supported between invocations, while definition changes require explicit reconciliation.
 
 For a conceptual overview of the state machine and injected interfaces, read [Architecture](ARCHITECTURE.md).
 

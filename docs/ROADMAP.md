@@ -1,0 +1,428 @@
+# Roadmaps: plan and track a product version
+
+## What is a roadmap?
+
+A roadmap is a Markdown document kept in the target project's source
+control. It describes the work planned for a product version or a
+bounded development milestone. For example, a project might keep
+`docs/ROADMAP_v01.md` for version 0.1 and `docs/ROADMAP_v02.md`
+for version 0.2.
+
+Each roadmap contains an ordered sequence of planned pull requests (PRs).
+A planned PR is a work item that describes a coherent deliverable, its
+dependencies, the changes it may make, and how success will be verified.
+It exists in the roadmap before an actual GitHub pull request is created.
+Together, the planned PRs describe how to deliver the product version.
+
+The roadmap serves two purposes:
+
+- **Project tracking:** maintain a durable, reviewable record of the
+  intended work and its declared progress. Keep completed work items
+  in the document so that the original sequence and dependencies remain
+  visible in Git history.
+- **Execution:** give Codegrinder a structured specification from which
+  it can determine the next PR to implement, generate a detailed plan,
+  coordinate implementation and review, and proceed after verified merge.
+
+The roadmap is not a disposable prompt or a replacement for a GitHub PR.
+It remains useful after an execution stops and after the product version
+is delivered. Commit it to source control, review changes to it, and
+retain stable identifiers throughout the life of the roadmap.
+
+## Create a roadmap document
+
+The filename is a project convention, not a parser requirement.
+`ROADMAP_v01.md` is a suggested filename, not a mandatory one.
+Codegrinder reads the file selected by `[plan.roadmap].path` in
+`grind.toml` or the `--roadmap` CLI option.
+
+Every roadmap uses the following structure:
+
+1. One level-one Markdown title identifying the product or milestone.
+2. Required document metadata defining the roadmap format and shared
+   execution rules.
+3. One level-two heading for each planned PR, in intended execution order.
+4. Required level-three sections describing each PR, and an optional
+   Status section.
+
+The `version: 2` metadata identifies **Codegrinder's roadmap file format**,
+not your product version. A product's version 0.1 roadmap therefore still
+uses `version: 2`. The separate `roadmap-revision` value identifies the
+revision of that roadmap; choose a stable, descriptive identifier such
+as `v01-r1`.
+
+### Complete example: ROADMAP_v01.md
+
+```markdown
+# Product roadmap — version 0.1
+
+version: 2
+roadmap-revision: v01-r1
+base-branch: main
+command-timeout-seconds: 3600
+merge-mode: manual
+required-checks:
+- quality
+
+## V01-01: Document the product architecture
+
+### Status
+pending
+
+### Goal
+Create a concise architecture overview based on the existing source code.
+
+### Dependencies
+- none
+
+### Acceptance
+- The overview describes the main components and their responsibilities.
+- The document agrees with the actual implementation.
+
+### Allowed Paths
+- docs/ARCHITECTURE_OVERVIEW.md
+
+### Checks
+- test -s docs/ARCHITECTURE_OVERVIEW.md
+
+## V01-02: Document the first-use workflow
+
+### Status
+pending
+
+### Goal
+Create a first-use guide consistent with the accepted architecture overview.
+
+### Dependencies
+- V01-01
+
+### Acceptance
+- The guide explains how to get started using the product.
+- The guide is consistent with the architecture overview.
+
+### Allowed Paths
+- docs/FIRST_USE.md
+
+### Checks
+- test -s docs/FIRST_USE.md
+```
+
+This is an illustrative roadmap for documentation work. Adapt the goals,
+paths, acceptance criteria and commands to the real project. Replace
+`quality` with the exact name of a required CI check that your GitHub
+repository actually publishes. Do not invent a CI check or weaken a gate
+to make the workflow pass.
+
+A second, generic example is available at
+[examples/roadmap.v2.md](../examples/roadmap.v2.md).
+
+### Roadmap metadata
+
+All six metadata keys are required. Use the lowercase, hyphenated
+spellings shown below.
+
+| Key | Purpose |
+| --- | --- |
+| `version` | Roadmap format version; must be `2`. |
+| `roadmap-revision` | Roadmap revision identifier: 1–64 ASCII letters, digits, periods, underscores or hyphens, beginning with a letter or digit. |
+| `base-branch` | Branch into which the planned PRs are to be merged, such as `main`. |
+| `command-timeout-seconds` | Positive integer timeout in seconds for workflow commands. |
+| `merge-mode` | `manual` for operator merging or `auto` for GitHub auto-merge, subject to review and CI. |
+| `required-checks` | Nonempty bullet list of exact GitHub CI check names required for merging. |
+
+The global CI check names are not shell commands. Local shell commands
+belong in each PR's Checks section. Agent selection, attempt budgets and
+other runner settings belong in `grind.toml`, not the roadmap. See
+[Configuration](CONFIGURATION.md) for those settings and
+[merge policy](CONFIGURATION.md#merge-policy-automatic-first-manual-second)
+for the two merge modes.
+
+## Identify each planned PR
+
+Every planned PR begins with a level-two Markdown heading:
+
+```markdown
+## V01-01: Document the product architecture
+```
+
+The convention is `## <PR-ID>: <title>`. In this example, `V01-01`
+is the PR identifier and everything following the colon and separating
+whitespace is its human-readable title.
+
+The PR identifier (PR ID) is a stable logical name for the work item,
+not the GitHub pull request number. Codegrinder uses that exact name
+when referring to the PR in dependencies, plans, execution records,
+logs, and generated branches (normally `prflow/V01-01`).
+When the actual GitHub PR is published, its GitHub number is recorded
+separately.
+
+Choose IDs that make sense for your project's development plan. A
+prefix identifying the product version or a workstream is useful but
+not required. For example:
+
+| Example ID | Possible convention |
+| --- | --- |
+| `V01-01` | First planned PR for product version 0.1 |
+| `PR-001` | Sequentially numbered planned PR |
+| `PERF-07-F` | Performance workstream, item 07, sub-item F |
+| `D01` | First item in a distribution workstream |
+
+Keep identifiers stable once work has started. IDs must be unique
+within a roadmap. Prefer unique identifiers across all roadmaps in
+the same repository as well: generated Git branch names use the PR ID,
+not the roadmap filename. Different roadmap files select separate
+workflow state directories; this does not isolate their Git branches.
+
+### Identifier rules
+
+A PR ID must:
+
+- Contain between 1 and 64 ASCII characters.
+- Start with an ASCII letter or digit; subsequent characters may
+  also be periods, underscores or hyphens.
+- Be immediately followed by a colon and then a space or tab and
+  a nonempty title in the PR heading.
+- Be distinct from every other PR ID, including when compared
+  without regard to case. References to the ID itself remain
+  case-sensitive.
+
+The following names are also prohibited to protect generated branches
+and filesystem paths: IDs containing two consecutive periods, ending
+in a period or a case-insensitive `.lock` suffix; reserved filesystem
+device names CON, PRN, AUX, NUL, COM1–COM9 and LPT1–LPT9 (including
+extensions); and IDs ending in the reserved case-insensitive
+`-force-` suffix followed by eight or more digits.
+
+| Heading | Valid? |
+| --- | --- |
+| `## PERF-07-F: Optimize execution` | Yes |
+| `## v0.2-D01: Add distribution support` | Yes |
+| `## PR 001: Implement the feature` | No — spaces in ID |
+| `## **PR-001**: Implement the feature` | No — formatted ID |
+| `## PR-001 — Implement the feature` | No — missing colon delimiter |
+| `## PR-001:Implement the feature` | No — missing separating whitespace |
+| `## PR..001: Implement the feature` | No — unsafe Git identifier |
+| `## PR-001-force-00000001: Implement the feature` | No — reserved generated name |
+
+## Describe the work to be delivered
+
+Each planned PR contains the following five required level-three
+Markdown sections. Use their exact titles.
+
+| Section | What to write |
+| --- | --- |
+| `### Goal` | Prose describing what the PR must achieve, its scope and relevant constraints. |
+| `### Dependencies` | A bullet list of earlier PR IDs required before this work may begin. Use `- none` when there are no dependencies. |
+| `### Acceptance` | Nonempty bullet list of concrete, independently verifiable success criteria. |
+| `### Allowed Paths` | Nonempty bullet list of relative file paths or path patterns defining the permitted changes. |
+| `### Checks` | Nonempty bullet list of local shell commands used to verify the implementation. |
+
+The optional `### Status` section is described below. The sections may
+appear in any order within a planned PR. Write one bullet per list
+item; use a dash followed by a space. Duplicate sections or duplicate
+list entries are invalid.
+
+Use dependencies to express genuine prerequisites. They must reference
+the exact IDs of PRs that appear earlier in the same roadmap, not
+forward references or GitHub PR numbers. Roadmap order is the
+default execution order even when multiple PRs are independent.
+
+The roadmap defines **what** to deliver and the boundaries of the work.
+The detailed implementation plan generated by Codegrinder defines
+**how** to deliver it. Avoid making acceptance criteria depend on
+unobservable judgments, and do not leave essential scope decisions
+to the coding agent.
+
+### Markdown conventions
+
+Codegrinder reads a deliberately restricted Markdown format rather
+than guessing structure from arbitrary prose.
+
+- Begin structural headings at column zero, with exactly one
+  `#` for the document title, two for a PR, and three for a PR
+  section. Use a space or tab after the heading markers.
+- Do not introduce additional structural headings inside a PR.
+  One- to three-space-indented heading candidates are rejected as
+  ambiguous; four-space/tab-indented content is treated as literal.
+- Goal may contain top-level fenced code blocks using backticks or
+  tildes. Heading-like examples inside these fences, standalone HTML
+  comments, blockquotes and indented code do not introduce planned
+  PRs or PR sections. Standalone HTML comments are ignored.
+- Unclosed fences or comments, nested list fences, unsupported raw
+  HTML blocks and ambiguous structural syntax are rejected. Use
+  the prescribed Status section, not a status annotation in Goal.
+
+This makes extraction predictable, even for large roadmaps.
+Codegrinder reports source line numbers for parsing errors;
+`grind explain` displays the underlying error so you can correct it
+before starting work.
+
+## Annotate PR progress with a status
+
+A planned PR may be annotated with a status to make its current
+progress visible in the roadmap. For example, after the work has
+been completed and merged, an operator may change the existing
+Status section to:
+
+```markdown
+## V01-01: Document the product architecture
+
+### Status
+completed
+```
+
+The PR ID and title remain unchanged. Only the status annotation is
+updated. Codegrinder does not automatically edit or commit the roadmap;
+the operator or project maintainers maintain its annotations.
+
+Use the exact heading `### Status` anywhere among the PR's sections.
+Supply exactly one nonblank value, either as plain text or as a
+single dash bullet (for example, `- completed`). Leading and trailing
+whitespace and differences in capitalization are ignored. The
+status section is optional; if omitted, Codegrinder treats the work
+as unspecified and uses its saved execution state.
+
+### Supported statuses
+
+| Canonical status | Accepted labels (case-insensitive) | Meaning for Codegrinder |
+| --- | --- | --- |
+| `PENDING` | pending, planned, todo, to do, not started, not_started, open | Start the PR, or resume existing execution. |
+| `IN_PROGRESS` | in progress, in_progress, in-progress | Resume an existing saved checkpoint. Untracked in-progress work requires reconciliation. |
+| `DONE` | done, complete, completed, merged | The PR is declared complete; confirm its merge before treating it as complete. |
+| `BLOCKED` | blocked | Hold this PR; do not begin or continue its execution. |
+| `FAILED` | failed | Hold this PR pending investigation and reconciliation. |
+| `STOPPED` | stopped, aborted | Hold this PR pending a deliberate decision to continue. |
+
+Use the canonical labels or any accepted alias. Other labels,
+including `skipped`, `cancelled` and `deferred`, are not supported.
+A missing Status section is valid; an empty, unknown, duplicate or
+multiline Status section is invalid. Status is never inferred from
+a title suffix, checkbox, inline bold label or descriptive prose.
+
+**A declared status is not proof of execution.** A `DONE` annotation
+does not mean that the corresponding GitHub PR has been merged, nor
+does it authorize skipping an incomplete dependency. Codegrinder
+checks for a unique PR on its expected branch with the correct base
+branch and recorded merge evidence. When a reviewed commit is
+already recorded, the actual PR head must agree with it.
+
+Likewise, `BLOCKED`, `FAILED` and `STOPPED` annotations are operator
+holds, not instructions to delete or reset existing work. Changing
+a hold to `PENDING` releases the declaration on the next invocation;
+it does not clear a runtime failure, reset an attempt budget, or
+bypass recovery. A hold conflicting with a completed checkpoint
+requires reconciliation.
+
+## How Codegrinder determines the next PR
+
+Codegrinder uses the roadmap together with durable execution records
+and GitHub merge evidence. Each source has a different purpose:
+
+| Source | Purpose |
+| --- | --- |
+| Roadmap (in Git) | Ordered planned work, intended scope, dependencies and declared progress |
+| Local workflow state | Records the actual execution checkpoint, attempts, plans and recovery evidence |
+| GitHub | Confirms actual PR identity, reviewed commit and merge status |
+
+On a normal run, Codegrinder reconciles interrupted execution and
+completion evidence, then selects the first unfinished PR in the
+roadmap. It checks that its prerequisites have been completed and
+that the PR is not held. If a held PR is the next item, normal
+sequential progression stops rather than silently skipping it.
+Only a confirmed merge allows the workflow to advance to the
+next unfinished PR.
+
+For example, consider the roadmap above:
+
+| V01-01 | V01-02 | Next action |
+| --- | --- | --- |
+| Pending, no saved work | Pending | Plan V01-01. |
+| Pending, saved review checkpoint | Pending | Resume V01-01 at its safe saved checkpoint. |
+| Completed, merge confirmed | Pending | Plan V01-02. |
+| Completed, merge not verified | Pending | Stop and reconcile the completion claim. |
+| Blocked | Pending | Stop at V01-01; V01-02 cannot satisfy its dependency. |
+
+If a PR is still being implemented, a completion annotation cannot
+promote its saved partially executed or failed checkpoint directly to
+complete. A saved checkpoint awaiting merge must agree with the
+reviewed head. An untracked completion claim is accepted only with
+verified merge evidence for the expected branch; Codegrinder does not
+guess an externally created branch from a PR title.
+
+For an explicitly chosen PR, `grind run --pr V01-02` selects that
+exact identifier instead of proceeding through the entire roadmap.
+An independent later PR may be selected under the existing dependency
+and recovery rules. Neither explicit selection nor `--force` can
+override a hold on the selected PR or satisfy an unmerged dependency.
+See [explicit PR selection](CONFIGURATION.md#explicit-pr-selection-and-recovery-override)
+for details.
+
+## Maintain the roadmap throughout the product version
+
+Commit the roadmap before execution, keep its planned PRs and their
+identifiers in source control, and use status annotations to record
+progress. Do not remove completed PRs simply to make Codegrinder
+select the next one.
+
+Configure it in the target project's `grind.toml`:
+
+```toml
+[plan.roadmap]
+path = "docs/ROADMAP_v01.md"
+
+[plan.guide]
+path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
+```
+
+Inspect the roadmap and workflow before execution:
+
+```bash
+grind explain
+grind run
+```
+
+You may also select the roadmap and authoring guide explicitly with
+`--roadmap` and `--guide`. See [Getting started](GETTING_STARTED.md)
+for the complete setup and first-PR walkthrough.
+
+Once a workflow has started, its execution definition is pinned.
+You can edit status annotations or change formatting that leaves the
+parsed definition unchanged between invocations. Changing a PR's
+identifier, title, goal, dependencies, acceptance criteria, paths,
+checks, order, or shared execution metadata requires explicit
+reconciliation; adding or removing PRs also changes the definition.
+
+The checkpoint retains two fingerprints: the exact roadmap file
+hash for provenance, and a hash of the parsed execution definition
+excluding status annotations. Compatible input updates preserve the
+execution definition and the original attempt evidence. Older
+checkpoints that have only the file hash must be upgraded using the
+exact original roadmap bytes before accepting edits. If the original
+bytes cannot be restored, reconcile the workflow explicitly rather
+than editing its checkpoint. See
+[Architecture](ARCHITECTURE.md#roadmap-parsing-identity-and-status-reconciliation)
+for the persistence and recovery contract.
+
+Status edits take effect on the next invocation. They are not a live
+pause or cancellation mechanism for an already running worker.
+`grind explain` is read-only: it shows the declared statuses, saved
+execution stages, effective offline statuses, parsing errors and
+fingerprint consistency. It does not query GitHub or certify that
+a merge has occurred.
+
+When planning the next product version, keep the completed roadmap
+in source control and prepare the next roadmap file. Reconcile any
+unfinished work before changing the workflow's definition or moving
+to a new roadmap. Never delete state or journals to bypass recovery.
+
+## Existing version-1 roadmap files
+
+The roadmap format is version 2. Older version-1 files use
+Title-Case metadata and contain a `Max-Fixups` field, which is no
+longer accepted. If you maintain such a file, follow the
+[non-destructive migration instructions](CONFIGURATION.md#roadmap-format-v2-and-migration).
+Roadmap-format migration does not migrate active workflow state.
+
+For more information, see [Configuration](CONFIGURATION.md),
+[Getting started](GETTING_STARTED.md), [Architecture](ARCHITECTURE.md)
+and [Troubleshooting](TROUBLESHOOTING.md).

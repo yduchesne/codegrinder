@@ -116,10 +116,11 @@ names.
 
 ## 4. Create a narrow roadmap and a planning guide
 
-Prepare two Markdown files **in your target repository**. The exact,
-versioned roadmap grammar is demonstrated by
-[examples/roadmap.v2.md](../examples/roadmap.v2.md). The following
-single-PR exercise is intentionally small:
+Prepare two Markdown files **in your target repository**, and keep
+both in source control. Read [Roadmaps](ROADMAP.md) for the full
+convention: how a product-version roadmap is organized, how planned
+PRs are identified, how statuses work, and how Codegrinder chooses
+its next PR. The following single-PR exercise is intentionally small:
 
 ```bash
 mkdir -p docs
@@ -420,7 +421,7 @@ Marking it blocked, failed or stopped holds execution without changing the
 saved checkpoint; completion labels still require a verified merge.
 Run `grind explain` to inspect declared statuses, saved stages and effective
 offline statuses. Codegrinder does not rewrite the roadmap. See the
-[roadmap status contract](CONFIGURATION.md#pr-identifiers-and-roadmap-statuses).
+[roadmap status contract](ROADMAP.md#annotate-pr-progress-with-a-status).
 If the terminal was interrupted, inspect `grind explain` and
 follow the [recovery documentation](ARCHITECTURE.md#restart-and-crash-recovery)
 before restarting. Never delete `state.json`, attempt journals or

@@ -5,13 +5,15 @@ model, execution records, logs, diagnostics, and documentation. Use these
 terms consistently in design discussions, code, tests, and operator
 instructions. For behavior and transition rules, consult
 [Architecture](ARCHITECTURE.md); for commands and configuration, consult
-[Configuration](CONFIGURATION.md).
+[Configuration](CONFIGURATION.md). For roadmap authoring and status
+conventions, consult [Roadmaps](ROADMAP.md).
 
 ## Execution hierarchy
 
 | Term | Definition | Scope and boundary |
 | --- | --- | --- |
-| **Roadmap** | A versioned Markdown specification of ordered PR deliverables, dependencies, acceptance criteria, allowed paths, checks, and merge rules. | Input to a workflow; not an execution record |
+| **Roadmap** | A persistent, source-controlled Markdown document tracking the ordered planned PRs for a product version or milestone, with dependencies, scope, acceptance criteria, checks and optional status annotations. | Workflow input and project-tracking artifact; not proof of execution or merge |
+| **Planned PR** | A roadmap work item describing a coherent deliverable, identified by a stable PR ID before an actual GitHub pull request is created. | Its logical PR ID is distinct from the GitHub PR number; one planned PR corresponds to one PR Cycle |
 | **Workflow** | The logical orchestration of a roadmap, potentially covering several PRs, with durable state and recovery. | Encompasses one or more **PR Cycles**; it can span multiple invocations of `grind run` |
 | **PR Cycle** | The end-to-end lifecycle of one roadmap PR, from initial planning through implementation, verification, publication, independent review, and confirmed merge—or until blocked or stopped. | One roadmap PR ID; can contain zero or more **Correction Cycles** and many **Step Attempts** |
 | **Correction Cycle** | One bounded round of corrective planning and execution for a PR in response to review findings, recognized verification failures, or recoverable interrupted coding. | Begins at `REPLAN`, includes `CODE_FIXUP` and `VERIFY`, and can proceed to `PUBLISH`/`REVIEW` where appropriate. It does **not** begin with initial `PLAN` |

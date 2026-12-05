@@ -349,12 +349,12 @@ class TestOrchestrator(unittest.TestCase):
              patch.object(resumed, "preflight") as preflight, \
              patch.object(resumed, "_check_authentication"), \
              contextlib.redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(2, resumed.run())
-            self.assertEqual(2, resumed.run(pr_id="PR-001"))
-            self.assertEqual(2, resumed.run(pr_id="PR-001", force=True))
             self.assertEqual(2, resumed.process(follow=False))
             with self.assertRaisesRegex(engine.StopWorkflow, "ROADMAP_PR_HELD"):
                 resumed.advance(resumed.config["prs"][0])
+            self.assertEqual(2, resumed.run())
+            self.assertEqual(2, resumed.run(pr_id="PR-001"))
+            self.assertEqual(2, resumed.run(pr_id="PR-001", force=True))
             prepare.assert_not_called()
             preflight.assert_not_called()
         self.assertIn("ROADMAP_PR_HELD: PR-001 declared BLOCKED", errors.getvalue())

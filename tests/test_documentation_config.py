@@ -25,6 +25,21 @@ class TestDocumentedConfiguration(unittest.TestCase):
             (cwd / "grind.toml").write_text(text, encoding="utf-8")
             return load_config(cwd=cwd)
 
+    def test_product_roadmap_document_example_is_valid(self):
+        from codegrinder.engine import validate_roadmap
+        from codegrinder.roadmap import parse_roadmap
+
+        doc = (ROOT / "docs" / "ROADMAP.md").read_text(encoding="utf-8")
+        section = doc.split("### Complete example: ROADMAP_v01.md\n", 1)[1]
+        example = section.split("```markdown\n", 1)[1].split("\n```", 1)[0]
+        config = parse_roadmap(example)
+        validate_roadmap(config)
+        self.assertEqual(2, config["version"])
+        self.assertEqual("v01-r1", config["revision"])
+        self.assertEqual(["V01-01", "V01-02"], [pr["id"] for pr in config["prs"]])
+        self.assertEqual(["V01-01"], config["prs"][1]["depends_on"])
+        self.assertEqual(["PENDING", "PENDING"], [pr["status"] for pr in config["prs"]])
+
     def test_complete_configuration_example_is_accepted(self):
         sample = fenced_toml(
             ROOT / "docs" / "CONFIGURATION.md", "## Complete TOML structure",

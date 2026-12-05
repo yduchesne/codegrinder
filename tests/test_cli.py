@@ -255,7 +255,7 @@ class TestCli(unittest.TestCase):
             with self.assertRaisesRegex(StopWorkflow, "GUIDE_CHANGED"):
                 Controller(repo, SAMPLE, state, guide)
 
-    def test_roadmap_change_prohibits_resume(self):
+    def test_roadmap_definition_change_prohibits_resume_but_format_change_is_allowed(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp, "repo")
             repo.mkdir()
@@ -265,8 +265,14 @@ class TestCli(unittest.TestCase):
             roadmap = Path(tmp, "roadmap.md")
             roadmap.write_text(SAMPLE.read_text())
             state = Path(tmp, "state")
-            Controller(repo, roadmap, state, guide)
+            original = Controller(repo, roadmap, state, guide)
+            self.addCleanup(original.logs.close)
             roadmap.write_text(SAMPLE.read_text() + "\n")
+            resumed = Controller(repo, roadmap, state, guide)
+            self.addCleanup(resumed.logs.close)
+            self.assertEqual(original.definition_hash, resumed.definition_hash)
+            self.assertNotEqual(original.hash, resumed.hash)
+            roadmap.write_text(SAMPLE.read_text().replace("merge-mode: manual", "merge-mode: auto"))
             with self.assertRaisesRegex(StopWorkflow, "ROADMAP_CHANGED"):
                 Controller(repo, roadmap, state, guide)
 
