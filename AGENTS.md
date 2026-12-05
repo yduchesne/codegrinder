@@ -27,6 +27,14 @@ just because two fields express related concepts:
 | CLI long options | lowercase kebab-case | `--roadmap`, `--force` |
 | Stage identifiers, verdicts, status enums, error codes | UPPERCASE snake_case | `CODE_FIXUP`, `MAX_ATTEMPTS_REACHED` |
 
+**Use `reasoning_effort` consistently** for model reasoning
+configuration in `[steps.plan]`, `[steps.code]`, and
+`[steps.review]`, in adapter identities, and in diagnostics. Keep
+vendor-specific spellings such as Pi's `--thinking` and Codex's
+`model_reasoning_effort` **inside the corresponding adapter**, not in
+the user-facing TOML schema. Validate each adapter's supported values
+independently; do not silently map unsupported values.
+
 Do not reintroduce roadmap v1 Title-Case metadata (such as
 `Max-Fixups`); format v2 uses `version: 2` and a strict lowercase
 metadata schema. Per-agent limits belong in TOML as `max_attempts`,
