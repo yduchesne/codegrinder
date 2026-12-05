@@ -8,6 +8,12 @@ path = "docs/ROADMAP.v2.md"
 [plan.guide]
 path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
 
+# Supplemental templates: CWD/configured root, workflow state/prompts, package.
+# first stops at the first root with applicable files; cumulative uses all.
+[prompts]
+directory = ".codegrinder/prompts"
+lookup = "first"
+
 # Logging defaults to XDG-backed per-workflow persistent state.
 # The directory, if supplied, contains _run/ and <PR-ID>/ log directories.
 # Paths relative to CWD work even when --conf lives elsewhere.

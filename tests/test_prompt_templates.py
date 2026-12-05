@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import tempfile
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
 from codegrinder.prompt_templates import (
-    PROMPT_ROOT, PromptTemplateError, augment_prompt, supplemental_prompt,
+    PROMPT_ROOT, PromptTemplateError, augment_prompt, describe_prompt_structure,
+    prompt_search_roots, supplemental_prompt,
 )
 
 
@@ -76,6 +78,127 @@ class TestPromptTemplates(unittest.TestCase):
         self.write("plan/general.prompt.txt", "STEP-GENERAL")
         (self.root / "plan" / "replan").mkdir()
         self.assertEqual("", self.render("plan", "REPLAN"))
+
+    def test_ordered_roots_and_modes(self):
+        primary = self.root / "project"
+        state = self.root / "workflow"
+        package = self.root / "package"
+        with patch("codegrinder.prompt_templates.PROMPT_ROOT", package):
+            roots = prompt_search_roots(primary, state)
+            self.assertEqual((primary, state / "prompts", package), roots)
+            self.assertEqual((primary, package), prompt_search_roots(primary, None))
+        self.write("package/plan/general.prompt.txt", "PACKAGE")
+        self.write("workflow/prompts/plan/general.prompt.txt", "STATE")
+        self.write("project/review/general.prompt.txt", "OTHER-STEP")
+        self.write("project/plan/ignored.txt", "IGNORED")
+
+        def render(lookup="first", phase="PLAN", sources=None):
+            return supplemental_prompt(
+                step="plan", state=phase, variables=self.values("plan", phase),
+                roots=roots, lookup=lookup, sources=sources,
+            )
+
+        self.assertEqual("STATE", render())
+        self.assertEqual("STATE\n\nPACKAGE", render("cumulative"))
+        self.write("project/plan/z.prompt.txt", "PROJECT-Z")
+        self.write("project/plan/a.prompt.txt", "PROJECT-A")
+        sources = []
+        self.assertEqual("PROJECT-A\n\nPROJECT-Z", render(sources=sources))
+        self.assertEqual([str(primary / "plan" / name) for name in ("a.prompt.txt", "z.prompt.txt")],
+                         [entry["path"] for entry in sources])
+        sources = []
+        self.assertEqual("PROJECT-A\n\nPROJECT-Z\n\nSTATE\n\nPACKAGE", render("cumulative", sources=sources))
+        self.assertEqual(["supplemental_template"] * 4, [entry["role"] for entry in sources])
+        self.assertEqual([str(primary / "plan/a.prompt.txt"), str(primary / "plan/z.prompt.txt"),
+                          str(state / "prompts/plan/general.prompt.txt"),
+                          str(package / "plan/general.prompt.txt")], [entry["path"] for entry in sources])
+        self.write("project/plan/replan/ignored.md", "IGNORED")
+        self.write("workflow/prompts/plan/replan/specific.prompt.txt", "STATE-REPLAN")
+        self.assertEqual("STATE-REPLAN", render(phase="REPLAN"))
+        self.assertEqual("STATE-REPLAN\n\nPACKAGE", render("cumulative", "REPLAN"))
+        self.write("project/plan/replan/empty.prompt.txt", " \n")
+        self.assertEqual("", render(phase="REPLAN"))
+        self.assertEqual("STATE-REPLAN\n\nPACKAGE", render("cumulative", "REPLAN"))
+        self.write("package/plan/replan/bad.prompt.txt", "{{UNLISTED}}")
+        self.assertEqual("", render(phase="REPLAN"))
+        with self.assertRaisesRegex(PromptTemplateError, "PROMPT_UNKNOWN_VARIABLE"):
+            render("cumulative", "REPLAN")
+
+    def test_missing_roots_and_invalid_root_do_not_silently_fall_back(self):
+        primary = self.root / "project"
+        state = self.root / "workflow" / "prompts"
+        package = self.root / "package"
+        self.write("package/plan/general.prompt.txt", "PACKAGE")
+
+        def render(lookup="first"):
+            return supplemental_prompt(
+                step="plan", state="PLAN", variables=self.values("plan", "PLAN"),
+                roots=(primary, state, package), lookup=lookup,
+            )
+
+        self.assertEqual("PACKAGE", render())
+        self.assertEqual("PACKAGE", render("cumulative"))
+        primary.mkdir()
+        self.assertEqual("PACKAGE", render())
+        primary.rmdir()
+        primary.symlink_to(package, target_is_directory=True)
+        with self.assertRaisesRegex(PromptTemplateError, "PROMPT_DIRECTORY_SYMLINK"):
+            render()
+        primary.unlink()
+        primary.write_text("not a directory")
+        with self.assertRaisesRegex(PromptTemplateError, "PROMPT_NOT_DIRECTORY"):
+            render()
+
+    def test_cumulative_deduplicates_roots_and_enforces_aggregate_limit(self):
+        a = self.root / "a"
+        b = self.root / "b"
+        self.write("a/plan/general.prompt.txt", "abc")
+        self.write("b/plan/general.prompt.txt", "def")
+
+        def render(lookup, roots):
+            return supplemental_prompt(
+                step="plan", state="PLAN", variables=self.values("plan", "PLAN"),
+                roots=roots, lookup=lookup,
+            )
+
+        self.assertEqual("abc\n\ndef", render("cumulative", (a, a / ".." / "a", b)))
+        self.assertEqual("", render("cumulative", (self.root / "missing",)))
+        with patch("codegrinder.prompt_templates._MAX_TOTAL_BYTES", 5):
+            self.assertEqual("abc", render("first", (a, b)))
+            with self.assertRaisesRegex(PromptTemplateError, "PROMPT_TOO_LARGE"):
+                render("cumulative", (a, b))
+        with self.assertRaisesRegex(PromptTemplateError, "PROMPT_LOOKUP_INVALID"):
+            render("merge", (a, b))
+        with self.assertRaisesRegex(PromptTemplateError, "PROMPT_ROOTS_CONFLICT"):
+            supplemental_prompt(step="plan", state="PLAN", variables=self.values("plan", "PLAN"),
+                                root=a, roots=(b,))
+
+    def test_structure_reports_blocked_and_unreachable_roots(self):
+        primary = self.root / "project"
+        local = self.root / "workflow/prompts"
+        package = self.root / "package"
+        self.write("project/plan/general.prompt.txt", "ok")
+        self.write("workflow/prompts/plan/general.prompt.txt", "ok")
+        self.write("package/plan/general.prompt.txt", "ok")
+        bad = local / "plan/bad.prompt.txt"
+        bad.symlink_to(local / "plan/general.prompt.txt")
+        roots = (primary, local, package)
+        first = "\n".join(describe_prompt_structure(roots, "first"))
+        plan = first.split("    plan/PLAN:\n", 1)[1].split("    plan/REPLAN:", 1)[0]
+        self.assertIn(f"SELECTED: {primary}", plan)
+        self.assertIn(f"SHADOWED (earlier root matched): {local}", plan)
+        self.assertNotIn("RESULT: lookup would stop", plan)
+        cumulative = "\n".join(describe_prompt_structure(roots, "cumulative"))
+        plan = cumulative.split("    plan/PLAN:\n", 1)[1].split("    plan/REPLAN:", 1)[0]
+        self.assertIn(f"BLOCKED: {local}", plan)
+        self.assertIn("PROMPT_NOT_REGULAR_FILE", plan)
+        self.assertIn(f"NOT REACHED (earlier lookup error): {package}", plan)
+        self.assertIn("RESULT: lookup would stop", plan)
+        self.assertIn("INVALID:", cumulative)
+        bad.unlink()
+        with patch("codegrinder.prompt_templates._MAX_TOTAL_BYTES", 3):
+            output = "\n".join(describe_prompt_structure(roots, "cumulative"))
+            self.assertIn("PROMPT_TOO_LARGE: aggregate supplemental templates", output)
 
     def test_lowercase_directories_and_suffix_filter(self):
         self.write("code/general.prompt.txt", "CODE-GENERAL")

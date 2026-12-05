@@ -125,6 +125,7 @@ def main(argv: list[str] | None = None) -> int:
                 configuration_sha256=configuration.sha256, logging=configuration.logging,
                 attempt_limits=configuration.attempt_limits,
                 attempt_routes=configuration.attempt_routes,
+                prompt_directory=configuration.prompt_directory, prompt_lookup=configuration.prompt_lookup,
             )
             orchestrator: Orchestrator = DefaultOrchestrator(
                 context=context, planner=planner, coder=coder, reviewer=reviewer,

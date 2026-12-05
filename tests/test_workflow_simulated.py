@@ -110,7 +110,8 @@ class TestSimulatedRoadmap(unittest.TestCase):
         self.coder = FakeCoder()
         self.reviewer = FakeReviewer()
         self.controller = engine.DefaultOrchestrator(
-            WorkflowContext(self.repo, self.roadmap, self.state, self.guide),
+            WorkflowContext(self.repo, self.roadmap, self.state, self.guide,
+                            prompt_directory=self.repo / ".codegrinder/prompts"),
             planner=self.planner, coder=self.coder, reviewer=self.reviewer,
         )
         self.sha_versions = {"PR-001": 0, "PR-002": 0}
@@ -419,6 +420,41 @@ class TestSimulatedRoadmap(unittest.TestCase):
         self.assertIn("GENERAL-REVIEW-REVIEW", self.reviewer.calls[0].prompt)
         self.assertIn("INDEPENDENT READ-ONLY REVIEWER", self.reviewer.calls[0].prompt)
 
+    def test_cumulative_templates_reach_agent_and_provenance(self):
+        from dataclasses import replace
+        from codegrinder import prompt_templates
+
+        project = self.repo / ".codegrinder/prompts"
+        local = self.state / "prompts"
+        package = Path(self.temp.name) / "package-prompts"
+        for root, name, text in (
+            (project, "plan/plan/project.prompt.txt", "PROJECT-PLAN"),
+            (project, "plan/general.prompt.txt", "PROJECT-GENERAL"),
+            (local, "plan/general.prompt.txt", "STATE-GENERAL"),
+            (package, "plan/general.prompt.txt", "PACKAGE-GENERAL"),
+        ):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        self.controller.context = replace(self.controller.context, prompt_lookup="cumulative")
+        pr = self.controller.config["prs"][0]
+        with (
+            patch.object(prompt_templates, "PROMPT_ROOT", package),
+            patch.object(self.controller, "prepare", side_effect=self.prepare),
+            patch.object(engine, "require_clean"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.controller.advance(pr)
+        task = self.planner.calls[0]
+        self.assertTrue(task.prompt.endswith("PROJECT-PLAN\n\nSTATE-GENERAL\n\nPACKAGE-GENERAL"))
+        self.assertNotIn("PROJECT-GENERAL", task.prompt)
+        manifest = json.loads(Path(task.prompt_input.manifest_path).read_text())
+        sources = [entry for entry in manifest["sources"] if entry["role"] == "supplemental_template"]
+        self.assertEqual([str(project / "plan/plan/project.prompt.txt"),
+                          str(local / "plan/general.prompt.txt"),
+                          str(package / "plan/general.prompt.txt")],
+                         [entry["path"] for entry in sources])
+
     def test_invalid_supplemental_prompt_blocks_agent_execution(self):
         from codegrinder import prompt_templates
 
@@ -695,7 +731,8 @@ class TestSimulatedRoadmap(unittest.TestCase):
             self.assertEqual(1, len(self.reviewer.calls))
             self.merged["PR-001"] = True
             resumed = engine.DefaultOrchestrator(
-                WorkflowContext(self.repo, self.roadmap, self.state, self.guide),
+                WorkflowContext(self.repo, self.roadmap, self.state, self.guide,
+                            prompt_directory=self.repo / ".codegrinder/prompts"),
                 planner=self.planner, coder=self.coder, reviewer=self.reviewer,
             )
             with patch.object(resumed, "prepare", side_effect=self.prepare):

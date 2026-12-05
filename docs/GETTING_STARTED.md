@@ -232,6 +232,11 @@ grind explain
 
 **Adjust the model IDs/provider to versions verified in step 2**, and
 confirm the roadmap paths and state-file location in `grind explain`.
+Its supplemental prompt diagnostics also show the ordered roots, supported
+file structure and effective template selection per step/state. Optional
+project templates live in `.codegrinder/prompts/` under the invocation CWD
+by default; see [Configuration](CONFIGURATION.md#supplemental-prompt-templates)
+for overrides, workflow-state fallback and cumulative lookup.
 The `grind.toml` path values resolve relative to the **current working
 directory**, not the TOML file location; `-r` and `-g` override only their
 matching TOML entries. Codegrinder can read configuration from

@@ -121,7 +121,8 @@ class TestCli(unittest.TestCase):
             roadmap = root / "roadmap.md"
             roadmap.write_text(SAMPLE.read_text())
             config = cfg_dir / "custom.toml"
-            config.write_text('[plan.guide]\npath = "guide.md"\n[plan.roadmap]\npath = "roadmap.md"\n')
+            config.write_text('[plan.guide]\npath = "guide.md"\n[plan.roadmap]\npath = "roadmap.md"\n'
+                              '[prompts]\ndirectory = "custom/prompts"\nlookup = "cumulative"\n')
             with (patch.object(cli, "_repo_root", return_value=root),
                   patch.object(cli, "state_directory", return_value=root / "state"),
                   patch.object(cli, "DefaultOrchestrator") as controller):
@@ -135,6 +136,8 @@ class TestCli(unittest.TestCase):
                 self.assertEqual(0, result)
                 self.assertEqual(roadmap.resolve(), controller.call_args.kwargs["context"].roadmap)
                 self.assertEqual(guide.resolve(), controller.call_args.kwargs["context"].guide)
+                self.assertEqual(root / "custom/prompts", controller.call_args.kwargs["context"].prompt_directory)
+                self.assertEqual("cumulative", controller.call_args.kwargs["context"].prompt_lookup)
 
     def test_each_cli_path_overrides_only_corresponding_toml_path(self):
         with tempfile.TemporaryDirectory() as tmp:

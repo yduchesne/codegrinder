@@ -32,6 +32,8 @@ class TestDocumentedConfiguration(unittest.TestCase):
         conf = self.load(sample)
         self.assertEqual("pi", conf.code["adapter"])
         self.assertEqual({"plan": 3, "code": 3, "review": 3}, conf.attempt_limits)
+        self.assertEqual("first", conf.prompt_lookup)
+        self.assertEqual(Path(".codegrinder/prompts"), Path(*conf.prompt_directory.parts[-2:]))
 
     def test_one_based_escalation_example_is_accepted(self):
         sample = fenced_toml(

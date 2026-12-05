@@ -44,7 +44,7 @@ from .selection_override import (
 )
 from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
-from .prompt_templates import augment_prompt
+from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
 from .prompt_artifacts import (
     MAX_CHECK_LOG_BYTES, PromptInput, fingerprint, json_bytes,
     persist_prompt, read_pinned, read_snapshot, source_entry, utf8, write_once,
@@ -313,6 +313,8 @@ class DefaultOrchestrator:
             "review": reviewer.identity() if reviewer else None,
         }
         self.repo, self.roadmap, self.state_dir = repo.resolve(), roadmap.resolve(), state_dir.resolve()
+        self.prompt_directory = (context.prompt_directory if context.prompt_directory is not None
+                                 else Path.cwd() / DEFAULT_PROMPT_DIRECTORY).absolute()
         self.guide = guide.resolve()
         if not (self.repo / ".git").exists():
             # git worktree could be a .git file; this also permits one.
@@ -952,7 +954,10 @@ class DefaultOrchestrator:
             if generated_plan is None:
                 raise StopWorkflow("PROMPT_PLAN_PATH_REQUIRED")
             variables["PATH_GENERATED_PLAN"] = str(generated_plan.resolve())
-        return augment_prompt(baseline, step=step, state=state, variables=variables, sources=sources)
+        return augment_prompt(
+            baseline, step=step, state=state, variables=variables, sources=sources,
+            roots=prompt_search_roots(self.prompt_directory, self.state_dir), lookup=self.context.prompt_lookup,
+        )
 
     def plan(self, pr: dict, wt: Path):
         pid = pr["id"]

@@ -111,6 +111,43 @@ class TestConfig(unittest.TestCase):
                     with self.assertRaisesRegex(ConfigurationError, "ROUTING_EFFORT_UNSUPPORTED"):
                         load_config(cwd=Path(d))
 
+    def test_prompt_directory_and_lookup_defaults_and_overrides(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            defaults = load_config(cwd=root)
+            self.assertEqual(root / ".codegrinder/prompts", defaults.prompt_directory)
+            self.assertEqual("first", defaults.prompt_lookup)
+            cfg_dir = root / "elsewhere"
+            cfg_dir.mkdir()
+            config = cfg_dir / "settings.toml"
+            config.write_text('[prompts]\nlookup="cumulative"\n')
+            loaded = load_config(config, cwd=root)
+            self.assertEqual(root / ".codegrinder/prompts", loaded.prompt_directory)
+            self.assertEqual("cumulative", loaded.prompt_lookup)
+            config.write_text('[prompts]\ndirectory="custom/prompts"\nlookup="first"\n')
+            loaded = load_config(config, cwd=root)
+            self.assertEqual(root / "custom/prompts", loaded.prompt_directory)
+            self.assertEqual("first", loaded.prompt_lookup)
+            absolute = root / "absolute/prompts"
+            config.write_text(f'[prompts]\ndirectory="{absolute}"\n')
+            self.assertEqual(absolute, load_config(config, cwd=cfg_dir).prompt_directory)
+
+    def test_prompt_settings_fail_closed_on_invalid_keys_and_types(self):
+        for content in (
+            'prompts="invalid"',
+            '[prompts]\nextra="unexpected"',
+            '[prompts]\ndirectory=""',
+            '[prompts]\ndirectory=42',
+            '[prompts]\nlookup="FIRST"',
+            '[prompts]\nlookup="other"',
+            '[prompts]\nlookup=true',
+            '[prompts]\nlookup=[]',
+        ):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as d:
+                Path(d, "grind.toml").write_text(content)
+                with self.assertRaisesRegex(ConfigurationError, "CONFIG_INVALID"):
+                    load_config(cwd=Path(d))
+
     def test_plan_paths_relative_to_cwd_not_config_location(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

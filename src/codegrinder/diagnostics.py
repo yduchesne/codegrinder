@@ -19,6 +19,7 @@ from .selection import PRSelectionError, SequentialPRSelector, is_completed
 from .recovery import process_status
 from .step_results import StepResult
 from .prompt_artifacts import valid_fingerprint
+from .prompt_templates import describe_prompt_structure, prompt_search_roots
 
 MAX_STATE_BYTES = 16 * 1024 * 1024
 
@@ -198,6 +199,18 @@ def explain(
         "Plan inputs",
         f"  Roadmap: {_path_label(roadmap)}",
         f"  Authoring guide: {_path_label(guide)}",
+        "",
+        "Supplemental prompt search (templates not loaded)",
+        f"  Lookup mode: {config.prompt_lookup}",
+    ])
+    roots = prompt_search_roots(config.prompt_directory, state_dir)
+    lines.extend([
+        f"  1. Project/configured: {roots[0]}",
+        f"  2. Workflow state: {roots[1] if state_dir is not None else 'N/A (no repository or roadmap)'}",
+        f"  3. Package fallback: {roots[-1]}",
+    ])
+    lines.extend(describe_prompt_structure(roots, config.prompt_lookup))
+    lines.extend([
         "",
         "Installed CLIs (presence only; authentication and models not tested)",
     ])

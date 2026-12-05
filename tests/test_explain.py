@@ -68,6 +68,60 @@ class TestExplain(unittest.TestCase):
         lock.assert_not_called()
         return output.getvalue()
 
+    def test_explain_displays_prompt_search_roots_and_lookup_mode(self):
+        from codegrinder.prompt_templates import PROMPT_ROOT
+        output = self.run_explain()
+        self.assertIn("Lookup mode: first", output)
+        self.assertIn(f"1. Project/configured: {self.repo / '.codegrinder/prompts'}", output)
+        self.assertIn(f"2. Workflow state: {self.state / 'prompts'}", output)
+        self.assertIn(f"3. Package fallback: {PROMPT_ROOT}", output)
+        self.conf.write_text(self.conf.read_text() + '\n[prompts]\ndirectory="elsewhere"\nlookup="cumulative"\n')
+        output = self.run_explain()
+        self.assertIn("Lookup mode: cumulative", output)
+        self.assertIn(f"1. Project/configured: {self.repo / 'elsewhere'}", output)
+        self.assertFalse(self.state.exists())
+
+    def test_explain_lists_template_structure_and_effective_files_without_reading_bodies(self):
+        project = self.repo / ".codegrinder/prompts"
+        local = self.state / "prompts"
+        package = self.root / "packaged"
+        for root, name, data in (
+            (project, "plan/general.prompt.txt", b"secret content"),
+            (project, "plan/plan/b.prompt.txt", b"{{UNKNOWN_VARIABLE}}"),
+            (project, "plan/plan/a.prompt.txt", b"\xff"),
+            (local, "plan/general.prompt.txt", b"state"),
+            (package, "plan/general.prompt.txt", b"package"),
+        ):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        with (
+            patch("codegrinder.prompt_templates.PROMPT_ROOT", package),
+            patch("codegrinder.prompt_templates.read_snapshot",
+                  side_effect=AssertionError("must not read template bodies")),
+        ):
+            output = self.run_explain()
+            self.assertIn("Prompt file structure", output)
+            self.assertIn("plan/plan/", output)
+            self.assertIn("a.prompt.txt (1 bytes)", output)
+            self.assertIn("plan/replan/ (missing)", output)
+            plan = output.split("    plan/PLAN:\n", 1)[1].split("    plan/REPLAN:", 1)[0]
+            self.assertIn(f"SELECTED: {project}", plan)
+            self.assertIn(f"SHADOWED (earlier root matched): {local}", plan)
+            self.assertIn(f"SHADOWED (earlier root matched): {package}", plan)
+            self.assertNotIn(str(project / "plan/general.prompt.txt"), plan)
+            self.assertLess(plan.index("a.prompt.txt"), plan.index("b.prompt.txt"))
+            self.assertNotIn("secret content", output)
+            self.assertNotIn("UNKNOWN_VARIABLE", output)
+            self.conf.write_text(self.conf.read_text() + '\n[prompts]\nlookup="cumulative"\n')
+            output = self.run_explain()
+            plan = output.split("    plan/PLAN:\n", 1)[1].split("    plan/REPLAN:", 1)[0]
+            self.assertEqual(3, plan.count("SELECTED:"))
+            self.assertNotIn("SHADOWED", plan)
+            self.assertLess(plan.index(str(project)), plan.index(str(local)))
+            self.assertLess(plan.index(str(local)), plan.index(str(package)))
+        self.assertFalse((self.state / "state.json").exists())
+
     def test_explain_displays_prompt_metadata_without_reading_payload(self):
         self.saved({"PR-001": {
             "stage": "CODE", "execution": {

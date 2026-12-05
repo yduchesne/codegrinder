@@ -227,6 +227,28 @@ the login blindly. Resume with `grind run` after resolving the issue.
 Never delete an attempt journal or reset a PR's attempt budget; ordinary
 recovery still decides whether replay is safe.
 
+## Supplemental prompt lookup
+
+Run `grind explain` with the same working directory, configuration and
+roadmap as `grind run`. Check the lookup mode, the three resolved roots,
+the supported directory/file structure, and the predicted effective
+selection for the specific agent state. `NO MATCH` means the current
+root lacks applicable filenames; `SHADOWED` means an earlier root
+matched in `first` mode. An existing empty state directory suppresses
+that root's step-wide directory, so lookup continues to the next root
+if there are no matching files. A matching empty file is intentional
+suppression in `first` mode. Use `lookup = "cumulative"` to combine
+applicable templates across roots, not to combine state and step-wide
+files within a root.
+
+`BLOCKED` indicates invalid directory/file metadata in the effective
+lookup; correct it instead of attempting to bypass it. `grind explain`
+does not open template bodies or expand variables, so a predicted
+`SELECTED` file may still fail on encoding, unknown variables or
+other rendering errors. Inspect the attempt manifest for the actual
+sources used by a historical invocation. See
+[Configuration](CONFIGURATION.md#supplemental-prompt-templates).
+
 ## Prompt and handoff integrity failures
 
 For `PROMPT_ARTIFACT_*`, `PROMPT_MANIFEST_*`,

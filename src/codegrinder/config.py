@@ -16,6 +16,7 @@ from .attempt_routing import (
 from .interfaces import PlanningStep, CodingStep, ReviewStep
 from .run_logging import LoggingSettings
 from .authentication import AuthenticationSettings
+from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, PROMPT_LOOKUP_MODES
 
 DEFAULT_MAX_ATTEMPTS = {"plan": 3, "code": 3, "review": 3}
 MAX_ATTEMPTS_BOUND = 100
@@ -44,6 +45,8 @@ class GrindConfig:
     attempt_limits: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MAX_ATTEMPTS))
     attempt_routes: dict[str, dict] = field(default_factory=dict)
     authentication: AuthenticationSettings = field(default_factory=AuthenticationSettings)
+    prompt_directory: Path = field(default_factory=lambda: Path.cwd() / DEFAULT_PROMPT_DIRECTORY)
+    prompt_lookup: str = "first"
 
     def adapters(self) -> tuple[PlanningStep, CodingStep, ReviewStep]:
         """Construct phase adapters; the orchestration engine remains vendor-neutral."""
@@ -84,7 +87,7 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
             raise ConfigurationError(f"CONFIG_INVALID: cannot parse TOML {source}: {exc}") from exc
         source_path = source
-    allowed_top_level = {"steps", "plan", "logging", "authentication"}
+    allowed_top_level = {"steps", "plan", "logging", "authentication", "prompts"}
     if set(data) - allowed_top_level:
         raise ConfigurationError(f"CONFIG_INVALID: unknown top-level keys: {sorted(set(data) - allowed_top_level)}")
     plan_files = data.get("plan", {})
@@ -107,6 +110,20 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
 
     roadmap_path = plan_path("roadmap")
     guide_path = plan_path("guide")
+    prompt_data = data.get("prompts", {})
+    if not isinstance(prompt_data, dict) or set(prompt_data) - {"directory", "lookup"}:
+        raise ConfigurationError("CONFIG_INVALID: prompts must be a TOML table containing only directory and lookup")
+    prompt_lookup = prompt_data.get("lookup", "first")
+    if not isinstance(prompt_lookup, str) or prompt_lookup not in PROMPT_LOOKUP_MODES:
+        raise ConfigurationError("CONFIG_INVALID: prompts.lookup must be 'first' or 'cumulative'")
+    prompt_directory = working_dir / DEFAULT_PROMPT_DIRECTORY
+    if "directory" in prompt_data:
+        value = _nonempty_str(prompt_data["directory"], "prompts.directory")
+        prompt_directory = Path(value).expanduser()
+        if not prompt_directory.is_absolute():
+            prompt_directory = working_dir / prompt_directory
+        # Do not resolve the final symlink; the template loader rejects it.
+
     log_data = data.get("logging", {})
     if not isinstance(log_data, dict):
         raise ConfigurationError("CONFIG_INVALID: logging must be a TOML table")
@@ -184,4 +201,5 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         roadmap_path=roadmap_path, guide_path=guide_path,
         logging=logging_settings, attempt_limits=attempt_limits,
         attempt_routes=attempt_routes, authentication=authentication,
+        prompt_directory=prompt_directory, prompt_lookup=prompt_lookup,
     )

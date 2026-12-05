@@ -24,6 +24,8 @@ class WorkflowContext:
     logging: LoggingSettings | None = None
     attempt_limits: dict[str, int] | None = None
     attempt_routes: dict[str, dict] | None = None
+    prompt_directory: Path | None = None
+    prompt_lookup: str = "first"
 
 
 @runtime_checkable

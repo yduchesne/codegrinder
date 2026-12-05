@@ -88,6 +88,7 @@ and [Configuration](docs/CONFIGURATION.md#explicit-pr-selection-and-recovery-ove
 `grind explain` is read-only. It displays the resolved TOML configuration,
 per-step adapter/provider/model and reasoning level, roadmap and authoring guide
 paths (or N/A), Git checkout, CLI executable presence, logging destinations,
+the supplemental prompt directory structure and effective lookup per step/state,
 and saved execution status. It reports the exact `state.json` path even
 when the file is not yet created, displaying `N/A` when a state location
 cannot be determined. The file's status is reported separately. It shows
@@ -450,6 +451,26 @@ configured attempt overrides. `grind explain` remains offline and reports
 saved authentication checks and suspension information. An unavailable
 expiry is displayed as UNKNOWN, never as an unlimited session lifetime.
 See [authentication monitoring](docs/CONFIGURATION.md#authentication-monitoring).
+
+## Supplemental prompt lookup
+
+Optional supplemental templates use three roots, searched per agent
+step/state: `.codegrinder/prompts/` under the invocation's current working
+directory (overridable), `<state-dir>/prompts/`, then the package's
+`prompts/` directory. Configure the primary root and search strategy:
+
+```toml
+[prompts]
+directory = ".codegrinder/prompts"
+lookup = "first"  # or "cumulative"
+```
+
+The default `first` mode stops at the first applicable matching directory;
+`cumulative` includes applicable files from all roots, in search order.
+State-specific directories override step-wide files within each root.
+Use `grind explain` to inspect the roots, file structure, and predicted
+selection (including shadowed files) without reading template contents.
+See [Configuration: supplemental prompt templates](docs/CONFIGURATION.md#supplemental-prompt-templates).
 
 ## File-backed agent inputs and handoff provenance
 
