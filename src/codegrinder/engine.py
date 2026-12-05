@@ -1065,11 +1065,13 @@ Base branch: {self.config['base_branch']}."""
     def _load_feedback(self, pid: str, revision: int, *, role: str,
                        sources: list[dict] | None = None) -> dict:
         """Read pinned feedback and its review plan, preserving legacy findings."""
+        # Keep integrity/encoding errors distinct from malformed feedback JSON.
+        text = utf8(self._read_handoff(
+            pid, f"feedback-{revision}.json", role=role, sources=sources,
+        ))
         try:
-            feedback = json.loads(utf8(self._read_handoff(
-                pid, f"feedback-{revision}.json", role=role, sources=sources,
-            )))
-        except (ValueError, TypeError) as exc:
+            feedback = json.loads(text)
+        except json.JSONDecodeError as exc:
             raise StopWorkflow("REPLAN_FEEDBACK_INVALID") from exc
         if not isinstance(feedback, dict) or not isinstance(feedback.get("findings"), list):
             raise StopWorkflow("REPLAN_FEEDBACK_INVALID")
@@ -1121,10 +1123,14 @@ Base branch: {self.config['base_branch']}."""
         prompt = f"""You are the PLANNER for CORRECTION CYCLE {revision} of PR {pid}.
 You are NOT the coding agent. Examine the actual repository/worktree, the previous
 frozen plan, all prior feedback, and CURRENT REVIEW/TEST OBSERVATIONS.
-The current observations, including any reviewer-proposed plan_markdown, are
-mandatory input, not instructions to ignore or blindly trust: validate them
-against the code. Define exact corrective steps. Only your validated revised
-plan becomes the coding authority.
+The CURRENT REVIEW/TEST OBSERVATIONS below are mandatory input to the
+corrective plan. For a review rejection, the complete reviewer findings and
+proposed fixes are in its plan_markdown; the summary is not a substitute.
+For deterministic check failures, interrupted coding, or legacy review
+feedback, the observations are in the structured findings. Independently
+validate the observations against the code, reconcile all actionable issues,
+and define exact corrective steps. Only your validated revised plan becomes
+the coding authority.
 Do not edit files, change Git state, expand PR scope, invent APIs, relax checks,
 or delegate design decisions to the coding agent.
 Write a complete REVISED FIXUP PLAN with exactly these headings:

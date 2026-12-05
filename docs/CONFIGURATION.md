@@ -726,6 +726,7 @@ The structure inside **each** root is identical:
 │   ├── plan/
 │   │   └── custom.prompt.txt
 │   └── replan/
+│       ├── general.prompt.txt
 │       └── custom.prompt.txt
 ├── code/
 │   ├── general.prompt.txt
@@ -750,12 +751,20 @@ no source-manifest entry, and no bytes toward the size limits; its
 contents are not loaded. An invalid winning file stops the lookup rather
 than falling back to a shadowed copy.
 
-The package supplies `plan/general.prompt.txt` and
-`review/general.prompt.txt`. Use `grind init` to copy these and any future
-packaged templates into the
-default project root. The copies override matching packaged and
+The package supplies `plan/general.prompt.txt` (initial planning),
+`plan/replan/general.prompt.txt` (corrective planning), and
+`review/general.prompt.txt` (review). Use `grind init` to copy these and any
+future packaged templates into the default project root. The copies override matching packaged and
 workflow-state filenames. Projects and workflows can customize
 instructions without modifying or reinstalling Codegrinder.
+
+For REPLAN, the state-specific template replaces the step-wide template
+within the same root. Rerun `grind init` after upgrading to seed the new
+state-specific file; an existing higher-priority step-wide template may
+otherwise win according to the configured lookup rules. The authoritative
+replanning prompt always includes the complete, verified current feedback
+(review summary and plan_markdown, or structured check/recovery findings)
+and earlier feedback history, independently of supplemental template selection.
 
 ### Inspect the structure and effective files
 

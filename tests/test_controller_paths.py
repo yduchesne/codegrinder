@@ -225,9 +225,12 @@ class ControllerFixture(unittest.TestCase):
         )["source"])
         review_plan = self.controller.artifact(self.pid) / "review-plan-1.md"
         self.assertEqual(VALID_PLAN + "\n", review_plan.read_text())
-        review_plan.write_text("tampered", encoding="utf-8")
         with patch.object(self.controller, "_structured") as planner:
-            with self.assertRaisesRegex((ValueError, engine.StopWorkflow), "DIGEST_MISMATCH|REPLAN_FEEDBACK_INVALID"):
+            review_plan.unlink()
+            with self.assertRaisesRegex(ValueError, "PROMPT_ARTIFACT_UNREADABLE"):
+                self.controller.replan(self.pr, self.wt)
+            review_plan.write_text("tampered", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "PROMPT_ARTIFACT_DIGEST_MISMATCH"):
                 self.controller.replan(self.pr, self.wt)
             planner.assert_not_called()
         self.controller.entry(self.pid)["published_head"] = "old"

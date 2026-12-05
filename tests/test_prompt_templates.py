@@ -33,7 +33,8 @@ class TestPromptTemplates(unittest.TestCase):
             "PATH_AUTHORING_GUIDE": "/tmp/Guides/authoring guide.md",
         }
         if step == "plan":
-            data["PATH_GENERATED_PLAN"] = "/tmp/state/artifacts/BM-01/plan.md"
+            filename = "plan-fixup-1.md" if state == "REPLAN" else "plan.md"
+            data["PATH_GENERATED_PLAN"] = f"/tmp/state/artifacts/BM-01/{filename}"
         elif step == "review":
             data["PATH_GENERATED_PLAN"] = "/tmp/state/artifacts/BM-01/review-plan-1.md"
         return data
@@ -53,6 +54,34 @@ class TestPromptTemplates(unittest.TestCase):
         self.assertIn("/tmp/Guides/authoring guide.md", content)
         self.assertIn("do not create or modify files", content)
         self.assertNotIn("{{", content)
+
+    def test_packaged_replan_prompt_replaces_general_plan_prompt(self):
+        template = PROMPT_ROOT / "plan/replan/general.prompt.txt"
+        self.assertTrue(template.is_file())
+        values = self.values("plan", "REPLAN")
+        sources = []
+        content = supplemental_prompt(
+            step="plan", state="REPLAN", variables=values, sources=sources,
+        )
+        self.assertTrue(content.startswith("Provide a detailed plan for the fixes."))
+        self.assertNotIn("Provide a detailed plan for PR", content)
+        for token in ("plan_markdown", values["PATH_GENERATED_PLAN"],
+                      values["PATH_AUTHORING_GUIDE"], "do not create or modify files",
+                      "decision matrix", "low-reasoning coding agent",
+                      "the host is idle and ready to run performance benchmarking"):
+            self.assertIn(token, content)
+        self.assertNotIn("{{", content)
+        self.assertEqual([str(template)], [source["path"] for source in sources])
+
+        local = self.write("plan/replan/general.prompt.txt", "LOCAL REPLAN")
+        for lookup in ("first", "cumulative"):
+            with self.subTest(lookup=lookup):
+                sources = []
+                self.assertEqual("LOCAL REPLAN", supplemental_prompt(
+                    step="plan", state="REPLAN", variables=values, sources=sources,
+                    roots=(self.root, PROMPT_ROOT), lookup=lookup,
+                ))
+                self.assertEqual([str(local)], [source["path"] for source in sources])
 
     def test_packaged_general_review_prompt_is_present(self):
         self.assertTrue((PROMPT_ROOT / "review" / "general.prompt.txt").is_file())

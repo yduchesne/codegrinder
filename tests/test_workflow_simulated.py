@@ -285,6 +285,17 @@ class TestSimulatedRoadmap(unittest.TestCase):
         self.assertIn("Review found a simulated defect", self.planner.calls[1].prompt)
         self.assertIn("Fix the simulated defect", self.planner.calls[1].prompt)
         artifacts = self.controller.artifact("PR-001")
+        replan_prompt = self.planner.calls[1].prompt
+        current, _ = json.JSONDecoder().raw_decode(
+            replan_prompt.split("CURRENT REVIEW/TEST OBSERVATIONS:\n", 1)[1],
+        )
+        self.assertEqual("Review found a simulated defect", current["summary"])
+        self.assertEqual(REVIEW_PLAN + "\n", current["plan_markdown"])
+        self.assertEqual("review-plan-1.md", current["review_plan"])
+        self.assertIn("Provide a detailed plan for the fixes.", replan_prompt)
+        self.assertNotIn("Provide a detailed plan for PR PR-001", replan_prompt)
+        self.assertIn(str(artifacts / "plan-fixup-1.md"), replan_prompt)
+        self.assertIn(str(self.guide), replan_prompt)
         self.assertEqual(REVIEW_PLAN + "\n", (artifacts / "review-plan-1.md").read_text())
         feedback = json.loads((artifacts / "feedback-1.json").read_text())
         self.assertEqual("review-plan-1.md", feedback["review_plan"])
@@ -364,6 +375,12 @@ class TestSimulatedRoadmap(unittest.TestCase):
                 self.assertIn("active_plan", roles)
             if task.phase == "fixup" or task.phase.startswith("replan-"):
                 self.assertIn("current_feedback", roles)
+            if task.phase == "replan-1":
+                self.assertIn("review_plan", roles)
+                supplemental = [source for source in manifest["sources"]
+                                if source["role"] == "supplemental_template"]
+                self.assertEqual(1, len(supplemental))
+                self.assertTrue(supplemental[0]["path"].endswith("/plan/replan/general.prompt.txt"))
             if task.phase.startswith("review-"):
                 self.assertIn("coding_report", roles)
             journal = json.loads(self.controller._attempt_path(task.pr_id, task.attempt_id).read_text())
@@ -569,7 +586,14 @@ class TestSimulatedRoadmap(unittest.TestCase):
             self.assertEqual("codex_review", feedback["source"])
             self.assertEqual(f"review-plan-{number}.md", feedback["review_plan"])
             self.assertEqual(REVIEW_PLAN + "\n", (artifacts / feedback["review_plan"]).read_text())
-            self.assertIn("Simulated defect", self.planner.calls[number].prompt)
+            prompt = self.planner.calls[number].prompt
+            self.assertIn("Simulated defect", prompt)
+            history, _ = json.JSONDecoder().raw_decode(
+                prompt.split("FEEDBACK HISTORY (including current cycle):\n", 1)[1],
+            )
+            self.assertEqual(list(range(1, number + 1)), [item["revision"] for item in history])
+            self.assertEqual([REVIEW_PLAN + "\n"] * number,
+                             [item["plan_markdown"] for item in history])
         self.assertEqual("DONE", self.controller.entry("PR-002")["stage"])
         stages = [item["to"] for item in entry["history"]]
         self.assertEqual(2, stages.count("REPLAN"))

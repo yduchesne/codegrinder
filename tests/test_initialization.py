@@ -51,6 +51,10 @@ class TestInitialization(unittest.TestCase):
         package_file = prompt_templates.PROMPT_ROOT / "plan/general.prompt.txt"
         local_file = target / ".codegrinder/prompts/plan/general.prompt.txt"
         self.assertEqual(package_file.read_bytes(), local_file.read_bytes())
+        replan_file = prompt_templates.PROMPT_ROOT / "plan/replan/general.prompt.txt"
+        self.assertIn("COPIED: .codegrinder/prompts/plan/replan/general.prompt.txt", output)
+        self.assertEqual(replan_file.read_bytes(),
+                         (target / ".codegrinder/prompts/plan/replan/general.prompt.txt").read_bytes())
         review_file = prompt_templates.PROMPT_ROOT / "review/general.prompt.txt"
         self.assertIn("COPIED: .codegrinder/prompts/review/general.prompt.txt", output)
         self.assertEqual(review_file.read_bytes(),
@@ -73,16 +77,19 @@ class TestInitialization(unittest.TestCase):
         config = target / "grind.toml"
         plan = target / ".codegrinder/prompts/plan/general.prompt.txt"
         extra = plan.with_name("custom.prompt.txt")
+        replan = plan.parent / "replan/general.prompt.txt"
+        replan.write_bytes(b"custom corrective planning prompt")
         config.write_bytes(b"arbitrary existing config, not parsed")
         plan.write_bytes(b"locally customized\n")
         extra.write_bytes(b"additional custom prompt")
         before = {path: (path.read_bytes(), path.stat().st_mtime_ns)
-                  for path in (config, plan, extra)}
+                  for path in (config, plan, extra, replan)}
         code, output, error = self.command(["init", "--dir", str(target)], self.root)
         self.assertEqual(0, code, error)
         self.assertIn("PRESERVED: grind.toml", output)
         self.assertIn("PRESERVED: .codegrinder/prompts", output)
         self.assertIn("PRESERVED: .codegrinder/prompts/plan/general.prompt.txt", output)
+        self.assertIn("PRESERVED: .codegrinder/prompts/plan/replan/general.prompt.txt", output)
         self.assertNotIn("COPIED:", output)
         for path, expected in before.items():
             self.assertEqual(expected, (path.read_bytes(), path.stat().st_mtime_ns))

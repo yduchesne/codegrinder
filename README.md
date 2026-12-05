@@ -82,7 +82,9 @@ authentication, a roadmap, or an authoring guide.
 └── .codegrinder/
     └── prompts/
         ├── plan/
-        │   └── general.prompt.txt
+        │   ├── general.prompt.txt
+        │   └── replan/
+        │       └── general.prompt.txt
         └── review/
             └── general.prompt.txt
 ```
@@ -445,8 +447,12 @@ For `CHANGES_REQUIRED`, the reviewer returns a brief summary and a detailed
 The orchestrator saves the summary and plan reference in `feedback-N.json`,
 allocates one bounded corrective cycle, then enters `REPLAN`. The same
 injected `PlanningStep` receives the previous frozen plan, the complete
-feedback history (including the reviewer's proposed corrective plan), the
-current code, the PR requirements and the authoring guide. It must produce a
+feedback history (including the reviewer's complete findings and proposed
+fixes in `plan_markdown`), the current code, the PR requirements and the
+authoring guide. The state-specific supplemental template
+`plan/replan/general.prompt.txt` accompanies these inputs; the controller
+refuses to invoke replanning with missing or invalid required feedback.
+It must produce a
 new, fully specified `plan-fixup-N.md` with a decision matrix and stop
 conditions. Only a valid `READY` plan permits `CODE_FIXUP`, which calls the
 injected `CodingStep`. Every correction then goes through validation,

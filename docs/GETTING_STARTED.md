@@ -211,6 +211,7 @@ The current package creates:
 ```text
 grind.toml
 .codegrinder/prompts/plan/general.prompt.txt
+.codegrinder/prompts/plan/replan/general.prompt.txt
 .codegrinder/prompts/review/general.prompt.txt
 ```
 
@@ -232,7 +233,8 @@ path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
 
 Leave the other generated defaults in place, or customize the agent models,
 attempt limits, logging and authentication settings. Review the seeded
-`.codegrinder/prompts/plan/general.prompt.txt` and
+`.codegrinder/prompts/plan/general.prompt.txt`,
+`.codegrinder/prompts/plan/replan/general.prompt.txt` and
 `.codegrinder/prompts/review/general.prompt.txt` and adapt their supplemental
 instructions to this project. Each local copy takes precedence over its
 packaged counterpart, including in cumulative lookup mode.

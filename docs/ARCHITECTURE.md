@@ -291,7 +291,7 @@ Each agent invocation starts with the authoritative orchestrator-generated promp
 
 Invalid paths and files, unknown substitutions, oversized content, and malformed or unreadable templates stop execution; they do not trigger fallback. Size limits apply across the whole selected supplemental payload (1 MiB per file, 4 MiB aggregate). Each actual source is included in the attempt-specific prompt manifest. The read-only `grind explain` command inventories the supported directory/file structure and predicts selected, shadowed, missing and blocked candidates for every step/state using the same directory and basename selection rules without opening template bodies. Duplicate files identify their winning path.
 
-Supported substitutions include `{{STATE}}`, `{{STEP}}`, `{{PR_ID}}`, `{{PATH_ROADMAP}}`, and `{{PATH_AUTHORING_GUIDE}}`. Planning, replanning and review also support `{{PATH_GENERATED_PLAN}}`: the absolute destination for `plan.md`, `plan-fixup-N.md` or `review-plan-N.md`, respectively, under the workflow state artifacts. Review writes a proposed plan only for a validated CHANGES_REQUIRED verdict. Codex receives the destination **as information** and must return the plan through `plan_markdown`; the orchestrator validates and writes the file itself. The bundled `prompts/plan/general.prompt.txt` specifies our low-reasoning-agent planning conventions and benchmarking assumption; `prompts/review/general.prompt.txt` specifies the review and proposed corrective plan instructions.
+Supported substitutions include `{{STATE}}`, `{{STEP}}`, `{{PR_ID}}`, `{{PATH_ROADMAP}}`, and `{{PATH_AUTHORING_GUIDE}}`. Planning, replanning and review also support `{{PATH_GENERATED_PLAN}}`: the absolute destination for `plan.md`, `plan-fixup-N.md` or `review-plan-N.md`, respectively, under the workflow state artifacts. Review writes a proposed plan only for a validated CHANGES_REQUIRED verdict. Codex receives the destination **as information** and must return the plan through `plan_markdown`; the orchestrator validates and writes the file itself. The bundled `prompts/plan/general.prompt.txt` specifies initial planning conventions; `prompts/plan/replan/general.prompt.txt` supplies corrective planning instructions for REPLAN. Both retain the low-reasoning-agent design constraints and benchmarking assumption. `prompts/review/general.prompt.txt` specifies review and proposed corrective plan instructions.
 
 See [Configuration](CONFIGURATION.md#supplemental-prompt-templates) for examples and the variable table.
 
@@ -619,8 +619,12 @@ orchestrator validates the plan against the same minimum structural
 requirements as planning and pins it as `review-plan-N.md`, even if
 no correction budget remains. For an admitted correction it writes
 `feedback-N.json` with the summary and pinned plan reference, then
-supplies the review plan and all earlier feedback to the same PR's
-next planning invocation. Historical structured findings remain readable;
+supplies the complete review plan (including findings) as plan_markdown,
+its summary, the previous frozen plan and all earlier feedback to the
+same PR's next planning invocation. These are mandatory baseline prompt
+inputs, not optional supplemental template substitutions. Missing,
+unpinned, tampered or invalid required feedback stops before planning
+agent invocation. Historical structured findings remain readable;
 deterministic verification failures still use synthetic structured
 findings. The reviewer does not directly invoke coding: REPLAN must
 independently validate and produce an approved plan before CODE_FIXUP.
