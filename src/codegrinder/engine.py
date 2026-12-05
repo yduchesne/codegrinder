@@ -1250,9 +1250,9 @@ Leave changed files in this worktree for the orchestrator to validate and commit
             evidence = {"command": cmd}
             for role, path, tail_size in (("stderr", log, 1000), ("stdout", out, 1500)):
                 if path.exists() or path.is_symlink():
-                    data = read_snapshot(path, limit=MAX_CHECK_LOG_BYTES)
-                    sources.append(source_entry("check_" + role, path, data))
-                    evidence[role + "_tail"] = utf8(data)[-tail_size:]
+                    log_bytes = read_snapshot(path, limit=MAX_CHECK_LOG_BYTES)
+                    sources.append(source_entry("check_" + role, path, log_bytes))
+                    evidence[role + "_tail"] = utf8(log_bytes)[-tail_size:]
                 else:
                     evidence[role + "_tail"] = "MISSING"
             check_evidence.append(evidence)
