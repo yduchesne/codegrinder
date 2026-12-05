@@ -277,7 +277,9 @@ class TestCodexCoding(unittest.TestCase):
         p.stdout = Hung()
         p.stderr = Hung()
         async def hang():
-            await asyncio.Event().wait()
+            if not p.terminated:
+                await asyncio.Event().wait()
+            return p.returncode
         p.wait = hang
         with self.assertRaisesRegex(CodexCodingError, "CODEX_CODING_TIMEOUT"):
             self.invoke(p)
