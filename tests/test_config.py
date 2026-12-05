@@ -103,6 +103,35 @@ class TestConfig(unittest.TestCase):
                 with self.assertRaisesRegex(ConfigurationError, "CONFIG_INVALID"):
                     load_config(cwd=Path(d))
 
+    def test_per_step_max_attempts_defaults_and_overrides(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertEqual(
+                {"plan": 3, "code": 3, "review": 3},
+                load_config(cwd=root).attempt_limits,
+            )
+            (root / "grind.toml").write_text(
+                "[steps.plan]\nmax_attempts=5\n"
+                "[steps.code]\nmax_attempts=2\n"
+                "[steps.review]\nmax_attempts=7\n"
+            )
+            loaded = load_config(cwd=root)
+            self.assertEqual({"plan": 5, "code": 2, "review": 7}, loaded.attempt_limits)
+            self.assertEqual("gpt-6-sol", loaded.plan["model"])
+            self.assertNotIn("max_attempts", loaded.plan)
+            self.assertEqual("pi", loaded.code["adapter"])
+
+    def test_max_attempts_rejects_ambiguous_or_invalid_types(self):
+        for sample in ("0", "-1", "101", "true", '"3"', "1.5", "[]"):
+            with self.subTest(value=sample), tempfile.TemporaryDirectory() as d:
+                Path(d, "grind.toml").write_text(f"[steps.plan]\nmax_attempts={sample}\n")
+                with self.assertRaisesRegex(ConfigurationError, "max_attempts"):
+                    load_config(cwd=Path(d))
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "grind.toml").write_text("[steps.plan]\nmax-attempts=3\n")
+            with self.assertRaisesRegex(ConfigurationError, "unknown steps.plan"):
+                load_config(cwd=Path(d))
+
     def test_bad_toml_fails(self):
         with tempfile.TemporaryDirectory() as d:
             Path(d, "grind.toml").write_text('[steps.plan\n')
