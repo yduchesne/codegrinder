@@ -6,20 +6,16 @@ Configuration is loaded from ./grind.toml by default, or from an explicit
 from __future__ import annotations
 
 import hashlib
-import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .attempt_routing import (
-    AttemptRoutingError, defaults, make_adapter, parse_step,
+    AttemptRoutingError, make_adapter, parse_step,
 )
 from .interfaces import PlanningStep, CodingStep, ReviewStep
 from .run_logging import LoggingSettings
 
-MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
-CODEX_EFFORTS = {"low", "medium", "high", "xhigh"}
-PI_EFFORTS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 DEFAULT_MAX_ATTEMPTS = {"plan": 3, "code": 3, "review": 3}
 MAX_ATTEMPTS_BOUND = 100
 
