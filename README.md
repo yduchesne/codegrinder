@@ -370,7 +370,7 @@ The Codex adapter checks `codex login status` and sends a minimal, **read-only,
 ephemeral model request** using the exact model and reasoning effort configured
 for that phase. The Pi adapter checks `pi auth check` with the exact configured
 provider and model, then sends a minimal **no-tools, no-session JSONL** request
-using the configured model and thinking level. Both adapters verify actual model
+using the configured model and reasoning effort (passed to Pi as `--thinking`). Both adapters verify actual model
 responses; because Pi's CLI can resolve fuzzy model names, its preflight also
 compares the response's actual provider/model fields against the configured IDs
 and rejects substitutions. Listing models or inspecting local credentials alone
