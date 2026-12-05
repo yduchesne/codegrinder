@@ -86,8 +86,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ConfigurationError("FORCE_REQUIRES_PR: -f/--force requires --pr")
         configuration = load_config(supplied_configs[0] if supplied_configs else None)
         if args.command == "auth":
-            repo = _repo_root()
-            monitor = AuthenticationMonitor(repo, configuration.authentication)
+            auth_repo = _repo_root()
+            monitor = AuthenticationMonitor(auth_repo, configuration.authentication)
             identities = [configuration.plan, configuration.code, configuration.review]
             for route in configuration.attempt_routes.values():
                 identities.extend(rule["identity"] for rule in route["overrides"])
