@@ -10,7 +10,7 @@ from codegrinder import cli
 from codegrinder.engine import Controller, StopWorkflow
 
 
-SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v1.md"
+SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
 
 
 class TestCli(unittest.TestCase):
