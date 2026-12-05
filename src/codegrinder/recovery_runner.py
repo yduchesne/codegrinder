@@ -121,12 +121,17 @@ class RecoveryCoordinator:
             result = CodingResult(**data)
         except (TypeError, ValueError):
             self.block(pid, "RECOVERY_RESULT_INVALID")
-        code_agent = self.c.agents.get("code") or {}
+        code_agent = (
+            record.get("selected_adapter")
+            if self.c.routing_active else self.c.agents.get("code")
+        ) or {}
         phase = "code" if record["stage"] == "CODE" else "fixup"
         if (result.attempt_id != record["id"] or result.pr_id != pid or
                 result.phase != phase or result.status != "COMPLETED" or
                 result.exit_code != 0 or result.event_count < 1 or
-                result.model != code_agent.get("model")):
+                result.model != code_agent.get("model") or
+                (self.c.routing_active and
+                 result.adapter != code_agent.get("adapter"))):
             self.block(pid, "RECOVERY_RESULT_MISMATCH")
         try:
             verified_report(
@@ -363,6 +368,20 @@ class RecoveryCoordinator:
                 record = validate_attempt(record, pid)
             except RecoveryError as exc:
                 self.block(pid, str(exc))
+            if self.c.routing_active and record.get("attempt_budget") is not None:
+                budget = record["attempt_budget"]
+                selected = record.get("selected_adapter")
+                admissions = ent.get("step_attempt_admissions", [])
+                matched = [
+                    x for x in admissions if isinstance(x, dict)
+                    and x.get("attempt_id") == record["id"]
+                ] if isinstance(admissions, list) else []
+                if (not isinstance(budget, dict) or len(matched) != 1
+                        or not isinstance(selected, dict)
+                        or matched[0].get("selected_adapter") != selected
+                        or matched[0].get("number") != budget.get("number")
+                        or matched[0].get("from_attempt") != record.get("matched_from_attempt")):
+                    self.block(pid, "RECOVERY_ROUTING_EVIDENCE_MISMATCH")
             path = self.c._attempt_path(pid, record["id"])
             try:
                 if not path.is_file():
