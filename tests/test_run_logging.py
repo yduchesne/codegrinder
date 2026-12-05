@@ -14,7 +14,7 @@ from codegrinder.engine import Controller
 from codegrinder.interfaces import CodingResult, PreflightResult
 from codegrinder.run_logging import LoggingSettings, WorkflowEventLogger, safe_error_code
 
-SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v1.md"
+SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
 
 
 class TestLogging(unittest.TestCase):
