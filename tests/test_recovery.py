@@ -17,7 +17,7 @@ from codegrinder.coding_reports import persist_report, report_path
 from codegrinder.interfaces import CodingResult
 from codegrinder.recovery import process_identity, process_status, worktree_snapshot
 
-SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v1.md"
+SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
 BASELINE = {"head": "abc123", "dirty": False, "fingerprint": "before", "path_count": 0}
 EDITED = {"head": "abc123", "dirty": True, "fingerprint": "after", "path_count": 1}
 
