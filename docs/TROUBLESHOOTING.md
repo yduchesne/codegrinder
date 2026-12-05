@@ -67,7 +67,7 @@ package never authenticates them.
 | --- | --- | --- |
 | `HARNESS_NOT_INSTALLED` | `codex` or `pi` binary missing | `command -v codex` / `command -v pi`, then follow official install guides |
 | `AUTH_NOT_READY` | Agent's own auth probe reports unavailable credentials | For Codex run `codex login` and `codex login status`. For Pi, use interactive `pi` then `/login`, or configure the chosen provider's API key, as documented by Pi |
-| `MODEL_PROBE_FAILED` / `MODEL_PROBE_UNVERIFIED` | Authenticated CLI did not produce the exact expected model response | Verify provider/model exists and is authorized, check rate limits/network access, review configured model ID and thinking level; preflight is fail-closed |
+| `MODEL_PROBE_FAILED` / `MODEL_PROBE_UNVERIFIED` | Authenticated CLI did not produce the exact expected model response | Verify provider/model exists and is authorized, check rate limits/network access, review configured model ID and `reasoning_effort`; preflight is fail-closed |
 | `MODEL_SELECTION_MISMATCH` | Pi responded with a different provider/model than requested | Choose an **exact** available ID; Pi can resolve fuzzy names, but Codegrinder refuses substitutions |
 | `MODEL_PROBE_TIMEOUT` | Preflight agent probe timed out | Inspect connectivity/provider availability and system load; do not assume coding failed |
 | `HARNESS_EXECUTION_FAILED` | Agent subprocess could not execute | Check executable permissions, working environment, and OS diagnostics |
