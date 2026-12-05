@@ -351,7 +351,8 @@ class DefaultOrchestrator:
         self.state_file = self.state_dir / "state.json"
         if self.state_file.exists():
             self.state = load_json(self.state_file)
-            if not isinstance(self.state, dict) or not isinstance(self.state.get("prs"), dict):
+            if (not isinstance(self.state, dict) or not isinstance(self.state.get("prs"), dict)
+                    or any(not isinstance(entry, dict) for entry in self.state["prs"].values())):
                 raise StopWorkflow("WORKFLOW_STATE_INVALID")
             input_status = roadmap_input_status(self.state, self.hash, self.definition_hash)
             if input_status == "LEGACY_CHANGED":

@@ -36,8 +36,15 @@ def selected_pr(config: dict, state: dict, pr_id: str, *, check_dependencies: bo
     if is_completed(pr.get("status")) or is_completed(entry.get("stage")):
         raise SelectionOverrideError(f"PR_ALREADY_COMPLETED: {pr_id}")
     if check_dependencies:
+        by_id = {item["id"]: item for item in config["prs"]}
         for parent in pr["depends_on"]:
             evidence = state["prs"].get(parent, {})
+            dependency = by_id.get(parent)
+            if dependency is None:
+                raise SelectionOverrideError(f"PR_DEPENDENCIES_UNSATISFIED: {pr_id} depends on {parent}")
+            reason = roadmap_hold_reason(dependency, evidence)
+            if reason is not None:
+                raise SelectionOverrideError(reason)
             if not is_completed(evidence.get("stage")):
                 raise SelectionOverrideError(f"PR_DEPENDENCIES_UNSATISFIED: {pr_id} depends on {parent}")
             if not (evidence.get("merged_at") and evidence.get("merge_commit")):

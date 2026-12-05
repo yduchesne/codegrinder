@@ -542,15 +542,18 @@ and the reserved case-insensitive `-force-` suffix followed by eight or more
 digits. This protects the generated Git branches, worktrees and artifact paths.
 Dependency IDs must exactly reference earlier PRs.
 
-ATX headings allow zero to three leading spaces and spaces or tabs after
-the heading markers; four-space/tab-indented content is literal, not a
-structural heading. Fenced code blocks in Goal may use backticks or tildes
-and preserve their literal content. Standalone HTML comments are ignored.
-Heading-looking text in fences, comments, blockquotes or indented code does
-not define PRs or fields. Unclosed fences/comments, malformed headings,
-unsupported raw HTML blocks, alternate inline status annotations and
-invalid structural fields fail closed. List fields remain one bullet per
-item. Parsing errors identify the offending source line.
+Structural ATX headings must begin at column zero; spaces or tabs after
+the heading markers are allowed. One- to three-space-indented heading
+candidates are rejected as ambiguous rather than interpreted as nested or
+top-level headings. Four-space/tab-indented content is literal, not a
+structural heading. Top-level fenced code blocks in Goal may use backticks
+or tildes and preserve their literal content. Standalone HTML comments are
+ignored. Heading-looking text in fences, comments, blockquotes or indented
+code does not define PRs or fields. Unclosed fences/comments, malformed
+headings, nested list fences, unsupported raw HTML blocks, alternate
+inline status annotations in Goal and invalid structural fields fail
+closed. Single-line literal command/list text is preserved. List fields
+remain one bullet per item. Parsing errors identify the offending source line.
 
 Status is optional, can occur anywhere among the H3 fields, and must
 contain exactly one nonblank line (plain value or one dash bullet). No

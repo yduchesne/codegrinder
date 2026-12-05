@@ -26,7 +26,9 @@ _REQUIRED_SECTIONS = {"Goal", "Dependencies", "Acceptance", "Allowed Paths", "Ch
 _SECTIONS = _REQUIRED_SECTIONS | {"Status"}
 _PR_HEADER = re.compile(r"(?P<id>[^:\s]+):[ \t]+(?P<title>\S.*)")
 _META_LINE = re.compile(r"^(?P<key>[a-z][a-z-]*):\s*(?P<value>.*?)\s*$")
-_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
+_HEADING = re.compile(r"^(#{1,6})(?:[ \t]+(.*)|$)")
+_INDENTED_HEADING = re.compile(r"^ {1,3}#{1,6}(?:[ \t]+|$)")
+_NESTED_FENCE = re.compile(r"^ {0,3}(?:[-+*]|[0-9]+[.)])[ \t]+(?:\x60{3,}|~{3,})")
 _FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
 _COMMENT = re.compile(r"^ {0,3}<!--")
 _HTML_BLOCK = re.compile(r"^ {0,3}<(?:/?[A-Za-z][A-Za-z0-9-]*(?:[ \t/>]|$)|[!?])")
@@ -82,8 +84,21 @@ def _scan(text: str) -> list[_Line]:
         if raw.startswith(("    ", "\t")):
             lines.append(_Line(number, raw, literal=True))
             continue
-        if "<!--" in raw or "-->" in raw or _HTML_BLOCK.match(raw):
-            raise _invalid(number, "unsupported inline comment or raw HTML block; use a standalone comment or fenced Goal")
+        if _NESTED_FENCE.match(raw):
+            raise _invalid(number, "nested fenced blocks are unsupported; use a top-level fenced Goal block")
+        # Single-line embedded comment-like text remains literal (for example,
+        # a shell command containing HTML). An open multiline comment in a
+        # non-standalone line could hide structure and is never inferred.
+        remainder = raw
+        while "<!--" in remainder:
+            _, remainder = remainder.split("<!--", 1)
+            if "-->" not in remainder:
+                raise _invalid(number, "unsupported inline multiline comment; use a standalone comment or fenced Goal")
+            _, remainder = remainder.split("-->", 1)
+        if _HTML_BLOCK.match(raw):
+            raise _invalid(number, "unsupported raw HTML block; use a standalone comment or fenced Goal")
+        if _INDENTED_HEADING.match(raw):
+            raise _invalid(number, "indented structural heading is ambiguous; use a column-zero ATX heading")
         heading = _HEADING.fullmatch(raw)
         if heading:
             level, title = len(heading[1]), (heading[2] or "").strip()
@@ -92,8 +107,6 @@ def _scan(text: str) -> list[_Line]:
             lines.append(_Line(number, raw, (level, title)))
         elif raw.lstrip(" ").startswith("#"):
             raise _invalid(number, "malformed Markdown heading; use ATX headings with whitespace")
-        elif _STATUS_LOOKALIKE.match(raw):
-            raise _invalid(number, "status must use the '### Status' section")
         else:
             lines.append(_Line(number, raw))
     if fence is not None:
@@ -235,6 +248,8 @@ def parse_roadmap(text: str) -> dict:
                 if raw.text.strip():
                     raise _invalid(raw.number, f"text outside PR field in {pid}")
             else:
+                if active == "Goal" and not raw.literal and _STATUS_LOOKALIKE.match(raw.text):
+                    raise _invalid(raw.number, "status must use the '### Status' section")
                 fields[active].append(raw)
         if not _REQUIRED_SECTIONS.issubset(fields):
             raise _invalid(header.number, f"{pid} requires fields {sorted(_REQUIRED_SECTIONS - set(fields))}")

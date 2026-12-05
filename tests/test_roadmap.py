@@ -105,8 +105,8 @@ class TestMarkdownRoadmap(unittest.TestCase):
             "> ## QUOTED: not a PR\n    ## INDENTED: not a PR"
         )
         text = raw.replace("Implement the first complete, narrowly scoped deliverable.", goal)
-        text = text.replace("## PR-002:", "<!--\n## COMMENTED: not a PR\n### Status\nDONE\n-->\n  ##\tPR-002:")
-        text = text.replace("### Status\npending", "   ###\tStatus\npending")
+        text = text.replace("## PR-002:", "<!--\n## COMMENTED: not a PR\n### Status\nDONE\n-->\n##\tPR-002:")
+        text = text.replace("### Status\npending", "###\tStatus\npending")
         cfg = parse_roadmap(text)
         self.assertEqual(["PR-001", "PR-002"], [pr["id"] for pr in cfg["prs"]])
         self.assertEqual("PENDING", cfg["prs"][0]["status"])
@@ -119,16 +119,27 @@ class TestMarkdownRoadmap(unittest.TestCase):
         raw = SAMPLE.read_text(encoding="utf-8")
         for extra in ("\n\x60\x60\x60markdown\n## PHANTOM: not a PR\n", "\n<!--\n## PHANTOM: not a PR\n",
                       "\n<div>\n", "\nText <!--\n", "\n# Another title\n",
-                      "\nStatus: blocked\n", "\n**Status:** blocked\n"):
+                      "\nStatus: blocked\n", "\n**Status:** blocked\n", "\n  ## AMBIGUOUS: heading\n",
+                      "\n- \x60\x60\x60\n  ## NESTED: heading\n"):
             with self.subTest(extra=extra), self.assertRaisesRegex(RoadmapFormatError, "line [0-9]+:"):
                 parse_roadmap(raw.replace("### Dependencies", extra + "### Dependencies", 1))
+
+    def test_list_values_are_not_interpreted_as_status_or_html_structure(self):
+        raw = SAMPLE.read_text(encoding="utf-8")
+        raw = raw.replace("- REPLACE_WITH_REAL_TEST_COMMAND", "- echo '<!-- marker -->'", 1)
+        raw = raw.replace("- The first deliverable has independently verifiable acceptance evidence.",
+                          "- Status: exposed to the caller.")
+        config = parse_roadmap(raw)
+        self.assertEqual(["echo '<!-- marker -->'"], config["prs"][0]["checks"])
+        self.assertEqual(["Status: exposed to the caller."], config["prs"][0]["acceptance"])
+        self.assertEqual("PENDING", config["prs"][0]["status"])
 
     def test_definition_digest_excludes_status_and_normalized_formatting_only(self):
         raw = SAMPLE.read_text(encoding="utf-8")
         baseline = roadmap_definition_sha256(parse_roadmap(raw))
         for text in (raw.replace("pending", "blocked", 1),
                      raw.replace("### Status\npending\n\n", "", 1),
-                     raw.replace("### Status\npending", " ###\tStatus\n- COMPLETED"),
+                     raw.replace("### Status\npending", "###\tStatus\n- COMPLETED"),
                      "\ufeff" + raw.replace("\n", "\r\n"),
                      raw.replace("## PR-002:", "<!-- ignored -->\n\n## PR-002:")):
             with self.subTest(text=text[:80]):

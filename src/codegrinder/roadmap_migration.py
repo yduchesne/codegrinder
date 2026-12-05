@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from .roadmap import parse_roadmap
+from .roadmap import _scan, parse_roadmap
 
 
 MAPPING = {
@@ -17,13 +17,22 @@ MAPPING = {
 
 
 def migrate(text: str) -> tuple[str, int]:
-    if not re.search(r"(?m)^Version: 1\s*$", text):
+    metadata_lines: dict[int, str] = {}
+    for line in _scan(text):
+        if line.heading is not None and line.heading[0] == 2:
+            break
+        if not line.literal and line.heading is None:
+            metadata_lines[line.number] = line.text
+    if not any(re.fullmatch(r"Version: 1[ \t]*", line) for line in metadata_lines.values()):
         raise ValueError("ROADMAP_MIGRATION_REQUIRES_V1: expected exact 'Version: 1' metadata")
     lines = text.splitlines(keepends=True)
     seen: dict[str, int] = {}
     previous_fixups: int | None = None
     output: list[str] = []
-    for line in lines:
+    for number, line in enumerate(lines, 1):
+        if number not in metadata_lines:
+            output.append(line)
+            continue
         match = re.fullmatch(r"([A-Za-z][A-Za-z-]*):(.*?)(\r?\n)?", line)
         if not match:
             output.append(line)

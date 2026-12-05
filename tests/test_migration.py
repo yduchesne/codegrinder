@@ -27,6 +27,17 @@ class TestRoadmapV2Migration(unittest.TestCase):
         self.assertEqual(["PR-001", "PR-002"], [pr["id"] for pr in result["prs"]])
         self.assertIn("Max-Fixups:", original)
 
+    def test_migration_does_not_rewrite_literal_metadata_in_goal_or_comments(self):
+        original = (ROOT / "examples" / "roadmap.v1.md").read_text(encoding="utf-8")
+        goal = "\x60\x60\x60text\nVersion: 1\nMax-Fixups: 99\n## FAKE: example\n\x60\x60\x60"
+        original = original.replace("### Dependencies", goal + "\n\n### Dependencies", 1)
+        original = original.replace("Version: 1\n", "<!--\nVersion: 1\n-->\nVersion: 1\n", 1)
+        converted, limit = migrate(original)
+        self.assertEqual(2, limit)
+        self.assertIn(goal, converted)
+        self.assertIn("<!--\nVersion: 1\n-->", converted)
+        self.assertEqual(["PR-001", "PR-002"], [pr["id"] for pr in parse_roadmap(converted)["prs"]])
+
     def test_non_v1_and_ambiguous_migration_inputs_fail_closed(self):
         original = (ROOT / "examples" / "roadmap.v1.md").read_text(encoding="utf-8")
         for changed, reason in (

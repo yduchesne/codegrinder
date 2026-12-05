@@ -126,6 +126,8 @@ def _last_checkpoint(prs: list[dict], entries: dict) -> tuple[str, str, str, str
 
 def _effective_status(pr: dict, entry: dict) -> str:
     stage = entry.get("stage")
+    if stage is not None and not isinstance(stage, str):
+        return "RECONCILIATION_REQUIRED"
     reason = roadmap_hold_reason(pr, entry)
     if reason:
         if reason.startswith("ROADMAP_PR_HELD:"):
