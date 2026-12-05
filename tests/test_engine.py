@@ -9,7 +9,7 @@ from codegrinder.engine import (StopWorkflow, validate_roadmap, validate_plan, v
 
 def sample():
     return {
-        "version": 2, "base_branch": "main", "merge_mode": "manual", "required_checks": ["tests"],
+        "version": 2, "revision": "v2", "base_branch": "main", "merge_mode": "manual", "required_checks": ["tests"],
         "command_timeout_seconds": 900,
         "prs": [{"id": "p1", "title": "First", "goal": "Build first piece", "depends_on": [],
                  "acceptance": ["Pass fixture"], "allowed_paths": ["src/**"], "checks": ["true"]},
