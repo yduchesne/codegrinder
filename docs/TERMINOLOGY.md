@@ -129,6 +129,25 @@ exhaustion, malformed result). A **pending outcome** can mean an
 otherwise successful check found the PR still awaiting merge; it does
 not imply failure or completion.
 
+## Agent configuration terms
+
+**Reasoning effort** (`reasoning_effort`): Codegrinder's shared,
+vendor-neutral configuration key for how much reasoning an agent is
+requested to perform. It appears in each `[steps.plan]`,
+`[steps.code]`, and `[steps.review]` TOML table, in normalized
+adapter identity records, and in `grind explain`. This is a
+configuration request, not a guarantee about the reasoning a model
+will perform.
+
+The adapter translates the requested effort to its native harness
+option: Codex uses `model_reasoning_effort`, while Pi uses its
+`--thinking` CLI flag. **`thinking` is Pi's native CLI terminology,
+not a valid Codegrinder TOML key.** The available values are
+adapter-specific: Codex accepts `low`, `medium`, `high`,
+`xhigh`; Pi additionally supports `off`, `minimal`, and
+`max`. Codegrinder rejects unsupported values instead of silently
+mapping them.
+
 ## Durability, recovery, and operator control
 
 **Checkpoint**: the durable workflow index in `state.json` containing
