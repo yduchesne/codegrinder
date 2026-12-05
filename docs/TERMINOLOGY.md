@@ -58,6 +58,7 @@ functional verdict and does not prove a remote operation completed.
 | `WAIT_MERGE` | Check required CI and wait for evidence of a GitHub merge |
 | `DONE` | Terminal stage after verified completion/merge |
 | `STOPPED` | Terminal stage requiring an operator/policy decision before further processing |
+| `BLOCKED` | Terminal stage reached when an agent-step `max_attempts` budget is exhausted; no further automatic Correction Cycle is authorized |
 | `FIXUP` | **Legacy-only** stage, rejected on resume; not a supported new-workflow path |
 
 **Transition**: the orchestrator's recorded movement from one stage to
@@ -77,11 +78,20 @@ recorded. A planning agent can instead return `BLOCKED`, which is a
 valid functional outcome and stops the workflow rather than triggering
 coding.
 
-**Fixup budget** (or **maximum correction cycles**): the configured
-`Max-Fixups` limit on correction rounds for an individual PR. The
-per-PR `fixups` counter and `feedback-N.json` /
-`plan-fixup-N.md` artifacts track those rounds. It is **not** a limit
-on the total number of CLI invocations or all Step Attempts.
+**Attempt budget** (`max_attempts`): the configured maximum number
+of invocations of a logical agent step (**plan**, **code**, or **review**)
+within one PR Cycle, including both initial and corrective work.
+The per-PR `step_attempt_counts` and `step_attempt_admissions` records
+persist admissions, even across interrupted runs. A consumed attempt is not
+refunded merely because its result is negative or the process is interrupted.
+A budget exhaustion transitions the PR to `BLOCKED`, not `STOPPED`.
+
+**Correction counter** (`fixups`): the per-PR integer counting allocated
+Correction Cycles. It governs versioned `feedback-N.json` and
+`plan-fixup-N.md` artifact names but is no longer a configurable
+limit; the former roadmap `Max-Fixups` field was removed in format v2.
+For planning, a budget of three generally permits one initial `PLAN`
+plus two `REPLAN` invocations.
 
 ## Results, statuses, and dispositions
 
