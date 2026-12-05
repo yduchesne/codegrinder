@@ -10,16 +10,17 @@ jobs:
   quality:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false # tests never need the checkout token
           fetch-depth: 0 # Gitleaks must scan the entire reachable Git history
       - name: Install uv with Python 3.14
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         with:
           python-version: '3.14'
-          enable-cache: true
+          enable-cache: false # do not restore or poison shared caches from PR code
       - name: Install Go for Gitleaks
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.24.11'
       - name: Install project and development dependencies
@@ -70,14 +71,14 @@ jobs:
       - name: Validate generated CycloneDX SBOM
         run: uv run --no-sync python scripts/sbom.py validate --input .artifacts/sbom/codegrinder.cdx.json
       - name: Upload generated uv.lock for dependency review
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: codegrinder-uv-lockfile
           path: uv.lock
           if-no-files-found: error
           retention-days: 30
       - name: Upload validated SBOM
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: codegrinder-cyclonedx-sbom
           path: .artifacts/sbom/codegrinder.cdx.json
