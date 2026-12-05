@@ -26,7 +26,7 @@ flowchart TD
   Recovery --> Engine
 ```
 
-The CLI assembles the components; it is **not** the workflow engine. The engine depends on interfaces (Python protocols), not hardcoded agent implementations. The two Codex instances may have different configured models/reasoning levels. The coding adapter is the only agent step authorized to modify the dedicated worktree. Git and GitHub evidence—not a model's declaration—decide whether a change was published or merged.
+The CLI assembles the components; it is **not** the workflow engine. The engine depends on interfaces (Python protocols), not hardcoded agent implementations. The two Codex instances may have different configured models/reasoning levels. All three steps use the vendor-neutral `reasoning_effort` TOML key and normalized adapter identity; Codex translates it into `model_reasoning_effort` while Pi translates it to its native `--thinking` flag. The available levels remain harness-specific. The coding adapter is the only agent step authorized to modify the dedicated worktree. Git and GitHub evidence—not a model's declaration—decide whether a change was published or merged.
 
 ## Main interfaces and default implementations
 
