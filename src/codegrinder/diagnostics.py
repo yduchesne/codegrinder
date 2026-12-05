@@ -12,6 +12,7 @@ import shutil
 from pathlib import Path
 
 from .config import GrindConfig
+from .authentication import AuthReport, format_report
 from .engine import StopWorkflow, validate_roadmap
 from .roadmap import RoadmapFormatError, parse_roadmap
 from .selection import PRSelectionError, SequentialPRSelector, is_completed
@@ -218,6 +219,29 @@ def explain(
     ])
     state, state_status = _read_state(state_dir)
     lines.append(f"  State file status: {state_status}")
+    lines.extend([
+        "", "Authentication (saved evidence only; use grind auth check for a live probe)",
+        f"  Interval: {config.authentication.check_interval_seconds}s",
+        f"  Timeout: {config.authentication.check_timeout_seconds}s",
+    ])
+    if state is not None:
+        checks = state.get("authentication_checks", {})
+        if isinstance(checks, dict):
+            for item in checks.values():
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    lines.append("  " + format_report(AuthReport(**item)))
+                except (TypeError, ValueError, AttributeError):
+                    lines.append("  INVALID saved authentication report")
+        if not checks:
+            lines.append("  Last checks: N/A")
+        suspension = state.get("authentication_suspension")
+        if isinstance(suspension, dict):
+            lines.append(f"  Suspension: {suspension.get('target')} {suspension.get('code')} "
+                         f"(PR={suspension.get('pr_id') or 'N/A'}, stage={suspension.get('stage')})")
+    else:
+        lines.append("  Last checks: N/A")
     if state is not None:
         overrides = state.get("override_events")
         if isinstance(overrides, list) and overrides:

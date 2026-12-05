@@ -16,6 +16,7 @@ from ..coding_reports import CodingReportError, persist_report, report_path
 from ..interfaces import (
     AgentExecutionError, CodingProgress, CodingResult, CodingTask, PreflightResult, PreflightTask,
 )
+from ..authentication import AuthTarget, runtime_failure, wait_with_health
 from .codex import CodexAdapter
 from .pi import _private_binary, _terminate_process
 
@@ -144,6 +145,11 @@ class CodexCodingAdapter:
                     session_id = thread_id[:128]
                 progress("thread_started", progress_file)
             elif kind in {"turn.failed", "error"}:
+                error = event.get("error")
+                detail = error.get("message") if isinstance(error, dict) else event.get("message")
+                failure = runtime_failure(AuthTarget("codex"), detail)
+                if failure is not None:
+                    raise failure
                 raise CodexCodingError("CODEX_CODING_TURN_FAILED")
             elif kind == "turn.completed":
                 if terminal or not thread_started or not message:
@@ -232,9 +238,10 @@ class CodexCodingAdapter:
             ):
                 progress("started", progress_file)
                 await asyncio.wait_for(
-                    asyncio.gather(
-                        send_prompt(), drain_stdout(out, progress_file),
-                        drain_stderr(err), process.wait(),
+                    wait_with_health(
+                        asyncio.gather(send_prompt(), drain_stdout(out, progress_file),
+                                       drain_stderr(err), process.wait()),
+                        task.on_health_check, task.health_interval_seconds,
                     ),
                     timeout=task.timeout_seconds,
                 )
@@ -246,6 +253,9 @@ class CodexCodingAdapter:
             raise
 
         if process.returncode != 0:
+            failure = runtime_failure(AuthTarget("codex"), stderr_path.read_text(encoding="utf-8", errors="replace"))
+            if failure is not None:
+                raise failure
             raise CodexCodingError(f"CODEX_CODING_FAILED({process.returncode})")
         if not thread_started or not terminal or not message:
             raise CodexCodingError("CODEX_CODING_INCOMPLETE")

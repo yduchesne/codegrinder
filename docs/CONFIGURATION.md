@@ -724,3 +724,59 @@ Unknown top-level keys or nested configuration keys, unsupported adapters, inval
 The roadmap itself specifies PR dependencies, allowed paths, validation commands, required checks, and merge rules; per-agent attempt budgets are configured in TOML, not the roadmap; these are **workflow specifications**, not `grind.toml` keys. Refer to [the versioned roadmap example](../examples/roadmap.v2.md). Configuration, roadmap, and guide integrity are pinned when a run starts; editing them mid-workflow can require explicit reconciliation instead of seamless resume.
 
 For a conceptual overview of the state machine and injected interfaces, read [Architecture](ARCHITECTURE.md).
+
+## Authentication monitoring
+
+```toml
+[authentication]
+check_interval_seconds = 300
+check_timeout_seconds = 20
+check_before_each_step = true
+```
+
+All three values are optional. The interval accepts integers 1–86400
+seconds; the timeout accepts integers 1–120 seconds; the boundary flag must
+be a Boolean. Startup and publish/merge checks remain mandatory in the
+`grind run` CLI. The interval applies to subsequent checks; a waiting
+stage is checked on its next poll. The CLI injects an
+`AuthenticationMonitor` into the orchestrator; direct library callers
+can inject one explicitly. Attempt routing checks fixed identities plus
+the adapter selected for the current stage; unused override models do not
+block startup. `grind auth check` explicitly checks all configured
+default/override identities in the target checkout, with no workflow-state
+writes. It accepts `--conf` but does not require a roadmap or guide.
+
+The monitor uses `gh auth status --active --hostname HOST --json hosts`,
+`codex login status`, and
+`pi auth check --provider PROVIDER --model MODEL --json`.
+HOST is derived from Git's origin URL, not hardcoded. Older GitHub CLIs
+without JSON status fall back to text status at safe boundaries. No
+credential values, raw CLI output, credential-store files or bearer-token
+printing commands are used in diagnostic output. Pi requires a build
+supporting its credential check. During in-flight agent/check execution,
+GH and Pi probes use `--no-refresh` to avoid racing token refreshes; an
+unsupported non-refreshing probe or a refreshable expired access token
+is deferred until the next safe boundary. A refreshing boundary probe
+is never satisfied by deferred evidence. The live diagnostic command
+does not refresh credentials and returns 2 for failed or deferred checks.
+
+GitHub's optional `tokenExpiresAt` and `refreshTokenExpiresAt` fields
+are retained as separate UTC timestamps when exposed; diagnostics
+calculate remaining seconds. Codex and Pi currently report UNKNOWN
+expiry. Credential presence in Codex/Pi is LOCAL evidence and does not
+prove a remote model accepts a key; actual inference preflight and
+explicit runtime authentication failures provide stronger evidence.
+OAuth access-token expiry is not necessarily session expiry. Codegrinder
+does not read credential files or print tokens to discover expiry.
+The monitor cannot prove the remaining interactive-login lifetime
+or prevent revocation of currently valid credentials.
+
+A failed mandatory health check stops the invocation with a sanitized
+AUTHENTICATION_* or AUTHORIZATION_DENIED error and preserves the stage.
+The saved authentication suspension is separate from terminal STOPPED
+or BLOCKED state. If a worker was running, the attempt journal remains
+RUNNING for normal crash reconciliation; reauthentication does not
+authorize repeating ambiguous external effects. After correcting the
+credentials, run `grind run` again. Partial coding changes may require
+the existing bounded recovery/replanning procedure. Configuration
+changes remain subject to the existing TOML pinning rules.

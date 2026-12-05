@@ -434,3 +434,19 @@ uv run --no-sync python scripts/sbom.py validate --input .artifacts/sbom/codegri
 ```
 
 See [docs/SECURITY_AND_SBOM.md](docs/SECURITY_AND_SBOM.md) for the full policy.
+
+## Authentication health and expiration diagnostics
+
+The CLI monitors the GitHub host of `origin` and the configured, currently
+applicable agent identities. It checks authentication before execution,
+at agent boundaries, periodically during long-running agent invocations
+and deterministic verification, while waiting for merge, and before
+publication/automatic merging. Periodic checks do not perform model
+inference. Existing model preflight remains authoritative for model
+availability.
+
+Run `grind auth check` for a live, non-refreshing diagnostic, including
+configured attempt overrides. `grind explain` remains offline and reports
+saved authentication checks and suspension information. An unavailable
+expiry is displayed as UNKNOWN, never as an unlimited session lifetime.
+See [authentication monitoring](docs/CONFIGURATION.md#authentication-monitoring).

@@ -15,6 +15,7 @@ from .attempt_routing import (
 )
 from .interfaces import PlanningStep, CodingStep, ReviewStep
 from .run_logging import LoggingSettings
+from .authentication import AuthenticationSettings
 
 DEFAULT_MAX_ATTEMPTS = {"plan": 3, "code": 3, "review": 3}
 MAX_ATTEMPTS_BOUND = 100
@@ -42,6 +43,7 @@ class GrindConfig:
     logging: LoggingSettings
     attempt_limits: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MAX_ATTEMPTS))
     attempt_routes: dict[str, dict] = field(default_factory=dict)
+    authentication: AuthenticationSettings = field(default_factory=AuthenticationSettings)
 
     def adapters(self) -> tuple[PlanningStep, CodingStep, ReviewStep]:
         """Construct phase adapters; the orchestration engine remains vendor-neutral."""
@@ -82,7 +84,7 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
             raise ConfigurationError(f"CONFIG_INVALID: cannot parse TOML {source}: {exc}") from exc
         source_path = source
-    allowed_top_level = {"steps", "plan", "logging"}
+    allowed_top_level = {"steps", "plan", "logging", "authentication"}
     if set(data) - allowed_top_level:
         raise ConfigurationError(f"CONFIG_INVALID: unknown top-level keys: {sorted(set(data) - allowed_top_level)}")
     plan_files = data.get("plan", {})
@@ -134,6 +136,15 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         )
     except ValueError as exc:
         raise ConfigurationError(f"CONFIG_INVALID: {exc}") from exc
+    auth_data = data.get("authentication", {})
+    if not isinstance(auth_data, dict) or set(auth_data) - {
+        "check_interval_seconds", "check_timeout_seconds", "check_before_each_step",
+    }:
+        raise ConfigurationError("CONFIG_INVALID: invalid authentication table or unknown keys")
+    try:
+        authentication = AuthenticationSettings(**auth_data)
+    except ValueError as exc:
+        raise ConfigurationError(f"CONFIG_INVALID: {exc}") from exc
     steps = data.get("steps", {})
     if not isinstance(steps, dict):
         raise ConfigurationError("CONFIG_INVALID: steps must be a TOML table")
@@ -172,5 +183,5 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         plan=resolved["plan"], code=resolved["code"], review=resolved["review"],
         roadmap_path=roadmap_path, guide_path=guide_path,
         logging=logging_settings, attempt_limits=attempt_limits,
-        attempt_routes=attempt_routes,
+        attempt_routes=attempt_routes, authentication=authentication,
     )

@@ -8,6 +8,7 @@ import subprocess
 from dataclasses import dataclass
 
 from ..interfaces import AgentExecutionError, PreflightResult, PreflightTask, StructuredTask
+from ..authentication import AuthTarget, auth_code, communicate_with_health, runtime_failure
 
 
 class CodexAdapterError(AgentExecutionError):
@@ -48,7 +49,7 @@ class CodexAdapter:
                 timeout=min(20, timeout), check=False,
             )
             if auth.returncode:
-                return PreflightResult.failed("AUTH_NOT_READY")
+                return PreflightResult.failed(auth_code(auth.stdout + "\n" + auth.stderr) or "AUTH_NOT_READY")
             probe = subprocess.run(
                 [
                     self.executable, "exec", "--ephemeral",
@@ -68,7 +69,7 @@ class CodexAdapter:
         except OSError:
             return PreflightResult.failed("HARNESS_EXECUTION_FAILED")
         if probe.returncode:
-            return PreflightResult.failed("MODEL_PROBE_FAILED")
+            return PreflightResult.failed(auth_code(probe.stderr) or "MODEL_PROBE_FAILED")
         if "CODEGRINDER_PREFLIGHT_OK" not in probe.stdout:
             return PreflightResult.failed("MODEL_PROBE_UNVERIFIED")
         return PreflightResult.passed()
@@ -84,7 +85,7 @@ class CodexAdapter:
             "--sandbox", "read-only", "--output-schema", str(task.schema),
             "-o", str(output), "-",
         ]
-        if task.on_process_started is None:
+        if task.on_process_started is None and task.on_health_check is None:
             completed = subprocess.run(
                 args, cwd=task.worktree, input=task.prompt,
                 capture_output=True, text=True,
@@ -99,9 +100,11 @@ class CodexAdapter:
                 text=True, start_new_session=True,
             )
             try:
-                task.on_process_started(process.pid)
-                stdout, stderr = process.communicate(
-                    input=task.prompt, timeout=task.timeout_seconds,
+                if task.on_process_started is not None:
+                    task.on_process_started(process.pid)
+                stdout, stderr = communicate_with_health(
+                    process, prompt=task.prompt, timeout=task.timeout_seconds,
+                    callback=task.on_health_check, interval=task.health_interval_seconds,
                 )
             except BaseException:
                 # CLI workers execute inside a dedicated process session.
@@ -125,6 +128,9 @@ class CodexAdapter:
         (task.artifacts / (task.phase + ".stdout")).write_text(completed.stdout, encoding="utf-8")
         (task.artifacts / (task.phase + ".stderr")).write_text(completed.stderr, encoding="utf-8")
         if completed.returncode:
+            failure = runtime_failure(AuthTarget("codex"), completed.stderr)
+            if failure is not None:
+                raise failure
             raise CodexAdapterError(f"CODEX_FAILED({completed.returncode}): {completed.stderr[-650:]}")
         if not output.is_file():
             raise CodexAdapterError(f"CODEX_MISSING_OUTPUT: {task.phase}")

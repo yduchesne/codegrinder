@@ -79,6 +79,8 @@ class StructuredTask:
     timeout_seconds: int
     attempt_id: str = ""
     on_process_started: ProcessCallback | None = None
+    on_health_check: Callable[[], None] | None = None
+    health_interval_seconds: int = 300
 
 
 @dataclass(frozen=True)
@@ -133,6 +135,8 @@ class CodingTask:
     on_progress: ProgressCallback | None = None
     attempt_id: str = ""
     on_process_started: ProcessCallback | None = None
+    on_health_check: Callable[[], None] | None = None
+    health_interval_seconds: int = 300
 
 
 @runtime_checkable

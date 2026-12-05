@@ -16,6 +16,7 @@ from ..interfaces import (
     AgentExecutionError, CodingProgress, CodingResult, CodingTask, PreflightTask, PreflightResult,
 )
 from ..coding_reports import CodingReportError, extract_final_report, persist_report, report_path
+from ..authentication import AuthTarget, auth_code, pi_event_auth_code, runtime_failure, wait_with_health
 
 
 class PiAdapterError(AgentExecutionError):
@@ -90,7 +91,7 @@ class PiAdapter:
             # Status codes: 0 ready; 1 not ready; 2 invalid.
             # Output is deliberately not logged (it may contain sensitive data).
             if auth.returncode:
-                return PreflightResult.failed("AUTH_NOT_READY")
+                return PreflightResult.failed(auth_code(auth.stderr) or "AUTH_NOT_READY")
             probe = subprocess.run(
                 [
                     self.executable, "--mode", "json", "--no-session", "--no-tools",
@@ -108,6 +109,9 @@ class PiAdapter:
             return PreflightResult.failed("MODEL_PROBE_TIMEOUT")
         except OSError:
             return PreflightResult.failed("HARNESS_EXECUTION_FAILED")
+        failure_code = auth_code(probe.stderr) or pi_event_auth_code(probe.stdout)
+        if failure_code:
+            return PreflightResult.failed(failure_code)
         if probe.returncode:
             return PreflightResult.failed("MODEL_PROBE_FAILED")
         try:
@@ -297,8 +301,9 @@ class PiAdapter:
             ):
                 record("started", progress)
                 await asyncio.wait_for(
-                    asyncio.gather(
-                        drain_stdout(out, progress), drain_stderr(err), process.wait()
+                    wait_with_health(
+                        asyncio.gather(drain_stdout(out, progress), drain_stderr(err), process.wait()),
+                        task.on_health_check, task.health_interval_seconds,
                     ),
                     timeout=task.timeout_seconds,
                 )
@@ -309,7 +314,15 @@ class PiAdapter:
             await _terminate_process(process)
             raise
 
+        if assistant is not None and assistant.get("stopReason") == "error":
+            failure = runtime_failure(AuthTarget("pi", self.provider, self.model), assistant.get("errorMessage"))
+            if failure is not None:
+                raise failure
         if process.returncode != 0:
+            failure = runtime_failure(AuthTarget("pi", self.provider, self.model),
+                                      stderr_path.read_text(encoding="utf-8", errors="replace"))
+            if failure is not None:
+                raise failure
             raise PiAdapterError(f"PI_FAILED({process.returncode})")
         if not settled or assistant is None or assistant.get("stopReason") != "stop":
             raise PiAdapterError("PI_INCOMPLETE: missing successful settled assistant")

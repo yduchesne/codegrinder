@@ -612,3 +612,34 @@ and `recovery_runner.py` (restart reconciliation).
 The orchestrator logs INFO-level start/finish events around each step, with state, disposition, and duration, plus stop/error events. Console and rotating file outputs are independently configurable and may both be enabled. Persistent file logs default to the state directory's `logs/_run/` and `logs/<PR-ID>/`; raw agent stdout/stderr are separate restricted diagnostics. See [Configuration](CONFIGURATION.md) for log settings.
 
 For further reading: `src/codegrinder/cli.py` (entry point and state path), `config.py` (loader/factory), `interfaces.py` (contracts), `engine.py` (state machine), `selection.py` (PR ordering), `recovery.py` and `recovery_runner.py` (recovery), `diagnostics.py` (`explain`), `run_logging.py` (logging), and `adapters/` (agent harnesses).
+
+## Authentication health and suspension
+
+Authentication checks are orchestrator-owned operational gates, not
+Planning/Coding/Review steps. The CLI injects an authentication monitor
+with per-identity and per-refresh-mode check scheduling. At each eligible
+boundary, fixed agent identities and the selected attempt's adapter are
+checked before attempt admission. During execution the adapter's
+health callback performs non-refreshing checks on the same owner thread;
+the existing child-process cleanup paths terminate interrupted agents.
+Long deterministic checks use the same monitored communicate loop.
+Model preflight and functional verdicts remain separate from these checks.
+
+An authentication-specific runtime or monitor failure is represented
+by a sanitized report, persisted in state.json under
+`authentication_checks` and `authentication_suspension`. A stage not
+started remains unstarted; a RUNNING attempt retains its original
+identity, baseline, process and admission evidence, with an additional
+`authentication_interruption` record. No successful step result or
+negative code-quality finding is fabricated. No extra attempt slot is
+charged for a health check. A new invocation rechecks authentication
+and passes the unchanged attempt through normal recovery before any
+further agent execution. In particular, an exited coding process with
+no validated result and unchanged worktree remains ambiguous, while
+in-scope partial edits require the existing continuation planning
+procedure. Successful reauthentication is not itself recovery evidence.
+
+The monitor never requests credentials or logs raw authentication
+stdout/stderr. Expiry metadata is optional and independently represents
+access and refresh tokens. No unsupported expiry is guessed. See
+[Configuration](CONFIGURATION.md#authentication-monitoring).

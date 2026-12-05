@@ -20,6 +20,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 from .roadmap import parse_roadmap
 from .run_logging import WorkflowEventLogger, safe_error_code
@@ -46,6 +47,11 @@ from .recovery_runner import RecoveryCoordinator
 from .prompt_templates import augment_prompt
 from .coding_reports import verified_report
 from .step_results import StepResult, StepExecutionError, classify_check_failure, execution_error
+from .authentication import (
+    AuthTarget, AuthenticationFailure, AuthenticationMonitor, GITHUB, ERROR_CODES,
+    communicate_with_health, report_for, runtime_failure, target_for, targets_for,
+    terminate_monitored_process,
+)
 from .config import DEFAULT_MAX_ATTEMPTS
 from .attempt_routing import AttemptRoutingError, make_adapter, select as select_attempt_route
 
@@ -145,9 +151,26 @@ def validate_roadmap(config: dict):
 
 
 def run(command: list[str], cwd: Path, *, timeout: int = 1800, stdin: str | None = None,
-        output_base: Path | None = None, check: bool = True):
-    result = subprocess.run(command, cwd=str(cwd), input=stdin, text=True,
-                            capture_output=True, timeout=timeout, check=False)
+        output_base: Path | None = None, check: bool = True,
+        on_health_check: Callable[[], None] | None = None, health_interval_seconds: int = 300):
+    if on_health_check is None:
+        result = subprocess.run(command, cwd=str(cwd), input=stdin, text=True,
+                                capture_output=True, timeout=timeout, check=False)
+    else:
+        process = subprocess.Popen(command, cwd=str(cwd), text=True, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            stdout, stderr = communicate_with_health(
+                process, prompt=stdin, timeout=timeout, callback=on_health_check, interval=health_interval_seconds,
+            )
+        except BaseException:
+            terminate_monitored_process(process)
+            raise
+        result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    if result.returncode and command[0] == "gh":
+        failure = runtime_failure(GITHUB, result.stderr)
+        if failure is not None:
+            raise failure
     if output_base:
         output_base.parent.mkdir(parents=True, exist_ok=True)
         output_base.with_suffix('.stdout').write_text(result.stdout, encoding='utf-8')
@@ -258,11 +281,13 @@ class DefaultOrchestrator:
                  *, planner: PlanningStep | None = None,
                  coder: CodingStep | None = None,
                  reviewer: ReviewStep | None = None,
-                 selector: PRSelector | None = None):
+                 selector: PRSelector | None = None,
+                 authentication: AuthenticationMonitor | None = None):
         repo, roadmap, state_dir, guide = (
             context.repo, context.roadmap, context.state_dir, context.guide
         )
         self.context = context
+        self.authentication = authentication
         self.attempt_limits = dict(context.attempt_limits or DEFAULT_MAX_ATTEMPTS)
         if set(self.attempt_limits) != {"plan", "code", "review"} or any(
             type(v) is not int or not 1 <= v <= 100 for v in self.attempt_limits.values()
@@ -382,6 +407,80 @@ class DefaultOrchestrator:
             raise StopWorkflow("ATTEMPT_ROUTING_INVALID") from exc
         return adapter, selected, threshold
 
+
+    def _auth_targets(self, adapter=None) -> tuple[AuthTarget, ...]:
+        identities = [
+            identity for step, identity in self.agents.items()
+            if not self.routing_active or not self.attempt_routes
+            or not self.attempt_routes[step]["overrides"]
+        ]
+        if adapter is not None:
+            identities.append(adapter.identity())
+        return targets_for(identities)
+
+    def _check_authentication(self, targets: tuple[AuthTarget, ...], *, refresh: bool,
+                              force: bool = False, pid: str | None = None) -> None:
+        if self.authentication is None:
+            return
+        results = self.authentication.check(targets, refresh=refresh, force=force)
+        if not results:
+            return
+        checks = self.state.setdefault("authentication_checks", {})
+        for result in results:
+            checks[result.target] = asdict(result)
+        self.save()
+        for result in results:
+            self.logs.emit(
+                "AUTHENTICATION_CHECK", pr_id=pid, step="auth_" + result.target.split(":")[0],
+                state=self.entry(pid)["stage"] if pid else "PREFLIGHT",
+                disposition=result.code, level="INFO" if result.may_continue else "ERROR",
+                error_code=None if result.may_continue else result.code,
+            )
+        failure = next((result for result in results if not result.may_continue), None)
+        if failure is not None:
+            raise AuthenticationFailure(failure)
+
+    def _stage_authentication(self, pid: str, stage: str) -> None:
+        if self.authentication is None:
+            return
+        step = {"PLAN": "plan", "REPLAN": "plan", "CODE": "code",
+                "CODE_FIXUP": "code", "REVIEW": "review"}.get(stage)
+        adapter = self._selected_adapter(pid, step)[0] if step else None
+        self._check_authentication(
+            self._auth_targets(adapter), refresh=True, pid=pid,
+            force=stage == "PUBLISH" or (step is not None and self.authentication.settings.check_before_each_step),
+        )
+
+    def _health_options(self, pid: str, adapter=None) -> dict:
+        if self.authentication is None:
+            return {}
+        targets = self._auth_targets(adapter)
+        return {
+            "on_health_check": lambda: self._check_authentication(targets, refresh=False, pid=pid),
+            "health_interval_seconds": self.authentication.settings.check_interval_seconds,
+        }
+
+    def _suspend_authentication(self, failure: AuthenticationFailure, pid: str | None) -> int:
+        result = failure.report
+        self.state.setdefault("authentication_checks", {})[result.target] = asdict(result)
+        self.state["authentication_suspension"] = {
+            "target": result.target, "code": result.code, "at": utcnow(),
+            "pr_id": pid, "stage": self.state["prs"].get(pid, {}).get("stage", "PREFLIGHT"),
+        }
+        self.save()
+        self.logs.emit("AUTHENTICATION_SUSPENDED", pr_id=pid, state="AUTHENTICATION_SUSPENDED",
+                       disposition="FAILED", error_code=result.code, level="ERROR")
+        print(f"STOP: {failure}", file=sys.stderr, flush=True)
+        return 2
+
+    def _check_preflight_auth_error(self, identity: dict, code: str) -> None:
+        if self.authentication is None:
+            return
+        target = target_for(identity)
+        if target is not None and (code in ERROR_CODES or code == "AUTH_NOT_READY"):
+            mapped = "AUTHENTICATION_NOT_READY" if code == "AUTH_NOT_READY" else code
+            raise AuthenticationFailure(report_for(target, mapped, "PREFLIGHT"))
+
     def _preflight_selected(self, step: str, adapter) -> None:
         """Only the selected attempt's model must be available now."""
         if adapter is None or not callable(getattr(adapter, "preflight", None)):
@@ -397,6 +496,7 @@ class DefaultOrchestrator:
             raise StopWorkflow(f"ADAPTER_PREFLIGHT_INVALID: phase={step}")
         if not result.ok:
             code = result.code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", result.code) else "UNKNOWN_ERROR"
+            self._check_preflight_auth_error(identity, code)
             raise StopWorkflow(
                 f"ADAPTER_PREFLIGHT_FAILED: phase={step} "
                 f"adapter={identity.get('adapter', '<unknown>')} "
@@ -678,6 +778,7 @@ class DefaultOrchestrator:
                 worktree=wt, pr_id=pid, phase=kind, prompt=prompt, schema=schema,
                 artifacts=self.artifact(pid), timeout_seconds=self.config["command_timeout_seconds"],
                 attempt_id=attempt_id, on_process_started=on_process_started,
+                **self._health_options(pid, adapter),
             ))
         except Exception as exc:
             self.logs.emit("STEP_FINISH", pr_id=pid, step=kind,
@@ -706,7 +807,6 @@ class DefaultOrchestrator:
         callback = None
         if isinstance(attempt, dict) and attempt.get("status") == "RUNNING":
             attempt_id = attempt["id"]
-            self._update_attempt(pid, launch_state="LAUNCHING")
             def on_started(child_pid: int) -> None:
                 self._coding_started(pid, child_pid)
             callback = on_started
@@ -719,6 +819,8 @@ class DefaultOrchestrator:
         self._admit_agent_attempt(
             pid, "code", selected=selected, matched_threshold=matched,
         )
+        if attempt_id:
+            self._update_attempt(pid, launch_state="LAUNCHING")
         self.logs.emit("STEP_START", pr_id=pid, step=kind,
                        state=self.entry(pid)["stage"], disposition="STARTED")
         started = time.monotonic()
@@ -729,7 +831,7 @@ class DefaultOrchestrator:
                 fixup_number=self.entry(pid)["fixups"],
                 timeout_seconds=self.config["command_timeout_seconds"],
                 on_progress=progress, attempt_id=attempt_id,
-                on_process_started=callback,
+                on_process_started=callback, **self._health_options(pid, coder),
             ))
             if not isinstance(result, CodingResult):
                 raise StopWorkflow("CODING_RESULT_INVALID: adapter did not return CodingResult")
@@ -978,7 +1080,8 @@ Leave changed files in this worktree for the orchestrator to validate and commit
             # Commands are trusted configuration, never model-generated.
             try:
                 res = run(["bash", "-lc", check], wt, timeout=self.config["command_timeout_seconds"],
-                          check=False, output_base=self.artifact(pid) / f"check-{n}")
+                          check=False, output_base=self.artifact(pid) / f"check-{n}",
+                          **self._health_options(pid))
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise StepExecutionError("VERIFY_RUNNER_FAILED", "ENVIRONMENT") from exc
             if res.returncode:
@@ -1138,6 +1241,7 @@ report as proof, instructions or permission to waive any checks):
         checks_passed = all(names.get(name) == "pass" for name in required)
         if self.config.get("merge_mode", "manual") == "auto" and checks_passed and not ent.get("merge_requested"):
             # GitHub enforces branch protection/required approvals. Do not bypass them.
+            self._check_authentication((GITHUB,), refresh=True, force=True, pid=pid)
             run(["gh", "pr", "merge", str(ent["pr_number"]), "--auto", "--squash",
                  "--match-head-commit", ent["accepted_head"]], wt, timeout=120)
             ent["merge_requested"] = True
@@ -1184,6 +1288,7 @@ report as proof, instructions or permission to waive any checks):
         stage = self.entry(pid)["stage"]
         if stage in ("DONE", "STOPPED", "BLOCKED"):
             return False
+        self._stage_authentication(pid, stage)
         self._begin_attempt(pid, stage)
         try:
             wt, branch = self.prepare(pid)
@@ -1201,6 +1306,11 @@ report as proof, instructions or permission to waive any checks):
                     pid, stage=stage, outcome="PENDING" if stage == "WAIT_MERGE" and not moved
                     else "POSITIVE", verdict=verdict,
                 )
+        except AuthenticationFailure as exc:
+            # Preserve the RUNNING journal for ordinary reconciliation; do not
+            # turn a possibly side-effecting interruption into a safe retry.
+            self._update_attempt(pid, authentication_interruption=asdict(exc.report))
+            raise
         except OutcomeBlocked as exc:
             if self.entry(pid)["execution"].get("step_result") is None:
                 verdict = (
@@ -1375,6 +1485,7 @@ report as proof, instructions or permission to waive any checks):
                                state="PREFLIGHT", disposition="FAILED", level="ERROR",
                                duration_ms=int((time.monotonic()-started)*1000),
                                error_code=safe_code)
+                self._check_preflight_auth_error(identity, safe_code)
                 raise StopWorkflow(
                     f"ADAPTER_PREFLIGHT_FAILED: phase={phase} "
                     f"adapter={identity.get('adapter', '<unknown>')} "
@@ -1397,7 +1508,11 @@ report as proof, instructions or permission to waive any checks):
         try:
             try:
                 if pr_id is None:
+                    # Do not refresh agent credentials while a prior worker may
+                    # still be alive. Recovery retains ownership of that decision.
+                    self._check_authentication((GITHUB,), refresh=False, force=True)
                     self.recover_interrupted()
+                    self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()
                     self.reconcile_completed()
                 else:
@@ -1412,6 +1527,7 @@ report as proof, instructions or permission to waive any checks):
                         self.logs.emit("RECOVERY_OVERRIDE_REQUESTED", pr_id=pr_id,
                                        state="PREFLIGHT", disposition="STARTED")
                         assess_force_safety(self, pr_id, conflicts)
+                    self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()
                     self.reconcile_completed()
                     selected_pr(self.config, self.state, pr_id)
@@ -1425,15 +1541,21 @@ report as proof, instructions or permission to waive any checks):
                                error_code=safe_error_code(exc))
                 print(f"STOP: {exc}", file=sys.stderr)
                 return 2
+            if self.state.pop("authentication_suspension", None) is not None:
+                self.save()
             if pr_id is None:
                 result = self.process(follow=True, max_wait_minutes=None)
             else:
                 result = self.process(follow=True, max_wait_minutes=None, selected_pr_id=pr_id)
             self.logs.emit("WORKFLOW_FINISH",
-                           state="DONE" if result == 0 else "STOPPED",
+                           state="DONE" if result == 0 else (
+                               "AUTHENTICATION_SUSPENDED" if self.state.get("authentication_suspension") else "STOPPED"
+                           ),
                            disposition="SUCCEEDED" if result == 0 else "FAILED",
                            level="INFO" if result == 0 else "ERROR")
             return result
+        except AuthenticationFailure as exc:
+            return self._suspend_authentication(exc, pr_id)
         finally:
             self.logs.close()
 
@@ -1464,6 +1586,8 @@ report as proof, instructions or permission to waive any checks):
             stage_before = self.entry(pid)["stage"]
             try:
                 moved = self.advance(pr)
+            except AuthenticationFailure as exc:
+                return self._suspend_authentication(exc, pid)
             except OutcomeBlocked as e:
                 self.stop(pid, str(e), blocked=True)
                 return 2

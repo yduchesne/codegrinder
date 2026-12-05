@@ -13,6 +13,7 @@ from .interfaces import Orchestrator, WorkflowContext
 from .config import load_config, ConfigurationError
 from .roadmap import RoadmapFormatError
 from .diagnostics import explain
+from .authentication import AuthenticationMonitor, format_report, targets_for
 
 
 def parser() -> argparse.ArgumentParser:
@@ -48,6 +49,13 @@ def parser() -> argparse.ArgumentParser:
                         help="Authoring guide path for diagnostics (overrides TOML)")
     detail.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
                         help="Roadmap path for diagnostics (overrides TOML)")
+    auth = commands.add_parser("auth", help="Inspect live CLI authentication")
+    auth.add_argument("--conf", dest="auth_conf", type=Path, metavar="PATH",
+                      help="Optional TOML configuration")
+    auth_commands = auth.add_subparsers(dest="auth_command", required=True)
+    check = auth_commands.add_parser("check", help="Check configured credentials without refreshing them")
+    check.add_argument("--conf", dest="check_conf", type=Path, metavar="PATH",
+                       help="Optional TOML configuration")
     return root
 
 
@@ -70,11 +78,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
         command_conf = getattr(args, f"{args.command}_conf")
-        if args.conf is not None and command_conf is not None:
+        supplied_configs = [path for path in (args.conf, command_conf, getattr(args, "check_conf", None))
+                            if path is not None]
+        if len(supplied_configs) > 1:
             raise ConfigurationError("CONFIG_DUPLICATE: pass --conf only once")
         if args.command == "run" and args.force and args.pr is None:
             raise ConfigurationError("FORCE_REQUIRES_PR: -f/--force requires --pr")
-        configuration = load_config(args.conf if args.conf is not None else command_conf)
+        configuration = load_config(supplied_configs[0] if supplied_configs else None)
+        if args.command == "auth":
+            repo = _repo_root()
+            monitor = AuthenticationMonitor(repo, configuration.authentication)
+            identities = [configuration.plan, configuration.code, configuration.review]
+            for route in configuration.attempt_routes.values():
+                identities.extend(rule["identity"] for rule in route["overrides"])
+            print("Authentication status (live; no refresh; LOCAL is not remote model authorization)")
+            results = monitor.check(targets_for(identities), refresh=False, force=True)
+            for result in results:
+                print(format_report(result))
+            return 0 if results and all(result.code == "READY" for result in results) else 2
         guide = args.guide.expanduser().resolve() if args.guide is not None else configuration.guide_path
         roadmap = args.roadmap.expanduser().resolve() if args.roadmap is not None else configuration.roadmap_path
         if args.command == "explain":
@@ -107,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             orchestrator: Orchestrator = DefaultOrchestrator(
                 context=context, planner=planner, coder=coder, reviewer=reviewer,
+                authentication=AuthenticationMonitor(repo, configuration.authentication),
             )
             if args.pr is not None:
                 return orchestrator.run(pr_id=args.pr, force=args.force)

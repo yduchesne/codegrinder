@@ -204,3 +204,25 @@ and [Restart and crash recovery](ARCHITECTURE.md#restart-and-crash-recovery).
 | `codex` | [Codex CLI](https://developers.openai.com/codex/cli/), [authentication](https://developers.openai.com/codex/auth/) |
 | `pi` | [Quickstart](https://docs.pi.dev/latest/quickstart), [providers](https://docs.pi.dev/latest/providers), [CLI](https://docs.pi.dev/latest/cli) |
 | `grind` | [Configuration](CONFIGURATION.md), [Architecture](ARCHITECTURE.md) |
+
+## Authentication suspension and token expiration
+
+Use `grind auth check` for non-refreshing live status, or `grind explain`
+for the last saved checks, timestamps and suspension. UNKNOWN expiry is
+normal when the CLI does not disclose expiry metadata. READY / LOCAL
+means credentials appear available, not that the remote provider accepted
+them. AUTHENTICATION_REFRESH_REQUIRED and AUTHENTICATION_PROBE_DEFERRED
+are inconclusive while an agent is running; they must be resolved at a
+safe refreshing boundary.
+
+For AUTHENTICATION_EXPIRED, AUTHENTICATION_MISSING, AUTHENTICATION_REJECTED
+or AUTHENTICATION_INVALID, reauthenticate using the affected CLI
+(`gh auth login`, `codex login`, or Pi's interactive `/login` / provider
+API-key configuration). For AUTHENTICATION_CHECK_TIMEOUT or
+AUTHENTICATION_CHECK_FAILED, inspect connectivity, configuration and
+CLI availability; do not assume expiry. For AUTHENTICATION_CHECK_UNSUPPORTED,
+verify the installed CLI implements the documented options. For
+AUTHORIZATION_DENIED, check required permissions rather than retrying
+the login blindly. Resume with `grind run` after resolving the issue.
+Never delete an attempt journal or reset a PR's attempt budget; ordinary
+recovery still decides whether replay is safe.
