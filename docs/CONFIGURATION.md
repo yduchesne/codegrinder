@@ -49,7 +49,7 @@ max_attempts = 3
 adapter = "pi"
 provider = "deepseek"
 model = "deepseek-flash"
-thinking = "high"
+reasoning_effort = "high"
 max_attempts = 3
 
 [steps.review]
@@ -84,7 +84,7 @@ This is the structure currently accepted by `config.py`. Sections may be omitted
 | `[steps.code].adapter` | Coding harness | `pi` only |
 | `[steps.code].provider` | Provider ID passed to Pi | `deepseek` |
 | `[steps.code].model` | Exact coding model ID | `deepseek-flash` |
-| `[steps.code].thinking` | Pi thinking level | `high`; one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `[steps.code].reasoning_effort` | Coding reasoning effort translated into Pi `--thinking` | `high`; one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `[steps.review].adapter` | Independent review harness | `codex` only |
 | `[steps.review].model` | Exact reviewing model ID | `gpt-6-sol` |
 | `[steps.review].reasoning_effort` | Codex reviewing effort | `high`; same choices as planning |
@@ -96,6 +96,52 @@ This is the structure currently accepted by `config.py`. Sections may be omitted
 | `[logging].directory` | Optional **log** root, with `_run/` and `<PR-ID>/` children | By default, workflow state directory's `logs/` |
 
 Both `logging.stdout` and `logging.files` can be enabled at once; disabling both is rejected. The directory setting changes **logs only**, not the persistent workflow checkpoint or attempt journal. Avoid storing credentials in the TOML file; configure agent authentication in Codex and Pi themselves. Model IDs are passed exactly to the harnesses and preflight-checked; Codegrinder does not auto-substitute another model.
+
+## Uniform reasoning effort configuration
+
+Codegrinder exposes a single vendor-neutral TOML key:
+`reasoning_effort` under **all three** step tables. The default is
+`"high"` for planning, coding, and review. The configured value is also
+reported as `reasoning_effort` by `grind explain` and retained under
+that name in agent identity/checkpoint metadata.
+
+| Codegrinder key | Supported values | Native adapter translation |
+| --- | --- | --- |
+| `[steps.plan].reasoning_effort` | `low`, `medium`, `high`, `xhigh` | Codex `-c model_reasoning_effort=<value>` |
+| `[steps.code].reasoning_effort` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | Pi `--thinking <value>` |
+| `[steps.review].reasoning_effort` | `low`, `medium`, `high`, `xhigh` | Codex `-c model_reasoning_effort=<value>` |
+
+The key name is uniform; **the available values are adapter-specific**.
+There is no cross-provider fallback or silent effort-level mapping.
+
+### Migrating the former `thinking` key
+
+Earlier Codegrinder configurations used `thinking` in `[steps.code]`.
+That key is no longer accepted and produces
+`CONFIG_DEPRECATED_THINKING`, with the required replacement named in
+the error. Update the TOML **only after reconciling or completing any
+existing workflow pinned to the old configuration**:
+
+```toml
+# Old; rejected by the current version:
+[steps.code]
+thinking = "high"
+
+# New, canonical:
+[steps.code]
+reasoning_effort = "high"
+```
+
+Changing a `grind.toml` file already pinned to an active Workflow
+changes its SHA-256 and is refused with `CONFIG_CHANGED`.
+Even without a TOML file, earlier persisted Pi adapter identity used
+`thinking`, whereas the new identity uses `reasoning_effort`;
+resume therefore fails closed with `AGENT_CONFIG_CHANGED`.
+**Do not edit `state.json`, rewrite prior attempt journals, or suppress
+the identity check to bypass these stops.** Finish/reconcile the old
+Workflow using its original Codegrinder version and configuration, or
+perform a separately reviewed, explicit state migration before adopting
+the new contract. A fresh workflow may use the new key immediately.
 
 ## Attempt limits and correction-cycle behavior
 
@@ -190,7 +236,7 @@ the TOML file.
 | Step | Official CLI documentation | Configuration to verify |
 | --- | --- | --- |
 | Plan and review: `codex` | [Codex CLI](https://developers.openai.com/codex/cli/), [authentication](https://developers.openai.com/codex/auth/) | Exact model ID, reasoning effort, successful `codex login status` and model preflight |
-| Code: `pi` | [Pi CLI](https://docs.pi.dev/latest/cli), [providers](https://docs.pi.dev/latest/providers), [JSON event stream](https://docs.pi.dev/latest/json) | Provider and model IDs, thinking level, credentials, and support for Codegrinder's noninteractive `pi auth check` |
+| Code: `pi` | [Pi CLI](https://docs.pi.dev/latest/cli), [providers](https://docs.pi.dev/latest/providers), [JSON event stream](https://docs.pi.dev/latest/json) | Provider and model IDs, `reasoning_effort` translated to Pi `--thinking`, credentials, and support for Codegrinder's noninteractive `pi auth check` |
 | GitHub operations: `gh` | [GitHub CLI](https://cli.github.com/manual/), [authentication](https://cli.github.com/manual/gh_auth_login) | Account can push and query PRs on the target `origin` |
 
 In particular, Codegrinder's Pi preflight expects
@@ -220,7 +266,7 @@ flowchart TD
   K --> L
 ```
 
-The CLI offers **path overrides**, not CLI switches for models, provider, thinking effort, or log rotation. Those belong in TOML. Precedence for each roadmap/guide path is **CLI flag > TOML path > unspecified**. For the model and logging settings, **TOML value > built-in default**.
+The CLI offers **path overrides**, not CLI switches for models, provider, reasoning effort, or log rotation. Those belong in TOML. Precedence for each roadmap/guide path is **CLI flag > TOML path > unspecified**. For the model and logging settings, **TOML value > built-in default**.
 
 | CLI syntax | Purpose | Configuration relationship |
 | --- | --- | --- |
@@ -371,6 +417,6 @@ for the full transition matrix and durable step-result contract.
 
 Unknown top-level keys or nested configuration keys, unsupported adapters, invalid model/provider ID syntax, invalid reasoning levels, malformed TOML, and invalid logging settings are refused. Explicit `--conf` pointing to a missing file is an error, but a missing **default** `./grind.toml` is allowed. For `run`, a missing required roadmap/guide or nonexistent selected path is an error. `explain` is more tolerant about missing optional paths because its job is diagnostics, but it still reports invalid configuration.
 
-The roadmap itself specifies PR dependencies, allowed paths, validation commands, fixup budget, required checks, and merge rules; these are **workflow specifications**, not `grind.toml` keys. Refer to [the versioned roadmap example](../examples/roadmap.v2.md). Configuration, roadmap, and guide integrity are pinned when a run starts; editing them mid-workflow can require explicit reconciliation instead of seamless resume.
+The roadmap itself specifies PR dependencies, allowed paths, validation commands, required checks, and merge rules; per-agent attempt budgets are configured in TOML, not the roadmap; these are **workflow specifications**, not `grind.toml` keys. Refer to [the versioned roadmap example](../examples/roadmap.v2.md). Configuration, roadmap, and guide integrity are pinned when a run starts; editing them mid-workflow can require explicit reconciliation instead of seamless resume.
 
 For a conceptual overview of the state machine and injected interfaces, read [Architecture](ARCHITECTURE.md).
