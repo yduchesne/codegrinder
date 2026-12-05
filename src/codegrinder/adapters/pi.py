@@ -49,16 +49,19 @@ def validate_pi_events(text: str) -> None:
 class PiAdapter:
     provider: str = "deepseek"
     model: str = "deepseek-flash"
-    thinking: str = "high"
+    reasoning_effort: str = "high"
     executable: str = "pi"
 
     def __post_init__(self) -> None:
         if (not self.provider.strip() or not self.model.strip() or
-            self.thinking not in {"off", "minimal", "low", "medium", "high", "xhigh", "max"}):
-            raise ValueError("Invalid Pi adapter provider/model/thinking configuration")
+            self.reasoning_effort not in {"off", "minimal", "low", "medium", "high", "xhigh", "max"}):
+            raise ValueError("Invalid Pi adapter provider/model/reasoning_effort configuration")
 
     def identity(self) -> dict[str, str]:
-        return {"adapter": "pi", "provider": self.provider, "model": self.model, "thinking": self.thinking}
+        return {
+            "adapter": "pi", "provider": self.provider, "model": self.model,
+            "reasoning_effort": self.reasoning_effort,
+        }
 
     def preflight(self, task: PreflightTask) -> PreflightResult:
         """Check auth and run a no-tools, no-session probe on the selected model."""
@@ -81,7 +84,7 @@ class PiAdapter:
                     self.executable, "--mode", "json", "--no-session", "--no-tools",
                     "--no-extensions", "--no-skills", "--no-context-files",
                     "--provider", self.provider, "--model", self.model,
-                    "--thinking", self.thinking,
+                    "--thinking", self.reasoning_effort,
                     "Reply with exactly CODEGRINDER_PREFLIGHT_OK. Do not use tools.",
                 ],
                 cwd=task.repo, capture_output=True, text=True,
@@ -142,7 +145,7 @@ class PiAdapter:
         )
         args = [
             self.executable, "--mode", "json", "--provider", self.provider,
-            "--model", self.model, "--thinking", self.thinking,
+            "--model", self.model, "--thinking", self.reasoning_effort,
             "--session-dir", str(session_dir), task.prompt,
         ]
         try:
