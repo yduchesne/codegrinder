@@ -15,7 +15,7 @@ from codegrinder.selection_override import (
     selected_pr, selection_conflicts, override_warning,
 )
 
-SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v1.md"
+SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
 
 
 class TestSelectionOverride(unittest.TestCase):
