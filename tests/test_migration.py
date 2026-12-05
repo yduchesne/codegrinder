@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from codegrinder.roadmap import RoadmapFormatError, parse_roadmap
-from scripts.migrate_roadmap_v1_to_v2 import migrate
+from codegrinder.roadmap_migration import migrate
 
 
 ROOT = Path(__file__).resolve().parents[1]
