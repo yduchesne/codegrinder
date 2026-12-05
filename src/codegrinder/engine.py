@@ -1551,8 +1551,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         """Override selects one exact PR; default retains injected ordering."""
         try:
             if pr_id is not None:
-                pr = selected_pr(self.config, self.state, pr_id)
-                return pr
+                return selected_pr(self.config, self.state, pr_id)
             pr = self.selector.next_pr(self.config["prs"], self.state["prs"])
             if pr is not None:
                 entry = self.state["prs"].get(pr["id"], {})

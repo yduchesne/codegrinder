@@ -18,11 +18,11 @@ MAPPING = {
 
 def migrate(text: str) -> tuple[str, int]:
     metadata_lines: dict[int, str] = {}
-    for line in _scan(text):
-        if line.heading is not None and line.heading[0] == 2:
+    for scanned in _scan(text):
+        if scanned.heading is not None and scanned.heading[0] == 2:
             break
-        if not line.literal and line.heading is None:
-            metadata_lines[line.number] = line.text
+        if not scanned.literal and scanned.heading is None:
+            metadata_lines[scanned.number] = scanned.text
     if not any(re.fullmatch(r"Version: 1[ \t]*", line) for line in metadata_lines.values()):
         raise ValueError("ROADMAP_MIGRATION_REQUIRES_V1: expected exact 'Version: 1' metadata")
     lines = text.splitlines(keepends=True)
@@ -43,10 +43,10 @@ def migrate(text: str) -> tuple[str, int]:
             if seen[key] != 1:
                 raise ValueError(f"ROADMAP_MIGRATION_DUPLICATE: {key}")
             if key == "Max-Fixups":
-                number = raw_value.strip()
-                if not number.isdecimal() or int(number) < 1:
+                budget_text = raw_value.strip()
+                if not budget_text.isdecimal() or int(budget_text) < 1:
                     raise ValueError("ROADMAP_MIGRATION_INVALID_MAX_FIXUPS")
-                previous_fixups = int(number)
+                previous_fixups = int(budget_text)
                 continue
             value = " 2" if key == "Version" else raw_value
             if key == "Roadmap-Revision" and value.strip() == "v1":

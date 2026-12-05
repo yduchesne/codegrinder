@@ -180,8 +180,8 @@ def parse_roadmap(text: str) -> dict:
     seen_title = False
     reading_checks = False
     for raw in leading:
-        line = raw.text.strip()
-        if not line:
+        metadata_text = raw.text.strip()
+        if not metadata_text:
             continue
         if raw.heading is not None:
             if raw.heading[0] == 1 and not seen_title:
@@ -190,7 +190,7 @@ def parse_roadmap(text: str) -> dict:
             raise _invalid(raw.number, "unexpected metadata heading; document requires exactly one H1 title")
         if not seen_title:
             raise _invalid(raw.number, "document must start with '# Title'")
-        match = _META_LINE.fullmatch(line)
+        match = _META_LINE.fullmatch(metadata_text)
         if match:
             key, value = match.group("key"), match.group("value")
             if key not in _METADATA or key in meta:
@@ -204,7 +204,7 @@ def parse_roadmap(text: str) -> dict:
         elif reading_checks:
             checks_lines.append(raw)
         else:
-            raise _invalid(raw.number, f"unexpected metadata line: {line!r}")
+            raise _invalid(raw.number, f"unexpected metadata line: {metadata_text!r}")
     for key in sorted(_METADATA):
         if key not in meta:
             raise _invalid(sections[0][0].number, f"missing metadata {key}")
