@@ -44,7 +44,7 @@ class TestConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d, "grind.toml")
             p.write_text('[steps.review]\nadaptor="codex"\n')
-            with self.assertRaisesRegex(ConfigurationError, "unknown steps.review"):
+            with self.assertRaisesRegex(ConfigurationError, "ROUTING_UNKNOWN_FIELDS: steps.review"):
                 load_config(cwd=Path(d))
 
     def test_invalid_model_and_adapter_fail_closed(self):
@@ -108,7 +108,7 @@ class TestConfig(unittest.TestCase):
                         ].identity()["reasoning_effort"],
                     )
                 else:
-                    with self.assertRaisesRegex(ConfigurationError, "CONFIG_INVALID_REASONING"):
+                    with self.assertRaisesRegex(ConfigurationError, "ROUTING_EFFORT_UNSUPPORTED"):
                         load_config(cwd=Path(d))
 
     def test_plan_paths_relative_to_cwd_not_config_location(self):
@@ -182,7 +182,7 @@ class TestConfig(unittest.TestCase):
                     load_config(cwd=Path(d))
         with tempfile.TemporaryDirectory() as d:
             Path(d, "grind.toml").write_text("[steps.plan]\nmax-attempts=3\n")
-            with self.assertRaisesRegex(ConfigurationError, "unknown steps.plan"):
+            with self.assertRaisesRegex(ConfigurationError, "ROUTING_UNKNOWN_FIELDS: steps.plan"):
                 load_config(cwd=Path(d))
 
     def test_bad_toml_fails(self):
