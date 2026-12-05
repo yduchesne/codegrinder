@@ -74,6 +74,49 @@ A rejection never sends review findings straight to coding. Instead the orchestr
 
 At startup the CLI also runs the adapters' preflights (after restart reconciliation). Codex checks login and makes an ephemeral read-only request with the selected model and reasoning effort. Pi checks authentication and performs a no-tools/no-session model probe, rejecting unexpected provider/model substitution. Errors stop execution. `grind explain` deliberately performs **none** of these agent or GitHub operations.
 
+## Per-step attempt budgets and terminal BLOCKED
+
+`Max-Fixups` has been replaced by per-agent-step `max_attempts` in
+`grind.toml`: `[steps.plan]`, `[steps.code]`, and `[steps.review]`.
+Every budget defaults to **3** (allowed range 1–100). The budget is
+counted across the **entire PR Cycle**, rather than resetting on each
+Correction Cycle. For example, `plan.max_attempts = 3` permits one
+initial `PLAN` and at most two corrective `REPLAN` invocations.
+
+The orchestrator reserves an attempt slot immediately before invoking
+an agent and **durably journals the admission first**:
+`step_attempt_counts` stores per-PR counts and
+`step_attempt_admissions` records attempt ID, logical step, stage,
+number and timestamp. Individual attempt records contain a snapshot
+of the step's limit and admitted ordinal. This prevents restarts from
+silently resetting consumed attempts. Preflight and worktree preparation
+do not consume agent attempts; retrying a genuinely invoked step after
+recovery requires a new slot.
+
+Before allocating another Correction Cycle, `_start_replan()` checks
+whether all three agent steps have remaining budget. If any is
+exhausted, the state machine does **not** authorize a partial new round:
+it raises `MAX_ATTEMPTS_REACHED`, then persists the reason, counts and
+limits and transitions the PR to the terminal **`BLOCKED`** stage.
+The CLI still exits nonzero (2). Unlike the existing `STOPPED` stage,
+`BLOCKED` specifically indicates a bounded agent attempt budget has
+been reached. Neither stage is treated as `DONE`.
+
+The existing per-PR `fixups` counter is retained to number Correction
+Cycles and their feedback and plan artifacts, but no longer sets the
+limit. The correction budget is determined by `max_attempts`
+instead. Step-specific `BLOCKED` verdicts (for example a planner's
+inability to establish a safe implementation) continue to follow their
+existing controlled-stop semantics, separate from budget exhaustion.
+
+Roadmap format **v2** uses lowercase kebab-case metadata such as
+`version: 2`, `base-branch` and `required-checks`. Its former
+Title-Case `Max-Fixups` field is removed. The previous v1 example and
+explicit non-destructive conversion tool are documented in
+[Configuration: Roadmap format v2 and migration](CONFIGURATION.md#roadmap-format-v2-and-migration).
+Previously pinned state remains protected by input/configuration hashes;
+migration must not modify or discard an in-progress attempt journal.
+
 ## Step execution status versus functional outcome
 
 Codegrinder makes a deliberate distinction between **whether a step executed
