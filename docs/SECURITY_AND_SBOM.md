@@ -49,6 +49,33 @@ JSON schema fails validation. Dev tools are excluded from the *runtime* BOM.
 The output lives under ignored `.artifacts/` and is uploaded by CI as a retained
 artifact. Developers should commit `uv.lock` (not the generated SBOM).
 
+## GitHub Actions supply-chain protections
+
+CI uses **full commit SHA pins** (with human-readable release-version
+comments) for `actions/checkout`, `astral-sh/setup-uv`,
+`actions/setup-go`, and `actions/upload-artifact`. The selected
+releases run on **Node.js 24**, replacing older Node.js 20 actions and
+avoiding known deprecation warnings from legacy Node.js APIs (including
+`DEP0169` on the previous action set).
+
+The checkout job uses `persist-credentials: false`, because no test,
+build or scan step needs its GitHub token; top-level workflow permissions
+are `contents: read`. `setup-uv` caching is explicitly disabled so
+untrusted PR code cannot influence a shared dependency cache. Full-history
+Gitleaks, pinned development dependencies, Bandit, Semgrep and the SBOM
+gates remain enabled. The build still smoke-tests both distributions.
+
+Do not replace the pinned action SHAs with floating major tags in an
+unreviewed change. Future dependency updates should validate each
+publisher's release/tag against its exact commit ID and run the complete
+quality/security job. GitHub-hosted runners must support Node.js 24
+(the upstream action requirement is Actions Runner 2.327.1 or newer).
+
+A Node.js deprecation warning is **not** by itself proof of a confirmed
+vulnerability in Codegrinder. Investigate its producing action and
+upgrade/pin supported upstream code; do not suppress the warning to
+make CI appear clean.
+
 ## Security boundaries
 
 Pre-commit hooks can be bypassed locally (`--no-verify`), so GitHub CI must
