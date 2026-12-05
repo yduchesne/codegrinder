@@ -142,11 +142,11 @@ To run a workflow you must provide a versioned roadmap and an authoring guide, e
 
 ```bash
 grind run \
-  --roadmap docs/ROADMAP.v1.md \
+  --roadmap docs/ROADMAP.v2.md \
   --guide docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md
 ```
 
-The file names above are examples: **they must actually exist in the target checkout** and the roadmap must match the [versioned roadmap format](../examples/roadmap.v1.md). Execution also requires configured, authenticated Codex, Pi, and `gh`. Start with `grind explain` to inspect the resolved configuration and state path without contacting GitHub or invoking agents. See [Configuration](CONFIGURATION.md) and [Architecture](ARCHITECTURE.md) for details.
+The file names above are examples: **they must actually exist in the target checkout** and the roadmap must match the [versioned roadmap format](../examples/roadmap.v2.md). Execution also requires configured, authenticated Codex, Pi, and `gh`. Start with `grind explain` to inspect the resolved configuration and state path without contacting GitHub or invoking agents. See [Configuration](CONFIGURATION.md) and [Architecture](ARCHITECTURE.md) for details.
 
 ## Upgrade, switch revisions, and uninstall
 
