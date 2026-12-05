@@ -14,8 +14,8 @@ from pathlib import Path
 from .config import GrindConfig
 from .authentication import AuthReport, format_report
 from .engine import StopWorkflow, validate_roadmap
-from .roadmap import RoadmapFormatError, parse_roadmap
-from .selection import PRSelectionError, SequentialPRSelector, is_completed
+from .roadmap import RoadmapFormatError, parse_roadmap, roadmap_definition_sha256, roadmap_input_status
+from .selection import PRSelectionError, SequentialPRSelector, is_completed, roadmap_hold_reason
 from .recovery import process_status
 from .step_results import StepResult
 from .prompt_artifacts import valid_fingerprint
@@ -124,6 +124,28 @@ def _last_checkpoint(prs: list[dict], entries: dict) -> tuple[str, str, str, str
     return pid, previous_step, stage, outcome
 
 
+def _effective_status(pr: dict, entry: dict) -> str:
+    stage = entry.get("stage")
+    reason = roadmap_hold_reason(pr, entry)
+    if reason:
+        if reason.startswith("ROADMAP_PR_HELD:"):
+            return f"{pr['status']} (roadmap hold)"
+        return "RECONCILIATION_REQUIRED"
+    if is_completed(stage):
+        if entry.get("merged_at") and entry.get("merge_commit"):
+            return "MERGED (saved evidence; not rechecked)"
+        return "MERGE_UNVERIFIED"
+    if pr.get("status") == "DONE":
+        return "MERGE_UNVERIFIED"
+    if stage in {"BLOCKED", "STOPPED"}:
+        return stage
+    if stage in {"CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN", "WAIT_MERGE"}:
+        return "IN_PROGRESS"
+    if stage == "PLAN" and entry.get("execution"):
+        return "IN_PROGRESS"
+    return "PENDING" if stage in (None, "PLAN") else "RECONCILIATION_REQUIRED"
+
+
 def _offline_next(prs: list[dict], entries: dict) -> str:
     for pr in prs:
         pid = pr["id"]
@@ -138,6 +160,8 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
         selected = SequentialPRSelector().next_pr(prs, entries)
     except (PRSelectionError, KeyError, TypeError) as exc:
         code = str(exc).split(":", 1)[0]
+        if code.startswith("ROADMAP_"):
+            return f"N/A ({str(exc)}; reconciliation required)"
         if not code.startswith("DEPENDENCY_"):
             code = "SELECTION_BLOCKED"
         return f"N/A ({code}; reconciliation required)"
@@ -289,11 +313,12 @@ def explain(
         ])
         return "\n".join(lines) + "\n"
     try:
-        roadmap_config = parse_roadmap(roadmap.read_text(encoding="utf-8"))
+        roadmap_bytes = roadmap.read_bytes()
+        roadmap_config = parse_roadmap(roadmap_bytes.decode("utf-8"))
         validate_roadmap(roadmap_config)
-    except (OSError, UnicodeError, RoadmapFormatError, StopWorkflow):
+    except (OSError, UnicodeError, RoadmapFormatError, StopWorkflow) as exc:
         lines.extend([
-            "  Roadmap parsing: INVALID", "  Last PR: N/A", "  Last step: N/A",
+            f"  Roadmap parsing: INVALID ({str(exc)!r})", "  Last PR: N/A", "  Last step: N/A",
             "  Last stage: N/A", "  Last disposition: N/A",
             "  Next PR: N/A (invalid roadmap)",
         ])
@@ -307,6 +332,16 @@ def explain(
         ])
         return "\n".join(lines) + "\n"
     entries = state["prs"] if state else {}
+    lines.append("  PR status (roadmap | saved execution stage | offline effective status)")
+    for pr in prs:
+        entry = entries.get(pr["id"], {})
+        declared = pr.get("status", "UNSPECIFIED")
+        stage = entry.get("stage", "N/A")
+        # Saved values are not trusted terminal control sequences.
+        stage_text = str(stage)
+        if not stage_text.isprintable():
+            stage_text = repr(stage_text)
+        lines.append(f"    {pr['id']} | {declared} | {stage_text} | {_effective_status(pr, entry)}")
     last_id, last_step, last_stage, outcome = _last_checkpoint(prs, entries)
     lines.extend([
         f"  Last PR: {last_id}",
@@ -404,8 +439,10 @@ def explain(
             ])
             return "\n".join(lines) + "\n"
         try:
+            input_status = roadmap_input_status(
+                state, hashlib.sha256(roadmap_bytes).hexdigest(), roadmap_definition_sha256(roadmap_config),
+            )
             inputs = (
-                ("roadmap_sha256", _file_sha256(roadmap)),
                 ("guide_sha256", _file_sha256(guide)),
                 ("configuration_sha256", config.sha256),
             )
@@ -415,6 +452,16 @@ def explain(
             return "\n".join(lines) + "\n"
         changed = [name.removesuffix("_sha256") for name, digest in inputs
                    if state.get(name) != digest]
+        if input_status in {"LEGACY_CHANGED", "DEFINITION_CHANGED", "INVALID"}:
+            changed.insert(0, "roadmap")
+            if input_status == "LEGACY_CHANGED":
+                lines.append("  Roadmap fingerprint: legacy checkpoint needs exact original bytes before migration")
+            elif input_status == "INVALID":
+                lines.append("  Roadmap fingerprint: INVALID")
+        elif input_status == "COMPATIBLE_UPDATE":
+            lines.append("  Roadmap fingerprint: definition MATCH; status/format changed (reconcile on run)")
+        elif input_status == "LEGACY_MATCH":
+            lines.append("  Roadmap fingerprint: legacy exact match (migrate on run)")
         if changed:
             lines.append("  Input consistency: CHANGED (" + ", ".join(changed) + ")")
             lines.append("  Next PR: N/A (state reconciliation required)")

@@ -11,8 +11,11 @@ from typing import Protocol, runtime_checkable
 COMPLETED_ALIASES = frozenset({"done", "complete", "completed", "merged"})
 PENDING_ALIASES = frozenset({
     "pending", "planned", "todo", "to do", "not started", "not_started",
-    "in progress", "in_progress", "open",
+    "open",
 })
+IN_PROGRESS_ALIASES = frozenset({"in progress", "in_progress", "in-progress"})
+HOLD_STATUSES = frozenset({"BLOCKED", "FAILED", "STOPPED"})
+ROADMAP_STATUSES = frozenset({"DONE", "PENDING", "IN_PROGRESS"}) | HOLD_STATUSES
 
 
 class PRSelectionError(ValueError):
@@ -31,7 +34,23 @@ def normalize_roadmap_status(value: str) -> str:
         return "DONE"
     if normalized in PENDING_ALIASES:
         return "PENDING"
+    if normalized in IN_PROGRESS_ALIASES:
+        return "IN_PROGRESS"
+    if normalized in {"blocked", "failed", "stopped", "aborted"}:
+        return "STOPPED" if normalized == "aborted" else normalized.upper()
     raise PRSelectionError(f"ROADMAP_INVALID_STATUS: {value!r}")
+
+
+def roadmap_hold_reason(pr: dict, entry: dict) -> str | None:
+    """A roadmap hold is operator intent, not a mutation of execution state."""
+    status, stage, pid = pr.get("status"), entry.get("stage"), pr["id"]
+    if status in HOLD_STATUSES:
+        if is_completed(stage):
+            return f"ROADMAP_STATUS_CONFLICT: {pid} declared {status} but saved as complete"
+        return f"ROADMAP_PR_HELD: {pid} declared {status}"
+    if status == "IN_PROGRESS" and stage is None:
+        return f"ROADMAP_IN_PROGRESS_UNTRACKED: {pid} requires a saved checkpoint or reconciliation"
+    return None
 
 
 @runtime_checkable
@@ -47,8 +66,14 @@ class SequentialPRSelector:
     def next_pr(self, prs: list[dict], entries: dict[str, dict]) -> dict | None:
         for pr in prs:
             pid = pr["id"]
-            if is_completed(entries.get(pid, {}).get("stage")):
+            entry = entries.get(pid, {})
+            reason = roadmap_hold_reason(pr, entry)
+            if reason is not None:
+                raise PRSelectionError(reason)
+            if is_completed(entry.get("stage")):
                 continue
+            if pr.get("status") == "DONE":
+                raise PRSelectionError(f"ROADMAP_COMPLETION_UNVERIFIED: {pid} requires GitHub reconciliation")
             for dependency in pr["depends_on"]:
                 if not is_completed(entries.get(dependency, {}).get("stage")):
                     raise PRSelectionError(

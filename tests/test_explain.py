@@ -405,6 +405,25 @@ class TestExplain(unittest.TestCase):
         self.assertIn("State file: N/A", data)
         self.assertIn("Next PR: N/A (not a Git checkout)", data)
 
+    def test_explain_reports_declared_status_effective_status_and_compatible_input_update(self):
+        from codegrinder.roadmap import parse_roadmap, roadmap_definition_sha256
+
+        definition = roadmap_definition_sha256(parse_roadmap(self.roadmap.read_text()))
+        self.saved({"PR-001": {"stage": "PLAN"}},
+                   changes={"roadmap_definition_sha256": definition})
+        before = (self.state / "state.json").read_bytes()
+        self.roadmap.write_text(self.roadmap.read_text().replace("### Status\npending", "### Status\nblocked"))
+        output = self.run_explain()
+        self.assertIn("PR-001 | BLOCKED | PLAN | BLOCKED (roadmap hold)", output)
+        self.assertIn("Roadmap fingerprint: definition MATCH; status/format changed", output)
+        self.assertIn("Next PR: N/A (ROADMAP_PR_HELD: PR-001 declared BLOCKED", output)
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+        self.roadmap.write_text(self.roadmap.read_text().replace("## PR-001:", "## PR..001:"))
+        output = self.run_explain()
+        self.assertIn("Roadmap parsing: INVALID", output)
+        self.assertRegex(output, "line [0-9]+: invalid PR identifier")
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

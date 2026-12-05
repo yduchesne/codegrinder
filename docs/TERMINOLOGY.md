@@ -99,6 +99,8 @@ These concepts are intentionally separate.
 
 | Term | Definition | Examples |
 | --- | --- | --- |
+| **Roadmap status** | An optional operator-declared scheduling annotation on a roadmap PR, independent of the execution checkpoint and merge evidence. | PENDING, IN_PROGRESS, DONE, BLOCKED, FAILED, STOPPED |
+| **Roadmap hold** | A declared BLOCKED, FAILED or STOPPED roadmap status that prevents new execution of that PR without rewriting its saved stage, resetting budgets or satisfying dependencies. | A hold is released by a status edit on a subsequent invocation; runtime stops still require recovery/reconciliation |
 | **Execution status** | Whether a specific step execution produced trustworthy evidence, regardless of whether the step's conclusion was positive. | `SUCCEEDED`, `FAILED`, `INTERRUPTED` on a structured `StepResult` |
 | **Functional outcome** | The conclusion of a successfully executed step. Not populated when execution failed or was interrupted. | `POSITIVE`, `NEGATIVE`, `BLOCKED`, `PENDING` |
 | **Native verdict** | The step-specific decision retaining precise meaning beyond a generic functional outcome. | Planning: `READY` / `BLOCKED`; review: `PASS` / `CHANGES_REQUIRED` / `STOP`; verification: `CHECKS_PASSED` / `CHECKS_FAILED` |

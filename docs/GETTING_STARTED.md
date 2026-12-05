@@ -412,9 +412,15 @@ waiting in `WAIT_MERGE`. A concurrent invocation using the same
 Workflow state stops with `ANOTHER_RUNNER_ACTIVE`. Do not start a
 second runner to make Codegrinder move forward.
 
-The roadmap, guide and configuration are pinned to the saved
-Workflow. **Do not change `merge-mode` on an active Workflow**:
-that changes the roadmap hash and requires explicit reconciliation.
+The roadmap execution definition, guide and configuration are pinned to
+the saved Workflow. **Do not change `merge-mode` on an active Workflow**:
+that changes the definition hash and requires explicit reconciliation.
+You may update a PR's optional Status annotation between invocations.
+Marking it blocked, failed or stopped holds execution without changing the
+saved checkpoint; completion labels still require a verified merge.
+Run `grind explain` to inspect declared statuses, saved stages and effective
+offline statuses. Codegrinder does not rewrite the roadmap. See the
+[roadmap status contract](CONFIGURATION.md#pr-identifiers-and-roadmap-statuses).
 If the terminal was interrupted, inspect `grind explain` and
 follow the [recovery documentation](ARCHITECTURE.md#restart-and-crash-recovery)
 before restarting. Never delete `state.json`, attempt journals or

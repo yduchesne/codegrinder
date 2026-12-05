@@ -260,7 +260,42 @@ new `StepResult` execution dimension.
 
 `cli.py` calls `load_config()` in `config.py`. Without `--conf`, it reads `./grind.toml` in the **current working directory** if present; otherwise built-in agent/logging defaults apply. `--conf PATH` selects a different, **required** TOML file. The loader rejects malformed TOML, unknown keys, unsupported adapters, malformed identifiers, or invalid logging settings. It computes the file's SHA-256 hash when one exists.
 
-The separately resolved roadmap and authoring-guide paths come from `[plan.roadmap].path` and `[plan.guide].path`, overridden individually by `-r/--roadmap` and `-g/--guide`. Both TOML and CLI **relative** paths are relative to the process's current working directory, *not* the configuration file's directory. The CLI constructs `WorkflowContext`, the configured step adapters, and the default orchestrator. The roadmap, guide, configuration hash, and adapter identities are pinned for resumption: conflicting inputs require reconciliation, not implicit acceptance. Details and a complete TOML example are in [Configuration](CONFIGURATION.md).
+The separately resolved roadmap and authoring-guide paths come from `[plan.roadmap].path` and `[plan.guide].path`, overridden individually by `-r/--roadmap` and `-g/--guide`. Both TOML and CLI **relative** paths are relative to the process's current working directory, *not* the configuration file's directory. The CLI constructs `WorkflowContext`, the configured step adapters, and the default orchestrator. The roadmap execution definition, guide, configuration hash, and adapter identities are pinned for resumption: conflicting inputs require reconciliation, not implicit acceptance. The exact roadmap bytes are hashed separately for audit/provenance; status-only and equivalent-format edits are allowed between invocations. Details and a complete TOML example are in [Configuration](CONFIGURATION.md).
+
+## Roadmap parsing, identity and status reconciliation
+
+roadmap.py lexes the strict version-2 Markdown subset before interpreting
+structural headings; literal fences, comments and indented code cannot
+introduce phantom PRs or fields. pr_identifiers.py owns the shared ID
+validation and portable collision key for parsing, controller validation
+and explicit selection. Invalid IDs are rejected before workflow effects;
+the forced branch-generation suffix namespace is reserved.
+
+A roadmap status is an operator declaration, distinct from a durable PR
+stage, step execution status and GitHub state. The selector and controller
+enforce roadmap holds before admitting work, without changing the saved
+stage, budget or artifacts. The explicit-selection gate is shared by
+normal and forced selection. IN_PROGRESS without a saved checkpoint
+requires reconciliation. Completion labels cannot satisfy dependencies:
+the orchestrator verifies the exact expected branch, base, PR identity,
+merge timestamp, merge commit and any saved reviewed head before advancing.
+A declaration cannot promote a partially executed or failed local
+checkpoint to DONE. Saved completions conflicting with a roadmap hold
+stop for reconciliation.
+
+The canonical roadmap definition digest excludes only status annotations
+from the parsed execution contract; it includes PR order and every
+execution-relevant field. A matching definition with a changed raw
+roadmap digest admits the new input snapshot and records the prior/new
+digest in roadmap_input_history. Original attempt manifests remain
+immutable. A legacy raw-only checkpoint is upgraded only with its
+exact original bytes and current validation. The same comparison function
+drives read-only diagnostics; no state is migrated by explain. No
+automatic roadmap rewrite, live status polling or status-driven worker
+cancellation is performed.
+
+See [the roadmap contract](CONFIGURATION.md#pr-identifiers-and-roadmap-statuses)
+for exact grammar and status aliases.
 
 ## Project initialization
 

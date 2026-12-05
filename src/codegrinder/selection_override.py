@@ -11,7 +11,8 @@ import hashlib
 import re
 
 from .recovery import process_status
-from .selection import is_completed
+from .selection import is_completed, roadmap_hold_reason
+from .pr_identifiers import validate_pr_identifier
 
 
 class SelectionOverrideError(ValueError):
@@ -20,13 +21,18 @@ class SelectionOverrideError(ValueError):
 
 def selected_pr(config: dict, state: dict, pr_id: str, *, check_dependencies: bool = True) -> dict:
     """Validate exact PR ID, completion, and direct dependency merge evidence."""
-    if not isinstance(pr_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", pr_id):
-        raise SelectionOverrideError("PR_SELECTION_INVALID_ID: use the exact roadmap PR ID (no spaces)")
+    try:
+        validate_pr_identifier(pr_id)
+    except ValueError as exc:
+        raise SelectionOverrideError(f"PR_SELECTION_INVALID_ID: {exc}") from exc
     matches = [pr for pr in config["prs"] if pr["id"] == pr_id]
     if len(matches) != 1:
         raise SelectionOverrideError(f"PR_SELECTION_NOT_FOUND: {pr_id}")
     pr = matches[0]
     entry = state["prs"].get(pr_id, {})
+    reason = roadmap_hold_reason(pr, entry)
+    if reason is not None:
+        raise SelectionOverrideError(reason)
     if is_completed(pr.get("status")) or is_completed(entry.get("stage")):
         raise SelectionOverrideError(f"PR_ALREADY_COMPLETED: {pr_id}")
     if check_dependencies:
@@ -154,7 +160,7 @@ def assess_force_safety(orch, pr_id: str, conflicts: list[dict]) -> None:
     # A target's old worktree may contain valuable partial edits. Force always
     # creates a new worktree and branch, without touching any old worktree.
     serial = orch.state.get("override_counter", 0)
-    if type(serial) is not int or serial < 0:
+    if type(serial) is not int or not 0 <= serial < 99999999:
         raise SelectionOverrideError("FORCE_COUNTER_INVALID")
     # An existing canonical remote branch may represent a published PR
     # even when its local checkpoint was lost. Never create a competing one.

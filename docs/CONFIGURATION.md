@@ -510,14 +510,109 @@ planning budget: the old maximum number of Correction Cycles plus one
 initial planning attempt. Set `[steps.plan].max_attempts` accordingly,
 along with code/review limits that accommodate the desired rounds.
 
-**State migration is not automatic.** The existing state is pinned to
-the original roadmap file/hash and configuration. Changing an active
-roadmap's contents or changing attempt limits causes a deliberate stop.
+**Roadmap-format migration does not migrate active workflow state.**
 Finish or explicitly reconcile old work before selecting a new v2 roadmap
 path and new workflow state directory. Never edit or erase `state.json`
 or the journal to bypass reconciliation. Old unfinished worktrees and PRs
 remain real external effects and must be accounted for before starting
 new work.
+
+### PR identifiers and roadmap statuses
+
+The supported Markdown subset is intentionally deterministic, not a general
+Markdown-to-roadmap inference engine. A roadmap has one H1 document title,
+required metadata, H2 PR headings, and the five required H3 fields (Goal,
+Dependencies, Acceptance, Allowed Paths, Checks), plus optional Status.
+
+```markdown
+## PERF-07-F: Optimize posting-list execution
+
+### Status
+pending
+```
+
+A PR ID contains 1–64 ASCII characters: the first is alphanumeric; later
+characters may also be periods, underscores or hyphens. IDs are preserved
+exactly and matched case-sensitively by dependencies and `grind run --pr`.
+Duplicate IDs and case-only collisions are rejected. The shared validator
+also rejects Git-invalid names containing two consecutive periods, a
+trailing period, or a case-insensitive `.lock` suffix; reserved filesystem
+device names (CON, PRN, AUX, NUL, COM1–COM9, LPT1–LPT9, including extensions);
+and the reserved case-insensitive `-force-` suffix followed by eight or more
+digits. This protects the generated Git branches, worktrees and artifact paths.
+Dependency IDs must exactly reference earlier PRs.
+
+ATX headings allow zero to three leading spaces and spaces or tabs after
+the heading markers; four-space/tab-indented content is literal, not a
+structural heading. Fenced code blocks in Goal may use backticks or tildes
+and preserve their literal content. Standalone HTML comments are ignored.
+Heading-looking text in fences, comments, blockquotes or indented code does
+not define PRs or fields. Unclosed fences/comments, malformed headings,
+unsupported raw HTML blocks, alternate inline status annotations and
+invalid structural fields fail closed. List fields remain one bullet per
+item. Parsing errors identify the offending source line.
+
+Status is optional, can occur anywhere among the H3 fields, and must
+contain exactly one nonblank line (plain value or one dash bullet). No
+status is inferred from titles, free-form prose or checkboxes. Values are
+case-insensitive; surrounding whitespace is ignored.
+
+| Canonical status | Accepted aliases | Meaning |
+| --- | --- | --- |
+| PENDING | pending, planned, todo, to do, not started, not_started, open | Start or resume according to saved state |
+| IN_PROGRESS | in progress, in_progress, in-progress | Resume a saved checkpoint; untracked work requires reconciliation |
+| DONE | done, complete, completed, merged | Verify the corresponding GitHub merge; never assume completion |
+| BLOCKED | blocked | Operator hold |
+| FAILED | failed | Operator hold pending reconciliation |
+| STOPPED | stopped, aborted | Operator hold pending explicit continuation |
+| (omitted) | — | Unspecified; start or resume according to saved state |
+
+Unknown labels, including skipped, cancelled and deferred, are rejected.
+A hold does not mark a dependency satisfied or replace a runtime stage.
+Sequential selection stops at the first unfinished held PR. Explicit
+selection (including --force) cannot start a held target. An otherwise
+eligible independent PR may still be explicitly selected under the
+existing dependency and recovery rules. Clear a roadmap hold by changing
+its Status; this never clears an execution BLOCKED/STOPPED checkpoint,
+resets budgets, cancels an active worker or bypasses crash recovery.
+A hold conflicting with a completed checkpoint requires reconciliation.
+
+A DONE label requires unique, exact GitHub branch/base/merge evidence.
+An existing WAIT_MERGE checkpoint must agree with the reviewed head;
+a DONE annotation cannot jump a partially executed or terminal failed
+checkpoint to completion. Untracked DONE work is accepted only with
+verified merge evidence under the deterministic branch naming contract.
+Codegrinder never edits the roadmap or infers an external branch from its
+PR title.
+
+### Status edits and workflow fingerprints
+
+The durable checkpoint stores two SHA-256 values:
+
+| Field | Purpose |
+| --- | --- |
+| roadmap_sha256 | Exact roadmap input bytes, for provenance |
+| roadmap_definition_sha256 | Deterministic JSON serialization of the parsed execution definition, excluding only PR status annotations |
+
+The definition covers global metadata, ordered PR identifiers and titles,
+goals, dependencies, acceptance criteria, allowed paths and checks.
+Status-only edits and formatting that leave these parsed values unchanged
+are admitted on the next invocation, with raw hash changes recorded in
+roadmap_input_history. Attempts retain their original prompt/source
+fingerprints. Changing the underlying definition causes ROADMAP_CHANGED,
+even if the roadmap revision string was not changed. Guide, configuration,
+adapter identities and attempt budgets remain pinned.
+
+Existing checkpoints without roadmap_definition_sha256 are upgraded only
+when the exact original roadmap bytes still match roadmap_sha256 and pass
+current validation. If the bytes have changed, restore the original
+roadmap for migration or explicitly reconcile; do not guess the old
+definition or replace its hash. No automatic identifier renaming is done.
+An active runner uses its original in-memory input snapshot; status edits
+take effect on a new invocation, not as a live cancellation mechanism.
+grind explain shows actual parser errors, declared statuses, saved stages,
+offline effective statuses and fingerprint consistency without mutating
+state or contacting GitHub.
 
 ## Merge policy: automatic first, manual second
 
@@ -567,8 +662,8 @@ another roadmap with `-r` or `--roadmap` selects its *entire*
 versioned specification, including its merge policy; doing so
 must respect existing pinned Workflow state.
 
-**Do not switch the merge mode mid-Workflow.** The roadmap hash
-is pinned, so a change during execution causes
+**Do not switch the merge mode mid-Workflow.** The roadmap definition hash
+is pinned, so a change between invocations causes
 `ROADMAP_CHANGED` and requires explicit reconciliation rather
 than silently modifying merge behavior. See
 [Getting started: run or resume the next PR Cycle](GETTING_STARTED.md#6-run-or-resume-the-next-pr-cycle).

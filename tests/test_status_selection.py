@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import subprocess
@@ -12,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from codegrinder import engine
 from codegrinder.interfaces import Orchestrator, WorkflowContext, PreflightResult
-from codegrinder.roadmap import RoadmapFormatError, parse_roadmap
+from codegrinder.roadmap import RoadmapFormatError, parse_roadmap, roadmap_definition_sha256
 from codegrinder.selection import (
     PRSelectionError,
     SequentialPRSelector,
@@ -48,9 +49,14 @@ class TestSelection(unittest.TestCase):
                 self.assertFalse(is_completed(status))
 
     def test_roadmap_pending_aliases_and_unknown_status(self):
-        for status in ("pending", "PLANNED", "todo", "not started", "IN_PROGRESS", "open"):
+        for status in ("pending", "PLANNED", "todo", "to do", "not started", "not_started", "open"):
             self.assertEqual("PENDING", normalize_roadmap_status(status))
-        for status in ("done-ish", "review", ""):
+        for status in ("in progress", "IN_PROGRESS", "in-progress"):
+            self.assertEqual("IN_PROGRESS", normalize_roadmap_status(status))
+        for label, canonical in ((" blocked ", "BLOCKED"), ("FaIlEd", "FAILED"),
+                                 ("STOPPED", "STOPPED"), ("aborted", "STOPPED")):
+            self.assertEqual(canonical, normalize_roadmap_status(label))
+        for status in ("done-ish", "review", "", "skipped", "cancelled", "deferred"):
             with self.assertRaises(PRSelectionError):
                 normalize_roadmap_status(status)
 
@@ -68,14 +74,39 @@ class TestSelection(unittest.TestCase):
         with self.assertRaisesRegex(PRSelectionError, "DEPENDENCY_NOT_DONE"):
             selector.next_pr([prs[1]], {})
 
+    def test_sequential_status_admission_is_fail_closed(self):
+        selector = SequentialPRSelector()
+        prs = [{"id": "A", "depends_on": []}, {"id": "B", "depends_on": ["A"]}]
+        for status in ("BLOCKED", "FAILED", "STOPPED"):
+            prs[0]["status"] = status
+            for saved in ({}, {"A": {"stage": "PLAN"}}, {"A": {"stage": "REVIEW"}}):
+                with self.subTest(status=status, saved=saved), self.assertRaisesRegex(
+                    PRSelectionError, "ROADMAP_PR_HELD: A declared " + status
+                ):
+                    selector.next_pr(prs, saved)
+            with self.assertRaisesRegex(PRSelectionError, "ROADMAP_STATUS_CONFLICT"):
+                selector.next_pr(prs, {"A": {"stage": "DONE"}})
+        prs[0]["status"] = "IN_PROGRESS"
+        with self.assertRaisesRegex(PRSelectionError, "ROADMAP_IN_PROGRESS_UNTRACKED"):
+            selector.next_pr(prs, {})
+        self.assertEqual("A", selector.next_pr(prs, {"A": {"stage": "REVIEW"}})["id"])
+        prs[0]["status"] = "DONE"
+        with self.assertRaisesRegex(PRSelectionError, "ROADMAP_COMPLETION_UNVERIFIED"):
+            selector.next_pr(prs, {})
+        self.assertEqual("B", selector.next_pr(prs, {"A": {"stage": "DONE"}})["id"])
+
     def test_markdown_status_is_optional_and_normalized(self):
         raw = SAMPLE.read_text(encoding="utf-8")
         self.assertEqual("PENDING", parse_roadmap(raw)["prs"][0]["status"])
         self.assertNotIn("status", parse_roadmap(raw)["prs"][1])
-        for label in ("DONE", "  completed ", "- mErGeD"):
+        for label, canonical in (("DONE", "DONE"), ("  completed ", "DONE"), ("- mErGeD", "DONE"),
+                                 ("- blocked", "BLOCKED"), ("failed", "FAILED"), ("aborted", "STOPPED"),
+                                 ("in progress", "IN_PROGRESS")):
             with self.subTest(label=label):
                 text = raw.replace("### Status\npending", "### Status\n" + label, 1)
-                self.assertEqual("DONE", parse_roadmap(text)["prs"][0]["status"])
+                config = parse_roadmap(text)
+                self.assertEqual(canonical, config["prs"][0]["status"])
+                engine.validate_roadmap(config)
         without = raw.replace("### Status\npending\n\n", "", 1)
         self.assertNotIn("status", parse_roadmap(without)["prs"][0])
 
@@ -299,6 +330,133 @@ class TestOrchestrator(unittest.TestCase):
         with patch.object(engine, "run", return_value=subprocess.CompletedProcess([], 0, "{}", "")):
             with self.assertRaisesRegex(engine.StopWorkflow, "MERGE_EVIDENCE_INVALID"):
                 worker._verified_merge(pr)
+
+    def set_status(self, status):
+        raw = self.roadmap.read_text(encoding="utf-8")
+        start = raw.index("### Status\n") + len("### Status\n")
+        end = raw.index("\n", start)
+        self.roadmap.write_text(raw[:start] + status + raw[end:], encoding="utf-8")
+
+    def test_status_hold_preserves_checkpoint_and_blocks_all_entry_points(self):
+        worker = self.make_orchestrator()
+        entry = worker.entry("PR-001")
+        before = dict(entry)
+        worker.save()
+        self.set_status("blocked")
+        resumed = self.make_orchestrator()
+        self.assertEqual(before, resumed.entry("PR-001"))
+        with patch.object(resumed, "prepare") as prepare, \
+             patch.object(resumed, "preflight") as preflight, \
+             patch.object(resumed, "_check_authentication"), \
+             contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(2, resumed.run())
+            self.assertEqual(2, resumed.run(pr_id="PR-001"))
+            self.assertEqual(2, resumed.run(pr_id="PR-001", force=True))
+            self.assertEqual(2, resumed.process(follow=False))
+            with self.assertRaisesRegex(engine.StopWorkflow, "ROADMAP_PR_HELD"):
+                resumed.advance(resumed.config["prs"][0])
+            prepare.assert_not_called()
+            preflight.assert_not_called()
+        self.assertIn("ROADMAP_PR_HELD: PR-001 declared BLOCKED", errors.getvalue())
+        self.assertEqual(before, resumed.entry("PR-001"))
+        self.planner.execute.assert_not_called()
+        self.coder.execute.assert_not_called()
+        self.reviewer.execute.assert_not_called()
+
+    def test_releasing_roadmap_hold_does_not_reset_a_runtime_stop(self):
+        self.set_status("blocked")
+        worker = self.make_orchestrator()
+        entry = worker.entry("PR-001")
+        entry["stage"] = "BLOCKED"
+        entry["stopped_reason"] = "MAX_ATTEMPTS_REACHED"
+        entry["step_attempt_counts"]["plan"] = 3
+        worker.save()
+        self.set_status("pending")
+        resumed = self.make_orchestrator()
+        self.assertEqual("BLOCKED", resumed.entry("PR-001")["stage"])
+        self.assertEqual(3, resumed.entry("PR-001")["step_attempt_counts"]["plan"])
+        with patch.object(resumed, "advance") as advance:
+            self.assertEqual(2, resumed.process())
+            advance.assert_not_called()
+
+    def test_status_only_edit_keeps_definition_and_pins_new_raw_input(self):
+        worker = self.make_orchestrator()
+        entry = worker.entry("PR-001")
+        entry["stage"] = "REVIEW"
+        worker.save()
+        original = worker.state["roadmap_sha256"]
+        definition = worker.state["roadmap_definition_sha256"]
+        self.set_status("in-progress")
+        new = hashlib.sha256(self.roadmap.read_bytes()).hexdigest()
+        resumed = self.make_orchestrator()
+        self.assertEqual(definition, resumed.state["roadmap_definition_sha256"])
+        self.assertEqual(new, resumed.state["roadmap_sha256"])
+        self.assertNotEqual(original, new)
+        history = resumed.state["roadmap_input_history"]
+        self.assertEqual(1, len(history))
+        self.assertEqual((original, new), (history[0]["from_sha256"], history[0]["to_sha256"]))
+        self.assertEqual("REVIEW", resumed.entry("PR-001")["stage"])
+        self.assertEqual("PR-001", resumed.next_pr()["id"])
+        source = next(x for x in resumed.workflow_sources if x["role"] == "roadmap")
+        self.assertEqual(new, source["sha256"])
+        self.assertEqual(history, self.make_orchestrator().state["roadmap_input_history"])
+
+    def test_legacy_pin_migrates_only_from_exact_original_bytes(self):
+        worker = self.make_orchestrator()
+        worker.state.pop("roadmap_definition_sha256")
+        worker.state.pop("roadmap_input_history")
+        worker.save()
+        original = self.roadmap.read_bytes()
+        before = (self.state_dir / "state.json").read_bytes()
+        self.set_status("completed")
+        with self.assertRaisesRegex(engine.StopWorkflow, "ROADMAP_CHANGED: legacy checkpoint"):
+            self.make_orchestrator()
+        self.assertEqual(before, (self.state_dir / "state.json").read_bytes())
+        self.roadmap.write_bytes(original)
+        resumed = self.make_orchestrator()
+        self.assertEqual(roadmap_definition_sha256(resumed.config),
+                         resumed.state["roadmap_definition_sha256"])
+        self.set_status("completed")
+        final = self.make_orchestrator()
+        with patch.object(final, "_verified_merge", return_value=merged_evidence()):
+            final.reconcile_completed()
+        self.assertEqual("DONE", final.entry("PR-001")["stage"])
+
+    def test_definition_change_and_bad_pin_fail_without_state_mutation(self):
+        worker = self.make_orchestrator()
+        before = (self.state_dir / "state.json").read_bytes()
+        raw = self.roadmap.read_text(encoding="utf-8")
+        self.roadmap.write_text(raw.replace("merge-mode: manual", "merge-mode: auto"))
+        with self.assertRaisesRegex(engine.StopWorkflow, "ROADMAP_CHANGED"):
+            self.make_orchestrator()
+        self.assertEqual(before, (self.state_dir / "state.json").read_bytes())
+        self.roadmap.write_text(raw)
+        worker.state["roadmap_definition_sha256"] = "invalid"
+        worker.save()
+        with self.assertRaisesRegex(engine.StopWorkflow, "ROADMAP_CHANGED"):
+            self.make_orchestrator()
+
+    def test_completion_cannot_bypass_a_saved_coding_checkpoint(self):
+        worker = self.make_orchestrator()
+        worker.entry("PR-001")["stage"] = "CODE"
+        worker.save()
+        self.set_status("done")
+        resumed = self.make_orchestrator()
+        with patch.object(resumed, "_verified_merge", return_value=merged_evidence()):
+            with self.assertRaisesRegex(engine.StopWorkflow, "ROADMAP_COMPLETION_CHECKPOINT_CONFLICT"):
+                resumed.reconcile_completed()
+        self.assertEqual("CODE", resumed.entry("PR-001")["stage"])
+
+    def test_completion_with_matching_reviewed_head_reconciles_wait_merge(self):
+        worker = self.make_orchestrator()
+        worker.entry("PR-001").update(stage="WAIT_MERGE", accepted_head="reviewed-PR-001")
+        worker.save()
+        self.set_status("completed")
+        resumed = self.make_orchestrator()
+        with patch.object(resumed, "_verified_merge", return_value=merged_evidence()):
+            resumed.reconcile_completed()
+        self.assertEqual("DONE", resumed.entry("PR-001")["stage"])
+        self.assertEqual("PR-002", resumed.next_pr()["id"])
 
 
 if __name__ == "__main__":

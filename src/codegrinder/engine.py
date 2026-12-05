@@ -22,7 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from .roadmap import parse_roadmap
+from .roadmap import parse_roadmap, roadmap_definition_sha256, roadmap_input_status
+from .pr_identifiers import pr_identifier_key
 from .run_logging import WorkflowEventLogger, safe_error_code
 from .interfaces import (
     AgentExecutionError,
@@ -37,7 +38,10 @@ from .interfaces import (
     PreflightTask,
     PreflightResult,
 )
-from .selection import PRSelector, PRSelectionError, SequentialPRSelector, is_completed
+from .selection import (
+    PRSelector, PRSelectionError, SequentialPRSelector, is_completed,
+    ROADMAP_STATUSES, HOLD_STATUSES, roadmap_hold_reason,
+)
 from .selection_override import (
     SelectionOverrideError, selected_pr, selection_conflicts,
     override_warning, assess_force_safety, commit_force_selection,
@@ -64,7 +68,6 @@ STAGES = {
     "PLAN", "CODE", "VERIFY", "PUBLISH", "REVIEW",
     "REPLAN", "CODE_FIXUP", "FIXUP", "WAIT_MERGE", "DONE", "STOPPED", "BLOCKED",
 }
-PR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 class StopWorkflow(Exception):
     pass
@@ -128,11 +131,18 @@ def validate_roadmap(config: dict):
             raise StopWorkflow(f"ROADMAP_INVALID: {key} must be a positive integer")
     if not isinstance(config.get("required_checks"), list) or any(not isinstance(x, str) or not x for x in config["required_checks"]):
         raise StopWorkflow("ROADMAP_INVALID: required_checks must be a list of CI check names")
-    ids = set()
+    ids: set[str] = set()
+    portable_ids: set[str] = set()
     for pr in config["prs"]:
+        if not isinstance(pr, dict):
+            raise StopWorkflow("ROADMAP_INVALID: expected PR dictionary")
         pid = pr.get("id", "")
-        if not isinstance(pid, str) or not PR_ID_RE.fullmatch(pid) or pid in ids:
-            raise StopWorkflow(f"ROADMAP_INVALID: duplicate or invalid PR id {pid!r}")
+        try:
+            portable_id = pr_identifier_key(pid)
+        except ValueError as exc:
+            raise StopWorkflow(f"ROADMAP_INVALID: invalid PR id {pid!r}: {exc}") from exc
+        if portable_id in portable_ids:
+            raise StopWorkflow(f"ROADMAP_INVALID: duplicate or case-colliding PR id {pid!r}")
         if not isinstance(pr.get("title"), str) or not pr["title"].strip():
             raise StopWorkflow(f"ROADMAP_INVALID: title missing for {pid}")
         for key in ("goal",):
@@ -149,9 +159,10 @@ def validate_roadmap(config: dict):
         if any(p.startswith("/") or ".." in Path(p).parts for p in pr["allowed_paths"]):
             raise StopWorkflow(f"ROADMAP_INVALID: allowed_paths must be relative: {pid}")
         status = pr.get("status")
-        if status is not None and status not in {"DONE", "PENDING"}:
+        if status is not None and (not isinstance(status, str) or status not in ROADMAP_STATUSES):
             raise StopWorkflow(f"ROADMAP_INVALID: invalid canonical status for {pid}")
         ids.add(pid)
+        portable_ids.add(portable_id)
 
 
 def run(command: list[str], cwd: Path, *, timeout: int = 1800, stdin: str | None = None,
@@ -332,6 +343,7 @@ class DefaultOrchestrator:
         self.config = parse_roadmap(utf8(roadmap_bytes).replace("\r\n", "\n").replace("\r", "\n"))
         validate_roadmap(self.config)
         self.hash = hashlib.sha256(roadmap_bytes).hexdigest()
+        self.definition_hash = roadmap_definition_sha256(self.config)
         self.workflow_sources = [
             source_entry("roadmap", self.roadmap, roadmap_bytes),
             source_entry("authoring_guide", self.guide, guide_bytes),
@@ -339,8 +351,16 @@ class DefaultOrchestrator:
         self.state_file = self.state_dir / "state.json"
         if self.state_file.exists():
             self.state = load_json(self.state_file)
-            if self.state.get("roadmap_sha256") != self.hash:
-                raise StopWorkflow("ROADMAP_CHANGED: stop and reconcile the roadmap before continuing")
+            if not isinstance(self.state, dict) or not isinstance(self.state.get("prs"), dict):
+                raise StopWorkflow("WORKFLOW_STATE_INVALID")
+            input_status = roadmap_input_status(self.state, self.hash, self.definition_hash)
+            if input_status == "LEGACY_CHANGED":
+                raise StopWorkflow(
+                    "ROADMAP_CHANGED: legacy checkpoint requires the original exact roadmap bytes "
+                    "before migration; restore them or explicitly reconcile"
+                )
+            if input_status in {"DEFINITION_CHANGED", "INVALID"}:
+                raise StopWorkflow("ROADMAP_CHANGED: execution definition or fingerprint invalid; reconcile before continuing")
             if self.state.get("guide_sha256") != self.guide_hash:
                 raise StopWorkflow("GUIDE_CHANGED: stop and reconcile the guide before continuing")
             if self.state.get("configuration_sha256") != self.configuration_sha256:
@@ -354,8 +374,20 @@ class DefaultOrchestrator:
                 )
             if self.routing_active and self.state.get("attempt_routes") != self.attempt_routes:
                 raise StopWorkflow("ATTEMPT_ROUTING_CHANGED: reconcile old routing schedule")
+            if set(self.state["prs"]) - {pr["id"] for pr in self.config["prs"]}:
+                raise StopWorkflow("WORKFLOW_STATE_INVALID: unknown saved PR identifiers")
+            if input_status == "COMPATIBLE_UPDATE":
+                history = self.state.setdefault("roadmap_input_history", [])
+                if not isinstance(history, list):
+                    raise StopWorkflow("WORKFLOW_STATE_INVALID: roadmap_input_history")
+                history.append({"at": utcnow(), "from_sha256": self.state["roadmap_sha256"],
+                                "to_sha256": self.hash})
+                self.state["roadmap_sha256"] = self.hash
+            # Migrate an exact legacy input, without changing any execution evidence.
+            self.state["roadmap_definition_sha256"] = self.definition_hash
         else:
-            self.state = {"roadmap_sha256": self.hash, "guide_sha256": self.guide_hash,
+            self.state = {"roadmap_sha256": self.hash, "roadmap_definition_sha256": self.definition_hash,
+                          "roadmap_input_history": [], "guide_sha256": self.guide_hash,
                           "roadmap_revision": self.config["revision"], "agents": self.agents,
                           "configuration_sha256": self.configuration_sha256,
                           "attempt_limits": self.attempt_limits,
@@ -1440,6 +1472,12 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
     def advance(self, pr: dict):
         """Journal the invocation before preparing or invoking a non-idempotent step."""
         pid = pr["id"]
+        entry = self.state["prs"].get(pid, {})
+        reason = roadmap_hold_reason(pr, entry)
+        if reason is not None:
+            raise StopWorkflow(reason)
+        if pr.get("status") == "DONE" and not is_completed(entry.get("stage")):
+            raise StopWorkflow(f"ROADMAP_COMPLETION_UNVERIFIED: {pid}")
         stage = self.entry(pid)["stage"]
         if stage in ("DONE", "STOPPED", "BLOCKED"):
             return False
@@ -1514,7 +1552,15 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             if pr_id is not None:
                 pr = selected_pr(self.config, self.state, pr_id)
                 return pr
-            return self.selector.next_pr(self.config["prs"], self.state["prs"])
+            pr = self.selector.next_pr(self.config["prs"], self.state["prs"])
+            if pr is not None:
+                entry = self.state["prs"].get(pr["id"], {})
+                reason = roadmap_hold_reason(pr, entry)
+                if reason is not None:
+                    raise PRSelectionError(reason)
+                if pr.get("status") == "DONE" and not is_completed(entry.get("stage")):
+                    raise PRSelectionError(f"ROADMAP_COMPLETION_UNVERIFIED: {pr['id']}")
+            return pr
         except (PRSelectionError, SelectionOverrideError) as exc:
             # A just-merged selected PR completes this invocation; never
             # continue to another PR when selection was explicit.
@@ -1567,6 +1613,8 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                 ent is not None and is_completed(ent.get("stage"))
             ):
                 continue
+            if pr.get("status") in HOLD_STATUSES:
+                raise StopWorkflow(roadmap_hold_reason(pr, ent or {}) or "ROADMAP_STATUS_CONFLICT")
             evidence = self._verified_merge(pr)
             if ent is None:
                 ent = self.entry(pid)
@@ -1582,6 +1630,16 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             accepted = ent.get("accepted_head")
             if accepted is not None and evidence.get("headRefOid") != accepted:
                 raise StopWorkflow(f"MERGE_EVIDENCE_CONFLICT: {pid}: accepted_head")
+            stage = ent.get("stage")
+            if not is_completed(stage) and stage != "WAIT_MERGE":
+                # A declaration must not jump a partially executed or failed
+                # local cycle to DONE, even if a GitHub merge exists.
+                if (stage != "PLAN" or ent.get("execution") is not None or ent.get("history")
+                        or ent.get("active_plan") or ent.get("published_head")
+                        or any(ent.get("step_attempt_counts", {}).values())):
+                    raise StopWorkflow(f"ROADMAP_COMPLETION_CHECKPOINT_CONFLICT: {pid} at {stage}")
+            if stage == "WAIT_MERGE" and not accepted:
+                raise StopWorkflow(f"ROADMAP_COMPLETION_CHECKPOINT_CONFLICT: {pid} missing accepted head")
             ent.update(expected)
             if ent.get("stage") != "DONE":
                 self.transition(pid, "DONE", "reconciled verified GitHub merge")
@@ -1600,6 +1658,16 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                         raise StopWorkflow(
                             f"DEPENDENCY_MERGE_CONFLICT: {pid} requires {dependency}"
                         )
+
+    def _check_initial_roadmap_hold(self) -> None:
+        """Stop before agent preflights when the first unfinished PR is held."""
+        for pr in self.config["prs"]:
+            entry = self.state["prs"].get(pr["id"], {})
+            reason = roadmap_hold_reason(pr, entry)
+            if reason is not None:
+                raise StopWorkflow(reason)
+            if pr.get("status") != "DONE" and not is_completed(entry.get("stage")):
+                break
 
     def preflight(self) -> None:
         """Validate fixed adapters, or defer dynamic models until selection.
@@ -1667,6 +1735,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                     # still be alive. Recovery retains ownership of that decision.
                     self._check_authentication((GITHUB,), refresh=False, force=True)
                     self.recover_interrupted()
+                    self._check_initial_roadmap_hold()
                     self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()
                     self.reconcile_completed()
@@ -1720,7 +1789,14 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         current = None
         wait_started = None
         while True:
-            pr = self.next_pr(selected_pr_id) if selected_pr_id is not None else self.next_pr()
+            try:
+                pr = self.next_pr(selected_pr_id) if selected_pr_id is not None else self.next_pr()
+            except StopWorkflow as exc:
+                # Selection holds must not create or overwrite a PR checkpoint.
+                print(f"STOP: {exc}", file=sys.stderr)
+                self.logs.emit("WORKFLOW_SELECTION_BLOCKED", state="STOPPED",
+                               disposition="BLOCKED", error_code=safe_error_code(exc))
+                return 2
             if pr is None:
                 if selected_pr_id is None:
                     print("ROADMAP_COMPLETE: every PR confirmed merged")

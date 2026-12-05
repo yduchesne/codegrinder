@@ -42,6 +42,23 @@ not as `max-attempts` or roadmap metadata. Intentional breaking format
 changes require versioned examples, strict validation, documented
 migration, and preservation of existing durable workflow evidence.
 
+## Roadmap identifiers and status safety
+
+Use the shared PR identifier validator in pr_identifiers.py at every
+roadmap ID boundary. Never infer or normalize logical IDs, permit case-only
+collisions, accept Git-unsafe IDs or reuse the reserved forced-name suffix.
+The Markdown lexer must not interpret literal fenced/commented headings
+as structure. Keep grammar, diagnostics and regression tests synchronized.
+
+Roadmap status is operator intent, not runtime state or proof of merge.
+A held PR cannot be selected or forced; clearing the hold cannot reset
+a runtime failure or budget. Only the parsed execution definition,
+excluding status annotations, is used for compatibility on resume; raw
+roadmap hashes remain provenance. A legacy checkpoint without the
+definition pin must match the exact prior raw bytes before migration.
+Never change state hashes or invent prior execution evidence to make a
+modified definition resume.
+
 ## Per-attempt adapter routing requirements
 
 Agent selection is defined only by a **one-based**, per-PR-Cycle

@@ -243,11 +243,14 @@ optional `PRSelector`. The CLI constructs those dependencies; it does not
 own the lifecycle. The legacy `Controller` remains as a compatibility shim.
 
 `SequentialPRSelector` chooses the first incomplete PR whose declared
-predecessors are complete. The roadmap can optionally include one
-`### Status` field per PR with `pending`, `planned`, `in_progress`,
-`not started`, `DONE`, `complete`, `completed`, or `merged` (case-insensitive,
-with whitespace ignored). Completed aliases normalize to `DONE`; other
-accepted values normalize to `PENDING`.
+predecessors are complete. The roadmap uses strict `## PR-ID: title` headings and an optional
+`### Status` field per PR. Status aliases are case-insensitive and normalize
+to PENDING, IN_PROGRESS, DONE, BLOCKED, FAILED or STOPPED. The last three
+are operator holds: sequential execution stops at that PR without rewriting
+its saved checkpoint; even explicit PR selection and forced execution
+cannot override a hold on the selected PR. IN_PROGRESS requires a saved
+checkpoint. See [roadmap identifiers and statuses](docs/CONFIGURATION.md#pr-identifiers-and-roadmap-statuses)
+for the exact grammar, aliases and decision table.
 
 **Roadmap status is not merge evidence.** Before `grind run` selects work,
 the orchestrator reconciles every roadmap completion label and persisted
@@ -255,9 +258,10 @@ completion with a uniquely matching GitHub PR whose branch is
 `prflow/<PR-ID>`, whose base matches the roadmap, and whose state is
 `MERGED` with a merge timestamp and commit SHA. Missing, ambiguous,
 wrong-base, unmerged, or contradictory evidence triggers a hard stop;
-completion never silently skips unmerged work. Existing in-progress state is
-preserved when a PR is not completed. Roadmap revisions still require
-explicit state reconciliation because input hashes are pinned.
+completion never silently skips unmerged work or promotes a partially
+executed local PR to DONE. Existing in-progress state is preserved.
+A status-only edit is reconciled on the next invocation; changing the
+execution definition still requires explicit state reconciliation.
 
 ## Steps and contracts
 
@@ -271,7 +275,7 @@ explicit state reconciliation because input hashes are pinned.
 6. **Fix up** via Pi when necessary, within a limited budget; repeat verification and review.
 7. **Wait for merge** and required checks. Only GitHub-confirmed merges advance the roadmap.
 
-The entire run is pinned to SHA-256 hashes of the guide, roadmap, and (when present) TOML configuration. Changes to any of those inputs or to the adapter identities between resumptions stop the run for reconciliation. Runtime state, plans, session traces, and logs reside outside the checkout under `${XDG_STATE_HOME:-~/.local/state}/codegrinder/<stable-repo-roadmap-id>/`. A lock blocks concurrent execution of the same workflow.
+The run is pinned to SHA-256 hashes of the parsed roadmap execution definition, the guide, and (when present) TOML configuration. The exact roadmap file hash is separately retained for provenance; status annotations and formatting that leave the execution definition unchanged may change between invocations. Changes to the execution definition, guide, configuration or adapter identities require reconciliation. Legacy checkpoints can acquire the definition hash only from their exact original roadmap bytes. Runtime state, plans, session traces, and logs reside outside the checkout under `${XDG_STATE_HOME:-~/.local/state}/codegrinder/<stable-repo-roadmap-id>/`. A lock blocks concurrent execution of the same workflow.
 
 The roadmap controls merge behavior via `merge-mode` and specifies required CI checks via `required-checks`. With `merge-mode: auto`, Codegrinder requests GitHub auto-merge (squash) only after accepted review and passing required checks; GitHub protection/approval rules remain authoritative. With `merge-mode: manual`, Codegrinder waits in `WAIT_MERGE` for the operator to merge. In either mode, it advances only after **GitHub confirms the merge**, then selects the next unfinished PR. There is no merge-mode CLI flag. See [Getting started: run or resume the next PR Cycle](docs/GETTING_STARTED.md#6-run-or-resume-the-next-pr-cycle) and [Merge policy](docs/CONFIGURATION.md#merge-policy-automatic-first-manual-second).
 
