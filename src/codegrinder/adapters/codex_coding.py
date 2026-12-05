@@ -17,6 +17,7 @@ from ..interfaces import (
     AgentExecutionError, CodingProgress, CodingResult, CodingTask, PreflightResult, PreflightTask,
 )
 from ..authentication import AuthTarget, runtime_failure, wait_with_health
+from ..prompt_artifacts import verified_prompt
 from .codex import CodexAdapter
 from .pi import _private_binary, _terminate_process
 
@@ -50,6 +51,7 @@ class CodexCodingAdapter:
     async def execute_async(self, task: CodingTask) -> CodingResult:
         if task.phase not in {"code", "fixup"}:
             raise CodexCodingError("CODEX_CODING_PHASE_INVALID")
+        payload = verified_prompt(task.prompt, task.prompt_input).encode("utf-8")
         task.artifacts.mkdir(mode=0o700, parents=True, exist_ok=True)
         suffix = f"-{task.attempt_id}" if task.attempt_id else ""
         name = f"{task.phase}-{task.fixup_number}{suffix}"
@@ -188,7 +190,7 @@ class CodexCodingAdapter:
 
         async def send_prompt() -> None:
             assert process.stdin is not None
-            process.stdin.write(task.prompt.encode("utf-8"))
+            process.stdin.write(payload)
             await process.stdin.drain()
             process.stdin.close()
 

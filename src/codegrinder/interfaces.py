@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
 
 from .run_logging import LoggingSettings
+from .prompt_artifacts import PromptInput
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,7 @@ class StructuredTask:
     on_process_started: ProcessCallback | None = None
     on_health_check: Callable[[], None] | None = None
     health_interval_seconds: int = 300
+    prompt_input: PromptInput | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +139,7 @@ class CodingTask:
     on_process_started: ProcessCallback | None = None
     on_health_check: Callable[[], None] | None = None
     health_interval_seconds: int = 300
+    prompt_input: PromptInput | None = None
 
 
 @runtime_checkable

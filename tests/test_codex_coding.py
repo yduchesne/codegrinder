@@ -108,6 +108,7 @@ class TestCodexCoding(unittest.TestCase):
             self.assertEqual("exec", args[1])
             self.assertIn("--json", args)
             self.assertIn("--ephemeral", args)
+            self.assertNotIn(self.task.prompt, args)
             self.assertEqual("workspace-write", args[args.index("--sandbox") + 1])
             self.assertEqual("model_reasoning_effort=high", args[args.index("-c") + 1])
             self.assertTrue(kwargs["start_new_session"])

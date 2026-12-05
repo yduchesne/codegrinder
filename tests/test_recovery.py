@@ -424,11 +424,10 @@ class TestRecovery(unittest.TestCase):
 
     def test_recover_saved_plan_transition_without_new_agent(self):
         self.begin("PLAN", launched=True)
-        artifact = self.worker.artifact(self.pid) / "plan.md"
-        artifact.write_text(
+        self.worker._persist_handoff(self.pid, "plan.md", (
             "## Scope\n" + "Explanation. " * 30
             + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions\n"
-        )
+        ).encode("utf-8"))
         entry = self.worker.entry(self.pid)
         entry["stage"] = "CODE"
         entry["active_plan"] = "plan.md"
@@ -438,6 +437,32 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual("RECOVERED", resumed.entry(self.pid)["execution"]["status"])
         self.assertEqual("COMMITTED_TRANSITION_RECONCILED",
                          resumed.entry(self.pid)["execution"]["recovery"]["decision"])
+        self.coder.execute.assert_not_called()
+
+    def test_recovery_refuses_mutated_prompt_or_manifest(self):
+        for field in ("path", "manifest_path"):
+            with self.subTest(field=field):
+                record = self.begin("CODE", launched=True)
+                self.worker._persist_step_prompt(self.pid, "code", self.coder, None, "Frozen prompt", [])
+                Path(record["prompt_input"][field]).write_text("tampered", encoding="utf-8")
+                resumed = self.resumed()
+                with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_PROMPT_EVIDENCE_INVALID"):
+                    self.reconcile(resumed)
+                self.coder.execute.assert_not_called()
+                self.worker._finish_attempt(self.pid, "INTERRUPTED", "TEST_NEXT_ATTEMPT")
+
+    def test_recovery_refuses_unpinned_legacy_plan_transition(self):
+        self.begin("PLAN", launched=True)
+        (self.worker.artifact(self.pid) / "plan.md").write_text(
+            "## Scope\n" + "Explanation. " * 30
+            + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions\n"
+        )
+        entry = self.worker.entry(self.pid)
+        entry.update(stage="CODE", active_plan="plan.md")
+        self.worker.save()
+        resumed = self.resumed()
+        with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_PLAN_EVIDENCE_INVALID"):
+            self.reconcile(resumed, snapshot=dict(BASELINE))
         self.coder.execute.assert_not_called()
 
     def test_recover_saved_review_pass_without_second_review(self):

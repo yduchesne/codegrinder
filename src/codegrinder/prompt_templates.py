@@ -10,6 +10,8 @@ import re
 from pathlib import Path
 from typing import Mapping
 
+from .prompt_artifacts import PromptArtifactError, read_snapshot, source_entry
+
 PROMPT_ROOT = Path(__file__).resolve().parent / "prompts"
 STATE_STEPS = {
     "PLAN": "plan",
@@ -33,7 +35,7 @@ class PromptTemplateError(ValueError):
 
 def supplemental_prompt(
     *, step: str, state: str, variables: Mapping[str, str],
-    root: Path | None = None,
+    root: Path | None = None, sources: list[dict] | None = None,
 ) -> str:
     """Render selected package templates in lexical filename order.
 
@@ -73,11 +75,15 @@ def supplemental_prompt(
         for file in paths:
             if file.is_symlink() or not file.is_file():
                 raise PromptTemplateError(f"PROMPT_NOT_REGULAR_FILE: {file}")
-            size = file.stat().st_size
-            total_bytes += size
-            if size > _MAX_FILE_BYTES or total_bytes > _MAX_TOTAL_BYTES:
+            if file.stat().st_size > _MAX_FILE_BYTES:
                 raise PromptTemplateError(f"PROMPT_TOO_LARGE: {file}")
-            source = file.read_text(encoding="utf-8")
+            data = read_snapshot(file, limit=_MAX_FILE_BYTES)
+            total_bytes += len(data)
+            if total_bytes > _MAX_TOTAL_BYTES:
+                raise PromptTemplateError(f"PROMPT_TOO_LARGE: {file}")
+            source = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            if sources is not None:
+                sources.append(source_entry("supplemental_template", file, data))
             def expand(match: re.Match[str]) -> str:
                 name = match.group(1)
                 if name not in VARIABLES or name not in variables:
@@ -89,14 +95,14 @@ def supplemental_prompt(
             if expanded.strip():
                 texts.append(expanded.strip())
         return "\n\n".join(texts)
-    except (OSError, UnicodeError) as exc:
+    except (OSError, UnicodeError, PromptArtifactError) as exc:
         raise PromptTemplateError(f"PROMPT_UNREADABLE: {directory}") from exc
 
 
 def augment_prompt(
     original: str, *, step: str, state: str, variables: Mapping[str, str],
-    root: Path | None = None,
+    root: Path | None = None, sources: list[dict] | None = None,
 ) -> str:
     """Append selected supplemental instructions without replacing baseline text."""
-    extra = supplemental_prompt(step=step, state=state, variables=variables, root=root)
+    extra = supplemental_prompt(step=step, state=state, variables=variables, root=root, sources=sources)
     return original + "\n\n" + extra if extra else original

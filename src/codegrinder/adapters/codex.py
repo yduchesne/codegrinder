@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from ..interfaces import AgentExecutionError, PreflightResult, PreflightTask, StructuredTask
 from ..authentication import AuthTarget, auth_code, communicate_with_health, runtime_failure
+from ..prompt_artifacts import verified_prompt
 
 
 class CodexAdapterError(AgentExecutionError):
@@ -75,6 +76,7 @@ class CodexAdapter:
         return PreflightResult.passed()
 
     def execute(self, task: StructuredTask) -> dict:
+        prompt = verified_prompt(task.prompt, task.prompt_input)
         task.artifacts.mkdir(parents=True, exist_ok=True)
         output = task.artifacts / (task.phase + ".json")
         if output.exists():
@@ -87,8 +89,8 @@ class CodexAdapter:
         ]
         if task.on_process_started is None and task.on_health_check is None:
             completed = subprocess.run(
-                args, cwd=task.worktree, input=task.prompt,
-                capture_output=True, text=True,
+                args, cwd=task.worktree, input=prompt,
+                capture_output=True, text=True, encoding="utf-8",
                 timeout=task.timeout_seconds, check=False,
             )
         else:
@@ -97,13 +99,13 @@ class CodexAdapter:
             process = subprocess.Popen(
                 args, cwd=task.worktree, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, start_new_session=True,
+                text=True, encoding="utf-8", start_new_session=True,
             )
             try:
                 if task.on_process_started is not None:
                     task.on_process_started(process.pid)
                 stdout, stderr = communicate_with_health(
-                    process, prompt=task.prompt, timeout=task.timeout_seconds,
+                    process, prompt=prompt, timeout=task.timeout_seconds,
                     callback=task.on_health_check, interval=task.health_interval_seconds,
                 )
             except BaseException:

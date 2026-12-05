@@ -450,3 +450,20 @@ configured attempt overrides. `grind explain` remains offline and reports
 saved authentication checks and suspension information. An unavailable
 expiry is displayed as UNKNOWN, never as an unlimited session lifetime.
 See [authentication monitoring](docs/CONFIGURATION.md#authentication-monitoring).
+
+## File-backed agent inputs and handoff provenance
+
+Every journaled PLAN, CODE, REVIEW, REPLAN and CODE_FIXUP invocation
+persists its exact assembled UTF-8 prompt and a versioned provenance
+manifest under `<state-dir>/inputs/<PR-ID>/<attempt-id>.prompt.md` and
+`<attempt-id>.manifest.json`. Both Pi and Codex receive the verified
+payload on stdin, never as a large command-line argument. Prompts are
+not copied into operational logs; the log records byte counts and
+`grind explain` reports saved artifact paths and digests.
+
+Plans and versioned feedback are immutable SHA-256-bound handoffs,
+verified before consumption. Interrupted attempts with prompt evidence
+must pass the existing recovery checks plus prompt/manifest verification.
+Older active workflows with unpinned plan/feedback must be reconciled
+rather than silently trusting their current file contents. See
+[Architecture: file-backed step inputs](docs/ARCHITECTURE.md#file-backed-step-inputs-and-handoff-integrity).

@@ -116,6 +116,7 @@ class TestAdapterContracts(unittest.TestCase):
             )
             self.assertIn("--no-session", invocations[1])
             self.assertIn("--no-tools", invocations[1])
+            self.assertFalse(any("CODEGRINDER_PREFLIGHT_OK" in arg for arg in invocations[1]))
             self.assertIn("example-provider", invocations[1])
             self.assertIn("model-x", invocations[1])
             position = invocations[1].index("--thinking")

@@ -226,3 +226,26 @@ AUTHORIZATION_DENIED, check required permissions rather than retrying
 the login blindly. Resume with `grind run` after resolving the issue.
 Never delete an attempt journal or reset a PR's attempt budget; ordinary
 recovery still decides whether replay is safe.
+
+## Prompt and handoff integrity failures
+
+For `PROMPT_ARTIFACT_*`, `PROMPT_MANIFEST_*`,
+`PROMPT_PAYLOAD_MISMATCH`, `HANDOFF_*`, or
+`RECOVERY_PROMPT_*`, inspect the attempt journal and the private input
+files reported by `grind explain`. A missing or different digest,
+unexpected path, conflicting immutable artifact, or unsafe file type
+is a stop, not a cue to repeat coding. Restore only independently
+verified original bytes or reconcile the interrupted workflow. The
+existing attempt and recovery policies remain authoritative.
+
+`HANDOFF_UNPINNED` can occur when upgrading a workflow whose active
+plan or feedback predates integrity pins. Codegrinder does not blindly
+adopt an existing file as trusted. Complete/reconcile the old workflow
+using the original version or use an explicitly safe restart; do not
+manually mint new pins from unverified files.
+
+Pi no longer receives the prompt as a positional argument. Its
+noninteractive JSON mode must support non-TTY stdin as described in
+the [CLI documentation](https://docs.pi.dev/latest/cli). A local
+transport failure or provider context limit still stops the workflow.
+Do not expose the saved prompts or raw event files in operational logs.

@@ -183,7 +183,7 @@ class ControllerFixture(unittest.TestCase):
 
     def test_review_accepts_or_requests_fixup(self):
         self.controller.entry(self.pid)["published_head"] = "abc"
-        (self.controller.artifact(self.pid) / "plan.md").write_text(VALID_PLAN)
+        self.controller._persist_handoff(self.pid, "plan.md", VALID_PLAN.encode("utf-8"))
         report = report_path(
             self.controller.artifact(self.pid), phase="code",
             fixup_number=0, attempt_id="PR-001-00000001",
@@ -307,7 +307,7 @@ class ControllerFixture(unittest.TestCase):
                 with self.subTest(stage=stage), patch.object(self.controller, method) as mocked:
                     self.controller.entry(self.pid)["stage"] = stage
                     if stage == "CODE":
-                        (self.controller.artifact(self.pid) / "plan.md").write_text(VALID_PLAN)
+                        self.controller._persist_handoff(self.pid, "plan.md", VALID_PLAN.encode("utf-8"))
                     self.controller.advance(self.pr)
                     mocked.assert_called_once()
             self.controller.entry(self.pid)["stage"] = "FIXUP"
@@ -320,8 +320,8 @@ class ControllerFixture(unittest.TestCase):
             self.controller.entry(self.pid)["stage"] = "CODE_FIXUP"
             self.controller.entry(self.pid)["fixups"] = 1
             self.controller.entry(self.pid)["active_plan"] = "plan-fixup-1.md"
-            (self.controller.artifact(self.pid) / "plan-fixup-1.md").write_text(VALID_PLAN)
-            (self.controller.artifact(self.pid) / "feedback-1.json").write_text('{"findings":[{"id":"F1"}]}')
+            self.controller._persist_handoff(self.pid, "plan-fixup-1.md", VALID_PLAN.encode("utf-8"))
+            self.controller._persist_handoff(self.pid, "feedback-1.json", b'{"findings":[{"id":"F1"}]}')
             with patch.object(self.controller, "_coding") as coder:
                 self.controller.advance(self.pr)
             coder.assert_called_once()

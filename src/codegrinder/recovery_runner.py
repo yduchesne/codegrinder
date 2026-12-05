@@ -13,6 +13,7 @@ from typing import Any, NoReturn
 from .interfaces import CodingResult
 from .coding_reports import CodingReportError, verified_report
 from .step_results import StepResult
+from .prompt_artifacts import PromptArtifactError, validate_prompt_input
 from .recovery import RecoveryError, process_status, validate_attempt, worktree_snapshot
 
 
@@ -228,8 +229,12 @@ class RecoveryCoordinator:
             path = self.c.artifact(pid) / filename
             if ent.get("active_plan") != filename or not path.is_file():
                 self.block(pid, "RECOVERY_PLAN_EVIDENCE_MISSING")
-            # The existing plan must remain a validated, nonempty artifact.
-            text = path.read_text(encoding="utf-8")
+            # Recovered transitions must prove the same pinned plan bytes.
+            from .engine import StopWorkflow
+            try:
+                _, text = self.c._active_plan(pid)
+            except (StopWorkflow, PromptArtifactError):
+                self.block(pid, "RECOVERY_PLAN_EVIDENCE_INVALID")
             if len(text) < 300 or not all(
                 heading in text for heading in (
                     "## Scope", "## Steps", "## Tests",
@@ -260,6 +265,15 @@ class RecoveryCoordinator:
                 self.block(pid, "RECOVERY_REVIEW_EVIDENCE_MISSING")
             if stage == "REPLAN" and not ent.get("active_feedback"):
                 self.block(pid, "RECOVERY_REVIEW_EVIDENCE_MISSING")
+        if stage == "REPLAN":
+            from .engine import StopWorkflow
+            try:
+                feedback_name = ent.get("active_feedback")
+                if feedback_name != f"feedback-{ent.get('fixups')}.json":
+                    self.block(pid, "RECOVERY_FEEDBACK_EVIDENCE_INVALID")
+                self.c._read_handoff(pid, feedback_name, role="current_feedback")
+            except (StopWorkflow, PromptArtifactError, TypeError):
+                self.block(pid, "RECOVERY_FEEDBACK_EVIDENCE_INVALID")
         if previous == "WAIT_MERGE" and not (ent.get("merged_at") and ent.get("merge_commit")):
             self.block(pid, "RECOVERY_MERGE_EVIDENCE_MISSING")
         self.resolved(pid, "COMMITTED_TRANSITION_RECONCILED", retry=False)
@@ -401,6 +415,19 @@ class RecoveryCoordinator:
                     self.block(pid, "RECOVERY_PREVIOUS_PROCESS_ACTIVE")
                 if status == "UNKNOWN":
                     self.block(pid, "RECOVERY_PROCESS_IDENTITY_UNKNOWN")
+            if ("prompt_input" in record or "prompt_provenance_version" in record
+                    or "prompt_input" in audited or "prompt_provenance_version" in audited):
+                if (record.get("prompt_provenance_version") != 1
+                        or audited.get("prompt_provenance_version") != 1
+                        or record.get("prompt_input") != audited.get("prompt_input")):
+                    self.block(pid, "RECOVERY_PROMPT_JOURNAL_MISMATCH")
+                try:
+                    validate_prompt_input(
+                        self.c._input_dir(pid), attempt_id=record["id"], pr_id=pid,
+                        stage=record["stage"], raw=record.get("prompt_input"),
+                    )
+                except PromptArtifactError:
+                    self.block(pid, "RECOVERY_PROMPT_EVIDENCE_INVALID")
             stage = ent.get("stage")
             if stage != record["stage"]:
                 self._changed_stage(pid, record, stage)

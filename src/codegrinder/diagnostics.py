@@ -18,6 +18,7 @@ from .roadmap import RoadmapFormatError, parse_roadmap
 from .selection import PRSelectionError, SequentialPRSelector, is_completed
 from .recovery import process_status
 from .step_results import StepResult
+from .prompt_artifacts import valid_fingerprint
 
 MAX_STATE_BYTES = 16 * 1024 * 1024
 
@@ -348,6 +349,21 @@ def explain(
                 f"  Execution status: {status or 'UNKNOWN'}",
                 f"  Recovery disposition: {decision}",
             ])
+            prompt_input = record.get("prompt_input")
+            if isinstance(prompt_input, dict) and valid_fingerprint({
+                "sha256": prompt_input.get("sha256"), "size_bytes": prompt_input.get("size_bytes"),
+            }) and isinstance(prompt_input.get("path"), str) and isinstance(prompt_input.get("manifest_path"), str):
+                lines.extend([
+                    f"  Prompt size (bytes): {prompt_input['size_bytes']}",
+                    f"  Prompt SHA-256: {prompt_input['sha256']}",
+                    f"  Prompt artifact: {prompt_input['path']}",
+                    f"  Prompt manifest: {prompt_input['manifest_path']}",
+                    "  Prompt evidence: saved metadata, not reverified",
+                ])
+            elif prompt_input is not None:
+                lines.append("  Prompt evidence: INVALID (reconciliation required)")
+            else:
+                lines.append("  Prompt evidence: N/A (not generated or legacy attempt)")
             if status == "RUNNING":
                 identity = record.get("process")
                 observed = process_status(identity) if identity else "NOT_RECORDED"

@@ -643,3 +643,82 @@ The monitor never requests credentials or logs raw authentication
 stdout/stderr. Expiry metadata is optional and independently represents
 access and refresh tokens. No unsupported expiry is guessed. See
 [Configuration](CONFIGURATION.md#authentication-monitoring).
+
+## File-backed step inputs and handoff integrity
+
+Agent adapters do not pipe one another's raw stdout. The orchestrator
+owns typed task/result contracts and the durable artifacts. Before
+admitting and launching each journaled agent invocation (PLAN, CODE,
+REVIEW, REPLAN, CODE_FIXUP), it assembles the complete prompt, including
+selected supplemental templates, writes its UTF-8 bytes privately and
+atomically, then writes the version-1 provenance manifest.
+
+```text
+<state-dir>/
+  inputs/<PR-ID>/
+    <attempt-id>.prompt.md
+    <attempt-id>.manifest.json
+  artifacts/<PR-ID>/
+    plan.md
+    feedback-1.json
+    plan-fixup-1.md
+    code-0-<attempt-id>.report.md
+  attempts/<PR-ID>/<attempt-id>.json
+  state.json
+```
+
+Forced selections use their distinct worktree/artifact label for the
+input directory; the attempt counter remains monotonic. Both files
+are mode 0600 in a mode-0700 directory, fsynced and published without
+replacing conflicting prior bytes. An identical orphan can be adopted;
+a differing artifact at the same identity is a stop. The state and
+attempt journal pin both SHA-256 digests, byte counts and paths before
+the subprocess is launched. A manifest records PR ID, attempt ID,
+stage, phase, selected adapter identity, worktree baseline, prompt
+encoding and provenance sources (absolute path, role, digest, byte
+count). Sources include the frozen roadmap/guide, applicable schema
+and supplemental templates, active plan, applicable current and prior
+feedback, coding report and available check logs. A source digest
+describes its snapshot at prompt assembly: mutable check logs may
+subsequently be replaced, but the exact prompt including excerpts
+remains available.
+
+The adapter verifies its prompt bytes and manifest digest against the
+task's reference. Pi uses a private anonymous temporary file as stdin
+in JSON mode, eliminating the per-argument OS limit and prompt exposure
+in argv. Both Codex adapters also use stdin; the Pi model preflight
+probe uses stdin too. Stdout/stderr retain their existing JSONL or
+diagnostic roles. The 16 MiB UTF-8 limit for prompt and immutable
+handoff artifacts is a local safety bound, not a guarantee that the
+model's context window or output budget can handle that much input.
+Review log snapshots are bounded at 128 MiB per file; their existing
+small text tails are embedded in the review prompt. Codegrinder does
+not estimate provider token counts heuristically.
+
+`plan.md`, `plan-fixup-N.md`, and `feedback-N.json` are persisted
+with immutable names and pinned in the PR's `handoff_artifacts` index
+before advancing the stage. Consumers verify the pinned bytes rather
+than trust current filenames or headings. The compatibility
+`fixup.json` is not an authoritative input. Review findings still
+require a new approved corrective plan before CODE_FIXUP. Coding
+report verification retains the existing attempt-bound digest check.
+
+A resumed RUNNING attempt with recorded prompt provenance must match
+the attempt journal and independently derived paths, both file digests
+and manifest identity. A recovered plan or feedback transition must
+prove its handoff digest. Missing/conflicting/tampered evidence fails
+closed; no prompt artifact authorizes replay of uncertain side effects.
+Legacy attempts without prompt provenance retain the existing recovery
+rules, but consumption of an unpinned plan/feedback or recovery of its
+committed transition is refused. Do not regenerate a digest from
+unverified legacy bytes to bypass the gate.
+
+`PROMPT_PERSISTED` operational events contain only metadata including
+`prompt_bytes`; `grind explain` exposes saved prompt/manifest paths,
+digest and byte count without loading their contents or claiming live
+verification. Input files can contain confidential project information.
+They are not placed in the target checkout, committed, or automatically
+deleted. Treat the runner and its state directory as trusted; hashes
+are integrity evidence, not protection from an adversary able to
+rewrite both the state and the files. Direct library calls without an
+orchestrator attempt journal remain compatible with string tasks.

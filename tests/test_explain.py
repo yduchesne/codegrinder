@@ -68,6 +68,22 @@ class TestExplain(unittest.TestCase):
         lock.assert_not_called()
         return output.getvalue()
 
+    def test_explain_displays_prompt_metadata_without_reading_payload(self):
+        self.saved({"PR-001": {
+            "stage": "CODE", "execution": {
+                "id": "PR-001-00000001", "stage": "CODE", "status": "RUNNING",
+                "prompt_input": {
+                    "sha256": "a" * 64, "size_bytes": 320000,
+                    "path": "/not/read/attempt.prompt.md",
+                    "manifest_path": "/not/read/attempt.manifest.json",
+                },
+            },
+        }})
+        output = self.run_explain()
+        self.assertIn("Prompt size (bytes): 320000", output)
+        self.assertIn("Prompt artifact: /not/read/attempt.prompt.md", output)
+        self.assertIn("Prompt evidence: saved metadata, not reverified", output)
+
     def test_explain_displays_one_based_routing_without_running_an_agent(self):
         self.conf.write_text(
             self.conf.read_text(encoding="utf-8")

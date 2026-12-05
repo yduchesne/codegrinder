@@ -135,6 +135,7 @@ class WorkflowEventLogger:
         duration_ms: int | None = None, error_code: str | None = None,
         execution_status: str | None = None, outcome: str | None = None,
         verdict: str | None = None, failure_category: str | None = None,
+        prompt_bytes: int | None = None,
     ) -> None:
         fields = (
             f"event={_token(event)} pr={_token(pr_id) if pr_id else '_run'} "
@@ -143,6 +144,8 @@ class WorkflowEventLogger:
         )
         if duration_ms is not None:
             fields += f" duration_ms={max(0, int(duration_ms))}"
+        if prompt_bytes is not None:
+            fields += f" prompt_bytes={max(0, int(prompt_bytes))}"
         if error_code:
             fields += f" error_code={_token(error_code)}"
         if execution_status:

@@ -6,6 +6,7 @@ interactions are mocked. No real Codex, Pi, git push, or network is used.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import subprocess
@@ -329,6 +330,50 @@ class TestSimulatedRoadmap(unittest.TestCase):
         self.assertEqual("DONE", transitions[-1])
         persisted = json.loads((self.state / "state.json").read_text())
         self.assertEqual("DONE", persisted["prs"]["PR-002"]["stage"])
+        tasks = self.planner.calls + self.coder.calls + self.reviewer.calls
+        seen = set()
+        for task in tasks:
+            item = task.prompt_input
+            self.assertIsNotNone(item)
+            self.assertNotIn(item.path, seen)
+            seen.add(item.path)
+            payload = Path(item.path).read_bytes()
+            self.assertEqual(task.prompt.encode("utf-8"), payload)
+            self.assertEqual(hashlib.sha256(payload).hexdigest(), item.sha256)
+            self.assertEqual(len(payload), item.size_bytes)
+            self.assertEqual(0o600, Path(item.path).stat().st_mode & 0o777)
+            manifest_bytes = Path(item.manifest_path).read_bytes()
+            self.assertEqual(hashlib.sha256(manifest_bytes).hexdigest(), item.manifest_sha256)
+            self.assertEqual(0o600, Path(item.manifest_path).stat().st_mode & 0o777)
+            manifest = json.loads(manifest_bytes)
+            self.assertEqual(task.pr_id, manifest["pr_id"])
+            self.assertEqual(task.attempt_id, manifest["attempt_id"])
+            self.assertEqual(task.phase, manifest["phase"])
+            self.assertEqual(item.sha256, manifest["prompt"]["sha256"])
+            self.assertEqual(len(payload), manifest["prompt"]["size_bytes"])
+            roles = {source["role"] for source in manifest["sources"]}
+            self.assertTrue({"roadmap", "authoring_guide"} <= roles)
+            if task.phase != "plan":
+                self.assertIn("active_plan", roles)
+            if task.phase == "fixup" or task.phase.startswith("replan-"):
+                self.assertIn("current_feedback", roles)
+            if task.phase.startswith("review-"):
+                self.assertIn("coding_report", roles)
+            journal = json.loads(self.controller._attempt_path(task.pr_id, task.attempt_id).read_text())
+            self.assertEqual(item.sha256, journal["prompt_input"]["sha256"])
+            self.assertEqual(1, journal["prompt_provenance_version"])
+            for source in manifest["sources"]:
+                if source["role"] not in {"check_stdout", "check_stderr"}:
+                    self.assertEqual(hashlib.sha256(Path(source["path"]).read_bytes()).hexdigest(),
+                                     source["sha256"])
+        self.assertEqual(len(tasks), len(seen))
+        entry = persisted["prs"]["PR-001"]
+        for name in ("plan.md", "feedback-1.json", "plan-fixup-1.md"):
+            raw = (self.controller.artifact("PR-001") / name).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), entry["handoff_artifacts"][name]["sha256"])
+        self.assertIn("prompt_bytes=", "\n".join(
+            p.read_text() for p in (self.state / "logs" / "PR-001").glob("*.log")
+        ))
 
     def test_prompts_selected_by_step_and_state_during_real_orchestration(self):
         from codegrinder import prompt_templates

@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sys
+from dataclasses import replace
 import tempfile
 import unittest
 from pathlib import Path
@@ -78,6 +80,8 @@ class TestPiStream(unittest.TestCase):
         async def spawn(*args, **kwargs):
             self.assertEqual("pi", args[0])
             self.assertIn("test-model", args)
+            self.assertNotIn(self.task.prompt, args)
+            self.assertEqual(self.task.prompt.encode("utf-8"), kwargs["stdin"].read())
             return fake
         with patch("codegrinder.adapters.pi.asyncio.create_subprocess_exec", side_effect=spawn):
             return self.adapter.execute(self.task)
@@ -106,6 +110,27 @@ class TestPiStream(unittest.TestCase):
         self.assertEqual("COMPLETED", json.loads(
             (self.task.artifacts / "code-0.result.json").read_text()
         )["status"])
+
+    def test_real_subprocess_accepts_large_utf8_prompt_without_argv_limit(self):
+        # A fake executable exercises the actual Linux subprocess transport,
+        # not Pi's service or a mocked subprocess boundary.
+        payload = ("A large implementation plan — café.\n" * 10000)
+        self.assertGreater(len(payload.encode("utf-8")), 128 * 1024)
+        script = self.root / "fake-pi"
+        expected = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        script.write_text(
+            "#!" + sys.executable + "\nimport hashlib, sys\n"
+            + "assert all(len(arg.encode('utf-8')) < 1024 for arg in sys.argv)\n"
+            + "assert hashlib.sha256(sys.stdin.buffer.read()).hexdigest() == " + repr(expected) + "\n"
+            + "sys.stdout.buffer.write(" + repr(good_events()) + ")\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o700)
+        result = replace(self.adapter, executable=str(script)).execute(
+            replace(self.task, prompt=payload, timeout_seconds=10)
+        )
+        self.assertEqual("COMPLETED", result.status)
+        self.assertEqual("Sensitive final content", Path(result.final_report_path).read_text())
 
     def test_uses_only_last_assistant_final_text_not_intermediate_or_tool_output(self):
         prefix = b"".join((

@@ -780,3 +780,16 @@ authorize repeating ambiguous external effects. After correcting the
 credentials, run `grind run` again. Partial coding changes may require
 the existing bounded recovery/replanning procedure. Configuration
 changes remain subject to the existing TOML pinning rules.
+
+## Agent prompt artifacts
+
+Prompt persistence requires no TOML setting. Journaled agent steps
+write exact prompts and manifests into `<state-dir>/inputs/<PR-ID>/`
+(or the forced-selection artifact label). `grind explain` displays
+saved paths, size in bytes and SHA-256 digest. `[logging].directory`
+does not relocate these artifacts. Both Pi and Codex use stdin for
+prompt content. The local limit on prompts and immutable handoff
+artifacts is 16 MiB; actual model limits remain provider-specific.
+Review input log snapshots are individually bounded at 128 MiB.
+These private files contain the full prompt, unlike operational logs;
+protect and retain them with the workflow state.

@@ -7,6 +7,7 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -17,6 +18,7 @@ from ..interfaces import (
 )
 from ..coding_reports import CodingReportError, extract_final_report, persist_report, report_path
 from ..authentication import AuthTarget, auth_code, pi_event_auth_code, runtime_failure, wait_with_health
+from ..prompt_artifacts import verified_prompt
 
 
 class PiAdapterError(AgentExecutionError):
@@ -98,9 +100,9 @@ class PiAdapter:
                     "--no-extensions", "--no-skills", "--no-context-files",
                     "--provider", self.provider, "--model", self.model,
                     "--thinking", self.reasoning_effort,
-                    "Reply with exactly CODEGRINDER_PREFLIGHT_OK. Do not use tools.",
                 ],
-                cwd=task.repo, capture_output=True, text=True,
+                cwd=task.repo, capture_output=True, text=True, encoding="utf-8",
+                input="Reply with exactly CODEGRINDER_PREFLIGHT_OK. Do not use tools.",
                 timeout=timeout, check=False,
             )
         except FileNotFoundError:
@@ -162,14 +164,21 @@ class PiAdapter:
         args = [
             self.executable, "--mode", "json", "--provider", self.provider,
             "--model", self.model, "--thinking", self.reasoning_effort,
-            "--session-dir", str(session_dir), task.prompt,
+            "--session-dir", str(session_dir),
         ]
+        payload = verified_prompt(task.prompt, task.prompt_input).encode("utf-8")
         try:
-            process = await asyncio.create_subprocess_exec(
-                *args, cwd=str(task.worktree),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
+            # Pi reads non-TTY stdin in JSON mode. A private temporary file
+            # supplies the verified bytes without ARG_MAX limits, process-list
+            # exposure, or a pipe writer that can deadlock before stdout drains.
+            with tempfile.TemporaryFile(mode="w+b", dir=task.artifacts) as input_file:
+                input_file.write(payload)
+                input_file.seek(0)
+                process = await asyncio.create_subprocess_exec(
+                    *args, cwd=str(task.worktree), stdin=input_file,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
+                )
         except OSError as exc:
             raise PiAdapterError("PI_LAUNCH_FAILED") from exc
         try:
