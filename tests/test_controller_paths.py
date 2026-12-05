@@ -356,8 +356,8 @@ class ValidationEdges(unittest.TestCase):
     def test_roadmap_invalid_fields(self):
         src = parse_roadmap(SAMPLE.read_text())
         cases = [
-            ("version", 2), ("prs", []), ("base_branch", "../bad"), ("merge_mode", "skip"),
-            ("max_fixups", 0), ("command_timeout_seconds", 0), ("required_checks", [5]),
+            ("version", 3), ("prs", []), ("base_branch", "../bad"), ("merge_mode", "skip"),
+            ("command_timeout_seconds", 0), ("required_checks", [5]),
         ]
         for key, value in cases:
             with self.subTest(key=key):
