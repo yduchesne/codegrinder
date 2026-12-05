@@ -63,7 +63,7 @@ grind --conf /path/to/project-agents.toml run \
 grind run --conf /path/to/project-agents.toml -g guide.md -r roadmap.md
 ```
 
-`run` processes the entire ordered roadmap, automatically resuming the next incomplete PR. Paths are resolved independently: `-g` / `--guide` overrides `[plan.guide].path`, while `-r` / `--roadmap` overrides `[plan.roadmap].path`. If a flag is absent, its corresponding TOML path is used; if neither is defined, `grind run` stops with an actionable error. Both CLI paths and TOML paths resolve relative to the current working directory when relative; absolute paths are used as supplied (both accept `~` expansion). The `--conf` file can be located anywhere: its directory does **not** change the base for `[plan.roadmap].path` or `[plan.guide].path`. The roadmap must use the *strict versioned Markdown format* shown in [`examples/roadmap.v1.md`](examples/roadmap.v1.md), not an unstructured prose roadmap.
+`run` processes the entire ordered roadmap, automatically resuming the next incomplete PR. Paths are resolved independently: `-g` / `--guide` overrides `[plan.guide].path`, while `-r` / `--roadmap` overrides `[plan.roadmap].path`. If a flag is absent, its corresponding TOML path is used; if neither is defined, `grind run` stops with an actionable error. Both CLI paths and TOML paths resolve relative to the current working directory when relative; absolute paths are used as supplied (both accept `~` expansion). The `--conf` file can be located anywhere: its directory does **not** change the base for `[plan.roadmap].path` or `[plan.guide].path`. The roadmap must use the *strict versioned Markdown format* shown in [`examples/roadmap.v2.md`](examples/roadmap.v2.md), not an unstructured prose roadmap.
 
 ### PR selection and forced planning
 
@@ -205,7 +205,7 @@ explicit state reconciliation because input hashes are pinned.
 
 The entire run is pinned to SHA-256 hashes of the guide, roadmap, and (when present) TOML configuration. Changes to any of those inputs or to the adapter identities between resumptions stop the run for reconciliation. Runtime state, plans, session traces, and logs reside outside the checkout under `${XDG_STATE_HOME:-~/.local/state}/codegrinder/<stable-repo-roadmap-id>/`. A lock blocks concurrent execution of the same workflow.
 
-The roadmap controls manual vs protected auto-merge and specifies required CI check names. See the example's `Merge-Mode` and `Required-Checks`. A missing required CI check never counts as a pass.
+The roadmap controls manual vs protected auto-merge and specifies required CI check names. See the example's `merge-mode` and `required-checks`. A missing required CI check never counts as a pass.
 
 ## Safety and limitations
 
@@ -400,7 +400,7 @@ Deterministic verification failures also route through `REPLAN`, so their
 diagnostics are incorporated into an explicit corrective plan rather than
 being given to the coding agent as design instructions. A reviewer `STOP`,
 invalid review output, adapter failure, impossible corrective plan, or
-exhausted `Max-Fixups` budget fails closed. A legacy persisted `FIXUP`
+exhausted per-step `max_attempts` budget enters terminal `BLOCKED`. A legacy persisted `FIXUP`
 stage from previous versions requires explicit state reconciliation; it
 cannot silently bypass the new planning requirement. Every corrective
 attempt preserves its own versioned feedback and plan artifacts.
