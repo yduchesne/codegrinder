@@ -43,17 +43,20 @@ path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
 adapter = "codex"
 model = "gpt-6-sol"
 reasoning_effort = "high"
+max_attempts = 3
 
 [steps.code]
 adapter = "pi"
 provider = "deepseek"
 model = "deepseek-flash"
 thinking = "high"
+max_attempts = 3
 
 [steps.review]
 adapter = "codex"
 model = "gpt-6-sol"
 reasoning_effort = "high"
+max_attempts = 3
 
 [logging]
 level = "INFO"
@@ -75,6 +78,9 @@ This is the structure currently accepted by `config.py`. Sections may be omitted
 | `[steps.plan].adapter` | Planning harness | `codex` only |
 | `[steps.plan].model` | Exact planning model ID passed to Codex | `gpt-6-sol` |
 | `[steps.plan].reasoning_effort` | Codex reasoning effort | `high`; one of `low`, `medium`, `high`, `xhigh` |
+| `[steps.plan].max_attempts` | Maximum total initial + corrective planning agent invocations per PR Cycle | `3`; integer 1–100 |
+| `[steps.code].max_attempts` | Maximum total initial + corrective coding agent invocations per PR Cycle | `3`; integer 1–100 |
+| `[steps.review].max_attempts` | Maximum total independent review agent invocations per PR Cycle | `3`; integer 1–100 |
 | `[steps.code].adapter` | Coding harness | `pi` only |
 | `[steps.code].provider` | Provider ID passed to Pi | `deepseek` |
 | `[steps.code].model` | Exact coding model ID | `deepseek-flash` |
@@ -90,6 +96,87 @@ This is the structure currently accepted by `config.py`. Sections may be omitted
 | `[logging].directory` | Optional **log** root, with `_run/` and `<PR-ID>/` children | By default, workflow state directory's `logs/` |
 
 Both `logging.stdout` and `logging.files` can be enabled at once; disabling both is rejected. The directory setting changes **logs only**, not the persistent workflow checkpoint or attempt journal. Avoid storing credentials in the TOML file; configure agent authentication in Codex and Pi themselves. Model IDs are passed exactly to the harnesses and preflight-checked; Codegrinder does not auto-substitute another model.
+
+## Attempt limits and correction-cycle behavior
+
+Each agent step has an independent `max_attempts` integer in `grind.toml`
+under `[steps.plan]`, `[steps.code]`, or `[steps.review]`. All three
+default to **3** and accept values from **1** through **100**, inclusive.
+The limits count actual agent invocations **throughout a single PR Cycle**,
+including corrective invocations; they are not reset on a new Correction
+Cycle.
+
+With `[steps.plan] max_attempts = 3`, the orchestrator permits one initial
+`PLAN` and up to two `REPLAN` calls. A third `CHANGES_REQUIRED`
+assessment cannot trigger another planning cycle after all three
+invocations have been consumed. Codegrinder checks all three agent budgets
+*before allocating* a new Correction Cycle: the next round must have
+capacity to plan, code, and review. A successful agent invocation counts
+even when its assessment is negative; an interrupted or retried agent call
+also consumes a new slot if it was actually admitted for execution.
+
+When the next attempt would exceed a limit, Codegrinder saves the
+`MAX_ATTEMPTS_REACHED` reason, the applicable limits and observed counts,
+then transitions the PR to the terminal `BLOCKED` state. It does not
+silently start a new plan. `STOPPED` remains the ordinary
+execution/policy-failure state; `BLOCKED` explicitly identifies an
+exhausted attempt budget.
+
+The durable per-PR `step_attempt_counts` and
+`step_attempt_admissions` record allocations before agent invocation.
+They are not reset by restarting `grind run`. The existing `fixups`
+counter is retained to number correction plans and feedback artifacts,
+but it is **not** a second configurable budget.
+
+These settings belong in TOML using lowercase **snake_case**, not in the
+roadmap as `Max-Fixups` or as a kebab-case TOML key. See
+[Terminology](TERMINOLOGY.md) for the distinctions among PR Cycles,
+Correction Cycles and Step Attempts.
+
+## Roadmap format v2 and migration
+
+Roadmap metadata now uses lowercase **kebab-case**, while human-readable
+Markdown section headings retain Title Case. New roadmaps must start with
+`version: 2` and contain these metadata keys:
+
+```yaml
+version: 2
+roadmap-revision: v2
+base-branch: main
+command-timeout-seconds: 3600
+merge-mode: manual
+required-checks:
+- quality
+```
+
+There is **no `Max-Fixups` field** in format v2. See
+[the v2 roadmap example](../examples/roadmap.v2.md) and replace the
+illustrative check name with one actually published by GitHub CI.
+The v1 roadmap example is retained **only for migration/reference**;
+its Title-Case metadata is no longer accepted by the new runtime.
+
+For an existing v1 roadmap, use the non-destructive conversion utility
+from a Codegrinder source checkout:
+
+```bash
+uv run --no-sync python scripts/migrate_roadmap_v1_to_v2.py \
+    docs/ROADMAP.v1.md docs/ROADMAP.v2.md
+```
+
+The tool writes a **different, previously nonexistent** output path,
+converts metadata and removes `Max-Fixups`, then reports the corresponding
+planning budget: the old maximum number of Correction Cycles plus one
+initial planning attempt. Set `[steps.plan].max_attempts` accordingly,
+along with code/review limits that accommodate the desired rounds.
+
+**State migration is not automatic.** The existing state is pinned to
+the original roadmap file/hash and configuration. Changing an active
+roadmap's contents or changing attempt limits causes a deliberate stop.
+Finish or explicitly reconcile old work before selecting a new v2 roadmap
+path and new workflow state directory. Never edit or erase `state.json`
+or the journal to bypass reconciliation. Old unfinished worktrees and PRs
+remain real external effects and must be accounted for before starting
+new work.
 
 ## External CLI models and credentials
 
@@ -284,6 +371,6 @@ for the full transition matrix and durable step-result contract.
 
 Unknown top-level keys or nested configuration keys, unsupported adapters, invalid model/provider ID syntax, invalid reasoning levels, malformed TOML, and invalid logging settings are refused. Explicit `--conf` pointing to a missing file is an error, but a missing **default** `./grind.toml` is allowed. For `run`, a missing required roadmap/guide or nonexistent selected path is an error. `explain` is more tolerant about missing optional paths because its job is diagnostics, but it still reports invalid configuration.
 
-The roadmap itself specifies PR dependencies, allowed paths, validation commands, fixup budget, required checks, and merge rules; these are **workflow specifications**, not `grind.toml` keys. Refer to [the versioned roadmap example](../examples/roadmap.v1.md). Configuration, roadmap, and guide integrity are pinned when a run starts; editing them mid-workflow can require explicit reconciliation instead of seamless resume.
+The roadmap itself specifies PR dependencies, allowed paths, validation commands, fixup budget, required checks, and merge rules; these are **workflow specifications**, not `grind.toml` keys. Refer to [the versioned roadmap example](../examples/roadmap.v2.md). Configuration, roadmap, and guide integrity are pinned when a run starts; editing them mid-workflow can require explicit reconciliation instead of seamless resume.
 
 For a conceptual overview of the state machine and injected interfaces, read [Architecture](ARCHITECTURE.md).
