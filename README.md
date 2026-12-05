@@ -207,7 +207,7 @@ explicit state reconciliation because input hashes are pinned.
 
 `src/codegrinder/interfaces.py` defines `PlanningStep`, `CodingStep`, and `ReviewStep` protocols, with immutable task data classes. `src/codegrinder/adapters/` houses the Codex and Pi implementations. The engine depends on those protocols, not specific agent CLI APIs; `config.py` is the adapter factory/validation boundary.
 
-1. Select the first PR whose dependencies are complete; prepare an isolated Git worktree.
+1. Select or resume the **next unfinished PR** in roadmap order, after verifying completion evidence and dependencies; prepare or reuse its isolated Git worktree.
 2. **Plan** using Codex in a read-only sandbox, with the frozen detailed plan authoring guide; validate schema and required plan headings.
 3. **Code** using Pi, restricted by a plan, allowed paths, and a decision matrix. The coding agent cannot create the PR or merge it.
 4. **Verify** changed-file scope and configured deterministic test commands.
@@ -217,11 +217,11 @@ explicit state reconciliation because input hashes are pinned.
 
 The entire run is pinned to SHA-256 hashes of the guide, roadmap, and (when present) TOML configuration. Changes to any of those inputs or to the adapter identities between resumptions stop the run for reconciliation. Runtime state, plans, session traces, and logs reside outside the checkout under `${XDG_STATE_HOME:-~/.local/state}/codegrinder/<stable-repo-roadmap-id>/`. A lock blocks concurrent execution of the same workflow.
 
-The roadmap controls manual vs protected auto-merge and specifies required CI check names. See the example's `merge-mode` and `required-checks`. A missing required CI check never counts as a pass.
+The roadmap controls merge behavior via `merge-mode` and specifies required CI checks via `required-checks`. With `merge-mode: auto`, Codegrinder requests GitHub auto-merge (squash) only after accepted review and passing required checks; GitHub protection/approval rules remain authoritative. With `merge-mode: manual`, Codegrinder waits in `WAIT_MERGE` for the operator to merge. In either mode, it advances only after **GitHub confirms the merge**, then selects the next unfinished PR. There is no merge-mode CLI flag. See [Getting started: run or resume the next PR Cycle](docs/GETTING_STARTED.md#6-run-or-resume-the-next-pr-cycle) and [Merge policy](docs/CONFIGURATION.md#merge-policy-automatic-first-manual-second).
 
 ## Safety and limitations
 
-- **Unattended operation is not production-validated.** Run a disposable-repository integration pilot before enabling `Merge-Mode: auto`.
+- **Unattended operation is not production-validated.** Run a disposable-repository integration pilot before enabling `merge-mode: auto`.
 - Codex planning/review use CLI read-only sandboxing. Codex coding uses its `workspace-write` sandbox, whereas Pi coding uses the runner's filesystem permissions. Neither arrangement is a full process/container security boundary: isolate the runner and keep GitHub credentials away from coding agents.
 - The coding agent is instructed not to commit/push, and the controller checks changed paths; this is **not** an OS-level sandbox or credential boundary.
 - Model IDs are checked for format, but actual model availability is provider/account-specific; a model rejected by the underlying harness produces a stop, not substitution.

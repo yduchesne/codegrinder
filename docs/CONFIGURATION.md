@@ -474,6 +474,60 @@ or the journal to bypass reconciliation. Old unfinished worktrees and PRs
 remain real external effects and must be accounted for before starting
 new work.
 
+## Merge policy: automatic first, manual second
+
+**Merge policy is configured in the versioned Markdown roadmap, not
+in `grind.toml` and not by a `grind run` command-line flag.**
+`grind run` chooses the next unfinished PR Cycle, resumes it when
+safe, and proceeds sequentially after confirmed merges.
+
+### Automatic merging — `merge-mode: auto`
+
+Set `merge-mode: auto` in your roadmap **before starting**:
+
+```yaml
+merge-mode: auto
+```
+
+After accepted independent review and passing required GitHub CI
+checks, Codegrinder asks GitHub to enable **auto-merge using squash**
+for the reviewed commit. GitHub branch protections, mandatory
+approvals, repository auto-merge availability, and permissions still
+apply. Codegrinder waits for an actual GitHub-confirmed merge before
+marking the PR `DONE` and advancing to the next unfinished PR.
+
+Start with `grind run`; do **not** invent `--auto` or
+`--merge-mode` flags. A failed auto-merge request or failing
+required CI does not authorize bypassing the safety rules.
+
+### Manual merging — `merge-mode: manual`
+
+Set `merge-mode: manual` in the roadmap (the setting shown in
+the example roadmap):
+
+```yaml
+merge-mode: manual
+```
+
+With `grind run`, Codegrinder plans, implements, verifies,
+publishes and reviews the next eligible PR, then pauses its
+progression at `WAIT_MERGE` without requesting a merge.
+The operator must inspect and merge the PR using the GitHub UI
+or `gh pr merge <PR_NUMBER>`. Upon confirmed merge,
+Codegrinder advances to the next unfinished PR automatically.
+
+`grind run --pr PR_ID` restricts the command to one selected PR;
+it does **not** toggle manual or automatic merging. Selecting
+another roadmap with `-r` or `--roadmap` selects its *entire*
+versioned specification, including its merge policy; doing so
+must respect existing pinned Workflow state.
+
+**Do not switch the merge mode mid-Workflow.** The roadmap hash
+is pinned, so a change during execution causes
+`ROADMAP_CHANGED` and requires explicit reconciliation rather
+than silently modifying merge behavior. See
+[Getting started: run or resume the next PR Cycle](GETTING_STARTED.md#6-run-or-resume-the-next-pr-cycle).
+
 ## External CLI models and credentials
 
 The default `codex` (planning/review) and `pi` (coding) adapter names

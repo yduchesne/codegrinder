@@ -263,31 +263,128 @@ authenticated CLI. For multiple thresholds, preflight/recovery rules,
 and invalid configurations, read the
 [attempt routing reference](CONFIGURATION.md#attempt-routing-choose-an-agent-by-attempt-number).
 
-## 6. Run the first PR, review it, and merge deliberately
+## 6. Run or resume the next PR Cycle
+
+`grind run` starts or resumes the **next unfinished PR Cycle in roadmap
+order**. It does **not** always start with the first PR. On a brand-new
+Workflow, the first PR is next; after earlier PRs have been completed
+and their GitHub merges verified, the next unfinished PR is selected.
+If a PR Cycle was interrupted, Codegrinder first reconciles its
+persisted execution state and resumes it when safe. Dependencies
+must be satisfied. A single invocation can process **multiple PRs
+sequentially**, never in parallel.
+
+For each selected PR Cycle, Codegrinder invokes the configured agent
+preflights, plans or resumes the PR, runs the selected coding adapter
+(Pi or Codex), verifies the changed-file scope and required local
+checks, publishes the branch and GitHub PR, and performs an
+independent review. Negative review findings can trigger bounded
+Correction Cycles. The merge policy is separate from those steps.
+
+### Automatic merging: `merge-mode: auto`
+
+To enable unattended **merge requests**, set this metadata in the
+versioned Markdown roadmap **before starting the Workflow**:
+
+```yaml
+merge-mode: auto
+```
+
+The example roadmap created in step 4 uses `merge-mode: manual` for
+safety. **Replace that line with `merge-mode: auto`** if you intend
+to exercise automatic merging. The merge mode is **not a
+`grind.toml` setting**, and there is no `grind run --auto` or
+`--merge-mode` command-line option.
+
+Then start or resume the Workflow:
+
+```bash
+grind explain  # Check paths and saved state; does not execute agents
+grind run
+```
+
+In automatic mode, after the independent review accepts the PR and
+all roadmap-required GitHub CI checks pass, Codegrinder requests
+**GitHub auto-merge with squash merging** for the reviewed commit.
+GitHub still enforces branch protection, required approvals and
+repository auto-merge settings. The merge request is **not proof**
+that GitHub merged the PR.
+
+Codegrinder remains in `WAIT_MERGE` until GitHub confirms the
+expected PR is actually `MERGED` on the expected base branch. Only
+then does the PR become `DONE` and Codegrinder advance to the
+**next unfinished PR**, repeating until the roadmap completes
+or a safety condition stops execution.
+
+**Prerequisites:** GitHub auto-merge must be available and enabled
+for the repository, and the runner must have permission to request
+it. If auto-merge cannot be requested or the required checks fail,
+Codegrinder stops or blocks according to its existing safety rules.
+It does not bypass approvals or force an immediate merge.
+
+### Manual merging: `merge-mode: manual`
+
+To require an operator to make the merge decision, set this roadmap
+metadata **before starting the Workflow**:
+
+```yaml
+merge-mode: manual
+```
+
+**This is the mode used by the step 4 example roadmap.** Invoke the
+same command:
 
 ```bash
 grind run
 ```
 
-This is a **real workflow execution**, not a dry run. Codegrinder
-preflights the configured agent CLIs, plans the first PR, lets Pi edit in an
-isolated worktree, verifies the configured local check, commits/pushes the
-branch, creates a GitHub PR, and invokes independent review. After
-successful review and CI it waits for GitHub to confirm the merge.
+Codegrinder performs the same planning, coding, verification,
+publication and independent review, but **does not request a
+merge**. It enters `WAIT_MERGE` and waits for the operator to
+merge the PR on GitHub.
 
-In another terminal, inspect the newly created PR via GitHub or `gh pr list`.
-Review the diff and checks yourself before merging, for example with
-`gh pr view <PR_NUMBER>` and `gh pr checks <PR_NUMBER>`.
-The sample `merge-mode: manual` means the operator controls merging;
-Codegrinder does not bypass that decision.
+From a separate terminal or GitHub UI, inspect the published PR
+and its checks:
 
-If the first terminal remains at `WAIT_MERGE`, that is expected: its
-workflow lock is still held, and a duplicate `grind run` for the same
-roadmap will stop with `ANOTHER_RUNNER_ACTIVE`. Once the PR is merged,
-Codegrinder confirms the merge and can proceed to the next roadmap entry.
-If the terminal was interrupted, use `grind explain` and the recovery
-instructions before restarting; do not delete `state.json` or
-`runner.lock` to force progress.
+```bash
+gh pr list
+gh pr view <PR_NUMBER>
+gh pr checks <PR_NUMBER>
+```
+
+After reviewing the diff, CI and any required approvals, **you**
+perform the merge in the GitHub UI or use the GitHub CLI:
+
+```bash
+gh pr merge <PR_NUMBER>
+```
+
+The CLI may ask you to choose the allowed merge method. Codegrinder
+does not select that method in manual mode. Once GitHub confirms
+the merge, the still-running `grind run` invocation marks the PR
+`DONE` and advances to the next unfinished PR, if one exists.
+
+### Shared controls, waiting, and recovery
+
+The choice between automatic and manual merging is **only**
+`merge-mode: auto` versus `merge-mode: manual` in the roadmap.
+Neither `grind run` nor `grind run --pr PR-002` changes the
+merge policy. The latter selects **only PR-002**, subject to
+dependency and recovery checks; it does not process other PRs
+after that selected PR merges.
+
+In either merge mode, `grind run` retains its Workflow lock while
+waiting in `WAIT_MERGE`. A concurrent invocation using the same
+Workflow state stops with `ANOTHER_RUNNER_ACTIVE`. Do not start a
+second runner to make Codegrinder move forward.
+
+The roadmap, guide and configuration are pinned to the saved
+Workflow. **Do not change `merge-mode` on an active Workflow**:
+that changes the roadmap hash and requires explicit reconciliation.
+If the terminal was interrupted, inspect `grind explain` and
+follow the [recovery documentation](ARCHITECTURE.md#restart-and-crash-recovery)
+before restarting. Never delete `state.json`, attempt journals or
+`runner.lock` to bypass recovery.
 
 ## Optional: select one PR or request a controlled fresh plan
 
