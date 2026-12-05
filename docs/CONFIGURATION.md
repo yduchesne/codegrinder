@@ -102,6 +102,92 @@ This is the structure currently accepted by `config.py`. Sections may be omitted
 
 Both `logging.stdout` and `logging.files` can be enabled at once; disabling both is rejected. The directory setting changes **logs only**, not the persistent workflow checkpoint or attempt journal. Avoid storing credentials in the TOML file; configure agent authentication in Codex and Pi themselves. Model IDs are passed exactly to the harnesses and preflight-checked; Codegrinder does not auto-substitute another model.
 
+## Adapter-specific settings and accepted values
+
+Codegrinder validates each setting **for the selected adapter**, both
+in a base `[steps.<step>]` table and in each conditional
+`[[steps.<step>.overrides]]` table. **`provider` is Pi-only. It is
+invalid for Codex**, even in a coding override.
+
+| Setting | Codex adapter | Pi adapter |
+| --- | --- | --- |
+| `adapter` | `"codex"`: valid for `plan`, `code`, `review` | `"pi"`: valid for `code` **only** |
+| `provider` | **Forbidden: omit this key entirely** | Required for a complete Pi override; an exact Pi provider ID such as `"deepseek"` |
+| `model` | Required in a complete override, e.g. `"gpt-6-sol"` | Required in a complete override, e.g. `"deepseek-flash"` |
+| `reasoning_effort` | **`"low"`, `"medium"`, `"high"`, `"xhigh"`** | **`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`** |
+| Native CLI option | Codex `-c model_reasoning_effort=<value>` | Pi `--thinking <value>`; Codegrinder TOML still uses `reasoning_effort` |
+
+These are the **exact, case-sensitive constants accepted by the
+current Codegrinder adapters**. For example, `"extra-high"` is
+**not** a valid spelling; use `"xhigh"`. `"max"` is accepted by the
+Pi adapter but **not** by Codegrinder's Codex adapter.
+
+**Per-model compatibility:** a particular model or provider can
+support a smaller subset of its adapter's values. Codegrinder
+does **not** maintain an exhaustive, constantly changing
+model-by-model capability matrix. It validates the listed
+adapter-level values and preflights the *selected* model/effort at
+runtime; incompatible pairings stop without automatic substitution.
+Consult the [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning),
+the [Pi model/thinking settings](https://docs.pi.dev/latest/settings),
+or the installed CLI's model catalog for the **exact model** in
+use. A valid TOML value does not guarantee a particular model
+implements it.
+
+Provider and model names are **not fixed enumerations**. The names
+in the examples are illustrative; the external CLI must actually
+support and authorize the chosen provider and model.
+
+The two valid **alternative** coding configurations are:
+
+```toml
+# Pi coding: provider is required for an explicit Pi override.
+[steps.code]
+adapter = "pi"
+provider = "deepseek"
+model = "deepseek-flash"
+reasoning_effort = "high"
+```
+
+```toml
+# Codex coding: do NOT add provider, including for a code step.
+[steps.code]
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "high"
+```
+
+Use **only one** `[steps.code]` table in a single file. To switch
+between these configurations at different attempts, use complete
+overrides as shown in the next section.
+
+`max_attempts` is an integer **1–100**, on the base table only.
+`from_attempt` is a **one-based** integer **1 through
+max_attempts**, on an override only; thresholds must be strictly
+increasing. The expression `when = "attempt >= 2"` is not
+supported.
+
+### Actionable configuration errors
+
+Errors identify the **exact TOML field**, selected adapter/step,
+rejected value, and the required fields or supported alternatives.
+
+| Mistake | Error and correction |
+| --- | --- |
+| `provider = "deepseek"` with Codex | `ROUTING_FIELDS_INVALID`: `provider` is Pi-only; remove it |
+| Pi override missing `provider` | `ROUTING_FIELDS_INVALID`: add the missing required `provider` |
+| Codex `reasoning_effort = "max"` | `ROUTING_EFFORT_UNSUPPORTED`: allowed `low, medium, high, xhigh` |
+| Pi `reasoning_effort = "extra-high"` | `ROUTING_EFFORT_UNSUPPORTED`: allowed `off, minimal, low, medium, high, xhigh, max`; use `xhigh` |
+| `adapter = "pi"` in `[steps.review]` | `ROUTING_UNSUPPORTED_ADAPTER`: supported adapter for `review` is `codex` |
+| `from_attempt = 0` | `ROUTING_THRESHOLD_INVALID`: one-based allowed interval `1..max_attempts` |
+
+A value allowed by Codegrinder but **unsupported by the selected
+model** may instead produce `ADAPTER_PREFLIGHT_FAILED` containing
+the selected adapter, model, requested reasoning effort, and
+sanitized failure code. The CLI may not supply a trustworthy
+list of model-specific alternatives; consult its current model
+documentation rather than guessing or bypassing preflight.
+
 ## Attempt routing: choose an agent by attempt number
 
 **You do not need overrides for ordinary operation.** Every Step Attempt

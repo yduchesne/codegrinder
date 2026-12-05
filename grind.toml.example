@@ -28,6 +28,11 @@ model = "gpt-6-sol"
 reasoning_effort = "high"
 max_attempts = 3
 
+# Accepted values depend on the adapter:
+#   Pi: provider required; reasoning_effort = off|minimal|low|medium|high|xhigh|max
+#   Codex: provider FORBIDDEN; reasoning_effort = low|medium|high|xhigh
+# "extra-high" is invalid; use "xhigh".
+# The selected model may support fewer levels; availability is preflight-checked.
 [steps.code]
 adapter = "pi"
 provider = "deepseek"

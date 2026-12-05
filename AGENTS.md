@@ -63,6 +63,23 @@ supported coding adapters. Keep the
 and [terminology glossary](docs/TERMINOLOGY.md#agent-configuration-terms)
 up to date whenever this behavior changes.
 
+## Adapter-specific validation requirements
+
+The public key is always `reasoning_effort`, but permitted
+values are **adapter-specific**. The Codex adapter currently
+accepts `low`, `medium`, `high`, `xhigh` and **forbids**
+`provider`. The Pi adapter accepts `off`, `minimal`, `low`,
+`medium`, `high`, `xhigh`, `max` and **requires** `provider`
+in complete overrides. The spelling `extra-high` is invalid.
+
+Configuration errors must identify the path, rejected value,
+adapter/step, and supported alternatives or required fields.
+Do not invent model-specific effort tables without authoritative
+evidence: static adapter-level validation and live model-level
+capability checks are different contracts. Update the
+[configuration reference](docs/CONFIGURATION.md#adapter-specific-settings-and-accepted-values)
+and its tests together when supported values change.
+
 ## When to update the terminology glossary
 
 **Update `docs/TERMINOLOGY.md` whenever a change introduces, redefines, or
