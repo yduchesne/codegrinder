@@ -142,7 +142,7 @@ max_attempts = 3
 adapter = "pi"
 provider = "deepseek"
 model = "deepseek-flash"
-thinking = "high"
+reasoning_effort = "high"
 max_attempts = 3
 
 [steps.review]
