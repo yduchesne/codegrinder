@@ -42,6 +42,27 @@ not as `max-attempts` or roadmap metadata. Intentional breaking format
 changes require versioned examples, strict validation, documented
 migration, and preservation of existing durable workflow evidence.
 
+## Per-attempt adapter routing requirements
+
+Agent selection is defined only by a **one-based**, per-PR-Cycle
+logical step attempt number. TOML overrides use
+`[[steps.<step>.overrides]]` with `from_attempt`, **not**
+unrestricted conditional expressions. Validate strictly increasing
+thresholds and complete, adapter-specific configurations. The
+highest qualifying threshold wins; every override must contain
+a full adapter identity. Do not inherit a Pi provider when switching
+to Codex or silently substitute a model.
+
+Attempt admission must durably record selected adapter identity
+**before execution**. A recovery or replay must use the admitted
+attempt's recorded selection, not recalculate an adapter based on
+current configuration. Tests must include escalation across a
+Correction Cycle, one-based indexing, crash recovery, and both
+supported coding adapters. Keep the
+[configuration reference](docs/CONFIGURATION.md#attempt-routing-choose-an-agent-by-attempt-number)
+and [terminology glossary](docs/TERMINOLOGY.md#agent-configuration-terms)
+up to date whenever this behavior changes.
+
 ## When to update the terminology glossary
 
 **Update `docs/TERMINOLOGY.md` whenever a change introduces, redefines, or

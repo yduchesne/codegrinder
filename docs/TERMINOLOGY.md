@@ -148,6 +148,32 @@ adapter-specific: Codex accepts `low`, `medium`, `high`,
 `max`. Codegrinder rejects unsupported values instead of silently
 mapping them.
 
+**Attempt Routing**: Codegrinder's deterministic, per-step choice
+of a complete adapter/model/reasoning configuration based on the next
+**one-based** Step Attempt number in a PR Cycle. The base
+`[steps.<step>]` configuration applies to attempt 1 unless a
+qualifying override exists. A `[[steps.<step>.overrides]]` entry
+contains a `from_attempt` integer and a **complete** adapter
+configuration. The rule with the **highest threshold not greater
+than the attempt** takes precedence. This is selection, not a
+request to execute another attempt.
+
+**Attempt number** (`attempt`): **ONE-BASED**, starting at **1**
+for each logical step within each PR Cycle. It increments on each
+durably admitted invocation, including retries and interrupted
+invocations that already received an admission. `PLAN` and
+`REPLAN` use the same planning counter; `CODE` and `CODE_FIXUP`
+share coding; independent reviews share the review counter. The
+attempt number is **not** the Workflow-wide execution journal ID,
+the Correction Cycle number, or the number of CLI invocations.
+
+**Selected adapter**: The exact identity (adapter, provider when
+applicable, model, and reasoning effort) frozen into an admitted
+Step Attempt's journal, together with the matching routing threshold.
+Recovery must validate and reuse this snapshot rather than
+re-evaluating the current schedule. Codex is valid for plan, code,
+and review; Pi is valid for code only.
+
 ## Durability, recovery, and operator control
 
 **Checkpoint**: the durable workflow index in `state.json` containing
