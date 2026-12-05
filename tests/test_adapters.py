@@ -16,7 +16,7 @@ class TestAdapterContracts(unittest.TestCase):
         codex = CodexAdapter()
         pi = PiAdapter()
         self.assertEqual({"adapter": "codex", "model": "gpt-6-sol", "reasoning_effort": "high"}, codex.identity())
-        self.assertEqual({"adapter": "pi", "provider": "deepseek", "model": "deepseek-flash", "thinking": "high"}, pi.identity())
+        self.assertEqual({"adapter": "pi", "provider": "deepseek", "model": "deepseek-flash", "reasoning_effort": "high"}, pi.identity())
         self.assertIsInstance(codex, PlanningStep)
         self.assertIsInstance(codex, ReviewStep)
         self.assertIsInstance(pi, CodingStep)
@@ -78,7 +78,7 @@ class TestAdapterContracts(unittest.TestCase):
         from codegrinder.interfaces import PreflightTask, PreflightCheck
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            adapter = PiAdapter(provider="example-provider", model="model-x", thinking="medium")
+            adapter = PiAdapter(provider="example-provider", model="model-x", reasoning_effort="medium")
             self.assertIsInstance(adapter, PreflightCheck)
             events = "\n".join([
                 json.dumps({"type": "message_end", "message": {
@@ -104,6 +104,19 @@ class TestAdapterContracts(unittest.TestCase):
             self.assertIn("--no-tools", invocations[1])
             self.assertIn("example-provider", invocations[1])
             self.assertIn("model-x", invocations[1])
+            position = invocations[1].index("--thinking")
+            self.assertEqual("medium", invocations[1][position + 1])
+
+    def test_pi_identity_is_uniform_but_cli_keeps_native_thinking_option(self):
+        adapter = PiAdapter(provider="example", model="model-x", reasoning_effort="max")
+        self.assertEqual(
+            {"adapter": "pi", "provider": "example", "model": "model-x",
+             "reasoning_effort": "max"},
+            adapter.identity(),
+        )
+        self.assertNotIn("thinking", adapter.identity())
+        with self.assertRaises(TypeError):
+            PiAdapter(thinking="high")
 
     def test_pi_preflight_rejects_fuzzy_model_substitution(self):
         from codegrinder.interfaces import PreflightTask
