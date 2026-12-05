@@ -2,6 +2,8 @@
 
 Codegrinder automates an *ordered series of pull requests (PRs)* described in a Markdown roadmap. A PR is one independently reviewable unit of work. The tool is called `grind` on the command line. It coordinates specialized coding agents but keeps workflow decisions—what to work on, when changes are acceptable, and when to move to another PR—in a deterministic Python orchestrator.
 
+The [Codegrinder terminology glossary](TERMINOLOGY.md) defines **Workflow** (the roadmap-wide durable process), **PR Cycle** (one PR's lifecycle), **Correction Cycle** (one bounded corrective round), and **Step Attempt** (one journaled invocation). These are distinct units: in particular, a PR Cycle may span multiple CLI invocations and contain several Correction Cycles and Step Attempts. This document uses those terms according to the glossary.
+
 > **Maturity:** This is an integration pilot. Its mock-adapter and crash-window tests are not a substitute for a live, isolated Codex/Pi/GitHub acceptance test. Automatic merges should remain disabled until that test and the repository's branch protections have been verified.
 
 ## Architecture at a glance
@@ -68,7 +70,7 @@ flowchart TD
   Resume -. conflicting evidence .-> Stop
 ```
 
-A rejection never sends review findings straight to coding. Instead the orchestrator persists `feedback-N.json`, asks the planner for `plan-fixup-N.md` incorporating the previous plan, feedback, code, tests, decision matrix, and stop conditions, and only then permits `CODE_FIXUP`. Verification failures follow the same replan-first principle. The roadmap's fixup budget bounds correction cycles. The selector does not advance until the corresponding GitHub PR is **confirmed merged** on the expected base; status words such as `DONE` in Markdown are only hints requiring reconciliation.
+A rejection never sends review findings straight to coding. Instead the orchestrator persists `feedback-N.json`, asks the planner for `plan-fixup-N.md` incorporating the previous plan, feedback, code, tests, decision matrix, and stop conditions, and only then permits `CODE_FIXUP`. Verification failures follow the same replan-first principle. The roadmap's fixup budget bounds **Correction Cycles** (see [Terminology](TERMINOLOGY.md#execution-hierarchy)); it does not count entire PR Cycles or individual Step Attempts. The selector does not advance until the corresponding GitHub PR is **confirmed merged** on the expected base; status words such as `DONE` in Markdown are only hints requiring reconciliation.
 
 At startup the CLI also runs the adapters' preflights (after restart reconciliation). Codex checks login and makes an ephemeral read-only request with the selected model and reasoning effort. Pi checks authentication and performs a no-tools/no-session model probe, rejecting unexpected provider/model substitution. Errors stop execution. `grind explain` deliberately performs **none** of these agent or GitHub operations.
 
