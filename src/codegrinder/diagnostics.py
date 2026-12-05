@@ -175,10 +175,10 @@ def explain(
     ]
     for phase, settings in (("plan", config.plan), ("code", config.code), ("review", config.review)):
         provider = f" provider={settings['provider']}" if "provider" in settings else ""
-        effort = settings.get("thinking", settings.get("reasoning_effort", "N/A"))
+        effort = settings["reasoning_effort"]
         lines.append(
             f"  {phase}: adapter={settings['adapter']}{provider} "
-            f"model={settings['model']} thinking={effort} "
+            f"model={settings['model']} reasoning_effort={effort} "
             f"max_attempts={config.attempt_limits[phase]}"
         )
     lines.extend([
