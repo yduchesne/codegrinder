@@ -240,6 +240,29 @@ matching TOML entries. Codegrinder can read configuration from
 `grind explain` is offline/read-only; it does **not** test credentials,
 verify model access, create a PR, or prove GitHub CI readiness.
 
+### Optional: use Codex for later coding attempts
+
+The default `[steps.code]` table uses Pi for every coding attempt.
+To switch to Codex starting with **coding attempt 2** (one-based),
+append this **complete** override immediately below the
+`[steps.code]` table in the TOML example above:
+
+```toml
+[[steps.code.overrides]]
+from_attempt = 2
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "high"
+```
+
+Attempt 1 is the initial `CODE`; attempt 2 is the first
+`CODE_FIXUP` (if a correction is needed). `max_attempts = 3`
+still permits at most three coding invocations, regardless of agent.
+Codex coding uses a worktree-writing adapter and requires its own
+authenticated CLI. For multiple thresholds, preflight/recovery rules,
+and invalid configurations, read the
+[attempt routing reference](CONFIGURATION.md#attempt-routing-choose-an-agent-by-attempt-number).
+
 ## 6. Run the first PR, review it, and merge deliberately
 
 ```bash

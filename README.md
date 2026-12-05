@@ -53,11 +53,11 @@ grind run --pr BM-15 -f           # Request safe supersession and fresh BM-15 pl
 
 grind run \
   --guide docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md \
-  --roadmap docs/ROADMAP.v1.md     # Both explicit paths override TOML
+  --roadmap docs/ROADMAP.v2.md     # Both explicit paths override TOML
 
 grind --conf /path/to/project-agents.toml run \
   -g docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md \
-  -r docs/ROADMAP.v1.md
+  -r docs/ROADMAP.v2.md
 
 # Equivalent configuration placement:
 grind run --conf /path/to/project-agents.toml -g guide.md -r roadmap.md
@@ -98,7 +98,7 @@ next-PR candidate.
 grind explain
 grind explain --help
 grind --conf /path/to/settings.toml explain
-grind explain --conf /path/to/settings.toml -r docs/ROADMAP.v1.md -g docs/GUIDE.md
+grind explain --conf /path/to/settings.toml -r docs/ROADMAP.v2.md -g docs/GUIDE.md
 ```
 
 Just like `run`, `explain` resolves relative TOML/CLI paths against the
@@ -127,7 +127,7 @@ See the checked-in [`grind.toml.example`](grind.toml.example). Copy it to your w
 
 ```toml
 [plan.roadmap]
-path = "docs/ROADMAP.v1.md"
+path = "docs/ROADMAP.v2.md"
 
 [plan.guide]
 path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
@@ -152,9 +152,18 @@ reasoning_effort = "high"
 max_attempts = 3
 ```
 
+**Attempt routing:** all step counters are **one-based** and scoped to the logical
+step in each PR Cycle. For example, adding
+`[[steps.code.overrides]]` with `from_attempt = 2`, `adapter = "codex"`,
+`model = "gpt-6-sol"`, and `reasoning_effort = "high"`
+uses the configured Pi adapter for the first coding attempt and Codex
+for later coding attempts. The override must contain a **complete**
+adapter configuration; see the [full configuration guide](docs/CONFIGURATION.md#attempt-routing-choose-an-agent-by-attempt-number)
+for a copyable example, precedence rules, preflight, and recovery.
+
 Step adapter settings inherit the defaults when omitted. `plan.roadmap` and `plan.guide` have no built-in path defaults: if absent, their paths must be supplied on the CLI. A configured table must have exactly one string key, `path`; nonexistent files are rejected when selected for execution. A CLI override does not require the overridden TOML path to exist. The Codex CLI model ID for **GPT-6 Sol** is `gpt-6-sol`, *not* `gpt-6`; DeepSeek's current Flash API model ID is `deepseek-flash` (not the compatibility alias `deepseek-v4-flash`). Pi selects the model via its own `--provider` and `--model` options. You must ensure that **your installed, authenticated Codex and Pi harnesses expose these exact model IDs**; configurations must use IDs valid for the selected harness, not display names. Codegrinder checks identifier syntax and passes exact IDs to the relevant CLI, stopping on an invocation error. It cannot infer account-specific model entitlements and will never replace an unavailable model with another one automatically. Use `pi --list-models` and Codex's model picker to check local availability before your first run.
 
-Only `codex` is supported for planning/review and `pi` for coding in this first version. Protocols allow additional adapters without redesigning the controller. `grind.toml` may be committed to each target repository to version the agent selections; the tracked `.example` is the public configuration template. Store API credentials in the harnesses' own authenticated mechanisms, **not** in the TOML file.
+Only `codex` is supported for planning/review, while coding supports `pi` or `codex` in this first version. Protocols allow additional adapters without redesigning the controller. `grind.toml` may be committed to each target repository to version the agent selections; the tracked `.example` is the public configuration template. Store API credentials in the harnesses' own authenticated mechanisms, **not** in the TOML file.
 
 ## Step results and failure classification
 

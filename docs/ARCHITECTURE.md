@@ -44,7 +44,7 @@ The CLI assembles the components; it is **not** the workflow engine. The engine 
 
 The step contracts live in `src/codegrinder/interfaces.py`. Planning and review accept `StructuredTask` and return validated JSON-like dictionaries. Coding accepts `CodingTask` and returns `CodingResult` (including PR/attempt identity, model, completion status, exit code, event counts, session ID if available, and restricted diagnostic-file paths). A `CodingProgress` callback provides progress **without** raw prompts or tool output. All three step interfaces extend `PreflightCheck` and expose `identity()` so a resumed workflow can detect adapter changes.
 
-`GrindConfig.adapters()` in `config.py` constructs the adapters. This is the substitution point for future adapters; **today** configuration supports Codex for planning/review and Pi for coding only. Selecting a different adapter name stops rather than silently switching.
+`GrindConfig.adapters()` in `config.py` constructs the adapters. This is the substitution point for adapter selection: planning/review support Codex, while coding supports Pi **or** a separate Codex coding adapter. The adapter is resolved from the one-based attempt counter and the optional `from_attempt` schedule. Unsupported step/adapter pairs stop rather than silently switching.
 
 ## How a PR moves through the workflow
 
@@ -54,14 +54,14 @@ flowchart TD
   Resume --> Select["Select dependency-ready PR"]
   Select --> Prepare["PREPARE<br/>isolated Git worktree"]
   Prepare --> Plan["PLAN<br/>Codex"]
-  Plan --> Code["CODE<br/>Pi"]
+  Plan --> Code["CODE<br/>Pi or Codex"]
   Code --> Verify["VERIFY<br/>scope + deterministic checks"]
   Verify -->|pass| Publish["PUBLISH<br/>branch + GitHub PR"]
   Verify -->|fail with correctable evidence| Replan["REPLAN<br/>Codex correction plan"]
   Publish --> Review["REVIEW<br/>Codex at frozen HEAD"]
   Review -->|approved| Merge["WAIT_MERGE<br/>required checks + verified merge"]
   Review -->|changes required| Replan
-  Replan --> Fix["CODE_FIXUP<br/>Pi"]
+  Replan --> Fix["CODE_FIXUP<br/>Pi or Codex"]
   Fix --> Verify
   Merge -->|verified| Done["DONE<br/>advance to next PR"]
   Merge -->|not merged| Merge
@@ -72,7 +72,48 @@ flowchart TD
 
 A rejection never sends review findings straight to coding. Instead the orchestrator persists `feedback-N.json`, asks the planner for `plan-fixup-N.md` incorporating the previous plan, feedback, code, tests, decision matrix, and stop conditions, and only then permits `CODE_FIXUP`. Verification failures follow the same replan-first principle. Independent `max_attempts` budgets for the plan, code and review steps bound agent invocations throughout each PR Cycle, including Correction Cycles; exhausting a budget moves the PR to `BLOCKED` (see [Terminology](TERMINOLOGY.md#execution-hierarchy)). The selector does not advance until the corresponding GitHub PR is **confirmed merged** on the expected base; status words such as `DONE` in Markdown are only hints requiring reconciliation.
 
-At startup the CLI also runs the adapters' preflights (after restart reconciliation). Codex checks login and makes an ephemeral read-only request with the selected model and reasoning effort. Pi checks authentication and performs a no-tools/no-session model probe, rejecting unexpected provider/model substitution. Errors stop execution. `grind explain` deliberately performs **none** of these agent or GitHub operations.
+For a fixed-adapter Workflow, the CLI runs the configured adapters' preflights at startup (after restart reconciliation). With attempt routing enabled, it statically validates **all** routes at load time, then preflights only the **currently selected adapter** immediately before each Step Attempt. Codex checks login and makes an ephemeral read-only model probe; Pi checks authentication and runs a no-tools/no-session model probe, rejecting unexpected provider/model substitution. Errors stop execution without model substitution. `grind explain` performs **none** of these agent or GitHub operations.
+
+## Attempt Routing and selected-adapter recovery
+
+**Attempt Routing** is Codegrinder's deterministic mapping from the
+**one-based** logical-step attempt number to the adapter that must run.
+The `[steps.<step>]` table supplies the base adapter; optional
+`[[steps.<step>.overrides]]` entries specify complete adapter
+configurations with ascending integer `from_attempt` thresholds.
+The **highest threshold at or below the current attempt** wins.
+There is no expression parser, dynamic evaluation of arbitrary variables,
+or automatic fallback. `PLAN` and `REPLAN` share the `plan`
+counter; `CODE` and `CODE_FIXUP` share `code`, while review has
+its own counter. Every PR Cycle starts each counter at **1**.
+
+Codegrinder validates all route entries before running agents. When any
+step has configured overrides, the selected agent/model is preflighted
+just before that invocation. Preflight must succeed **before** the
+one-based attempt is admitted and its budget consumed. If the selected
+agent cannot be verified, the workflow stops; an escalation-only
+model need not be available during earlier attempts.
+
+On admission, `state.json` and the matching attempt journal both
+persist the resolved `selected_adapter` identity,
+`matched_from_attempt` threshold (or `null` for the base adapter),
+and the numbered `attempt_budget`. Recovery validates journal and
+admission evidence against the saved selected identity, rather than
+re-evaluating routing rules. Any contradiction stops for manual
+reconciliation. `grind explain` reports configured thresholds
+offline; it does not claim that later agents are authenticated.
+
+**Codex coding** is a separate `CodingStep` implementation, not the
+read-only `PlanningStep`/review adapter. It uses Codex's
+`workspace-write` mode in the dedicated worktree, bounded JSONL
+event parsing, restricted attempt-scoped artifacts, process identity,
+sanitized progress events, and an independently verified final report.
+As with Pi, a successful agent exit does not establish code quality:
+deterministic verification and independent review still apply.
+No live unattended Codex/Pi/GitHub acceptance is implied by mock tests.
+
+See the [human-readable TOML reference](CONFIGURATION.md#attempt-routing-choose-an-agent-by-attempt-number)
+and [formal glossary](TERMINOLOGY.md#agent-configuration-terms).
 
 ## Per-step attempt budgets and terminal BLOCKED
 

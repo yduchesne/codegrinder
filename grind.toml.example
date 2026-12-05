@@ -3,7 +3,7 @@
 # Absolute paths are used directly regardless of the config file location.
 # -g/--guide and -r/--roadmap override only their matching entry.
 [plan.roadmap]
-path = "docs/ROADMAP.v1.md"
+path = "docs/ROADMAP.v2.md"
 
 [plan.guide]
 path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
@@ -34,6 +34,15 @@ provider = "deepseek"
 model = "deepseek-flash"
 reasoning_effort = "high"
 max_attempts = 3
+
+# Optional ONE-BASED attempt routing: use Codex for coding attempts 2 and 3.
+# Uncomment the following 5 lines to enable:
+# [[steps.code.overrides]]
+# from_attempt = 2
+# adapter = "codex"
+# model = "gpt-6-sol"
+# reasoning_effort = "high"
+# A Codex override must NOT contain provider = "deepseek".
 
 [steps.review]
 adapter = "codex"
