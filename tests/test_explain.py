@@ -232,6 +232,23 @@ class TestExplain(unittest.TestCase):
         self.assertIn("Force safety: NOT_EVALUATED", output)
         self.assertEqual(before, (self.state / "state.json").read_bytes())
 
+    def test_explain_shows_attempt_budgets_and_terminal_blocked_state(self):
+        self.saved({"PR-001": {
+            "stage": "BLOCKED",
+            "blocked_reason": "MAX_ATTEMPTS_REACHED: PR=PR-001 step=plan used=3 limit=3",
+            "step_attempt_counts": {"plan": 3, "code": 3, "review": 3},
+            "history": [{"at": "2026-11-17T12:00:00Z",
+                         "from": "REVIEW", "to": "BLOCKED"}],
+        }})
+        output = self.run_explain()
+        self.assertIn("plan: adapter=codex", output)
+        self.assertIn("max_attempts=3", output)
+        self.assertIn("Last stage: BLOCKED", output)
+        self.assertIn("Last disposition: BLOCKED / ATTEMPT_BUDGET_EXHAUSTED", output)
+        self.assertIn("Step attempts plan: 3/3", output)
+        self.assertIn("Blocked reason: MAX_ATTEMPTS_REACHED", output)
+        self.assertIn("Next PR: PR-001 (BLOCKED; attempt budget exhausted)", output)
+
     def test_invalid_saved_step_result_stops_offline_selection(self):
         self.saved({"PR-001": {
             "stage": "REVIEW",
