@@ -48,6 +48,8 @@ for upstream references and compatible setup procedures.
 | `GUIDE_MISSING`, `ROADMAP_MISSING` | Resolved input path does not exist | Check `pwd`; relative paths resolve against the **working directory**, not the TOML file |
 | `CONFIG_...` / invalid TOML or unknown keys | Configuration does not satisfy strict schema | Compare with [configuration reference](CONFIGURATION.md) and `grind.toml.example`; correct typos, then rerun `grind explain` |
 | `ROADMAP_INVALID` | Roadmap syntax or required metadata/fields invalid | Compare with [roadmap example](../examples/roadmap.v2.md); keep exact headings, list syntax and one `#` title |
+| `ROADMAP_LEGACY_V1` | A v1 roadmap with Title-Case metadata was supplied | Convert to v2 with `scripts/migrate_roadmap_v1_to_v2.py` in a source checkout; do not edit a pinned in-progress roadmap |
+| `ATTEMPT_LIMITS_CHANGED` | The configured agent attempt budgets differ from the saved workflow | Restore the originally pinned limits or reconcile the workflow; do not reset step attempt counters |
 | `REPO_INVALID` | Not in intended Git checkout / missing Git repository | Change into correct checkout and verify `git rev-parse --show-toplevel` |
 | `ANOTHER_RUNNER_ACTIVE` | Nonblocking workflow lock is held | Do not remove lock; let the first runner finish, or inspect whether it has terminated and recover deliberately |
 | `CONFIG_CHANGED`, `ROADMAP_CHANGED`, `GUIDE_CHANGED`, `AGENT_CONFIG_CHANGED` | An input/agent identity differs from the frozen workflow checkpoint | Restore the original inputs or reconcile the workflow; do not overwrite state to bypass integrity checks |
@@ -122,7 +124,7 @@ the two; exit code alone is not the step-outcome taxonomy.
 | --- | --- |
 | `VERIFY_ENVIRONMENT_FAILURE` | Check command failed with an environmental signature, e.g. `command not found`, disk exhaustion or signal termination. Repair host/dependencies; **do not** ask the coding agent to fix an unrelated environment |
 | `VERIFY_CHECK_UNCLASSIFIED` | Check returned nonzero without recognizable diagnostic evidence. Review the check logs and improve its reporting before continuing |
-| `MAX_FIXUPS_REACHED` | Bounded correction budget exhausted. Review code, findings and policy manually; do not quietly increase the budget mid-run |
+| `MAX_ATTEMPTS_REACHED` | An agent step's per-PR `max_attempts` budget is exhausted. The PR enters terminal `BLOCKED`; review the recorded counts and findings, rather than modifying limits or state during a run |
 | `NO_REQUIRED_CI_CONFIGURED` | Roadmap lacks a usable CI gate. Set the names of real required GitHub checks; don't use a fabricated placeholder |
 | `REQUIRED_CI_FAILED` | At least one required GitHub check reports fail/cancel. Inspect its GitHub job logs; distinguish actual test rejection from CI infrastructure failure |
 | `CI_STATUS_UNAVAILABLE`, `CI_STATUS_INVALID` | GitHub check query unavailable/invalid. Check `gh auth status`, repository access, network, and required checks before retry |
