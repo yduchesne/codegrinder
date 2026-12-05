@@ -33,7 +33,7 @@ class TestExplain(unittest.TestCase):
             '[plan.roadmap]\npath = "roadmap.md"\n'
             '[plan.guide]\npath = "guide.md"\n'
             '[steps.plan]\nmodel = "custom-plan-model"\nreasoning_effort = "medium"\n'
-            '[steps.code]\nprovider = "another-provider"\nmodel = "model-123"\nthinking = "high"\n'
+            '[steps.code]\nprovider = "another-provider"\nmodel = "model-123"\nreasoning_effort = "high"\n'
             '[logging]\nstdout = false\nfiles = true\n',
             encoding="utf-8",
         )
@@ -81,8 +81,8 @@ class TestExplain(unittest.TestCase):
         with patch.object(cli.os, "umask") as umask:
             data = self.run_explain()
         umask.assert_not_called()
-        self.assertIn("model=custom-plan-model thinking=medium", data)
-        self.assertIn("provider=another-provider model=model-123 thinking=high", data)
+        self.assertIn("model=custom-plan-model reasoning_effort=medium", data)
+        self.assertIn("provider=another-provider model=model-123 reasoning_effort=high", data)
         self.assertIn("review: adapter=codex", data)
         self.assertIn(f"Roadmap: {self.roadmap}", data)
         self.assertIn(f"Authoring guide: {self.guide}", data)
