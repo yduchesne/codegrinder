@@ -5,7 +5,7 @@ Codegrinder is an installable Python package for executing a **versioned pull-re
 
 ## Installation from GitHub
 
-Codegrinder is distributed directly from GitHub through `uv`. **No PyPI publication or registry credentials are needed.** After the current feature PR has been merged to `main`:
+Codegrinder is distributed directly from GitHub through `uv`. **No PyPI publication or registry credentials are needed.** Install from `main`:
 
 ```bash
 uv python install 3.14
@@ -13,14 +13,7 @@ uv tool install --python 3.14 "git+https://github.com/yduchesne/codegrinder.git@
 grind --help
 ```
 
-Until the feature PR is merged, install from its branch explicitly:
-
-```bash
-uv tool install --python 3.14 \
-  "git+https://github.com/yduchesne/codegrinder.git@feat/prflow-orchestrator"
-```
-
-For reproducible versions, install a **release tag after that tag has been created** (for example, `@v0.1.0`). A Git-tag install is preferred for ordinary users; `@main` is for following development. `uv` installs the `grind` CLI in an isolated tool environment. Ensure the tool executable directory reported by `uv tool dir --bin` is on `PATH`.
+For reproducible versions, install a **release tag after that tag has been created** (for example, `@v0.1.0`). A Git-tag install is preferred for ordinary users; `@main` selects the current main-branch revision. `uv` installs the `grind` CLI in an isolated tool environment. Ensure the tool executable directory reported by `uv tool dir --bin` is on `PATH`.
 
 Codegrinder requires Python 3.14+ and, for actual workflow execution, independently installed and authenticated `git`, `gh`, `codex`, and `pi` CLIs. An installation does **not** set up external agents or their credentials. See [CLI installation and authentication](docs/INSTALLATION.md#external-cli-installation-and-authentication), including official upstream links, and the [first-run checklist](docs/GETTING_STARTED.md). The existing `./install.sh` is for contributors building from a source checkout (development dependencies, pre-commit, and an editable tool install), **not** for ordinary users. Workflows are run from the target project's Git checkout.
 

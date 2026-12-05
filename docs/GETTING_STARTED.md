@@ -33,14 +33,13 @@ that already has Git and GitHub CLI:
 # Install uv using its official instructions first.
 uv python install 3.14
 
-# Until PR #1 is merged, use this explicit feature-branch source.
 uv tool install --python 3.14 \
-  "git+https://github.com/yduchesne/codegrinder.git@feat/prflow-orchestrator"
+  "git+https://github.com/yduchesne/codegrinder.git@main"
 
 grind --help
 ```
 
-After PR #1 merges, install from `@main` or a **published** release tag;
+For reproducible installs, use a **published** release tag instead of `@main`;
 do not assume an example tag exists. Use `uv tool update-shell` if the `grind`
 executable is not on `PATH`, then open a new terminal.
 

@@ -2,7 +2,7 @@
 
 Codegrinder is a Python command-line application. Its command is `grind`. For now, we distribute the package **directly from this GitHub repository**, using [uv](https://docs.astral.sh/uv/); no PyPI account, publication, or package registry is involved.
 
-> **Project status:** Codegrinder is an integration pilot. Its real-agent unattended workflows have not been validated for production use. The current implementation is on the `feat/prflow-orchestrator` branch until that pull request is merged into `main`.
+> **Project status:** Codegrinder is an integration pilot. Its real-agent unattended workflows have not been validated for production use.
 
 ## Prerequisites
 
@@ -100,7 +100,7 @@ up models, explaining state, running a PR, and merging manually—read
 
 ## Install the CLI
 
-Once the current implementation has been merged into `main`, install it using:
+Install from `main` using:
 
 ```bash
 uv python install 3.14
@@ -110,13 +110,6 @@ grind --help
 
 `uv tool install` creates a dedicated environment and places the `grind` executable in its tool-bin directory. You do **not** need to clone Codegrinder into every project where you will run it.
 
-**Before the feature PR is merged**, use the development branch explicitly:
-
-```bash
-uv tool install --python 3.14 \
-  "git+https://github.com/yduchesne/codegrinder.git@feat/prflow-orchestrator"
-```
-
 For reproducible installs, prefer a **tagged release** after the maintainer has created one. For example, *once `v0.1.0` exists*:
 
 ```bash
@@ -124,7 +117,7 @@ uv tool install --python 3.14 \
   "git+https://github.com/yduchesne/codegrinder.git@v0.1.0"
 ```
 
-These examples do not imply that `v0.1.0` is already published. A Git tag selects a specific release; `@main` follows the evolving development branch at installation time. For an exact revision, substitute a full commit SHA after `@`.
+These examples do not imply that `v0.1.0` is already published. A Git tag selects a specific release; `@main` selects the current main-branch revision at installation time. For an exact revision, substitute a full commit SHA after `@`.
 
 If your shell cannot find `grind` after installation, inspect the directory with `uv tool dir --bin`, then run `uv tool update-shell` and restart your shell or add the reported directory to your `PATH`. On common Linux setups this is `~/.local/bin`.
 
