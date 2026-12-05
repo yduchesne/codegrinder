@@ -15,7 +15,7 @@ class TestConfig(unittest.TestCase):
             plan, code, review = c.adapters()
             self.assertEqual("gpt-6-sol", plan.identity()["model"])
             self.assertEqual("deepseek-flash", code.identity()["model"])
-            self.assertEqual("high", code.identity()["thinking"])
+            self.assertEqual("high", code.identity()["reasoning_effort"])
             self.assertEqual("gpt-6-sol", review.identity()["model"])
 
     def test_implicit_grind_toml_in_cwd(self):
@@ -50,13 +50,66 @@ class TestConfig(unittest.TestCase):
     def test_invalid_model_and_adapter_fail_closed(self):
         for src in ('[steps.plan]\nmodel="gpt 6 sol"\n',
                     '[steps.code]\nadapter="codex"\n',
-                    '[steps.code]\nthinking="super"\n',
+                    '[steps.code]\nreasoning_effort="super"\n',
                     '[steps.review]\nmodel=10\n'):
             with self.subTest(src=src), tempfile.TemporaryDirectory() as d:
                 Path(d, "grind.toml").write_text(src)
                 with self.assertRaises(ConfigurationError):
                     load_config(cwd=Path(d))
 
+
+    def test_reasoning_effort_is_uniform_for_all_steps(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "grind.toml").write_text(
+                '[steps.plan]\nreasoning_effort = "xhigh"\n'
+                '[steps.code]\nreasoning_effort = "max"\n'
+                '[steps.review]\nreasoning_effort = "low"\n'
+            )
+            config = load_config(cwd=Path(d))
+            self.assertEqual("xhigh", config.plan["reasoning_effort"])
+            self.assertEqual("max", config.code["reasoning_effort"])
+            self.assertEqual("low", config.review["reasoning_effort"])
+            plan, code, review = config.adapters()
+            self.assertEqual("xhigh", plan.identity()["reasoning_effort"])
+            self.assertEqual("max", code.identity()["reasoning_effort"])
+            self.assertEqual("low", review.identity()["reasoning_effort"])
+            self.assertNotIn("thinking", code.identity())
+            self.assertNotIn("thinking", config.code)
+
+    def test_legacy_thinking_key_is_refused_with_migration_guidance(self):
+        for extra in (
+            '[steps.code]\nthinking = "high"\n',
+            '[steps.code]\nreasoning_effort = "medium"\nthinking = "high"\n',
+        ):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as d:
+                Path(d, "grind.toml").write_text(extra)
+                with self.assertRaisesRegex(
+                    ConfigurationError, "CONFIG_DEPRECATED_THINKING.*steps.code.reasoning_effort"
+                ):
+                    load_config(cwd=Path(d))
+
+    def test_supported_levels_remain_adapter_specific(self):
+        for phase, effort, valid in (
+            ("plan", "max", False),
+            ("review", "off", False),
+            ("plan", "xhigh", True),
+            ("code", "off", True),
+            ("code", "max", True),
+            ("code", "xhigh", True),
+        ):
+            with self.subTest(phase=phase, effort=effort), tempfile.TemporaryDirectory() as d:
+                Path(d, "grind.toml").write_text(
+                    f'[steps.{phase}]\nreasoning_effort = "{effort}"\n'
+                )
+                if valid:
+                    self.assertEqual(
+                        effort, load_config(cwd=Path(d)).adapters()[
+                            {"plan": 0, "code": 1, "review": 2}[phase]
+                        ].identity()["reasoning_effort"],
+                    )
+                else:
+                    with self.assertRaisesRegex(ConfigurationError, "CONFIG_INVALID_REASONING"):
+                        load_config(cwd=Path(d))
 
     def test_plan_paths_relative_to_cwd_not_config_location(self):
         with tempfile.TemporaryDirectory() as d:
