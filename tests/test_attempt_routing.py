@@ -105,7 +105,7 @@ class TestAttemptRouting(unittest.TestCase):
 
     def test_invalid_default_adapter_or_bad_inherited_values_fail_closed(self):
         for step, overrides, error in (
-            ("plan", {"adapter": "pi"}, "ROUTING_DEFAULT_INCOMPLETE"),
+            ("plan", {"adapter": "pi"}, "ROUTING_UNSUPPORTED_ADAPTER"),
             ("code", {"adapter": "codex"}, "ROUTING_DEFAULT_INCOMPLETE"),
             ("review", {"adapter": "pi", "model": "x",
                         "reasoning_effort": "high"}, "ROUTING_UNSUPPORTED_ADAPTER"),

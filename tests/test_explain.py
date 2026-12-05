@@ -68,6 +68,17 @@ class TestExplain(unittest.TestCase):
         lock.assert_not_called()
         return output.getvalue()
 
+    def test_explain_displays_one_based_routing_without_running_an_agent(self):
+        self.conf.write_text(
+            self.conf.read_text(encoding="utf-8")
+            + '\n[[steps.code.overrides]]\nfrom_attempt = 2\n'
+              'adapter = "codex"\nmodel = "gpt-6-sol"\nreasoning_effort = "high"\n',
+            encoding="utf-8",
+        )
+        output = self.run_explain()
+        self.assertIn("from_attempt=2 (one-based): adapter=codex", output)
+        self.assertIn("model=gpt-6-sol reasoning_effort=high", output)
+
     def test_root_and_explain_help(self):
         for tokens in (["--help"], ["explain", "--help"]):
             with self.subTest(tokens=tokens), \

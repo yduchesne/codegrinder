@@ -181,6 +181,16 @@ def explain(
             f"model={settings['model']} reasoning_effort={effort} "
             f"max_attempts={config.attempt_limits[phase]}"
         )
+        route = config.attempt_routes.get(phase)
+        if isinstance(route, dict):
+            for rule in route.get("overrides", []):
+                identity = rule["identity"]
+                via = f" provider={identity['provider']}" if "provider" in identity else ""
+                lines.append(
+                    f"    from_attempt={rule['from_attempt']} (one-based): "
+                    f"adapter={identity['adapter']}{via} model={identity['model']} "
+                    f"reasoning_effort={identity['reasoning_effort']}"
+                )
     lines.extend([
         "",
         "Plan inputs",

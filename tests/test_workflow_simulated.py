@@ -165,6 +165,107 @@ class TestSimulatedRoadmap(unittest.TestCase):
             ]))
         raise AssertionError(f"Unexpected subprocess call: {command!r}")
 
+    def test_one_based_routing_escalates_code_and_recovers_frozen_identity(self):
+        from dataclasses import replace
+        from codegrinder.recovery_runner import RecoveryCoordinator
+
+        pi = {"adapter": "pi", "provider": "deepseek",
+              "model": "deepseek-flash", "reasoning_effort": "high"}
+        codex = {"adapter": "codex", "model": "gpt-6-sol",
+                 "reasoning_effort": "high"}
+        self.controller.attempt_routes = {
+            "plan": {"default": codex, "overrides": []},
+            "code": {"default": pi, "overrides": [
+                {"from_attempt": 2, "identity": codex}
+            ]},
+            "review": {"default": codex, "overrides": []},
+        }
+        self.controller.routing_active = True
+
+        class RoutedCoder(FakeCoder):
+            def __init__(self, spec):
+                super().__init__()
+                self.spec = spec
+
+            def identity(self):
+                return dict(self.spec)
+
+            def execute(self, task):
+                result = super().execute(task)
+                return replace(result, adapter=self.spec["adapter"],
+                               model=self.spec["model"])
+
+        pi_coder, codex_coder = RoutedCoder(pi), RoutedCoder(codex)
+
+        def adapter_for(step, identity):
+            if step == "plan":
+                return self.planner
+            if step == "review":
+                return self.reviewer
+            return codex_coder if identity["adapter"] == "codex" else pi_coder
+
+        with (
+            patch.object(self.controller, "prepare", side_effect=self.prepare),
+            patch.object(self.controller, "_preflight_selected"),
+            patch.object(engine, "make_adapter", side_effect=adapter_for),
+            patch.object(engine, "git", side_effect=self.mock_git),
+            patch.object(engine, "modified_paths", return_value={"src/file.py"}),
+            patch.object(engine, "require_clean"),
+            patch.object(engine, "run", side_effect=self.mock_run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(0, self.controller.process(follow=False))
+
+        self.assertEqual(["PR-001", "PR-002"],
+                         [task.pr_id for task in pi_coder.calls])
+        self.assertEqual(["PR-001"], [task.pr_id for task in codex_coder.calls])
+        first = self.controller.entry("PR-001")
+        coding = [x for x in first["step_attempt_admissions"] if x["step"] == "code"]
+        self.assertEqual([1, 2], [x["number"] for x in coding])
+        self.assertEqual(["pi", "codex"],
+                         [x["selected_adapter"]["adapter"] for x in coding])
+        self.assertEqual([None, 2], [x["from_attempt"] for x in coding])
+        old = json.loads(self.controller._attempt_path(
+            "PR-001", coding[-1]["attempt_id"],
+        ).read_text())
+        self.assertEqual(codex, old["selected_adapter"])
+        self.assertEqual("CODE_FIXUP", old["stage"])
+        self.assertEqual(2, old["matched_from_attempt"])
+        self.assertEqual("codex", RecoveryCoordinator(self.controller)
+                         .completed_coding("PR-001", old).adapter)
+        second = self.controller.entry("PR-002")
+        next_code = [x for x in second["step_attempt_admissions"]
+                     if x["step"] == "code"]
+        self.assertEqual([1], [x["number"] for x in next_code])
+        self.assertEqual("pi", next_code[0]["selected_adapter"]["adapter"])
+
+    def test_routed_preflight_failure_does_not_consume_attempt(self):
+        codex = {"adapter": "codex", "model": "gpt-6-sol",
+                 "reasoning_effort": "high"}
+        pi = {"adapter": "pi", "provider": "deepseek",
+              "model": "deepseek-flash", "reasoning_effort": "high"}
+        self.controller.attempt_routes = {
+            "plan": {"default": codex, "overrides": [
+                {"from_attempt": 1, "identity": codex}
+            ]},
+            "code": {"default": pi, "overrides": []},
+            "review": {"default": codex, "overrides": []},
+        }
+        self.controller.routing_active = True
+        with (
+            patch.object(self.controller, "prepare", side_effect=self.prepare),
+            patch.object(self.controller, "_preflight_selected",
+                         side_effect=engine.StopWorkflow("MODEL_PROBE_FAILED")),
+            patch.object(engine, "make_adapter", return_value=self.planner),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(2, self.controller.process(follow=False))
+        item = self.controller.entry("PR-001")
+        self.assertEqual(0, item["step_attempt_counts"]["plan"])
+        self.assertEqual([], item["step_attempt_admissions"])
+        self.assertEqual([], self.planner.calls)
+
     def test_complete_two_pr_roadmap_with_review_fixup(self):
         with (
             patch.object(self.controller, "prepare", side_effect=self.prepare),
