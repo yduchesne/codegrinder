@@ -103,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
                 repo=repo, roadmap=roadmap, state_dir=state_dir, guide=guide,
                 configuration_sha256=configuration.sha256, logging=configuration.logging,
                 attempt_limits=configuration.attempt_limits,
+                attempt_routes=configuration.attempt_routes,
             )
             orchestrator: Orchestrator = DefaultOrchestrator(
                 context=context, planner=planner, coder=coder, reviewer=reviewer,
