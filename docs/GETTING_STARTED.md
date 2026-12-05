@@ -206,17 +206,20 @@ path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
 adapter = "codex"
 model = "gpt-6-sol"
 reasoning_effort = "high"
+max_attempts = 3
 
 [steps.code]
 adapter = "pi"
 provider = "deepseek"
 model = "deepseek-flash"
 thinking = "high"
+max_attempts = 3
 
 [steps.review]
 adapter = "codex"
 model = "gpt-6-sol"
 reasoning_effort = "high"
+max_attempts = 3
 
 [logging]
 level = "INFO"
