@@ -13,6 +13,27 @@ do not invent workflow behavior, state transitions, or recovery guarantees.
 - [Configuration](docs/CONFIGURATION.md): supported CLI/configuration contract.
 - [Getting started](docs/GETTING_STARTED.md): operator workflow.
 
+## Naming and capitalization conventions
+
+Use the established convention for each interface. Do not mix case styles
+just because two fields express related concepts:
+
+| Interface | Canonical convention | Example |
+| --- | --- | --- |
+| Roadmap v2 metadata | lowercase kebab-case | `roadmap-revision`, `required-checks` |
+| Roadmap Markdown section headings | human-readable Title Case | `### Allowed Paths` |
+| `grind.toml` keys and Python state/JSON identifiers | lowercase snake_case | `max_attempts`, `step_attempt_counts` |
+| TOML table names | lowercase dot-separated | `[steps.plan]` |
+| CLI long options | lowercase kebab-case | `--roadmap`, `--force` |
+| Stage identifiers, verdicts, status enums, error codes | UPPERCASE snake_case | `CODE_FIXUP`, `MAX_ATTEMPTS_REACHED` |
+
+Do not reintroduce roadmap v1 Title-Case metadata (such as
+`Max-Fixups`); format v2 uses `version: 2` and a strict lowercase
+metadata schema. Per-agent limits belong in TOML as `max_attempts`,
+not as `max-attempts` or roadmap metadata. Intentional breaking format
+changes require versioned examples, strict validation, documented
+migration, and preservation of existing durable workflow evidence.
+
 ## When to update the terminology glossary
 
 **Update `docs/TERMINOLOGY.md` whenever a change introduces, redefines, or
