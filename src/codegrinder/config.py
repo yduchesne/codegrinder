@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .adapters import CodexAdapter, PiAdapter
@@ -18,6 +18,9 @@ from .run_logging import LoggingSettings
 MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 CODEX_EFFORTS = {"low", "medium", "high", "xhigh"}
 PI_EFFORTS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+DEFAULT_MAX_ATTEMPTS = {"plan": 3, "code": 3, "review": 3}
+MAX_ATTEMPTS_BOUND = 100
+
 DEFAULTS = {
     "plan": {"adapter": "codex", "model": "gpt-6-sol", "reasoning_effort": "high"},
     "code": {"adapter": "pi", "provider": "deepseek", "model": "deepseek-flash", "thinking": "high"},
@@ -39,6 +42,7 @@ class GrindConfig:
     roadmap_path: Path | None
     guide_path: Path | None
     logging: LoggingSettings
+    attempt_limits: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MAX_ATTEMPTS))
 
     def adapters(self) -> tuple[PlanningStep, CodingStep, ReviewStep]:
         """Construct phase adapters; the orchestration engine remains vendor-neutral."""
@@ -131,16 +135,24 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
     if set(steps) - set(DEFAULTS):
         raise ConfigurationError(f"CONFIG_INVALID: unknown phases: {sorted(set(steps) - set(DEFAULTS))}")
     resolved: dict[str, dict[str, str]] = {}
+    attempt_limits: dict[str, int] = {}
     for phase, base in DEFAULTS.items():
         supplied = steps.get(phase, {})
         if not isinstance(supplied, dict):
             raise ConfigurationError(f"CONFIG_INVALID: steps.{phase} must be a TOML table")
-        extra = set(supplied) - set(base)
+        extra = set(supplied) - (set(base) | {"max_attempts"})
         if extra:
             raise ConfigurationError(f"CONFIG_INVALID: unknown steps.{phase} settings: {sorted(extra)}")
+        limit = supplied.get("max_attempts", DEFAULT_MAX_ATTEMPTS[phase])
+        if type(limit) is not int or not 1 <= limit <= MAX_ATTEMPTS_BOUND:
+            raise ConfigurationError(
+                f"CONFIG_INVALID: steps.{phase}.max_attempts must be an integer from 1 to {MAX_ATTEMPTS_BOUND}"
+            )
+        attempt_limits[phase] = limit
         values = dict(base)
         for key, value in supplied.items():
-            values[key] = _nonempty_str(value, f"steps.{phase}.{key}")
+            if key != "max_attempts":
+                values[key] = _nonempty_str(value, f"steps.{phase}.{key}")
         if values["adapter"] != base["adapter"]:
             raise ConfigurationError(f"CONFIG_UNSUPPORTED_ADAPTER: {phase}: {values['adapter']!r}")
         if not MODEL_ID.fullmatch(values["model"]):
@@ -158,5 +170,5 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         sha256=hashlib.sha256(raw).hexdigest() if raw is not None else None,
         plan=resolved["plan"], code=resolved["code"], review=resolved["review"],
         roadmap_path=roadmap_path, guide_path=guide_path,
-        logging=logging_settings,
+        logging=logging_settings, attempt_limits=attempt_limits,
     )
