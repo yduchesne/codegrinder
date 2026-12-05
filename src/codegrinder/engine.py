@@ -96,6 +96,14 @@ def load_json(path: Path):
 
 
 def validate_roadmap(config: dict):
+    if not isinstance(config, dict):
+        raise StopWorkflow("ROADMAP_INVALID: expected roadmap dictionary")
+    allowed = {
+        "version", "revision", "base_branch", "command_timeout_seconds",
+        "merge_mode", "required_checks", "prs",
+    }
+    if set(config) != allowed:
+        raise StopWorkflow("ROADMAP_INVALID: unexpected or missing top-level fields")
     if config.get("version") != 2 or not isinstance(config.get("prs"), list) or not config["prs"]:
         raise StopWorkflow("ROADMAP_INVALID: require version=2 and nonempty prs list")
     base_branch = config.get("base_branch", "")
