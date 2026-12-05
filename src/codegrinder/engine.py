@@ -24,6 +24,7 @@ from typing import Callable
 
 from .roadmap import parse_roadmap, roadmap_definition_sha256, roadmap_input_status
 from .pr_identifiers import pr_identifier_key
+from .authoring_guides import resolve_authoring_guide
 from .run_logging import WorkflowEventLogger, safe_error_code
 from .interfaces import (
     AgentExecutionError,
@@ -328,25 +329,30 @@ class DefaultOrchestrator:
         self.repo, self.roadmap, self.state_dir = repo.resolve(), roadmap.resolve(), state_dir.resolve()
         self.prompt_directory = (context.prompt_directory if context.prompt_directory is not None
                                  else Path.cwd() / DEFAULT_PROMPT_DIRECTORY).absolute()
-        self.guide = guide.resolve()
         if not (self.repo / ".git").exists():
             # git worktree could be a .git file; this also permits one.
             raise StopWorkflow("REPO_INVALID: path is not a Git checkout")
         if self.repo == self.state_dir or self.repo in self.state_dir.parents:
             raise StopWorkflow("STATE_DIR_INSIDE_REPO: use a separate sibling directory")
-        guide_bytes = self.guide.read_bytes()
+        from .authoring_guides import AuthoringGuideError
+        try:
+            guide_selection = resolve_authoring_guide(
+                guide, roots=prompt_search_roots(self.prompt_directory, self.state_dir),
+                lookup=context.prompt_lookup,
+            )
+        except AuthoringGuideError as exc:
+            raise StopWorkflow(str(exc)) from exc
+        self.guide = guide_selection.effective_path(self.state_dir)
+        self.guide_text = guide_selection.text
+        self.guide_hash = guide_selection.sha256
         roadmap_bytes = self.roadmap.read_bytes()
-        self.guide_text = utf8(guide_bytes).replace("\r\n", "\n").replace("\r", "\n")
-        if not self.guide_text.strip():
-            raise StopWorkflow("GUIDE_EMPTY: detailed plan authoring guide is empty")
-        self.guide_hash = hashlib.sha256(guide_bytes).hexdigest()
         self.config = parse_roadmap(utf8(roadmap_bytes).replace("\r\n", "\n").replace("\r", "\n"))
         validate_roadmap(self.config)
         self.hash = hashlib.sha256(roadmap_bytes).hexdigest()
         self.definition_hash = roadmap_definition_sha256(self.config)
         self.workflow_sources = [
             source_entry("roadmap", self.roadmap, roadmap_bytes),
-            source_entry("authoring_guide", self.guide, guide_bytes),
+            *guide_selection.manifest(),
         ]
         self.state_file = self.state_dir / "state.json"
         if self.state_file.exists():
@@ -394,6 +400,13 @@ class DefaultOrchestrator:
                           "attempt_limits": self.attempt_limits,
                           "attempt_routes": self.attempt_routes,
                           "prs": {}, "created_at": utcnow()}
+        # Freeze the composite only after all input/legacy checkpoint checks.
+        # Existing attempts retain their original provenance and prompt bytes.
+        guide_selection.materialize(self.state_dir)
+        if len(guide_selection.sources) > 1:
+            self.workflow_sources.append(source_entry("effective_authoring_guide", self.guide, guide_selection.data))
+        self.state["guide_sources"] = guide_selection.manifest()
+        self.state["guide_lookup"] = guide_selection.mode
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.logs = WorkflowEventLogger(self.state_dir, context.logging)
         self.logs.emit("WORKFLOW_INITIALIZED", state="INITIALIZED", disposition="SUCCEEDED")
@@ -1847,7 +1860,7 @@ class Controller(DefaultOrchestrator):
     with injected phase adapters.
     """
 
-    def __init__(self, repo: Path, roadmap: Path, state_dir: Path, guide: Path,
+    def __init__(self, repo: Path, roadmap: Path, state_dir: Path, guide: Path | None = None,
                  *, planner: PlanningStep | None = None,
                  coder: CodingStep | None = None,
                  reviewer: ReviewStep | None = None,

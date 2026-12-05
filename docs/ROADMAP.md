@@ -370,8 +370,6 @@ Configure it in the target project's `grind.toml`:
 [plan.roadmap]
 path = "docs/ROADMAP_v01.md"
 
-[plan.guide]
-path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
 ```
 
 Inspect the roadmap and workflow before execution:
@@ -381,8 +379,9 @@ grind explain
 grind run
 ```
 
-You may also select the roadmap and authoring guide explicitly with
-`--roadmap` and `--guide`. See [Getting started](GETTING_STARTED.md)
+You may select the roadmap explicitly with `--roadmap`. The authoring
+guide is discovered automatically, or you can select a single guide with
+`--guide`; see [authoring guide lookup](CONFIGURATION.md#authoring-guide-lookup). See [Getting started](GETTING_STARTED.md)
 for the complete setup and first-PR walkthrough.
 
 Once a workflow has started, its execution definition is pinned.

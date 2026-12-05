@@ -5,15 +5,15 @@ Codegrinder's `grind` CLI executes a PR roadmap. You can configure its plan/code
 ## Quick start
 
 From **the target Git checkout**, run `grind init` to seed a default
-`grind.toml` and project-local supplemental prompt templates, then edit the
-roadmap, guide, provider, and model settings. The initializer uses installed
+`grind.toml`, a project-local planning authoring guide and supplemental
+prompt templates, then edit the roadmap, provider and model settings. The initializer uses installed
 package resources; a Codegrinder source checkout is not required.
 The [repository example](../grind.toml.example) mirrors the canonical
 packaged template.
 
 ```bash
 grind init
-# Edit grind.toml and create/select the roadmap and authoring guide.
+# Edit grind.toml and create/select the roadmap; customize the guide if needed.
 grind explain
 # Run ONLY after verifying paths, exact models, GitHub access and required CI:
 grind run
@@ -27,9 +27,9 @@ for Codex, Pi and GitHub authentication, and
 
 `grind explain` reads configuration and saved state but **does not** invoke
 agents, contact GitHub, change the worktree, or write logs/checkpoints.
-`grind run` requires a valid roadmap and authoring guide, both individually
-configured in TOML or supplied as CLI flags, and initiates real agent and
-GitHub actions.
+`grind run` requires a valid roadmap configured in TOML or supplied as a
+CLI flag. The authoring guide is discovered automatically unless an explicit
+path is selected. Execution initiates real agent and GitHub actions.
 
 ## Project initialization
 
@@ -48,10 +48,11 @@ default model, attempt, prompt, logging and authentication settings are
 explicit; the project-specific roadmap and guide path tables are commented
 out. The two sample files are verified to be identical by tests.
 
-All supported packaged `*.prompt.txt` files are copied into
-`.codegrinder/prompts/`, with exact relative directories, filenames and
-bytes. Empty or unsupported template directories are not copied. Existing
-regular files are preserved, including custom prompts and existing TOML.
+The packaged `pr_planning_authoring_guide.md` and all supported packaged
+`*.prompt.txt` files are copied into `.codegrinder/prompts/`, with exact
+relative directories, filenames and bytes. Empty or unsupported template directories are not copied. Existing
+regular files are preserved, including customized authoring guides,
+custom prompts and existing TOML.
 Initialization does not parse, merge or repair an existing configuration.
 Even if it specifies an alternate prompt directory, initialization always
 seeds the default project-local directory. An explicit `--conf` is not
@@ -61,7 +62,7 @@ The command preflights managed destination paths, refuses conflicting
 file types and symlink components, and publishes each new file atomically
 without overwriting any file. New directories and files use private
 permissions (0700/0600, subject to umask). A successful repeat is a no-op
-unless new packaged templates are missing. An interruption or I/O error
+unless packaged guide or template files are missing. An interruption or I/O error
 may leave already-completed files; rerunning is safe after correcting the
 cause. Initialization does not invoke external CLIs, require Git, acquire
 a workflow lock, or create workflow state. Run it before starting a
@@ -113,14 +114,14 @@ files = true
 # directory = "/tmp/codegrinder/my-project"
 ```
 
-This is the structure currently accepted by `config.py`. Sections may be omitted if their values have built-in defaults; the roadmap and guide have **no** built-in path defaults. You may put `grind.toml` outside the repository and point to it with `--conf`.
+This is the structure currently accepted by `config.py`. Sections may be omitted if their values have built-in defaults; the roadmap has no built-in path default; the authoring guide uses automatic lookup unless explicitly selected. You may put `grind.toml` outside the repository and point to it with `--conf`.
 
 ### Tables and values
 
 | TOML key | Meaning | Default / rules |
 | --- | --- | --- |
 | `[plan.roadmap].path` | Versioned Markdown PR roadmap | No default; required by `run` unless `-r` is supplied |
-| `[plan.guide].path` | Detailed PR plan authoring guide | No default; required by `run` unless `-g` is supplied |
+| `[plan.guide].path` | Optional exclusive detailed PR plan authoring guide | Automatic guide lookup when omitted; `-g` overrides this path |
 | `[prompts].directory` | Primary supplemental template root, relative to invocation CWD or absolute | `.codegrinder/prompts` |
 | `[prompts].lookup` | Search strategy across prompt roots | `first` (default) or `cumulative` |
 | `[steps.plan].adapter` | Planning harness | `codex` only |
@@ -630,7 +631,7 @@ flowchart TD
   K --> L
 ```
 
-The CLI offers **path overrides**, not CLI switches for models, provider, reasoning effort, or log rotation. Those belong in TOML. Precedence for each roadmap/guide path is **CLI flag > TOML path > unspecified**. For the model and logging settings, **TOML value > built-in default**.
+The CLI offers **path overrides**, not CLI switches for models, provider, reasoning effort, or log rotation. Those belong in TOML. Roadmap precedence is **CLI flag > TOML path > unspecified**. Guide precedence is **CLI flag > explicit TOML path > automatic guide lookup**. For the model and logging settings, **TOML value > built-in default**.
 
 | CLI syntax | Purpose | Configuration relationship |
 | --- | --- | --- |
@@ -643,7 +644,7 @@ The CLI offers **path overrides**, not CLI switches for models, provider, reason
 | `grind run --conf PATH` | Equivalent placement after the command | Same effect; specify `--conf` only once |
 | `grind --conf PATH explain` / `grind explain --conf PATH` | Inspect settings from a selected file | Same file-selection behavior |
 | `-r PATH` / `--roadmap PATH` | Select the roadmap | Overrides **only** `[plan.roadmap].path` |
-| `-g PATH` / `--guide PATH` | Select the guide | Overrides **only** `[plan.guide].path` |
+| `-g PATH` / `--guide PATH` | Select one exclusive guide | Overrides `[plan.guide].path` and automatic guide discovery; does not change supplemental template lookup |
 | `grind --help`, `grind run --help`, `grind explain --help` | Show help | Do not execute a workflow |
 
 For example, this leaves the configured guide intact while temporarily selecting a different roadmap:
@@ -706,6 +707,70 @@ ${XDG_STATE_HOME:-~/.local/state}/codegrinder/<workflow-id>/state.json
 `<workflow-id>` is the **first 20 lowercase hexadecimal characters** (`0`–`9`, `a`–`f`) of the SHA-256 digest of the resolved Git repository path, a newline, and the resolved roadmap path. It is an opaque identifier, never a directory-name slug: it contains **no spaces or uppercase letters** (so whitespace-to-dash replacement is not applicable). This is why the roadmap location matters: changing `-r` can select a **different** workflow state directory. `grind explain` prints the exact computed path, its file status, and the last known PR/step when available. The sibling `attempts/` journal supports crash recovery; consult [Architecture](ARCHITECTURE.md#restart-and-crash-recovery) for the decision matrix.
 
 Operational files default to `<state-dir>/logs/_run/` and `<state-dir>/logs/<PR-ID>/`. Operational logs contain step boundaries, states, dispositions and safe error codes; raw harness stdout/stderr remain separately restricted artifacts. Logging to console and files simultaneously is supported.
+
+## Authoring guide lookup
+
+Codegrinder includes a generic detailed PR planning authoring guide,
+[pr_planning_authoring_guide.md](../src/codegrinder/prompts/pr_planning_authoring_guide.md).
+It defines how planning and review agents should produce executable plans:
+verified repository facts, explicit invariants, scoped implementation steps,
+test and acceptance evidence, a decision matrix, and STOP conditions.
+It does not define the target project's architecture or supersede the
+roadmap or orchestrator contracts.
+
+`grind init` seeds the guide at
+`.codegrinder/prompts/pr_planning_authoring_guide.md`. Initialization is
+idempotent: existing regular files are never overwritten, including
+customized guide contents and modification timestamps. Running init
+after upgrading copies the guide only if it is missing.
+
+When no explicit guide path is configured or supplied, look for exactly
+`pr_planning_authoring_guide.md` directly inside each prompt root:
+
+1. `<cwd>/.codegrinder/prompts/` (or the configured `[prompts].directory`).
+2. `<state-dir>/prompts/`.
+3. The installed package's `codegrinder/prompts/`.
+
+Use the existing `[prompts].lookup` setting:
+
+| Mode | Authoring guide behavior |
+| --- | --- |
+| `first` (default) | Select the first existing valid guide; do not read lower-priority guides. |
+| `cumulative` | Include the guide from every distinct applicable root, in priority order; higher-priority guidance takes precedence over conflicting lower-priority guidance, subject to mandatory repository/orchestrator constraints. |
+
+Cumulative guide lookup is intentionally distinct from supplemental
+`*.prompt.txt` filename deduplication. The guides have a fixed common
+filename and are combined as documents, even when two distinct roots
+contain identical bytes. Repeated references to the same normalized root
+are visited only once.
+
+```toml
+[prompts]
+lookup = "cumulative"
+```
+
+An explicit guide is optional. `grind run --guide path/to/guide.md`
+(or `-g`) always uses that single file and ignores the automatic guide
+lookup, including cumulative mode. A configured `[plan.guide].path`
+also selects an exclusive guide for backward compatibility, unless
+overridden by the CLI. The setting for supplemental prompt templates
+is unaffected by an explicit guide path.
+
+Missing automatic candidates are skipped; a selected empty, unreadable,
+invalid UTF-8, oversized or unsafe file is an error, not a reason to
+silently fall back. Automatically discovered root and file symlinks are
+rejected. Guides are limited to 1 MiB per file and 4 MiB combined.
+An explicit missing guide is an error even if the packaged default exists.
+
+The effective guide is frozen in memory and included in planning, replanning
+and review prompts. For a single guide, `{{PATH_AUTHORING_GUIDE}}` is its
+absolute source path. For multiple guides, the orchestrator creates a
+private immutable combined file under `<state-dir>/guide-inputs/`, named
+by its SHA-256 digest, and uses its absolute path. The effective guide hash
+and the actual source fingerprints are recorded; changing the effective
+guide during a saved workflow requires explicit reconciliation.
+`grind explain` shows the lookup mode, ordered selected paths, effective
+guide path and digest without creating that file or changing state.
 
 ## Supplemental prompt templates
 
@@ -793,7 +858,7 @@ Run `grind explain` from the same CWD and with the same `--conf` / `-r` / `-g` o
 | `{{STEP}}` | Logical step name: `plan`, `code`, `review` |
 | `{{PR_ID}}` | PR identifier **exactly** as parsed from the roadmap (e.g. `BM-01`) |
 | `{{PATH_ROADMAP}}` | Absolute, effective roadmap path after CLI/TOML precedence |
-| `{{PATH_AUTHORING_GUIDE}}` | Absolute, effective authoring-guide path after CLI/TOML precedence |
+| `{{PATH_AUTHORING_GUIDE}}` | Absolute effective guide path: a single selected guide, or the frozen combined guide for cumulative lookup |
 | `{{PATH_GENERATED_PLAN}}` | **PLAN/REPLAN/REVIEW only:** absolute artifact destination: `plan.md`, `plan-fixup-N.md`, or `review-plan-N.md`, respectively, under the current PR's workflow artifact directory |
 
 The last variable refers to the destination **the orchestrator will write after validating the structured response**. For REVIEW, it is the proposed corrective plan for the next correction revision, written only for CHANGES_REQUIRED. PASS and STOP return an empty plan_markdown and create no review plan. Codex remains read-only; mandatory REPLAN still produces the sole coding authority.
@@ -838,7 +903,7 @@ for the full transition matrix and durable step-result contract.
 
 ## Strictness and predictable errors
 
-Unknown top-level keys or nested configuration keys, unsupported adapters, invalid model/provider ID syntax, invalid reasoning levels, malformed TOML, and invalid logging settings are refused. Explicit `--conf` pointing to a missing file is an error, but a missing **default** `./grind.toml` is allowed. For `run`, a missing required roadmap/guide or nonexistent selected path is an error. `explain` is more tolerant about missing optional paths because its job is diagnostics, but it still reports invalid configuration.
+Unknown top-level keys or nested configuration keys, unsupported adapters, invalid model/provider ID syntax, invalid reasoning levels, malformed TOML, and invalid logging settings are refused. Explicit `--conf` pointing to a missing file is an error, but a missing **default** `./grind.toml` is allowed. For `run`, a missing roadmap, an unresolved or invalid authoring guide, or a nonexistent explicitly selected path is an error. `explain` is more tolerant about missing optional paths because its job is diagnostics, but it still reports invalid configuration.
 
 The roadmap itself specifies PR dependencies, allowed paths, validation commands, required checks, and merge rules; per-agent attempt budgets are configured in TOML, not the roadmap; these are **workflow specifications**, not `grind.toml` keys. Refer to [Roadmaps](ROADMAP.md) for the complete format and status rules. The roadmap execution definition, configuration and guide are pinned when a run starts; status-only edits are supported between invocations, while definition changes require explicit reconciliation.
 

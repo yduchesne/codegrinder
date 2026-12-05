@@ -167,41 +167,22 @@ doesn't have the required CI, configure one first or choose another repository
 for the pilot. Do **not** put a fabricated name or weaken an existing gate
 merely to pass the workflow.
 
-Create a real authoring guide for your coding agent. A minimal starting point
-is below; strengthen it for the actual repository:
-
-```bash
-cat > docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md <<'EOF'
-# Detailed PR Plan Authoring Guide
-
-Read relevant source, tests and architecture documentation before planning.
-Do not invent an API, dependency, file, tool or check without verifying it.
-
-Return an implementation plan with exactly these headings:
-## Scope
-## Steps
-## Tests
-## Decision Matrix
-## Stop Conditions
-
-Specify concrete files, intended behavior, ordered edits and test commands.
-For every uncertain condition, state a deterministic decision with observable
-evidence and a safe action. Unknown or conflicting evidence means STOP, not
-permission to improvise. Keep all edits inside the roadmap's allowed paths.
-EOF
-```
-
-The guide should contain all project-specific architecture and acceptance
-rules the planning agent needs. A short guide alone is not proof that an
-unattended agent will make sound decisions.
+Codegrinder ships a generic
+[PR planning authoring guide](../src/codegrinder/prompts/pr_planning_authoring_guide.md).
+You do not need to create a guide from scratch. The next step, `grind init`,
+copies the guide into `.codegrinder/prompts/pr_planning_authoring_guide.md`,
+where you can adapt it to the repository's actual architecture, conventions,
+test policy and acceptance gates. Existing customized guides are preserved.
+See [authoring guide lookup](CONFIGURATION.md#authoring-guide-lookup)
+for automatic selection, cumulative mode and optional explicit overrides.
 
 **Baseline visibility:** Codegrinder creates its PR worktree from
 `origin/main` (or the roadmap's configured base branch), not from
 uncommitted files in your current checkout. Review and commit the relevant
-roadmap, authoring guide, and repository documentation to the intended
+roadmap and relevant repository documentation to the intended
 baseline through your normal Git/PR process **before starting** if the
 agent needs to read them as files. The orchestrator reads the roadmap and
-guide from their configured paths, but those files do not automatically
+effective guide from its selected sources, but those files do not automatically
 appear in a separate worktree unless present in the Git baseline. You
 may keep the local `grind.toml` untracked if you prefer; never put secrets
 in it.
@@ -218,12 +199,13 @@ Alternatively, use `grind init --dir /path/to/project` from another
 directory, then change into the initialized project before configuring or
 running it. Initialization works offline even without a Git repository
 or authenticated external CLIs. It creates missing files only; it does
-not overwrite your existing configuration or customized prompt templates.
+not overwrite your existing configuration, customized guide, or prompt templates.
 
 The current package creates:
 
 ```text
 grind.toml
+.codegrinder/prompts/pr_planning_authoring_guide.md
 .codegrinder/prompts/plan/general.prompt.txt
 .codegrinder/prompts/plan/replan/general.prompt.txt
 .codegrinder/prompts/review/general.prompt.txt
@@ -231,18 +213,16 @@ grind.toml
 
 Future versions can supply more templates. Initialization preserves the
 packaged relative paths and filenames. Repeating `grind init` after an
-upgrade copies newly available missing templates while retaining existing
-local copies. The command reports CREATED, COPIED, or PRESERVED.
+upgrade copies missing guide and template files while retaining existing
+local copies unchanged. The command reports CREATED, COPIED, or PRESERVED.
 
-Edit the generated `grind.toml` and uncomment the two project-specific path
-tables. Set them to the files created above:
+Edit the generated `grind.toml` and uncomment the roadmap path table.
+The guide is discovered automatically; no guide path is required:
 
 ```toml
 [plan.roadmap]
 path = "docs/ROADMAP.v2.md"
 
-[plan.guide]
-path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
 ```
 
 Leave the other generated defaults in place, or customize the agent models,
@@ -261,7 +241,8 @@ grind explain
 
 **Adjust the model IDs/provider to versions verified in step 2**, and
 confirm the roadmap paths and state-file location in `grind explain`.
-Its supplemental prompt diagnostics also show the ordered roots, supported
+Its authoring-guide diagnostics show the selected sources and effective
+lookup mode. Supplemental prompt diagnostics show the ordered roots, supported
 file structure and effective template selection per step/state. Optional
 project templates live in `.codegrinder/prompts/` under the invocation CWD
 by default; see [Configuration](CONFIGURATION.md#supplemental-prompt-templates)

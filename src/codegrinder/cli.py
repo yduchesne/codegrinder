@@ -27,8 +27,8 @@ def parser() -> argparse.ArgumentParser:
                       help="Optional TOML configuration (default: ./grind.toml when present)")
     commands = root.add_subparsers(dest="command", metavar="COMMAND", required=True)
     init = commands.add_parser(
-        "init", help="Seed a project with default configuration and supplemental prompts",
-        description="Create missing configuration and prompt files without replacing existing files.",
+        "init", help="Seed a project with default configuration, prompts and authoring guide",
+        description="Create missing configuration, prompts and authoring guide without replacing existing files.",
     )
     init.add_argument("--dir", type=Path, metavar="DIR", default=Path("."),
                       help="Target directory (default: current working directory)")
@@ -43,7 +43,7 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("-f", "--force", action="store_true",
                      help="With --pr only: supersede safe, stopped work and start a new isolated PLAN")
     run.add_argument("-g", "--guide", type=Path, metavar="PATH",
-                     help="Authoring guide (overrides [plan.guide] path in TOML; relative paths use CWD)")
+                     help="Optional exclusive authoring guide (overrides TOML and automatic lookup; relative paths use CWD)")
     run.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
                      help="Versioned roadmap (overrides [plan.roadmap] path in TOML; relative paths use CWD)")
     detail = commands.add_parser(
@@ -53,7 +53,7 @@ def parser() -> argparse.ArgumentParser:
     detail.add_argument("--conf", dest="explain_conf", type=Path, metavar="PATH",
                         help="Optional TOML configuration (also accepted before explain)")
     detail.add_argument("-g", "--guide", type=Path, metavar="PATH",
-                        help="Authoring guide path for diagnostics (overrides TOML)")
+                        help="Optional exclusive authoring guide for diagnostics (overrides TOML and automatic lookup)")
     detail.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
                         help="Roadmap path for diagnostics (overrides TOML)")
     auth = commands.add_parser("auth", help="Inspect live CLI authentication")
@@ -120,11 +120,9 @@ def main(argv: list[str] | None = None) -> int:
                   end="")
             return 0
         os.umask(0o077)  # execution only; explain must not change process-wide umask
-        if guide is None:
-            raise ConfigurationError("GUIDE_UNSPECIFIED: supply --guide/-g or [plan.guide] path in TOML")
         if roadmap is None:
             raise ConfigurationError("ROADMAP_UNSPECIFIED: supply --roadmap/-r or [plan.roadmap] path in TOML")
-        if not guide.is_file():
+        if guide is not None and not guide.is_file():
             raise StopWorkflow(f"GUIDE_MISSING: {guide}")
         if not roadmap.is_file():
             raise StopWorkflow(f"ROADMAP_MISSING: {roadmap}")

@@ -93,7 +93,7 @@ history, tracked files, or logs. Follow the upstream credential-store
 guidance. Authentication sessions and model IDs for Codex and Pi are
 independent from your GitHub CLI session.
 
-For the complete first-run sequence—creating a roadmap and guide, setting
+For the complete first-run sequence—creating a roadmap, customizing the seeded guide, setting
 up models, explaining state, running a PR, and merging manually—read
 [Getting started](GETTING_STARTED.md). If any prerequisite fails, use
 [Troubleshooting](TROUBLESHOOTING.md).
@@ -138,17 +138,15 @@ Codegrinder operates on **the target project's Git checkout**, not necessarily o
 grind --help
 grind init --help
 grind init                 # Seed missing config and prompt files; safe to repeat
-# Edit grind.toml and create/select the roadmap and guide.
+# Edit grind.toml and create/select the roadmap; customize the guide if needed.
 grind explain --help
 grind explain
 ```
 
-To run a workflow you must provide a versioned roadmap and an authoring guide, either in `./grind.toml` or using `--roadmap` and `--guide`. For example:
+To run a workflow you must select a versioned roadmap in `./grind.toml` or with `--roadmap`. Codegrinder automatically discovers the authoring guide; an explicit `--guide` is optional. For example:
 
 ```bash
-grind run \
-  --roadmap docs/ROADMAP.v2.md \
-  --guide docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md
+grind run --roadmap docs/ROADMAP.v2.md
 ```
 
 The file names above are examples: **they must actually exist in the target checkout** and the roadmap must match the [roadmap authoring convention](ROADMAP.md). Execution also requires configured, authenticated Codex, Pi, and `gh`. Start with `grind explain` to inspect the resolved configuration and state path without contacting GitHub or invoking agents. See [Configuration](CONFIGURATION.md) and [Architecture](ARCHITECTURE.md) for details.

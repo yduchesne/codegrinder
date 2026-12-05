@@ -39,7 +39,7 @@ Codegrinder requires Python 3.14+ and, for actual workflow execution, independen
 
 **New to Codegrinder?** Start with [Getting started](docs/GETTING_STARTED.md):
 install the CLIs, authenticate GitHub/Codex/Pi, prepare a small roadmap and
-authoring guide, initialize and configure `grind.toml` with `grind init`, run `grind explain`, then review
+initialize and configure `grind.toml` with `grind init`, customize the seeded authoring guide if needed, run `grind explain`, then review
 your first real PR. For failures, use
 [Troubleshooting](docs/TROUBLESHOOTING.md).
 
@@ -63,7 +63,7 @@ grind init --help            # Initialization options
 grind init                        # Seed the current project without overwriting files
 grind init --dir /path/to/project # Seed another directory
 
-grind run                         # Use [plan.guide] / [plan.roadmap] in ./grind.toml
+grind run                         # Use configured roadmap and automatic guide discovery
 grind run --pr BM-15              # Execute only BM-15 if no conflicting unfinished work
 grind run --pr BM-15 -f           # Request safe supersession and fresh BM-15 planning
 
@@ -79,7 +79,7 @@ grind --conf /path/to/project-agents.toml run \
 grind run --conf /path/to/project-agents.toml -g guide.md -r roadmap.md
 ```
 
-`run` processes the entire ordered roadmap, automatically resuming the next incomplete PR. Paths are resolved independently: `-g` / `--guide` overrides `[plan.guide].path`, while `-r` / `--roadmap` overrides `[plan.roadmap].path`. If a flag is absent, its corresponding TOML path is used; if neither is defined, `grind run` stops with an actionable error. Both CLI paths and TOML paths resolve relative to the current working directory when relative; absolute paths are used as supplied (both accept `~` expansion). The `--conf` file can be located anywhere: its directory does **not** change the base for `[plan.roadmap].path` or `[plan.guide].path`. The roadmap must follow the [roadmap authoring convention](docs/ROADMAP.md), not an unstructured prose roadmap.
+`run` processes the entire ordered roadmap, automatically resuming the next incomplete PR. The roadmap is selected by `-r` / `--roadmap` or `[plan.roadmap].path` and is required. The guide is discovered automatically from the prompt roots unless `-g` / `--guide` (or an explicit `[plan.guide].path`) selects a single guide. See [authoring guide lookup](docs/CONFIGURATION.md#authoring-guide-lookup). Both CLI paths and TOML paths resolve relative to the current working directory when relative; absolute paths are used as supplied (both accept `~` expansion). The `--conf` file can be located anywhere: its directory does **not** change the base for `[plan.roadmap].path` or `[plan.guide].path`. The roadmap must follow the [roadmap authoring convention](docs/ROADMAP.md), not an unstructured prose roadmap.
 
 ### Initialize a project
 
@@ -93,6 +93,7 @@ authentication, a roadmap, or an authoring guide.
 ├── grind.toml
 └── .codegrinder/
     └── prompts/
+        ├── pr_planning_authoring_guide.md
         ├── plan/
         │   ├── general.prompt.txt
         │   └── replan/
@@ -103,21 +104,22 @@ authentication, a roadmap, or an authoring guide.
 
 The default `grind.toml` lists the agent, prompt, logging and authentication
 defaults; the example roadmap and authoring guide paths are commented out
-until you configure them. All supported packaged supplemental templates
-are copied byte-for-byte, preserving their relative paths and filenames.
+until you configure them. Only the roadmap path must be supplied. The packaged
+planning authoring guide and supported supplemental templates are copied
+byte-for-byte, preserving their relative paths and filenames.
 The copies become project-local overrides.
 
 Initialization creates missing directories and files only. Existing
-regular files (including a customized or invalid TOML file) are preserved
-unchanged; rerunning after an upgrade seeds newly introduced templates
+regular files (including customized guides, prompts, and even invalid TOML)
+are preserved unchanged; rerunning after an upgrade seeds missing resources
 without overwriting your changes. Unsafe path components, symbolic links
 and conflicting file types at managed destinations cause a stop. No
 workflow state or Git state is created or modified. There is no force
 option. If an I/O failure interrupts initialization, fix the cause and
 rerun safely.
 
-After initialization, create or select the roadmap and authoring guide,
-edit `grind.toml`, review your supplemental prompts, and run
+After initialization, create or select the roadmap, edit `grind.toml`,
+review the seeded authoring guide and supplemental prompts, and run
 `grind explain` **from the target directory**. An explicit
 `--dir` does not change your shell's working directory.
 
@@ -159,9 +161,10 @@ grind explain --conf /path/to/settings.toml -r docs/ROADMAP.v2.md -g docs/GUIDE.
 ```
 
 Just like `run`, `explain` resolves relative TOML/CLI paths against the
-current working directory. Missing optional roadmap or guide configuration
-is displayed as N/A, not an error. Unreadable or invalid roadmap/state files
-are reported diagnostically.
+current working directory. A missing roadmap configuration is displayed as
+N/A. The guide is resolved automatically unless explicitly selected;
+`explain` reports the selected sources, effective lookup mode and path,
+and any invalid inputs without creating a combined guide or modifying state.
 
 `explain` **does not run agent preflight**, call GitHub, construct the
 orchestrator, update checkpoints, create worktrees, or create log files.
@@ -218,7 +221,7 @@ for later coding attempts. The override must contain a **complete**
 adapter configuration; see the [full configuration guide](docs/CONFIGURATION.md#attempt-routing-choose-an-agent-by-attempt-number)
 for a copyable example, precedence rules, preflight, and recovery.
 
-Step adapter settings inherit the defaults when omitted. `plan.roadmap` and `plan.guide` have no built-in path defaults: if absent, their paths must be supplied on the CLI. A configured table must have exactly one string key, `path`; nonexistent files are rejected when selected for execution. A CLI override does not require the overridden TOML path to exist. The Codex CLI model ID for **GPT-6 Sol** is `gpt-6-sol`, *not* `gpt-6`; DeepSeek's current Flash API model ID is `deepseek-flash` (not the compatibility alias `deepseek-v4-flash`). Pi selects the model via its own `--provider` and `--model` options. You must ensure that **your installed, authenticated Codex and Pi harnesses expose these exact model IDs**; configurations must use IDs valid for the selected harness, not display names. Codegrinder checks identifier syntax and passes exact IDs to the relevant CLI, stopping on an invocation error. It cannot infer account-specific model entitlements and will never replace an unavailable model with another one automatically. Use `pi --list-models` and Codex's model picker to check local availability before your first run.
+Step adapter settings inherit the defaults when omitted. `plan.roadmap` has no built-in path default: supply it in TOML or on the CLI. `plan.guide` is optional; when omitted, the authoring guide is discovered automatically. A configured table must have exactly one string key, `path`; nonexistent files are rejected when selected for execution. A CLI override does not require the overridden TOML path to exist. The Codex CLI model ID for **GPT-6 Sol** is `gpt-6-sol`, *not* `gpt-6`; DeepSeek's current Flash API model ID is `deepseek-flash` (not the compatibility alias `deepseek-v4-flash`). Pi selects the model via its own `--provider` and `--model` options. You must ensure that **your installed, authenticated Codex and Pi harnesses expose these exact model IDs**; configurations must use IDs valid for the selected harness, not display names. Codegrinder checks identifier syntax and passes exact IDs to the relevant CLI, stopping on an invocation error. It cannot infer account-specific model entitlements and will never replace an unavailable model with another one automatically. Use `pi --list-models` and Codex's model picker to check local availability before your first run.
 
 Only `codex` is supported for planning/review, while coding supports `pi` or `codex` in this first version. Protocols allow additional adapters without redesigning the controller. `grind.toml` may be committed to each target repository to version the agent selections; the tracked `.example` is the public configuration template. Store API credentials in the harnesses' own authenticated mechanisms, **not** in the TOML file.
 

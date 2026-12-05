@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Iterator
 
 from . import prompt_templates
-from .prompt_artifacts import PromptArtifactError, read_snapshot
+from .authoring_guides import GUIDE_FILENAME, MAX_GUIDE_BYTES
+from .prompt_artifacts import PromptArtifactError, read_snapshot, utf8
 
 DEFAULT_CONFIG_TEMPLATE = Path(__file__).resolve().parent / "grind.toml.example"
 
@@ -30,8 +31,8 @@ class InitializationReport:
         lines.extend(f"  {status}: {path}" for path, status in self.entries)
         lines.extend([
             "Initialization successful.",
-            "Configure the roadmap and authoring guide in grind.toml,",
-            "then run grind explain from the target directory.",
+            "Configure the roadmap in grind.toml; customize the seeded authoring guide if needed.",
+            "Then run grind explain from the target directory.",
         ])
         return "\n".join(lines)
 
@@ -130,7 +131,11 @@ def _package_seeds() -> list[tuple[Path, bytes]]:
         root = prompt_templates.PROMPT_ROOT
         if not prompt_templates._directory_present(root):
             raise InitializationError(f"INIT_PACKAGE_PROMPTS_MISSING: {root}")
-        seeds = [(Path("grind.toml"), config)]
+        guide = read_snapshot(root / GUIDE_FILENAME, limit=MAX_GUIDE_BYTES)
+        if not utf8(guide).strip():
+            raise InitializationError("INIT_PACKAGE_GUIDE_EMPTY")
+        seeds = [(Path("grind.toml"), config),
+                 (prompt_templates.DEFAULT_PROMPT_DIRECTORY / GUIDE_FILENAME, guide)]
         for step in dict.fromkeys(prompt_templates.STATE_STEPS.values()):
             base = root / step
             if not prompt_templates._directory_present(base):
@@ -154,7 +159,7 @@ def _package_seeds() -> list[tuple[Path, bytes]]:
 
 
 def initialize_project(directory: Path) -> InitializationReport:
-    """Seed only the default configuration and supported packaged templates.
+    """Seed only the default configuration, packaged guide and supported templates.
 
     Existing regular files are preserved byte-for-byte, regardless of their
     content. Preflight all managed destinations before creating anything;

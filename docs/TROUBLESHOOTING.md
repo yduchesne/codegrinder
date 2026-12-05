@@ -44,8 +44,9 @@ for upstream references and compatible setup procedures.
 | Error or symptom | Meaning | Safe response |
 | --- | --- | --- |
 | `grind: command not found` | Tool executable not on `PATH` or `uv tool install` not completed | Run `uv tool list`, `uv tool dir --bin`, and `uv tool update-shell`; restart the shell and use [uv's tool documentation](https://docs.astral.sh/uv/guides/tools/) |
-| `GUIDE_UNSPECIFIED`, `ROADMAP_UNSPECIFIED` | Neither matching TOML path nor CLI override was supplied | Provide both `[plan.*].path` values or use `grind run -g ... -r ...` |
-| `GUIDE_MISSING`, `ROADMAP_MISSING` | Resolved input path does not exist | Check `pwd`; relative paths resolve against the **working directory**, not the TOML file |
+| `ROADMAP_UNSPECIFIED` | No roadmap TOML path or CLI override was supplied | Configure `[plan.roadmap].path` or use `grind run -r ...` |
+| `ROADMAP_MISSING` | Resolved roadmap path does not exist | Check `pwd`; relative paths resolve against the **working directory**, not the TOML file |
+| `GUIDE_MISSING`, `GUIDE_INVALID`, `GUIDE_EMPTY`, `GUIDE_TOO_LARGE` | No usable guide or an explicitly selected/automatic candidate is invalid | Inspect `grind explain`; correct the selected file or root, or restore the installed package guide. See [authoring guide lookup](CONFIGURATION.md#authoring-guide-lookup) |
 | `CONFIG_...` / invalid TOML or unknown keys | Configuration does not satisfy strict schema | Compare with [configuration reference](CONFIGURATION.md) and `grind.toml.example`; correct typos, then rerun `grind explain` |
 | `ROUTING_EFFORT_UNSUPPORTED` | An effort value is invalid for the selected adapter | The error lists supported values: Codex `low/medium/high/xhigh`; Pi `off/minimal/low/medium/high/xhigh/max`. `extra-high` is **not** an alias for `xhigh` |
 | `ROUTING_FIELDS_INVALID` for `provider` | `provider` was supplied for Codex or omitted for Pi in a complete override | `provider` is Pi-only. Remove it for Codex; specify a real provider for Pi |
@@ -231,8 +232,8 @@ recovery still decides whether replay is safe.
 
 ## Project initialization failures
 
-`grind init` creates only missing `grind.toml` and supported packaged
-templates in `.codegrinder/prompts/`. It never overwrites regular files
+`grind init` creates only missing `grind.toml`, the packaged planning
+authoring guide and supported templates in `.codegrinder/prompts/`. It never overwrites regular files
 or repairs an existing configuration. `INIT_PATH_CONFLICT` means a
 managed path has an unexpected type or a symlink component; inspect
 the path and select a safe target. `INIT_PACKAGE_*` means the installed
@@ -241,7 +242,7 @@ verified distribution. `INIT_IO_FAILED` means a filesystem operation
 failed; correct the underlying issue and rerun. Previously completed
 files are retained. `INIT_CONF_UNSUPPORTED` means initialization was
 given a configuration-file option; use `grind init --dir DIR` instead.
-After initialization, edit the roadmap and guide paths and run
+After initialization, configure the roadmap path, customize the guide if needed and run
 `grind explain` from the initialized directory.
 
 ## Supplemental prompt lookup

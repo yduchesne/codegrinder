@@ -48,6 +48,11 @@ class TestInitialization(unittest.TestCase):
         self.assertIn("Initialization successful.", output)
         self.assertEqual(initialization.DEFAULT_CONFIG_TEMPLATE.read_bytes(),
                          (target / "grind.toml").read_bytes())
+        from codegrinder.authoring_guides import GUIDE_FILENAME
+        guide = target / ".codegrinder/prompts" / GUIDE_FILENAME
+        self.assertIn(f"COPIED: .codegrinder/prompts/{GUIDE_FILENAME}", output)
+        self.assertEqual((prompt_templates.PROMPT_ROOT / GUIDE_FILENAME).read_bytes(), guide.read_bytes())
+        self.assertEqual(0o600, guide.stat().st_mode & 0o777)
         package_file = prompt_templates.PROMPT_ROOT / "plan/general.prompt.txt"
         local_file = target / ".codegrinder/prompts/plan/general.prompt.txt"
         self.assertEqual(package_file.read_bytes(), local_file.read_bytes())
@@ -77,19 +82,22 @@ class TestInitialization(unittest.TestCase):
         config = target / "grind.toml"
         plan = target / ".codegrinder/prompts/plan/general.prompt.txt"
         extra = plan.with_name("custom.prompt.txt")
+        guide = plan.parent.parent / "pr_planning_authoring_guide.md"
+        guide.write_bytes(b"# Custom guide\r\nProject-specific instructions.\r\n")
         replan = plan.parent / "replan/general.prompt.txt"
         replan.write_bytes(b"custom corrective planning prompt")
         config.write_bytes(b"arbitrary existing config, not parsed")
         plan.write_bytes(b"locally customized\n")
         extra.write_bytes(b"additional custom prompt")
         before = {path: (path.read_bytes(), path.stat().st_mtime_ns)
-                  for path in (config, plan, extra, replan)}
+                  for path in (config, plan, extra, replan, guide)}
         code, output, error = self.command(["init", "--dir", str(target)], self.root)
         self.assertEqual(0, code, error)
         self.assertIn("PRESERVED: grind.toml", output)
         self.assertIn("PRESERVED: .codegrinder/prompts", output)
         self.assertIn("PRESERVED: .codegrinder/prompts/plan/general.prompt.txt", output)
         self.assertIn("PRESERVED: .codegrinder/prompts/plan/replan/general.prompt.txt", output)
+        self.assertIn("PRESERVED: .codegrinder/prompts/pr_planning_authoring_guide.md", output)
         self.assertNotIn("COPIED:", output)
         for path, expected in before.items():
             self.assertEqual(expected, (path.read_bytes(), path.stat().st_mtime_ns))
@@ -99,6 +107,7 @@ class TestInitialization(unittest.TestCase):
         target = self.root / "project"
         package = self.root / "package"
         for rel, data in (
+            ("pr_planning_authoring_guide.md", b"# New packaged guide\n"),
             ("plan/general.prompt.txt", b"new package version"),
             ("plan/replan/special.prompt.txt", b"non-ASCII: \xc3\xa9\r\n"),
             ("code/code_fixup/empty.prompt.txt", b""),
@@ -113,10 +122,12 @@ class TestInitialization(unittest.TestCase):
         initialize_project(target)
         existing = target / ".codegrinder/prompts/plan/general.prompt.txt"
         existing.write_bytes(b"custom local")
+        guide = target / ".codegrinder/prompts/pr_planning_authoring_guide.md"
+        guide.unlink()  # Existing installation predates the packaged guide.
         with patch.object(prompt_templates, "PROMPT_ROOT", package):
             report = initialize_project(target)
         self.assertEqual(b"custom local", existing.read_bytes())
-        for rel in ("plan/replan/special.prompt.txt", "code/code_fixup/empty.prompt.txt",
+        for rel in ("pr_planning_authoring_guide.md", "plan/replan/special.prompt.txt", "code/code_fixup/empty.prompt.txt",
                     "review/review/review.prompt.txt"):
             self.assertEqual((package / rel).read_bytes(), (target / ".codegrinder/prompts" / rel).read_bytes())
             self.assertIn((Path(".codegrinder/prompts") / rel, "COPIED"), report.entries)
@@ -130,6 +141,8 @@ class TestInitialization(unittest.TestCase):
             ("link", ".codegrinder"), ("link", ".codegrinder/prompts"),
             ("link", ".codegrinder/prompts/plan"), ("link", "grind.toml"),
             ("link", ".codegrinder/prompts/plan/general.prompt.txt"),
+            ("link", ".codegrinder/prompts/pr_planning_authoring_guide.md"),
+            ("directory", ".codegrinder/prompts/pr_planning_authoring_guide.md"),
             ("directory", "grind.toml"), ("file", ".codegrinder/prompts"),
             ("directory", ".codegrinder/prompts/plan/general.prompt.txt"),
         ):
@@ -170,6 +183,7 @@ class TestInitialization(unittest.TestCase):
                 initialize_project(target)
         package = self.root / "packaged"
         (package / "plan").mkdir(parents=True)
+        (package / "pr_planning_authoring_guide.md").write_bytes(b"# Generic guide")
         (package / "plan/general.prompt.txt").symlink_to(empty)
         with patch.object(prompt_templates, "PROMPT_ROOT", package):
             with self.assertRaisesRegex(InitializationError, "INIT_PACKAGE_RESOURCE_INVALID"):

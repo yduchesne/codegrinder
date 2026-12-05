@@ -206,7 +206,7 @@ class TestExplain(unittest.TestCase):
         self.assertIn("Last disposition: FAILED / STOPPED", data)
         self.assertIn("Next PR: PR-001 (STOPPED;", data)
 
-    def test_unconfigured_roadmap_and_guide_render_na(self):
+    def test_unconfigured_roadmap_and_automatic_guide(self):
         conf = self.repo / "other.toml"
         conf.write_text('[steps.plan]\nmodel="custom-plan-model"\n')
         output = io.StringIO()
@@ -217,7 +217,9 @@ class TestExplain(unittest.TestCase):
         worker.assert_not_called()
         data = output.getvalue()
         self.assertIn("Roadmap: N/A", data)
-        self.assertIn("Authoring guide: N/A", data)
+        from codegrinder.authoring_guides import GUIDE_FILENAME
+        from codegrinder.prompt_templates import PROMPT_ROOT
+        self.assertIn(f"Authoring guide: {PROMPT_ROOT / GUIDE_FILENAME} (present)", data)
         self.assertIn("State file: N/A", data)
         self.assertIn("Next PR: N/A (roadmap not configured)", data)
 

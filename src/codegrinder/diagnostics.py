@@ -20,6 +20,7 @@ from .recovery import process_status
 from .step_results import StepResult
 from .prompt_artifacts import valid_fingerprint
 from .prompt_templates import describe_prompt_structure, prompt_search_roots
+from .authoring_guides import AuthoringGuideError, GuideSelection, resolve_authoring_guide
 
 MAX_STATE_BYTES = 16 * 1024 * 1024
 
@@ -194,6 +195,13 @@ def explain(
     """Explain configuration and saved progress without changing the environment."""
     roadmap = config.roadmap_path if roadmap is None else roadmap
     guide = config.guide_path if guide is None else guide
+    roots = prompt_search_roots(config.prompt_directory, state_dir)
+    guide_selection: GuideSelection | None = None
+    guide_error: str | None = None
+    try:
+        guide_selection = resolve_authoring_guide(guide, roots=roots, lookup=config.prompt_lookup)
+    except AuthoringGuideError as exc:
+        guide_error = str(exc)
     lines = [
         "Codegrinder environment",
         f"  Python: {platform.python_version()}",
@@ -224,12 +232,26 @@ def explain(
         "",
         "Plan inputs",
         f"  Roadmap: {_path_label(roadmap)}",
-        f"  Authoring guide: {_path_label(guide)}",
+    ])
+    if guide_selection is None:
+        lines.append(f"  Authoring guide: INVALID ({guide_error!r})")
+    else:
+        lines.append(f"  Authoring guide lookup: {guide_selection.mode}" +
+                     (" (explicit; exclusive)" if guide_selection.explicit else " (automatic)"))
+        for item in guide_selection.sources:
+            lines.append(f"    Selected guide: {item.path}")
+        if len(guide_selection.sources) == 1:
+            lines.append(f"  Authoring guide: {_path_label(guide_selection.sources[0].path)}")
+        elif state_dir is not None:
+            lines.append(f"  Authoring guide: {guide_selection.effective_path(state_dir)} (combined; materialized on run)")
+        else:
+            lines.append("  Authoring guide: cumulative (combined path requires workflow state)")
+        lines.append(f"  Authoring guide SHA-256: {guide_selection.sha256}")
+    lines.extend([
         "",
         "Supplemental prompt search (templates not loaded)",
         f"  Lookup mode: {config.prompt_lookup}",
     ])
-    roots = prompt_search_roots(config.prompt_directory, state_dir)
     lines.extend([
         f"  1. Project/configured: {roots[0]}",
         f"  2. Workflow state: {roots[1] if state_dir is not None else 'N/A (no repository or roadmap)'}",
@@ -445,7 +467,7 @@ def explain(
                 state, hashlib.sha256(roadmap_bytes).hexdigest(), roadmap_definition_sha256(roadmap_config),
             )
             inputs = (
-                ("guide_sha256", _file_sha256(guide)),
+                ("guide_sha256", guide_selection.sha256 if guide_selection is not None else None),
                 ("configuration_sha256", config.sha256),
             )
         except OSError:
@@ -469,7 +491,9 @@ def explain(
             lines.append("  Next PR: N/A (state reconciliation required)")
             return "\n".join(lines) + "\n"
         lines.append("  Input consistency: MATCH")
-    if repo is None:
+    if guide_selection is None:
+        lines.append("  Next PR: N/A (invalid authoring guide)")
+    elif repo is None:
         lines.append("  Next PR: N/A (not a Git checkout)")
     else:
         lines.append(f"  Next PR: {_offline_next(prs, entries)}")

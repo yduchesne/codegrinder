@@ -19,7 +19,7 @@ class WorkflowContext:
     repo: Path
     roadmap: Path
     state_dir: Path
-    guide: Path
+    guide: Path | None = None
     configuration_sha256: str | None = None
     logging: LoggingSettings | None = None
     attempt_limits: dict[str, int] | None = None

@@ -198,7 +198,7 @@ class TestCli(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
-    def test_missing_unconfigured_guide_or_roadmap_stops(self):
+    def test_missing_unconfigured_roadmap_stops(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(tmp) / "state")}), \
                  patch.object(cli, "_repo_root") as repo_root, \
@@ -209,11 +209,25 @@ class TestCli(unittest.TestCase):
                     with contextlib.redirect_stderr(io.StringIO()) as err:
                         result = cli.main(["run"])
                     self.assertEqual(2, result)
-                    self.assertIn("GUIDE_UNSPECIFIED", err.getvalue())
+                    self.assertIn("ROADMAP_UNSPECIFIED", err.getvalue())
                     repo_root.assert_not_called()
                     load.assert_called_once()
                 finally:
                     os.chdir(cwd)
+
+    def test_run_without_explicit_guide_uses_discovery_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "grind.toml"
+            config.write_text('[prompts]\nlookup = "cumulative"\n')
+            with (patch.object(cli, "_repo_root", return_value=root),
+                  patch.object(cli, "state_directory", return_value=root / "state"),
+                  patch.object(cli, "DefaultOrchestrator") as controller):
+                controller.return_value.run.return_value = 0
+                self.assertEqual(0, cli.main(["run", "--conf", str(config), "-r", str(SAMPLE)]))
+                context = controller.call_args.kwargs["context"]
+                self.assertIsNone(context.guide)
+                self.assertEqual("cumulative", context.prompt_lookup)
 
     def test_cli_override_ignores_nonexistent_toml_target(self):
         with tempfile.TemporaryDirectory() as tmp:
