@@ -34,7 +34,7 @@ GitHub actions.
 ```toml
 # Paths are relative to your current working directory, NOT this file.
 [plan.roadmap]
-path = "docs/ROADMAP.v1.md"
+path = "docs/ROADMAP.v2.md"
 
 [plan.guide]
 path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
@@ -81,13 +81,15 @@ This is the structure currently accepted by `config.py`. Sections may be omitted
 | `[steps.plan].max_attempts` | Maximum total initial + corrective planning agent invocations per PR Cycle | `3`; integer 1–100 |
 | `[steps.code].max_attempts` | Maximum total initial + corrective coding agent invocations per PR Cycle | `3`; integer 1–100 |
 | `[steps.review].max_attempts` | Maximum total independent review agent invocations per PR Cycle | `3`; integer 1–100 |
-| `[steps.code].adapter` | Coding harness | `pi` only |
-| `[steps.code].provider` | Provider ID passed to Pi | `deepseek` |
+| `[steps.code].adapter` | Coding harness | `pi` (default) or `codex`; Codex coding uses `workspace-write` |
+| `[steps.code].provider` | Provider ID passed to Pi | `deepseek` for Pi; **not allowed for Codex** |
 | `[steps.code].model` | Exact coding model ID | `deepseek-flash` |
-| `[steps.code].reasoning_effort` | Coding reasoning effort translated into Pi `--thinking` | `high`; one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `[steps.code].reasoning_effort` | Coding reasoning effort | `high`; Pi supports `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; Codex supports `low`, `medium`, `high`, `xhigh` |
 | `[steps.review].adapter` | Independent review harness | `codex` only |
 | `[steps.review].model` | Exact reviewing model ID | `gpt-6-sol` |
 | `[steps.review].reasoning_effort` | Codex reviewing effort | `high`; same choices as planning |
+| `[[steps.<step>.overrides]]` | Complete adapter configuration applied from a specified attempt | Optional array of tables on `plan`, `code`, `review` |
+| `from_attempt` | First **one-based** attempt using that override | Integer from `1` to that step's `max_attempts`; entries strictly increasing |
 | `[logging].level` | Operational log severity threshold | `INFO` |
 | `[logging].max_bytes` | Size of each rotating log file | `10485760` (10 MiB) |
 | `[logging].backup_count` | Number of rotated backups per log | `5` |
@@ -96,6 +98,165 @@ This is the structure currently accepted by `config.py`. Sections may be omitted
 | `[logging].directory` | Optional **log** root, with `_run/` and `<PR-ID>/` children | By default, workflow state directory's `logs/` |
 
 Both `logging.stdout` and `logging.files` can be enabled at once; disabling both is rejected. The directory setting changes **logs only**, not the persistent workflow checkpoint or attempt journal. Avoid storing credentials in the TOML file; configure agent authentication in Codex and Pi themselves. Model IDs are passed exactly to the harnesses and preflight-checked; Codegrinder does not auto-substitute another model.
+
+## Attempt routing: choose an agent by attempt number
+
+**You do not need overrides for ordinary operation.** Every Step Attempt
+uses the base `[steps.plan]`, `[steps.code]`, or `[steps.review]`
+configuration unless a matching override exists. To switch from
+Pi/DeepSeek on the first coding attempt to Codex on subsequent attempts,
+add one override **immediately after the `[steps.code]` table**:
+
+```toml
+[steps.code]
+max_attempts = 3
+adapter = "pi"
+provider = "deepseek"
+model = "deepseek-flash"
+reasoning_effort = "high"
+
+[[steps.code.overrides]]
+from_attempt = 2
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "high"
+```
+
+**`attempt` is ONE-BASED.** Attempt **1** is the first invocation,
+not attempt 0. The counter is separate for each logical step **within
+one PR Cycle**. For example, `CODE` is coding attempt 1, the first
+`CODE_FIXUP` is coding attempt 2, and the second `CODE_FIXUP` is
+coding attempt 3. `PLAN` and `REPLAN` likewise share the **plan**
+counter; all `REVIEW` invocations share the **review** counter.
+The global journal ID and the correction number are different concepts.
+
+| Coding attempt | Stage | Applicable rule | Adapter / model |
+| --- | --- | --- | --- |
+| **1** | `CODE` | No matching override; use base table | Pi / `deepseek-flash` |
+| **2** | `CODE_FIXUP` | `from_attempt = 2` | Codex / `gpt-6-sol` |
+| **3** | `CODE_FIXUP` | `from_attempt = 2` | Codex / `gpt-6-sol` |
+| **4** | — | Exceeds `max_attempts = 3` | **No invocation** |
+
+**Routing does not create new attempts.** The state machine must first
+authorize another coding, planning, or review invocation; a negative
+review, for instance, may initiate a Correction Cycle. One admitted
+invocation consumes one attempt, even if its result is negative or it
+is interrupted. A restarted Workflow does **not** reset these counters;
+a different PR Cycle starts its own counters at 1.
+
+### More than one override: highest applicable threshold wins
+
+```toml
+[steps.code]
+max_attempts = 5
+adapter = "pi"
+provider = "deepseek"
+model = "deepseek-flash"
+reasoning_effort = "medium"
+
+[[steps.code.overrides]]
+from_attempt = 2
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "medium"
+
+[[steps.code.overrides]]
+from_attempt = 4
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "xhigh"
+```
+
+This uses Pi for attempt 1, Codex/medium for attempts 2–3,
+and Codex/xhigh for attempts 4–5. Overrides must appear in
+**strictly increasing** `from_attempt` order. Each threshold is a
+positive integer no greater than the step's `max_attempts`. The
+**highest matching threshold** is used; earlier overrides stop
+applying at later thresholds. `from_attempt = 1` is legal but
+usually unnecessary, since the base configuration already governs
+attempt 1.
+
+There is no expression syntax: `when = "attempt >= 2"` is **not**
+supported. Only `from_attempt` is recognized.
+
+### Planning and review may also escalate
+
+```toml
+[steps.plan]
+max_attempts = 3
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "medium"
+
+[[steps.plan.overrides]]
+from_attempt = 2
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "xhigh"
+```
+
+Here the initial `PLAN` uses medium reasoning effort, and
+`REPLAN` attempts 2–3 use xhigh. The same structure works with
+`[[steps.review.overrides]]`. **Plan and review support Codex
+only**; the **code** step supports Pi and Codex. Codex coding uses
+a separate coding adapter with a `workspace-write` sandbox,
+not the read-only Codex planning/review adapter.
+
+### Each override must specify a complete adapter configuration
+
+| Selected adapter | Required fields (besides `from_attempt`) | Valid steps |
+| --- | --- | --- |
+| `pi` | `adapter`, `provider`, `model`, `reasoning_effort` | `code` only |
+| `codex` | `adapter`, `model`, `reasoning_effort` | `plan`, `code`, `review` |
+
+An override is **not a partial patch**. Do not omit `adapter` or
+`reasoning_effort`, even if you only want to change the model.
+Do not include Pi's `provider` when selecting Codex. No unknown
+keys are permitted. Every override is validated when TOML is
+loaded, including ones that might not run during this invocation.
+
+Examples of **invalid fragments** (do not paste these into a
+working configuration):
+
+```toml
+# INVALID: missing adapter and reasoning_effort.
+[[steps.code.overrides]]
+from_attempt = 2
+model = "gpt-6-sol"
+```
+
+```toml
+# INVALID: provider belongs to Pi, not Codex.
+[[steps.code.overrides]]
+from_attempt = 2
+adapter = "codex"
+provider = "deepseek"
+model = "gpt-6-sol"
+reasoning_effort = "high"
+```
+
+### When is the selected model checked?
+
+Codegrinder validates the full routing **schema** on TOML load.
+With routing enabled, it preflights the **selected** adapter/model
+when the Step Attempt is about to execute, before admitting that
+attempt. Thus an escalation-only model does not need to be available
+at attempt 1, but must pass its preflight at attempt 2.
+Unavailable credentials, model mismatch, or invalid results stop
+execution; Codegrinder does not silently revert to a cheaper agent.
+
+The selected adapter, model, reasoning effort, one-based attempt
+number, and matching threshold are durably recorded with each
+admitted attempt. Recovery uses the **recorded selection**, not a
+new evaluation of the routing rules. Editing the routing
+configuration mid-Workflow violates the pinned configuration
+contract and requires reconciliation; do not modify `state.json`
+to bypass this protection.
+
+`grind explain` lists configured routing thresholds with their
+adapter/model selections. It is read-only and offline: displaying
+a rule does **not** verify that the corresponding model is
+authenticated or currently available.
 
 ## Uniform reasoning effort configuration
 
