@@ -105,21 +105,20 @@ names.
 
 Prepare two Markdown files **in your target repository**. The exact,
 versioned roadmap grammar is demonstrated by
-[examples/roadmap.v1.md](../examples/roadmap.v1.md). The following
+[examples/roadmap.v2.md](../examples/roadmap.v2.md). The following
 single-PR exercise is intentionally small:
 
 ```bash
 mkdir -p docs
-cat > docs/ROADMAP.v1.md <<'EOF'
+cat > docs/ROADMAP.v2.md <<'EOF'
 # First Codegrinder Roadmap
 
-Version: 1
-Roadmap-Revision: v1
-Base-Branch: main
-Command-Timeout-Seconds: 3600
-Max-Fixups: 2
-Merge-Mode: manual
-Required-Checks:
+version: 2
+roadmap-revision: v2
+base-branch: main
+command-timeout-seconds: 3600
+merge-mode: manual
+required-checks:
 - REPLACE_WITH_REAL_GITHUB_CHECK_NAME
 
 ## PR-001: Add a repository introduction note
@@ -148,7 +147,7 @@ EOF
 **Before execution**, replace `REPLACE_WITH_REAL_GITHUB_CHECK_NAME`
 with the exact name of a **real, required CI check** that reports on PRs
 in your target repository. The `Checks` shell command validates the local
-changes; `Required-Checks` is a **GitHub check name**, not a shell command.
+changes; `required-checks` is a **GitHub check name**, not a shell command.
 The example does not create a GitHub Actions workflow. If the repository
 doesn't have the required CI, configure one first or choose another repository
 for the pilot. Do **not** put a fabricated name or weaken an existing gate
@@ -198,7 +197,7 @@ in it.
 ```bash
 cat > grind.toml <<'EOF'
 [plan.roadmap]
-path = "docs/ROADMAP.v1.md"
+path = "docs/ROADMAP.v2.md"
 
 [plan.guide]
 path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
@@ -253,7 +252,7 @@ successful review and CI it waits for GitHub to confirm the merge.
 In another terminal, inspect the newly created PR via GitHub or `gh pr list`.
 Review the diff and checks yourself before merging, for example with
 `gh pr view <PR_NUMBER>` and `gh pr checks <PR_NUMBER>`.
-The sample `Merge-Mode: manual` means the operator controls merging;
+The sample `merge-mode: manual` means the operator controls merging;
 Codegrinder does not bypass that decision.
 
 If the first terminal remains at `WAIT_MERGE`, that is expected: its
