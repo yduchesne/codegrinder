@@ -394,8 +394,11 @@ class TestSimulatedRoadmap(unittest.TestCase):
             contextlib.redirect_stderr(io.StringIO()),
         ):
             self.assertEqual(2, self.controller.process(follow=False))
-        self.assertEqual("STOPPED", self.controller.entry("PR-001")["stage"])
-        self.assertIn("MAX_FIXUPS_REACHED", self.controller.entry("PR-001")["stopped_reason"])
+        self.assertEqual("BLOCKED", self.controller.entry("PR-001")["stage"])
+        self.assertIn("MAX_ATTEMPTS_REACHED", self.controller.entry("PR-001")["stopped_reason"])
+        self.assertIn("step=plan", self.controller.entry("PR-001")["blocked_reason"])
+        self.assertEqual({"plan": 3, "code": 3, "review": 3},
+                         self.controller.entry("PR-001")["step_attempt_counts"])
         last_review = [
             result for result in self.controller.entry("PR-001")["step_results"]
             if result["stage"] == "REVIEW"
@@ -409,6 +412,74 @@ class TestSimulatedRoadmap(unittest.TestCase):
             [task.phase for task in self.planner.calls],
         )
         self.assertEqual([], [task for task in self.coder.calls if task.pr_id == "PR-002"])
+
+    def test_budget_counts_initial_and_correction_cycles_and_recovery_cannot_reset(self):
+        self.reviewer.failures_for_first_pr = 3
+        with (
+            patch.object(self.controller, "prepare", side_effect=self.prepare),
+            patch.object(engine, "git", side_effect=self.mock_git),
+            patch.object(engine, "modified_paths", return_value={"src/file.py"}),
+            patch.object(engine, "require_clean"),
+            patch.object(engine, "run", side_effect=self.mock_run),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(2, self.controller.process(follow=False))
+        entry = self.controller.entry("PR-001")
+        self.assertEqual("BLOCKED", entry["stage"])
+        self.assertEqual(3, len([
+            a for a in entry["step_attempt_admissions"] if a["step"] == "plan"
+        ]))
+        self.assertEqual(3, len([
+            a for a in entry["step_attempt_admissions"] if a["step"] == "review"
+        ]))
+        self.assertEqual(3, entry["step_attempt_counts"]["code"])
+        self.assertEqual(2, entry["fixups"])
+        self.assertEqual(3, len({
+            a["attempt_id"] for a in entry["step_attempt_admissions"] if a["step"] == "plan"
+        }))
+        self.assertEqual("MAX_ATTEMPTS_REACHED", entry["blocked_reason"].split(":")[0])
+        self.assertEqual(2, self.controller.process(follow=False))
+        self.assertEqual(3, entry["step_attempt_counts"]["plan"])
+
+    def test_code_budget_blocks_before_a_second_correction_round(self):
+        self.controller.attempt_limits["code"] = 1
+        self.reviewer.failures_for_first_pr = 1
+        with (
+            patch.object(self.controller, "prepare", side_effect=self.prepare),
+            patch.object(engine, "git", side_effect=self.mock_git),
+            patch.object(engine, "modified_paths", return_value={"src/file.py"}),
+            patch.object(engine, "require_clean"),
+            patch.object(engine, "run", side_effect=self.mock_run),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(2, self.controller.process(follow=False))
+        entry = self.controller.entry("PR-001")
+        self.assertEqual("BLOCKED", entry["stage"])
+        self.assertIn("step=code", entry["blocked_reason"])
+        self.assertEqual(0, entry["fixups"])
+        self.assertEqual(["code"], [x.phase for x in self.coder.calls])
+        self.assertEqual(["plan"], [x.phase for x in self.planner.calls])
+
+    def test_review_budget_blocks_before_an_unreviewable_fixup(self):
+        self.controller.attempt_limits["review"] = 1
+        self.reviewer.failures_for_first_pr = 1
+        with (
+            patch.object(self.controller, "prepare", side_effect=self.prepare),
+            patch.object(engine, "git", side_effect=self.mock_git),
+            patch.object(engine, "modified_paths", return_value={"src/file.py"}),
+            patch.object(engine, "require_clean"),
+            patch.object(engine, "run", side_effect=self.mock_run),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(2, self.controller.process(follow=False))
+        entry = self.controller.entry("PR-001")
+        self.assertEqual("BLOCKED", entry["stage"])
+        self.assertIn("step=review", entry["blocked_reason"])
+        self.assertEqual(1, entry["step_attempt_counts"]["review"])
+        self.assertEqual(0, entry["fixups"])
 
     def test_review_stop_is_blocked_outcome_not_execution_failure(self):
         def stop_review(task: StructuredTask) -> dict:
