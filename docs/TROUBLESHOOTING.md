@@ -227,6 +227,21 @@ the login blindly. Resume with `grind run` after resolving the issue.
 Never delete an attempt journal or reset a PR's attempt budget; ordinary
 recovery still decides whether replay is safe.
 
+## Project initialization failures
+
+`grind init` creates only missing `grind.toml` and supported packaged
+templates in `.codegrinder/prompts/`. It never overwrites regular files
+or repairs an existing configuration. `INIT_PATH_CONFLICT` means a
+managed path has an unexpected type or a symlink component; inspect
+the path and select a safe target. `INIT_PACKAGE_*` means the installed
+seed resources are missing or invalid; reinstall Codegrinder from a
+verified distribution. `INIT_IO_FAILED` means a filesystem operation
+failed; correct the underlying issue and rerun. Previously completed
+files are retained. `INIT_CONF_UNSUPPORTED` means initialization was
+given a configuration-file option; use `grind init --dir DIR` instead.
+After initialization, edit the roadmap and guide paths and run
+`grind explain` from the initialized directory.
+
 ## Supplemental prompt lookup
 
 Run `grind explain` with the same working directory, configuration and
@@ -234,12 +249,14 @@ roadmap as `grind run`. Check the lookup mode, the three resolved roots,
 the supported directory/file structure, and the predicted effective
 selection for the specific agent state. `NO MATCH` means the current
 root lacks applicable filenames; `SHADOWED` means an earlier root
-matched in `first` mode. An existing empty state directory suppresses
+matched in `first` mode or an identical filename already won in
+`cumulative` mode. Individual duplicate entries identify the winner. An existing empty state directory suppresses
 that root's step-wide directory, so lookup continues to the next root
 if there are no matching files. A matching empty file is intentional
 suppression in `first` mode. Use `lookup = "cumulative"` to combine
-applicable templates across roots, not to combine state and step-wide
-files within a root.
+applicable templates with distinct filenames across roots, not to combine
+state and step-wide files within a root. A copied template from `grind init`
+shadows lower-priority copies of the same name.
 
 `BLOCKED` indicates invalid directory/file metadata in the effective
 lookup; correct it instead of attempting to bypass it. `grind explain`

@@ -134,6 +134,9 @@ Codegrinder operates on **the target project's Git checkout**, not necessarily o
 
 ```bash
 grind --help
+grind init --help
+grind init                 # Seed missing config and prompt files; safe to repeat
+# Edit grind.toml and create/select the roadmap and guide.
 grind explain --help
 grind explain
 ```

@@ -28,7 +28,7 @@ Codegrinder requires Python 3.14+ and, for actual workflow execution, independen
 
 **New to Codegrinder?** Start with [Getting started](docs/GETTING_STARTED.md):
 install the CLIs, authenticate GitHub/Codex/Pi, prepare a small roadmap and
-authoring guide, configure `grind.toml`, run `grind explain`, then review
+authoring guide, initialize and configure `grind.toml` with `grind init`, run `grind explain`, then review
 your first real PR. For failures, use
 [Troubleshooting](docs/TROUBLESHOOTING.md).
 
@@ -46,6 +46,10 @@ your first real PR. For failures, use
 ```bash
 grind --help                 # Root help and command hierarchy
 grind run --help             # Run-specific flags and help
+grind init --help            # Initialization options
+
+grind init                        # Seed the current project without overwriting files
+grind init --dir /path/to/project # Seed another directory
 
 grind run                         # Use [plan.guide] / [plan.roadmap] in ./grind.toml
 grind run --pr BM-15              # Execute only BM-15 if no conflicting unfinished work
@@ -64,6 +68,42 @@ grind run --conf /path/to/project-agents.toml -g guide.md -r roadmap.md
 ```
 
 `run` processes the entire ordered roadmap, automatically resuming the next incomplete PR. Paths are resolved independently: `-g` / `--guide` overrides `[plan.guide].path`, while `-r` / `--roadmap` overrides `[plan.roadmap].path`. If a flag is absent, its corresponding TOML path is used; if neither is defined, `grind run` stops with an actionable error. Both CLI paths and TOML paths resolve relative to the current working directory when relative; absolute paths are used as supplied (both accept `~` expansion). The `--conf` file can be located anywhere: its directory does **not** change the base for `[plan.roadmap].path` or `[plan.guide].path`. The roadmap must use the *strict versioned Markdown format* shown in [`examples/roadmap.v2.md`](examples/roadmap.v2.md), not an unstructured prose roadmap.
+
+### Initialize a project
+
+Run `grind init` in the target project's directory (or pass
+`--dir /path/to/project`). The command works from an installed wheel or
+source distribution, offline, without requiring Git, GitHub, agent
+authentication, a roadmap, or an authoring guide.
+
+```text
+<project>/
+├── grind.toml
+└── .codegrinder/
+    └── prompts/
+        └── plan/
+            └── general.prompt.txt
+```
+
+The default `grind.toml` lists the agent, prompt, logging and authentication
+defaults; the example roadmap and authoring guide paths are commented out
+until you configure them. All supported packaged supplemental templates
+are copied byte-for-byte, preserving their relative paths and filenames.
+The copies become project-local overrides.
+
+Initialization creates missing directories and files only. Existing
+regular files (including a customized or invalid TOML file) are preserved
+unchanged; rerunning after an upgrade seeds newly introduced templates
+without overwriting your changes. Unsafe path components, symbolic links
+and conflicting file types at managed destinations cause a stop. No
+workflow state or Git state is created or modified. There is no force
+option. If an I/O failure interrupts initialization, fix the cause and
+rerun safely.
+
+After initialization, create or select the roadmap and authoring guide,
+edit `grind.toml`, review your supplemental prompts, and run
+`grind explain` **from the target directory**. An explicit
+`--dir` does not change your shell's working directory.
 
 ### PR selection and forced planning
 
@@ -124,7 +164,7 @@ Configuration discovery is explicit and predictable:
 2. With `grind --conf PATH` (or `grind run --conf PATH`), Codegrinder loads exactly that file. Any file name is accepted; it does not have to be `grind.toml`.
 3. An explicitly specified but missing file, malformed TOML, unknown setting, unsupported adapter, or invalid value is a **hard STOP**. There is no silent adapter/model fallback.
 
-See the checked-in [`grind.toml.example`](grind.toml.example). Copy it to your working directory to customize:
+Run `grind init` to create the installed package's default configuration in your working directory. The checked-in [`grind.toml.example`](grind.toml.example) mirrors that packaged template. Uncomment and set the project-specific path entries; for example:
 
 ```toml
 [plan.roadmap]
@@ -466,8 +506,12 @@ lookup = "first"  # or "cumulative"
 ```
 
 The default `first` mode stops at the first applicable matching directory;
-`cumulative` includes applicable files from all roots, in search order.
+`cumulative` includes applicable files from all roots, in search order,
+but **only the first applicable file with each exact filename is used**.
 State-specific directories override step-wide files within each root.
+The copies created by `grind init` therefore override same-named files in
+workflow state and package roots even in cumulative mode. Different filenames
+can still accumulate.
 Use `grind explain` to inspect the roots, file structure, and predicted
 selection (including shadowed files) without reading template contents.
 See [Configuration: supplemental prompt templates](docs/CONFIGURATION.md#supplemental-prompt-templates).

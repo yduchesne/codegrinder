@@ -116,8 +116,10 @@ class TestExplain(unittest.TestCase):
             self.conf.write_text(self.conf.read_text() + '\n[prompts]\nlookup="cumulative"\n')
             output = self.run_explain()
             plan = output.split("    plan/PLAN:\n", 1)[1].split("    plan/REPLAN:", 1)[0]
-            self.assertEqual(3, plan.count("SELECTED:"))
-            self.assertNotIn("SHADOWED", plan)
+            self.assertEqual(2, plan.count("SELECTED:"))
+            self.assertIn(f"SHADOWED (duplicate filenames): {package}", plan)
+            self.assertIn(f"SHADOWED: {package / 'plan/general.prompt.txt'} "
+                          f"(winner: {local / 'plan/general.prompt.txt'})", plan)
             self.assertLess(plan.index(str(project)), plan.index(str(local)))
             self.assertLess(plan.index(str(local)), plan.index(str(package)))
         self.assertFalse((self.state / "state.json").exists())

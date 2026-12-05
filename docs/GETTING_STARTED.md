@@ -192,41 +192,52 @@ appear in a separate worktree unless present in the Git baseline. You
 may keep the local `grind.toml` untracked if you prefer; never put secrets
 in it.
 
-## 5. Configure `grind.toml` and inspect before running
+## 5. Initialize Codegrinder, configure `grind.toml`, and inspect before running
+
+From the target repository's working directory:
 
 ```bash
-cat > grind.toml <<'EOF'
+grind init
+```
+
+Alternatively, use `grind init --dir /path/to/project` from another
+directory, then change into the initialized project before configuring or
+running it. Initialization works offline even without a Git repository
+or authenticated external CLIs. It creates missing files only; it does
+not overwrite your existing configuration or customized prompt templates.
+
+The current package creates:
+
+```text
+grind.toml
+.codegrinder/prompts/plan/general.prompt.txt
+```
+
+Future versions can supply more templates. Initialization preserves the
+packaged relative paths and filenames. Repeating `grind init` after an
+upgrade copies newly available missing templates while retaining existing
+local copies. The command reports CREATED, COPIED, or PRESERVED.
+
+Edit the generated `grind.toml` and uncomment the two project-specific path
+tables. Set them to the files created above:
+
+```toml
 [plan.roadmap]
 path = "docs/ROADMAP.v2.md"
 
 [plan.guide]
 path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
+```
 
-[steps.plan]
-adapter = "codex"
-model = "gpt-6-sol"
-reasoning_effort = "high"
-max_attempts = 3
+Leave the other generated defaults in place, or customize the agent models,
+attempt limits, logging and authentication settings. Review the seeded
+`.codegrinder/prompts/plan/general.prompt.txt` and adapt its supplemental
+planning instructions to this project. This local copy takes precedence
+over its packaged counterpart, including in cumulative lookup mode.
+An existing configuration is never rewritten by initialization; if it
+selects another `[prompts].directory`, adjust that setting deliberately.
 
-[steps.code]
-adapter = "pi"
-provider = "deepseek"
-model = "deepseek-flash"
-reasoning_effort = "high"
-max_attempts = 3
-
-[steps.review]
-adapter = "codex"
-model = "gpt-6-sol"
-reasoning_effort = "high"
-max_attempts = 3
-
-[logging]
-level = "INFO"
-stdout = true
-files = true
-EOF
-
+```bash
 grind explain
 ```
 
@@ -236,7 +247,8 @@ Its supplemental prompt diagnostics also show the ordered roots, supported
 file structure and effective template selection per step/state. Optional
 project templates live in `.codegrinder/prompts/` under the invocation CWD
 by default; see [Configuration](CONFIGURATION.md#supplemental-prompt-templates)
-for overrides, workflow-state fallback and cumulative lookup.
+for overrides, workflow-state fallback and cumulative lookup. Duplicate
+filenames always select the highest-priority applicable copy.
 The `grind.toml` path values resolve relative to the **current working
 directory**, not the TOML file location; `-r` and `-g` override only their
 matching TOML entries. Codegrinder can read configuration from

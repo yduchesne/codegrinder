@@ -80,6 +80,19 @@ def _normalized_roots(roots: tuple[Path, ...]) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(Path(os.path.abspath(p)) for p in roots))
 
 
+def _partition_files(files: list[Path], winners: dict[str, Path]) -> tuple[list[Path], list[tuple[Path, Path]]]:
+    """A basename is an override key within one step/state lookup."""
+    selected: list[Path] = []
+    shadowed: list[tuple[Path, Path]] = []
+    for file in files:
+        if file.name in winners:
+            shadowed.append((file, winners[file.name]))
+        else:
+            winners[file.name] = file
+            selected.append(file)
+    return selected, shadowed
+
+
 def _checked_size(file: Path) -> int:
     info = file.lstat()
     if not stat.S_ISREG(info.st_mode):
@@ -140,9 +153,11 @@ def describe_prompt_structure(roots: tuple[Path, ...], lookup: str) -> list[str]
         matched = False
         blocked = False
         total_bytes = 0
+        winners: dict[str, Path] = {}
         for root in candidates:
             try:
                 files = _selected_files(root, step, state)
+                duplicates: list[tuple[Path, Path]] = []
                 if blocked:
                     status = "NOT REACHED (earlier lookup error)"
                 elif matched and lookup == "first":
@@ -150,16 +165,19 @@ def describe_prompt_structure(roots: tuple[Path, ...], lookup: str) -> list[str]
                 elif not files:
                     status = "NO MATCH"
                 else:
-                    # Apply the same metadata checks as execution. Unlike
-                    # rendering, this never opens or validates template bodies.
+                    # Selection and rendering use the same basename rule.
+                    # Shadowed files consume no bytes and are never opened.
+                    files, duplicates = _partition_files(files, winners)
                     total_bytes += sum(_checked_size(file) for file in files)
                     if total_bytes > _MAX_TOTAL_BYTES:
                         raise PromptTemplateError("PROMPT_TOO_LARGE: aggregate supplemental templates")
-                    status = "SELECTED"
+                    status = "SELECTED" if files else "SHADOWED (duplicate filenames)"
                     matched = True
                 lines.append(f"      {status}: {_display_path(root)}")
                 for file in files:
                     lines.append(f"        {_display_path(file)}")
+                for file, winner in duplicates:
+                    lines.append(f"        SHADOWED: {_display_path(file)} (winner: {_display_path(winner)})")
             except (OSError, PromptTemplateError) as exc:
                 if blocked or (matched and lookup == "first"):
                     status = "NOT REACHED"
@@ -185,8 +203,9 @@ def supplemental_prompt(
     even if empty. If the selected directory contains no expected filenames,
     continue to the next root. A matching empty file counts as present.
     In first mode, stop at the first directory containing matching files;
-    cumulative mode visits all roots. The aggregate byte limit applies to
-    the entire supplemental payload in either mode.
+    cumulative mode visits all roots, applying each exact basename once
+    (highest-priority matching file wins, even if empty). The aggregate
+    byte limit applies only to the selected supplemental payload.
     The single-root parameter is retained for direct callers and tests.
     """
     if STATE_STEPS.get(state) != step:
@@ -206,12 +225,14 @@ def supplemental_prompt(
     candidates = _normalized_roots(candidates)
     texts: list[str] = []
     total_bytes = 0
+    winners: dict[str, Path] = {}
     for candidate in candidates:
         try:
             paths = _selected_files(candidate, step, state)
             if not paths:
                 continue
-            for file in paths:
+            selected, _ = _partition_files(paths, winners)
+            for file in selected:
                 _checked_size(file)
                 data = read_snapshot(file, limit=_MAX_FILE_BYTES)
                 total_bytes += len(data)

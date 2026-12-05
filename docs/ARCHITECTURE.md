@@ -262,13 +262,34 @@ new `StepResult` execution dimension.
 
 The separately resolved roadmap and authoring-guide paths come from `[plan.roadmap].path` and `[plan.guide].path`, overridden individually by `-r/--roadmap` and `-g/--guide`. Both TOML and CLI **relative** paths are relative to the process's current working directory, *not* the configuration file's directory. The CLI constructs `WorkflowContext`, the configured step adapters, and the default orchestrator. The roadmap, guide, configuration hash, and adapter identities are pinned for resumption: conflicting inputs require reconciliation, not implicit acceptance. Details and a complete TOML example are in [Configuration](CONFIGURATION.md).
 
+## Project initialization
+
+`grind init [--dir DIR]` is an offline CLI path, independent of
+`DefaultOrchestrator` and the workflow checkpoint. The implementation in
+`initialization.py` reads the canonical packaged configuration template
+and the supported packaged prompt files, then preflights all managed
+destination paths before writing. Directory traversal uses no-follow,
+descriptor-relative operations. Each missing file is written to a private
+temporary file, fsynced and published with an atomic no-replace link.
+Existing regular files, including concurrent creations, are preserved.
+Conflicting file types and symlinks stop initialization; a failed I/O
+operation can leave completed files, not an overwritten customization.
+Repeated initialization seeds newly missing files. Empty state-specific
+directories are not copied because they can change prompt selection.
+
+The command creates neither a Git checkout nor workflow state and invokes
+no external process. The packaged configuration and repository example
+are tested for byte equality and consistency with built-in defaults.
+Distribution smoke tests exercise initialization from installed wheels
+and source distributions.
+
 ## Supplemental prompt templates
 
 Each agent invocation starts with the authoritative orchestrator-generated prompt. Before invoking its adapter, Codegrinder resolves optional plain-text templates from three roots: the invocation CWD's `.codegrinder/prompts/` (or `[prompts].directory`), the current workflow's `<state-dir>/prompts/`, and the installed package's `prompts/`. The configuration loader captures the primary path, independently of the location of `grind.toml`; the orchestrator does not resolve templates relative to an agent worktree.
 
-`[prompts].lookup = "first"` is the default. For each state it selects the first root with applicable `*.prompt.txt` files. `"cumulative"` selects applicable files from every root in search order, without visiting identical normalized roots twice. Within each root the existing lowercase state-specific directory replaces the general step directory even if empty (e.g. `plan/replan/` or `code/code_fixup/`); when it is absent, use files directly in `plan/`, `code/`, or `review/`. If the selected directory has no matching filenames, continue to the next root. An empty matching regular file counts as a match. Files within each directory are sorted lexicographically. Missing matches at all roots add no supplemental text.
+`[prompts].lookup = "first"` is the default. For each state it selects the first root with applicable `*.prompt.txt` files. `"cumulative"` selects applicable files from every root in search order, without visiting identical normalized roots twice. An exact basename is an override key within each step/state lookup: the first applicable copy wins, even if empty, and shadowed duplicates are not read, counted toward the size limit, or recorded as prompt sources. `grind init` seeds local copies with their original basenames so they override packaged copies. Within each root the existing lowercase state-specific directory replaces the general step directory even if empty (e.g. `plan/replan/` or `code/code_fixup/`); when it is absent, use files directly in `plan/`, `code/`, or `review/`. If the selected directory has no matching filenames, continue to the next root. An empty matching regular file counts as a match. Files within each directory are sorted lexicographically. Missing matches at all roots add no supplemental text.
 
-Invalid paths and files, unknown substitutions, oversized content, and malformed or unreadable templates stop execution; they do not trigger fallback. Size limits apply across the whole selected supplemental payload (1 MiB per file, 4 MiB aggregate). Each actual source is included in the attempt-specific prompt manifest. The read-only `grind explain` command inventories the supported directory/file structure and predicts selected, shadowed, missing and blocked candidates for every step/state using the same directory-selection rules without opening template bodies.
+Invalid paths and files, unknown substitutions, oversized content, and malformed or unreadable templates stop execution; they do not trigger fallback. Size limits apply across the whole selected supplemental payload (1 MiB per file, 4 MiB aggregate). Each actual source is included in the attempt-specific prompt manifest. The read-only `grind explain` command inventories the supported directory/file structure and predicts selected, shadowed, missing and blocked candidates for every step/state using the same directory and basename selection rules without opening template bodies. Duplicate files identify their winning path.
 
 Supported substitutions include `{{STATE}}`, `{{STEP}}`, `{{PR_ID}}`, `{{PATH_ROADMAP}}`, and `{{PATH_AUTHORING_GUIDE}}`. Planning and replanning also support `{{PATH_GENERATED_PLAN}}`: the absolute destination for `plan.md` or `plan-fixup-N.md` under the workflow state artifacts. Codex receives the destination **as information** and must return the plan through `plan_markdown`; the orchestrator validates and writes the file itself. The bundled `prompts/plan/general.prompt.txt` specifies our low-reasoning-agent planning conventions and benchmarking assumption.
 

@@ -4,14 +4,16 @@ Codegrinder's `grind` CLI executes a PR roadmap. You can configure its plan/code
 
 ## Quick start
 
-From **the target Git checkout**, create a `grind.toml` with the structure
-below, then edit the roadmap, guide, provider, and model paths. The
-[repository example](../grind.toml.example) is copyable **only if you have
-a Codegrinder source checkout**; an ordinary `uv tool install` does **not**
-copy `grind.toml.example` into every target repository.
+From **the target Git checkout**, run `grind init` to seed a default
+`grind.toml` and project-local supplemental prompt templates, then edit the
+roadmap, guide, provider, and model settings. The initializer uses installed
+package resources; a Codegrinder source checkout is not required.
+The [repository example](../grind.toml.example) mirrors the canonical
+packaged template.
 
 ```bash
-# Once the roadmap and authoring guide files exist in this checkout:
+grind init
+# Edit grind.toml and create/select the roadmap and authoring guide.
 grind explain
 # Run ONLY after verifying paths, exact models, GitHub access and required CI:
 grind run
@@ -28,6 +30,43 @@ agents, contact GitHub, change the worktree, or write logs/checkpoints.
 `grind run` requires a valid roadmap and authoring guide, both individually
 configured in TOML or supplied as CLI flags, and initiates real agent and
 GitHub actions.
+
+## Project initialization
+
+```bash
+grind init
+grind init --dir /path/to/project
+```
+
+`--dir` defaults to the invocation CWD. Relative paths are relative to CWD,
+and absolute paths and `~` expansion are supported. Missing target
+directories are created. The command does not change your shell's CWD.
+
+The initializer uses the packaged `codegrinder/grind.toml.example` as its
+canonical configuration seed, mirrored by the repository example. All
+default model, attempt, prompt, logging and authentication settings are
+explicit; the project-specific roadmap and guide path tables are commented
+out. The two sample files are verified to be identical by tests.
+
+All supported packaged `*.prompt.txt` files are copied into
+`.codegrinder/prompts/`, with exact relative directories, filenames and
+bytes. Empty or unsupported template directories are not copied. Existing
+regular files are preserved, including custom prompts and existing TOML.
+Initialization does not parse, merge or repair an existing configuration.
+Even if it specifies an alternate prompt directory, initialization always
+seeds the default project-local directory. An explicit `--conf` is not
+accepted with `init`; use `--dir` to choose the target instead.
+
+The command preflights managed destination paths, refuses conflicting
+file types and symlink components, and publishes each new file atomically
+without overwriting any file. New directories and files use private
+permissions (0700/0600, subject to umask). A successful repeat is a no-op
+unless new packaged templates are missing. An interruption or I/O error
+may leave already-completed files; rerunning is safe after correcting the
+cause. Initialization does not invoke external CLIs, require Git, acquire
+a workflow lock, or create workflow state. Run it before starting a
+workflow; normal configuration pinning still applies if initialization
+introduces a new TOML file into an already pinned workflow.
 
 ## Complete TOML structure
 
@@ -580,6 +619,7 @@ The CLI offers **path overrides**, not CLI switches for models, provider, reason
 
 | CLI syntax | Purpose | Configuration relationship |
 | --- | --- | --- |
+| `grind init [--dir DIR]` | Seed missing default configuration and prompt files | No external CLI or workflow state; preserves existing files |
 | `grind run` | Execute or resume the roadmap | Uses TOML paths or requires both path flags |
 | `grind run --pr BM-15` | Select exactly one PR | Respects dependencies; refuses conflicting unfinished state |
 | `grind run --pr BM-15 -f` | Start isolated fresh planning for selected PR | Audited supersession only if all force safety checks pass |
@@ -675,7 +715,7 @@ For each agent step/state, search these roots in order:
 | Lookup mode | Behavior |
 | --- | --- |
 | `first` (default) | Skip roots with no expected matching files; select all matching files in the first applicable directory, then stop. |
-| `cumulative` | Visit every root and concatenate its applicable matching files in the search order above. Identical normalized root paths are visited once. |
+| `cumulative` | Visit every root and concatenate applicable files with unique exact basenames in search order. The highest-priority matching file wins; identical normalized root paths are visited once. |
 
 The structure inside **each** root is identical:
 
@@ -701,11 +741,24 @@ The structure inside **each** root is identical:
 
 Step and state names are lowercase on disk, retaining underscores. **Within a root**, an existing state-specific directory replaces the general step directory, even if empty. Otherwise, the general step directory is used. Only immediate files ending in `.prompt.txt` count as matches, and they are concatenated in lexicographic filename order. If the chosen directory has no matching filenames, lookup continues to the next root rather than returning to the general step directory of the same root. An empty matching regular file is still a match: it can intentionally suppress lower roots in `first` mode. If every root lacks a match, no supplemental instructions are appended. Invalid directories, symlinks at the selected root/step/state directory or file, unreadable files, malformed templates and size violations fail closed; they are not a reason to fall back. The 1 MiB per-template and 4 MiB aggregate supplemental limits apply in both modes.
 
-The package initially supplies only `plan/general.prompt.txt`. Projects and workflows can customize instructions without modifying or reinstalling Codegrinder.
+**Identical filenames are never cumulative.** Within the applicable
+step/state lookup, the first matching file for an exact basename wins
+across all roots, including when the higher-priority file is in a
+state-specific directory and the lower-priority file is step-wide.
+A matching empty file still wins. A shadowed file contributes no text,
+no source-manifest entry, and no bytes toward the size limits; its
+contents are not loaded. An invalid winning file stops the lookup rather
+than falling back to a shadowed copy.
+
+The package initially supplies only `plan/general.prompt.txt`. Use
+`grind init` to copy it and any future packaged templates into the
+default project root. The copies override matching packaged and
+workflow-state filenames. Projects and workflows can customize
+instructions without modifying or reinstalling Codegrinder.
 
 ### Inspect the structure and effective files
 
-Run `grind explain` from the same CWD and with the same `--conf` / `-r` / `-g` options as the intended run. It reports the lookup mode, all resolved roots, the supported step/state directory structure and matching filenames, plus the predicted effective files in order for every agent state. Missing roots/directories, shadowed candidates and invalid metadata are labeled. It does not read template bodies or validate substitutions; successful predicted selection is not proof that rendering or execution will succeed. If no state path is available, the workflow-local root is shown as N/A. No directories or checkpoints are created.
+Run `grind explain` from the same CWD and with the same `--conf` / `-r` / `-g` options as the intended run. It reports the lookup mode, all resolved roots, the supported step/state directory structure and matching filenames, plus the predicted effective files in order for every agent state. Missing roots/directories, shadowed candidates and invalid metadata are labeled; duplicate filenames show the winning path. It does not read template bodies or validate substitutions; successful predicted selection is not proof that rendering or execution will succeed. If no state path is available, the workflow-local root is shown as N/A. No directories or checkpoints are created.
 
 ### Template variables
 

@@ -432,6 +432,7 @@ class TestSimulatedRoadmap(unittest.TestCase):
             (project, "plan/general.prompt.txt", "PROJECT-GENERAL"),
             (local, "plan/general.prompt.txt", "STATE-GENERAL"),
             (package, "plan/general.prompt.txt", "PACKAGE-GENERAL"),
+            (package, "plan/unique.prompt.txt", "PACKAGE-UNIQUE"),
         ):
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -446,13 +447,14 @@ class TestSimulatedRoadmap(unittest.TestCase):
         ):
             self.controller.advance(pr)
         task = self.planner.calls[0]
-        self.assertTrue(task.prompt.endswith("PROJECT-PLAN\n\nSTATE-GENERAL\n\nPACKAGE-GENERAL"))
+        self.assertTrue(task.prompt.endswith("PROJECT-PLAN\n\nSTATE-GENERAL\n\nPACKAGE-UNIQUE"))
         self.assertNotIn("PROJECT-GENERAL", task.prompt)
+        self.assertNotIn("PACKAGE-GENERAL", task.prompt)
         manifest = json.loads(Path(task.prompt_input.manifest_path).read_text())
         sources = [entry for entry in manifest["sources"] if entry["role"] == "supplemental_template"]
         self.assertEqual([str(project / "plan/plan/project.prompt.txt"),
                           str(local / "plan/general.prompt.txt"),
-                          str(package / "plan/general.prompt.txt")],
+                          str(package / "plan/unique.prompt.txt")],
                          [entry["path"] for entry in sources])
 
     def test_invalid_supplemental_prompt_blocks_agent_execution(self):

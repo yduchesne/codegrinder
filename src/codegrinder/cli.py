@@ -13,6 +13,7 @@ from .interfaces import Orchestrator, WorkflowContext
 from .config import load_config, ConfigurationError
 from .roadmap import RoadmapFormatError
 from .diagnostics import explain
+from .initialization import initialize_project
 from .authentication import AuthenticationMonitor, format_report, targets_for
 
 
@@ -25,6 +26,12 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--conf", type=Path, metavar="PATH",
                       help="Optional TOML configuration (default: ./grind.toml when present)")
     commands = root.add_subparsers(dest="command", metavar="COMMAND", required=True)
+    init = commands.add_parser(
+        "init", help="Seed a project with default configuration and supplemental prompts",
+        description="Create missing configuration and prompt files without replacing existing files.",
+    )
+    init.add_argument("--dir", type=Path, metavar="DIR", default=Path("."),
+                      help="Target directory (default: current working directory)")
     run = commands.add_parser(
         "run", help="Execute or resume the full PR roadmap",
         description="Execute the complete, ordered roadmap. State is retained outside the Git checkout."
@@ -77,6 +84,11 @@ def state_directory(repo: Path, roadmap: Path) -> Path:
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
+        if args.command == "init":
+            if args.conf is not None:
+                raise ConfigurationError("INIT_CONF_UNSUPPORTED: use grind init --dir DIR; init always seeds grind.toml")
+            print(initialize_project(args.dir).render())
+            return 0
         command_conf = getattr(args, f"{args.command}_conf")
         supplied_configs = [path for path in (args.conf, command_conf, getattr(args, "check_conf", None))
                             if path is not None]

@@ -67,6 +67,20 @@ class TestDocumentedConfiguration(unittest.TestCase):
         self.assertEqual("codex", codex.code["adapter"])
         self.assertNotIn("provider", codex.code)
 
+    def test_packaged_seed_matches_repository_example_and_builtin_defaults(self):
+        from codegrinder.initialization import DEFAULT_CONFIG_TEMPLATE
+        example = ROOT / "grind.toml.example"
+        self.assertEqual(example.read_bytes(), DEFAULT_CONFIG_TEMPLATE.read_bytes())
+        seeded = self.load(example.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as directory:
+            defaults = load_config(cwd=Path(directory))
+        for attr in ("plan", "code", "review", "attempt_limits", "attempt_routes",
+                     "logging", "authentication", "prompt_lookup"):
+            self.assertEqual(getattr(defaults, attr), getattr(seeded, attr), attr)
+        self.assertIsNone(seeded.roadmap_path)
+        self.assertIsNone(seeded.guide_path)
+        self.assertEqual(Path(".codegrinder/prompts"), Path(*seeded.prompt_directory.parts[-2:]))
+
     def test_shipped_toml_example_is_accepted(self):
         conf = self.load(
             (ROOT / "grind.toml.example").read_text(encoding="utf-8"),

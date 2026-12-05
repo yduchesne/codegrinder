@@ -99,7 +99,7 @@ class TestPromptTemplates(unittest.TestCase):
             )
 
         self.assertEqual("STATE", render())
-        self.assertEqual("STATE\n\nPACKAGE", render("cumulative"))
+        self.assertEqual("STATE", render("cumulative"))
         self.write("project/plan/z.prompt.txt", "PROJECT-Z")
         self.write("project/plan/a.prompt.txt", "PROJECT-A")
         sources = []
@@ -107,11 +107,10 @@ class TestPromptTemplates(unittest.TestCase):
         self.assertEqual([str(primary / "plan" / name) for name in ("a.prompt.txt", "z.prompt.txt")],
                          [entry["path"] for entry in sources])
         sources = []
-        self.assertEqual("PROJECT-A\n\nPROJECT-Z\n\nSTATE\n\nPACKAGE", render("cumulative", sources=sources))
-        self.assertEqual(["supplemental_template"] * 4, [entry["role"] for entry in sources])
+        self.assertEqual("PROJECT-A\n\nPROJECT-Z\n\nSTATE", render("cumulative", sources=sources))
+        self.assertEqual(["supplemental_template"] * 3, [entry["role"] for entry in sources])
         self.assertEqual([str(primary / "plan/a.prompt.txt"), str(primary / "plan/z.prompt.txt"),
-                          str(state / "prompts/plan/general.prompt.txt"),
-                          str(package / "plan/general.prompt.txt")], [entry["path"] for entry in sources])
+                          str(state / "prompts/plan/general.prompt.txt")], [entry["path"] for entry in sources])
         self.write("project/plan/replan/ignored.md", "IGNORED")
         self.write("workflow/prompts/plan/replan/specific.prompt.txt", "STATE-REPLAN")
         self.assertEqual("STATE-REPLAN", render(phase="REPLAN"))
@@ -153,7 +152,8 @@ class TestPromptTemplates(unittest.TestCase):
         a = self.root / "a"
         b = self.root / "b"
         self.write("a/plan/general.prompt.txt", "abc")
-        self.write("b/plan/general.prompt.txt", "def")
+        self.write("b/plan/general.prompt.txt", "{{UNLISTED}}")
+        self.write("b/plan/unique.prompt.txt", "def")
 
         def render(lookup, roots):
             return supplemental_prompt(
@@ -172,6 +172,38 @@ class TestPromptTemplates(unittest.TestCase):
         with self.assertRaisesRegex(PromptTemplateError, "PROMPT_ROOTS_CONFLICT"):
             supplemental_prompt(step="plan", state="PLAN", variables=self.values("plan", "PLAN"),
                                 root=a, roots=(b,))
+
+    def test_duplicate_names_shadow_across_state_and_general_directories(self):
+        primary = self.root / "project"
+        local = self.root / "workflow/prompts"
+        package = self.root / "package"
+        winner = self.write("project/plan/plan/shared.prompt.txt", "")
+        self.write("project/plan/plan/a.prompt.txt", "PROJECT")
+        self.write("workflow/prompts/plan/shared.prompt.txt", "{{UNLISTED}}")
+        self.write("workflow/prompts/plan/local.prompt.txt", "LOCAL")
+        self.write("package/plan/package.prompt.txt", "PACKAGE")
+        duplicate = package / "plan/shared.prompt.txt"
+        duplicate.symlink_to(winner)
+        roots = (primary, local, package)
+        sources = []
+        result = supplemental_prompt(step="plan", state="PLAN", variables=self.values("plan", "PLAN"),
+                                     roots=roots, lookup="cumulative", sources=sources)
+        self.assertEqual("PROJECT\n\nLOCAL\n\nPACKAGE", result)
+        self.assertEqual([
+            str(primary / "plan/plan/a.prompt.txt"), str(winner),
+            str(local / "plan/local.prompt.txt"), str(package / "plan/package.prompt.txt"),
+        ], [entry["path"] for entry in sources])
+        output = "\n".join(describe_prompt_structure(roots, "cumulative"))
+        plan = output.split("    plan/PLAN:\n", 1)[1].split("    plan/REPLAN:", 1)[0]
+        self.assertIn(f"SHADOWED: {local / 'plan/shared.prompt.txt'} (winner: {winner})", plan)
+        self.assertIn(f"SHADOWED: {duplicate} (winner: {winner})", plan)
+        self.assertNotIn("BLOCKED:", plan)
+        self.assertIn("INVALID:", output)  # inventory still identifies the unsafe symlink
+        # An invalid winning file must not be bypassed in favor of a duplicate.
+        winner.write_text("{{UNLISTED}}")
+        with self.assertRaisesRegex(PromptTemplateError, "PROMPT_UNKNOWN_VARIABLE"):
+            supplemental_prompt(step="plan", state="PLAN", variables=self.values("plan", "PLAN"),
+                                roots=roots, lookup="cumulative")
 
     def test_structure_reports_blocked_and_unreachable_roots(self):
         primary = self.root / "project"
@@ -196,6 +228,7 @@ class TestPromptTemplates(unittest.TestCase):
         self.assertIn("RESULT: lookup would stop", plan)
         self.assertIn("INVALID:", cumulative)
         bad.unlink()
+        self.write("workflow/prompts/plan/unique.prompt.txt", "ok")
         with patch("codegrinder.prompt_templates._MAX_TOTAL_BYTES", 3):
             output = "\n".join(describe_prompt_structure(roots, "cumulative"))
             self.assertIn("PROMPT_TOO_LARGE: aggregate supplemental templates", output)
