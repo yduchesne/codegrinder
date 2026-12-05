@@ -20,7 +20,7 @@ from codegrinder.selection import (
     normalize_roadmap_status,
 )
 
-SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v1.md"
+SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
 
 
 def merged_evidence(pr_id: str = "PR-001", number: int = 12) -> dict:
