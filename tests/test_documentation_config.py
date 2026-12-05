@@ -55,7 +55,7 @@ class TestDocumentedConfiguration(unittest.TestCase):
         self.assertIn("`provider` is Pi-only", section)
         self.assertIn("invalid for Codex", section)
         self.assertIn("`extra-high`", section.replace('"extra-high"', 'extra-high'))
-        self.assertIn("Model-specific compatibility", section.replace("**", ""))
+        self.assertIn("Per-model compatibility", section.replace("**", ""))
         blocks = section.split("```toml\n")[1:]
         self.assertEqual(2, len(blocks))
         pi = self.load(blocks[0].split("\n```", 1)[0])
