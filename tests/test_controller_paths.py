@@ -13,7 +13,7 @@ from codegrinder.coding_reports import persist_report, report_path
 from codegrinder.roadmap import parse_roadmap
 from codegrinder.interfaces import CodingResult
 
-SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v1.md"
+SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
 VALID_PLAN = "## Scope\n" + "x" * 310 + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions"
 
 
