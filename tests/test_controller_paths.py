@@ -198,7 +198,7 @@ class ControllerFixture(unittest.TestCase):
             ).__dict__,
         ]
         with (patch.object(engine, "git", return_value="abc"), patch.object(engine, "require_clean"),
-              patch.object(self.controller, "_structured", return_value={"verdict": "PASS", "findings": [], "summary": "done"})):
+              patch.object(self.controller, "_structured", return_value={"verdict": "PASS", "plan_markdown": "", "summary": "done"})):
             self.controller.review(self.pr, self.wt)
         self.assertEqual("WAIT_MERGE", self.controller.entry(self.pid)["stage"])
         self.assertEqual("abc", self.controller.entry(self.pid)["accepted_head"])
@@ -215,14 +215,21 @@ class ControllerFixture(unittest.TestCase):
                 self.controller.review(self.pr, self.wt)
             codex.assert_not_called()
         persist_report(report, "Coding summary to verify independently.")
-        finding = {"id": "F-1", "severity": "medium", "file": "src/file.py", "description": "bug", "required_fix": "patch"}
         with (patch.object(engine, "git", return_value="abc"), patch.object(engine, "require_clean"),
-              patch.object(self.controller, "_structured", return_value={"verdict": "CHANGES_REQUIRED", "findings": [finding]})):
+              patch.object(self.controller, "_structured", return_value={
+                  "verdict": "CHANGES_REQUIRED", "summary": "bug", "plan_markdown": VALID_PLAN})):
             self.controller.review(self.pr, self.wt)
         self.assertEqual("REPLAN", self.controller.entry(self.pid)["stage"])
         self.assertEqual("codex_review", json.loads(
             (self.controller.artifact(self.pid) / "feedback-1.json").read_text()
         )["source"])
+        review_plan = self.controller.artifact(self.pid) / "review-plan-1.md"
+        self.assertEqual(VALID_PLAN + "\n", review_plan.read_text())
+        review_plan.write_text("tampered", encoding="utf-8")
+        with patch.object(self.controller, "_structured") as planner:
+            with self.assertRaisesRegex((ValueError, engine.StopWorkflow), "DIGEST_MISMATCH|REPLAN_FEEDBACK_INVALID"):
+                self.controller.replan(self.pr, self.wt)
+            planner.assert_not_called()
         self.controller.entry(self.pid)["published_head"] = "old"
         with patch.object(engine, "git", return_value="abc"), patch.object(engine, "require_clean"):
             with self.assertRaisesRegex(engine.StopWorkflow, "HEAD_CHANGED_SINCE_PUBLISH"):
@@ -379,9 +386,9 @@ class ValidationEdges(unittest.TestCase):
         for plan in ({}, {"status": "READY"}, {"status": "READY", "plan_markdown": "x" * 310}):
             with self.assertRaises(engine.StopWorkflow):
                 engine.validate_plan(plan)
-        for review in ({}, {"verdict": "PASS", "findings": [{}]},
-                       {"verdict": "STOP", "findings": [], "summary": "blocked"},
-                       {"verdict": "CHANGES_REQUIRED", "findings": [{}]}):
+        for review in ({}, {"verdict": "PASS", "plan_markdown": VALID_PLAN, "summary": "fine"},
+                       {"verdict": "STOP", "plan_markdown": "", "summary": "blocked"},
+                       {"verdict": "CHANGES_REQUIRED", "plan_markdown": "", "summary": "bug"}):
             with self.assertRaises(engine.StopWorkflow):
                 engine.validate_review(review)
         with tempfile.TemporaryDirectory() as d:

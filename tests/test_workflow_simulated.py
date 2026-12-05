@@ -24,10 +24,7 @@ VALID_PLAN = (
     "## Scope\n" + "Prepared implementation plan. " * 18
     + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions"
 )
-FINDING = {
-    "id": "F-1", "severity": "high", "file": "src/file.py",
-    "description": "Simulated defect", "required_fix": "Fix the simulated defect",
-}
+REVIEW_PLAN = VALID_PLAN + "\nSimulated defect in src/file.py. Fix the simulated defect."
 
 
 class FakePlanner:
@@ -84,9 +81,9 @@ class FakeReviewer:
         if (self.first_review_requires_changes and task.pr_id == "PR-001"
                 and task.phase.startswith("review-")
                 and int(task.phase.removeprefix("review-")) < self.failures_for_first_pr):
-            return {"verdict": "CHANGES_REQUIRED", "findings": [FINDING],
+            return {"verdict": "CHANGES_REQUIRED", "plan_markdown": REVIEW_PLAN,
                     "summary": "Review found a simulated defect"}
-        return {"verdict": "PASS", "findings": [], "summary": "Accepted by fake reviewer"}
+        return {"verdict": "PASS", "plan_markdown": "", "summary": "Accepted by fake reviewer"}
 
 
 def completed(args, output="", returncode=0):
@@ -286,7 +283,16 @@ class TestSimulatedRoadmap(unittest.TestCase):
         self.assertIn("Simulated defect", self.planner.calls[1].prompt)
         self.assertIn("PREVIOUS PLAN", self.planner.calls[1].prompt)
         self.assertIn("Review found a simulated defect", self.planner.calls[1].prompt)
-        self.assertIn("required_fix", self.planner.calls[1].prompt)
+        self.assertIn("Fix the simulated defect", self.planner.calls[1].prompt)
+        artifacts = self.controller.artifact("PR-001")
+        self.assertEqual(REVIEW_PLAN + "\n", (artifacts / "review-plan-1.md").read_text())
+        feedback = json.loads((artifacts / "feedback-1.json").read_text())
+        self.assertEqual("review-plan-1.md", feedback["review_plan"])
+        self.assertEqual([], feedback["findings"])
+        self.assertNotIn("plan_markdown", feedback)
+        self.assertIn(str(artifacts / "review-plan-1.md"), self.reviewer.calls[0].prompt)
+        self.assertNotIn("review-plan-2.md", {p.name for p in artifacts.iterdir()})
+        self.assertNotIn("Simulated defect in src/file.py", self.coder.calls[1].prompt)
         self.assertTrue((self.controller.artifact("PR-001") / "plan-fixup-1.md").exists())
         self.assertEqual(
             [("PR-001", "code", 0), ("PR-001", "fixup", 1), ("PR-002", "code", 0)],
@@ -369,7 +375,7 @@ class TestSimulatedRoadmap(unittest.TestCase):
                                      source["sha256"])
         self.assertEqual(len(tasks), len(seen))
         entry = persisted["prs"]["PR-001"]
-        for name in ("plan.md", "feedback-1.json", "plan-fixup-1.md"):
+        for name in ("plan.md", "feedback-1.json", "review-plan-1.md", "plan-fixup-1.md"):
             raw = (self.controller.artifact("PR-001") / name).read_bytes()
             self.assertEqual(hashlib.sha256(raw).hexdigest(), entry["handoff_artifacts"][name]["sha256"])
         self.assertIn("prompt_bytes=", "\n".join(
@@ -388,7 +394,7 @@ class TestSimulatedRoadmap(unittest.TestCase):
             "plan/replan/replan.prompt.txt": "ONLY-REPLAN-{{PR_ID}}-{{PATH_GENERATED_PLAN}}",
             "code/general.prompt.txt": "GENERAL-CODE-{{STATE}}",
             "code/code_fixup/override.prompt.txt": "ONLY-FIXUP-{{STATE}}",
-            "review/general.prompt.txt": "GENERAL-REVIEW-{{STATE}}",
+            "review/general.prompt.txt": "GENERAL-REVIEW-{{STATE}}-{{PATH_GENERATED_PLAN}}",
         }.items():
             file = prompts / name
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -417,7 +423,8 @@ class TestSimulatedRoadmap(unittest.TestCase):
         self.assertIn("GENERAL-CODE-CODE", self.coder.calls[0].prompt)
         self.assertIn("ONLY-FIXUP-CODE_FIXUP", self.coder.calls[1].prompt)
         self.assertNotIn("GENERAL-CODE", self.coder.calls[1].prompt)
-        self.assertIn("GENERAL-REVIEW-REVIEW", self.reviewer.calls[0].prompt)
+        self.assertIn("GENERAL-REVIEW-REVIEW-" + str(self.state / "artifacts" / "PR-001" / "review-plan-1.md"),
+                      self.reviewer.calls[0].prompt)
         self.assertIn("INDEPENDENT READ-ONLY REVIEWER", self.reviewer.calls[0].prompt)
 
     def test_cumulative_templates_reach_agent_and_provenance(self):
@@ -560,6 +567,8 @@ class TestSimulatedRoadmap(unittest.TestCase):
             self.assertTrue((artifacts / f"plan-fixup-{number}.md").is_file())
             feedback = json.loads((artifacts / f"feedback-{number}.json").read_text())
             self.assertEqual("codex_review", feedback["source"])
+            self.assertEqual(f"review-plan-{number}.md", feedback["review_plan"])
+            self.assertEqual(REVIEW_PLAN + "\n", (artifacts / feedback["review_plan"]).read_text())
             self.assertIn("Simulated defect", self.planner.calls[number].prompt)
         self.assertEqual("DONE", self.controller.entry("PR-002")["stage"])
         stages = [item["to"] for item in entry["history"]]
@@ -668,7 +677,7 @@ class TestSimulatedRoadmap(unittest.TestCase):
     def test_review_stop_is_blocked_outcome_not_execution_failure(self):
         def stop_review(task: StructuredTask) -> dict:
             self.reviewer.calls.append(task)
-            return {"verdict": "STOP", "summary": "Manual decision required", "findings": []}
+            return {"verdict": "STOP", "summary": "Manual decision required", "plan_markdown": ""}
 
         with (
             patch.object(self.reviewer, "execute", side_effect=stop_review),

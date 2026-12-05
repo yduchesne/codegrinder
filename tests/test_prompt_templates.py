@@ -34,6 +34,8 @@ class TestPromptTemplates(unittest.TestCase):
         }
         if step == "plan":
             data["PATH_GENERATED_PLAN"] = "/tmp/state/artifacts/BM-01/plan.md"
+        elif step == "review":
+            data["PATH_GENERATED_PLAN"] = "/tmp/state/artifacts/BM-01/review-plan-1.md"
         return data
 
     def render(self, step: str = "plan", state: str = "PLAN") -> str:
@@ -51,6 +53,21 @@ class TestPromptTemplates(unittest.TestCase):
         self.assertIn("/tmp/Guides/authoring guide.md", content)
         self.assertIn("do not create or modify files", content)
         self.assertNotIn("{{", content)
+
+    def test_packaged_general_review_prompt_is_present(self):
+        self.assertTrue((PROMPT_ROOT / "review" / "general.prompt.txt").is_file())
+        content = supplemental_prompt(
+            step="review", state="REVIEW", variables=self.values("review", "REVIEW"),
+        )
+        for token in ("plan_markdown", "/tmp/state/artifacts/BM-01/review-plan-1.md",
+                      "/tmp/Guides/authoring guide.md", "do not create or modify files",
+                      "decision matrix", "low-reasoning coding agent"):
+            self.assertIn(token, content)
+        self.assertNotIn("{{", content)
+        values = self.values("review", "REVIEW")
+        del values["PATH_GENERATED_PLAN"]
+        with self.assertRaisesRegex(PromptTemplateError, "PROMPT_VARIABLES_INVALID"):
+            supplemental_prompt(step="review", state="REVIEW", variables=values)
 
     def test_step_fallback_and_all_defined_variables(self):
         self.write("plan/01.prompt.txt", (

@@ -750,8 +750,9 @@ no source-manifest entry, and no bytes toward the size limits; its
 contents are not loaded. An invalid winning file stops the lookup rather
 than falling back to a shadowed copy.
 
-The package initially supplies only `plan/general.prompt.txt`. Use
-`grind init` to copy it and any future packaged templates into the
+The package supplies `plan/general.prompt.txt` and
+`review/general.prompt.txt`. Use `grind init` to copy these and any future
+packaged templates into the
 default project root. The copies override matching packaged and
 workflow-state filenames. Projects and workflows can customize
 instructions without modifying or reinstalling Codegrinder.
@@ -769,9 +770,9 @@ Run `grind explain` from the same CWD and with the same `--conf` / `-r` / `-g` o
 | `{{PR_ID}}` | PR identifier **exactly** as parsed from the roadmap (e.g. `BM-01`) |
 | `{{PATH_ROADMAP}}` | Absolute, effective roadmap path after CLI/TOML precedence |
 | `{{PATH_AUTHORING_GUIDE}}` | Absolute, effective authoring-guide path after CLI/TOML precedence |
-| `{{PATH_GENERATED_PLAN}}` | **PLAN/REPLAN only:** absolute output path: `<state-dir>/artifacts/<PR_ID>/plan.md` or `plan-fixup-N.md` |
+| `{{PATH_GENERATED_PLAN}}` | **PLAN/REPLAN/REVIEW only:** absolute artifact destination: `plan.md`, `plan-fixup-N.md`, or `review-plan-N.md`, respectively, under the current PR's workflow artifact directory |
 
-The last variable refers to the destination **the orchestrator will write after validating the planner's structured response**. Codex remains read-only and does not write this file itself.
+The last variable refers to the destination **the orchestrator will write after validating the structured response**. For REVIEW, it is the proposed corrective plan for the next correction revision, written only for CHANGES_REQUIRED. PASS and STOP return an empty plan_markdown and create no review plan. Codex remains read-only; mandatory REPLAN still produces the sole coding authority.
 
 For example, a line in `prompts/plan/general.prompt.txt` can say:
 

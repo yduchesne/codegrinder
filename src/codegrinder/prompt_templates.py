@@ -211,7 +211,7 @@ def supplemental_prompt(
     if STATE_STEPS.get(state) != step:
         raise PromptTemplateError(f"PROMPT_INVALID_STEP_STATE: {step}/{state}")
     expected = {"STATE", "STEP", "PR_ID", "PATH_ROADMAP", "PATH_AUTHORING_GUIDE"}
-    if step == "plan":
+    if step in {"plan", "review"}:
         expected.add("PATH_GENERATED_PLAN")
     if set(variables) != expected or any(
         not isinstance(variables[name], str) or not variables[name] for name in expected

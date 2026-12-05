@@ -81,7 +81,9 @@ authentication, a roadmap, or an authoring guide.
 ├── grind.toml
 └── .codegrinder/
     └── prompts/
-        └── plan/
+        ├── plan/
+        │   └── general.prompt.txt
+        └── review/
             └── general.prompt.txt
 ```
 
@@ -438,10 +440,12 @@ sandbox guarantees; use an isolated runner.
 ## Review rejection and mandatory replanning
 
 An actionable review rejection **never transitions directly to coding**.
-For `CHANGES_REQUIRED`, the orchestrator saves the review observations
-(`feedback-N.json`), allocates one bounded corrective cycle, then enters
-`REPLAN`. The same injected `PlanningStep` receives the previous frozen
-plan, the complete feedback history (including current findings), the
+For `CHANGES_REQUIRED`, the reviewer returns a brief summary and a detailed
+`plan_markdown`; Codegrinder validates and pins it as `review-plan-N.md`.
+The orchestrator saves the summary and plan reference in `feedback-N.json`,
+allocates one bounded corrective cycle, then enters `REPLAN`. The same
+injected `PlanningStep` receives the previous frozen plan, the complete
+feedback history (including the reviewer's proposed corrective plan), the
 current code, the PR requirements and the authoring guide. It must produce a
 new, fully specified `plan-fixup-N.md` with a decision matrix and stop
 conditions. Only a valid `READY` plan permits `CODE_FIXUP`, which calls the

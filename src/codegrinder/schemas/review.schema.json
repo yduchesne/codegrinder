@@ -1,25 +1,26 @@
 {
   "type": "object",
   "properties": {
-    "verdict": {"type": "string", "enum": ["PASS", "CHANGES_REQUIRED", "STOP"]},
-    "summary": {"type": "string"},
-    "findings": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "id": {"type": "string"},
-          "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
-          "file": {"type": "string"},
-          "line": {"type": "integer"},
-          "description": {"type": "string"},
-          "required_fix": {"type": "string"}
-        },
-        "required": ["id", "severity", "file", "description", "required_fix"],
-        "additionalProperties": false
-      }
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "PASS",
+        "CHANGES_REQUIRED",
+        "STOP"
+      ]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "plan_markdown": {
+      "type": "string",
+      "description": "Complete corrective plan for CHANGES_REQUIRED; empty string for PASS or STOP."
     }
   },
-  "required": ["verdict", "summary", "findings"],
+  "required": [
+    "verdict",
+    "summary",
+    "plan_markdown"
+  ],
   "additionalProperties": false
 }

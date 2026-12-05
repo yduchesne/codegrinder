@@ -70,7 +70,7 @@ flowchart TD
   Resume -. conflicting evidence .-> Stop
 ```
 
-A rejection never sends review findings straight to coding. Instead the orchestrator persists `feedback-N.json`, asks the planner for `plan-fixup-N.md` incorporating the previous plan, feedback, code, tests, decision matrix, and stop conditions, and only then permits `CODE_FIXUP`. Verification failures follow the same replan-first principle. Independent `max_attempts` budgets for the plan, code and review steps bound agent invocations throughout each PR Cycle, including Correction Cycles; exhausting a budget moves the PR to `BLOCKED` (see [Terminology](TERMINOLOGY.md#execution-hierarchy)). The selector does not advance until the corresponding GitHub PR is **confirmed merged** on the expected base; status words such as `DONE` in Markdown are only hints requiring reconciliation.
+A rejection never sends review findings straight to coding. Instead the orchestrator validates and pins the reviewer's proposed `review-plan-N.md`, persists its reference in `feedback-N.json`, asks the planner for `plan-fixup-N.md` incorporating the previous plan, feedback, code, tests, decision matrix, and stop conditions, and only then permits `CODE_FIXUP`. Verification failures follow the same replan-first principle. Independent `max_attempts` budgets for the plan, code and review steps bound agent invocations throughout each PR Cycle, including Correction Cycles; exhausting a budget moves the PR to `BLOCKED` (see [Terminology](TERMINOLOGY.md#execution-hierarchy)). The selector does not advance until the corresponding GitHub PR is **confirmed merged** on the expected base; status words such as `DONE` in Markdown are only hints requiring reconciliation.
 
 For a fixed-adapter Workflow, the CLI runs the configured adapters' preflights at startup (after restart reconciliation). With attempt routing enabled, it statically validates **all** routes at load time, then preflights only the **currently selected adapter** immediately before each Step Attempt. Codex checks login and makes an ephemeral read-only model probe; Pi checks authentication and runs a no-tools/no-session model probe, rejecting unexpected provider/model substitution. Errors stop execution without model substitution. `grind explain` performs **none** of these agent or GitHub operations.
 
@@ -291,7 +291,7 @@ Each agent invocation starts with the authoritative orchestrator-generated promp
 
 Invalid paths and files, unknown substitutions, oversized content, and malformed or unreadable templates stop execution; they do not trigger fallback. Size limits apply across the whole selected supplemental payload (1 MiB per file, 4 MiB aggregate). Each actual source is included in the attempt-specific prompt manifest. The read-only `grind explain` command inventories the supported directory/file structure and predicts selected, shadowed, missing and blocked candidates for every step/state using the same directory and basename selection rules without opening template bodies. Duplicate files identify their winning path.
 
-Supported substitutions include `{{STATE}}`, `{{STEP}}`, `{{PR_ID}}`, `{{PATH_ROADMAP}}`, and `{{PATH_AUTHORING_GUIDE}}`. Planning and replanning also support `{{PATH_GENERATED_PLAN}}`: the absolute destination for `plan.md` or `plan-fixup-N.md` under the workflow state artifacts. Codex receives the destination **as information** and must return the plan through `plan_markdown`; the orchestrator validates and writes the file itself. The bundled `prompts/plan/general.prompt.txt` specifies our low-reasoning-agent planning conventions and benchmarking assumption.
+Supported substitutions include `{{STATE}}`, `{{STEP}}`, `{{PR_ID}}`, `{{PATH_ROADMAP}}`, and `{{PATH_AUTHORING_GUIDE}}`. Planning, replanning and review also support `{{PATH_GENERATED_PLAN}}`: the absolute destination for `plan.md`, `plan-fixup-N.md` or `review-plan-N.md`, respectively, under the workflow state artifacts. Review writes a proposed plan only for a validated CHANGES_REQUIRED verdict. Codex receives the destination **as information** and must return the plan through `plan_markdown`; the orchestrator validates and writes the file itself. The bundled `prompts/plan/general.prompt.txt` specifies our low-reasoning-agent planning conventions and benchmarking assumption; `prompts/review/general.prompt.txt` specifies the review and proposed corrective plan instructions.
 
 See [Configuration](CONFIGURATION.md#supplemental-prompt-templates) for examples and the variable table.
 
@@ -592,7 +592,7 @@ flowchart TD
   Verify --> Publish["PUBLISH PR at frozen commit"]
   Publish --> Review["REVIEW: Codex receives untrusted coding report,<br/>PR requirements, frozen plan, diff and test evidence"]
   Review -->|PASS| Wait["WAIT_MERGE"]
-  Review -->|CHANGES_REQUIRED| Feedback["Persist validated summary + findings<br/>feedback-N.json"]
+  Review -->|CHANGES_REQUIRED| Feedback["Persist review-plan-N.md + summary/reference<br/>feedback-N.json"]
   Feedback --> Replan["REPLAN: Codex gets all feedback history,<br/>prior plan and actual worktree"]
 ```
 
@@ -613,13 +613,17 @@ worker exited.
 
 By contrast, Codex planning/review uses `--output-schema` and a dedicated
 JSON artifact, rather than parsing its console narration. The review result
-must have a validated `verdict`, `summary`, and structured `findings`.
-On `CHANGES_REQUIRED`, Codegrinder writes versioned `feedback-N.json` and
-supplies its **summary and findings**, including earlier feedback history,
-to the same PR's next planning invocation. Deterministic verification failures
-use the same replanning path with synthetic structured findings. The reviewer
-does not directly invoke coding: `REPLAN` must produce an approved plan
-before `CODE_FIXUP`.
+must have a validated `verdict`, brief `summary`, and `plan_markdown`.
+PASS and STOP require an empty plan_markdown. On CHANGES_REQUIRED, the
+orchestrator validates the plan against the same minimum structural
+requirements as planning and pins it as `review-plan-N.md`, even if
+no correction budget remains. For an admitted correction it writes
+`feedback-N.json` with the summary and pinned plan reference, then
+supplies the review plan and all earlier feedback to the same PR's
+next planning invocation. Historical structured findings remain readable;
+deterministic verification failures still use synthetic structured
+findings. The reviewer does not directly invoke coding: REPLAN must
+independently validate and produce an approved plan before CODE_FIXUP.
 
 The implementation boundaries are
 `adapters/pi.py` (JSONL consumption),
@@ -716,7 +720,7 @@ Review log snapshots are bounded at 128 MiB per file; their existing
 small text tails are embedded in the review prompt. Codegrinder does
 not estimate provider token counts heuristically.
 
-`plan.md`, `plan-fixup-N.md`, and `feedback-N.json` are persisted
+`plan.md`, `plan-fixup-N.md`, `review-plan-N.md`, and `feedback-N.json` are persisted
 with immutable names and pinned in the PR's `handoff_artifacts` index
 before advancing the stage. Consumers verify the pinned bytes rather
 than trust current filenames or headings. The compatibility

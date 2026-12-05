@@ -271,7 +271,7 @@ class RecoveryCoordinator:
                 feedback_name = ent.get("active_feedback")
                 if feedback_name != f"feedback-{ent.get('fixups')}.json":
                     self.block(pid, "RECOVERY_FEEDBACK_EVIDENCE_INVALID")
-                self.c._read_handoff(pid, feedback_name, role="current_feedback")
+                self.c._load_feedback(pid, ent["fixups"], role="current_feedback")
             except (StopWorkflow, PromptArtifactError, TypeError):
                 self.block(pid, "RECOVERY_FEEDBACK_EVIDENCE_INVALID")
         if previous == "WAIT_MERGE" and not (ent.get("merged_at") and ent.get("merge_commit")):

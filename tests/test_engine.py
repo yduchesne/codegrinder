@@ -45,9 +45,19 @@ class TestRoadmap(unittest.TestCase):
             validate_plan({"status": "BLOCKED", "blocker": "missing interface"})
 
     def test_review_mismatch(self):
-        self.assertEqual(("PASS", []), validate_review({"verdict": "PASS", "findings": [], "summary": "fine"}))
+        plan = "## Scope\n" + "Detailed repair. " * 25 + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions"
+        self.assertEqual(("PASS", ""), validate_review({
+            "verdict": "PASS", "plan_markdown": "", "summary": "fine",
+        }))
+        self.assertEqual(("CHANGES_REQUIRED", plan), validate_review({
+            "verdict": "CHANGES_REQUIRED", "plan_markdown": plan, "summary": "repair needed",
+        }))
+        for verdict, markdown in (("CHANGES_REQUIRED", ""), ("CHANGES_REQUIRED", "x" * 310),
+                                  ("PASS", plan), ("STOP", plan), ("PASS", None)):
+            with self.subTest(verdict=verdict, markdown=markdown), self.assertRaises(StopWorkflow):
+                validate_review({"verdict": verdict, "plan_markdown": markdown, "summary": "review"})
         with self.assertRaises(StopWorkflow):
-            validate_review({"verdict": "CHANGES_REQUIRED", "findings": []})
+            validate_review({"verdict": "PASS", "findings": [], "summary": "legacy"})
 
     def test_pi_completion(self):
         with tempfile.TemporaryDirectory() as tmp:
