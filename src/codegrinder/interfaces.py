@@ -22,6 +22,7 @@ class WorkflowContext:
     configuration_sha256: str | None = None
     logging: LoggingSettings | None = None
     attempt_limits: dict[str, int] | None = None
+    attempt_routes: dict[str, dict] | None = None
 
 
 @runtime_checkable
