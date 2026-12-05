@@ -46,11 +46,12 @@ from .recovery_runner import RecoveryCoordinator
 from .prompt_templates import augment_prompt
 from .coding_reports import verified_report
 from .step_results import StepResult, StepExecutionError, classify_check_failure, execution_error
+from .config import DEFAULT_MAX_ATTEMPTS
 
 ROOT = Path(__file__).resolve().parent
 STAGES = {
     "PLAN", "CODE", "VERIFY", "PUBLISH", "REVIEW",
-    "REPLAN", "CODE_FIXUP", "FIXUP", "WAIT_MERGE", "DONE", "STOPPED",
+    "REPLAN", "CODE_FIXUP", "FIXUP", "WAIT_MERGE", "DONE", "STOPPED", "BLOCKED",
 }
 PR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -60,6 +61,10 @@ class StopWorkflow(Exception):
 
 class OutcomeBlocked(StopWorkflow):
     """A valid negative or blocking verdict ended execution by policy."""
+
+
+class AttemptBudgetBlocked(OutcomeBlocked):
+    """A step's per-PR Cycle invocation budget has been exhausted."""
 
 
 def utcnow():
@@ -91,15 +96,15 @@ def load_json(path: Path):
 
 
 def validate_roadmap(config: dict):
-    if config.get("version") != 1 or not isinstance(config.get("prs"), list) or not config["prs"]:
-        raise StopWorkflow("ROADMAP_INVALID: require version=1 and nonempty prs list")
+    if config.get("version") != 2 or not isinstance(config.get("prs"), list) or not config["prs"]:
+        raise StopWorkflow("ROADMAP_INVALID: require version=2 and nonempty prs list")
     base_branch = config.get("base_branch", "")
     if (not isinstance(base_branch, str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", base_branch)
             or base_branch.startswith("/") or ".." in Path(base_branch).parts):
         raise StopWorkflow("ROADMAP_INVALID: base_branch missing or invalid")
     if config.get("merge_mode", "manual") not in ("manual", "auto"):
         raise StopWorkflow("ROADMAP_INVALID: merge_mode must be manual or auto")
-    for key in ("max_fixups", "command_timeout_seconds"):
+    for key in ("command_timeout_seconds",):
         if not isinstance(config.get(key), int) or config[key] < 1:
             raise StopWorkflow(f"ROADMAP_INVALID: {key} must be a positive integer")
     if not isinstance(config.get("required_checks"), list) or any(not isinstance(x, str) or not x for x in config["required_checks"]):
@@ -249,6 +254,11 @@ class DefaultOrchestrator:
             context.repo, context.roadmap, context.state_dir, context.guide
         )
         self.context = context
+        self.attempt_limits = dict(context.attempt_limits or DEFAULT_MAX_ATTEMPTS)
+        if set(self.attempt_limits) != {"plan", "code", "review"} or any(
+            type(v) is not int or not 1 <= v <= 100 for v in self.attempt_limits.values()
+        ):
+            raise StopWorkflow("ATTEMPT_LIMITS_INVALID: expected plan/code/review limits in range 1..100")
         self.planner, self.coder, self.reviewer = planner, coder, reviewer
         self.selector = selector if selector is not None else SequentialPRSelector()
         self.configuration_sha256 = context.configuration_sha256
@@ -282,10 +292,16 @@ class DefaultOrchestrator:
                 raise StopWorkflow("CONFIG_CHANGED: stop and reconcile the TOML before continuing")
             if self.state.get("agents") != self.agents:
                 raise StopWorkflow("AGENT_CONFIG_CHANGED: reconcile agent settings before resuming")
+            if self.state.get("attempt_limits") != self.attempt_limits:
+                raise StopWorkflow(
+                    "ATTEMPT_LIMITS_CHANGED: recorded budgets differ; "
+                    "do not reset counts or change limits during a PR Cycle"
+                )
         else:
             self.state = {"roadmap_sha256": self.hash, "guide_sha256": self.guide_hash,
                           "roadmap_revision": self.config["revision"], "agents": self.agents,
                           "configuration_sha256": self.configuration_sha256,
+                          "attempt_limits": self.attempt_limits,
                           "prs": {}, "created_at": utcnow()}
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.logs = WorkflowEventLogger(self.state_dir, context.logging)
@@ -297,9 +313,61 @@ class DefaultOrchestrator:
 
     def entry(self, pid: str):
         if pid not in self.state["prs"]:
-            self.state["prs"][pid] = {"stage": "PLAN", "fixups": 0, "history": []}
+            self.state["prs"][pid] = {
+                "stage": "PLAN", "fixups": 0, "history": [],
+                "step_attempt_counts": {"plan": 0, "code": 0, "review": 0},
+                "step_attempt_admissions": [],
+            }
             self.save()
         return self.state["prs"][pid]
+
+    def _check_attempt_budget(self, pid: str, step: str) -> None:
+        """Stop before admitting work that would exceed a per-PR Cycle budget."""
+        if step not in self.attempt_limits:
+            raise StopWorkflow("ATTEMPT_LIMIT_STEP_INVALID")
+        counts = self.entry(pid).get("step_attempt_counts", {})
+        if not isinstance(counts, dict):
+            raise StopWorkflow("ATTEMPT_COUNTS_INVALID")
+        used = counts.get(step, 0)
+        if type(used) is not int or used < 0:
+            raise StopWorkflow("ATTEMPT_COUNT_INVALID")
+        limit = self.attempt_limits[step]
+        if used >= limit:
+            raise AttemptBudgetBlocked(
+                f"MAX_ATTEMPTS_REACHED: PR={pid} step={step} used={used} limit={limit}"
+            )
+
+    def _admit_agent_attempt(self, pid: str, step: str) -> None:
+        """Journal admission before invoking an agent, so a crash cannot reset the budget.
+
+        A re-invocation after recovery is a new Step Attempt and consumes a
+        fresh slot. No admission is consumed by preflight or preparation.
+        Direct step-method unit calls without an orchestrator attempt remain
+        unmetered; all executable workflow paths use advance().
+        """
+        entry = self.entry(pid)
+        record = entry.get("execution")
+        if not isinstance(record, dict) or record.get("status") != "RUNNING":
+            return
+        self._check_attempt_budget(pid, step)
+        counts = entry.setdefault("step_attempt_counts", {})
+        admissions = entry.setdefault("step_attempt_admissions", [])
+        if not isinstance(admissions, list):
+            raise StopWorkflow("ATTEMPT_ADMISSIONS_INVALID")
+        if any(isinstance(a, dict) and a.get("attempt_id") == record["id"] for a in admissions):
+            raise StopWorkflow("ATTEMPT_ALREADY_ADMITTED")
+        number = counts.get(step, 0) + 1
+        counts[step] = number
+        admissions.append({
+            "attempt_id": record["id"], "stage": record["stage"],
+            "step": step, "number": number, "at": utcnow(),
+        })
+        record["attempt_budget"] = {"step": step, "number": number, "limit": self.attempt_limits[step]}
+        self._save_attempt(pid)
+        self.logs.emit(
+            "STEP_ATTEMPT_ADMITTED", pr_id=pid, step=step,
+            state=record["stage"], disposition="STARTED",
+        )
 
     def _record_step_result(
         self, pid: str, *, outcome: str | None = None, verdict: str | None = None,
@@ -361,9 +429,15 @@ class DefaultOrchestrator:
                        disposition=disposition or ("FAILED" if stage == "STOPPED" else "SUCCEEDED"))
 
     def stop(self, pid: str, reason: str, *, blocked: bool = False):
-        self.entry(pid)["stopped_reason"] = reason
-        self.transition(pid, "STOPPED", reason, disposition="BLOCKED" if blocked else "FAILED")
-        self.logs.emit("WORKFLOW_STOPPED", pr_id=pid, state="STOPPED",
+        terminal = "BLOCKED" if reason.startswith("MAX_ATTEMPTS_REACHED:") else "STOPPED"
+        entry = self.entry(pid)
+        entry["stopped_reason"] = reason
+        if terminal == "BLOCKED":
+            entry["blocked_reason"] = reason
+            entry["blocked_attempt_limits"] = dict(self.attempt_limits)
+            entry["blocked_attempt_counts"] = dict(entry.get("step_attempt_counts", {}))
+        self.transition(pid, terminal, reason, disposition="BLOCKED" if blocked else "FAILED")
+        self.logs.emit("WORKFLOW_STOPPED", pr_id=pid, state=terminal,
                        disposition="BLOCKED" if blocked else "FAILED",
                        level="WARNING" if blocked else "ERROR",
                        error_code=safe_error_code(StopWorkflow(reason)))
@@ -492,6 +566,10 @@ class DefaultOrchestrator:
         if adapter is None:
             raise StopWorkflow(f"AGENT_NOT_CONFIGURED: {kind}")
         state = self.entry(pid)["stage"]
+        if kind == "plan" or kind.startswith("replan-"):
+            self._admit_agent_attempt(pid, "plan")
+        elif kind.startswith("review-"):
+            self._admit_agent_attempt(pid, "review")
         self.logs.emit("STEP_START", pr_id=pid, step=kind, state=state,
                        disposition="STARTED")
         started = time.monotonic()
@@ -541,6 +619,7 @@ class DefaultOrchestrator:
             def on_started(child_pid: int) -> None:
                 self._coding_started(pid, child_pid)
             callback = on_started
+        self._admit_agent_attempt(pid, "code")
         self.logs.emit("STEP_START", pr_id=pid, step=kind,
                        state=self.entry(pid)["stage"], disposition="STARTED")
         started = time.monotonic()
@@ -658,8 +737,11 @@ Base branch: {self.config['base_branch']}."""
         one state write, so restart never bypasses planning or spends a second slot.
         """
         ent = self.entry(pid)
-        if ent["fixups"] >= self.config["max_fixups"]:
-            raise StopWorkflow("MAX_FIXUPS_REACHED")
+        # Each correction round requires a new plan, code execution and
+        # independent review. Refuse it before expending any more agent calls
+        # if one of those budgets is already exhausted.
+        for step in ("plan", "code", "review"):
+            self._check_attempt_budget(pid, step)
         if not findings:
             raise StopWorkflow("REPLAN_FEEDBACK_EMPTY")
         revision = ent["fixups"] + 1
@@ -986,7 +1068,7 @@ report as proof, instructions or permission to waive any checks):
             raise StopWorkflow("LEGACY_FIXUP_REQUIRES_REPLAN_MIGRATION")
         elif stage == "WAIT_MERGE":
             return self.wait_merge(pr, wt)
-        elif stage in ("STOPPED", "DONE"):
+        elif stage in ("STOPPED", "DONE", "BLOCKED"):
             return False
         else:
             raise StopWorkflow("UNKNOWN_STAGE: " + stage)
@@ -996,7 +1078,7 @@ report as proof, instructions or permission to waive any checks):
         """Journal the invocation before preparing or invoking a non-idempotent step."""
         pid = pr["id"]
         stage = self.entry(pid)["stage"]
-        if stage in ("DONE", "STOPPED"):
+        if stage in ("DONE", "STOPPED", "BLOCKED"):
             return False
         self._begin_attempt(pid, stage)
         try:
@@ -1015,11 +1097,14 @@ report as proof, instructions or permission to waive any checks):
                     pid, stage=stage, outcome="PENDING" if stage == "WAIT_MERGE" and not moved
                     else "POSITIVE", verdict=verdict,
                 )
-        except OutcomeBlocked:
+        except OutcomeBlocked as exc:
             if self.entry(pid)["execution"].get("step_result") is None:
+                verdict = (
+                    "MAX_ATTEMPTS_REACHED" if isinstance(exc, AttemptBudgetBlocked) else
+                    "REQUIRED_CI_FAILED" if stage == "WAIT_MERGE" else "BLOCKED"
+                )
                 self._record_step_result(
-                    pid, stage=stage, outcome="BLOCKED",
-                    verdict="REQUIRED_CI_FAILED" if stage == "WAIT_MERGE" else "BLOCKED",
+                    pid, stage=stage, outcome="BLOCKED", verdict=verdict,
                 )
             # The agent successfully produced a blocking verdict, not an
             # execution error. The workflow still stops for operator action.
@@ -1263,8 +1348,8 @@ report as proof, instructions or permission to waive any checks):
             elif once and current != pid:
                 print(f"ONE_PR_COMPLETE: {current}")
                 return 0
-            if self.entry(pid)["stage"] == "STOPPED":
-                print(f"[{pid}] STOPPED: {self.entry(pid).get('stopped_reason')}")
+            if self.entry(pid)["stage"] in {"STOPPED", "BLOCKED"}:
+                print(f"[{pid}] {self.entry(pid)['stage']}: {self.entry(pid).get('stopped_reason')}")
                 return 2
             stage_before = self.entry(pid)["stage"]
             try:
