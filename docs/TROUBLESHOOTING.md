@@ -47,7 +47,7 @@ for upstream references and compatible setup procedures.
 | `GUIDE_UNSPECIFIED`, `ROADMAP_UNSPECIFIED` | Neither matching TOML path nor CLI override was supplied | Provide both `[plan.*].path` values or use `grind run -g ... -r ...` |
 | `GUIDE_MISSING`, `ROADMAP_MISSING` | Resolved input path does not exist | Check `pwd`; relative paths resolve against the **working directory**, not the TOML file |
 | `CONFIG_...` / invalid TOML or unknown keys | Configuration does not satisfy strict schema | Compare with [configuration reference](CONFIGURATION.md) and `grind.toml.example`; correct typos, then rerun `grind explain` |
-| `ROADMAP_INVALID` | Roadmap syntax or required metadata/fields invalid | Compare with [roadmap example](../examples/roadmap.v1.md); keep exact headings, list syntax and one `#` title |
+| `ROADMAP_INVALID` | Roadmap syntax or required metadata/fields invalid | Compare with [roadmap example](../examples/roadmap.v2.md); keep exact headings, list syntax and one `#` title |
 | `REPO_INVALID` | Not in intended Git checkout / missing Git repository | Change into correct checkout and verify `git rev-parse --show-toplevel` |
 | `ANOTHER_RUNNER_ACTIVE` | Nonblocking workflow lock is held | Do not remove lock; let the first runner finish, or inspect whether it has terminated and recover deliberately |
 | `CONFIG_CHANGED`, `ROADMAP_CHANGED`, `GUIDE_CHANGED`, `AGENT_CONFIG_CHANGED` | An input/agent identity differs from the frozen workflow checkpoint | Restore the original inputs or reconcile the workflow; do not overwrite state to bypass integrity checks |
@@ -129,7 +129,7 @@ the two; exit code alone is not the step-outcome taxonomy.
 | `PUBLISHED_SHA_OR_BASE_MISMATCH`, `PR_HEAD_CHANGED_AFTER_REVIEW` | Git branch/base no longer matches recorded review evidence. Stop; inspect remote PR and reconcile manually |
 | PR remains at `WAIT_MERGE` | Normal if the PR is still open: check required CI and merge manually if configured. Do not launch a duplicate runner |
 
-`Required-Checks` refers to the **reported GitHub check name**, while
+`required-checks` refers to the **reported GitHub check name**, while
 each `### Checks` item is a locally executed shell command. These are
 two separate validation gates. Refer to the
 [GitHub CLI PR checks reference](https://cli.github.com/manual/gh_pr_checks)
