@@ -11,7 +11,9 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .adapters import CodexAdapter, PiAdapter
+from .attempt_routing import (
+    AttemptRoutingError, defaults, make_adapter, parse_step,
+)
 from .interfaces import PlanningStep, CodingStep, ReviewStep
 from .run_logging import LoggingSettings
 
@@ -43,16 +45,20 @@ class GrindConfig:
     guide_path: Path | None
     logging: LoggingSettings
     attempt_limits: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MAX_ATTEMPTS))
+    attempt_routes: dict[str, dict] = field(default_factory=dict)
 
     def adapters(self) -> tuple[PlanningStep, CodingStep, ReviewStep]:
         """Construct phase adapters; the orchestration engine remains vendor-neutral."""
+        if self.attempt_routes:
+            identities = [
+                self.attempt_routes[step]["default"] for step in ("plan", "code", "review")
+            ]
+        else:
+            identities = [self.plan, self.code, self.review]
         return (
-            CodexAdapter(model=self.plan["model"], reasoning_effort=self.plan["reasoning_effort"]),
-            PiAdapter(
-                provider=self.code["provider"], model=self.code["model"],
-                reasoning_effort=self.code["reasoning_effort"],
-            ),
-            CodexAdapter(model=self.review["model"], reasoning_effort=self.review["reasoning_effort"]),
+            make_adapter("plan", identities[0]),
+            make_adapter("code", identities[1]),
+            make_adapter("review", identities[2]),
         )
 
 
@@ -139,7 +145,8 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         raise ConfigurationError(f"CONFIG_INVALID: unknown phases: {sorted(set(steps) - set(DEFAULTS))}")
     resolved: dict[str, dict[str, str]] = {}
     attempt_limits: dict[str, int] = {}
-    for phase, base in DEFAULTS.items():
+    attempt_routes: dict[str, dict] = {}
+    for phase in DEFAULTS:
         supplied = steps.get(phase, {})
         if not isinstance(supplied, dict):
             raise ConfigurationError(f"CONFIG_INVALID: steps.{phase} must be a TOML table")
@@ -149,37 +156,23 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
                 "use steps.code.reasoning_effort instead. Existing pinned workflows "
                 "must be completed or explicitly reconciled before migrating."
             )
-        extra = set(supplied) - (set(base) | {"max_attempts"})
-        if extra:
-            raise ConfigurationError(f"CONFIG_INVALID: unknown steps.{phase} settings: {sorted(extra)}")
         limit = supplied.get("max_attempts", DEFAULT_MAX_ATTEMPTS[phase])
         if type(limit) is not int or not 1 <= limit <= MAX_ATTEMPTS_BOUND:
             raise ConfigurationError(
                 f"CONFIG_INVALID: steps.{phase}.max_attempts must be an integer from 1 to {MAX_ATTEMPTS_BOUND}"
             )
+        try:
+            identity, rules = parse_step(phase, supplied, limit)
+        except AttemptRoutingError as exc:
+            raise ConfigurationError(str(exc)) from exc
         attempt_limits[phase] = limit
-        values = dict(base)
-        for key, value in supplied.items():
-            if key != "max_attempts":
-                values[key] = _nonempty_str(value, f"steps.{phase}.{key}")
-        if values["adapter"] != base["adapter"]:
-            raise ConfigurationError(f"CONFIG_UNSUPPORTED_ADAPTER: {phase}: {values['adapter']!r}")
-        if not MODEL_ID.fullmatch(values["model"]):
-            raise ConfigurationError(f"CONFIG_INVALID_MODEL_ID: steps.{phase}.model {values['model']!r}")
-        if phase == "code":
-            if not MODEL_ID.fullmatch(values["provider"]):
-                raise ConfigurationError("CONFIG_INVALID_PROVIDER: steps.code.provider")
-            if values["reasoning_effort"] not in PI_EFFORTS:
-                raise ConfigurationError(
-                    "CONFIG_INVALID_REASONING: steps.code.reasoning_effort"
-                )
-        elif values["reasoning_effort"] not in CODEX_EFFORTS:
-            raise ConfigurationError(f"CONFIG_INVALID_REASONING: steps.{phase}.reasoning_effort")
-        resolved[phase] = values
+        resolved[phase] = identity
+        attempt_routes[phase] = {"default": identity, "overrides": rules}
     return GrindConfig(
         source=source_path,
         sha256=hashlib.sha256(raw).hexdigest() if raw is not None else None,
         plan=resolved["plan"], code=resolved["code"], review=resolved["review"],
         roadmap_path=roadmap_path, guide_path=guide_path,
         logging=logging_settings, attempt_limits=attempt_limits,
+        attempt_routes=attempt_routes,
     )
