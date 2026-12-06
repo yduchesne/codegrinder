@@ -257,7 +257,7 @@ class TestExplain(unittest.TestCase):
     def test_overview_reports_prompt_errors_without_full_inventory(self):
         path = self.repo / ".codegrinder/prompts/plan/general.prompt.txt"
         path.parent.mkdir(parents=True)
-        path.write_text("<#\\n# prompt-order: invalid\\n#>\\nprivate body")
+        path.write_text("<#\n# prompt-order: invalid\n#>\nprivate body")
         result = self.run_explain()
         self.assertIn("Prompt resolution: BLOCKED", result)
         self.assertIn("PROMPT_HEADER_INVALID_ORDER", result)

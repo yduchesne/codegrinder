@@ -464,7 +464,8 @@ def _saved_authentication(snapshot: DiagnosticSnapshot, *, details: bool) -> lis
     if isinstance(suspension, dict):
         lines.append(f"  Suspension: {safe_text(suspension.get('target'))} "
                      f"{safe_text(suspension.get('code'))} "
-                     f"(PR={safe_text(suspension.get('pr_id'))}, stage={safe_text(suspension.get('stage'))})")
+                     f"(PR={safe_text(suspension.get('pr_id'))}, stage={safe_text(suspension.get('stage'))}; "
+                     "saved evidence only)")
     if details:
         lines.append("  Authentication (saved evidence only; use grind auth check for a live probe)")
         checks = state.get("authentication_checks")
