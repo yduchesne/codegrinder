@@ -247,7 +247,12 @@ file structure and effective template selection per step/state. Optional
 project templates live in `.codegrinder/prompts/` under the invocation CWD
 by default; see [Configuration](CONFIGURATION.md#supplemental-prompt-templates)
 for overrides, workflow-state fallback and cumulative lookup. Duplicate
-filenames always select the highest-priority applicable copy.
+filenames always select the highest-priority applicable copy. Optional
+`<#` ... `#>` template headers can contain comments and `prompt-order`
+processing instructions. After lookup, selected templates are stably
+sorted by that integer (default `0`) regardless of their root; only
+bodies are rendered. `grind explain` shows the resulting order. See
+[optional template headers](CONFIGURATION.md#optional-template-headers-and-aggregation-order).
 The `grind.toml` path values resolve relative to the **current working
 directory**, not the TOML file location; `-r` and `-g` override only their
 matching TOML entries. Codegrinder can read configuration from

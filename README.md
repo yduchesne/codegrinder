@@ -541,9 +541,25 @@ State-specific directories override step-wide files within each root.
 The copies created by `grind init` therefore override same-named files in
 workflow state and package roots even in cumulative mode. Different filenames
 can still accumulate.
-Use `grind explain` to inspect the roots, file structure, and predicted
-selection (including shadowed files) without reading template contents.
-See [Configuration: supplemental prompt templates](docs/CONFIGURATION.md#supplemental-prompt-templates).
+
+Templates may start with a metadata header:
+
+```text
+<#
+# Project planning constraints
+# prompt-order: -10
+#>
+
+Apply the project constraints when planning {{PR_ID}}.
+```
+
+Headers are removed from the prompt. After lookup and filename overrides,
+selected templates are sorted by ascending integer `prompt-order`
+(default `0`); ties retain lookup order. Ordering applies across roots
+without changing which copies win. Use `grind explain` to inspect the roots,
+file structure, selected and shadowed files, and predicted aggregation
+order without rendering or displaying template bodies.
+See [Configuration: optional template headers](docs/CONFIGURATION.md#optional-template-headers-and-aggregation-order).
 
 ## File-backed agent inputs and handoff provenance
 

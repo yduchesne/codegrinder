@@ -81,14 +81,14 @@ class TestExplain(unittest.TestCase):
         self.assertIn(f"1. Project/configured: {self.repo / 'elsewhere'}", output)
         self.assertFalse(self.state.exists())
 
-    def test_explain_lists_template_structure_and_effective_files_without_reading_bodies(self):
+    def test_explain_lists_template_structure_and_order_without_rendering_bodies(self):
         project = self.repo / ".codegrinder/prompts"
         local = self.state / "prompts"
         package = self.root / "packaged"
         for root, name, data in (
             (project, "plan/general.prompt.txt", b"secret content"),
-            (project, "plan/plan/b.prompt.txt", b"{{UNKNOWN_VARIABLE}}"),
-            (project, "plan/plan/a.prompt.txt", b"\xff"),
+            (project, "plan/plan/b.prompt.txt", b"<#\n# prompt-order: -2\n#>\n{{UNKNOWN_VARIABLE}}"),
+            (project, "plan/plan/a.prompt.txt", b"A"),
             (local, "plan/general.prompt.txt", b"state"),
             (package, "plan/general.prompt.txt", b"package"),
         ):
@@ -97,8 +97,8 @@ class TestExplain(unittest.TestCase):
             path.write_bytes(data)
         with (
             patch("codegrinder.prompt_templates.PROMPT_ROOT", package),
-            patch("codegrinder.prompt_templates.read_snapshot",
-                  side_effect=AssertionError("must not read template bodies")),
+            patch("codegrinder.prompt_templates._VARIABLE",
+                  side_effect=AssertionError("must not expand template variables")),
         ):
             output = self.run_explain()
             self.assertIn("Prompt file structure", output)
@@ -111,6 +111,9 @@ class TestExplain(unittest.TestCase):
             self.assertIn(f"SHADOWED (earlier root matched): {package}", plan)
             self.assertNotIn(str(project / "plan/general.prompt.txt"), plan)
             self.assertLess(plan.index("a.prompt.txt"), plan.index("b.prompt.txt"))
+            aggregation = plan.split("Aggregation order (ascending prompt-order):\n", 1)[1]
+            self.assertIn(f"1. prompt-order=-2 {project / 'plan/plan/b.prompt.txt'}", aggregation)
+            self.assertIn(f"2. prompt-order=0 {project / 'plan/plan/a.prompt.txt'}", aggregation)
             self.assertNotIn("secret content", output)
             self.assertNotIn("UNKNOWN_VARIABLE", output)
             self.conf.write_text(self.conf.read_text() + '\n[prompts]\nlookup="cumulative"\n')
@@ -122,6 +125,13 @@ class TestExplain(unittest.TestCase):
                           f"(winner: {local / 'plan/general.prompt.txt'})", plan)
             self.assertLess(plan.index(str(project)), plan.index(str(local)))
             self.assertLess(plan.index(str(local)), plan.index(str(package)))
+            aggregation = plan.split("Aggregation order (ascending prompt-order):\n", 1)[1]
+            self.assertIn(f"3. prompt-order=0 {local / 'plan/general.prompt.txt'}", aggregation)
+            (project / "plan/plan/a.prompt.txt").write_bytes(b"\xff")
+            output = self.run_explain()
+            plan = output.split("    plan/PLAN:\n", 1)[1].split("    plan/REPLAN:\n", 1)[0]
+            self.assertIn("PROMPT_UNREADABLE", plan)
+            self.assertIn("RESULT: lookup would stop", plan)
         self.assertFalse((self.state / "state.json").exists())
 
     def test_explain_displays_prompt_metadata_without_reading_payload(self):

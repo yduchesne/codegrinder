@@ -1,6 +1,7 @@
 """Packaged prompt selection, rendering, validation and precedence tests."""
 from __future__ import annotations
 
+import hashlib
 import tempfile
 from unittest.mock import patch
 import unittest
@@ -8,7 +9,7 @@ from pathlib import Path
 
 from codegrinder.prompt_templates import (
     PROMPT_ROOT, PromptTemplateError, augment_prompt, describe_prompt_structure,
-    prompt_search_roots, supplemental_prompt,
+    parse_prompt_header, prompt_search_roots, supplemental_prompt,
 )
 
 
@@ -304,6 +305,125 @@ class TestPromptTemplates(unittest.TestCase):
             augment_prompt("ORIGINAL", root=self.root, step="code", state="CODE",
                            variables=self.values("code", "CODE")),
         )
+
+    def test_header_is_removed_before_substitution_and_defaults_to_zero(self):
+        path = self.write("plan/example.prompt.txt", (
+            "\ufeff<# \r\n# General comment {{UNKNOWN_VARIABLE}}\r\n"
+            "## Note: {{BROKEN\r\n#\r\n#>\r\n"
+            "Plan {{PR_ID}}.\r\n"
+        ))
+        self.assertEqual("Plan BM-01.", self.render())
+        self.assertEqual((0, "Plan {{PR_ID}}.\n"),
+                         parse_prompt_header(path.read_text(encoding="utf-8"), path=path))
+        for value, order in (("-100", -100), ("+12", 12), ("0003", 3), ("-0", 0)):
+            with self.subTest(value=value):
+                self.assertEqual((order, "Body"), parse_prompt_header(
+                    f"<#\n# prompt-order: {value}\n#>\nBody", path=path,
+                ))
+        self.assertEqual((0, "Body\n<#\n# prompt-order: -1\n#>"), parse_prompt_header(
+            "Body\n<#\n# prompt-order: -1\n#>", path=path,
+        ))
+        self.assertEqual((0, ""), parse_prompt_header("<#\n#>", path=path))
+        self.assertEqual((0, "plain"), parse_prompt_header("plain", path=path))
+
+    def test_invalid_headers_fail_closed_with_line_numbers(self):
+        for header, error, line in (
+            ("<#\n# comment\n", "PROMPT_HEADER_UNTERMINATED", 1),
+            ("<#\nBare text\n#>\nBody", "PROMPT_HEADER_MALFORMED", 2),
+            ("<#\n<#\n#>\nBody", "PROMPT_HEADER_MALFORMED", 2),
+            ("<#\n# Prompt-order: 1\n#>\nBody", "PROMPT_HEADER_MALFORMED", 2),
+            ("<#\n# Note: this is a comment\n#>\nBody", "PROMPT_HEADER_MALFORMED", 2),
+            ("<#\n# prompt-oder: 1\n#>\nBody", "PROMPT_HEADER_UNKNOWN_INSTRUCTION", 2),
+            ("<#\n# prompt-order: 1\n# prompt-order: 1\n#>\nBody",
+             "PROMPT_HEADER_DUPLICATE_INSTRUCTION", 3),
+        ):
+            with self.subTest(header=header):
+                self.write("plan/bad.prompt.txt", header)
+                with self.assertRaisesRegex(PromptTemplateError, rf"{error}: .*bad\.prompt\.txt: line {line}"):
+                    self.render()
+        for value in ("", "1.0", "1e2", "0x10", "true", "--1", "1_000", "１２", "{{STATE}}",
+                      "1 # comment", "9" * 5000):
+            with self.subTest(value=value[:40]):
+                self.write("plan/bad.prompt.txt", f"<#\n# prompt-order: {value}\n#>\nBody")
+                with self.assertRaisesRegex(PromptTemplateError, "PROMPT_HEADER_INVALID_ORDER"):
+                    self.render()
+
+    def test_order_is_global_after_lookup_and_ties_are_stable(self):
+        primary, state, package = (self.root / name for name in ("project", "state", "package"))
+        winner = self.write("project/plan/plan/shared.prompt.txt", "<#\n# prompt-order: 20\n#>\nWINNER")
+        tied_a = self.write("project/plan/plan/a.prompt.txt", "TIE-A")
+        tied_z = self.write("project/plan/plan/z.prompt.txt", "<#\n# prompt-order: 0\n#>\nTIE-Z")
+        state_tie = self.write("state/plan/a-state.prompt.txt", "<#\n# comment\n#>\nTIE-STATE")
+        state_first = self.write("state/plan/z-early.prompt.txt", "<#\n# prompt-order: -1\n#>\nEARLY")
+        package_first = self.write("package/plan/z-first.prompt.txt", "<#\n# prompt-order: -10\n#>\nFIRST")
+        package_tie = self.write("package/plan/a-package.prompt.txt", "TIE-PACKAGE")
+        shadowed = self.write("package/plan/shared.prompt.txt", "<#\n# prompt-order: -1000\n#>\nLOSER")
+        self.write("state/plan/shared.prompt.txt", "<#\n# invalid-header: 1\n")  # also shadowed
+        roots = (primary, state, package)
+        sources = []
+        result = supplemental_prompt(
+            step="plan", state="PLAN", variables=self.values("plan", "PLAN"),
+            roots=roots, lookup="cumulative", sources=sources,
+        )
+        self.assertEqual("FIRST\n\nEARLY\n\nTIE-A\n\nTIE-Z\n\nTIE-STATE\n\nTIE-PACKAGE\n\nWINNER", result)
+        expected = [package_first, state_first, tied_a, tied_z, state_tie, package_tie, winner]
+        self.assertEqual([str(path) for path in expected], [entry["path"] for entry in sources])
+        for source, path in zip(sources, expected):
+            raw = path.read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), source["sha256"])
+            self.assertEqual(len(raw), source["size_bytes"])
+        self.assertNotIn(str(shadowed), [entry["path"] for entry in sources])
+
+        result = supplemental_prompt(
+            step="plan", state="PLAN", variables=self.values("plan", "PLAN"),
+            roots=roots, lookup="first",
+        )
+        self.assertEqual("TIE-A\n\nTIE-Z\n\nWINNER", result)
+        output = "\n".join(describe_prompt_structure(roots, "cumulative"))
+        plan = output.split("    plan/PLAN:\n", 1)[1].split("    plan/REPLAN:\n", 1)[0]
+        aggregation = plan.split("Aggregation order (ascending prompt-order):\n", 1)[1]
+        self.assertEqual([
+            f"{index}. prompt-order={order} {path}" for index, (order, path)
+            in enumerate(zip((-10, -1, 0, 0, 0, 0, 20), expected), 1)
+        ], [line.strip() for line in aggregation.splitlines()])
+        self.assertIn(f"SHADOWED: {shadowed} (winner: {winner})", plan)
+        self.assertNotIn("BLOCKED:", plan)
+
+    def test_header_only_file_is_a_match_and_raw_header_bytes_count(self):
+        primary, package = self.root / "project", self.root / "package"
+        empty = self.write("project/plan/shared.prompt.txt", "<#\n# prompt-order: -1\n#>\n")
+        self.write("package/plan/shared.prompt.txt", "<#\n# invalid-header: 1\n")
+        self.write("package/plan/unique.prompt.txt", "FALLBACK")
+        def render(lookup, sources=None):
+            return supplemental_prompt(
+                step="plan", state="PLAN", variables=self.values("plan", "PLAN"),
+                roots=(primary, package), lookup=lookup, sources=sources,
+            )
+        sources = []
+        self.assertEqual("", render("first", sources))
+        self.assertEqual([str(empty)], [entry["path"] for entry in sources])
+        self.assertEqual("FALLBACK", render("cumulative"))
+        with patch("codegrinder.prompt_templates._MAX_FILE_BYTES", empty.stat().st_size - 1):
+            with self.assertRaisesRegex(PromptTemplateError, "PROMPT_TOO_LARGE"):
+                render("first")
+        with patch("codegrinder.prompt_templates._MAX_TOTAL_BYTES", empty.stat().st_size):
+            self.assertEqual("", render("first"))
+            with self.assertRaisesRegex(PromptTemplateError, "PROMPT_TOO_LARGE"):
+                render("cumulative")
+
+    def test_invalid_winning_header_blocks_even_when_lower_copy_is_valid(self):
+        primary, package = self.root / "project", self.root / "package"
+        self.write("project/plan/shared.prompt.txt", "<#\n# prompt-order: nope\n#>\nSECRET")
+        self.write("package/plan/shared.prompt.txt", "VALID")
+        for mode in ("first", "cumulative"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(PromptTemplateError, "PROMPT_HEADER_INVALID_ORDER"):
+                    supplemental_prompt(step="plan", state="PLAN", variables=self.values("plan", "PLAN"),
+                                        roots=(primary, package), lookup=mode)
+                output = "\n".join(describe_prompt_structure((primary, package), mode))
+                self.assertIn("PROMPT_HEADER_INVALID_ORDER", output)
+                self.assertIn("RESULT: lookup would stop", output)
+                self.assertNotIn("SECRET", output)
 
     def test_unknown_unavailable_and_malformed_variables_stop(self):
         for template in ("{{UNLISTED}}", "{{PATH_GENERATED_PLAN}}", "{{BROKEN", "{{ }}"):

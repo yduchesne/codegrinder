@@ -795,7 +795,7 @@ For each agent step/state, search these roots in order:
 | Lookup mode | Behavior |
 | --- | --- |
 | `first` (default) | Skip roots with no expected matching files; select all matching files in the first applicable directory, then stop. |
-| `cumulative` | Visit every root and concatenate applicable files with unique exact basenames in search order. The highest-priority matching file wins; identical normalized root paths are visited once. |
+| `cumulative` | Visit every root and select applicable files with unique exact basenames. The highest-priority matching file wins; identical normalized root paths are visited once. Sort selected files afterward by `prompt-order`. |
 
 The structure inside **each** root is identical:
 
@@ -820,7 +820,7 @@ The structure inside **each** root is identical:
         └── custom.prompt.txt
 ```
 
-Step and state names are lowercase on disk, retaining underscores. **Within a root**, an existing state-specific directory replaces the general step directory, even if empty. Otherwise, the general step directory is used. Only immediate files ending in `.prompt.txt` count as matches, and they are concatenated in lexicographic filename order. If the chosen directory has no matching filenames, lookup continues to the next root rather than returning to the general step directory of the same root. An empty matching regular file is still a match: it can intentionally suppress lower roots in `first` mode. If every root lacks a match, no supplemental instructions are appended. Invalid directories, symlinks at the selected root/step/state directory or file, unreadable files, malformed templates and size violations fail closed; they are not a reason to fall back. The 1 MiB per-template and 4 MiB aggregate supplemental limits apply in both modes.
+Step and state names are lowercase on disk, retaining underscores. **Within a root**, an existing state-specific directory replaces the general step directory, even if empty. Otherwise, the general step directory is used. Only immediate files ending in `.prompt.txt` count as matches, and they are enumerated in lexicographic filename order within a root. Aggregation order is determined after lookup. If the chosen directory has no matching filenames, lookup continues to the next root rather than returning to the general step directory of the same root. An empty matching regular file is still a match: it can intentionally suppress lower roots in `first` mode. If every root lacks a match, no supplemental instructions are appended. Invalid directories, symlinks at the selected root/step/state directory or file, unreadable files, malformed templates and size violations fail closed; they are not a reason to fall back. The 1 MiB per-template and 4 MiB aggregate supplemental limits apply in both modes and count complete selected files, including headers.
 
 **Identical filenames are never cumulative.** Within the applicable
 step/state lookup, the first matching file for an exact basename wins
@@ -846,9 +846,100 @@ replanning prompt always includes the complete, verified current feedback
 (review summary and plan_markdown, or structured check/recovery findings)
 and earlier feedback history, independently of supplemental template selection.
 
+### Optional template headers and aggregation order
+
+A `*.prompt.txt` template can begin with a header containing comments and
+Codegrinder processing instructions. The header is metadata, not part of the
+prompt delivered to an agent.
+
+```text
+<#
+# General planning instructions
+#
+## Note: This comment contains a colon.
+# prompt-order: -10
+#>
+
+Plan PR {{PR_ID}} and follow the authoring guide.
+```
+
+The optional header must start on the first line, after an optional UTF-8
+BOM. The opening delimiter `<#` and closing delimiter `#>` occupy their own
+lines; surrounding spaces or tabs are allowed. A headerless template is
+entirely body text; delimiter-like text later in the body is not interpreted
+as another header. Line endings are normalized during rendering.
+
+Within a header:
+
+- Blank lines, a single `#`, and single-hash comment lines without colons
+  are allowed. A line beginning with `##` is always a comment, including
+  when it contains a colon or instruction-like text.
+- A single-hash line containing a colon is a processing instruction:
+  `# key: value`. Keys use lowercase kebab-case; spaces or tabs around
+  the key/value and colon are allowed. A comment with a colon must use
+  `##`.
+- The only currently supported instruction is `prompt-order`. Its value
+  must be a decimal integer (ASCII digits, with an optional leading plus
+  or minus sign). Negative values are supported. It defaults to `0` if
+  absent, including in templates without a header.
+- Unknown or duplicate instructions, invalid integer values, other
+  malformed header lines and unterminated headers fail closed. No
+  variable substitution takes place in the header.
+
+Codegrinder first completes the existing step/state and root lookup,
+including the `first` or `cumulative` strategy and exact-basename
+overrides. Only selected templates are then read and their headers
+parsed. Shadowed headers are never parsed and cannot affect selection,
+ordering, or selected-file limits.
+
+The selected templates are **stably sorted in ascending numerical
+`prompt-order`**, regardless of their originating root. Equal values
+retain the existing lookup order (root precedence, then lexicographic
+filename order within each root). This preserves the order of existing
+headerless templates. The orchestrator-generated baseline remains
+first; `prompt-order` orders only supplemental templates, not the
+baseline or authoring guide.
+
+For example, under cumulative lookup:
+
+| Root | Selected template | prompt-order |
+| --- | --- | ---: |
+| Project | `general.prompt.txt` | 20 |
+| Project | `constraints.prompt.txt` | -10 |
+| Workflow state | `testing.prompt.txt` | 10 |
+| Package | `invariants.prompt.txt` | -20 |
+
+A packaged `general.prompt.txt` would be shadowed by the project copy,
+regardless of its order. The selected bodies are appended in this order:
+invariants (-20), constraints (-10), testing (10), general (20).
+
+The header and its delimiters are removed before body-only substitution
+and aggregation. An empty or header-only matching file still wins lookup
+and can suppress lower-priority copies; it contributes no prompt text.
+The attempt manifest fingerprints the complete original selected files,
+including headers, and records their source entries in aggregation
+order. The size limits include header bytes. Initialization copies
+templates byte-for-byte, including headers, without overwriting existing
+files. This syntax applies only to `*.prompt.txt`, not to
+`pr_planning_authoring_guide.md`.
+
 ### Inspect the structure and effective files
 
-Run `grind explain` from the same CWD and with the same `--conf` / `-r` / `-g` options as the intended run. It reports the lookup mode, all resolved roots, the supported step/state directory structure and matching filenames, plus the predicted effective files in order for every agent state. Missing roots/directories, shadowed candidates and invalid metadata are labeled; duplicate filenames show the winning path. It does not read template bodies or validate substitutions; successful predicted selection is not proof that rendering or execution will succeed. If no state path is available, the workflow-local root is shown as N/A. No directories or checkpoints are created.
+Run `grind explain` from the same CWD and with the same `--conf` / `-r` /
+`-g` options as the intended run. It reports the lookup mode, all resolved
+roots, the supported step/state directory structure and matching
+filenames, and the predicted lookup result for each agent state.
+Missing roots/directories, shadowed candidates and invalid metadata
+are labeled; duplicate filenames show the winning path.
+
+It also inspects the selected template headers and reports the final
+aggregation order, including each template's effective `prompt-order`
+and absolute path. Invalid selected headers and unreadable or invalid
+UTF-8 selected files are reported as blocked. It does not render bodies,
+expand variables, or display template contents. A successful prediction
+is not proof that body substitution or agent execution will succeed.
+If no state path is available, the workflow-local root is shown as N/A.
+No directories or checkpoints are created.
 
 ### Template variables
 
@@ -871,7 +962,7 @@ Read the authoring guide at {{PATH_AUTHORING_GUIDE}}.
 Return plan_markdown; Codegrinder will save it at {{PATH_GENERATED_PLAN}}.
 ```
 
-Existing code-generated prompts (including scope and safety requirements) are preserved, and the selected supplemental templates are appended. Unknown variables, malformed substitutions, invalid file types, oversized files, or unreadable templates **fail closed** before invoking the agent. Each invocation retains the exact assembled prompt and a manifest of the actual supplemental sources and digests. Changes to TOML remain subject to existing workflow configuration pinning; prior prompt artifacts are never overwritten.
+Existing code-generated prompts (including scope and safety requirements) are preserved, and the selected supplemental templates are appended. Unknown variables, malformed substitutions or headers, invalid file types, oversized files, or unreadable templates **fail closed** before invoking the agent. Each invocation retains the exact assembled prompt and a manifest of the actual supplemental sources and digests. Changes to TOML remain subject to existing workflow configuration pinning; prior prompt artifacts are never overwritten.
 
 ## Execution errors versus negative verification outcomes
 

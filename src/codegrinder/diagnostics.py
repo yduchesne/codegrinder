@@ -249,7 +249,7 @@ def explain(
         lines.append(f"  Authoring guide SHA-256: {guide_selection.sha256}")
     lines.extend([
         "",
-        "Supplemental prompt search (templates not loaded)",
+        "Supplemental prompt search (selected headers inspected; bodies not rendered)",
         f"  Lookup mode: {config.prompt_lookup}",
     ])
     lines.extend([

@@ -328,9 +328,32 @@ Before workflow admission, `authoring_guides.py` resolves the fixed-name `pr_pla
 
 Each agent invocation starts with the authoritative orchestrator-generated prompt. Before invoking its adapter, Codegrinder resolves optional plain-text templates from three roots: the invocation CWD's `.codegrinder/prompts/` (or `[prompts].directory`), the current workflow's `<state-dir>/prompts/`, and the installed package's `prompts/`. The configuration loader captures the primary path, independently of the location of `grind.toml`; the orchestrator does not resolve templates relative to an agent worktree.
 
-`[prompts].lookup = "first"` is the default. For each state it selects the first root with applicable `*.prompt.txt` files. `"cumulative"` selects applicable files from every root in search order, without visiting identical normalized roots twice. An exact basename is an override key within each step/state lookup: the first applicable copy wins, even if empty, and shadowed duplicates are not read, counted toward the size limit, or recorded as prompt sources. `grind init` seeds local copies with their original basenames so they override packaged copies. Within each root the existing lowercase state-specific directory replaces the general step directory even if empty (e.g. `plan/replan/` or `code/code_fixup/`); when it is absent, use files directly in `plan/`, `code/`, or `review/`. If the selected directory has no matching filenames, continue to the next root. An empty matching regular file counts as a match. Files within each directory are sorted lexicographically. Missing matches at all roots add no supplemental text.
+`[prompts].lookup = "first"` is the default. For each state it selects the first root with applicable `*.prompt.txt` files. `"cumulative"` selects applicable files from every root in search order, without visiting identical normalized roots twice. An exact basename is an override key within each step/state lookup: the first applicable copy wins, even if empty, and shadowed duplicates are not read, counted toward the size limit, or recorded as prompt sources. `grind init` seeds local copies with their original basenames so they override packaged copies. Within each root the existing lowercase state-specific directory replaces the general step directory even if empty (e.g. `plan/replan/` or `code/code_fixup/`); when it is absent, use files directly in `plan/`, `code/`, or `review/`. If the selected directory has no matching filenames, continue to the next root. An empty matching regular file counts as a match. Files within each directory are enumerated lexicographically. Missing matches at all roots add no supplemental text.
 
-Invalid paths and files, unknown substitutions, oversized content, and malformed or unreadable templates stop execution; they do not trigger fallback. Size limits apply across the whole selected supplemental payload (1 MiB per file, 4 MiB aggregate). Each actual source is included in the attempt-specific prompt manifest. The read-only `grind explain` command inventories the supported directory/file structure and predicts selected, shadowed, missing and blocked candidates for every step/state using the same directory and basename selection rules without opening template bodies. Duplicate files identify their winning path.
+Selection and aggregation are separate. Once the winning paths have been
+resolved, `prompt_templates.py` reads each selected file as a bounded
+snapshot and parses its optional first-line `<#` ... `#>` header.
+Processing instructions are validated separately from the body. The
+supported `prompt-order` directive is an integer defaulting to zero.
+Stable ascending numerical sorting across all selected files determines
+aggregation order; root precedence and per-directory lexicographic
+enumeration break ties. This order does not influence overrides or
+baseline placement. Headers are excluded from rendering, and only
+bodies undergo variable substitution. Empty/header-only winners retain
+their selection semantics.
+
+Invalid paths and files, unknown substitutions, oversized content, and
+malformed or unreadable templates stop execution; they do not trigger
+fallback. Size limits apply to complete selected files including headers
+(1 MiB per file, 4 MiB aggregate). Raw source fingerprints include the
+header, and the supplemental source entries in the attempt-specific
+manifest follow aggregation order. Shadowed headers are not parsed.
+The read-only `grind explain` command uses the same lookup and header
+ordering functions to report selected, shadowed, missing and blocked
+candidates and the final ordered paths for every step/state. It reads
+bounded selected snapshots to inspect headers, but does not render
+bodies, validate substitutions, or display their contents. Duplicate
+files identify their winning path.
 
 Supported substitutions include `{{STATE}}`, `{{STEP}}`, `{{PR_ID}}`, `{{PATH_ROADMAP}}`, and `{{PATH_AUTHORING_GUIDE}}`. Planning, replanning and review also support `{{PATH_GENERATED_PLAN}}`: the absolute destination for `plan.md`, `plan-fixup-N.md` or `review-plan-N.md`, respectively, under the workflow state artifacts. Review writes a proposed plan only for a validated CHANGES_REQUIRED verdict. Codex receives the destination **as information** and must return the plan through `plan_markdown`; the orchestrator validates and writes the file itself. The bundled `prompts/plan/general.prompt.txt` specifies initial planning conventions; `prompts/plan/replan/general.prompt.txt` supplies corrective planning instructions for REPLAN. Both retain the low-reasoning-agent design constraints and benchmarking assumption. `prompts/review/general.prompt.txt` specifies review and proposed corrective plan instructions.
 
@@ -747,7 +770,7 @@ the subprocess is launched. A manifest records PR ID, attempt ID,
 stage, phase, selected adapter identity, worktree baseline, prompt
 encoding and provenance sources (absolute path, role, digest, byte
 count). Sources include the frozen roadmap/guide, applicable schema
-and supplemental templates, active plan, applicable current and prior
+and supplemental templates (complete original bytes, including headers, in aggregation order), active plan, applicable current and prior
 feedback, coding report and available check logs. A source digest
 describes its snapshot at prompt assembly: mutable check logs may
 subsequently be replaced, but the exact prompt including excerpts

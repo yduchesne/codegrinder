@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
@@ -28,12 +29,65 @@ VARIABLES = frozenset({
     "PATH_GENERATED_PLAN",
 })
 _VARIABLE = re.compile(r"\{\{([^{}]*)\}\}")
+_HEADER_KEY = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
+_HEADER_INTEGER = re.compile(r"[+-]?[0-9]+")
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_TOTAL_BYTES = 4 * 1024 * 1024
 
 
 class PromptTemplateError(ValueError):
     """Reject unsafe or unrenderable supplemental prompts before agent execution."""
+
+
+def parse_prompt_header(source: str, *, path: Path) -> tuple[int, str]:
+    """Return (prompt-order, body); never interpret header text as a prompt.
+
+    The optional header starts on the first line after an optional UTF-8 BOM.
+    A single hash introduces a comment or key/value instruction, while two
+    hashes always introduce a comment. Errors identify the file and line,
+    never echo the header value or comment text.
+    """
+    source = source.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = source.split("\n")
+    if lines[0].strip(" \t") != "<#":
+        return 0, source
+
+    order = 0
+    seen: set[str] = set()
+    for index, raw in enumerate(lines[1:], 2):
+        line = raw.strip(" \t")
+        if line == "#>":
+            return order, "\n".join(lines[index:])
+        if not line or line.startswith("##"):
+            continue
+        if not line.startswith("#"):
+            raise PromptTemplateError(f"PROMPT_HEADER_MALFORMED: {path}: line {index}")
+        comment = line[1:].strip(" \t")
+        if ":" not in comment:
+            continue
+        key, value = (part.strip(" \t") for part in comment.split(":", 1))
+        if _HEADER_KEY.fullmatch(key) is None:
+            raise PromptTemplateError(f"PROMPT_HEADER_MALFORMED: {path}: line {index}")
+        if key != "prompt-order":
+            raise PromptTemplateError(f"PROMPT_HEADER_UNKNOWN_INSTRUCTION: {path}: line {index}: {key}")
+        if key in seen:
+            raise PromptTemplateError(f"PROMPT_HEADER_DUPLICATE_INSTRUCTION: {path}: line {index}: {key}")
+        seen.add(key)
+        if _HEADER_INTEGER.fullmatch(value) is None:
+            raise PromptTemplateError(f"PROMPT_HEADER_INVALID_ORDER: {path}: line {index}")
+        try:
+            order = int(value)
+        except ValueError as exc:
+            raise PromptTemplateError(f"PROMPT_HEADER_INVALID_ORDER: {path}: line {index}") from exc
+    raise PromptTemplateError(f"PROMPT_HEADER_UNTERMINATED: {path}: line 1")
+
+
+@dataclass(frozen=True)
+class _Template:
+    path: Path
+    data: bytes
+    order: int
+    body: str
 
 
 def prompt_search_roots(primary: Path, state_dir: Path | None) -> tuple[Path, ...]:
@@ -107,8 +161,88 @@ def _display_path(path: Path) -> str:
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in str(path))
 
 
+def _lookup_templates(
+    roots: tuple[Path, ...], step: str, state: str, lookup: str,
+    *, report: list[str] | None = None,
+) -> list[Path]:
+    """Resolve the winners before reading any template content.
+
+    Diagnostics also inventory unreachable roots without opening their files.
+    The same selection, type checks and size admission govern execution.
+    """
+    paths: list[Path] = []
+    winners: dict[str, Path] = {}
+    matched = False
+    error: PromptTemplateError | None = None
+    total_bytes = 0
+    for root in _normalized_roots(roots):
+        try:
+            files = _selected_files(root, step, state)
+            duplicates: list[tuple[Path, Path]] = []
+            if error is not None:
+                status = "NOT REACHED (earlier lookup error)"
+            elif matched and lookup == "first":
+                status = "SHADOWED (earlier root matched)" if files else "NO MATCH"
+            elif not files:
+                status = "NO MATCH"
+            else:
+                files, duplicates = _partition_files(files, winners)
+                total_bytes += sum(_checked_size(file) for file in files)
+                if total_bytes > _MAX_TOTAL_BYTES:
+                    raise PromptTemplateError("PROMPT_TOO_LARGE: aggregate supplemental templates")
+                paths.extend(files)
+                status = "SELECTED" if files else "SHADOWED (duplicate filenames)"
+                matched = True
+            if report is not None:
+                report.append(f"      {status}: {_display_path(root)}")
+                report.extend(f"        {_display_path(file)}" for file in files)
+                report.extend(
+                    f"        SHADOWED: {_display_path(file)} (winner: {_display_path(winner)})"
+                    for file, winner in duplicates
+                )
+            elif matched and lookup == "first":
+                break
+        except (OSError, PromptTemplateError) as exc:
+            failure = exc if isinstance(exc, PromptTemplateError) else PromptTemplateError(
+                f"PROMPT_UNREADABLE: {root}"
+            )
+            if report is None:
+                if isinstance(exc, PromptTemplateError):
+                    raise
+                raise failure from exc
+            if error is not None or (matched and lookup == "first"):
+                status = "NOT REACHED"
+            else:
+                status = "BLOCKED"
+                error = failure
+            report.append(f"      {status}: {_display_path(root)}: {str(failure)!r}")
+    if error is not None:
+        raise error
+    return paths
+
+
+def _ordered_templates(paths: list[Path]) -> list[_Template]:
+    """Read each selected file once, account for raw bytes and stable-sort."""
+    templates: list[_Template] = []
+    total_bytes = 0
+    for file in paths:
+        try:
+            data = read_snapshot(file, limit=_MAX_FILE_BYTES)
+            total_bytes += len(data)
+            if total_bytes > _MAX_TOTAL_BYTES:
+                raise PromptTemplateError("PROMPT_TOO_LARGE: aggregate supplemental templates")
+            order, body = parse_prompt_header(data.decode("utf-8"), path=file)
+            templates.append(_Template(file, data, order, body))
+        except (OSError, UnicodeError, PromptArtifactError) as exc:
+            raise PromptTemplateError(f"PROMPT_UNREADABLE: {file}") from exc
+    # Stable sort preserves root precedence and per-directory filename order
+    # for equal prompt-order values, including all headerless templates.
+    templates.sort(key=lambda template: template.order)
+    return templates
+
+
 def describe_prompt_structure(roots: tuple[Path, ...], lookup: str) -> list[str]:
-    """Inventory supported directories and predict selection without reading bodies."""
+    """Inventory supported paths and inspect selected headers, never render bodies."""
     candidates = _normalized_roots(roots)
     lines = ["  Prompt file structure (supported directories; filenames only)"]
     for root in candidates:
@@ -147,48 +281,26 @@ def describe_prompt_structure(roots: tuple[Path, ...], lookup: str) -> list[str]
             except (OSError, PromptTemplateError) as exc:
                 lines.append(f"      {step}/ INVALID: {str(exc)!r}")
 
-    lines.append("  Effective lookup by step/state (predicted; bodies not validated)")
+    lines.append("  Effective lookup by step/state (predicted; selected headers inspected, bodies not rendered)")
     for state, step in STATE_STEPS.items():
         lines.append(f"    {step}/{state}:")
-        matched = False
-        blocked = False
-        total_bytes = 0
-        winners: dict[str, Path] = {}
-        for root in candidates:
-            try:
-                files = _selected_files(root, step, state)
-                duplicates: list[tuple[Path, Path]] = []
-                if blocked:
-                    status = "NOT REACHED (earlier lookup error)"
-                elif matched and lookup == "first":
-                    status = "SHADOWED (earlier root matched)" if files else "NO MATCH"
-                elif not files:
-                    status = "NO MATCH"
-                else:
-                    # Selection and rendering use the same basename rule.
-                    # Shadowed files consume no bytes and are never opened.
-                    files, duplicates = _partition_files(files, winners)
-                    total_bytes += sum(_checked_size(file) for file in files)
-                    if total_bytes > _MAX_TOTAL_BYTES:
-                        raise PromptTemplateError("PROMPT_TOO_LARGE: aggregate supplemental templates")
-                    status = "SELECTED" if files else "SHADOWED (duplicate filenames)"
-                    matched = True
-                lines.append(f"      {status}: {_display_path(root)}")
-                for file in files:
-                    lines.append(f"        {_display_path(file)}")
-                for file, winner in duplicates:
-                    lines.append(f"        SHADOWED: {_display_path(file)} (winner: {_display_path(winner)})")
-            except (OSError, PromptTemplateError) as exc:
-                if blocked or (matched and lookup == "first"):
-                    status = "NOT REACHED"
-                else:
-                    status = "BLOCKED"
-                    blocked = True
-                lines.append(f"      {status}: {_display_path(root)}: {str(exc)!r}")
-        if blocked:
+        try:
+            selected = _lookup_templates(candidates, step, state, lookup, report=lines)
+        except PromptTemplateError:
             lines.append("      RESULT: lookup would stop")
-        elif not matched:
+            continue
+        if not selected:
             lines.append("      RESULT: no supplemental templates")
+            continue
+        try:
+            ordered = _ordered_templates(selected)
+        except PromptTemplateError as exc:
+            lines.append(f"      BLOCKED: {str(exc)!r}")
+            lines.append("      RESULT: lookup would stop")
+            continue
+        lines.append("      Aggregation order (ascending prompt-order):")
+        for index, template in enumerate(ordered, 1):
+            lines.append(f"        {index}. prompt-order={template.order} {_display_path(template.path)}")
     return lines
 
 
@@ -197,7 +309,7 @@ def supplemental_prompt(
     root: Path | None = None, sources: list[dict] | None = None,
     roots: tuple[Path, ...] | None = None, lookup: str = "first",
 ) -> str:
-    """Render applicable directories in search order.
+    """Select applicable files, then render in stable ascending prompt-order.
 
     Within each root an existing state directory replaces the step directory,
     even if empty. If the selected directory contains no expected filenames,
@@ -205,7 +317,7 @@ def supplemental_prompt(
     In first mode, stop at the first directory containing matching files;
     cumulative mode visits all roots, applying each exact basename once
     (highest-priority matching file wins, even if empty). The aggregate
-    byte limit applies only to the selected supplemental payload.
+    byte limit includes headers and applies only to selected files.
     The single-root parameter is retained for direct callers and tests.
     """
     if STATE_STEPS.get(state) != step:
@@ -222,41 +334,26 @@ def supplemental_prompt(
     if not isinstance(lookup, str) or lookup not in PROMPT_LOOKUP_MODES:
         raise PromptTemplateError("PROMPT_LOOKUP_INVALID")
     candidates = roots if roots is not None else (root if root is not None else PROMPT_ROOT,)
-    candidates = _normalized_roots(candidates)
+    selected = _lookup_templates(candidates, step, state, lookup)
+    ordered = _ordered_templates(selected)
     texts: list[str] = []
-    total_bytes = 0
-    winners: dict[str, Path] = {}
-    for candidate in candidates:
-        try:
-            paths = _selected_files(candidate, step, state)
-            if not paths:
-                continue
-            selected, _ = _partition_files(paths, winners)
-            for file in selected:
-                _checked_size(file)
-                data = read_snapshot(file, limit=_MAX_FILE_BYTES)
-                total_bytes += len(data)
-                if total_bytes > _MAX_TOTAL_BYTES:
-                    raise PromptTemplateError(f"PROMPT_TOO_LARGE: {file}")
-                source = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-                if sources is not None:
-                    sources.append(source_entry("supplemental_template", file, data))
+    for template in ordered:
+        file = template.path
 
-                def expand(match: re.Match[str]) -> str:
-                    name = match.group(1)
-                    if name not in VARIABLES or name not in variables:
-                        raise PromptTemplateError(f"PROMPT_UNKNOWN_VARIABLE: {name} in {file}")
-                    return variables[name]
+        def expand(match: re.Match[str]) -> str:
+            name = match.group(1)
+            if name not in VARIABLES or name not in variables:
+                raise PromptTemplateError(f"PROMPT_UNKNOWN_VARIABLE: {name} in {file}")
+            return variables[name]
 
-                expanded = _VARIABLE.sub(expand, source)
-                if "{{" in expanded or "}}" in expanded:
-                    raise PromptTemplateError(f"PROMPT_MALFORMED_VARIABLE: {file}")
-                if expanded.strip():
-                    texts.append(expanded.strip())
-            if lookup == "first":
-                break
-        except (OSError, UnicodeError, PromptArtifactError) as exc:
-            raise PromptTemplateError(f"PROMPT_UNREADABLE: {candidate}") from exc
+        expanded = _VARIABLE.sub(expand, template.body)
+        if "{{" in expanded or "}}" in expanded:
+            raise PromptTemplateError(f"PROMPT_MALFORMED_VARIABLE: {file}")
+        if expanded.strip():
+            texts.append(expanded.strip())
+    if sources is not None:
+        sources.extend(source_entry("supplemental_template", template.path, template.data)
+                       for template in ordered)
     return "\n\n".join(texts)
 
 

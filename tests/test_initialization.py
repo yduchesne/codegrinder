@@ -109,7 +109,7 @@ class TestInitialization(unittest.TestCase):
         for rel, data in (
             ("pr_planning_authoring_guide.md", b"# New packaged guide\n"),
             ("plan/general.prompt.txt", b"new package version"),
-            ("plan/replan/special.prompt.txt", b"non-ASCII: \xc3\xa9\r\n"),
+            ("plan/replan/special.prompt.txt", b"<#\r\n# prompt-order: -2\r\n#>\r\nnon-ASCII: \xc3\xa9\r\n"),
             ("code/code_fixup/empty.prompt.txt", b""),
             ("review/review/review.prompt.txt", b"review"),
             ("plan/unrelated.txt", b"not a template"),

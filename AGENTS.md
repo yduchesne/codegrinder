@@ -60,6 +60,18 @@ definition pin must match the exact prior raw bytes before migration.
 Never change state hashes or invent prior execution evidence to make a
 modified definition resume.
 
+## Supplemental prompt header and ordering requirements
+
+Resolve root, step/state and exact-basename precedence before parsing
+selected template headers. Keep shadowed content unread. Sort the
+selected templates stably by ascending integer `prompt-order` (default
+zero), preserving existing lookup order for ties. Header comments and
+processing instructions never enter the rendered body or undergo
+variable substitution. Reject malformed selected headers without
+fallback; count complete selected bytes and preserve their digests in
+aggregation order. Runtime and read-only explain must share lookup and
+ordering semantics. See [the header contract](docs/CONFIGURATION.md#optional-template-headers-and-aggregation-order).
+
 ## Per-attempt adapter routing requirements
 
 Agent selection is defined only by a **one-based**, per-PR-Cycle

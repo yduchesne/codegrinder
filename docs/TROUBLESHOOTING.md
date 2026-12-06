@@ -261,13 +261,24 @@ applicable templates with distinct filenames across roots, not to combine
 state and step-wide files within a root. A copied template from `grind init`
 shadows lower-priority copies of the same name.
 
-`BLOCKED` indicates invalid directory/file metadata in the effective
-lookup; correct it instead of attempting to bypass it. `grind explain`
-does not open template bodies or expand variables, so a predicted
-`SELECTED` file may still fail on encoding, unknown variables or
-other rendering errors. Inspect the attempt manifest for the actual
-sources used by a historical invocation. See
-[Configuration](CONFIGURATION.md#supplemental-prompt-templates).
+Check the **Aggregation order** subsection for the final numerical
+`prompt-order` of each selected file. Ordering is applied after lookup;
+it cannot make a shadowed file win. Equal orders preserve lookup order.
+Header comments and directives are never included in the agent prompt.
+For `PROMPT_HEADER_*` errors, correct the identified selected file and
+line. Check delimiter placement, duplicate or unknown instructions, and
+the integer syntax; comments containing colons must begin with `##`.
+Do not work around a malformed selected header by relying on a
+lower-priority duplicate.
+
+`BLOCKED` indicates invalid selected path/file metadata, unreadable
+selected content, or an invalid selected header. `grind explain`
+inspects selected headers but does not render bodies or expand
+variables, so a predicted successful selection may still fail on
+unknown variables or other body-rendering errors. Inspect the attempt
+manifest for the actual ordered sources and full-file fingerprints used
+by a historical invocation. See
+[Configuration](CONFIGURATION.md#optional-template-headers-and-aggregation-order).
 
 ## Prompt and handoff integrity failures
 
