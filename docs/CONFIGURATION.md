@@ -25,8 +25,9 @@ See [Installation](INSTALLATION.md#external-cli-installation-and-authentication)
 for Codex, Pi and GitHub authentication, and
 [Troubleshooting](TROUBLESHOOTING.md) for errors.
 
-`grind explain` reads configuration and saved state but **does not** invoke
+`grind explain` defaults to a compact workflow overview but **does not** invoke
 agents, contact GitHub, change the worktree, or write logs/checkpoints.
+See [Diagnostics](DIAGNOSTICS.md) for category selection and detail options.
 `grind run` requires a valid roadmap configured in TOML or supplied as a
 CLI flag. The authoring guide is discovered automatically unless an explicit
 path is selected. Execution initiates real agent and GitHub actions.
@@ -388,7 +389,7 @@ configuration mid-Workflow violates the pinned configuration
 contract and requires reconciliation; do not modify `state.json`
 to bypass this protection.
 
-`grind explain` lists configured routing thresholds with their
+`grind explain -c config -d` lists configured routing thresholds with their
 adapter/model selections. It is read-only and offline: displaying
 a rule does **not** verify that the corresponding model is
 authenticated or currently available.
@@ -639,7 +640,9 @@ The CLI offers **path overrides**, not CLI switches for models, provider, reason
 | `grind run` | Execute or resume the roadmap | Uses TOML paths or requires both path flags |
 | `grind run --pr BM-15` | Select exactly one PR | Respects dependencies; refuses conflicting unfinished state |
 | `grind run --pr BM-15 -f` | Start isolated fresh planning for selected PR | Audited supersession only if all force safety checks pass |
-| `grind explain` | Inspect resolved settings and saved workflow state (offline/read-only) | Optional paths display as N/A |
+| `grind explain` | Compact overview of effective inputs and saved workflow progress | Offline/read-only |
+| `grind explain -c CATEGORY [-d]` | Select config, roadmap, prompts or state | Repeat category to select several; details expand selected views |
+| `grind explain -a [-d]` | Overview plus every diagnostic category | Mutually exclusive with category selection; see [Diagnostics](DIAGNOSTICS.md) |
 | `grind --conf PATH run` | Select another TOML file | Overrides default `./grind.toml` discovery; explicit file must exist |
 | `grind run --conf PATH` | Equivalent placement after the command | Same effect; specify `--conf` only once |
 | `grind --conf PATH explain` / `grind explain --conf PATH` | Inspect settings from a selected file | Same file-selection behavior |
@@ -691,7 +694,7 @@ paths. The selected invocation stops once **that PR** has merged; it does
 not continue to later PRs.
 
 A saved `STOPPED` PR superseded by another selection remains visible in
-the workflow state. Run `grind explain` to see the last saved override,
+the workflow state. Run `grind explain -c state -d` to see the last saved override,
 branch and superseded PR IDs. Explain is offline/read-only and cannot
 authorize a force override. See [Architecture: PR selection](ARCHITECTURE.md#explicit-pr-selection-and-controlled-forced-planning)
 and [Troubleshooting](TROUBLESHOOTING.md) for the safety matrix.
@@ -769,7 +772,7 @@ private immutable combined file under `<state-dir>/guide-inputs/`, named
 by its SHA-256 digest, and uses its absolute path. The effective guide hash
 and the actual source fingerprints are recorded; changing the effective
 guide during a saved workflow requires explicit reconciliation.
-`grind explain` shows the lookup mode, ordered selected paths, effective
+`grind explain -c prompts -d` shows the lookup mode, ordered selected paths, effective
 guide path and digest without creating that file or changing state.
 
 ## Supplemental prompt templates
@@ -925,10 +928,11 @@ files. This syntax applies only to `*.prompt.txt`, not to
 
 ### Inspect the structure and effective files
 
-Run `grind explain` from the same CWD and with the same `--conf` / `-r` /
-`-g` options as the intended run. It reports the lookup mode, all resolved
-roots, the supported step/state directory structure and matching
-filenames, and the predicted lookup result for each agent state.
+Run `grind explain -c prompts -d` from the same CWD and with the same
+`--conf` / `-r` / `-g` options as the intended run. The normal prompts
+category reports the effective paths and ordered selected templates;
+`-d` additionally reports the supported directory inventory, lookup trace,
+source sizes and SHA-256 digests for each agent state.
 Missing roots/directories, shadowed candidates and invalid metadata
 are labeled; duplicate filenames show the winning path.
 
@@ -1060,7 +1064,7 @@ changes remain subject to the existing TOML pinning rules.
 
 Prompt persistence requires no TOML setting. Journaled agent steps
 write exact prompts and manifests into `<state-dir>/inputs/<PR-ID>/`
-(or the forced-selection artifact label). `grind explain` displays
+(or the forced-selection artifact label). `grind explain -c state -d` displays
 saved paths, size in bytes and SHA-256 digest. `[logging].directory`
 does not relocate these artifacts. Both Pi and Codex use stdin for
 prompt content. The local limit on prompts and immutable handoff

@@ -12,7 +12,7 @@ from .engine import DefaultOrchestrator, StopWorkflow, single_runner
 from .interfaces import Orchestrator, WorkflowContext
 from .config import load_config, ConfigurationError
 from .roadmap import RoadmapFormatError
-from .diagnostics import explain
+from .diagnostics import CATEGORY_DESCRIPTIONS, explain
 from .initialization import initialize_project
 from .authentication import AuthenticationMonitor, format_report, targets_for
 
@@ -49,7 +49,19 @@ def parser() -> argparse.ArgumentParser:
     detail = commands.add_parser(
         "explain", help="Show read-only configuration and saved workflow status",
         description="Report configuration and saved PR progress without executing agents or contacting GitHub.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=("Available categories:\n" + "\n".join(
+            f"  {name:<8} {description}" for name, description in CATEGORY_DESCRIPTIONS.items()
+        ) + "\n\nWithout category options, display a concise workflow overview.\n"
+             "Use --details to expand the selected information."),
     )
+    selection = detail.add_mutually_exclusive_group()
+    selection.add_argument("-c", "--category", action="append", choices=tuple(CATEGORY_DESCRIPTIONS),
+                           metavar="CATEGORY", help="Select a diagnostic category (repeatable)")
+    selection.add_argument("-a", "--all", action="store_true",
+                           help="Display the overview and all diagnostic categories")
+    detail.add_argument("-d", "--details", action="store_true",
+                        help="Display additional information for the selected overview/categories")
     detail.add_argument("--conf", dest="explain_conf", type=Path, metavar="PATH",
                         help="Optional TOML configuration (also accepted before explain)")
     detail.add_argument("-g", "--guide", type=Path, metavar="PATH",
@@ -116,7 +128,8 @@ def main(argv: list[str] | None = None) -> int:
             except StopWorkflow:
                 repo = None
             location = state_directory(repo, roadmap) if repo is not None and roadmap is not None else None
-            print(explain(configuration, repo=repo, state_dir=location, roadmap=roadmap, guide=guide),
+            print(explain(configuration, repo=repo, state_dir=location, roadmap=roadmap, guide=guide,
+                          categories=args.category, all_categories=args.all, details=args.details),
                   end="")
             return 0
         os.umask(0o077)  # execution only; explain must not change process-wide umask

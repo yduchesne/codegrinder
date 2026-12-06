@@ -149,7 +149,7 @@ To run a workflow you must select a versioned roadmap in `./grind.toml` or with 
 grind run --roadmap docs/ROADMAP.v2.md
 ```
 
-The file names above are examples: **they must actually exist in the target checkout** and the roadmap must match the [roadmap authoring convention](ROADMAP.md). Execution also requires configured, authenticated Codex, Pi, and `gh`. Start with `grind explain` to inspect the resolved configuration and state path without contacting GitHub or invoking agents. See [Configuration](CONFIGURATION.md) and [Architecture](ARCHITECTURE.md) for details.
+The file names above are examples: **they must actually exist in the target checkout** and the roadmap must match the [roadmap authoring convention](ROADMAP.md). Execution also requires configured, authenticated Codex, Pi, and `gh`. Start with `grind explain` to inspect the resolved configuration and state path without contacting GitHub or invoking agents. See [Diagnostics](DIAGNOSTICS.md), [Configuration](CONFIGURATION.md) and [Architecture](ARCHITECTURE.md) for details.
 
 ## Upgrade, switch revisions, and uninstall
 

@@ -404,9 +404,9 @@ for the persistence and recovery contract.
 
 Status edits take effect on the next invocation. They are not a live
 pause or cancellation mechanism for an already running worker.
-`grind explain` is read-only: it shows the declared statuses, saved
-execution stages, effective offline statuses, parsing errors and
-fingerprint consistency. It does not query GitHub or certify that
+`grind explain -c roadmap -d` is read-only: it shows declared statuses,
+saved execution stages, effective offline statuses, parsing errors and
+fingerprint consistency. See [Diagnostics](DIAGNOSTICS.md) for other views. It does not query GitHub or certify that
 a merge has occurred.
 
 When planning the next product version, keep the completed roadmap

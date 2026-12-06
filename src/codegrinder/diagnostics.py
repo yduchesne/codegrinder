@@ -1,28 +1,42 @@
-"""Read-only configuration, environment and durable roadmap diagnostics.
+"""Read-only, selectively collected configuration and workflow diagnostics.
 
-Never instantiates agent adapters, invokes GitHub, starts workflow workers,
-creates directories, or alters the persisted orchestration state.
+The overview and category renderers share one lazy local snapshot. No agents,
+GitHub queries, workflow locks, checkpoints or artifact writes are performed.
 """
 from __future__ import annotations
 
 import hashlib
-import json
 import platform
 import shutil
+from collections import Counter
+from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
+from typing import Sequence
 
 from .config import GrindConfig
 from .authentication import AuthReport, format_report
-from .engine import StopWorkflow, validate_roadmap
+from .engine import STAGES, StopWorkflow, validate_roadmap
 from .roadmap import RoadmapFormatError, parse_roadmap, roadmap_definition_sha256, roadmap_input_status
 from .selection import PRSelectionError, SequentialPRSelector, is_completed, roadmap_hold_reason
 from .recovery import process_status
 from .step_results import StepResult
-from .prompt_artifacts import valid_fingerprint
-from .prompt_templates import describe_prompt_structure, prompt_search_roots
+from .prompt_artifacts import PromptArtifactError, read_snapshot, valid_fingerprint
+from .prompt_templates import (
+    PromptSelectionInfo, describe_prompt_inventory, describe_prompt_selections,
+    inspect_prompt_selections, prompt_search_roots,
+)
 from .authoring_guides import AuthoringGuideError, GuideSelection, resolve_authoring_guide
+from .diagnostic_state import _error_code, _read_state, describe_state_inventory, safe_text
 
-MAX_STATE_BYTES = 16 * 1024 * 1024
+CATEGORY_DESCRIPTIONS = {
+    "config": "Configuration, agents, models and operational settings.",
+    "roadmap": "Planned PRs, dependencies, statuses and selection.",
+    "prompts": "Prompt layout, resolution and aggregation order.",
+    "state": "Local state directory, checkpoints and execution artifacts.",
+}
+MAX_ROADMAP_BYTES = 16 * 1024 * 1024
+MAX_PR_ROWS = 1000
 
 
 def _path_label(path: Path | None) -> str:
@@ -31,43 +45,85 @@ def _path_label(path: Path | None) -> str:
     try:
         exists = path.is_file()
     except OSError:
-        return f"{path} (UNREADABLE)"
-    return f"{path} ({'present' if exists else 'MISSING'})"
+        return f"{safe_text(path)} (UNREADABLE)"
+    return f"{safe_text(path)} ({'present' if exists else 'MISSING'})"
 
 
-def _file_sha256(path: Path | None) -> str | None:
-    if path is None or not path.is_file():
-        return None
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+@dataclass(frozen=True)
+class RoadmapSnapshot:
+    config: dict | None
+    status: str
+    raw_sha256: str | None = None
+    definition_sha256: str | None = None
 
 
-def _read_state(directory: Path | None) -> tuple[dict | None, str]:
-    if directory is None:
-        return None, "N/A (no repository or roadmap)"
-    filename = directory / "state.json"
+def _read_roadmap(path: Path | None) -> RoadmapSnapshot:
+    if path is None:
+        return RoadmapSnapshot(None, "N/A (roadmap not configured)")
     try:
-        if not filename.exists():
-            return None, "NOT_STARTED"
-        size = filename.stat().st_size
-        if size > MAX_STATE_BYTES:
-            return None, "INVALID (state exceeds size limit)"
-        if size == 0:
-            return None, "INVALID (empty state)"
-        state = json.loads(filename.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        return None, "INVALID (state unreadable)"
-    if not isinstance(state, dict) or not isinstance(state.get("prs"), dict):
-        return None, "INVALID (state structure)"
-    if any(not isinstance(k, str) or not isinstance(v, dict)
-           for k, v in state["prs"].items()):
-        return None, "INVALID (PR entries)"
-    return state, "PRESENT"
+        if not path.is_file():
+            return RoadmapSnapshot(None, "MISSING")
+        raw = read_snapshot(path, limit=MAX_ROADMAP_BYTES)
+        parsed = parse_roadmap(raw.decode("utf-8"))
+        validate_roadmap(parsed)
+        return RoadmapSnapshot(parsed, "VALID", hashlib.sha256(raw).hexdigest(),
+                               roadmap_definition_sha256(parsed))
+    except (OSError, UnicodeError, RoadmapFormatError, StopWorkflow, PromptArtifactError, RecursionError) as exc:
+        return RoadmapSnapshot(None, f"INVALID ({safe_text(str(exc))!r})")
 
 
-def _last_checkpoint(prs: list[dict], entries: dict) -> tuple[str, str, str, str]:
-    order = {pr["id"]: n for n, pr in enumerate(prs)}
-    known = [(pid, entry) for pid, entry in entries.items()
-             if pid in order and isinstance(entry, dict)]
+@dataclass
+class DiagnosticSnapshot:
+    config: GrindConfig
+    repo: Path | None
+    state_dir: Path | None
+    roadmap: Path | None
+    guide: Path | None
+    trace_prompts: bool
+
+    @cached_property
+    def state(self) -> tuple[dict | None, str]:
+        return _read_state(self.state_dir)
+
+    @cached_property
+    def entries(self) -> dict:
+        return self.state[0]["prs"] if self.state[0] is not None else {}
+
+    @cached_property
+    def roadmap_input(self) -> RoadmapSnapshot:
+        return _read_roadmap(self.roadmap)
+
+    @cached_property
+    def roots(self) -> tuple[Path, ...]:
+        return prompt_search_roots(self.config.prompt_directory, self.state_dir)
+
+    @cached_property
+    def selected_guide(self) -> tuple[GuideSelection | None, str | None]:
+        try:
+            return resolve_authoring_guide(
+                self.guide, roots=self.roots, lookup=self.config.prompt_lookup,
+            ), None
+        except (AuthoringGuideError, OSError, RuntimeError) as exc:
+            return None, safe_text(str(exc))
+
+    @cached_property
+    def prompt_selections(self) -> tuple[PromptSelectionInfo, ...]:
+        return inspect_prompt_selections(self.roots, self.config.prompt_lookup, trace=self.trace_prompts)
+
+    @cached_property
+    def executable_paths(self) -> dict[str, str | None]:
+        return {name: shutil.which(name) for name in ("git", "gh", "codex", "pi")}
+
+    @cached_property
+    def checkpoint(self) -> tuple[str, str, str, str]:
+        return _last_checkpoint(self.entries)
+
+
+def _last_checkpoint(entries: dict) -> tuple[str, str, str, str]:
+    # The state category is independent of the current roadmap. Use saved
+    # activity timestamps, with exact identifier ordering to break ties.
+    order = {pid: n for n, pid in enumerate(sorted(entries))}
+    known = [(pid, entry) for pid, entry in entries.items() if isinstance(entry, dict)]
     if not known:
         return "N/A", "N/A", "N/A", "N/A"
 
@@ -106,7 +162,9 @@ def _last_checkpoint(prs: list[dict], entries: dict) -> tuple[str, str, str, str
             else "UNVERIFIED (no saved merge evidence)"
         )
     elif stage == "BLOCKED":
-        outcome = "BLOCKED / ATTEMPT_BUDGET_EXHAUSTED"
+        outcome = ("BLOCKED / ATTEMPT_BUDGET_EXHAUSTED"
+                   if _error_code(entry.get("blocked_reason")) == "MAX_ATTEMPTS_REACHED"
+                   else "BLOCKED")
     elif stage == "STOPPED":
         recorded = entry.get("last_step_result")
         if isinstance(recorded, dict) and recorded.get("execution_status") == "SUCCEEDED":
@@ -153,6 +211,17 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
     for pr in prs:
         pid = pr["id"]
         entry = entries.get(pid, {})
+        stage = entry.get("stage")
+        if pid in entries and (not isinstance(stage, str) or
+                               (stage not in STAGES and not is_completed(stage))):
+            return f"N/A (invalid saved stage for {pid})"
+        record = entry.get("execution")
+        if record is not None and (not isinstance(record, dict)
+                                   or record.get("status") not in
+                                   ("RUNNING", "SUCCEEDED", "FAILED", "INTERRUPTED", "RECOVERED", "SUPERSEDED")):
+            return f"N/A (invalid saved execution for {pid})"
+        if isinstance(record, dict) and record.get("status") == "FAILED" and stage == record.get("stage"):
+            return f"{pid} (RECOVERY_BLOCKED; failed attempt requires reconciliation)"
         if pr.get("status") == "DONE" and not is_completed(entry.get("stage")):
             return f"N/A (roadmap completion for {pid} needs GitHub reconciliation)"
         if is_completed(entry.get("stage")) and not (
@@ -182,320 +251,460 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
     }:
         return f"{pid} (LEGACY_CHECKPOINT_UNSAFE; manual reconciliation required)"
     if entries.get(pid, {}).get("stage") == "BLOCKED":
-        return f"{pid} (BLOCKED; attempt budget exhausted)"
+        reason = ("attempt budget exhausted"
+                  if _error_code(entries[pid].get("blocked_reason")) == "MAX_ATTEMPTS_REACHED"
+                  else "manual reconciliation required")
+        return f"{pid} (BLOCKED; {reason})"
     if entries.get(pid, {}).get("stage") == "STOPPED":
         return f"{pid} (STOPPED; manual reconciliation required)"
     return f"{pid} (offline candidate; GitHub not queried)"
 
 
-def explain(
-    config: GrindConfig, *, repo: Path | None, state_dir: Path | None,
-    roadmap: Path | None = None, guide: Path | None = None,
-) -> str:
-    """Explain configuration and saved progress without changing the environment."""
-    roadmap = config.roadmap_path if roadmap is None else roadmap
-    guide = config.guide_path if guide is None else guide
-    roots = prompt_search_roots(config.prompt_directory, state_dir)
-    guide_selection: GuideSelection | None = None
-    guide_error: str | None = None
-    try:
-        guide_selection = resolve_authoring_guide(guide, roots=roots, lookup=config.prompt_lookup)
-    except AuthoringGuideError as exc:
-        guide_error = str(exc)
+
+def _configuration_summary(snapshot: DiagnosticSnapshot, *, details: bool, overview: bool = False) -> list[str]:
+    config = snapshot.config
     lines = [
-        "Codegrinder environment",
         f"  Python: {platform.python_version()}",
-        f"  Repository: {repo if repo else 'N/A (not a Git checkout)'}",
-        f"  Configuration: {config.source or 'N/A (built-in defaults)'}",
-        "",
-        "Configured steps",
+        f"  Repository: {safe_text(snapshot.repo) if snapshot.repo else 'N/A (not a Git checkout)'}",
+        f"  Configuration: {safe_text(config.source) if config.source else 'N/A (built-in defaults)'}",
     ]
+    if not overview:
+        lines.extend([
+            f"  Roadmap: {_path_label(snapshot.roadmap)}",
+            f"  Explicit authoring guide: {_path_label(snapshot.guide)}",
+            f"  Prompt directory: {safe_text(config.prompt_directory)}",
+            f"  Prompt lookup: {config.prompt_lookup}",
+        ])
+    lines.append("  Configured steps")
     for phase, settings in (("plan", config.plan), ("code", config.code), ("review", config.review)):
-        provider = f" provider={settings['provider']}" if "provider" in settings else ""
-        effort = settings["reasoning_effort"]
+        provider = f" provider={safe_text(settings['provider'])}" if "provider" in settings else ""
         lines.append(
-            f"  {phase}: adapter={settings['adapter']}{provider} "
-            f"model={settings['model']} reasoning_effort={effort} "
-            f"max_attempts={config.attempt_limits[phase]}"
+            f"    {phase}: adapter={safe_text(settings['adapter'])}{provider} "
+            f"model={safe_text(settings['model'])} reasoning_effort={safe_text(settings['reasoning_effort'])}"
+            + (f" max_attempts={config.attempt_limits[phase]}" if details or not overview else "")
         )
         route = config.attempt_routes.get(phase)
-        if isinstance(route, dict):
+        if details and isinstance(route, dict):
             for rule in route.get("overrides", []):
                 identity = rule["identity"]
-                via = f" provider={identity['provider']}" if "provider" in identity else ""
+                via = f" provider={safe_text(identity['provider'])}" if "provider" in identity else ""
                 lines.append(
-                    f"    from_attempt={rule['from_attempt']} (one-based): "
-                    f"adapter={identity['adapter']}{via} model={identity['model']} "
-                    f"reasoning_effort={identity['reasoning_effort']}"
+                    f"      from_attempt={rule['from_attempt']} (one-based): "
+                    f"adapter={safe_text(identity['adapter'])}{via} model={safe_text(identity['model'])} "
+                    f"reasoning_effort={safe_text(identity['reasoning_effort'])}"
                 )
-    lines.extend([
-        "",
-        "Plan inputs",
-        f"  Roadmap: {_path_label(roadmap)}",
-    ])
-    if guide_selection is None:
-        lines.append(f"  Authoring guide: INVALID ({guide_error!r})")
-    else:
-        lines.append(f"  Authoring guide lookup: {guide_selection.mode}" +
-                     (" (explicit; exclusive)" if guide_selection.explicit else " (automatic)"))
-        for item in guide_selection.sources:
-            lines.append(f"    Selected guide: {item.path}")
-        if len(guide_selection.sources) == 1:
-            lines.append(f"  Authoring guide: {_path_label(guide_selection.sources[0].path)}")
-        elif state_dir is not None:
-            lines.append(f"  Authoring guide: {guide_selection.effective_path(state_dir)} (combined; materialized on run)")
-        else:
-            lines.append("  Authoring guide: cumulative (combined path requires workflow state)")
-        lines.append(f"  Authoring guide SHA-256: {guide_selection.sha256}")
-    lines.extend([
-        "",
-        "Supplemental prompt search (selected headers inspected; bodies not rendered)",
-        f"  Lookup mode: {config.prompt_lookup}",
-    ])
-    lines.extend([
-        f"  1. Project/configured: {roots[0]}",
-        f"  2. Workflow state: {roots[1] if state_dir is not None else 'N/A (no repository or roadmap)'}",
-        f"  3. Package fallback: {roots[-1]}",
-    ])
-    lines.extend(describe_prompt_structure(roots, config.prompt_lookup))
-    lines.extend([
-        "",
-        "Installed CLIs (presence only; authentication and models not tested)",
-    ])
-    for executable in ("git", "gh", "codex", "pi"):
-        lines.append(f"  {executable}: {shutil.which(executable) or 'N/A'}")
-    log_dir = (
-        config.logging.directory if config.logging.directory else
-        state_dir / "logs" if state_dir else None
-    )
-    lines.extend([
-        "",
-        "Logging",
-        f"  stdout={str(config.logging.stdout).lower()} files={str(config.logging.files).lower()} "
-        f"level={config.logging.level}",
-        f"  Directory: {log_dir or 'N/A'}",
-        "",
-        "Workflow status (saved checkpoints; read-only)",
-        f"  State directory: {state_dir or 'N/A'}",
-        f"  State file: {state_dir / 'state.json' if state_dir else 'N/A'}",
-    ])
-    state, state_status = _read_state(state_dir)
-    lines.append(f"  State file status: {state_status}")
-    lines.extend([
-        "", "Authentication (saved evidence only; use grind auth check for a live probe)",
-        f"  Interval: {config.authentication.check_interval_seconds}s",
-        f"  Timeout: {config.authentication.check_timeout_seconds}s",
-    ])
-    if state is not None:
-        checks = state.get("authentication_checks", {})
-        if isinstance(checks, dict):
-            for item in checks.values():
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    lines.append("  " + format_report(AuthReport(**item)))
-                except (TypeError, ValueError, AttributeError):
-                    lines.append("  INVALID saved authentication report")
-        if not checks:
-            lines.append("  Last checks: N/A")
-        suspension = state.get("authentication_suspension")
-        if isinstance(suspension, dict):
-            lines.append(f"  Suspension: {suspension.get('target')} {suspension.get('code')} "
-                         f"(PR={suspension.get('pr_id') or 'N/A'}, stage={suspension.get('stage')})")
-    else:
-        lines.append("  Last checks: N/A")
-    if state is not None:
-        overrides = state.get("override_events")
-        if isinstance(overrides, list) and overrides:
-            previous = overrides[-1]
-            if (isinstance(previous, dict) and
-                    isinstance(previous.get("pr_id"), str) and
-                    isinstance(previous.get("branch"), str)):
-                raw_superseded = previous.get("superseded_prs", [])
-                superseded = (
-                    ", ".join(raw_superseded) or "none"
-                    if isinstance(raw_superseded, list) and all(
-                        isinstance(item, str) for item in raw_superseded
-                    ) else "INVALID (saved override metadata)"
-                )
-                lines.extend([
-                    f"  Last PR selection override: {previous['pr_id']}",
-                    f"  Forced branch: {previous['branch']}",
-                    f"  Superseded PRs: {superseded}",
-                    "  Force safety: NOT_EVALUATED (requires exclusive lock and live Git/process checks)",
-                ])
-    if roadmap is None:
+    if not overview or details:
+        log_dir = config.logging.directory or (snapshot.state_dir / "logs" if snapshot.state_dir else None)
         lines.extend([
-            "  Last PR: N/A", "  Last step: N/A", "  Last stage: N/A",
-            "  Last disposition: N/A", "  Next PR: N/A (roadmap not configured)",
+            "  Logging",
+            f"    stdout={str(config.logging.stdout).lower()} files={str(config.logging.files).lower()} "
+            f"level={config.logging.level}",
+            f"    Directory: {safe_text(log_dir)}",
         ])
-        return "\n".join(lines) + "\n"
-    if not roadmap.is_file():
-        lines.extend([
-            "  Last PR: N/A", "  Last step: N/A", "  Last stage: N/A",
-            "  Last disposition: N/A", "  Next PR: N/A (roadmap missing)",
-        ])
-        return "\n".join(lines) + "\n"
+        if details:
+            lines.extend([
+                f"    max_bytes={config.logging.max_bytes} backup_count={config.logging.backup_count}",
+                "  Authentication configuration",
+                f"    Interval: {config.authentication.check_interval_seconds}s",
+                f"    Timeout: {config.authentication.check_timeout_seconds}s",
+                f"    Before each step: {str(config.authentication.check_before_each_step).lower()}",
+                f"  Configuration SHA-256: {config.sha256 or 'N/A (built-in defaults)'}",
+            ])
+    if details:
+        lines.append("  Installed CLIs (presence only; authentication and models not tested)")
+        lines.extend(f"    {name}: {safe_text(path)}" for name, path in snapshot.executable_paths.items())
+    else:
+        missing = [name for name, path in snapshot.executable_paths.items() if path is None]
+        lines.append("  CLI executables missing: " + (", ".join(missing) or "none (presence only)"))
+    return lines
+
+
+def _guide_summary(snapshot: DiagnosticSnapshot, *, details: bool, include_sources: bool) -> list[str]:
+    selection, error = snapshot.selected_guide
+    if selection is None:
+        return [f"  Authoring guide: INVALID ({error!r})"]
+    lines = [f"  Authoring guide lookup: {selection.mode}" +
+             (" (explicit; exclusive)" if selection.explicit else " (automatic)")]
+    if len(selection.sources) == 1:
+        lines.append(f"  Authoring guide: {safe_text(selection.sources[0].path)} (present)")
+    elif snapshot.state_dir is not None:
+        lines.append(f"  Authoring guide: {safe_text(selection.effective_path(snapshot.state_dir))} "
+                     "(combined; materialized on run)")
+    else:
+        lines.append("  Authoring guide: cumulative (combined path requires workflow state)")
+    lines.append(f"  Authoring guide sources: {len(selection.sources)}")
+    if include_sources:
+        for item in selection.sources:
+            lines.append(f"    Selected guide: {safe_text(item.path)}")
+            if details:
+                lines.append(f"      {len(item.data)} bytes, sha256={hashlib.sha256(item.data).hexdigest()}")
+    if details:
+        lines.append(f"  Authoring guide SHA-256: {selection.sha256}")
+    return lines
+
+
+def _state_location(snapshot: DiagnosticSnapshot) -> list[str]:
+    return [
+        f"  State directory: {safe_text(snapshot.state_dir)}",
+        f"  State file: {safe_text(snapshot.state_dir / 'state.json') if snapshot.state_dir else 'N/A'}",
+        f"  State file status: {snapshot.state[1]}",
+    ]
+
+
+def _checkpoint_summary(snapshot: DiagnosticSnapshot) -> list[str]:
+    pid, step, stage, disposition = snapshot.checkpoint
+    return [
+        f"  Last PR: {safe_text(pid)}",
+        f"  Last step: {safe_text(step)}",
+        f"  Last stage: {safe_text(stage)}",
+        f"  Last disposition: {disposition}",
+    ]
+
+
+def _step_result(entry: dict) -> tuple[StepResult | None, bool]:
+    raw = entry.get("last_step_result")
+    if raw is None:
+        return None, False
     try:
-        roadmap_bytes = roadmap.read_bytes()
-        roadmap_config = parse_roadmap(roadmap_bytes.decode("utf-8"))
-        validate_roadmap(roadmap_config)
-    except (OSError, UnicodeError, RoadmapFormatError, StopWorkflow) as exc:
+        if not isinstance(raw, dict):
+            raise ValueError("invalid step result")
+        return StepResult(**raw), False
+    except (TypeError, ValueError):
+        return None, True
+
+
+def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
+    """Render allowlisted checkpoint metadata only; never arbitrary payloads."""
+    lines: list[str] = []
+    result, invalid = _step_result(entry)
+    if invalid:
+        lines.append("  Last recorded step result: INVALID (reconciliation required)")
+    elif result is not None:
         lines.extend([
-            f"  Roadmap parsing: INVALID ({str(exc)!r})", "  Last PR: N/A", "  Last step: N/A",
-            "  Last stage: N/A", "  Last disposition: N/A",
-            "  Next PR: N/A (invalid roadmap)",
+            f"  Last recorded step: {safe_text(result.stage)} (attempt {safe_text(result.attempt_id)})",
+            f"  Step execution status: {safe_text(result.execution_status)}",
+            f"  Functional outcome: {safe_text(result.functional_outcome)}",
+            f"  Step verdict: {safe_text(result.verdict)}",
+            f"  Failure category: {safe_text(result.failure_category)}",
+            f"  Failure code: {safe_text(result.error_code)}",
         ])
-        return "\n".join(lines) + "\n"
-    prs = roadmap_config["prs"]
-    lines.append(f"  Roadmap PRs: {len(prs)}")
-    if state is None and state_status.startswith("INVALID"):
+    else:
+        lines.append("  Last recorded step result: N/A (legacy or not started)")
+    counts = entry.get("step_attempt_counts")
+    if isinstance(counts, dict):
+        for phase in ("plan", "code", "review"):
+            value = counts.get(phase)
+            if type(value) is int and value >= 0:
+                lines.append(f"  Step attempts {phase}: {value}/{config.attempt_limits[phase]}")
+    for key, label in (("fixups", "Correction cycles"), ("attempt_counter", "Attempt counter"),
+                       ("pr_number", "GitHub PR number"), ("branch", "Branch"),
+                       ("worktree_name", "Worktree label"), ("artifacts_name", "Artifact label"),
+                       ("published_head", "Published head"), ("accepted_head", "Accepted head"),
+                       ("merged_at", "Merged at (saved)"), ("merge_commit", "Merge commit (saved)")):
+        if key in entry:
+            lines.append(f"  {label}: {safe_text(entry[key])}")
+    for key, label in (("blocked_reason", "Blocked reason"), ("stopped_reason", "Stopped reason")):
+        if key in entry:
+            lines.append(f"  {label}: {_error_code(entry[key])}")
+    record = entry.get("execution")
+    if isinstance(record, dict):
+        status = record.get("status")
+        recovery = record.get("recovery") or {}
+        decision = recovery.get("decision", "N/A") if isinstance(recovery, dict) else "N/A"
         lines.extend([
-            "  Last PR: N/A", "  Last step: N/A", "  Last stage: N/A",
-            "  Last disposition: N/A", "  Next PR: N/A (invalid saved state)",
+            f"  Attempt: {safe_text(record.get('id', 'UNKNOWN'))}",
+            f"  Attempt step: {safe_text(record.get('stage', 'UNKNOWN'))}",
+            f"  Execution status: {safe_text(status or 'UNKNOWN')}",
+            f"  Recovery disposition: {safe_text(decision)}",
         ])
-        return "\n".join(lines) + "\n"
-    entries = state["prs"] if state else {}
-    lines.append("  PR status (roadmap | saved execution stage | offline effective status)")
-    for pr in prs:
-        entry = entries.get(pr["id"], {})
-        declared = pr.get("status", "UNSPECIFIED")
-        stage = entry.get("stage", "N/A")
-        # Saved values are not trusted terminal control sequences.
-        stage_text = str(stage)
-        if not stage_text.isprintable():
-            stage_text = repr(stage_text)
-        lines.append(f"    {pr['id']} | {declared} | {stage_text} | {_effective_status(pr, entry)}")
-    last_id, last_step, last_stage, outcome = _last_checkpoint(prs, entries)
-    lines.extend([
-        f"  Last PR: {last_id}",
-        f"  Last step: {last_step}",
-        f"  Last stage: {last_stage}",
-        f"  Last disposition: {outcome}",
-    ])
-    if last_id != "N/A":
-        entry = entries.get(last_id, {})
-        raw_step = entry.get("last_step_result")
-        if raw_step is not None:
-            try:
-                if not isinstance(raw_step, dict):
-                    raise ValueError("INVALID_STEP_RESULT")
-                step_result = StepResult(**raw_step)
-            except (TypeError, ValueError):
-                lines.extend([
-                    "  Last recorded step result: INVALID (reconciliation required)",
-                    "  Next PR: N/A (invalid saved step result)",
-                ])
-                return "\n".join(lines) + "\n"
+        if isinstance(recovery, dict) and recovery.get("reason") is not None:
+            lines.append(f"  Recovery reason: {_error_code(recovery['reason'])}")
+        for key, label in (("started_at", "Attempt started"), ("finished_at", "Attempt finished"),
+                           ("launch_state", "Launch state")):
+            if key in record:
+                lines.append(f"  {label}: {safe_text(record[key])}")
+        prompt_input = record.get("prompt_input")
+        if isinstance(prompt_input, dict) and valid_fingerprint({
+            "sha256": prompt_input.get("sha256"), "size_bytes": prompt_input.get("size_bytes"),
+        }) and isinstance(prompt_input.get("path"), str) and isinstance(prompt_input.get("manifest_path"), str):
             lines.extend([
-                f"  Last recorded step: {step_result.stage} "
-                f"(attempt {step_result.attempt_id or 'N/A'})",
-                f"  Step execution status: {step_result.execution_status}",
-                f"  Functional outcome: {step_result.functional_outcome or 'N/A'}",
-                f"  Step verdict: {step_result.verdict or 'N/A'}",
-                f"  Failure category: {step_result.failure_category or 'N/A'}",
-                f"  Failure code: {step_result.error_code or 'N/A'}",
+                f"  Prompt size (bytes): {prompt_input['size_bytes']}",
+                f"  Prompt SHA-256: {prompt_input['sha256']}",
+                f"  Prompt artifact: {safe_text(prompt_input['path'])}",
+                f"  Prompt manifest: {safe_text(prompt_input['manifest_path'])}",
+                "  Prompt evidence: saved metadata, not reverified",
             ])
+        elif prompt_input is not None:
+            lines.append("  Prompt evidence: INVALID (reconciliation required)")
         else:
-            lines.append("  Last recorded step result: N/A (legacy or not started)")
-        counts = entry.get("step_attempt_counts")
-        if isinstance(counts, dict):
-            for phase in ("plan", "code", "review"):
-                value = counts.get(phase)
-                if type(value) is int and value >= 0:
-                    lines.append(
-                        f"  Step attempts {phase}: {value}/{config.attempt_limits[phase]}"
-                    )
-        if entry.get("stage") == "BLOCKED":
-            lines.append(
-                f"  Blocked reason: {entry.get('blocked_reason', 'UNKNOWN')}"
-            )
-        record = entry.get("execution")
-        if isinstance(record, dict):
-            status = record.get("status")
-            recovery = record.get("recovery") or {}
-            decision = recovery.get("decision", "N/A") if isinstance(recovery, dict) else "N/A"
-            lines.extend([
-                f"  Attempt: {record.get('id', 'UNKNOWN')}",
-                f"  Attempt step: {record.get('stage', 'UNKNOWN')}",
-                f"  Execution status: {status or 'UNKNOWN'}",
-                f"  Recovery disposition: {decision}",
-            ])
-            prompt_input = record.get("prompt_input")
-            if isinstance(prompt_input, dict) and valid_fingerprint({
-                "sha256": prompt_input.get("sha256"), "size_bytes": prompt_input.get("size_bytes"),
-            }) and isinstance(prompt_input.get("path"), str) and isinstance(prompt_input.get("manifest_path"), str):
-                lines.extend([
-                    f"  Prompt size (bytes): {prompt_input['size_bytes']}",
-                    f"  Prompt SHA-256: {prompt_input['sha256']}",
-                    f"  Prompt artifact: {prompt_input['path']}",
-                    f"  Prompt manifest: {prompt_input['manifest_path']}",
-                    "  Prompt evidence: saved metadata, not reverified",
-                ])
-            elif prompt_input is not None:
-                lines.append("  Prompt evidence: INVALID (reconciliation required)")
-            else:
-                lines.append("  Prompt evidence: N/A (not generated or legacy attempt)")
-            if status == "RUNNING":
-                identity = record.get("process")
-                observed = process_status(identity) if identity else "NOT_RECORDED"
-                lines.append(f"  Previous process: {observed}")
-                lines.append("  Can resume: NO (reconcile interrupted attempt first)")
-            elif status == "FAILED":
-                lines.append("  Can resume: NO (failed attempt needs reconciliation)")
-            elif decision == "MANUAL_REQUIRED":
-                lines.append("  Can resume: NO (manual recovery required)")
-            else:
-                lines.append("  Can resume: subject to normal preflight and merge checks")
-        elif entry.get("stage") in {
-            "CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN",
-        }:
-            lines.extend([
-                "  Execution status: UNKNOWN (legacy checkpoint)",
-                "  Can resume: NO (missing execution journal)",
-            ])
-    if state is not None:
-        extra = set(entries) - {pr["id"] for pr in prs}
-        if extra:
-            lines.extend([
-                "  Input consistency: INVALID (unknown saved PR identifiers)",
-                "  Next PR: N/A (state reconciliation required)",
-            ])
-            return "\n".join(lines) + "\n"
-        try:
-            input_status = roadmap_input_status(
-                state, hashlib.sha256(roadmap_bytes).hexdigest(), roadmap_definition_sha256(roadmap_config),
-            )
-            inputs = (
-                ("guide_sha256", guide_selection.sha256 if guide_selection is not None else None),
-                ("configuration_sha256", config.sha256),
-            )
-        except OSError:
-            lines.append("  Input consistency: INVALID (file unreadable)")
-            lines.append("  Next PR: N/A (state reconciliation required)")
-            return "\n".join(lines) + "\n"
-        changed = [name.removesuffix("_sha256") for name, digest in inputs
-                   if state.get(name) != digest]
-        if input_status in {"LEGACY_CHANGED", "DEFINITION_CHANGED", "INVALID"}:
-            changed.insert(0, "roadmap")
-            if input_status == "LEGACY_CHANGED":
-                lines.append("  Roadmap fingerprint: legacy checkpoint needs exact original bytes before migration")
-            elif input_status == "INVALID":
-                lines.append("  Roadmap fingerprint: INVALID")
-        elif input_status == "COMPATIBLE_UPDATE":
-            lines.append("  Roadmap fingerprint: definition MATCH; status/format changed (reconcile on run)")
-        elif input_status == "LEGACY_MATCH":
-            lines.append("  Roadmap fingerprint: legacy exact match (migrate on run)")
-        if changed:
-            lines.append("  Input consistency: CHANGED (" + ", ".join(changed) + ")")
-            lines.append("  Next PR: N/A (state reconciliation required)")
-            return "\n".join(lines) + "\n"
-        lines.append("  Input consistency: MATCH")
-    if guide_selection is None:
+            lines.append("  Prompt evidence: N/A (not generated or legacy attempt)")
+        if status == "RUNNING":
+            identity = record.get("process")
+            observed = process_status(identity) if identity else "NOT_RECORDED"
+            lines.extend([f"  Previous process: {observed}",
+                          "  Can resume: NO (reconcile interrupted attempt first)"])
+        elif status == "FAILED":
+            lines.append("  Can resume: NO (failed attempt needs reconciliation)")
+        elif decision == "MANUAL_REQUIRED":
+            lines.append("  Can resume: NO (manual recovery required)")
+        else:
+            lines.append("  Can resume: subject to normal preflight and merge checks")
+    elif record is not None:
+        lines.append("  Execution status: INVALID (saved record)")
+    elif entry.get("stage") in ("CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN"):
+        lines.extend(["  Execution status: UNKNOWN (legacy checkpoint)",
+                      "  Can resume: NO (missing execution journal)"])
+    return lines
+
+
+def _saved_authentication(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
+    state = snapshot.state[0] or {}
+    lines: list[str] = []
+    suspension = state.get("authentication_suspension")
+    if isinstance(suspension, dict):
+        lines.append(f"  Suspension: {safe_text(suspension.get('target'))} "
+                     f"{safe_text(suspension.get('code'))} "
+                     f"(PR={safe_text(suspension.get('pr_id'))}, stage={safe_text(suspension.get('stage'))})")
+    if details:
+        lines.append("  Authentication (saved evidence only; use grind auth check for a live probe)")
+        checks = state.get("authentication_checks")
+        if isinstance(checks, dict) and checks:
+            for key in sorted(checks)[:MAX_PR_ROWS]:
+                item = checks[key]
+                try:
+                    if not isinstance(item, dict):
+                        raise ValueError("invalid report")
+                    lines.append("    " + format_report(AuthReport(**item)))
+                except (TypeError, ValueError, AttributeError):
+                    lines.append("    INVALID saved authentication report")
+            if len(checks) > MAX_PR_ROWS:
+                lines.append("    TRUNCATED (saved authentication reports)")
+        else:
+            lines.append("    Last checks: N/A")
+    return lines
+
+
+def _saved_override(snapshot: DiagnosticSnapshot) -> list[str]:
+    overrides = (snapshot.state[0] or {}).get("override_events")
+    if not isinstance(overrides, list) or not overrides:
+        return []
+    previous = overrides[-1]
+    if not isinstance(previous, dict) or not isinstance(previous.get("pr_id"), str):
+        return ["  Last PR selection override: INVALID"]
+    raw = previous.get("superseded_prs", [])
+    superseded = (", ".join(safe_text(pid) for pid in raw[:MAX_PR_ROWS]) or "none"
+                  if isinstance(raw, list) and all(isinstance(pid, str) for pid in raw)
+                  else "INVALID (saved override metadata)")
+    if isinstance(raw, list) and len(raw) > MAX_PR_ROWS:
+        superseded += ", ... (truncated)"
+    return [
+        f"  Last PR selection override: {safe_text(previous['pr_id'])}",
+        f"  Forced branch: {safe_text(previous.get('branch'))}",
+        f"  Superseded PRs: {superseded}",
+        "  Force safety: NOT_EVALUATED (requires exclusive lock and live Git/process checks)",
+    ]
+
+
+def _input_consistency(snapshot: DiagnosticSnapshot) -> tuple[list[str], bool]:
+    state = snapshot.state[0]
+    roadmap = snapshot.roadmap_input
+    if state is None:
+        return ["  Input consistency: N/A (no saved checkpoint)"], True
+    if roadmap.config is None or roadmap.raw_sha256 is None or roadmap.definition_sha256 is None:
+        return ["  Input consistency: INVALID (roadmap unavailable)"], False
+    extra = set(snapshot.entries) - {pr["id"] for pr in roadmap.config["prs"]}
+    if extra:
+        return ["  Input consistency: INVALID (unknown saved PR identifiers)"], False
+    status = roadmap_input_status(state, roadmap.raw_sha256, roadmap.definition_sha256)
+    selection, _ = snapshot.selected_guide
+    changed = [name.removesuffix("_sha256") for name, digest in (
+        ("guide_sha256", selection.sha256 if selection is not None else None),
+        ("configuration_sha256", snapshot.config.sha256),
+    ) if state.get(name) != digest]
+    lines: list[str] = []
+    if status in {"LEGACY_CHANGED", "DEFINITION_CHANGED", "INVALID"}:
+        changed.insert(0, "roadmap")
+        if status == "LEGACY_CHANGED":
+            lines.append("  Roadmap fingerprint: legacy checkpoint needs exact original bytes before migration")
+        elif status == "INVALID":
+            lines.append("  Roadmap fingerprint: INVALID")
+    elif status == "COMPATIBLE_UPDATE":
+        lines.append("  Roadmap fingerprint: definition MATCH; status/format changed (reconcile on run)")
+    elif status == "LEGACY_MATCH":
+        lines.append("  Roadmap fingerprint: legacy exact match (migrate on run)")
+    if changed:
+        return [*lines, "  Input consistency: CHANGED (" + ", ".join(changed) + ")"], False
+    return [*lines, "  Input consistency: MATCH"], True
+
+
+def _roadmap_summary(snapshot: DiagnosticSnapshot, *, details: bool, overview: bool = False) -> list[str]:
+    roadmap = snapshot.roadmap_input
+    lines = [f"  Roadmap: {_path_label(snapshot.roadmap)}"]
+    if roadmap.config is None:
+        lines.append(f"  Roadmap parsing: {roadmap.status}")
+        reason = ("roadmap not configured" if snapshot.roadmap is None else
+                  "roadmap missing" if roadmap.status == "MISSING" else "invalid roadmap")
+        return [*lines, f"  Next PR: N/A ({reason})"]
+    config = roadmap.config
+    prs = config["prs"]
+    entries = snapshot.entries
+    lines.extend([f"  Roadmap revision: {safe_text(config['revision'])}",
+                  f"  Roadmap PRs: {len(prs)}"])
+    if not overview:
+        lines.extend([f"  Base branch: {safe_text(config['base_branch'])}",
+                      f"  Merge mode: {config['merge_mode']}",
+                      f"  Command timeout: {config['command_timeout_seconds']}s"])
+        if details:
+            lines.append("  Required GitHub checks: " + ", ".join(safe_text(check) for check in config["required_checks"]))
+            lines.extend([f"  Roadmap SHA-256: {roadmap.raw_sha256}",
+                          f"  Roadmap definition SHA-256: {roadmap.definition_sha256}"])
+    if snapshot.state[1].startswith("INVALID"):
+        return [*lines, "  Progress: N/A (invalid saved state)",
+                "  Next PR: N/A (invalid saved state)"]
+    statuses = Counter(_effective_status(pr, entries.get(pr["id"], {})) for pr in prs)
+    merged = statuses["MERGED (saved evidence; not rechecked)"]
+    lines.append(f"  Completed PRs: {merged}/{len(prs)} (saved merge evidence; not rechecked)")
+    if not overview:
+        lines.append("  Effective status counts: " + "; ".join(
+            f"{status}={count}" for status, count in sorted(statuses.items())
+        ))
+    if details and not overview:
+        lines.append("  PR status (roadmap | saved execution stage | offline effective status)")
+        for pr in prs[:MAX_PR_ROWS]:
+            entry = entries.get(pr["id"], {})
+            declared = pr.get("status", "UNSPECIFIED")
+            stage = entry.get("stage", "N/A")
+            lines.append(f"    {pr['id']} | {declared} | {safe_text(stage)} | {_effective_status(pr, entry)}")
+            lines.append(f"      Title: {safe_text(pr['title'])}")
+            lines.append("      Dependencies: " + (", ".join(pr["depends_on"]) or "none"))
+            if entry.get("merged_at") and entry.get("merge_commit"):
+                lines.append(f"      Merge evidence: {safe_text(entry['merged_at'])} "
+                             f"commit={safe_text(entry['merge_commit'])} (saved; not rechecked)")
+            elif is_completed(stage) or declared == "DONE":
+                lines.append("      Merge evidence: UNVERIFIED")
+            reason = roadmap_hold_reason(pr, entry)
+            if reason:
+                lines.append(f"      Selection: {safe_text(reason)}")
+        if len(prs) > MAX_PR_ROWS:
+            lines.append(f"    TRUNCATED (first {MAX_PR_ROWS} PR rows)")
+    consistency, compatible = _input_consistency(snapshot)
+    lines.extend(consistency)
+    invalid_step = any(_step_result(entry)[1] for entry in entries.values())
+    if invalid_step:
+        lines.extend(["  Last recorded step result: INVALID (reconciliation required)",
+                      "  Next PR: N/A (invalid saved step result)"])
+    elif not compatible:
+        lines.append("  Next PR: N/A (state reconciliation required)")
+    elif snapshot.selected_guide[0] is None:
         lines.append("  Next PR: N/A (invalid authoring guide)")
-    elif repo is None:
+    elif snapshot.repo is None:
         lines.append("  Next PR: N/A (not a Git checkout)")
     else:
         lines.append(f"  Next PR: {_offline_next(prs, entries)}")
-    lines.append("  Note: no agent execution or GitHub merge verification was performed.")
-    return "\n".join(lines) + "\n"
+    return lines
+
+
+def _overview(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
+    lines = ["Codegrinder — Workflow overview"]
+    lines.extend(_configuration_summary(snapshot, details=details, overview=True))
+    lines.extend(_guide_summary(snapshot, details=details, include_sources=False))
+    lines.append(f"  Prompt lookup: {snapshot.config.prompt_lookup}")
+    errors = [(item.state, item.error) for item in snapshot.prompt_selections if item.error is not None]
+    if errors:
+        lines.append("  Prompt resolution: BLOCKED (see prompts category)")
+        lines.extend(f"    {stage}: {safe_text(error)}" for stage, error in errors)
+    else:
+        lines.append("  Prompt resolution: selected headers valid (bodies not rendered)")
+    lines.extend(_state_location(snapshot))
+    lines.extend(_checkpoint_summary(snapshot))
+    lines.extend(_saved_authentication(snapshot, details=False))
+    if details:
+        lines.extend(_saved_override(snapshot))
+        pid = snapshot.checkpoint[0]
+        if pid in snapshot.entries:
+            lines.extend(_entry_details(pid, snapshot.entries[pid], snapshot.config))
+    lines.extend(_roadmap_summary(snapshot, details=False, overview=True))
+    return lines
+
+
+def _config_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
+    return ["Configuration diagnostics (config)", *_configuration_summary(snapshot, details=details)]
+
+
+def _roadmap_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
+    return ["Roadmap diagnostics (roadmap)", *_checkpoint_summary(snapshot),
+            *_roadmap_summary(snapshot, details=details)]
+
+
+def _prompts_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
+    roots = snapshot.roots
+    lines = [
+        "Prompt diagnostics (prompts)",
+        f"  Lookup mode: {snapshot.config.prompt_lookup}",
+        f"  1. Project/configured: {safe_text(roots[0])}",
+        f"  2. Workflow state: {safe_text(roots[1]) if snapshot.state_dir is not None else 'N/A (no repository or roadmap)'}",
+        f"  3. Package fallback: {safe_text(roots[-1])}",
+        "  Layout: <root>/<step>/[<state>/]*.prompt.txt; authoring guide at root",
+    ]
+    lines.extend(_guide_summary(snapshot, details=details, include_sources=True))
+    if details:
+        lines.extend(describe_prompt_inventory(roots))
+    lines.extend(describe_prompt_selections(snapshot.prompt_selections, details=details, fingerprints=details))
+    return lines
+
+
+def _state_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
+    lines = ["State diagnostics (state)", *_state_location(snapshot),
+             *_checkpoint_summary(snapshot), *_saved_authentication(snapshot, details=details)]
+    if details:
+        lines.extend(_saved_override(snapshot))
+        state = snapshot.state[0]
+        if state is not None:
+            lines.append("  Saved input fingerprints (not compared to current sources)")
+            for key in ("roadmap_sha256", "roadmap_definition_sha256", "guide_sha256", "configuration_sha256"):
+                lines.append(f"    {key}: {safe_text(state.get(key))}")
+            lines.append("  Saved PR checkpoints")
+            for pid in sorted(snapshot.entries)[:MAX_PR_ROWS]:
+                entry = snapshot.entries[pid]
+                lines.append(f"    {safe_text(pid)}: stage={safe_text(entry.get('stage'))}")
+                lines.extend("    " + line for line in _entry_details(pid, entry, snapshot.config))
+            if len(snapshot.entries) > MAX_PR_ROWS:
+                lines.append(f"    TRUNCATED (first {MAX_PR_ROWS} saved PR rows)")
+    lines.extend(describe_state_inventory(snapshot.state_dir, details=details))
+    return lines
+
+
+_RENDERERS = {
+    "config": _config_category,
+    "roadmap": _roadmap_category,
+    "prompts": _prompts_category,
+    "state": _state_category,
+}
+
+
+def explain(
+    config: GrindConfig, *, repo: Path | None, state_dir: Path | None,
+    roadmap: Path | None = None, guide: Path | None = None,
+    categories: Sequence[str] | None = None, all_categories: bool = False,
+    details: bool = False,
+) -> str:
+    """Compose only the selected read-only diagnostic views, using lazy shared inputs."""
+    if all_categories and categories:
+        raise ValueError("EXPLAIN_SELECTION_CONFLICT: --all and --category are mutually exclusive")
+    selected = tuple(CATEGORY_DESCRIPTIONS) if all_categories else tuple(dict.fromkeys(categories or ()))
+    if any(category not in CATEGORY_DESCRIPTIONS for category in selected):
+        raise ValueError("EXPLAIN_CATEGORY_INVALID: expected " + ", ".join(CATEGORY_DESCRIPTIONS))
+    snapshot = DiagnosticSnapshot(
+        config, repo, state_dir, config.roadmap_path if roadmap is None else roadmap,
+        config.guide_path if guide is None else guide, trace_prompts=details and "prompts" in selected,
+    )
+    sections: list[list[str]] = []
+    if not selected or all_categories:
+        sections.append(_overview(snapshot, details=details))
+    for category in selected:
+        sections.append(_RENDERERS[category](snapshot, details=details))
+    sections.append(["Note: read-only local diagnostics; no agent execution or GitHub merge verification was performed."])
+    # Saved paths, labels and error strings may contain terminal control
+    # characters. Escape them at the final output boundary as well.
+    return "\n\n".join("\n".join("".join(c if c.isprintable() else ascii(c)[1:-1] for c in line)
+                               for line in section) for section in sections) + "\n"

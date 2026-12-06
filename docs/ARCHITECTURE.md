@@ -100,7 +100,7 @@ persist the resolved `selected_adapter` identity,
 and the numbered `attempt_budget`. Recovery validates journal and
 admission evidence against the saved selected identity, rather than
 re-evaluating routing rules. Any contradiction stops for manual
-reconciliation. `grind explain` reports configured thresholds
+reconciliation. `grind explain -c config -d` reports configured thresholds
 offline; it does not claim that later agents are authenticated.
 
 **Codex coding** is a separate `CodingStep` implementation, not the
@@ -221,7 +221,7 @@ The `CHANGES_REQUIRED` transition is logged as `NEGATIVE`, not as a
 failed agent invocation. `FAILED` events carry safe `failure_category`
 and `error_code` fields; raw tool text and credentials are not included.
 
-The read-only `grind explain` command displays the latest saved step's
+The read-only `grind explain -c state -d` command displays the latest saved step's
 execution status, functional outcome, native verdict, failure category and
 error code. It also distinguishes `BLOCKED / STOPPED` from an execution
 failure when a valid blocking verdict is preserved. These are **offline saved
@@ -348,7 +348,7 @@ fallback. Size limits apply to complete selected files including headers
 (1 MiB per file, 4 MiB aggregate). Raw source fingerprints include the
 header, and the supplemental source entries in the attempt-specific
 manifest follow aggregation order. Shadowed headers are not parsed.
-The read-only `grind explain` command uses the same lookup and header
+The read-only `grind explain -c prompts -d` command uses the same lookup and header
 ordering functions to report selected, shadowed, missing and blocked
 candidates and the final ordered paths for every step/state. It reads
 bounded selected snapshots to inspect headers, but does not render
@@ -380,6 +380,19 @@ The `<workflow-id>` is the **first 20 lowercase hexadecimal characters** (`0`–
 `state.json` is the durable **workflow index/checkpoint**, not a substitute for GitHub or the worktree. It records frozen workflow inputs/adapter identities and per-PR progress: current stage, fixup count, plan/feedback and coding-result references, published PR number/URL/HEAD, accepted review HEAD, merge evidence, and the current execution record (attempt ID, stage, status, baseline, process identity, recovery decision, and terminal evidence where available). The per-attempt JSON files form an audit journal so an interrupted `RUNNING` checkpoint can be correlated with a **specific** invocation. They include baseline Git HEAD, fingerprint of tracked/staged/untracked worktree changes, process identity (including Linux boot and process-start identifiers when available), and sanitized terminal evidence. Raw agent transcripts and secrets are not copied into these records.
 
 State and attempt-journal writes use atomic replacement and file/directory `fsync`. The workflow has a single-runner lock; another invocation cannot concurrently mutate the same workflow. The orchestrator uses its saved state to decide **what to inspect**; it does not interpret saved stage labels or `DONE` as proof that external operations happened.
+
+## Read-only diagnostic collection
+
+`diagnostics.py` uses lazy shared local input snapshots and separate
+overview/category renderers. The CLI can select config, roadmap, prompts
+or state, with an independent details flag, or all categories. Prompt
+inspection reuses runtime selection and ordering without rendering
+bodies. State-only inspection does not resolve guides or parse a
+roadmap. Detailed state inventories in `diagnostic_state.py` use
+bounded no-follow directory/file reads, allowlisted journal metadata
+and no worktree traversal. They do not acquire the runner lock or verify
+historical artifact payloads. See [Diagnostics](DIAGNOSTICS.md) for
+the operator contract and inspection limits.
 
 ## Concurrency: running several `grind` instances
 
@@ -561,7 +574,7 @@ The lifecycle emits `PR_SELECTION_OVERRIDE`,
 `RECOVERY_OVERRIDE_REQUESTED`, `RECOVERY_OVERRIDE_APPROVED`,
 `ATTEMPT_SUPERSEDED`, and `FORCED_PLANNING_STARTED` events as
 applicable. `state.json` retains the last selected override and an
-append-only list of override metadata; `grind explain` reports the
+append-only list of override metadata; `grind explain -c state -d` reports the
 latest stored selection and supersession. It does **not** claim a force
 operation is safe from offline evidence alone; process, Git, and workspace
 checks are performed only by the locked execution path.
@@ -807,7 +820,7 @@ committed transition is refused. Do not regenerate a digest from
 unverified legacy bytes to bypass the gate.
 
 `PROMPT_PERSISTED` operational events contain only metadata including
-`prompt_bytes`; `grind explain` exposes saved prompt/manifest paths,
+`prompt_bytes`; `grind explain -c state -d` exposes saved prompt/manifest paths,
 digest and byte count without loading their contents or claiming live
 verification. Input files can contain confidential project information.
 They are not placed in the target checkout, committed, or automatically

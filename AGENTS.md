@@ -12,6 +12,7 @@ do not invent workflow behavior, state transitions, or recovery guarantees.
   outcomes, concurrency, and recovery behavior.
 - [Roadmaps](docs/ROADMAP.md): authoritative roadmap organization, PR ID grammar, required fields, status annotations and selection semantics.
 - [Configuration](docs/CONFIGURATION.md): supported CLI/configuration contract.
+- [Diagnostics](docs/DIAGNOSTICS.md): explain CLI categories, detail levels and read-only inspection limits.
 - [Getting started](docs/GETTING_STARTED.md): operator workflow.
 
 ## Naming and capitalization conventions

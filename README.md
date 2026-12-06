@@ -46,6 +46,7 @@ your first real PR. For failures, use
 - [Getting started](docs/GETTING_STARTED.md) — practical, complete first-PR walkthrough and official CLI references
 - [Installation](docs/INSTALLATION.md) — `uv` installation plus each external CLI's installation, authentication, upgrades and uninstall
 - [Roadmaps](docs/ROADMAP.md) — product-version planning, planned PR identifiers, status annotations, execution order and the roadmap format
+- [Diagnostics](docs/DIAGNOSTICS.md) — workflow overview, diagnostic categories, detailed inspection and troubleshooting commands
 - [Configuration](docs/CONFIGURATION.md) — `grind.toml`, models, providers, defaults, paths, overrides and logging
 - [Troubleshooting](docs/TROUBLESHOOTING.md) — authentication, models, verification failures, recovery and concurrency
 - [Terminology](docs/TERMINOLOGY.md) — authoritative definitions of Workflow, PR Cycle, Correction Cycle, Step, Step Attempt, stages, and outcomes
@@ -143,37 +144,33 @@ and [Configuration](docs/CONFIGURATION.md#explicit-pr-selection-and-recovery-ove
 
 ## Inspect configuration and workflow progress
 
-`grind explain` is read-only. It displays the resolved TOML configuration,
-per-step adapter/provider/model and reasoning level, roadmap and authoring guide
-paths (or N/A), Git checkout, CLI executable presence, logging destinations,
-the supplemental prompt directory structure and effective lookup per step/state,
-and saved execution status. It reports the exact `state.json` path even
-when the file is not yet created, displaying `N/A` when a state location
-cannot be determined. The file's status is reported separately. It shows
-the last PR, last step/checkpoint, disposition, and a conservative offline
-next-PR candidate.
+`grind explain` is read-only. By default it prints a compact workflow
+overview: effective inputs, configured agents, last checkpoint, next PR,
+saved progress and important diagnostic findings.
 
 ```bash
 grind explain
+grind explain -d
+grind explain -c prompts -d
+grind explain -c state -d
+grind explain -c config -c roadmap
+grind explain -a -d
 grind explain --help
-grind --conf /path/to/settings.toml explain
-grind explain --conf /path/to/settings.toml -r docs/ROADMAP.v2.md -g docs/GUIDE.md
 ```
 
-Just like `run`, `explain` resolves relative TOML/CLI paths against the
-current working directory. A missing roadmap configuration is displayed as
-N/A. The guide is resolved automatically unless explicitly selected;
-`explain` reports the selected sources, effective lookup mode and path,
-and any invalid inputs without creating a combined guide or modifying state.
+Use the `config`, `roadmap`, `prompts` or `state` categories to focus
+inspection. Repeat `-c/--category` for multiple categories; use
+`-a/--all` for the overview plus every category. `-d/--details` expands
+the selected information. The detailed state view lists managed artifact
+paths without following symlinks, entering worktree source trees or
+dumping private file contents.
 
-`explain` **does not run agent preflight**, call GitHub, construct the
-orchestrator, update checkpoints, create worktrees, or create log files.
-It reads the saved `state.json` without modifying it. Current stages are
-checkpoints, **not proof that an interrupted step completed**. A saved
-`DONE` with merge evidence is marked as *saved evidence, not reverified*.
-When versioned inputs differ, saved PRs are unknown, or completion claims
-lack evidence, the next PR is reported as unavailable pending reconciliation
-rather than guessed.
+The exact state file location is reported even before initialization.
+Configuration, roadmap and guide overrides retain their usual semantics.
+No agents, GitHub queries, locks, checkpoints or artifact writes occur.
+Saved checkpoints are not proof that an interrupted operation completed.
+See [Diagnostics](docs/DIAGNOSTICS.md) for the complete command reference,
+category contents and troubleshooting examples.
 
 ## Agent configuration (`grind.toml`)
 
@@ -342,7 +339,7 @@ agent preflight, GitHub merge reconciliation, or selecting another PR:
 - A legacy unfinished checkpoint with no attempt journal → **STOP** for
   explicit migration rather than guessing whether the step ran.
 
-`grind explain` reports the attempt identifier, saved execution status,
+`grind explain -c state -d` reports the attempt identifier, saved execution status,
 recovery disposition, previous process status when known and whether an
 unresolved attempt blocks resumption. It remains read-only and does not
 repair state itself.
@@ -516,7 +513,7 @@ inference. Existing model preflight remains authoritative for model
 availability.
 
 Run `grind auth check` for a live, non-refreshing diagnostic, including
-configured attempt overrides. `grind explain` remains offline and reports
+configured attempt overrides. `grind explain -c state -d` remains offline and reports
 saved authentication checks and suspension information. An unavailable
 expiry is displayed as UNKNOWN, never as an unlimited session lifetime.
 See [authentication monitoring](docs/CONFIGURATION.md#authentication-monitoring).
@@ -556,7 +553,7 @@ Apply the project constraints when planning {{PR_ID}}.
 Headers are removed from the prompt. After lookup and filename overrides,
 selected templates are sorted by ascending integer `prompt-order`
 (default `0`); ties retain lookup order. Ordering applies across roots
-without changing which copies win. Use `grind explain` to inspect the roots,
+without changing which copies win. Use `grind explain -c prompts -d` to inspect the roots,
 file structure, selected and shadowed files, and predicted aggregation
 order without rendering or displaying template bodies.
 See [Configuration: optional template headers](docs/CONFIGURATION.md#optional-template-headers-and-aggregation-order).
@@ -569,7 +566,7 @@ manifest under `<state-dir>/inputs/<PR-ID>/<attempt-id>.prompt.md` and
 `<attempt-id>.manifest.json`. Both Pi and Codex receive the verified
 payload on stdin, never as a large command-line argument. Prompts are
 not copied into operational logs; the log records byte counts and
-`grind explain` reports saved artifact paths and digests.
+`grind explain -c state -d` reports saved artifact paths and digests.
 
 Plans and versioned feedback are immutable SHA-256-bound handoffs,
 verified before consumption. Interrupted attempts with prompt evidence

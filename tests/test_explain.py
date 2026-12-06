@@ -70,13 +70,13 @@ class TestExplain(unittest.TestCase):
 
     def test_explain_displays_prompt_search_roots_and_lookup_mode(self):
         from codegrinder.prompt_templates import PROMPT_ROOT
-        output = self.run_explain()
+        output = self.run_explain("-c", "prompts")
         self.assertIn("Lookup mode: first", output)
         self.assertIn(f"1. Project/configured: {self.repo / '.codegrinder/prompts'}", output)
         self.assertIn(f"2. Workflow state: {self.state / 'prompts'}", output)
         self.assertIn(f"3. Package fallback: {PROMPT_ROOT}", output)
         self.conf.write_text(self.conf.read_text() + '\n[prompts]\ndirectory="elsewhere"\nlookup="cumulative"\n')
-        output = self.run_explain()
+        output = self.run_explain("-c", "prompts")
         self.assertIn("Lookup mode: cumulative", output)
         self.assertIn(f"1. Project/configured: {self.repo / 'elsewhere'}", output)
         self.assertFalse(self.state.exists())
@@ -100,7 +100,7 @@ class TestExplain(unittest.TestCase):
             patch("codegrinder.prompt_templates._VARIABLE",
                   side_effect=AssertionError("must not expand template variables")),
         ):
-            output = self.run_explain()
+            output = self.run_explain("-c", "prompts", "-d")
             self.assertIn("Prompt file structure", output)
             self.assertIn("plan/plan/", output)
             self.assertIn("a.prompt.txt (1 bytes)", output)
@@ -113,11 +113,12 @@ class TestExplain(unittest.TestCase):
             self.assertLess(plan.index("a.prompt.txt"), plan.index("b.prompt.txt"))
             aggregation = plan.split("Aggregation order (ascending prompt-order):\n", 1)[1]
             self.assertIn(f"1. prompt-order=-2 {project / 'plan/plan/b.prompt.txt'}", aggregation)
+            self.assertIn("sha256=" + hashlib.sha256((project / "plan/plan/b.prompt.txt").read_bytes()).hexdigest(), aggregation)
             self.assertIn(f"2. prompt-order=0 {project / 'plan/plan/a.prompt.txt'}", aggregation)
             self.assertNotIn("secret content", output)
             self.assertNotIn("UNKNOWN_VARIABLE", output)
             self.conf.write_text(self.conf.read_text() + '\n[prompts]\nlookup="cumulative"\n')
-            output = self.run_explain()
+            output = self.run_explain("-c", "prompts", "-d")
             plan = output.split("    plan/PLAN:\n", 1)[1].split("    plan/REPLAN:", 1)[0]
             self.assertEqual(2, plan.count("SELECTED:"))
             self.assertIn(f"SHADOWED (duplicate filenames): {package}", plan)
@@ -128,7 +129,7 @@ class TestExplain(unittest.TestCase):
             aggregation = plan.split("Aggregation order (ascending prompt-order):\n", 1)[1]
             self.assertIn(f"3. prompt-order=0 {local / 'plan/general.prompt.txt'}", aggregation)
             (project / "plan/plan/a.prompt.txt").write_bytes(b"\xff")
-            output = self.run_explain()
+            output = self.run_explain("-c", "prompts", "-d")
             plan = output.split("    plan/PLAN:\n", 1)[1].split("    plan/REPLAN:\n", 1)[0]
             self.assertIn("PROMPT_UNREADABLE", plan)
             self.assertIn("RESULT: lookup would stop", plan)
@@ -145,7 +146,7 @@ class TestExplain(unittest.TestCase):
                 },
             },
         }})
-        output = self.run_explain()
+        output = self.run_explain("-c", "state", "-d")
         self.assertIn("Prompt size (bytes): 320000", output)
         self.assertIn("Prompt artifact: /not/read/attempt.prompt.md", output)
         self.assertIn("Prompt evidence: saved metadata, not reverified", output)
@@ -157,18 +158,112 @@ class TestExplain(unittest.TestCase):
               'adapter = "codex"\nmodel = "gpt-6-sol"\nreasoning_effort = "high"\n',
             encoding="utf-8",
         )
-        output = self.run_explain()
+        output = self.run_explain("-c", "config", "-d")
         self.assertIn("from_attempt=2 (one-based): adapter=codex", output)
         self.assertIn("model=gpt-6-sol reasoning_effort=high", output)
 
     def test_root_and_explain_help(self):
-        for tokens in (["--help"], ["explain", "--help"]):
+        for tokens in (["--help"], ["explain", "--help"], ["explain", "-h"]):
             with self.subTest(tokens=tokens), \
                  self.assertRaises(SystemExit) as raised, \
                  contextlib.redirect_stdout(io.StringIO()) as output:
                 cli.parser().parse_args(tokens)
             self.assertEqual(0, raised.exception.code)
             self.assertIn("explain", output.getvalue())
+            if tokens[0] == "explain":
+                for option in ("--category", "--details", "--all", "Available categories:",
+                               "config", "roadmap", "prompts", "state"):
+                    self.assertIn(option, output.getvalue())
+
+    def test_category_cli_composition_and_invalid_options(self):
+        for args in (["-a", "-c", "state"], ["-c", "state", "-a"],
+                     ["-c", "unknown"], ["help"], ["-c"]):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                cli.parser().parse_args(["explain", *args])
+            self.assertEqual(2, exc.exception.code)
+        normal = self.run_explain()
+        self.assertIn("Workflow overview", normal)
+        self.assertNotIn("Prompt file structure", normal)
+        self.assertNotIn("Aggregation order (ascending prompt-order)", normal)
+        self.assertNotIn("State directory layout", normal)
+        self.assertNotIn("PR status (roadmap", normal)
+        self.assertNotIn("Configuration diagnostics (config)", normal)
+        expanded = self.run_explain("-d")
+        self.assertIn("Configuration SHA-256:", expanded)
+        self.assertNotIn("State directory layout", expanded)
+        self.assertNotIn("Prompt file structure", expanded)
+        prompts = self.run_explain("--category", "prompts")
+        self.assertIn("Prompt diagnostics (prompts)", prompts)
+        self.assertIn("Aggregation order", prompts)
+        self.assertIn("Layout:", prompts)
+        self.assertNotIn("Prompt file structure", prompts)
+        self.assertNotIn("State diagnostics (state)", prompts)
+        self.assertNotIn("Workflow overview", prompts)
+        self.assertNotIn("Configured steps", prompts)
+        combined = self.run_explain("-c", "state", "--category", "prompts", "-c", "state")
+        self.assertEqual(1, combined.count("State diagnostics (state)"))
+        self.assertLess(combined.index("State diagnostics (state)"), combined.index("Prompt diagnostics (prompts)"))
+        self.assertNotIn("Workflow overview", combined)
+        all_views = self.run_explain("--all")
+        headings = ("Workflow overview", "Configuration diagnostics (config)", "Roadmap diagnostics (roadmap)",
+                    "Prompt diagnostics (prompts)", "State diagnostics (state)")
+        self.assertEqual(sorted(all_views.index(heading) for heading in headings),
+                         [all_views.index(heading) for heading in headings])
+        self.assertNotIn("Prompt file structure", all_views)
+        self.assertNotIn("PR status (roadmap", all_views)
+        detailed = self.run_explain("--all", "--details")
+        self.assertIn("Prompt file structure", detailed)
+        self.assertIn("PR status (roadmap", detailed)
+        self.assertIn("State directory layout", detailed)
+        self.assertIn("Inventory scope:", detailed)
+
+    def test_selective_collection_and_fault_isolation(self):
+        from codegrinder import diagnostics
+        with (
+            patch.object(diagnostics, "_read_state", side_effect=AssertionError("must not read state")),
+            patch.object(diagnostics, "_read_roadmap", side_effect=AssertionError("must not read roadmap")),
+            patch.object(diagnostics, "describe_state_inventory", side_effect=AssertionError("must not inventory state")),
+        ):
+            self.assertIn("Prompt diagnostics (prompts)", self.run_explain("-c", "prompts", "-d"))
+        with (
+            patch.object(diagnostics, "inspect_prompt_selections", side_effect=AssertionError("must not inspect prompts")),
+            patch.object(diagnostics, "resolve_authoring_guide", side_effect=AssertionError("must not resolve guide")),
+            patch.object(diagnostics, "_read_roadmap", side_effect=AssertionError("must not read roadmap")),
+        ):
+            self.assertIn("State diagnostics (state)", self.run_explain("-c", "state", "-d"))
+        self.roadmap.write_text("invalid roadmap")
+        self.saved({"PR-001": {"stage": "STOPPED"}})
+        self.guide.write_text("")
+        self.assertIn("Last PR: PR-001", self.run_explain("-c", "state"))
+        self.assertIn("Roadmap parsing: INVALID", self.run_explain("-c", "roadmap"))
+        self.assertIn("Authoring guide: INVALID", self.run_explain("-c", "prompts"))
+        report = self.run_explain("-a")
+        self.assertIn("State diagnostics (state)", report)
+        self.assertIn("Prompt diagnostics (prompts)", report)
+        self.assertIn("Roadmap parsing: INVALID", report)
+
+    def test_all_shares_local_snapshot_without_recollecting(self):
+        from codegrinder import diagnostics
+        with (
+            patch.object(diagnostics, "_read_state", wraps=diagnostics._read_state) as state,
+            patch.object(diagnostics, "_read_roadmap", wraps=diagnostics._read_roadmap) as roadmap,
+            patch.object(diagnostics, "resolve_authoring_guide", wraps=diagnostics.resolve_authoring_guide) as guide,
+            patch.object(diagnostics, "inspect_prompt_selections", wraps=diagnostics.inspect_prompt_selections) as prompts,
+        ):
+            self.run_explain("-a", "-d")
+        for collector in (state, roadmap, guide, prompts):
+            collector.assert_called_once()
+
+    def test_overview_reports_prompt_errors_without_full_inventory(self):
+        path = self.repo / ".codegrinder/prompts/plan/general.prompt.txt"
+        path.parent.mkdir(parents=True)
+        path.write_text("<#\\n# prompt-order: invalid\\n#>\\nprivate body")
+        result = self.run_explain()
+        self.assertIn("Prompt resolution: BLOCKED", result)
+        self.assertIn("PROMPT_HEADER_INVALID_ORDER", result)
+        self.assertNotIn("private body", result)
+        self.assertNotIn("Prompt file structure", result)
+        self.assertIn("State diagnostics (state)", self.run_explain("-c", "state"))
 
     def test_explain_config_and_missing_state_file_location(self):
         with patch.object(cli.os, "umask") as umask:
@@ -273,7 +368,7 @@ class TestExplain(unittest.TestCase):
                 },
             },
         })
-        diagnostic = self.run_explain()
+        diagnostic = self.run_explain("-a", "-d")
         self.assertIn("Attempt: PR-001-00000004", diagnostic)
         self.assertIn("Attempt step: CODE", diagnostic)
         self.assertIn("Execution status: RUNNING", diagnostic)
@@ -296,7 +391,7 @@ class TestExplain(unittest.TestCase):
             },
         })
         prior = (self.state / "state.json").read_bytes()
-        output = self.run_explain()
+        output = self.run_explain("-a", "-d")
         self.assertIn("Last recorded step: REVIEW (attempt PR-001-00000004)", output)
         self.assertIn("Step execution status: SUCCEEDED", output)
         self.assertIn("Functional outcome: BLOCKED", output)
@@ -320,7 +415,7 @@ class TestExplain(unittest.TestCase):
             }],
         })
         before = (self.state / "state.json").read_bytes()
-        output = self.run_explain()
+        output = self.run_explain("-c", "state", "-d")
         self.assertIn("Last PR selection override: PR-002", output)
         self.assertIn("Forced branch: prflow/PR-002-force-00000001", output)
         self.assertIn("Superseded PRs: PR-001", output)
@@ -335,7 +430,7 @@ class TestExplain(unittest.TestCase):
             "history": [{"at": "2026-11-17T12:00:00Z",
                          "from": "REVIEW", "to": "BLOCKED"}],
         }})
-        output = self.run_explain()
+        output = self.run_explain("-a", "-d")
         self.assertIn("plan: adapter=codex", output)
         self.assertIn("max_attempts=3", output)
         self.assertIn("Last stage: BLOCKED", output)
@@ -358,7 +453,7 @@ class TestExplain(unittest.TestCase):
 
     def test_legacy_in_progress_checkpoint_requires_manual_recovery(self):
         self.saved({"PR-001": {"stage": "CODE"}})
-        diagnostic = self.run_explain()
+        diagnostic = self.run_explain("-a", "-d")
         self.assertIn("Execution status: UNKNOWN (legacy checkpoint)", diagnostic)
         self.assertIn("Next PR: PR-001 (LEGACY_CHECKPOINT_UNSAFE", diagnostic)
 
@@ -384,7 +479,7 @@ class TestExplain(unittest.TestCase):
                 },
             },
         })
-        report = self.run_explain()
+        report = self.run_explain("-a", "-d")
         self.assertIn("Last PR: PR-002", report)
         self.assertIn("Attempt: PR-002-00000001", report)
         self.assertIn("Recovery disposition: N/A", report)
@@ -425,13 +520,13 @@ class TestExplain(unittest.TestCase):
                    changes={"roadmap_definition_sha256": definition})
         before = (self.state / "state.json").read_bytes()
         self.roadmap.write_text(self.roadmap.read_text().replace("### Status\npending", "### Status\nblocked"))
-        output = self.run_explain()
+        output = self.run_explain("-c", "roadmap", "-d")
         self.assertIn("PR-001 | BLOCKED | PLAN | BLOCKED (roadmap hold)", output)
         self.assertIn("Roadmap fingerprint: definition MATCH; status/format changed", output)
         self.assertIn("Next PR: N/A (ROADMAP_PR_HELD: PR-001 declared BLOCKED", output)
         self.assertEqual(before, (self.state / "state.json").read_bytes())
         self.roadmap.write_text(self.roadmap.read_text().replace("## PR-001:", "## PR..001:"))
-        output = self.run_explain()
+        output = self.run_explain("-c", "roadmap", "-d")
         self.assertIn("Roadmap parsing: INVALID", output)
         self.assertRegex(output, "line [0-9]+: invalid PR identifier")
         self.assertEqual(before, (self.state / "state.json").read_bytes())

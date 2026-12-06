@@ -241,9 +241,10 @@ grind explain
 
 **Adjust the model IDs/provider to versions verified in step 2**, and
 confirm the roadmap paths and state-file location in `grind explain`.
-Its authoring-guide diagnostics show the selected sources and effective
-lookup mode. Supplemental prompt diagnostics show the ordered roots, supported
-file structure and effective template selection per step/state. Optional
+Use `grind explain -c prompts -d` for authoring-guide sources, lookup mode,
+ordered roots, supported file structure and effective template selection
+per step/state. Use `grind explain -c config -d` to inspect routing and
+model settings, and `grind explain -c state -d` to inspect saved artifacts. Optional
 project templates live in `.codegrinder/prompts/` under the invocation CWD
 by default; see [Configuration](CONFIGURATION.md#supplemental-prompt-templates)
 for overrides, workflow-state fallback and cumulative lookup. Duplicate
@@ -251,12 +252,15 @@ filenames always select the highest-priority applicable copy. Optional
 `<#` ... `#>` template headers can contain comments and `prompt-order`
 processing instructions. After lookup, selected templates are stably
 sorted by that integer (default `0`) regardless of their root; only
-bodies are rendered. `grind explain` shows the resulting order. See
+bodies are rendered. `grind explain -c prompts` shows the resulting order. See
 [optional template headers](CONFIGURATION.md#optional-template-headers-and-aggregation-order).
 The `grind.toml` path values resolve relative to the **current working
 directory**, not the TOML file location; `-r` and `-g` override only their
 matching TOML entries. Codegrinder can read configuration from
 `grind --conf /path/to/config.toml explain` as well.
+
+For all diagnostic categories and the `--all` / `--details` options, see
+[Diagnostics](DIAGNOSTICS.md).
 
 `grind explain` is offline/read-only; it does **not** test credentials,
 verify model access, create a PR, or prove GitHub CI readiness.
@@ -405,7 +409,7 @@ that changes the definition hash and requires explicit reconciliation.
 You may update a PR's optional Status annotation between invocations.
 Marking it blocked, failed or stopped holds execution without changing the
 saved checkpoint; completion labels still require a verified merge.
-Run `grind explain` to inspect declared statuses, saved stages and effective
+Run `grind explain -c roadmap -d` to inspect declared statuses, saved stages and effective
 offline statuses. Codegrinder does not rewrite the roadmap. See the
 [roadmap status contract](ROADMAP.md#annotate-pr-progress-with-a-status).
 If the terminal was interrupted, inspect `grind explain` and
@@ -440,15 +444,17 @@ previous worker processes, missing recovery evidence, conflicting remote
 PRs, unmerged dependencies and other unsafe states. If accepted, it
 preserves the old worktree, artifacts and execution journal, and creates
 a uniquely named branch/worktree for a new PLAN. Inspect the prior PR
-and review any superseded code manually. `grind explain` reports saved
-override history but cannot itself verify whether force is safe.
+and review any superseded code manually. `grind explain -c state -d` reports the latest saved
+override but cannot itself verify whether force is safe.
 
 See [Architecture](ARCHITECTURE.md#explicit-pr-selection-and-controlled-forced-planning)
 for the full decision table.
 
 ## 7. Find artifacts and decide what to do next
 
-`grind explain` prints the workflow state path. By default, checkpoint
+`grind explain -c state` prints the workflow state path and top-level layout.
+Add `-d` for the managed directory inventory, attempt metadata and saved
+prompt/manifest paths. By default, checkpoint
 data live under `~/.local/state/codegrinder/<workflow-id>/` (or
 `$XDG_STATE_HOME/codegrinder/<workflow-id>/`). Plans, reports, review
 JSON, logs, and attempt journals are stored outside the target checkout.

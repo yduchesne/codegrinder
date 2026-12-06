@@ -5,6 +5,9 @@ the workflow produces a negative verdict, or crash recovery stops. Start
 with `grind explain` **from the target Git checkout**; it reads saved
 configuration/checkpoints without contacting GitHub or executing agents.
 For a complete initial setup, see [Getting started](GETTING_STARTED.md).
+Use `grind explain -c config -d`, `-c roadmap -d`, `-c prompts -d`, or
+`-c state -d` to focus investigation, or `grind explain -a -d` for a
+complete local report. See [Diagnostics](DIAGNOSTICS.md).
 
 > **Safety first:** Codegrinder is an integration pilot, not a
 > production-validated unattended runner. Do not delete the state directory,
@@ -125,7 +128,7 @@ These must not be conflated:
 
 The workflow itself may stop with CLI exit code **2** for either a
 controlled blocking verdict or an execution error. Inspect
-`grind explain` and the persisted structured step result to distinguish
+`grind explain -c state -d` and the persisted structured step result to distinguish
 the two; exit code alone is not the step-outcome taxonomy.
 
 ## Verification and GitHub PR issues
@@ -171,7 +174,7 @@ edits and previous PR artifacts are not reset or discarded. A previously
 unfinished different PR is retained as `STOPPED` with a supersession
 marker and must not be mistaken for completed work.
 
-`grind explain` displays the most recent stored selection override and
+`grind explain -c state -d` displays the most recent stored selection override and
 its generated branch. It deliberately reports the force safety evaluation
 as **not evaluated offline**, since reliable process/Git checks require
 the exclusive run lock and live validation.
@@ -210,7 +213,7 @@ and [Restart and crash recovery](ARCHITECTURE.md#restart-and-crash-recovery).
 
 ## Authentication suspension and token expiration
 
-Use `grind auth check` for non-refreshing live status, or `grind explain`
+Use `grind auth check` for non-refreshing live status, or `grind explain -c state -d`
 for the last saved checks, timestamps and suspension. UNKNOWN expiry is
 normal when the CLI does not disclose expiry metadata. READY / LOCAL
 means credentials appear available, not that the remote provider accepted
@@ -247,7 +250,7 @@ After initialization, configure the roadmap path, customize the guide if needed 
 
 ## Supplemental prompt lookup
 
-Run `grind explain` with the same working directory, configuration and
+Run `grind explain -c prompts -d` with the same working directory, configuration and
 roadmap as `grind run`. Check the lookup mode, the three resolved roots,
 the supported directory/file structure, and the predicted effective
 selection for the specific agent state. `NO MATCH` means the current
@@ -285,7 +288,7 @@ by a historical invocation. See
 For `PROMPT_ARTIFACT_*`, `PROMPT_MANIFEST_*`,
 `PROMPT_PAYLOAD_MISMATCH`, `HANDOFF_*`, or
 `RECOVERY_PROMPT_*`, inspect the attempt journal and the private input
-files reported by `grind explain`. A missing or different digest,
+files reported by `grind explain -c state -d`. A missing or different digest,
 unexpected path, conflicting immutable artifact, or unsafe file type
 is a stop, not a cue to repeat coding. Restore only independently
 verified original bytes or reconcile the interrupted workflow. The

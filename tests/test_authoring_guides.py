@@ -147,7 +147,8 @@ class TestAuthoringGuides(unittest.TestCase):
         with patch.object(prompt_templates, "PROMPT_ROOT", self.package):
             roots = prompt_search_roots(config.prompt_directory, self.state)
             selected = resolve_authoring_guide(None, roots=roots, lookup=config.prompt_lookup)
-            result = explain(config, repo=self.project, state_dir=self.state, roadmap=SAMPLE)
+            result = explain(config, repo=self.project, state_dir=self.state, roadmap=SAMPLE,
+                             categories=['prompts'], details=True)
         self.assertIn("Authoring guide lookup: cumulative (automatic)", result)
         self.assertIn(str(selected.effective_path(self.state)), result)
         self.assertIn(selected.sha256, result)

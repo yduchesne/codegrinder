@@ -5,6 +5,7 @@ applicable directories from the configured/CWD, workflow state, and package root
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -241,8 +242,44 @@ def _ordered_templates(paths: list[Path]) -> list[_Template]:
     return templates
 
 
-def describe_prompt_structure(roots: tuple[Path, ...], lookup: str) -> list[str]:
-    """Inventory supported paths and inspect selected headers, never render bodies."""
+@dataclass(frozen=True)
+class PromptFileInfo:
+    path: Path
+    order: int
+    size_bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class PromptSelectionInfo:
+    step: str
+    state: str
+    files: tuple[PromptFileInfo, ...] = ()
+    trace: tuple[str, ...] = ()
+    error: str | None = None
+
+
+def inspect_prompt_selections(
+    roots: tuple[Path, ...], lookup: str, *, trace: bool = False,
+) -> tuple[PromptSelectionInfo, ...]:
+    """Read only selected templates; keep metadata, not template bodies."""
+    results: list[PromptSelectionInfo] = []
+    for state, step in STATE_STEPS.items():
+        report: list[str] = []
+        try:
+            paths = _lookup_templates(roots, step, state, lookup, report=report if trace else None)
+            ordered = _ordered_templates(paths)
+            files = tuple(PromptFileInfo(item.path, item.order, len(item.data),
+                                         hashlib.sha256(item.data).hexdigest())
+                          for item in ordered)
+            results.append(PromptSelectionInfo(step, state, files, tuple(report)))
+        except PromptTemplateError as exc:
+            results.append(PromptSelectionInfo(step, state, trace=tuple(report), error=str(exc)))
+    return tuple(results)
+
+
+def describe_prompt_inventory(roots: tuple[Path, ...]) -> list[str]:
+    """Inventory supported paths, without opening shadowed or selected bodies."""
     candidates = _normalized_roots(roots)
     lines = ["  Prompt file structure (supported directories; filenames only)"]
     for root in candidates:
@@ -281,27 +318,41 @@ def describe_prompt_structure(roots: tuple[Path, ...], lookup: str) -> list[str]
             except (OSError, PromptTemplateError) as exc:
                 lines.append(f"      {step}/ INVALID: {str(exc)!r}")
 
-    lines.append("  Effective lookup by step/state (predicted; selected headers inspected, bodies not rendered)")
-    for state, step in STATE_STEPS.items():
-        lines.append(f"    {step}/{state}:")
-        try:
-            selected = _lookup_templates(candidates, step, state, lookup, report=lines)
-        except PromptTemplateError:
-            lines.append("      RESULT: lookup would stop")
-            continue
-        if not selected:
-            lines.append("      RESULT: no supplemental templates")
-            continue
-        try:
-            ordered = _ordered_templates(selected)
-        except PromptTemplateError as exc:
-            lines.append(f"      BLOCKED: {str(exc)!r}")
-            lines.append("      RESULT: lookup would stop")
-            continue
-        lines.append("      Aggregation order (ascending prompt-order):")
-        for index, template in enumerate(ordered, 1):
-            lines.append(f"        {index}. prompt-order={template.order} {_display_path(template.path)}")
     return lines
+
+
+def describe_prompt_selections(
+    selections: tuple[PromptSelectionInfo, ...], *, details: bool = False,
+    fingerprints: bool = False,
+) -> list[str]:
+    lines = ["  Effective lookup by step/state (predicted; selected headers inspected, bodies not rendered)"]
+    for selection in selections:
+        lines.append(f"    {selection.step}/{selection.state}:")
+        if details:
+            lines.extend(selection.trace)
+        if selection.error is not None:
+            # Lookup traces already contain the original failure, when lookup
+            # rather than selected-header inspection failed.
+            if not details or not any(line.startswith("      BLOCKED:") for line in selection.trace):
+                lines.append(f"      BLOCKED: {selection.error!r}")
+            lines.append("      RESULT: lookup would stop")
+        elif not selection.files:
+            lines.append("      RESULT: no supplemental templates")
+        else:
+            lines.append("      Aggregation order (ascending prompt-order):")
+            for index, item in enumerate(selection.files, 1):
+                line = f"        {index}. prompt-order={item.order} {_display_path(item.path)}"
+                if fingerprints:
+                    line += f" ({item.size_bytes} bytes, sha256={item.sha256})"
+                lines.append(line)
+    return lines
+
+
+def describe_prompt_structure(roots: tuple[Path, ...], lookup: str) -> list[str]:
+    """Compatibility renderer for callers requesting the complete structure."""
+    return [*describe_prompt_inventory(roots),
+            *describe_prompt_selections(inspect_prompt_selections(roots, lookup, trace=True),
+                                        details=True)]
 
 
 def supplemental_prompt(
