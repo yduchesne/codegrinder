@@ -582,9 +582,9 @@ def _roadmap_summary(snapshot: DiagnosticSnapshot, *, details: bool, overview: b
                              f"commit={safe_text(entry['merge_commit'])} (saved; not rechecked)")
             elif is_completed(stage) or declared == "DONE":
                 lines.append("      Merge evidence: UNVERIFIED")
-            reason = roadmap_hold_reason(pr, entry)
-            if reason:
-                lines.append(f"      Selection: {safe_text(reason)}")
+            hold_reason = roadmap_hold_reason(pr, entry)
+            if hold_reason:
+                lines.append(f"      Selection: {safe_text(hold_reason)}")
         if len(prs) > MAX_PR_ROWS:
             lines.append(f"    TRUNCATED (first {MAX_PR_ROWS} PR rows)")
     consistency, compatible = _input_consistency(snapshot)
