@@ -1,0 +1,830 @@
+# Codegrinder architecture
+
+Codegrinder automates an *ordered series of pull requests (PRs)* described in a Markdown roadmap. A PR is one independently reviewable unit of work. The tool is called `grind` on the command line. It coordinates specialized coding agents but keeps workflow decisions—what to work on, when changes are acceptable, and when to move to another PR—in a deterministic Python orchestrator.
+
+The [Codegrinder terminology glossary](TERMINOLOGY.md) defines **Workflow** (the roadmap-wide durable process), **PR Cycle** (one PR's lifecycle), **Correction Cycle** (one bounded corrective round), and **Step Attempt** (one journaled invocation). These are distinct units: in particular, a PR Cycle may span multiple CLI invocations and contain several Correction Cycles and Step Attempts. This document uses those terms according to the glossary.
+
+> **Maturity:** This is an integration pilot. Its mock-adapter and crash-window tests are not a substitute for a live, isolated Codex/Pi/GitHub acceptance test. Automatic merges should remain disabled until that test and the repository's branch protections have been verified.
+
+## Architecture at a glance
+
+```mermaid
+flowchart TD
+  CLI["grind run / grind explain"] --> Config["Configuration loader<br/>config.py"]
+  Config --> Factory["Adapter factory"]
+  CLI --> Context["WorkflowContext<br/>resolved paths + state directory"]
+  Context --> Engine["Orchestrator protocol<br/>DefaultOrchestrator"]
+  Factory --> Engine
+  Selector["PRSelector<br/>SequentialPRSelector"] --> Engine
+  Engine --> Plan["PlanningStep<br/>CodexAdapter"]
+  Engine --> Code["CodingStep<br/>PiAdapter"]
+  Engine --> Review["ReviewStep<br/>CodexAdapter"]
+  Engine --> Git["Git worktrees + gh PR/CI/merge checks"]
+  Engine <--> State["state.json + attempts/<PR-ID>/<attempt-id>.json"]
+  Engine --> Logs["Structured operational logs<br/>+ separate agent diagnostics"]
+  Recovery["RecoveryCoordinator"] <--> State
+  Recovery --> Engine
+```
+
+The CLI assembles the components; it is **not** the workflow engine. The engine depends on interfaces (Python protocols), not hardcoded agent implementations. The two Codex instances may have different configured models/reasoning levels. All three steps use the vendor-neutral `reasoning_effort` TOML key and normalized adapter identity; Codex translates it into `model_reasoning_effort` while Pi translates it to its native `--thinking` flag. The available levels remain harness-specific. The coding adapter is the only agent step authorized to modify the dedicated worktree. Git and GitHub evidence—not a model's declaration—decide whether a change was published or merged.
+
+## Main interfaces and default implementations
+
+| Contract or component | Default implementation / location | Responsibility |
+| --- | --- | --- |
+| `Orchestrator.run() -> int` | `DefaultOrchestrator` in `engine.py` | Execute/resume the whole roadmap; enforce stages, validation, evidence, and fail-closed stops |
+| `WorkflowContext` | Immutable data class in `interfaces.py` | Supply resolved repository, roadmap, guide, state directory, configuration hash, and logging settings |
+| `PRSelector.next_pr(prs, entries)` | `SequentialPRSelector` in `selection.py` | Choose the first unfinished PR, rejecting unmet dependencies; never declare a merge |
+| `PlanningStep` | `CodexAdapter` in `adapters/codex.py` | Produce schema-constrained, read-only initial/correction plans |
+| `CodingStep` | `PiAdapter` in `adapters/pi.py` | Implement the frozen plan in a worktree; emit structured `CodingResult` and sanitized progress |
+| `ReviewStep` | `CodexAdapter` in `adapters/codex.py` | Independently inspect the published commit and return a structured review |
+| `PreflightCheck.preflight(...)` | Both default adapters | Verify the configured harness credentials and **exact** model availability before work starts |
+| Restart reconciliation | `RecoveryCoordinator` in `recovery_runner.py` | Evaluate interrupted attempts against journal, process, worktree, and GitHub evidence |
+| Compatibility API | `Controller` in `engine.py` | Retain the older controller construction API; new integrations should use `Orchestrator` |
+
+The step contracts live in `src/codegrinder/interfaces.py`. Planning and review accept `StructuredTask` and return validated JSON-like dictionaries. Coding accepts `CodingTask` and returns `CodingResult` (including PR/attempt identity, model, completion status, exit code, event counts, session ID if available, and restricted diagnostic-file paths). A `CodingProgress` callback provides progress **without** raw prompts or tool output. All three step interfaces extend `PreflightCheck` and expose `identity()` so a resumed workflow can detect adapter changes.
+
+`GrindConfig.adapters()` in `config.py` constructs the adapters. This is the substitution point for adapter selection: planning/review support Codex, while coding supports Pi **or** a separate Codex coding adapter. The adapter is resolved from the one-based attempt counter and the optional `from_attempt` schedule. Unsupported step/adapter pairs stop rather than silently switching.
+
+## How a PR moves through the workflow
+
+```mermaid
+flowchart TD
+  Start["Read roadmap + pinned inputs"] --> Resume["Reconcile interrupted attempts<br/>and previously completed PRs"]
+  Resume --> Select["Select dependency-ready PR"]
+  Select --> Prepare["PREPARE<br/>isolated Git worktree"]
+  Prepare --> Plan["PLAN<br/>Codex"]
+  Plan --> Code["CODE<br/>Pi or Codex"]
+  Code --> Verify["VERIFY<br/>scope + deterministic checks"]
+  Verify -->|pass| Publish["PUBLISH<br/>branch + GitHub PR"]
+  Verify -->|fail with correctable evidence| Replan["REPLAN<br/>Codex correction plan"]
+  Publish --> Review["REVIEW<br/>Codex at frozen HEAD"]
+  Review -->|approved| Merge["WAIT_MERGE<br/>required checks + verified merge"]
+  Review -->|changes required| Replan
+  Replan --> Fix["CODE_FIXUP<br/>Pi or Codex"]
+  Fix --> Verify
+  Merge -->|verified| Done["DONE<br/>advance to next PR"]
+  Merge -->|not merged| Merge
+  Plan -. invalid / blocked .-> Stop["STOP"]
+  Replan -. invalid / budget exhausted .-> Stop
+  Resume -. conflicting evidence .-> Stop
+```
+
+A rejection never sends review findings straight to coding. Instead the orchestrator validates and pins the reviewer's proposed `review-plan-N.md`, persists its reference in `feedback-N.json`, asks the planner for `plan-fixup-N.md` incorporating the previous plan, feedback, code, tests, decision matrix, and stop conditions, and only then permits `CODE_FIXUP`. Verification failures follow the same replan-first principle. Independent `max_attempts` budgets for the plan, code and review steps bound agent invocations throughout each PR Cycle, including Correction Cycles; exhausting a budget moves the PR to `BLOCKED` (see [Terminology](TERMINOLOGY.md#execution-hierarchy)). The selector does not advance until the corresponding GitHub PR is **confirmed merged** on the expected base; status words such as `DONE` in Markdown are only hints requiring reconciliation.
+
+For a fixed-adapter Workflow, the CLI runs the configured adapters' preflights at startup (after restart reconciliation). With attempt routing enabled, it statically validates **all** routes at load time, then preflights only the **currently selected adapter** immediately before each Step Attempt. Codex checks login and makes an ephemeral read-only model probe; Pi checks authentication and runs a no-tools/no-session model probe, rejecting unexpected provider/model substitution. Errors stop execution without model substitution. `grind explain` performs **none** of these agent or GitHub operations.
+
+## Attempt Routing and selected-adapter recovery
+
+**Attempt Routing** is Codegrinder's deterministic mapping from the
+**one-based** logical-step attempt number to the adapter that must run.
+The `[steps.<step>]` table supplies the base adapter; optional
+`[[steps.<step>.overrides]]` entries specify complete adapter
+configurations with ascending integer `from_attempt` thresholds.
+The **highest threshold at or below the current attempt** wins.
+There is no expression parser, dynamic evaluation of arbitrary variables,
+or automatic fallback. `PLAN` and `REPLAN` share the `plan`
+counter; `CODE` and `CODE_FIXUP` share `code`, while review has
+its own counter. Every PR Cycle starts each counter at **1**.
+
+Codegrinder validates all route entries before running agents. When any
+step has configured overrides, the selected agent/model is preflighted
+just before that invocation. Preflight must succeed **before** the
+one-based attempt is admitted and its budget consumed. If the selected
+agent cannot be verified, the workflow stops; an escalation-only
+model need not be available during earlier attempts.
+
+On admission, `state.json` and the matching attempt journal both
+persist the resolved `selected_adapter` identity,
+`matched_from_attempt` threshold (or `null` for the base adapter),
+and the numbered `attempt_budget`. Recovery validates journal and
+admission evidence against the saved selected identity, rather than
+re-evaluating routing rules. Any contradiction stops for manual
+reconciliation. `grind explain -c config -d` reports configured thresholds
+offline; it does not claim that later agents are authenticated.
+
+**Codex coding** is a separate `CodingStep` implementation, not the
+read-only `PlanningStep`/review adapter. It uses Codex's
+`workspace-write` mode in the dedicated worktree, bounded JSONL
+event parsing, restricted attempt-scoped artifacts, process identity,
+sanitized progress events, and an independently verified final report.
+As with Pi, a successful agent exit does not establish code quality:
+deterministic verification and independent review still apply.
+No live unattended Codex/Pi/GitHub acceptance is implied by mock tests.
+
+See the [human-readable TOML reference](CONFIGURATION.md#attempt-routing-choose-an-agent-by-attempt-number)
+and [formal glossary](TERMINOLOGY.md#agent-configuration-terms).
+
+## Per-step attempt budgets and terminal BLOCKED
+
+`Max-Fixups` has been replaced by per-agent-step `max_attempts` in
+`grind.toml`: `[steps.plan]`, `[steps.code]`, and `[steps.review]`.
+Every budget defaults to **3** (allowed range 1–100). The budget is
+counted across the **entire PR Cycle**, rather than resetting on each
+Correction Cycle. For example, `plan.max_attempts = 3` permits one
+initial `PLAN` and at most two corrective `REPLAN` invocations.
+
+The orchestrator reserves an attempt slot immediately before invoking
+an agent and **durably journals the admission first**:
+`step_attempt_counts` stores per-PR counts and
+`step_attempt_admissions` records attempt ID, logical step, stage,
+number and timestamp. Individual attempt records contain a snapshot
+of the step's limit and admitted ordinal. This prevents restarts from
+silently resetting consumed attempts. Preflight and worktree preparation
+do not consume agent attempts; retrying a genuinely invoked step after
+recovery requires a new slot.
+
+Before allocating another Correction Cycle, `_start_replan()` checks
+whether all three agent steps have remaining budget. If any is
+exhausted, the state machine does **not** authorize a partial new round:
+it raises `MAX_ATTEMPTS_REACHED`, then persists the reason, counts and
+limits and transitions the PR to the terminal **`BLOCKED`** stage.
+The CLI still exits nonzero (2). Unlike the existing `STOPPED` stage,
+`BLOCKED` specifically indicates a bounded agent attempt budget has
+been reached. Neither stage is treated as `DONE`.
+
+The existing per-PR `fixups` counter is retained to number Correction
+Cycles and their feedback and plan artifacts, but no longer sets the
+limit. The correction budget is determined by `max_attempts`
+instead. Step-specific `BLOCKED` verdicts (for example a planner's
+inability to establish a safe implementation) continue to follow their
+existing controlled-stop semantics, separate from budget exhaustion.
+
+Roadmap format **v2** uses lowercase kebab-case metadata such as
+`version: 2`, `base-branch` and `required-checks`. Its former
+Title-Case `Max-Fixups` field is removed. The previous v1 example and
+explicit non-destructive conversion tool are documented in
+[Configuration: Roadmap format v2 and migration](CONFIGURATION.md#roadmap-format-v2-and-migration).
+Previously pinned state remains protected by input/configuration hashes;
+migration must not modify or discard an in-progress attempt journal.
+
+## Step execution status versus functional outcome
+
+Codegrinder makes a deliberate distinction between **whether a step executed
+reliably** and **what a successfully executed step concluded**. A review that
+finds defects is not a broken review invocation. Conversely, a missing
+executable or an exhausted disk is not evidence that the code is defective.
+
+Each orchestrator stage records a structured `StepResult` containing the stage,
+step name, attempt ID, execution status, functional outcome, native verdict,
+and (only for execution failures/interruptions) an error category and code.
+The results are persisted in the PR's `step_results` history and
+`last_step_result`, with the current attempt's `step_result` also mirrored
+into the durable `state.json`/attempt journal. These values are distinct from
+the **PR stage** (`REVIEW`, `REPLAN`, etc.) and from the attempt journal's
+terminal status (`SUCCEEDED`, `FAILED`, `RECOVERED`, `INTERRUPTED`).
+
+| Dimension | Values | Interpretation |
+| --- | --- | --- |
+| Execution status | `SUCCEEDED`, `FAILED`, `INTERRUPTED` | Whether this stage invocation produced a trustworthy result; interrupted attempts have no assumed quality verdict |
+| Functional outcome | `POSITIVE`, `NEGATIVE`, `BLOCKED`, `PENDING` | What an actually completed invocation concluded; **null** for failed/interrupted execution |
+| Native verdict | `READY`, `PASS`, `CHANGES_REQUIRED`, `CHECKS_FAILED`, `STOP`, etc. | Preserves the stage-specific meaning rather than reducing it to a boolean |
+| Failure category | `ENVIRONMENT`, `PROTOCOL`, `CONFIGURATION`, `RECOVERY` | Populated **only** when execution failed or was interrupted, with a sanitized machine-readable error code |
+
+```mermaid
+flowchart TD
+  A["Invoke workflow step"] --> B{"Executed reliably<br/>with validated evidence?"}
+  B -->|no| C["FAILED: classify environment,<br/>protocol, configuration or recovery error"]
+  C --> D["STOP for investigation<br/>no code-quality verdict invented"]
+  B -->|yes| E{"Functional verdict"}
+  E -->|READY / PASS| F["SUCCEEDED + POSITIVE<br/>advance"]
+  E -->|CHANGES_REQUIRED / test failure| G["SUCCEEDED + NEGATIVE<br/>REPLAN through approved correction plan"]
+  E -->|BLOCKED / STOP| H["SUCCEEDED + BLOCKED<br/>controlled workflow stop"]
+  E -->|waiting for merge| I["SUCCEEDED + PENDING<br/>continue waiting"]
+```
+
+### Typical outcomes and transitions
+
+| Stage / condition | Execution status | Outcome / verdict | Action |
+| --- | --- | --- | --- |
+| `PLAN` or `REPLAN`, validated `READY` plan | `SUCCEEDED` | `POSITIVE / READY` | Advance to coding |
+| `PLAN` or `REPLAN`, valid `BLOCKED` response | `SUCCEEDED` | `BLOCKED / BLOCKED` | Stop for operator attention, **not** an adapter malfunction |
+| `CODE`/`CODE_FIXUP`, valid terminal result and final report | `SUCCEEDED` | `POSITIVE / COMPLETED` | Verify implementation; this does **not** certify code quality |
+| `VERIFY`, all checks pass | `SUCCEEDED` | `POSITIVE / CHECKS_PASSED` | Publish |
+| `VERIFY`, trustworthy test assertion failure | `SUCCEEDED` | `NEGATIVE / CHECKS_FAILED` | Persist structured feedback and replan |
+| `REVIEW`, validated `PASS` | `SUCCEEDED` | `POSITIVE / PASS` | Wait for verified merge |
+| `REVIEW`, validated `CHANGES_REQUIRED` | `SUCCEEDED` | `NEGATIVE / CHANGES_REQUIRED` | Persist feedback and replan |
+| `REVIEW`, valid `STOP` | `SUCCEEDED` | `BLOCKED / STOP` | Controlled stop |
+| `WAIT_MERGE`, GitHub PR still open | `SUCCEEDED` | `PENDING / WAITING` | Wait/recheck without claiming completion |
+| `WAIT_MERGE`, required GitHub CI failed or was canceled | `SUCCEEDED` | `BLOCKED / REQUIRED_CI_FAILED` | Stop for investigation; CI outcome alone does not identify code versus runner failure |
+| Missing command, disk exhaustion, unavailable runner | `FAILED` | No functional outcome; `ENVIRONMENT` | Stop; repair execution environment |
+| Invalid result schema or unclassifiable check failure | `FAILED` | No functional outcome; `PROTOCOL` | Stop; investigate evidence |
+| Interrupted attempt being reconciled | `INTERRUPTED` | No inferred quality verdict; `RECOVERY` | Use the [recovery decision matrix](#recovery-decision-matrix) |
+
+The last item is **not** equivalent to a negative review. A genuine
+`CHANGES_REQUIRED` response may exhaust the configured fixup budget: the
+review's own result remains `SUCCEEDED / NEGATIVE` while the overall workflow
+stops under policy. A successful planner/reviewer call is logged as
+`STEP_FINISH disposition=SUCCEEDED`; its functional verdict is separately
+recorded in `STEP_RESULT` with `execution_status`, `outcome`, and `verdict`.
+The `CHANGES_REQUIRED` transition is logged as `NEGATIVE`, not as a
+failed agent invocation. `FAILED` events carry safe `failure_category`
+and `error_code` fields; raw tool text and credentials are not included.
+
+The read-only `grind explain -c state -d` command displays the latest saved step's
+execution status, functional outcome, native verdict, failure category and
+error code. It also distinguishes `BLOCKED / STOPPED` from an execution
+failure when a valid blocking verdict is preserved. These are **offline saved
+records**, not proof of a newly reverified GitHub merge or agent execution.
+
+### Deterministic verification: no automatic blaming of the code
+
+`VERIFY` executes trusted roadmap check commands under `bash -lc`.
+A nonzero exit code **alone** cannot prove a test failed. The check classifier
+first recognizes known infrastructure problems (e.g. missing executables,
+shell exit codes 126/127, process termination, `ENOSPC`/disk full, permissions
+or memory exhaustion), which produce an **environment execution failure**.
+Recognizable assertion/test/linter diagnostics produce a **negative functional
+outcome** and enter `REPLAN`. Unrecognized nonzero results fail closed as
+`VERIFY_CHECK_UNCLASSIFIED` in the `PROTOCOL` category; they never
+automatically authorize the coding agent to change source.
+
+These signatures are deliberately conservative; they are not a semantic
+diagnosis of every shell tool. If a check does not expose recognizable failure
+evidence, the operator must investigate or improve the check contract.
+The orchestrator must not classify infrastructure failures as code defects
+merely to keep the automation running.
+
+### Persistence and crash recovery
+
+A normal attempt writes the structured result before marking its attempt
+terminal. If a crash interrupts a stage, recovery validates the saved result's
+attempt/stage identity and the stage-specific artifacts. Where a committed
+stage transition is independently verified, it can reconstruct the corresponding
+functional result; a partially executed coding step has **no invented positive
+verdict** and remains interrupted. Existing attempt journals retain their
+original `RECOVERED` or `INTERRUPTED` recovery status separately from the
+new `StepResult` execution dimension.
+
+## Configuration loading and pinning
+
+`cli.py` calls `load_config()` in `config.py`. Without `--conf`, it reads `./grind.toml` in the **current working directory** if present; otherwise built-in agent/logging defaults apply. `--conf PATH` selects a different, **required** TOML file. The loader rejects malformed TOML, unknown keys, unsupported adapters, malformed identifiers, or invalid logging settings. It computes the file's SHA-256 hash when one exists.
+
+The roadmap path comes from `[plan.roadmap].path` or `-r/--roadmap`. A guide is optional in configuration: `-g/--guide` or `[plan.guide].path` selects one exclusive document; otherwise the orchestrator resolves the guide from the configured prompt roots. Both TOML and CLI **relative** paths are relative to the process's current working directory, *not* the configuration file's directory. The CLI constructs `WorkflowContext`, the configured step adapters, and the default orchestrator. The roadmap execution definition, guide, configuration hash, and adapter identities are pinned for resumption: conflicting inputs require reconciliation, not implicit acceptance. The exact roadmap bytes are hashed separately for audit/provenance; status-only and equivalent-format edits are allowed between invocations. Details and a complete TOML example are in [Configuration](CONFIGURATION.md).
+
+## Roadmap parsing, identity and status reconciliation
+
+The [roadmap authoring guide](ROADMAP.md) explains the product-version
+roadmap and its use in project tracking. This section describes the
+corresponding implementation and persistence contract.
+
+roadmap.py lexes the strict version-2 Markdown subset before interpreting
+structural headings; literal fences, comments and indented code cannot
+introduce phantom PRs or fields. pr_identifiers.py owns the shared ID
+validation and portable collision key for parsing, controller validation
+and explicit selection. Invalid IDs are rejected before workflow effects;
+the forced branch-generation suffix namespace is reserved.
+
+A roadmap status is an operator declaration, distinct from a durable PR
+stage, step execution status and GitHub state. The selector and controller
+enforce roadmap holds before admitting work, without changing the saved
+stage, budget or artifacts. The explicit-selection gate is shared by
+normal and forced selection. IN_PROGRESS without a saved checkpoint
+requires reconciliation. Completion labels cannot satisfy dependencies:
+the orchestrator verifies the exact expected branch, base, PR identity,
+merge timestamp, merge commit and any saved reviewed head before advancing.
+A declaration cannot promote a partially executed or failed local
+checkpoint to DONE. Saved completions conflicting with a roadmap hold
+stop for reconciliation.
+
+The canonical roadmap definition digest excludes only status annotations
+from the parsed execution contract; it includes PR order and every
+execution-relevant field. A matching definition with a changed raw
+roadmap digest admits the new input snapshot and records the prior/new
+digest in roadmap_input_history. Original attempt manifests remain
+immutable. A legacy raw-only checkpoint is upgraded only with its
+exact original bytes and current validation. The same comparison function
+drives read-only diagnostics; no state is migrated by explain. No
+automatic roadmap rewrite, live status polling or status-driven worker
+cancellation is performed.
+
+See [Roadmaps](ROADMAP.md) for the user-facing convention, exact
+grammar, status aliases and examples.
+
+## Project initialization
+
+`grind init [--dir DIR]` is an offline CLI path, independent of
+`DefaultOrchestrator` and the workflow checkpoint. The implementation in
+`initialization.py` reads the canonical packaged configuration template
+and the supported packaged prompt files, then preflights all managed
+destination paths before writing. Directory traversal uses no-follow,
+descriptor-relative operations. Each missing file is written to a private
+temporary file, fsynced and published with an atomic no-replace link.
+Existing regular files, including concurrent creations, are preserved.
+Conflicting file types and symlinks stop initialization; a failed I/O
+operation can leave completed files, not an overwritten customization.
+Repeated initialization seeds newly missing files. Empty state-specific
+directories are not copied because they can change prompt selection.
+
+The command creates neither a Git checkout nor workflow state and invokes
+no external process. The packaged configuration and repository example
+are tested for byte equality and consistency with built-in defaults.
+Distribution smoke tests exercise initialization from installed wheels
+and source distributions.
+
+## Supplemental prompt templates
+
+Before workflow admission, `authoring_guides.py` resolves the fixed-name `pr_planning_authoring_guide.md` in the same roots as supplemental prompts. An explicit guide is exclusive. Automatic `first` stops at the first matching file, while `cumulative` includes all distinct roots in priority order. A multi-source effective guide is published once to a private SHA-256-named immutable file under `guide-inputs/`, after checking saved workflow input compatibility. The effective digest is the existing `guide_sha256` pin; original ordered source fingerprints and the effective composite are included in prompt provenance. Legacy single-guide hashes retain their original meaning. The effective text is included in PLAN, REPLAN and REVIEW. See [authoring guide lookup](CONFIGURATION.md#authoring-guide-lookup).
+
+Each agent invocation starts with the authoritative orchestrator-generated prompt. Before invoking its adapter, Codegrinder resolves optional plain-text templates from three roots: the invocation CWD's `.codegrinder/prompts/` (or `[prompts].directory`), the current workflow's `<state-dir>/prompts/`, and the installed package's `prompts/`. The configuration loader captures the primary path, independently of the location of `grind.toml`; the orchestrator does not resolve templates relative to an agent worktree.
+
+`[prompts].lookup = "first"` is the default. For each state it selects the first root with applicable `*.prompt.txt` files. `"cumulative"` selects applicable files from every root in search order, without visiting identical normalized roots twice. An exact basename is an override key within each step/state lookup: the first applicable copy wins, even if empty, and shadowed duplicates are not read, counted toward the size limit, or recorded as prompt sources. `grind init` seeds local copies with their original basenames so they override packaged copies. Within each root the existing lowercase state-specific directory replaces the general step directory even if empty (e.g. `plan/replan/` or `code/code_fixup/`); when it is absent, use files directly in `plan/`, `code/`, or `review/`. If the selected directory has no matching filenames, continue to the next root. An empty matching regular file counts as a match. Files within each directory are enumerated lexicographically. Missing matches at all roots add no supplemental text.
+
+Selection and aggregation are separate. Once the winning paths have been
+resolved, `prompt_templates.py` reads each selected file as a bounded
+snapshot and parses its optional first-line `<#` ... `#>` header.
+Processing instructions are validated separately from the body. The
+supported `prompt-order` directive is an integer defaulting to zero.
+Stable ascending numerical sorting across all selected files determines
+aggregation order; root precedence and per-directory lexicographic
+enumeration break ties. This order does not influence overrides or
+baseline placement. Headers are excluded from rendering, and only
+bodies undergo variable substitution. Empty/header-only winners retain
+their selection semantics.
+
+Invalid paths and files, unknown substitutions, oversized content, and
+malformed or unreadable templates stop execution; they do not trigger
+fallback. Size limits apply to complete selected files including headers
+(1 MiB per file, 4 MiB aggregate). Raw source fingerprints include the
+header, and the supplemental source entries in the attempt-specific
+manifest follow aggregation order. Shadowed headers are not parsed.
+The read-only `grind explain -c prompts -d` command uses the same lookup and header
+ordering functions to report selected, shadowed, missing and blocked
+candidates and the final ordered paths for every step/state. It reads
+bounded selected snapshots to inspect headers, but does not render
+bodies, validate substitutions, or display their contents. Duplicate
+files identify their winning path.
+
+Supported substitutions include `{{STATE}}`, `{{STEP}}`, `{{PR_ID}}`, `{{PATH_ROADMAP}}`, and `{{PATH_AUTHORING_GUIDE}}`. Planning, replanning and review also support `{{PATH_GENERATED_PLAN}}`: the absolute destination for `plan.md`, `plan-fixup-N.md` or `review-plan-N.md`, respectively, under the workflow state artifacts. Review writes a proposed plan only for a validated CHANGES_REQUIRED verdict. Codex receives the destination **as information** and must return the plan through `plan_markdown`; the orchestrator validates and writes the file itself. The bundled `prompts/plan/general.prompt.txt` specifies initial planning conventions; `prompts/plan/replan/general.prompt.txt` supplies corrective planning instructions for REPLAN. Both retain the low-reasoning-agent design constraints and benchmarking assumption. `prompts/review/general.prompt.txt` specifies review and proposed corrective plan instructions.
+
+See [Configuration](CONFIGURATION.md#supplemental-prompt-templates) for examples and the variable table.
+
+## Persistent state: where it lives and why
+
+Codegrinder does **not** keep its operational checkpoint inside the project's Git checkout. On Linux, unless `XDG_STATE_HOME` is defined, its root is:
+
+```text
+~/.local/state/codegrinder/<workflow-id>/
+├── state.json
+├── attempts/
+│   └── <PR-ID>/
+│       └── <attempt-id>.json
+├── logs/
+│   ├── _run/
+│   └── <PR-ID>/
+└── ... other workflow artifacts / checkpoints
+```
+
+The `<workflow-id>` is the **first 20 lowercase hexadecimal characters** (`0`–`9`, `a`–`f`) of SHA-256 over the **resolved repository path**, a newline, and the **resolved roadmap path**. It is an opaque, deterministic identifier—not a human-readable project name or configurable slug. It therefore **never contains spaces or uppercase letters**. Spaces in repository or roadmap paths are hashed as input; there are no spaces in the output to replace with dashes. Changing either input path changes the identifier, even if the repository contents are identical. Setting `XDG_STATE_HOME` replaces `~/.local/state` as the root. This prevents two checkouts or roadmaps from accidentally sharing a checkpoint. The exact computed `state.json` path is displayed by `grind explain` whenever both repository and roadmap can be resolved. A custom `[logging].directory` relocates **operational logs only**, not `state.json`.
+
+`state.json` is the durable **workflow index/checkpoint**, not a substitute for GitHub or the worktree. It records frozen workflow inputs/adapter identities and per-PR progress: current stage, fixup count, plan/feedback and coding-result references, published PR number/URL/HEAD, accepted review HEAD, merge evidence, and the current execution record (attempt ID, stage, status, baseline, process identity, recovery decision, and terminal evidence where available). The per-attempt JSON files form an audit journal so an interrupted `RUNNING` checkpoint can be correlated with a **specific** invocation. They include baseline Git HEAD, fingerprint of tracked/staged/untracked worktree changes, process identity (including Linux boot and process-start identifiers when available), and sanitized terminal evidence. Raw agent transcripts and secrets are not copied into these records.
+
+State and attempt-journal writes use atomic replacement and file/directory `fsync`. The workflow has a single-runner lock; another invocation cannot concurrently mutate the same workflow. The orchestrator uses its saved state to decide **what to inspect**; it does not interpret saved stage labels or `DONE` as proof that external operations happened.
+
+## Read-only diagnostic collection
+
+`diagnostics.py` uses lazy shared local input snapshots and separate
+overview/category renderers. The CLI can select config, roadmap, prompts
+or state, with an independent details flag, or all categories. Prompt
+inspection reuses runtime selection and ordering without rendering
+bodies. State-only inspection does not resolve guides or parse a
+roadmap. Detailed state inventories in `diagnostic_state.py` use
+bounded no-follow directory/file reads, allowlisted journal metadata
+and no worktree traversal. They do not acquire the runner lock or verify
+historical artifact payloads. See [Diagnostics](DIAGNOSTICS.md) for
+the operator contract and inspection limits.
+
+## Concurrency: running several `grind` instances
+
+Codegrinder supports multiple terminals or processes on one machine, but its
+**current mutual-exclusion boundary is the workflow**, not the entire Git
+repository or host. This is important when two roadmaps target the same checkout.
+
+### What is locked today
+
+The normal `grind run` CLI computes a state directory from the **resolved Git
+repository path** and **resolved roadmap path** (see the preceding section).
+The directory contains `runner.lock`, which the CLI opens and locks with an
+exclusive, nonblocking Linux advisory filesystem lock:
+
+```python
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+```
+
+If another `grind run` already holds that lock, the second invocation
+**does not queue or wait**. It prints `STOP: ANOTHER_RUNNER_ACTIVE` and exits
+with status **2**, before it constructs or runs its orchestrator. The lock is
+held until that `grind run` exits, including while it remains in
+`WAIT_MERGE` awaiting CI or a GitHub merge. The operating system releases the
+lock when the file descriptor closes, including after a process terminates;
+the `runner.lock` file can remain on disk and should not be manually deleted
+to bypass locking.
+
+```mermaid
+flowchart TD
+  A["Terminal A: grind run"] --> K["Workflow directory:<br/>repository + roadmap hash"]
+  B["Terminal B: grind run<br/>same repository + roadmap"] --> K
+  K --> L{"runner.lock<br/>exclusive nonblocking flock"}
+  L -->|first holder| R["Run workflow<br/>lock held through WAIT_MERGE"]
+  L -->|lock already held| S["STOP: ANOTHER_RUNNER_ACTIVE<br/>exit code 2"]
+```
+
+The lock is **advisory**: it coordinates invocations using the same lock path,
+not unrelated programs modifying the checkout. It is acquired by the CLI
+(`single_runner` in `engine.py`), not automatically by direct callers of
+`DefaultOrchestrator`; embedding applications must provide equivalent
+exclusion. `grind explain` is read-only and does not acquire this lock. It can
+run alongside a workflow and shows a saved checkpoint, not a synchronized or
+GitHub-reverified status.
+
+### Concurrency decision table
+
+| Simultaneous commands or environments | Current outcome | Explanation |
+| --- | --- | --- |
+| Two `grind run` commands with the same resolved repository and roadmap, using the same state root | **Second stops** | Identical workflow directory and `runner.lock` |
+| Same repository and roadmap, but different `grind.toml` or guide options | **Second stops**, if the state root is shared | Configuration and guide do **not** contribute to the workflow ID; they are separately pinned for resume |
+| Same repository, **different roadmap paths** | **Both may run** | Different workflow IDs and locks, even when the PRs overlap |
+| Different Git repository paths | **Both may run** | Separate workflow IDs and state directories |
+| `grind run` beside `grind explain` | **Both permitted** | `explain` reads but does not execute agents or take a runner lock |
+| Same repository/roadmap with different `XDG_STATE_HOME` values | **Both may run** | Different lock-file roots defeat mutual exclusion |
+| Direct `DefaultOrchestrator` usage without caller-managed locking | **No CLI lock guaranteed** | The caller bypasses `single_runner` |
+
+**Risk when different roadmaps share one repository:** Even though their state
+and worktree paths are separate, both may create or update a Git branch named
+`prflow/<PR-ID>`, publish conflicting GitHub PRs, interfere with Git worktree
+and ref operations, or modify overlapping code. Tests and performance
+benchmarks may also contend for CPU, memory, disk or network resources—even
+when the workflows use different repositories. Distinct state directories are
+**not** proof of safe parallel operation.
+
+### Recommended stronger model — not implemented
+
+A future concurrency design should introduce two complementary levels of
+mutual exclusion, acquired in a consistent order and released reliably:
+
+| Proposed lock | Scope | Purpose |
+| --- | --- | --- |
+| Repository lock | One canonical Git checkout, **independent of roadmap or state directory** | Prevent overlapping PR/branch/worktree operations by different roadmaps |
+| Workflow lock (existing) | Resolved repository + roadmap | Protect a particular workflow's state, journal and recovery |
+
+For reproducible performance benchmarks, a separate **optional host-level
+resource lock** could prevent workflows in *different repositories* from
+benchmarking on the same host simultaneously. This is a proposed safeguard,
+not a capability available in the current implementation.
+
+**Operational guidance until these safeguards are implemented:** Run at most
+one `grind run` against a given Git repository at a time, use a consistent
+`XDG_STATE_HOME`, and do not launch concurrent performance benchmarks on a
+shared host. Codegrinder's existing workflow-scoped lock prevents duplicated
+invocations of *one* workflow; it does **not** enforce repository-wide or
+host-wide isolation.
+
+## Explicit PR selection and controlled forced planning
+
+Normally `grind run` uses the injected `PRSelector` to execute the
+first unfinished eligible roadmap PR and continue through later PRs.
+The operator can instead specify **one exact roadmap identifier**:
+
+```bash
+grind run --pr BM-15
+grind run --pr BM-15 -f
+# or: grind run --pr BM-15 --force
+```
+
+Identifiers are matched **exactly** to roadmap `## <PR-ID>: ...` headings;
+spaces are not permitted by the versioned roadmap parser (`"PR 15"`
+is not a valid ID; `PR-15` or `BM-15` is). `--pr` executes **only that
+PR**, not all remaining roadmap entries. Once GitHub confirms the selected
+PR merged, the invocation exits without claiming the whole roadmap is done.
+`-f/--force` is invalid without `--pr`.
+
+### Normal explicit selection
+
+Before launching agents, Codegrinder inspects all saved PR entries under
+the workflow's exclusive `runner.lock`. It distinguishes a **recovery
+conflict** (e.g. an interrupted `RUNNING` attempt or failed attempt) from
+a **selection conflict** (e.g. another PR legitimately waiting for merge).
+An explicit selection never silently recovers an unrelated incomplete PR.
+
+If there is any conflict, `grind run --pr BM-15` returns a warning and
+does not start agents:
+
+```text
+STOP: RECOVERY_REQUIRED: requested BM-15; unfinished execution: ...
+Run 'grind run' to reconcile the existing workflow, or
+'grind run --pr BM-15 -f' to request a controlled fresh PLAN.
+```
+
+For a healthy unfinished previous PR the warning begins
+`PR_SELECTION_CONFLICT`. Neither warning claims that force is always safe
+or available. An unknown PR ID, already merged PR, invalid input, or
+unmerged/unverified required dependency is rejected regardless of force.
+Completed dependencies are **reverified against GitHub**, not assumed
+from a saved `DONE` label.
+
+### Forced supersession — safety boundary
+
+`grind run --pr BM-15 -f` authorizes abandoning an unfinished *operator
+workflow*, **not** deleting its evidence, bypassing source scope restrictions,
+or killing a previous agent process. Before changing state, the orchestrator
+rejects:
+
+- Any previous worker that is still **ACTIVE**, whose identity/status is
+  **UNKNOWN**, or whose launch is ambiguous without a recorded process ID
+  (including supposedly completed attempts that lack their launched
+  child's identity)
+- An interrupted untracked `PUBLISH` / GitHub operation, invalid attempt
+  journal, or legacy state without sufficient evidence
+- The target PR already published under its previous execution (requires
+  external GitHub reconciliation first), including a remote branch from a
+  prior forced generation whose publication cannot be ruled out
+- Any unmet dependency, existing candidate branch/worktree, active runner
+  lock, or unverified repo state
+- Any configuration/roadmap/guide hash mismatch, or failed agent preflight
+
+After these checks, Codegrinder persists an audit event, marks eligible
+previous `RUNNING` attempts `SUPERSEDED`, and retains their process
+evidence and journals. Older, unfinished PR entries become `STOPPED` with
+a `superseded_by` reference, so normal sequential execution does not
+silently restart them. A previous attempt of the **selected** PR is
+snapshotted under `<state-dir>/overrides/<PR-ID>/<generation>.json`
+and referenced by its SHA-256 digest. Original logs and artifacts are
+retained.
+
+The new planning attempt uses a **distinct branch, worktree, and artifact
+directory**, based on a monotonically increasing generation:
+
+```text
+branch:       prflow/BM-15-force-00000001
+worktree:     <state-dir>/worktrees/BM-15-force-00000001
+new artifacts:<state-dir>/artifacts/BM-15-force-00000001
+old artifacts:<state-dir>/artifacts/BM-15       (untouched)
+```
+
+Any existing file changes in the previous worktree remain untouched.
+No previous branch is reset, PR is deleted, or verification/review check
+is bypassed. The newly selected PR begins at **PLAN**, then follows the
+usual plan/coding/verification/publication/review/merge state machine. An
+additional force invocation creates a *new* generation, not a reuse of the
+earlier forced worktree. If the prior target has a published PR, an operator
+must reconcile/close that PR first rather than creating a competing PR with
+the same roadmap identifier.
+
+The lifecycle emits `PR_SELECTION_OVERRIDE`,
+`RECOVERY_OVERRIDE_REQUESTED`, `RECOVERY_OVERRIDE_APPROVED`,
+`ATTEMPT_SUPERSEDED`, and `FORCED_PLANNING_STARTED` events as
+applicable. `state.json` retains the last selected override and an
+append-only list of override metadata; `grind explain -c state -d` reports the
+latest stored selection and supersession. It does **not** claim a force
+operation is safe from offline evidence alone; process, Git, and workspace
+checks are performed only by the locked execution path.
+
+### Operator decision table
+
+| Requested action and evidence | Decision |
+| --- | --- |
+| `grind run` | Existing automatic crash recovery then sequential PR selection |
+| `grind run --pr BM-15`, no conflicting state, satisfied dependencies | Run only BM-15 from its existing durable stage |
+| `--pr` while another attempt needs recovery or another PR is unfinished | Stop with actionable warning; no silent recovery |
+| `--pr BM-15 -f`, previous agents provably exited, no remote target conflicts | Audit supersession, create isolated workspace, start fresh PLAN |
+| `--force` but prior worker is active/unknown, Git operation ambiguous, or journal invalid | Stop for manual reconciliation |
+| `--force` but required dependency not verified merged | Stop; never skip dependency |
+| `--force` and target already published or completed | Stop; do not create duplicate PR |
+| `grind run -f` without `--pr` | Invalid configuration |
+
+The override changes **selection** and the authorized planning workspace,
+not the workflow's correctness contracts. The existing per-workflow lock
+still does not provide a repository-wide lock; concurrent separate
+roadmaps remain unsafe (see [Concurrency](#concurrency-running-several-grind-instances)).
+
+## Restart and crash recovery
+
+Recovery is **evidence-driven and fail-closed**. Before launching agents or selecting another PR, `RecoveryCoordinator.reconcile()` inspects unfinished attempts, ensures the matching journal is present and valid, checks whether a prior agent process is still active (guarding against PID reuse), compares the current worktree to the baseline, and examines any attempt-specific terminal or publishing evidence. An already committed transition is checked against the artifacts required for its destination stage.
+
+```mermaid
+flowchart TD
+  A["Saved RUNNING attempt"] --> B{"Journal valid?<br/>Prior process definitely exited?"}
+  B -->|no / unknown| S["STOP — manual reconciliation"]
+  B -->|yes| C{"Stage and evidence"}
+  C -->|read-only or verify; unchanged tree| R["Safe retry"]
+  C -->|coding; valid matching terminal result| V["Resume at VERIFY"]
+  C -->|coding; launched + partial allowed edits| P["Preserve edits → REPLAN"]
+  C -->|coding; no result + no edits| S
+  C -->|publish; exact PR/base/HEAD confirmed| Q["Adopt existing PR → REVIEW"]
+  C -->|wait for merge| M["Retry merge query"]
+  C -->|already committed transition, evidence valid| T["Reconcile recorded transition"]
+  C -->|anything conflicting| S
+```
+
+### Recovery decision matrix
+
+This table summarizes the *implemented* conservative outcomes. Rows are evaluated only after checkpoint/journal integrity and prior-process safety have been established. An ambiguous branch always stops; a “retry” does not mean the system ignores identity or worktree checks.
+
+| Observed condition at restart | Required evidence/guard | Recovery decision |
+| --- | --- | --- |
+| No interrupted attempt; ordinary saved checkpoint | Inputs and prior completion evidence remain reconcilable | Continue normal processing |
+| `RUNNING` attempt missing/invalid journal, or legacy in-progress state without attempt evidence | None can establish safe execution identity | **STOP** for manual reconciliation |
+| Prior process active or process identity uncertain | Cannot prove the old worker exited | **STOP**; do not launch duplicate agent |
+| Attempt began but launch is recorded `NOT_STARTED` | Baseline/preparation evidence consistent | Retry preparation; coding may retry if worktree exactly matches baseline |
+| Interrupted `PLAN`, `REPLAN`, `REVIEW`, or `VERIFY` | Previous process exited, matching HEAD and unchanged fingerprint; read-only rules respected | Safe retry same stage |
+| Interrupted `PLAN`/`REPLAN` while process launch is uncertain | `LAUNCHING` but no process identity | **STOP** |
+| Interrupted `CODE` or `CODE_FIXUP`, trusted successful `CodingResult` | Same attempt/PR/phase/model; successful exit; validated allowed paths and HEAD | Record result and resume at `VERIFY`; **do not recode** |
+| Coding not launched | `NOT_STARTED` with identical baseline snapshot | Retry coding |
+| Coding process exited, no valid result, *partial changed* worktree | Known exited process; same HEAD; every changed file is in allowed scope | Keep partial edits; create recovery feedback; enter `REPLAN` before any further coding |
+| Coding launched, no trusted result and *unchanged* worktree | External side effects cannot be excluded | **STOP**, not a speculative retry |
+| Coding result missing/malformed/mismatched or edits out of scope | Terminal proof or scope integrity fails | **STOP** |
+| Interrupted `PUBLISH` | Existing PR uniquely matches expected branch, base, and worktree HEAD | Adopt confirmed PR; move to `REVIEW` (never blindly recreate) |
+| Publish cannot be confirmed, conflicts with recorded SHA/base/number | Inadequate GitHub evidence | **STOP** |
+| Interrupted `WAIT_MERGE` | Safe to check external merge status again | Retry merge query; only confirmed merge advances roadmap |
+| Stage advanced in `state.json` but attempt still `RUNNING` | Transition legal and stage-specific artifact/PR/merge evidence valid | Mark committed transition reconciled, not a duplicate execution |
+| Changed HEAD, modified read-only worktree, invalid attempt/state, missing evidence, unknown stage | Cannot prove safe continuation | **STOP** |
+
+A stop requires operator investigation; Codegrinder does not guess whether an external side effect occurred. In particular, this design does **not** guarantee exactly-once execution of arbitrary agent actions. `grind explain` provides a read-only snapshot of the saved attempt and possible recovery blocker; it does **not** execute reconciliation or repair state.
+
+## Structured agent handoffs: coding report and independent review
+
+The coding harness (Pi) writes a JSONL event stream containing progress,
+intermediate assistant/tool messages, and terminal events. The adapter drains
+stdout/stderr concurrently to restricted diagnostic artifacts, but does **not**
+pass that full stream to Codex. It selects the **last completed assistant
+`message_end`**, checks that the process exited successfully and the agent
+emitted a non-aborted `agent_settled`, verifies provider/model identity, and
+extracts only `type: "text"` content blocks. Tool results, thinking blocks,
+intermediate assistant messages and raw stderr are excluded.
+
+The nonempty, size-bounded final report is stored as an attempt-specific
+`<phase>-<fixup-number>-<attempt-id>.report.md` under
+`<state-dir>/artifacts/<PR-ID>/` (for example,
+`code-0-BM-01-00000001.report.md`). The report is written privately and
+atomically. The normalized `CodingResult` records its exact path and
+SHA-256 digest along with existing process/attempt metadata; `state.json`
+stores that result and the latest successful coding attempt ID. A completed
+process without validated report evidence is **not** a completed coding step.
+
+```mermaid
+flowchart TD
+  Pi["Pi JSONL: progress, tools, messages, settled"] --> Extract["Select final assistant message_end<br/>extract text blocks only"]
+  Extract --> Evidence["Private report.md + SHA-256<br/>attempt-scoped CodingResult"]
+  Evidence --> Verify["VERIFY code scope and deterministic checks"]
+  Verify --> Publish["PUBLISH PR at frozen commit"]
+  Publish --> Review["REVIEW: Codex receives untrusted coding report,<br/>PR requirements, frozen plan, diff and test evidence"]
+  Review -->|PASS| Wait["WAIT_MERGE"]
+  Review -->|CHANGES_REQUIRED| Feedback["Persist review-plan-N.md + summary/reference<br/>feedback-N.json"]
+  Feedback --> Replan["REPLAN: Codex gets all feedback history,<br/>prior plan and actual worktree"]
+```
+
+Before passing the report to review, the orchestrator independently derives its
+expected artifact path from PR, phase, fixup number and attempt ID, verifies
+that it belongs to the **latest coding attempt**, checks its digest, validates
+size and encoding, and refuses symlinks. The review prompt treats the report
+as **untrusted claims**, not permission to bypass reviewing the actual Git diff,
+required checks or acceptance criteria. After a fixup, the reviewer receives
+the **fixup report**, not the superseded initial coding report.
+
+On crash recovery, the same evidence checks apply before a recovered coding
+attempt can advance to `VERIFY`; a missing, mismatched, invalid or tampered
+report causes a fail-closed stop, never speculative re-execution. Previously
+saved coding results without the report metadata cannot be assumed safe to
+recover. The attempt journal remains the authority for whether the original
+worker exited.
+
+By contrast, Codex planning/review uses `--output-schema` and a dedicated
+JSON artifact, rather than parsing its console narration. The review result
+must have a validated `verdict`, brief `summary`, and `plan_markdown`.
+PASS and STOP require an empty plan_markdown. On CHANGES_REQUIRED, the
+orchestrator validates the plan against the same minimum structural
+requirements as planning and pins it as `review-plan-N.md`, even if
+no correction budget remains. For an admitted correction it writes
+`feedback-N.json` with the summary and pinned plan reference, then
+supplies the complete review plan (including findings) as plan_markdown,
+its summary, the previous frozen plan and all earlier feedback to the
+same PR's next planning invocation. These are mandatory baseline prompt
+inputs, not optional supplemental template substitutions. Missing,
+unpinned, tampered or invalid required feedback stops before planning
+agent invocation. Historical structured findings remain readable;
+deterministic verification failures still use synthetic structured
+findings. The reviewer does not directly invoke coding: REPLAN must
+independently validate and produce an approved plan before CODE_FIXUP.
+
+The implementation boundaries are
+`adapters/pi.py` (JSONL consumption),
+`coding_reports.py` (shared extraction and integrity validation),
+`interfaces.py` (`CodingResult`),
+`engine.py` (prompt handoffs), `adapters/codex.py` (schema JSON),
+and `recovery_runner.py` (restart reconciliation).
+
+## Observability and relevant source files
+
+The orchestrator logs INFO-level start/finish events around each step, with state, disposition, and duration, plus stop/error events. Console and rotating file outputs are independently configurable and may both be enabled. Persistent file logs default to the state directory's `logs/_run/` and `logs/<PR-ID>/`; raw agent stdout/stderr are separate restricted diagnostics. See [Configuration](CONFIGURATION.md) for log settings.
+
+For further reading: `src/codegrinder/cli.py` (entry point and state path), `config.py` (loader/factory), `interfaces.py` (contracts), `engine.py` (state machine), `selection.py` (PR ordering), `recovery.py` and `recovery_runner.py` (recovery), `diagnostics.py` (`explain`), `run_logging.py` (logging), and `adapters/` (agent harnesses).
+
+## Authentication health and suspension
+
+Authentication checks are orchestrator-owned operational gates, not
+Planning/Coding/Review steps. The CLI injects an authentication monitor
+with per-identity and per-refresh-mode check scheduling. At each eligible
+boundary, fixed agent identities and the selected attempt's adapter are
+checked before attempt admission. During execution the adapter's
+health callback performs non-refreshing checks on the same owner thread;
+the existing child-process cleanup paths terminate interrupted agents.
+Long deterministic checks use the same monitored communicate loop.
+Model preflight and functional verdicts remain separate from these checks.
+
+An authentication-specific runtime or monitor failure is represented
+by a sanitized report, persisted in state.json under
+`authentication_checks` and `authentication_suspension`. A stage not
+started remains unstarted; a RUNNING attempt retains its original
+identity, baseline, process and admission evidence, with an additional
+`authentication_interruption` record. No successful step result or
+negative code-quality finding is fabricated. No extra attempt slot is
+charged for a health check. A new invocation rechecks authentication
+and passes the unchanged attempt through normal recovery before any
+further agent execution. In particular, an exited coding process with
+no validated result and unchanged worktree remains ambiguous, while
+in-scope partial edits require the existing continuation planning
+procedure. Successful reauthentication is not itself recovery evidence.
+
+The monitor never requests credentials or logs raw authentication
+stdout/stderr. Expiry metadata is optional and independently represents
+access and refresh tokens. No unsupported expiry is guessed. See
+[Configuration](CONFIGURATION.md#authentication-monitoring).
+
+## File-backed step inputs and handoff integrity
+
+Agent adapters do not pipe one another's raw stdout. The orchestrator
+owns typed task/result contracts and the durable artifacts. Before
+admitting and launching each journaled agent invocation (PLAN, CODE,
+REVIEW, REPLAN, CODE_FIXUP), it assembles the complete prompt, including
+selected supplemental templates, writes its UTF-8 bytes privately and
+atomically, then writes the version-1 provenance manifest.
+
+```text
+<state-dir>/
+  inputs/<PR-ID>/
+    <attempt-id>.prompt.md
+    <attempt-id>.manifest.json
+  artifacts/<PR-ID>/
+    plan.md
+    feedback-1.json
+    plan-fixup-1.md
+    code-0-<attempt-id>.report.md
+  attempts/<PR-ID>/<attempt-id>.json
+  state.json
+```
+
+Forced selections use their distinct worktree/artifact label for the
+input directory; the attempt counter remains monotonic. Both files
+are mode 0600 in a mode-0700 directory, fsynced and published without
+replacing conflicting prior bytes. An identical orphan can be adopted;
+a differing artifact at the same identity is a stop. The state and
+attempt journal pin both SHA-256 digests, byte counts and paths before
+the subprocess is launched. A manifest records PR ID, attempt ID,
+stage, phase, selected adapter identity, worktree baseline, prompt
+encoding and provenance sources (absolute path, role, digest, byte
+count). Sources include the frozen roadmap/guide, applicable schema
+and supplemental templates (complete original bytes, including headers, in aggregation order), active plan, applicable current and prior
+feedback, coding report and available check logs. A source digest
+describes its snapshot at prompt assembly: mutable check logs may
+subsequently be replaced, but the exact prompt including excerpts
+remains available.
+
+The adapter verifies its prompt bytes and manifest digest against the
+task's reference. Pi uses a private anonymous temporary file as stdin
+in JSON mode, eliminating the per-argument OS limit and prompt exposure
+in argv. Both Codex adapters also use stdin; the Pi model preflight
+probe uses stdin too. Stdout/stderr retain their existing JSONL or
+diagnostic roles. The 16 MiB UTF-8 limit for prompt and immutable
+handoff artifacts is a local safety bound, not a guarantee that the
+model's context window or output budget can handle that much input.
+Review log snapshots are bounded at 128 MiB per file; their existing
+small text tails are embedded in the review prompt. Codegrinder does
+not estimate provider token counts heuristically.
+
+`plan.md`, `plan-fixup-N.md`, `review-plan-N.md`, and `feedback-N.json` are persisted
+with immutable names and pinned in the PR's `handoff_artifacts` index
+before advancing the stage. Consumers verify the pinned bytes rather
+than trust current filenames or headings. The compatibility
+`fixup.json` is not an authoritative input. Review findings still
+require a new approved corrective plan before CODE_FIXUP. Coding
+report verification retains the existing attempt-bound digest check.
+
+A resumed RUNNING attempt with recorded prompt provenance must match
+the attempt journal and independently derived paths, both file digests
+and manifest identity. A recovered plan or feedback transition must
+prove its handoff digest. Missing/conflicting/tampered evidence fails
+closed; no prompt artifact authorizes replay of uncertain side effects.
+Legacy attempts without prompt provenance retain the existing recovery
+rules, but consumption of an unpinned plan/feedback or recovery of its
+committed transition is refused. Do not regenerate a digest from
+unverified legacy bytes to bypass the gate.
+
+`PROMPT_PERSISTED` operational events contain only metadata including
+`prompt_bytes`; `grind explain -c state -d` exposes saved prompt/manifest paths,
+digest and byte count without loading their contents or claiming live
+verification. Input files can contain confidential project information.
+They are not placed in the target checkout, committed, or automatically
+deleted. Treat the runner and its state directory as trusted; hashes
+are integrity evidence, not protection from an adversary able to
+rewrite both the state and the files. Direct library calls without an
+orchestrator attempt journal remain compatible with string tasks.

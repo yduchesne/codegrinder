@@ -1,0 +1,1074 @@
+# Configuring Codegrinder
+
+Codegrinder's `grind` CLI executes a PR roadmap. You can configure its plan/code/review models, roadmap and authoring-guide files, and operational logging in a TOML file called `grind.toml`. A TOML file is a human-readable text file with named tables such as `[steps.plan]` and `key = value` entries. The repository includes a copyable [example](../grind.toml.example).
+
+## Quick start
+
+From **the target Git checkout**, run `grind init` to seed a default
+`grind.toml`, a project-local planning authoring guide and supplemental
+prompt templates, then edit the roadmap, provider and model settings. The initializer uses installed
+package resources; a Codegrinder source checkout is not required.
+The [repository example](../grind.toml.example) mirrors the canonical
+packaged template.
+
+```bash
+grind init
+# Edit grind.toml and create/select the roadmap; customize the guide if needed.
+grind explain
+# Run ONLY after verifying paths, exact models, GitHub access and required CI:
+grind run
+```
+
+Follow [Getting started](GETTING_STARTED.md) for complete, copy/pasteable
+roadmap and `grind.toml` creation examples, including a real CI-check gate.
+See [Installation](INSTALLATION.md#external-cli-installation-and-authentication)
+for Codex, Pi and GitHub authentication, and
+[Troubleshooting](TROUBLESHOOTING.md) for errors.
+
+`grind explain` defaults to a compact workflow overview but **does not** invoke
+agents, contact GitHub, change the worktree, or write logs/checkpoints.
+See [Diagnostics](DIAGNOSTICS.md) for category selection and detail options.
+`grind run` requires a valid roadmap configured in TOML or supplied as a
+CLI flag. The authoring guide is discovered automatically unless an explicit
+path is selected. Execution initiates real agent and GitHub actions.
+
+## Project initialization
+
+```bash
+grind init
+grind init --dir /path/to/project
+```
+
+`--dir` defaults to the invocation CWD. Relative paths are relative to CWD,
+and absolute paths and `~` expansion are supported. Missing target
+directories are created. The command does not change your shell's CWD.
+
+The initializer uses the packaged `codegrinder/grind.toml.example` as its
+canonical configuration seed, mirrored by the repository example. All
+default model, attempt, prompt, logging and authentication settings are
+explicit; the project-specific roadmap and guide path tables are commented
+out. The two sample files are verified to be identical by tests.
+
+The packaged `pr_planning_authoring_guide.md` and all supported packaged
+`*.prompt.txt` files are copied into `.codegrinder/prompts/`, with exact
+relative directories, filenames and bytes. Empty or unsupported template directories are not copied. Existing
+regular files are preserved, including customized authoring guides,
+custom prompts and existing TOML.
+Initialization does not parse, merge or repair an existing configuration.
+Even if it specifies an alternate prompt directory, initialization always
+seeds the default project-local directory. An explicit `--conf` is not
+accepted with `init`; use `--dir` to choose the target instead.
+
+The command preflights managed destination paths, refuses conflicting
+file types and symlink components, and publishes each new file atomically
+without overwriting any file. New directories and files use private
+permissions (0700/0600, subject to umask). A successful repeat is a no-op
+unless packaged guide or template files are missing. An interruption or I/O error
+may leave already-completed files; rerunning is safe after correcting the
+cause. Initialization does not invoke external CLIs, require Git, acquire
+a workflow lock, or create workflow state. Run it before starting a
+workflow; normal configuration pinning still applies if initialization
+introduces a new TOML file into an already pinned workflow.
+
+## Complete TOML structure
+
+```toml
+# Paths are relative to your current working directory, NOT this file.
+[plan.roadmap]
+path = "docs/ROADMAP.v2.md"
+
+[plan.guide]
+path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
+
+[prompts]
+directory = ".codegrinder/prompts"
+lookup = "first"
+
+[steps.plan]
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "high"
+max_attempts = 3
+
+[steps.code]
+adapter = "pi"
+provider = "deepseek"
+model = "deepseek-flash"
+reasoning_effort = "high"
+max_attempts = 3
+
+# Optional: insert [[steps.code.overrides]] here to escalate to Codex
+# from coding attempt 2. See the "Attempt routing" section below.
+
+[steps.review]
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "high"
+max_attempts = 3
+
+[logging]
+level = "INFO"
+max_bytes = 10485760
+backup_count = 5
+stdout = true
+files = true
+# directory = "/tmp/codegrinder/my-project"
+```
+
+This is the structure currently accepted by `config.py`. Sections may be omitted if their values have built-in defaults; the roadmap has no built-in path default; the authoring guide uses automatic lookup unless explicitly selected. You may put `grind.toml` outside the repository and point to it with `--conf`.
+
+### Tables and values
+
+| TOML key | Meaning | Default / rules |
+| --- | --- | --- |
+| `[plan.roadmap].path` | Versioned Markdown PR roadmap | No default; required by `run` unless `-r` is supplied |
+| `[plan.guide].path` | Optional exclusive detailed PR plan authoring guide | Automatic guide lookup when omitted; `-g` overrides this path |
+| `[prompts].directory` | Primary supplemental template root, relative to invocation CWD or absolute | `.codegrinder/prompts` |
+| `[prompts].lookup` | Search strategy across prompt roots | `first` (default) or `cumulative` |
+| `[steps.plan].adapter` | Planning harness | `codex` only |
+| `[steps.plan].model` | Exact planning model ID passed to Codex | `gpt-6-sol` |
+| `[steps.plan].reasoning_effort` | Codex reasoning effort | `high`; one of `low`, `medium`, `high`, `xhigh` |
+| `[steps.plan].max_attempts` | Maximum total initial + corrective planning agent invocations per PR Cycle | `3`; integer 1–100 |
+| `[steps.code].max_attempts` | Maximum total initial + corrective coding agent invocations per PR Cycle | `3`; integer 1–100 |
+| `[steps.review].max_attempts` | Maximum total independent review agent invocations per PR Cycle | `3`; integer 1–100 |
+| `[steps.code].adapter` | Coding harness | `pi` (default) or `codex`; Codex coding uses `workspace-write` |
+| `[steps.code].provider` | Provider ID passed to Pi | `deepseek` for Pi; **not allowed for Codex** |
+| `[steps.code].model` | Exact coding model ID | `deepseek-flash` |
+| `[steps.code].reasoning_effort` | Coding reasoning effort | `high`; Pi supports `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; Codex supports `low`, `medium`, `high`, `xhigh` |
+| `[steps.review].adapter` | Independent review harness | `codex` only |
+| `[steps.review].model` | Exact reviewing model ID | `gpt-6-sol` |
+| `[steps.review].reasoning_effort` | Codex reviewing effort | `high`; same choices as planning |
+| `[[steps.<step>.overrides]]` | Complete adapter configuration applied from a specified attempt | Optional array of tables on `plan`, `code`, `review` |
+| `from_attempt` | First **one-based** attempt using that override | Integer from `1` to that step's `max_attempts`; entries strictly increasing |
+| `[logging].level` | Operational log severity threshold | `INFO` |
+| `[logging].max_bytes` | Size of each rotating log file | `10485760` (10 MiB) |
+| `[logging].backup_count` | Number of rotated backups per log | `5` |
+| `[logging].stdout` | Emit operational logs to stdout | `true` |
+| `[logging].files` | Emit rotating operational log files | `true` |
+| `[logging].directory` | Optional **log** root, with `_run/` and `<PR-ID>/` children | By default, workflow state directory's `logs/` |
+
+Both `logging.stdout` and `logging.files` can be enabled at once; disabling both is rejected. The directory setting changes **logs only**, not the persistent workflow checkpoint or attempt journal. Avoid storing credentials in the TOML file; configure agent authentication in Codex and Pi themselves. Model IDs are passed exactly to the harnesses and preflight-checked; Codegrinder does not auto-substitute another model.
+
+## Adapter-specific settings and accepted values
+
+Codegrinder validates each setting **for the selected adapter**, both
+in a base `[steps.<step>]` table and in each conditional
+`[[steps.<step>.overrides]]` table. **`provider` is Pi-only. It is
+invalid for Codex**, even in a coding override.
+
+| Setting | Codex adapter | Pi adapter |
+| --- | --- | --- |
+| `adapter` | `"codex"`: valid for `plan`, `code`, `review` | `"pi"`: valid for `code` **only** |
+| `provider` | **Forbidden: omit this key entirely** | Required for a complete Pi override; an exact Pi provider ID such as `"deepseek"` |
+| `model` | Required in a complete override, e.g. `"gpt-6-sol"` | Required in a complete override, e.g. `"deepseek-flash"` |
+| `reasoning_effort` | **`"low"`, `"medium"`, `"high"`, `"xhigh"`** | **`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`** |
+| Native CLI option | Codex `-c model_reasoning_effort=<value>` | Pi `--thinking <value>`; Codegrinder TOML still uses `reasoning_effort` |
+
+These are the **exact, case-sensitive constants accepted by the
+current Codegrinder adapters**. For example, `"extra-high"` is
+**not** a valid spelling; use `"xhigh"`. `"max"` is accepted by the
+Pi adapter but **not** by Codegrinder's Codex adapter.
+
+**Per-model compatibility:** a particular model or provider can
+support a smaller subset of its adapter's values. Codegrinder
+does **not** maintain an exhaustive, constantly changing
+model-by-model capability matrix. It validates the listed
+adapter-level values and preflights the *selected* model/effort at
+runtime; incompatible pairings stop without automatic substitution.
+Consult the [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning),
+the [Pi model/thinking settings](https://docs.pi.dev/latest/settings),
+or the installed CLI's model catalog for the **exact model** in
+use. A valid TOML value does not guarantee a particular model
+implements it.
+
+Provider and model names are **not fixed enumerations**. The names
+in the examples are illustrative; the external CLI must actually
+support and authorize the chosen provider and model.
+
+The two valid **alternative** coding configurations are:
+
+```toml
+# Pi coding: provider is required for an explicit Pi override.
+[steps.code]
+adapter = "pi"
+provider = "deepseek"
+model = "deepseek-flash"
+reasoning_effort = "high"
+```
+
+```toml
+# Codex coding: do NOT add provider, including for a code step.
+[steps.code]
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "high"
+```
+
+Use **only one** `[steps.code]` table in a single file. To switch
+between these configurations at different attempts, use complete
+overrides as shown in the next section.
+
+`max_attempts` is an integer **1–100**, on the base table only.
+`from_attempt` is a **one-based** integer **1 through
+max_attempts**, on an override only; thresholds must be strictly
+increasing. The expression `when = "attempt >= 2"` is not
+supported.
+
+### Actionable configuration errors
+
+Errors identify the **exact TOML field**, selected adapter/step,
+rejected value, and the required fields or supported alternatives.
+
+| Mistake | Error and correction |
+| --- | --- |
+| `provider = "deepseek"` with Codex | `ROUTING_FIELDS_INVALID`: `provider` is Pi-only; remove it |
+| Pi override missing `provider` | `ROUTING_FIELDS_INVALID`: add the missing required `provider` |
+| Codex `reasoning_effort = "max"` | `ROUTING_EFFORT_UNSUPPORTED`: allowed `low, medium, high, xhigh` |
+| Pi `reasoning_effort = "extra-high"` | `ROUTING_EFFORT_UNSUPPORTED`: allowed `off, minimal, low, medium, high, xhigh, max`; use `xhigh` |
+| `adapter = "pi"` in `[steps.review]` | `ROUTING_UNSUPPORTED_ADAPTER`: supported adapter for `review` is `codex` |
+| `from_attempt = 0` | `ROUTING_THRESHOLD_INVALID`: one-based allowed interval `1..max_attempts` |
+
+A value allowed by Codegrinder but **unsupported by the selected
+model** may instead produce `ADAPTER_PREFLIGHT_FAILED` containing
+the selected adapter, model, requested reasoning effort, and
+sanitized failure code. The CLI may not supply a trustworthy
+list of model-specific alternatives; consult its current model
+documentation rather than guessing or bypassing preflight.
+
+## Attempt routing: choose an agent by attempt number
+
+**You do not need overrides for ordinary operation.** Every Step Attempt
+uses the base `[steps.plan]`, `[steps.code]`, or `[steps.review]`
+configuration unless a matching override exists. To switch from
+Pi/DeepSeek on the first coding attempt to Codex on subsequent attempts,
+add one override **immediately after the `[steps.code]` table**:
+
+```toml
+[steps.code]
+max_attempts = 3
+adapter = "pi"
+provider = "deepseek"
+model = "deepseek-flash"
+reasoning_effort = "high"
+
+[[steps.code.overrides]]
+from_attempt = 2
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "high"
+```
+
+**`attempt` is ONE-BASED.** Attempt **1** is the first invocation,
+not attempt 0. The counter is separate for each logical step **within
+one PR Cycle**. For example, `CODE` is coding attempt 1, the first
+`CODE_FIXUP` is coding attempt 2, and the second `CODE_FIXUP` is
+coding attempt 3. `PLAN` and `REPLAN` likewise share the **plan**
+counter; all `REVIEW` invocations share the **review** counter.
+The global journal ID and the correction number are different concepts.
+
+| Coding attempt | Stage | Applicable rule | Adapter / model |
+| --- | --- | --- | --- |
+| **1** | `CODE` | No matching override; use base table | Pi / `deepseek-flash` |
+| **2** | `CODE_FIXUP` | `from_attempt = 2` | Codex / `gpt-6-sol` |
+| **3** | `CODE_FIXUP` | `from_attempt = 2` | Codex / `gpt-6-sol` |
+| **4** | — | Exceeds `max_attempts = 3` | **No invocation** |
+
+**Routing does not create new attempts.** The state machine must first
+authorize another coding, planning, or review invocation; a negative
+review, for instance, may initiate a Correction Cycle. One admitted
+invocation consumes one attempt, even if its result is negative or it
+is interrupted. A restarted Workflow does **not** reset these counters;
+a different PR Cycle starts its own counters at 1.
+
+### More than one override: highest applicable threshold wins
+
+```toml
+[steps.code]
+max_attempts = 5
+adapter = "pi"
+provider = "deepseek"
+model = "deepseek-flash"
+reasoning_effort = "medium"
+
+[[steps.code.overrides]]
+from_attempt = 2
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "medium"
+
+[[steps.code.overrides]]
+from_attempt = 4
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "xhigh"
+```
+
+This uses Pi for attempt 1, Codex/medium for attempts 2–3,
+and Codex/xhigh for attempts 4–5. Overrides must appear in
+**strictly increasing** `from_attempt` order. Each threshold is a
+positive integer no greater than the step's `max_attempts`. The
+**highest matching threshold** is used; earlier overrides stop
+applying at later thresholds. `from_attempt = 1` is legal but
+usually unnecessary, since the base configuration already governs
+attempt 1.
+
+There is no expression syntax: `when = "attempt >= 2"` is **not**
+supported. Only `from_attempt` is recognized.
+
+### Planning and review may also escalate
+
+```toml
+[steps.plan]
+max_attempts = 3
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "medium"
+
+[[steps.plan.overrides]]
+from_attempt = 2
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "xhigh"
+```
+
+Here the initial `PLAN` uses medium reasoning effort, and
+`REPLAN` attempts 2–3 use xhigh. The same structure works with
+`[[steps.review.overrides]]`. **Plan and review support Codex
+only**; the **code** step supports Pi and Codex. Codex coding uses
+a separate coding adapter with a `workspace-write` sandbox,
+not the read-only Codex planning/review adapter.
+
+### Each override must specify a complete adapter configuration
+
+| Selected adapter | Required fields (besides `from_attempt`) | Valid steps |
+| --- | --- | --- |
+| `pi` | `adapter`, `provider`, `model`, `reasoning_effort` | `code` only |
+| `codex` | `adapter`, `model`, `reasoning_effort` | `plan`, `code`, `review` |
+
+An override is **not a partial patch**. Do not omit `adapter` or
+`reasoning_effort`, even if you only want to change the model.
+Do not include Pi's `provider` when selecting Codex. No unknown
+keys are permitted. Every override is validated when TOML is
+loaded, including ones that might not run during this invocation.
+
+Examples of **invalid fragments** (do not paste these into a
+working configuration):
+
+```toml
+# INVALID: missing adapter and reasoning_effort.
+[[steps.code.overrides]]
+from_attempt = 2
+model = "gpt-6-sol"
+```
+
+```toml
+# INVALID: provider belongs to Pi, not Codex.
+[[steps.code.overrides]]
+from_attempt = 2
+adapter = "codex"
+provider = "deepseek"
+model = "gpt-6-sol"
+reasoning_effort = "high"
+```
+
+### When is the selected model checked?
+
+Codegrinder validates the full routing **schema** on TOML load.
+With routing enabled, it preflights the **selected** adapter/model
+when the Step Attempt is about to execute, before admitting that
+attempt. Thus an escalation-only model does not need to be available
+at attempt 1, but must pass its preflight at attempt 2.
+Unavailable credentials, model mismatch, or invalid results stop
+execution; Codegrinder does not silently revert to a cheaper agent.
+
+The selected adapter, model, reasoning effort, one-based attempt
+number, and matching threshold are durably recorded with each
+admitted attempt. Recovery uses the **recorded selection**, not a
+new evaluation of the routing rules. Editing the routing
+configuration mid-Workflow violates the pinned configuration
+contract and requires reconciliation; do not modify `state.json`
+to bypass this protection.
+
+`grind explain -c config -d` lists configured routing thresholds with their
+adapter/model selections. It is read-only and offline: displaying
+a rule does **not** verify that the corresponding model is
+authenticated or currently available.
+
+## Uniform reasoning effort configuration
+
+Codegrinder exposes a single vendor-neutral TOML key:
+`reasoning_effort` under **all three** step tables. The default is
+`"high"` for planning, coding, and review. The configured value is also
+reported as `reasoning_effort` by `grind explain` and retained under
+that name in agent identity/checkpoint metadata.
+
+| Codegrinder key | Supported values | Native adapter translation |
+| --- | --- | --- |
+| `[steps.plan].reasoning_effort` | `low`, `medium`, `high`, `xhigh` | Codex `-c model_reasoning_effort=<value>` |
+| `[steps.code].reasoning_effort` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | Pi `--thinking <value>` |
+| `[steps.review].reasoning_effort` | `low`, `medium`, `high`, `xhigh` | Codex `-c model_reasoning_effort=<value>` |
+
+The key name is uniform; **the available values are adapter-specific**.
+There is no cross-provider fallback or silent effort-level mapping.
+
+### Migrating the former `thinking` key
+
+Earlier Codegrinder configurations used `thinking` in `[steps.code]`.
+That key is no longer accepted and produces
+`CONFIG_DEPRECATED_THINKING`, with the required replacement named in
+the error. Update the TOML **only after reconciling or completing any
+existing workflow pinned to the old configuration**:
+
+```toml
+# Old; rejected by the current version:
+[steps.code]
+thinking = "high"
+
+# New, canonical:
+[steps.code]
+reasoning_effort = "high"
+```
+
+Changing a `grind.toml` file already pinned to an active Workflow
+changes its SHA-256 and is refused with `CONFIG_CHANGED`.
+Even without a TOML file, earlier persisted Pi adapter identity used
+`thinking`, whereas the new identity uses `reasoning_effort`;
+resume therefore fails closed with `AGENT_CONFIG_CHANGED`.
+**Do not edit `state.json`, rewrite prior attempt journals, or suppress
+the identity check to bypass these stops.** Finish/reconcile the old
+Workflow using its original Codegrinder version and configuration, or
+perform a separately reviewed, explicit state migration before adopting
+the new contract. A fresh workflow may use the new key immediately.
+
+## Attempt limits and correction-cycle behavior
+
+Each agent step has an independent `max_attempts` integer in `grind.toml`
+under `[steps.plan]`, `[steps.code]`, or `[steps.review]`. All three
+default to **3** and accept values from **1** through **100**, inclusive.
+The limits count actual agent invocations **throughout a single PR Cycle**,
+including corrective invocations; they are not reset on a new Correction
+Cycle.
+
+With `[steps.plan] max_attempts = 3`, the orchestrator permits one initial
+`PLAN` and up to two `REPLAN` calls. A third `CHANGES_REQUIRED`
+assessment cannot trigger another planning cycle after all three
+invocations have been consumed. Codegrinder checks all three agent budgets
+*before allocating* a new Correction Cycle: the next round must have
+capacity to plan, code, and review. A successful agent invocation counts
+even when its assessment is negative; an interrupted or retried agent call
+also consumes a new slot if it was actually admitted for execution.
+
+When the next attempt would exceed a limit, Codegrinder saves the
+`MAX_ATTEMPTS_REACHED` reason, the applicable limits and observed counts,
+then transitions the PR to the terminal `BLOCKED` state. It does not
+silently start a new plan. `STOPPED` remains the ordinary
+execution/policy-failure state; `BLOCKED` explicitly identifies an
+exhausted attempt budget.
+
+The durable per-PR `step_attempt_counts` and
+`step_attempt_admissions` record allocations before agent invocation.
+They are not reset by restarting `grind run`. The existing `fixups`
+counter is retained to number correction plans and feedback artifacts,
+but it is **not** a second configurable budget.
+
+These settings belong in TOML using lowercase **snake_case**, not in the
+roadmap as `Max-Fixups` or as a kebab-case TOML key. See
+[Terminology](TERMINOLOGY.md) for the distinctions among PR Cycles,
+Correction Cycles and Step Attempts.
+
+## Roadmap format v2 and migration
+
+For the complete roadmap convention, including a two-PR example, see
+[Roadmaps](ROADMAP.md). Roadmap metadata uses lowercase **kebab-case**, while human-readable
+Markdown section headings retain Title Case. New roadmaps must start with
+`version: 2` and contain these metadata keys:
+
+```yaml
+version: 2
+roadmap-revision: v2
+base-branch: main
+command-timeout-seconds: 3600
+merge-mode: manual
+required-checks:
+- quality
+```
+
+There is **no `Max-Fixups` field** in format v2. See
+[the v2 roadmap example](../examples/roadmap.v2.md) and replace the
+illustrative check name with one actually published by GitHub CI.
+The v1 roadmap example is retained **only for migration/reference**;
+its Title-Case metadata is no longer accepted by the new runtime.
+
+For an existing v1 roadmap, use the non-destructive conversion utility
+from a Codegrinder source checkout:
+
+```bash
+uv run --no-sync python scripts/migrate_roadmap_v1_to_v2.py \
+    docs/ROADMAP.v1.md docs/ROADMAP.v2.md
+```
+
+The tool writes a **different, previously nonexistent** output path,
+converts metadata and removes `Max-Fixups`, then reports the corresponding
+planning budget: the old maximum number of Correction Cycles plus one
+initial planning attempt. Set `[steps.plan].max_attempts` accordingly,
+along with code/review limits that accommodate the desired rounds.
+
+**Roadmap-format migration does not migrate active workflow state.**
+Finish or explicitly reconcile old work before selecting a new v2 roadmap
+path and new workflow state directory. Never edit or erase `state.json`
+or the journal to bypass reconciliation. Old unfinished worktrees and PRs
+remain real external effects and must be accounted for before starting
+new work.
+
+### PR identifiers and roadmap statuses
+
+[Roadmaps: plan and track a product version](ROADMAP.md) is the
+authoritative user-facing reference for roadmap organization, Markdown
+syntax, PR identifiers, required PR fields, status aliases and how
+Codegrinder determines the next PR.
+
+### Status edits and workflow fingerprints
+
+See [Maintain the roadmap throughout the product version](ROADMAP.md#maintain-the-roadmap-throughout-the-product-version)
+for supported status edits and input compatibility. The precise
+persistence and recovery contract is described in
+[Architecture](ARCHITECTURE.md#roadmap-parsing-identity-and-status-reconciliation).
+Changes to execution requirements, guide, configuration, adapter
+identities and attempt budgets still require reconciliation.
+
+## Merge policy: automatic first, manual second
+
+**Merge policy is configured in the versioned Markdown roadmap, not
+in `grind.toml` and not by a `grind run` command-line flag.**
+`grind run` chooses the next unfinished PR Cycle, resumes it when
+safe, and proceeds sequentially after confirmed merges.
+
+### Automatic merging — `merge-mode: auto`
+
+Set `merge-mode: auto` in your roadmap **before starting**:
+
+```yaml
+merge-mode: auto
+```
+
+After accepted independent review and passing required GitHub CI
+checks, Codegrinder asks GitHub to enable **auto-merge using squash**
+for the reviewed commit. GitHub branch protections, mandatory
+approvals, repository auto-merge availability, and permissions still
+apply. Codegrinder waits for an actual GitHub-confirmed merge before
+marking the PR `DONE` and advancing to the next unfinished PR.
+
+Start with `grind run`; do **not** invent `--auto` or
+`--merge-mode` flags. A failed auto-merge request or failing
+required CI does not authorize bypassing the safety rules.
+
+### Manual merging — `merge-mode: manual`
+
+Set `merge-mode: manual` in the roadmap (the setting shown in
+the example roadmap):
+
+```yaml
+merge-mode: manual
+```
+
+With `grind run`, Codegrinder plans, implements, verifies,
+publishes and reviews the next eligible PR, then pauses its
+progression at `WAIT_MERGE` without requesting a merge.
+The operator must inspect and merge the PR using the GitHub UI
+or `gh pr merge <PR_NUMBER>`. Upon confirmed merge,
+Codegrinder advances to the next unfinished PR automatically.
+
+`grind run --pr PR_ID` restricts the command to one selected PR;
+it does **not** toggle manual or automatic merging. Selecting
+another roadmap with `-r` or `--roadmap` selects its *entire*
+versioned specification, including its merge policy; doing so
+must respect existing pinned Workflow state.
+
+**Do not switch the merge mode mid-Workflow.** The roadmap definition hash
+is pinned, so a change between invocations causes
+`ROADMAP_CHANGED` and requires explicit reconciliation rather
+than silently modifying merge behavior. See
+[Getting started: run or resume the next PR Cycle](GETTING_STARTED.md#6-run-or-resume-the-next-pr-cycle).
+
+## External CLI models and credentials
+
+The default `codex` (planning/review) and `pi` (coding) adapter names
+and model IDs in this file are **values passed directly to those CLIs**.
+They may not be available to your account, or even to your installed
+harness version. Codegrinder never silently substitutes another model.
+Check and configure credentials **in the agent tools themselves**, not in
+the TOML file.
+
+| Step | Official CLI documentation | Configuration to verify |
+| --- | --- | --- |
+| Plan and review: `codex` | [Codex CLI](https://developers.openai.com/codex/cli/), [authentication](https://developers.openai.com/codex/auth/) | Exact model ID, reasoning effort, successful `codex login status` and model preflight |
+| Code: `pi` | [Pi CLI](https://docs.pi.dev/latest/cli), [providers](https://docs.pi.dev/latest/providers), [JSON event stream](https://docs.pi.dev/latest/json) | Provider and model IDs, `reasoning_effort` translated to Pi `--thinking`, credentials, and support for Codegrinder's noninteractive `pi auth check` |
+| GitHub operations: `gh` | [GitHub CLI](https://cli.github.com/manual/), [authentication](https://cli.github.com/manual/gh_auth_login) | Account can push and query PRs on the target `origin` |
+
+In particular, Codegrinder's Pi preflight expects
+`pi auth check --provider <provider> --model <model> --json`.
+Do not assume that every upstream Pi distribution exposes this interface.
+Verify the installed harness version; an unsupported option is a
+compatibility issue, **not** a reason to bypass preflight. See
+[Troubleshooting: Pi CLI compatibility](TROUBLESHOOTING.md#pi-cli-compatibility-and-authentication).
+
+## Configuration discovery, precedence, and overrides
+
+```mermaid
+flowchart TD
+  A["CLI command: run or explain"] --> B{"--conf PATH supplied?"}
+  B -->|yes| C["Load exactly PATH<br/>missing/invalid = STOP"]
+  B -->|no| D{"./grind.toml exists<br/>in current working directory?"}
+  D -->|yes| E["Load ./grind.toml"]
+  D -->|no| F["Use built-in adapter/logging defaults"]
+  C --> G["Validate TOML and build configuration"]
+  E --> G
+  F --> G
+  G --> H["Resolve roadmap/guide separately"]
+  H --> I{"-r or -g provided?"}
+  I -->|yes| J["Override only corresponding TOML path"]
+  I -->|no| K["Use matching TOML path, if present"]
+  J --> L["run: require both files<br/>explain: show N/A when absent"]
+  K --> L
+```
+
+The CLI offers **path overrides**, not CLI switches for models, provider, reasoning effort, or log rotation. Those belong in TOML. Roadmap precedence is **CLI flag > TOML path > unspecified**. Guide precedence is **CLI flag > explicit TOML path > automatic guide lookup**. For the model and logging settings, **TOML value > built-in default**.
+
+| CLI syntax | Purpose | Configuration relationship |
+| --- | --- | --- |
+| `grind init [--dir DIR]` | Seed missing default configuration and prompt files | No external CLI or workflow state; preserves existing files |
+| `grind run` | Execute or resume the roadmap | Uses TOML paths or requires both path flags |
+| `grind run --pr BM-15` | Select exactly one PR | Respects dependencies; refuses conflicting unfinished state |
+| `grind run --pr BM-15 -f` | Start isolated fresh planning for selected PR | Audited supersession only if all force safety checks pass |
+| `grind explain` | Compact overview of effective inputs and saved workflow progress | Offline/read-only |
+| `grind explain -c CATEGORY [-d]` | Select config, roadmap, prompts or state | Repeat category to select several; details expand selected views |
+| `grind explain -a [-d]` | Overview plus every diagnostic category | Mutually exclusive with category selection; see [Diagnostics](DIAGNOSTICS.md) |
+| `grind --conf PATH run` | Select another TOML file | Overrides default `./grind.toml` discovery; explicit file must exist |
+| `grind run --conf PATH` | Equivalent placement after the command | Same effect; specify `--conf` only once |
+| `grind --conf PATH explain` / `grind explain --conf PATH` | Inspect settings from a selected file | Same file-selection behavior |
+| `-r PATH` / `--roadmap PATH` | Select the roadmap | Overrides **only** `[plan.roadmap].path` |
+| `-g PATH` / `--guide PATH` | Select one exclusive guide | Overrides `[plan.guide].path` and automatic guide discovery; does not change supplemental template lookup |
+| `grind --help`, `grind run --help`, `grind explain --help` | Show help | Do not execute a workflow |
+
+For example, this leaves the configured guide intact while temporarily selecting a different roadmap:
+
+```bash
+grind run --roadmap /work/project/docs/ROADMAP.v2.md
+```
+
+This loads a configuration file elsewhere, while resolving **its relative path values against the current working directory**:
+
+```bash
+grind --conf /etc/codegrinder/team.toml explain
+```
+
+All CLI and TOML paths support `~` expansion; relative paths are resolved against the process's **current working directory**. Locating `--conf` in another directory never changes that base. The same rule applies to `[logging].directory`.
+
+## Explicit PR selection and recovery override
+
+The `run` CLI can select exactly one PR from the configured roadmap.
+The identifier must match the roadmap's `## PR-ID: title` heading
+*exactly*, including case and punctuation; spaces are not valid PR IDs.
+
+```bash
+grind run                 # Normal automatic recovery and ordered roadmap
+grind run --pr BM-15      # Run only BM-15, without silently recovering other PRs
+grind run --pr BM-15 -f   # Controlled supersession, fresh PLAN if safety gates pass
+grind run --pr BM-15 --force
+```
+
+`--force` without `--pr` is rejected. Without force, an unresolved
+attempt on any PR, or another active unfinished PR, produces a warning
+(`RECOVERY_REQUIRED` or `PR_SELECTION_CONFLICT`) advising ordinary
+`grind run` for safe recovery or `--pr ... -f` to **request** supersession.
+The warning itself does not authorize bypassing the checks.
+
+A forced selection **still requires** verified merged dependencies and
+reliable evidence that no previous worker remains active. A missing
+process identity, untracked Git publish attempt, conflicting branch, or
+existing published target PR blocks forced execution. No worktree, branch,
+log, plan or result from the old run is deleted. Instead, Codegrinder
+archives the previous target state and starts fresh planning in a unique
+`prflow/<PR-ID>-force-<generation>` branch/worktree, with new artifact
+paths. The selected invocation stops once **that PR** has merged; it does
+not continue to later PRs.
+
+A saved `STOPPED` PR superseded by another selection remains visible in
+the workflow state. Run `grind explain -c state -d` to see the last saved override,
+branch and superseded PR IDs. Explain is offline/read-only and cannot
+authorize a force override. See [Architecture: PR selection](ARCHITECTURE.md#explicit-pr-selection-and-controlled-forced-planning)
+and [Troubleshooting](TROUBLESHOOTING.md) for the safety matrix.
+
+## State versus logs
+
+A configured project does not automatically store its workflow progress in `grind.toml` or in the repository. The default durable location is:
+
+```text
+${XDG_STATE_HOME:-~/.local/state}/codegrinder/<workflow-id>/state.json
+```
+
+`<workflow-id>` is the **first 20 lowercase hexadecimal characters** (`0`–`9`, `a`–`f`) of the SHA-256 digest of the resolved Git repository path, a newline, and the resolved roadmap path. It is an opaque identifier, never a directory-name slug: it contains **no spaces or uppercase letters** (so whitespace-to-dash replacement is not applicable). This is why the roadmap location matters: changing `-r` can select a **different** workflow state directory. `grind explain` prints the exact computed path, its file status, and the last known PR/step when available. The sibling `attempts/` journal supports crash recovery; consult [Architecture](ARCHITECTURE.md#restart-and-crash-recovery) for the decision matrix.
+
+Operational files default to `<state-dir>/logs/_run/` and `<state-dir>/logs/<PR-ID>/`. Operational logs contain step boundaries, states, dispositions and safe error codes; raw harness stdout/stderr remain separately restricted artifacts. Logging to console and files simultaneously is supported.
+
+## Authoring guide lookup
+
+Codegrinder includes a generic detailed PR planning authoring guide,
+[pr_planning_authoring_guide.md](../src/codegrinder/prompts/pr_planning_authoring_guide.md).
+It defines how planning and review agents should produce executable plans:
+verified repository facts, explicit invariants, scoped implementation steps,
+test and acceptance evidence, a decision matrix, and STOP conditions.
+It does not define the target project's architecture or supersede the
+roadmap or orchestrator contracts.
+
+`grind init` seeds the guide at
+`.codegrinder/prompts/pr_planning_authoring_guide.md`. Initialization is
+idempotent: existing regular files are never overwritten, including
+customized guide contents and modification timestamps. Running init
+after upgrading copies the guide only if it is missing.
+
+When no explicit guide path is configured or supplied, look for exactly
+`pr_planning_authoring_guide.md` directly inside each prompt root:
+
+1. `<cwd>/.codegrinder/prompts/` (or the configured `[prompts].directory`).
+2. `<state-dir>/prompts/`.
+3. The installed package's `codegrinder/prompts/`.
+
+Use the existing `[prompts].lookup` setting:
+
+| Mode | Authoring guide behavior |
+| --- | --- |
+| `first` (default) | Select the first existing valid guide; do not read lower-priority guides. |
+| `cumulative` | Include the guide from every distinct applicable root, in priority order; higher-priority guidance takes precedence over conflicting lower-priority guidance, subject to mandatory repository/orchestrator constraints. |
+
+Cumulative guide lookup is intentionally distinct from supplemental
+`*.prompt.txt` filename deduplication. The guides have a fixed common
+filename and are combined as documents, even when two distinct roots
+contain identical bytes. Repeated references to the same normalized root
+are visited only once.
+
+```toml
+[prompts]
+lookup = "cumulative"
+```
+
+An explicit guide is optional. `grind run --guide path/to/guide.md`
+(or `-g`) always uses that single file and ignores the automatic guide
+lookup, including cumulative mode. A configured `[plan.guide].path`
+also selects an exclusive guide for backward compatibility, unless
+overridden by the CLI. The setting for supplemental prompt templates
+is unaffected by an explicit guide path.
+
+Missing automatic candidates are skipped; a selected empty, unreadable,
+invalid UTF-8, oversized or unsafe file is an error, not a reason to
+silently fall back. Automatically discovered root and file symlinks are
+rejected. Guides are limited to 1 MiB per file and 4 MiB combined.
+An explicit missing guide is an error even if the packaged default exists.
+
+The effective guide is frozen in memory and included in planning, replanning
+and review prompts. For a single guide, `{{PATH_AUTHORING_GUIDE}}` is its
+absolute source path. For multiple guides, the orchestrator creates a
+private immutable combined file under `<state-dir>/guide-inputs/`, named
+by its SHA-256 digest, and uses its absolute path. The effective guide hash
+and the actual source fingerprints are recorded; changing the effective
+guide during a saved workflow requires explicit reconciliation.
+`grind explain -c prompts -d` shows the lookup mode, ordered selected paths, effective
+guide path and digest without creating that file or changing state.
+
+## Supplemental prompt templates
+
+Codegrinder constructs the authoritative prompt for each agent stage and appends supplemental instructions from external or packaged templates. Configure the optional `[prompts]` table in `grind.toml`:
+
+```toml
+[prompts]
+directory = ".codegrinder/prompts"
+lookup = "first"
+```
+
+Both values shown are defaults. Relative `directory` paths resolve against the current working directory from which `grind` is invoked, **not** the configuration file's location or the agent's worktree. Absolute paths and `~` expansion are supported. An explicit directory replaces the default project root; it does not add another search tier. Missing directories are allowed. The only accepted lookup values are lowercase `first` and `cumulative`.
+
+### Search order and lookup modes
+
+For each agent step/state, search these roots in order:
+
+1. `<cwd>/.codegrinder/prompts/`, or the configured `[prompts].directory`.
+2. `<state-dir>/prompts/`, where `<state-dir>` is the per-workflow XDG-backed directory reported by `grind explain`. This is separate from generated prompt artifacts in `inputs/`.
+3. The installed Python package's `codegrinder/prompts/` directory (source: `src/codegrinder/prompts/`).
+
+| Lookup mode | Behavior |
+| --- | --- |
+| `first` (default) | Skip roots with no expected matching files; select all matching files in the first applicable directory, then stop. |
+| `cumulative` | Visit every root and select applicable files with unique exact basenames. The highest-priority matching file wins; identical normalized root paths are visited once. Sort selected files afterward by `prompt-order`. |
+
+The structure inside **each** root is identical:
+
+```text
+<prompt-root>/
+├── plan/
+│   ├── general.prompt.txt
+│   ├── plan/
+│   │   └── custom.prompt.txt
+│   └── replan/
+│       ├── general.prompt.txt
+│       └── custom.prompt.txt
+├── code/
+│   ├── general.prompt.txt
+│   ├── code/
+│   │   └── custom.prompt.txt
+│   └── code_fixup/
+│       └── custom.prompt.txt
+└── review/
+    ├── general.prompt.txt
+    └── review/
+        └── custom.prompt.txt
+```
+
+Step and state names are lowercase on disk, retaining underscores. **Within a root**, an existing state-specific directory replaces the general step directory, even if empty. Otherwise, the general step directory is used. Only immediate files ending in `.prompt.txt` count as matches, and they are enumerated in lexicographic filename order within a root. Aggregation order is determined after lookup. If the chosen directory has no matching filenames, lookup continues to the next root rather than returning to the general step directory of the same root. An empty matching regular file is still a match: it can intentionally suppress lower roots in `first` mode. If every root lacks a match, no supplemental instructions are appended. Invalid directories, symlinks at the selected root/step/state directory or file, unreadable files, malformed templates and size violations fail closed; they are not a reason to fall back. The 1 MiB per-template and 4 MiB aggregate supplemental limits apply in both modes and count complete selected files, including headers.
+
+**Identical filenames are never cumulative.** Within the applicable
+step/state lookup, the first matching file for an exact basename wins
+across all roots, including when the higher-priority file is in a
+state-specific directory and the lower-priority file is step-wide.
+A matching empty file still wins. A shadowed file contributes no text,
+no source-manifest entry, and no bytes toward the size limits; its
+contents are not loaded. An invalid winning file stops the lookup rather
+than falling back to a shadowed copy.
+
+The package supplies `plan/general.prompt.txt` (initial planning),
+`plan/replan/general.prompt.txt` (corrective planning), and
+`review/general.prompt.txt` (review). Use `grind init` to copy these and any
+future packaged templates into the default project root. The copies override matching packaged and
+workflow-state filenames. Projects and workflows can customize
+instructions without modifying or reinstalling Codegrinder.
+
+For REPLAN, the state-specific template replaces the step-wide template
+within the same root. Rerun `grind init` after upgrading to seed the new
+state-specific file; an existing higher-priority step-wide template may
+otherwise win according to the configured lookup rules. The authoritative
+replanning prompt always includes the complete, verified current feedback
+(review summary and plan_markdown, or structured check/recovery findings)
+and earlier feedback history, independently of supplemental template selection.
+
+### Optional template headers and aggregation order
+
+A `*.prompt.txt` template can begin with a header containing comments and
+Codegrinder processing instructions. The header is metadata, not part of the
+prompt delivered to an agent.
+
+```text
+<#
+# General planning instructions
+#
+## Note: This comment contains a colon.
+# prompt-order: -10
+#>
+
+Plan PR {{PR_ID}} and follow the authoring guide.
+```
+
+The optional header must start on the first line, after an optional UTF-8
+BOM. The opening delimiter `<#` and closing delimiter `#>` occupy their own
+lines; surrounding spaces or tabs are allowed. A headerless template is
+entirely body text; delimiter-like text later in the body is not interpreted
+as another header. Line endings are normalized during rendering.
+
+Within a header:
+
+- Blank lines, a single `#`, and single-hash comment lines without colons
+  are allowed. A line beginning with `##` is always a comment, including
+  when it contains a colon or instruction-like text.
+- A single-hash line containing a colon is a processing instruction:
+  `# key: value`. Keys use lowercase kebab-case; spaces or tabs around
+  the key/value and colon are allowed. A comment with a colon must use
+  `##`.
+- The only currently supported instruction is `prompt-order`. Its value
+  must be a decimal integer (ASCII digits, with an optional leading plus
+  or minus sign). Negative values are supported. It defaults to `0` if
+  absent, including in templates without a header.
+- Unknown or duplicate instructions, invalid integer values, other
+  malformed header lines and unterminated headers fail closed. No
+  variable substitution takes place in the header.
+
+Codegrinder first completes the existing step/state and root lookup,
+including the `first` or `cumulative` strategy and exact-basename
+overrides. Only selected templates are then read and their headers
+parsed. Shadowed headers are never parsed and cannot affect selection,
+ordering, or selected-file limits.
+
+The selected templates are **stably sorted in ascending numerical
+`prompt-order`**, regardless of their originating root. Equal values
+retain the existing lookup order (root precedence, then lexicographic
+filename order within each root). This preserves the order of existing
+headerless templates. The orchestrator-generated baseline remains
+first; `prompt-order` orders only supplemental templates, not the
+baseline or authoring guide.
+
+For example, under cumulative lookup:
+
+| Root | Selected template | prompt-order |
+| --- | --- | ---: |
+| Project | `general.prompt.txt` | 20 |
+| Project | `constraints.prompt.txt` | -10 |
+| Workflow state | `testing.prompt.txt` | 10 |
+| Package | `invariants.prompt.txt` | -20 |
+
+A packaged `general.prompt.txt` would be shadowed by the project copy,
+regardless of its order. The selected bodies are appended in this order:
+invariants (-20), constraints (-10), testing (10), general (20).
+
+The header and its delimiters are removed before body-only substitution
+and aggregation. An empty or header-only matching file still wins lookup
+and can suppress lower-priority copies; it contributes no prompt text.
+The attempt manifest fingerprints the complete original selected files,
+including headers, and records their source entries in aggregation
+order. The size limits include header bytes. Initialization copies
+templates byte-for-byte, including headers, without overwriting existing
+files. This syntax applies only to `*.prompt.txt`, not to
+`pr_planning_authoring_guide.md`.
+
+### Inspect the structure and effective files
+
+Run `grind explain -c prompts -d` from the same CWD and with the same
+`--conf` / `-r` / `-g` options as the intended run. The normal prompts
+category reports the effective paths and ordered selected templates;
+`-d` additionally reports the supported directory inventory, lookup trace,
+source sizes and SHA-256 digests for each agent state.
+Missing roots/directories, shadowed candidates and invalid metadata
+are labeled; duplicate filenames show the winning path.
+
+It also inspects the selected template headers and reports the final
+aggregation order, including each template's effective `prompt-order`
+and absolute path. Invalid selected headers and unreadable or invalid
+UTF-8 selected files are reported as blocked. It does not render bodies,
+expand variables, or display template contents. A successful prediction
+is not proof that body substitution or agent execution will succeed.
+If no state path is available, the workflow-local root is shown as N/A.
+No directories or checkpoints are created.
+
+### Template variables
+
+| Variable | Replacement |
+| --- | --- |
+| `{{STATE}}` | Current orchestrator stage, e.g. `PLAN`, `REPLAN`, `CODE_FIXUP` |
+| `{{STEP}}` | Logical step name: `plan`, `code`, `review` |
+| `{{PR_ID}}` | PR identifier **exactly** as parsed from the roadmap (e.g. `BM-01`) |
+| `{{PATH_ROADMAP}}` | Absolute, effective roadmap path after CLI/TOML precedence |
+| `{{PATH_AUTHORING_GUIDE}}` | Absolute effective guide path: a single selected guide, or the frozen combined guide for cumulative lookup |
+| `{{PATH_GENERATED_PLAN}}` | **PLAN/REPLAN/REVIEW only:** absolute artifact destination: `plan.md`, `plan-fixup-N.md`, or `review-plan-N.md`, respectively, under the current PR's workflow artifact directory |
+
+The last variable refers to the destination **the orchestrator will write after validating the structured response**. For REVIEW, it is the proposed corrective plan for the next correction revision, written only for CHANGES_REQUIRED. PASS and STOP return an empty plan_markdown and create no review plan. Codex remains read-only; mandatory REPLAN still produces the sole coding authority.
+
+For example, a line in `prompts/plan/general.prompt.txt` can say:
+
+```text
+Plan PR {{PR_ID}} in state {{STATE}}.
+Read the authoring guide at {{PATH_AUTHORING_GUIDE}}.
+Return plan_markdown; Codegrinder will save it at {{PATH_GENERATED_PLAN}}.
+```
+
+Existing code-generated prompts (including scope and safety requirements) are preserved, and the selected supplemental templates are appended. Unknown variables, malformed substitutions or headers, invalid file types, oversized files, or unreadable templates **fail closed** before invoking the agent. Each invocation retains the exact assembled prompt and a manifest of the actual supplemental sources and digests. Changes to TOML remain subject to existing workflow configuration pinning; prior prompt artifacts are never overwritten.
+
+## Execution errors versus negative verification outcomes
+
+The roadmap's `Checks` entries are commands run by Codegrinder to validate
+the code. A nonzero command exit is **not automatically** treated as a
+coding defect. The runner classifies recognizable test/assertion/linter
+failures as `SUCCEEDED / NEGATIVE / CHECKS_FAILED`, records actionable
+findings and invokes corrective planning. Known environment failures
+(e.g. command not found, disk exhaustion, permission errors or process
+termination) are `FAILED` execution results with category
+`ENVIRONMENT` and **stop** instead of sending the coding agent to
+redesign. Nonzero commands without clear evidence of either condition
+stop conservatively as `VERIFY_CHECK_UNCLASSIFIED` with category
+`PROTOCOL`.
+
+A check should therefore emit **machine-recognizable failure diagnostics**
+when it rejects the implementation. Bare nonzero exits without
+explanation are unsafe for automated corrective loops. There is no
+`grind.toml` override to force an infrastructure error into a code
+finding; ambiguous conditions require operator intervention or better
+test reporting.
+
+The orchestrator persists the execution status separately from the
+functional outcome for each stage. A valid `REVIEW: CHANGES_REQUIRED` is
+`SUCCEEDED / NEGATIVE`, not an agent execution failure; similarly a valid
+`PLAN: BLOCKED` is `SUCCEEDED / BLOCKED`. See
+[Architecture](ARCHITECTURE.md#step-execution-status-versus-functional-outcome)
+for the full transition matrix and durable step-result contract.
+
+## Strictness and predictable errors
+
+Unknown top-level keys or nested configuration keys, unsupported adapters, invalid model/provider ID syntax, invalid reasoning levels, malformed TOML, and invalid logging settings are refused. Explicit `--conf` pointing to a missing file is an error, but a missing **default** `./grind.toml` is allowed. For `run`, a missing roadmap, an unresolved or invalid authoring guide, or a nonexistent explicitly selected path is an error. `explain` is more tolerant about missing optional paths because its job is diagnostics, but it still reports invalid configuration.
+
+The roadmap itself specifies PR dependencies, allowed paths, validation commands, required checks, and merge rules; per-agent attempt budgets are configured in TOML, not the roadmap; these are **workflow specifications**, not `grind.toml` keys. Refer to [Roadmaps](ROADMAP.md) for the complete format and status rules. The roadmap execution definition, configuration and guide are pinned when a run starts; status-only edits are supported between invocations, while definition changes require explicit reconciliation.
+
+For a conceptual overview of the state machine and injected interfaces, read [Architecture](ARCHITECTURE.md).
+
+## Authentication monitoring
+
+```toml
+[authentication]
+check_interval_seconds = 300
+check_timeout_seconds = 20
+check_before_each_step = true
+```
+
+All three values are optional. The interval accepts integers 1–86400
+seconds; the timeout accepts integers 1–120 seconds; the boundary flag must
+be a Boolean. Startup and publish/merge checks remain mandatory in the
+`grind run` CLI. The interval applies to subsequent checks; a waiting
+stage is checked on its next poll. The CLI injects an
+`AuthenticationMonitor` into the orchestrator; direct library callers
+can inject one explicitly. Attempt routing checks fixed identities plus
+the adapter selected for the current stage; unused override models do not
+block startup. `grind auth check` explicitly checks all configured
+default/override identities in the target checkout, with no workflow-state
+writes. It accepts `--conf` but does not require a roadmap or guide.
+
+The monitor uses `gh auth status --active --hostname HOST --json hosts`,
+`codex login status`, and
+`pi auth check --provider PROVIDER --model MODEL --json`.
+HOST is derived from Git's origin URL, not hardcoded. Older GitHub CLIs
+without JSON status fall back to text status at safe boundaries. No
+credential values, raw CLI output, credential-store files or bearer-token
+printing commands are used in diagnostic output. Pi requires a build
+supporting its credential check. During in-flight agent/check execution,
+GH and Pi probes use `--no-refresh` to avoid racing token refreshes; an
+unsupported non-refreshing probe or a refreshable expired access token
+is deferred until the next safe boundary. A refreshing boundary probe
+is never satisfied by deferred evidence. The live diagnostic command
+does not refresh credentials and returns 2 for failed or deferred checks.
+
+GitHub's optional `tokenExpiresAt` and `refreshTokenExpiresAt` fields
+are retained as separate UTC timestamps when exposed; diagnostics
+calculate remaining seconds. Codex and Pi currently report UNKNOWN
+expiry. Credential presence in Codex/Pi is LOCAL evidence and does not
+prove a remote model accepts a key; actual inference preflight and
+explicit runtime authentication failures provide stronger evidence.
+OAuth access-token expiry is not necessarily session expiry. Codegrinder
+does not read credential files or print tokens to discover expiry.
+The monitor cannot prove the remaining interactive-login lifetime
+or prevent revocation of currently valid credentials.
+
+A failed mandatory health check stops the invocation with a sanitized
+AUTHENTICATION_* or AUTHORIZATION_DENIED error and preserves the stage.
+The saved authentication suspension is separate from terminal STOPPED
+or BLOCKED state. If a worker was running, the attempt journal remains
+RUNNING for normal crash reconciliation; reauthentication does not
+authorize repeating ambiguous external effects. After correcting the
+credentials, run `grind run` again. Partial coding changes may require
+the existing bounded recovery/replanning procedure. Configuration
+changes remain subject to the existing TOML pinning rules.
+
+## Agent prompt artifacts
+
+Prompt persistence requires no TOML setting. Journaled agent steps
+write exact prompts and manifests into `<state-dir>/inputs/<PR-ID>/`
+(or the forced-selection artifact label). `grind explain -c state -d` displays
+saved paths, size in bytes and SHA-256 digest. `[logging].directory`
+does not relocate these artifacts. Both Pi and Codex use stdin for
+prompt content. The local limit on prompts and immutable handoff
+artifacts is 16 MiB; actual model limits remain provider-specific.
+Review input log snapshots are individually bounded at 128 MiB.
+These private files contain the full prompt, unlike operational logs;
+protect and retain them with the workflow state.

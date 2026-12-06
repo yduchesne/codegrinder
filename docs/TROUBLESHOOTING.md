@@ -1,0 +1,307 @@
+# Troubleshooting Codegrinder
+
+Use this guide when `grind` cannot start, an agent cannot authenticate,
+the workflow produces a negative verdict, or crash recovery stops. Start
+with `grind explain` **from the target Git checkout**; it reads saved
+configuration/checkpoints without contacting GitHub or executing agents.
+For a complete initial setup, see [Getting started](GETTING_STARTED.md).
+Use `grind explain -c config -d`, `-c roadmap -d`, `-c prompts -d`, or
+`-c state -d` to focus investigation, or `grind explain -a -d` for a
+complete local report. See [Diagnostics](DIAGNOSTICS.md).
+
+> **Safety first:** Codegrinder is an integration pilot, not a
+> production-validated unattended runner. Do not delete the state directory,
+> attempt journals, agent artifacts, or a Git lock to force a retry. Do not
+> paste credentials, raw agent output, private prompts, or full logs into
+> public bug reports.
+
+## Quick diagnostic sequence
+
+```bash
+# Run these inside the repository the workflow is meant to modify.
+git rev-parse --show-toplevel
+git remote -v
+git status --short
+
+grind --help
+grind explain
+
+gh auth status
+codex login status
+
+command -v uv
+command -v git
+command -v gh
+command -v codex
+command -v pi
+```
+
+If a command is absent from `PATH`, install the matching CLI and open a
+new terminal. Do **not** run a second `grind run` while another instance
+is working on the same repository/roadmap. See
+[Installation](INSTALLATION.md#external-cli-installation-and-authentication)
+for upstream references and compatible setup procedures.
+
+## Installation and configuration errors
+
+| Error or symptom | Meaning | Safe response |
+| --- | --- | --- |
+| `grind: command not found` | Tool executable not on `PATH` or `uv tool install` not completed | Run `uv tool list`, `uv tool dir --bin`, and `uv tool update-shell`; restart the shell and use [uv's tool documentation](https://docs.astral.sh/uv/guides/tools/) |
+| `ROADMAP_UNSPECIFIED` | No roadmap TOML path or CLI override was supplied | Configure `[plan.roadmap].path` or use `grind run -r ...` |
+| `ROADMAP_MISSING` | Resolved roadmap path does not exist | Check `pwd`; relative paths resolve against the **working directory**, not the TOML file |
+| `GUIDE_MISSING`, `GUIDE_INVALID`, `GUIDE_EMPTY`, `GUIDE_TOO_LARGE` | No usable guide or an explicitly selected/automatic candidate is invalid | Inspect `grind explain`; correct the selected file or root, or restore the installed package guide. See [authoring guide lookup](CONFIGURATION.md#authoring-guide-lookup) |
+| `CONFIG_...` / invalid TOML or unknown keys | Configuration does not satisfy strict schema | Compare with [configuration reference](CONFIGURATION.md) and `grind.toml.example`; correct typos, then rerun `grind explain` |
+| `ROUTING_EFFORT_UNSUPPORTED` | An effort value is invalid for the selected adapter | The error lists supported values: Codex `low/medium/high/xhigh`; Pi `off/minimal/low/medium/high/xhigh/max`. `extra-high` is **not** an alias for `xhigh` |
+| `ROUTING_FIELDS_INVALID` for `provider` | `provider` was supplied for Codex or omitted for Pi in a complete override | `provider` is Pi-only. Remove it for Codex; specify a real provider for Pi |
+| `ROUTING_UNKNOWN_FIELDS`, `ROUTING_FIELDS_INVALID` | Unrecognized TOML field or incomplete attempt override | See [Attempt Routing](CONFIGURATION.md#attempt-routing-choose-an-agent-by-attempt-number); every override must specify the full adapter/model/effort, plus provider for Pi |
+| `ROUTING_THRESHOLD_INVALID`, `ROUTING_THRESHOLDS_NOT_INCREASING` | A `from_attempt` is not a positive integer, exceeds `max_attempts`, or rules are not strictly ordered | Use **one-based** thresholds between 1 and `max_attempts`, increasing from top to bottom |
+| `ROUTING_UNSUPPORTED_ADAPTER`, `ROUTING_EFFORT_UNSUPPORTED` | Invalid adapter for the step, or unsupported effort for selected harness | Codex supports plan/code/review, Pi supports code; Codex accepts low/medium/high/xhigh, Pi supports off through max |
+| `ATTEMPT_ROUTING_CHANGED`, `RECOVERY_ROUTING_EVIDENCE_MISMATCH` | Saved selected-adapter identity or pinned schedule cannot be reconciled | Do not restart the attempt on another adapter; restore original config and investigate journal evidence |
+| `CODEX_CODING_...` | Codex coding process, JSONL stream, terminal report, or timeout failed | Inspect restricted attempt artifacts, verify Codex version/model and recover safely; never regard exit code alone as successful coding |
+| `ROADMAP_INVALID` | Roadmap syntax or required metadata/fields invalid | Run `grind explain` for the parsing error and source line; compare with [Roadmaps](ROADMAP.md) |
+| `ROADMAP_PR_HELD` | The selected planned PR has a declared BLOCKED, FAILED or STOPPED status | Resolve the reason for the hold and update its Status before a new invocation; do not reset execution state |
+| `ROADMAP_IN_PROGRESS_UNTRACKED`, `ROADMAP_STATUS_CONFLICT`, `ROADMAP_COMPLETION_CHECKPOINT_CONFLICT`, `ROADMAP_COMPLETION_UNVERIFIED` | Declared progress cannot be reconciled with saved execution or merge evidence | Inspect [roadmap status rules](ROADMAP.md#annotate-pr-progress-with-a-status), saved state and actual GitHub PR; never bypass recovery |
+| `ROADMAP_LEGACY_V1` | A v1 roadmap with Title-Case metadata was supplied | Convert to v2 with `scripts/migrate_roadmap_v1_to_v2.py` in a source checkout; do not edit a pinned in-progress roadmap |
+| `ATTEMPT_LIMITS_CHANGED` | The configured agent attempt budgets differ from the saved workflow | Restore the originally pinned limits or reconcile the workflow; do not reset step attempt counters |
+| `REPO_INVALID` | Not in intended Git checkout / missing Git repository | Change into correct checkout and verify `git rev-parse --show-toplevel` |
+| `ANOTHER_RUNNER_ACTIVE` | Nonblocking workflow lock is held | Do not remove lock; let the first runner finish, or inspect whether it has terminated and recover deliberately |
+| `CONFIG_CHANGED`, `ROADMAP_CHANGED`, `GUIDE_CHANGED`, `AGENT_CONFIG_CHANGED` | An input/agent identity differs from the frozen workflow checkpoint | Restore the original inputs or reconcile the workflow; do not overwrite state to bypass integrity checks |
+
+`grind explain` can show `N/A` for missing optional paths; this does
+not mean `grind run` will accept those paths. Similarly, a clean
+`grind explain` is **not** a credential or connectivity test.
+
+## Authentication and agent preflight errors
+
+Codegrinder uses independent external agents; installing the Python
+package never authenticates them.
+
+| Error | Likely boundary | Diagnostic and corrective action |
+| --- | --- | --- |
+| `HARNESS_NOT_INSTALLED` | `codex` or `pi` binary missing | `command -v codex` / `command -v pi`, then follow official install guides |
+| `AUTH_NOT_READY` | Agent's own auth probe reports unavailable credentials | For Codex run `codex login` and `codex login status`. For Pi, use interactive `pi` then `/login`, or configure the chosen provider's API key, as documented by Pi |
+| `MODEL_PROBE_FAILED` / `MODEL_PROBE_UNVERIFIED` | Authenticated CLI did not produce the exact expected model response | Verify provider/model exists and is authorized, check rate limits/network access, review configured model ID and `reasoning_effort`; preflight is fail-closed |
+| `MODEL_SELECTION_MISMATCH` | Pi responded with a different provider/model than requested | Choose an **exact** available ID; Pi can resolve fuzzy names, but Codegrinder refuses substitutions |
+| `MODEL_PROBE_TIMEOUT` | Preflight agent probe timed out | Inspect connectivity/provider availability and system load; do not assume coding failed |
+| `HARNESS_EXECUTION_FAILED` | Agent subprocess could not execute | Check executable permissions, working environment, and OS diagnostics |
+| `PI_INVALID_JSONL`, `PI_INCOMPLETE`, `CODING_REPORT_...` | Agent returned malformed/incomplete terminal evidence | Inspect private attempt artifacts securely, check Pi distribution/version compatibility, and reconcile before retrying |
+| `CODEX_INVALID_JSON`, `CODEX_MISSING_OUTPUT`, `PLAN_SCHEMA_INVALID`, `REVIEW_SCHEMA_INVALID` | Structured agent response invalid or absent | Inspect the schema-contract mismatch; do not fabricate a plan or verdict |
+
+### Pi CLI compatibility and authentication
+
+**Important:** Codegrinder currently invokes `pi auth check --provider
+<provider> --model <model> --json` during preflight. Verify that the Pi
+**build you installed** actually implements these options using its own
+`pi --help` or relevant command help. Pi's upstream interactive
+`/login` procedure does not, by itself, establish support for
+Codegrinder's noninteractive preflight command. If this command is
+unsupported, expect a preflight stop: record the incompatibility and
+resolve it in the adapter or choose a verified compatible Pi build,
+**rather than disabling the preflight gate**.
+
+After interactive authentication, check the model/provider IDs with
+Pi's `/model` selector. For a DeepSeek API-key configuration, follow
+the current [Pi provider guide](https://docs.pi.dev/latest/providers).
+For other Pi invocation flags and JSONL event output, see the
+[Pi CLI reference](https://docs.pi.dev/latest/cli) and
+[JSON event documentation](https://docs.pi.dev/latest/json).
+
+Codex's official [authentication guide](https://developers.openai.com/codex/auth/)
+covers browser sign-in, API-key sign-in, and `codex login status`.
+Codex planning/review requires read-only structured-output behavior
+and the exact model selected in `grind.toml`.
+
+## Negative verdict is not an execution error
+
+These must not be conflated:
+
+| Saved result | What it means | Next action |
+| --- | --- | --- |
+| `SUCCEEDED / NEGATIVE / CHANGES_REQUIRED` | Independent review successfully identified actionable defects | Codegrinder persists review findings and enters `REPLAN` |
+| `SUCCEEDED / NEGATIVE / CHECKS_FAILED` | A check ran and recognizable test/linter evidence rejected the implementation | Corrective plan, then coding fixup, subject to fixup budget |
+| `SUCCEEDED / BLOCKED / BLOCKED` | Planner successfully returned a blocker | Resolve missing/conflicting evidence before another run |
+| `SUCCEEDED / BLOCKED / STOP` | Reviewer produced a valid stop assessment | Operator investigation; no automatic coding |
+| `SUCCEEDED / BLOCKED / REQUIRED_CI_FAILED` | GitHub reported a failed or canceled required check | Inspect that check on GitHub; its verdict alone does not prove source or environment failure |
+| `FAILED` with category `ENVIRONMENT` | Command unavailable, disk full, timeout, permissions, etc. | Repair environment, then follow recovery procedure |
+| `FAILED` with category `PROTOCOL` | Untrusted/invalid response or ambiguous check | Investigate contract and evidence; do not let coding guess |
+| `INTERRUPTED` | No reliable functional outcome established | Recovery checks determine whether safe to continue |
+
+The workflow itself may stop with CLI exit code **2** for either a
+controlled blocking verdict or an execution error. Inspect
+`grind explain -c state -d` and the persisted structured step result to distinguish
+the two; exit code alone is not the step-outcome taxonomy.
+
+## Verification and GitHub PR issues
+
+| Error | Meaning and response |
+| --- | --- |
+| `VERIFY_ENVIRONMENT_FAILURE` | Check command failed with an environmental signature, e.g. `command not found`, disk exhaustion or signal termination. Repair host/dependencies; **do not** ask the coding agent to fix an unrelated environment |
+| `VERIFY_CHECK_UNCLASSIFIED` | Check returned nonzero without recognizable diagnostic evidence. Review the check logs and improve its reporting before continuing |
+| `MAX_ATTEMPTS_REACHED` | An agent step's per-PR `max_attempts` budget is exhausted. The PR enters terminal `BLOCKED`; review the recorded counts and findings, rather than modifying limits or state during a run |
+| `NO_REQUIRED_CI_CONFIGURED` | Roadmap lacks a usable CI gate. Set the names of real required GitHub checks; don't use a fabricated placeholder |
+| `REQUIRED_CI_FAILED` | At least one required GitHub check reports fail/cancel. Inspect its GitHub job logs; distinguish actual test rejection from CI infrastructure failure |
+| `CI_STATUS_UNAVAILABLE`, `CI_STATUS_INVALID` | GitHub check query unavailable/invalid. Check `gh auth status`, repository access, network, and required checks before retry |
+| `PUBLISHED_SHA_OR_BASE_MISMATCH`, `PR_HEAD_CHANGED_AFTER_REVIEW` | Git branch/base no longer matches recorded review evidence. Stop; inspect remote PR and reconcile manually |
+| PR remains at `WAIT_MERGE` | Normal if the PR is still open: check required CI and merge manually if configured. Do not launch a duplicate runner |
+
+`required-checks` refers to the **reported GitHub check name**, while
+each `### Checks` item is a locally executed shell command. These are
+two separate validation gates. Refer to the
+[GitHub CLI PR checks reference](https://cli.github.com/manual/gh_pr_checks)
+and the target repository's CI workflow.
+
+## Explicit PR selection and forced restart
+
+`grind run --pr BM-15` selects only BM-15 from the roadmap.
+The exact PR ID is required: `"PR 15"` (with spaces) is invalid.
+`--force` requires `--pr`.
+
+| Warning or error | Meaning and response |
+| --- | --- |
+| `RECOVERY_REQUIRED` | An existing PR has an unresolved attempt. Prefer normal `grind run` to reconcile it. To request a new plan for a different PR, use `--pr ID -f`, subject to safety checks |
+| `PR_SELECTION_CONFLICT` | Another PR is unfinished (perhaps legitimately at `WAIT_MERGE`). Inspect its PR and CI; do not treat it as a crash |
+| `PR_SELECTION_NOT_FOUND` / `PR_SELECTION_INVALID_ID` | The identifier is missing or does not match the roadmap's exact PR ID |
+| `PR_DEPENDENCIES_UNSATISFIED` / `PR_DEPENDENCIES_UNVERIFIED` | Required predecessor not yet verified merged. Neither `--pr` nor `--force` bypasses it |
+| `FORCE_PROCESS_ACTIVE` / `FORCE_PROCESS_UNKNOWN` | Earlier agent might still be operating. Stop; never run two writers to the same workflow |
+| `FORCE_UNTRACKED_PROCESS` / `FORCE_JOURNAL_INVALID` | Previous Git/GitHub operation or missing journal cannot safely be superseded. Reconcile manually |
+| `FORCE_EXISTING_TARGET_PR` | Target PR was already published; inspect and reconcile its GitHub PR rather than creating a competing PR |
+| `FORCE_BRANCH_EXISTS` / `FORCE_REMOTE_BRANCH_EXISTS` / `FORCE_WORKTREE_EXISTS` | Candidate isolated restart name is already in use; do not delete existing evidence to bypass this safeguard |
+
+When forced planning is authorized, the old attempt remains auditable
+and the target is re-planned on an isolated
+`prflow/<PR-ID>-force-<generation>` branch. Logs, old worktrees, source
+edits and previous PR artifacts are not reset or discarded. A previously
+unfinished different PR is retained as `STOPPED` with a supersession
+marker and must not be mistaken for completed work.
+
+`grind explain -c state -d` displays the most recent stored selection override and
+its generated branch. It deliberately reports the force safety evaluation
+as **not evaluated offline**, since reliable process/Git checks require
+the exclusive run lock and live validation.
+
+## Crash recovery and concurrent execution
+
+The state root is normally
+`${XDG_STATE_HOME:-~/.local/state}/codegrinder/<workflow-id>/`,
+where the ID is derived from the **resolved repository and roadmap
+paths**. `grind explain` prints the resolved `state.json` location.
+
+If a run was killed mid-step, Codegrinder records a journaled
+`RUNNING` attempt and may require recovery reconciliation before any
+new agent call. `RECOVERY_...`, `UNRECONCILED_ATTEMPT`, or
+`FAILED_ATTEMPT_REQUIRES_RECONCILIATION` mean that the operation
+cannot be blindly repeated. Preserve state and artifacts. Inspect the
+saved PR branch, worktree, GitHub PR head, and attempt-specific journal
+before any manual repair.
+
+Different roadmaps in the **same repository** currently have different
+workflow locks and can conflict; running two independent `grind run`
+instances is not safely supported just because their lock files differ.
+See [Architecture: Concurrency](ARCHITECTURE.md#concurrency-running-several-grind-instances)
+and [Restart and crash recovery](ARCHITECTURE.md#restart-and-crash-recovery).
+
+## Official external CLI reference
+
+| Tool | Authoritative upstream reference |
+| --- | --- |
+| `uv` | [Installation](https://docs.astral.sh/uv/getting-started/installation/), [managing tools](https://docs.astral.sh/uv/guides/tools/) |
+| `git` | [Installing Git](https://git-scm.com/book/en/v2/Getting-Started-Installing-Git), [command reference](https://git-scm.com/docs) |
+| `gh` | [Manual](https://cli.github.com/manual/), [authentication status](https://cli.github.com/manual/gh_auth_status) |
+| `codex` | [Codex CLI](https://developers.openai.com/codex/cli/), [authentication](https://developers.openai.com/codex/auth/) |
+| `pi` | [Quickstart](https://docs.pi.dev/latest/quickstart), [providers](https://docs.pi.dev/latest/providers), [CLI](https://docs.pi.dev/latest/cli) |
+| `grind` | [Configuration](CONFIGURATION.md), [Architecture](ARCHITECTURE.md) |
+
+## Authentication suspension and token expiration
+
+Use `grind auth check` for non-refreshing live status, or `grind explain -c state -d`
+for the last saved checks, timestamps and suspension. UNKNOWN expiry is
+normal when the CLI does not disclose expiry metadata. READY / LOCAL
+means credentials appear available, not that the remote provider accepted
+them. AUTHENTICATION_REFRESH_REQUIRED and AUTHENTICATION_PROBE_DEFERRED
+are inconclusive while an agent is running; they must be resolved at a
+safe refreshing boundary.
+
+For AUTHENTICATION_EXPIRED, AUTHENTICATION_MISSING, AUTHENTICATION_REJECTED
+or AUTHENTICATION_INVALID, reauthenticate using the affected CLI
+(`gh auth login`, `codex login`, or Pi's interactive `/login` / provider
+API-key configuration). For AUTHENTICATION_CHECK_TIMEOUT or
+AUTHENTICATION_CHECK_FAILED, inspect connectivity, configuration and
+CLI availability; do not assume expiry. For AUTHENTICATION_CHECK_UNSUPPORTED,
+verify the installed CLI implements the documented options. For
+AUTHORIZATION_DENIED, check required permissions rather than retrying
+the login blindly. Resume with `grind run` after resolving the issue.
+Never delete an attempt journal or reset a PR's attempt budget; ordinary
+recovery still decides whether replay is safe.
+
+## Project initialization failures
+
+`grind init` creates only missing `grind.toml`, the packaged planning
+authoring guide and supported templates in `.codegrinder/prompts/`. It never overwrites regular files
+or repairs an existing configuration. `INIT_PATH_CONFLICT` means a
+managed path has an unexpected type or a symlink component; inspect
+the path and select a safe target. `INIT_PACKAGE_*` means the installed
+seed resources are missing or invalid; reinstall Codegrinder from a
+verified distribution. `INIT_IO_FAILED` means a filesystem operation
+failed; correct the underlying issue and rerun. Previously completed
+files are retained. `INIT_CONF_UNSUPPORTED` means initialization was
+given a configuration-file option; use `grind init --dir DIR` instead.
+After initialization, configure the roadmap path, customize the guide if needed and run
+`grind explain` from the initialized directory.
+
+## Supplemental prompt lookup
+
+Run `grind explain -c prompts -d` with the same working directory, configuration and
+roadmap as `grind run`. Check the lookup mode, the three resolved roots,
+the supported directory/file structure, and the predicted effective
+selection for the specific agent state. `NO MATCH` means the current
+root lacks applicable filenames; `SHADOWED` means an earlier root
+matched in `first` mode or an identical filename already won in
+`cumulative` mode. Individual duplicate entries identify the winner. An existing empty state directory suppresses
+that root's step-wide directory, so lookup continues to the next root
+if there are no matching files. A matching empty file is intentional
+suppression in `first` mode. Use `lookup = "cumulative"` to combine
+applicable templates with distinct filenames across roots, not to combine
+state and step-wide files within a root. A copied template from `grind init`
+shadows lower-priority copies of the same name.
+
+Check the **Aggregation order** subsection for the final numerical
+`prompt-order` of each selected file. Ordering is applied after lookup;
+it cannot make a shadowed file win. Equal orders preserve lookup order.
+Header comments and directives are never included in the agent prompt.
+For `PROMPT_HEADER_*` errors, correct the identified selected file and
+line. Check delimiter placement, duplicate or unknown instructions, and
+the integer syntax; comments containing colons must begin with `##`.
+Do not work around a malformed selected header by relying on a
+lower-priority duplicate.
+
+`BLOCKED` indicates invalid selected path/file metadata, unreadable
+selected content, or an invalid selected header. `grind explain`
+inspects selected headers but does not render bodies or expand
+variables, so a predicted successful selection may still fail on
+unknown variables or other body-rendering errors. Inspect the attempt
+manifest for the actual ordered sources and full-file fingerprints used
+by a historical invocation. See
+[Configuration](CONFIGURATION.md#optional-template-headers-and-aggregation-order).
+
+## Prompt and handoff integrity failures
+
+For `PROMPT_ARTIFACT_*`, `PROMPT_MANIFEST_*`,
+`PROMPT_PAYLOAD_MISMATCH`, `HANDOFF_*`, or
+`RECOVERY_PROMPT_*`, inspect the attempt journal and the private input
+files reported by `grind explain -c state -d`. A missing or different digest,
+unexpected path, conflicting immutable artifact, or unsafe file type
+is a stop, not a cue to repeat coding. Restore only independently
+verified original bytes or reconcile the interrupted workflow. The
+existing attempt and recovery policies remain authoritative.
+
+`HANDOFF_UNPINNED` can occur when upgrading a workflow whose active
+plan or feedback predates integrity pins. Codegrinder does not blindly
+adopt an existing file as trusted. Complete/reconcile the old workflow
+using the original version or use an explicitly safe restart; do not
+manually mint new pins from unverified files.
+
+Pi no longer receives the prompt as a positional argument. Its
+noninteractive JSON mode must support non-TTY stdin as described in
+the [CLI documentation](https://docs.pi.dev/latest/cli). A local
+transport failure or provider context limit still stops the workflow.
+Do not expose the saved prompts or raw event files in operational logs.

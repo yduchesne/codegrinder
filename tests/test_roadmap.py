@@ -1,0 +1,159 @@
+import unittest
+from pathlib import Path
+
+from codegrinder.roadmap import RoadmapFormatError, parse_roadmap, roadmap_definition_sha256
+from codegrinder.engine import StopWorkflow, validate_roadmap
+
+
+SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
+
+
+class TestMarkdownRoadmap(unittest.TestCase):
+    def test_versioned_markdown_converts_to_controller_contract(self):
+        config = parse_roadmap(SAMPLE.read_text(encoding="utf-8"))
+        self.assertEqual("v2", config["revision"])
+        self.assertEqual(["PR-001", "PR-002"], [p["id"] for p in config["prs"]])
+        self.assertEqual([], config["prs"][0]["depends_on"])
+        self.assertEqual(["PR-001"], config["prs"][1]["depends_on"])
+        validate_roadmap(config)
+
+    def test_unknown_metadata_is_rejected(self):
+        with self.assertRaisesRegex(RoadmapFormatError, "unknown or duplicate metadata"):
+            parse_roadmap(SAMPLE.read_text().replace("version: 2", "version: 2\nfoo: bar"))
+
+    def test_missing_critical_field_is_rejected(self):
+        with self.assertRaisesRegex(RoadmapFormatError, "unknown or duplicate PR field"):
+            parse_roadmap(SAMPLE.read_text().replace("### Allowed Paths", "### Not Allowed", 1))
+
+    def test_unsupported_version_is_rejected(self):
+        with self.assertRaisesRegex(RoadmapFormatError, "supported version"):
+            parse_roadmap(SAMPLE.read_text().replace("version: 2", "version: 3"))
+
+    def test_legacy_v1_and_mixed_capitalization_refused(self):
+        legacy = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v1.md"
+        with self.assertRaisesRegex(RoadmapFormatError, "ROADMAP_LEGACY_V1"):
+            parse_roadmap(legacy.read_text(encoding="utf-8"))
+        with self.assertRaisesRegex(RoadmapFormatError, "unexpected metadata line"):
+            parse_roadmap(SAMPLE.read_text().replace("base-branch:", "Base-Branch:", 1))
+
+    def test_invalid_ordered_dependency_stops(self):
+        text = SAMPLE.read_text().replace("- none", "- PR-002", 1)
+        with self.assertRaisesRegex(RoadmapFormatError, "line [0-9]+:.*dependencies must refer to earlier"):
+            validate_roadmap(parse_roadmap(text))
+
+    def test_missing_pr_heading_is_rejected(self):
+        with self.assertRaisesRegex(RoadmapFormatError, "no PR headings"):
+            parse_roadmap("# Roadmap\nversion: 2\n")
+
+    def test_duplicate_required_checks_rejected(self):
+        text = SAMPLE.read_text().replace("- REPLACE_WITH_REAL_GITHUB_CHECK_NAME", "- tests\n- tests", 1)
+        with self.assertRaisesRegex(RoadmapFormatError, "duplicates"):
+            parse_roadmap(text)
+
+    def test_checks_must_be_one_bullet_per_command(self):
+        text = SAMPLE.read_text().replace("- REPLACE_WITH_REAL_TEST_COMMAND", "```bash\npytest\n```", 1)
+        with self.assertRaisesRegex(RoadmapFormatError, "requires '- item'"):
+            parse_roadmap(text)
+
+    def test_identifier_grammar_and_branch_safety(self):
+        from codegrinder.pr_identifiers import validate_pr_identifier
+
+        raw = SAMPLE.read_text(encoding="utf-8")
+        for pid in ("A", "1", "BM-10", "PERF-07-F", "PR24P", "D01", "v0.2-D01",
+                    "A_b.c-9", "X" * 64):
+            with self.subTest(pid=pid):
+                cfg = parse_roadmap(raw.replace("PR-001", pid))
+                self.assertEqual(pid, cfg["prs"][0]["id"])
+                self.assertEqual([pid], cfg["prs"][1]["depends_on"])
+                self.assertEqual(pid, validate_pr_identifier(pid))
+                validate_roadmap(cfg)
+        for pid in ("", "A" * 65, "PR 001", "**PR-001**", ".hidden", "-bad", "_bad", "A/B",
+                    "A..B", "A.", "A.lock", "A.LOCK", "PR-001-force-00000001",
+                    "PR-001-FORCE-100000000", "NUL", "con.txt", "COM1", "é", "A@{B"):
+            with self.subTest(pid=pid), self.assertRaisesRegex(RoadmapFormatError, "line [0-9]+: invalid PR"):
+                parse_roadmap(raw.replace("PR-001", pid))
+            with self.subTest(pid=pid), self.assertRaises(ValueError):
+                validate_pr_identifier(pid)
+
+    def test_duplicate_and_case_colliding_identifiers_are_rejected_at_both_boundaries(self):
+        raw = SAMPLE.read_text(encoding="utf-8")
+        for duplicate in ("PR-001", "pr-001"):
+            with self.subTest(duplicate=duplicate):
+                with self.assertRaisesRegex(RoadmapFormatError, "line [0-9]+: duplicate or case-colliding PR id"):
+                    parse_roadmap(raw.replace("## PR-002:", f"## {duplicate}:"))
+                config = parse_roadmap(raw)
+                config["prs"][1]["id"] = duplicate
+                with self.assertRaisesRegex(StopWorkflow, "duplicate or case-colliding PR id"):
+                    validate_roadmap(config)
+
+    def test_exact_dependencies_and_malformed_headings_fail_closed(self):
+        raw = SAMPLE.read_text(encoding="utf-8")
+        for header in ("## PR-001 — title", "## PR-001:title", "## **PR-001**: title", "## PR-001: ",
+                       "##PR-001: title", "### PR-001: title"):
+            with self.subTest(header=header), self.assertRaisesRegex(RoadmapFormatError, "line [0-9]+:"):
+                parse_roadmap(raw.replace("## PR-001: Replace with the first real deliverable", header))
+        with self.assertRaisesRegex(RoadmapFormatError, "line [0-9]+:.*earlier roadmap PRs exactly"):
+            parse_roadmap(raw.replace("- PR-001", "- pr-001"))
+
+    def test_context_aware_atx_headings_and_literal_goal_content(self):
+        raw = SAMPLE.read_text(encoding="utf-8")
+        goal = (
+            "Implement the first complete, narrowly scoped deliverable.\n"
+            "\x60\x60\x60markdown\n## FAKE: not a PR\n### Status\nblocked\n"
+            "    literal indentation\n\n\x60\x60\x60\n"
+            "~~~~\n## ANOTHER-FAKE: literal\n~~~\n### Status\n~~~~\n"
+            "> ## QUOTED: not a PR\n    ## INDENTED: not a PR"
+        )
+        text = raw.replace("Implement the first complete, narrowly scoped deliverable.", goal)
+        text = text.replace("## PR-002:", "<!--\n## COMMENTED: not a PR\n### Status\nDONE\n-->\n##\tPR-002:")
+        text = text.replace("### Status\npending", "###\tStatus\npending")
+        cfg = parse_roadmap(text)
+        self.assertEqual(["PR-001", "PR-002"], [pr["id"] for pr in cfg["prs"]])
+        self.assertEqual("PENDING", cfg["prs"][0]["status"])
+        self.assertIn("## FAKE: not a PR\n### Status\nblocked", cfg["prs"][0]["goal"])
+        self.assertIn("    literal indentation\n\n", cfg["prs"][0]["goal"])
+        self.assertNotIn("status", cfg["prs"][1])
+        validate_roadmap(cfg)
+
+    def test_unclosed_or_unsupported_structure_has_source_line(self):
+        raw = SAMPLE.read_text(encoding="utf-8")
+        for extra in ("\n\x60\x60\x60markdown\n## PHANTOM: not a PR\n", "\n<!--\n## PHANTOM: not a PR\n",
+                      "\n<div>\n", "\nText <!--\n", "\n# Another title\n",
+                      "\nStatus: blocked\n", "\n**Status:** blocked\n", "\n  ## AMBIGUOUS: heading\n",
+                      "\n- \x60\x60\x60\n  ## NESTED: heading\n"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(RoadmapFormatError, "line [0-9]+:"):
+                parse_roadmap(raw.replace("### Dependencies", extra + "### Dependencies", 1))
+
+    def test_list_values_are_not_interpreted_as_status_or_html_structure(self):
+        raw = SAMPLE.read_text(encoding="utf-8")
+        raw = raw.replace("- REPLACE_WITH_REAL_TEST_COMMAND", "- echo '<!-- marker -->'", 1)
+        raw = raw.replace("- The first deliverable has independently verifiable acceptance evidence.",
+                          "- Status: exposed to the caller.")
+        config = parse_roadmap(raw)
+        self.assertEqual(["echo '<!-- marker -->'"], config["prs"][0]["checks"])
+        self.assertEqual(["Status: exposed to the caller."], config["prs"][0]["acceptance"])
+        self.assertEqual("PENDING", config["prs"][0]["status"])
+
+    def test_definition_digest_excludes_status_and_normalized_formatting_only(self):
+        raw = SAMPLE.read_text(encoding="utf-8")
+        baseline = roadmap_definition_sha256(parse_roadmap(raw))
+        for text in (raw.replace("pending", "blocked", 1),
+                     raw.replace("### Status\npending\n\n", "", 1),
+                     raw.replace("### Status\npending", "###\tStatus\n- COMPLETED"),
+                     "\ufeff" + raw.replace("\n", "\r\n"),
+                     raw.replace("## PR-002:", "<!-- ignored -->\n\n## PR-002:")):
+            with self.subTest(text=text[:80]):
+                self.assertEqual(baseline, roadmap_definition_sha256(parse_roadmap(text)))
+        for text in (raw.replace("PR-001", "PR-003"), raw.replace("first real deliverable", "new deliverable"),
+                     raw.replace("merge-mode: manual", "merge-mode: auto"),
+                     raw.replace("- PR-001", "- none"),
+                     raw.replace("src/**", "other/**", 1),
+                     raw.replace("independently verifiable", "different"),
+                     raw.replace("REPLACE_WITH_REAL_TEST_COMMAND", "pytest", 1),
+                     raw.replace("command-timeout-seconds: 3600", "command-timeout-seconds: 7200")):
+            with self.subTest(text=text[:80]):
+                self.assertNotEqual(baseline, roadmap_definition_sha256(parse_roadmap(text)))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,467 @@
+# Getting started: from a fresh machine to your first PR
+
+This is the operator walkthrough for Codegrinder, a **pilot** that plans with
+Codex, implements with Pi, validates, publishes a GitHub pull request, and
+independently reviews it with Codex. It is **not yet validated for unattended
+production use**. The instructions target a Linux shell and an existing,
+writable GitHub repository. Set up and test on a disposable branch/repository
+before running against valuable code.
+
+**Path through the documentation:** [Installation](INSTALLATION.md) covers
+`uv` and all external CLIs; [Configuration](CONFIGURATION.md) documents the
+full TOML contract; [Troubleshooting](TROUBLESHOOTING.md) maps failures to
+remedies; [Architecture](ARCHITECTURE.md) covers recovery and concurrency.
+
+## 1. Install the required command-line programs
+
+Codegrinder itself is a Python tool installed with `uv`, but it **does not
+install** Git, GitHub CLI, Codex CLI, or Pi for you.
+
+| CLI | Purpose | Official documentation |
+| --- | --- | --- |
+| `uv` | Install Python 3.14 and the isolated `grind` tool | [uv installation](https://docs.astral.sh/uv/getting-started/installation/), [tool management](https://docs.astral.sh/uv/guides/tools/) |
+| `git` | Find the checkout, manage branches/worktrees, commit and push | [Git installation](https://git-scm.com/book/en/v2/Getting-Started-Installing-Git), [Git documentation](https://git-scm.com/docs) |
+| `gh` | Create/query GitHub PRs and check merges/CI | [GitHub CLI](https://cli.github.com/manual/), [authentication](https://cli.github.com/manual/gh_auth_login) |
+| `codex` | Read-only plan/review **and optional workspace-writing coding** | [Codex CLI](https://developers.openai.com/codex/cli/), [authentication](https://developers.openai.com/codex/auth/) |
+| `pi` | Coding agent with structured JSON output | [Pi quickstart](https://docs.pi.dev/latest/quickstart), [CLI reference](https://docs.pi.dev/latest/cli), [providers](https://docs.pi.dev/latest/providers) |
+| `grind` | Codegrinder's installed command | [Installation](INSTALLATION.md), [CLI/configuration](CONFIGURATION.md) |
+
+Follow each upstream installation guide. For example, on a Linux host
+that already has Git and GitHub CLI:
+
+```bash
+# Install uv using its official instructions first.
+uv python install 3.14
+```
+
+Install Codegrinder from either `main` or a Git release tag:
+
+```bash
+# Option 1: Install from main.
+uv tool install --python 3.14 \
+  "git+https://github.com/yduchesne/codegrinder.git@main"
+
+# Option 2: Install from a Git release tag (example: v0.1.0).
+uv tool install --python 3.14 \
+  "git+https://github.com/yduchesne/codegrinder.git@v0.1.0"
+```
+
+Choose one installation option. `@main` selects the current main-branch revision; a Git tag selects a specific release. Use an existing published tag for reproducible installs (`v0.1.0` is an example).
+
+Verify the installation:
+
+```bash
+grind --help
+```
+
+Use `uv tool update-shell` if the `grind`
+executable is not on `PATH`, then open a new terminal.
+
+## 2. Authenticate each remote service and verify the selected models
+
+```bash
+gh auth login
+gh auth status
+
+codex login
+codex login status
+
+pi --version
+pi
+```
+
+Inside Pi, use `/login` to select a supported provider (or follow Pi's
+[provider documentation](https://docs.pi.dev/latest/providers) for an API
+key). Use `/model` to inspect the models available **to your account**;
+exit the interactive session afterward. If using the default
+`provider = "deepseek"`, configure its API key/credentials according to
+your installed Pi version's provider documentation.
+
+**Authentication is separate for `gh`, Codex, and Pi**; a ChatGPT login
+does not automatically authenticate GitHub or a Pi API-key provider. Never
+paste API keys into the roadmap, Git repository, `grind.toml`, a screenshot,
+or diagnostic logs. Do not run `gh auth token` to troubleshoot basic setup.
+
+Confirm that both Codex and Pi support the **exact model IDs** you intend
+to configure. The shipped example values are defaults, not a guarantee that
+those models exist or are available to your account. Codegrinder never
+silently substitutes a different model.
+
+Codegrinder preflight additionally invokes `codex login status`, a
+read-only Codex model probe, and Pi's provider/model authentication and JSON
+probe. Verify that your installed Pi distribution supports the specific
+`pi auth check --provider ... --model ... --json` interface expected by
+Codegrinder. A generic successful `pi` interactive login does **not**
+guarantee this compatibility; see [Troubleshooting](TROUBLESHOOTING.md#pi-cli-compatibility-and-authentication).
+
+## 3. Choose a writable target Git repository
+
+Open a separate, already cloned repository (not necessarily the Codegrinder
+source repository). It must have a configured `origin`, a valid baseline
+branch (normally `main`), and GitHub access that permits creating PRs.
+
+```bash
+cd /path/to/your-target-repository
+git rev-parse --show-toplevel
+git remote -v
+gh repo view --json nameWithOwner
+git status --short
+```
+
+Do not proceed if you cannot identify the intended repository, if its
+baseline is unavailable, or if `gh` cannot access it. Codegrinder creates
+separate `prflow/<PR-ID>` branches and Git worktrees; it should not be
+started against a repository with unexpected existing branches of those
+names.
+
+## 4. Create a narrow roadmap and a planning guide
+
+Prepare two Markdown files **in your target repository**, and keep
+both in source control. Read [Roadmaps](ROADMAP.md) for the full
+convention: how a product-version roadmap is organized, how planned
+PRs are identified, how statuses work, and how Codegrinder chooses
+its next PR. The following single-PR exercise is intentionally small:
+
+```bash
+mkdir -p docs
+cat > docs/ROADMAP.v2.md <<'EOF'
+# First Codegrinder Roadmap
+
+version: 2
+roadmap-revision: v2
+base-branch: main
+command-timeout-seconds: 3600
+merge-mode: manual
+required-checks:
+- REPLACE_WITH_REAL_GITHUB_CHECK_NAME
+
+## PR-001: Add a repository introduction note
+
+### Status
+pending
+
+### Goal
+Add docs/CODEGRINDER_PILOT.md explaining the purpose of this repository and how a developer can navigate its existing documentation. Do not change executable code.
+
+### Dependencies
+- none
+
+### Acceptance
+- docs/CODEGRINDER_PILOT.md exists and has a meaningful introduction.
+- The contents are supported by existing repository evidence.
+
+### Allowed Paths
+- docs/CODEGRINDER_PILOT.md
+
+### Checks
+- test -s docs/CODEGRINDER_PILOT.md
+EOF
+```
+
+**Before execution**, replace `REPLACE_WITH_REAL_GITHUB_CHECK_NAME`
+with the exact name of a **real, required CI check** that reports on PRs
+in your target repository. The `Checks` shell command validates the local
+changes; `required-checks` is a **GitHub check name**, not a shell command.
+The example does not create a GitHub Actions workflow. If the repository
+doesn't have the required CI, configure one first or choose another repository
+for the pilot. Do **not** put a fabricated name or weaken an existing gate
+merely to pass the workflow.
+
+Codegrinder ships a generic
+[PR planning authoring guide](../src/codegrinder/prompts/pr_planning_authoring_guide.md).
+You do not need to create a guide from scratch. The next step, `grind init`,
+copies the guide into `.codegrinder/prompts/pr_planning_authoring_guide.md`,
+where you can adapt it to the repository's actual architecture, conventions,
+test policy and acceptance gates. Existing customized guides are preserved.
+See [authoring guide lookup](CONFIGURATION.md#authoring-guide-lookup)
+for automatic selection, cumulative mode and optional explicit overrides.
+
+**Baseline visibility:** Codegrinder creates its PR worktree from
+`origin/main` (or the roadmap's configured base branch), not from
+uncommitted files in your current checkout. Review and commit the relevant
+roadmap and relevant repository documentation to the intended
+baseline through your normal Git/PR process **before starting** if the
+agent needs to read them as files. The orchestrator reads the roadmap and
+effective guide from its selected sources, but those files do not automatically
+appear in a separate worktree unless present in the Git baseline. You
+may keep the local `grind.toml` untracked if you prefer; never put secrets
+in it.
+
+## 5. Initialize Codegrinder, configure `grind.toml`, and inspect before running
+
+From the target repository's working directory:
+
+```bash
+grind init
+```
+
+Alternatively, use `grind init --dir /path/to/project` from another
+directory, then change into the initialized project before configuring or
+running it. Initialization works offline even without a Git repository
+or authenticated external CLIs. It creates missing files only; it does
+not overwrite your existing configuration, customized guide, or prompt templates.
+
+The current package creates:
+
+```text
+grind.toml
+.codegrinder/prompts/pr_planning_authoring_guide.md
+.codegrinder/prompts/plan/general.prompt.txt
+.codegrinder/prompts/plan/replan/general.prompt.txt
+.codegrinder/prompts/review/general.prompt.txt
+```
+
+Future versions can supply more templates. Initialization preserves the
+packaged relative paths and filenames. Repeating `grind init` after an
+upgrade copies missing guide and template files while retaining existing
+local copies unchanged. The command reports CREATED, COPIED, or PRESERVED.
+
+Edit the generated `grind.toml` and uncomment the roadmap path table.
+The guide is discovered automatically; no guide path is required:
+
+```toml
+[plan.roadmap]
+path = "docs/ROADMAP.v2.md"
+
+```
+
+Leave the other generated defaults in place, or customize the agent models,
+attempt limits, logging and authentication settings. Review the seeded
+`.codegrinder/prompts/plan/general.prompt.txt`,
+`.codegrinder/prompts/plan/replan/general.prompt.txt` and
+`.codegrinder/prompts/review/general.prompt.txt` and adapt their supplemental
+instructions to this project. Each local copy takes precedence over its
+packaged counterpart, including in cumulative lookup mode.
+An existing configuration is never rewritten by initialization; if it
+selects another `[prompts].directory`, adjust that setting deliberately.
+
+```bash
+grind explain
+```
+
+**Adjust the model IDs/provider to versions verified in step 2**, and
+confirm the roadmap paths and state-file location in `grind explain`.
+Use `grind explain -c prompts -d` for authoring-guide sources, lookup mode,
+ordered roots, supported file structure and effective template selection
+per step/state. Use `grind explain -c config -d` to inspect routing and
+model settings, and `grind explain -c state -d` to inspect saved artifacts. Optional
+project templates live in `.codegrinder/prompts/` under the invocation CWD
+by default; see [Configuration](CONFIGURATION.md#supplemental-prompt-templates)
+for overrides, workflow-state fallback and cumulative lookup. Duplicate
+filenames always select the highest-priority applicable copy. Optional
+`<#` ... `#>` template headers can contain comments and `prompt-order`
+processing instructions. After lookup, selected templates are stably
+sorted by that integer (default `0`) regardless of their root; only
+bodies are rendered. `grind explain -c prompts` shows the resulting order. See
+[optional template headers](CONFIGURATION.md#optional-template-headers-and-aggregation-order).
+The `grind.toml` path values resolve relative to the **current working
+directory**, not the TOML file location; `-r` and `-g` override only their
+matching TOML entries. Codegrinder can read configuration from
+`grind --conf /path/to/config.toml explain` as well.
+
+For all diagnostic categories and the `--all` / `--details` options, see
+[Diagnostics](DIAGNOSTICS.md).
+
+`grind explain` is offline/read-only; it does **not** test credentials,
+verify model access, create a PR, or prove GitHub CI readiness.
+
+### Optional: use Codex for later coding attempts
+
+The default `[steps.code]` table uses Pi for every coding attempt.
+To switch to Codex starting with **coding attempt 2** (one-based),
+append this **complete** override immediately below the
+`[steps.code]` table in the TOML example above:
+
+```toml
+[[steps.code.overrides]]
+from_attempt = 2
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "high"
+```
+
+Attempt 1 is the initial `CODE`; attempt 2 is the first
+`CODE_FIXUP` (if a correction is needed). `max_attempts = 3`
+still permits at most three coding invocations, regardless of agent.
+Codex coding uses a worktree-writing adapter and requires its own
+authenticated CLI. For multiple thresholds, preflight/recovery rules,
+and invalid configurations, read the
+[attempt routing reference](CONFIGURATION.md#attempt-routing-choose-an-agent-by-attempt-number).
+
+## 6. Run or resume the next PR Cycle
+
+`grind run` starts or resumes the **next unfinished PR Cycle in roadmap
+order**. It does **not** always start with the first PR. On a brand-new
+Workflow, the first PR is next; after earlier PRs have been completed
+and their GitHub merges verified, the next unfinished PR is selected.
+If a PR Cycle was interrupted, Codegrinder first reconciles its
+persisted execution state and resumes it when safe. Dependencies
+must be satisfied. A single invocation can process **multiple PRs
+sequentially**, never in parallel.
+
+For each selected PR Cycle, Codegrinder invokes the configured agent
+preflights, plans or resumes the PR, runs the selected coding adapter
+(Pi or Codex), verifies the changed-file scope and required local
+checks, publishes the branch and GitHub PR, and performs an
+independent review. Negative review findings can trigger bounded
+Correction Cycles. The merge policy is separate from those steps.
+
+### Automatic merging: `merge-mode: auto`
+
+To enable unattended **merge requests**, set this metadata in the
+versioned Markdown roadmap **before starting the Workflow**:
+
+```yaml
+merge-mode: auto
+```
+
+The example roadmap created in step 4 uses `merge-mode: manual` for
+safety. **Replace that line with `merge-mode: auto`** if you intend
+to exercise automatic merging. The merge mode is **not a
+`grind.toml` setting**, and there is no `grind run --auto` or
+`--merge-mode` command-line option.
+
+Then start or resume the Workflow:
+
+```bash
+grind explain  # Check paths and saved state; does not execute agents
+grind run
+```
+
+In automatic mode, after the independent review accepts the PR and
+all roadmap-required GitHub CI checks pass, Codegrinder requests
+**GitHub auto-merge with squash merging** for the reviewed commit.
+GitHub still enforces branch protection, required approvals and
+repository auto-merge settings. The merge request is **not proof**
+that GitHub merged the PR.
+
+Codegrinder remains in `WAIT_MERGE` until GitHub confirms the
+expected PR is actually `MERGED` on the expected base branch. Only
+then does the PR become `DONE` and Codegrinder advance to the
+**next unfinished PR**, repeating until the roadmap completes
+or a safety condition stops execution.
+
+**Prerequisites:** GitHub auto-merge must be available and enabled
+for the repository, and the runner must have permission to request
+it. If auto-merge cannot be requested or the required checks fail,
+Codegrinder stops or blocks according to its existing safety rules.
+It does not bypass approvals or force an immediate merge.
+
+### Manual merging: `merge-mode: manual`
+
+To require an operator to make the merge decision, set this roadmap
+metadata **before starting the Workflow**:
+
+```yaml
+merge-mode: manual
+```
+
+**This is the mode used by the step 4 example roadmap.** Invoke the
+same command:
+
+```bash
+grind run
+```
+
+Codegrinder performs the same planning, coding, verification,
+publication and independent review, but **does not request a
+merge**. It enters `WAIT_MERGE` and waits for the operator to
+merge the PR on GitHub.
+
+From a separate terminal or GitHub UI, inspect the published PR
+and its checks:
+
+```bash
+gh pr list
+gh pr view <PR_NUMBER>
+gh pr checks <PR_NUMBER>
+```
+
+After reviewing the diff, CI and any required approvals, **you**
+perform the merge in the GitHub UI or use the GitHub CLI:
+
+```bash
+gh pr merge <PR_NUMBER>
+```
+
+The CLI may ask you to choose the allowed merge method. Codegrinder
+does not select that method in manual mode. Once GitHub confirms
+the merge, the still-running `grind run` invocation marks the PR
+`DONE` and advances to the next unfinished PR, if one exists.
+
+### Shared controls, waiting, and recovery
+
+The choice between automatic and manual merging is **only**
+`merge-mode: auto` versus `merge-mode: manual` in the roadmap.
+Neither `grind run` nor `grind run --pr PR-002` changes the
+merge policy. The latter selects **only PR-002**, subject to
+dependency and recovery checks; it does not process other PRs
+after that selected PR merges.
+
+In either merge mode, `grind run` retains its Workflow lock while
+waiting in `WAIT_MERGE`. A concurrent invocation using the same
+Workflow state stops with `ANOTHER_RUNNER_ACTIVE`. Do not start a
+second runner to make Codegrinder move forward.
+
+The roadmap execution definition, guide and configuration are pinned to
+the saved Workflow. **Do not change `merge-mode` on an active Workflow**:
+that changes the definition hash and requires explicit reconciliation.
+You may update a PR's optional Status annotation between invocations.
+Marking it blocked, failed or stopped holds execution without changing the
+saved checkpoint; completion labels still require a verified merge.
+Run `grind explain -c roadmap -d` to inspect declared statuses, saved stages and effective
+offline statuses. Codegrinder does not rewrite the roadmap. See the
+[roadmap status contract](ROADMAP.md#annotate-pr-progress-with-a-status).
+If the terminal was interrupted, inspect `grind explain` and
+follow the [recovery documentation](ARCHITECTURE.md#restart-and-crash-recovery)
+before restarting. Never delete `state.json`, attempt journals or
+`runner.lock` to bypass recovery.
+
+## Optional: select one PR or request a controlled fresh plan
+
+Normal `grind run` reconciles interrupted attempts and processes the roadmap
+in dependency order. To run only a particular PR, supply its **exact**
+roadmap ID:
+
+```bash
+grind run --pr PR-001
+```
+
+A roadmap PR ID cannot contain spaces (`"PR 15"` is invalid). If an
+unfinished PR or interrupted attempt is present, this selection may stop
+with `RECOVERY_REQUIRED` or `PR_SELECTION_CONFLICT`. You can resume
+the old workflow with normal `grind run`, or **request** fresh planning
+for the explicitly selected PR:
+
+```bash
+grind run --pr PR-001 --force
+# Equivalent:
+grind run --pr PR-001 -f
+```
+
+Force never means an unconditional retry. It refuses active or unknown
+previous worker processes, missing recovery evidence, conflicting remote
+PRs, unmerged dependencies and other unsafe states. If accepted, it
+preserves the old worktree, artifacts and execution journal, and creates
+a uniquely named branch/worktree for a new PLAN. Inspect the prior PR
+and review any superseded code manually. `grind explain -c state -d` reports the latest saved
+override but cannot itself verify whether force is safe.
+
+See [Architecture](ARCHITECTURE.md#explicit-pr-selection-and-controlled-forced-planning)
+for the full decision table.
+
+## 7. Find artifacts and decide what to do next
+
+`grind explain -c state` prints the workflow state path and top-level layout.
+Add `-d` for the managed directory inventory, attempt metadata and saved
+prompt/manifest paths. By default, checkpoint
+data live under `~/.local/state/codegrinder/<workflow-id>/` (or
+`$XDG_STATE_HOME/codegrinder/<workflow-id>/`). Plans, reports, review
+JSON, logs, and attempt journals are stored outside the target checkout.
+The current stage and step result distinguish negative review verdicts
+(`SUCCEEDED / NEGATIVE`) from genuine execution errors (`FAILED` with
+a category and error code).
+
+If the first run stops, consult [Troubleshooting](TROUBLESHOOTING.md)
+before modifying workflow files or replaying a stage. Codegrinder may
+require manual reconciliation to prevent duplicate Git and agent actions.

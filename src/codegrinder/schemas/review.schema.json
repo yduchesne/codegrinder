@@ -1,0 +1,26 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "PASS",
+        "CHANGES_REQUIRED",
+        "STOP"
+      ]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "plan_markdown": {
+      "type": "string",
+      "description": "Complete corrective plan for CHANGES_REQUIRED; empty string for PASS or STOP."
+    }
+  },
+  "required": [
+    "verdict",
+    "summary",
+    "plan_markdown"
+  ],
+  "additionalProperties": false
+}

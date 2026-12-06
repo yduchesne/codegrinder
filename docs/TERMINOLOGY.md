@@ -1,0 +1,235 @@
+# Codegrinder terminology
+
+This document is the **authoritative glossary** for Codegrinder's workflow
+model, execution records, logs, diagnostics, and documentation. Use these
+terms consistently in design discussions, code, tests, and operator
+instructions. For behavior and transition rules, consult
+[Architecture](ARCHITECTURE.md); for commands and configuration, consult
+[Configuration](CONFIGURATION.md). For roadmap authoring and status
+conventions, consult [Roadmaps](ROADMAP.md).
+
+## Execution hierarchy
+
+| Term | Definition | Scope and boundary |
+| --- | --- | --- |
+| **Roadmap** | A persistent, source-controlled Markdown document tracking the ordered planned PRs for a product version or milestone, with dependencies, scope, acceptance criteria, checks and optional status annotations. | Workflow input and project-tracking artifact; not proof of execution or merge |
+| **Planned PR** | A roadmap work item describing a coherent deliverable, identified by a stable PR ID before an actual GitHub pull request is created. | Its logical PR ID is distinct from the GitHub PR number; one planned PR corresponds to one PR Cycle |
+| **Workflow** | The logical orchestration of a roadmap, potentially covering several PRs, with durable state and recovery. | Encompasses one or more **PR Cycles**; it can span multiple invocations of `grind run` |
+| **PR Cycle** | The end-to-end lifecycle of one roadmap PR, from initial planning through implementation, verification, publication, independent review, and confirmed merge—or until blocked or stopped. | One roadmap PR ID; can contain zero or more **Correction Cycles** and many **Step Attempts** |
+| **Correction Cycle** | One bounded round of corrective planning and execution for a PR in response to review findings, recognized verification failures, or recoverable interrupted coding. | Begins at `REPLAN`, includes `CODE_FIXUP` and `VERIFY`, and can proceed to `PUBLISH`/`REVIEW` where appropriate. It does **not** begin with initial `PLAN` |
+| **Step** | A logical operation performed by the orchestrator (for example planning, coding, verification, publication, or independent review). | A step can be invoked again within the same PR Cycle; it is not equivalent to one process execution |
+| **Step Attempt** | A single journaled invocation of a step at a particular PR stage. | Identified by an attempt ID such as `PR-001-00000003`; repeated invocations create distinct attempts |
+| **CLI invocation** (or **run invocation**) | One execution of the `grind run` command/process. | May resume a prior workflow, execute multiple PR Cycles, or stop during one PR Cycle; **not** synonymous with Workflow |
+
+```text
+Workflow (one roadmap, durable across invocations)
+├── PR Cycle: PR-001
+│   ├── initial PLAN / CODE / VERIFY / PUBLISH / REVIEW
+│   ├── Correction Cycle 1: REPLAN / CODE_FIXUP / VERIFY / ...
+│   ├── Correction Cycle 2: REPLAN / CODE_FIXUP / VERIFY / ...
+│   └── WAIT_MERGE → DONE (only after verified GitHub merge)
+├── PR Cycle: PR-002
+│   └── ...
+└── PR Cycle: PR-003
+    └── ...
+
+Each named stage may have multiple separately journaled Step Attempts.
+```
+
+A PR Cycle is a **formal conceptual unit** for documentation and future
+progress reporting; the current implementation primarily persists per-PR
+entries, stage transitions, correction counts, and attempt journals. Do
+not infer a separately stored `pr_cycle_id` or aggregate PR-cycle metrics
+from this terminology alone.
+
+## Steps, stages, and transitions
+
+**Stage** (also called **orchestrator state**): the saved position in a
+PR Cycle's state machine. Stage names are uppercase. A stage is not a
+functional verdict and does not prove a remote operation completed.
+
+| Stage | Meaning |
+| --- | --- |
+| `PLAN` | Produce the initial detailed plan through the planning step |
+| `CODE` | Execute the approved initial plan through the coding step |
+| `VERIFY` | Validate allowed paths and run deterministic local checks |
+| `PUBLISH` | Commit/push the branch and create or reconcile the GitHub PR |
+| `REVIEW` | Independently inspect the published PR and return a structured verdict |
+| `REPLAN` | Produce a revised, bounded correction plan using prior findings/evidence |
+| `CODE_FIXUP` | Execute the approved correction plan through the coding step |
+| `WAIT_MERGE` | Check required CI and wait for evidence of a GitHub merge |
+| `DONE` | Terminal stage after verified completion/merge |
+| `STOPPED` | Terminal stage requiring an operator/policy decision before further processing |
+| `BLOCKED` | Terminal stage reached when an agent-step `max_attempts` budget is exhausted; no further automatic Correction Cycle is authorized |
+| `FIXUP` | **Legacy-only** stage, rejected on resume; not a supported new-workflow path |
+
+**Transition**: the orchestrator's recorded movement from one stage to
+another, with a timestamp and reason. A stage can be revisited (for
+example `VERIFY` after `CODE_FIXUP`), so a stage is **not** itself a
+unique attempt.
+
+**Planning step**: the logical service handled by `PlanningStep`/
+Codex in both `PLAN` and `REPLAN` stages. The stage selects different
+context and potentially different supplemental prompts; the planning
+step remains the same abstraction. Likewise, the coding step handles
+`CODE` and `CODE_FIXUP`.
+
+**Initial planning**: a `PLAN` invocation that aims to return `READY`.
+**Corrective planning**: a `REPLAN` invocation after findings have been
+recorded. A planning agent can instead return `BLOCKED`, which is a
+valid functional outcome and stops the workflow rather than triggering
+coding.
+
+**Attempt budget** (`max_attempts`): the configured maximum number
+of invocations of a logical agent step (**plan**, **code**, or **review**)
+within one PR Cycle, including both initial and corrective work.
+The per-PR `step_attempt_counts` and `step_attempt_admissions` records
+persist admissions, even across interrupted runs. A consumed attempt is not
+refunded merely because its result is negative or the process is interrupted.
+A budget exhaustion transitions the PR to `BLOCKED`, not `STOPPED`.
+
+**Correction counter** (`fixups`): the per-PR integer counting allocated
+Correction Cycles. It governs versioned `feedback-N.json` and
+`plan-fixup-N.md` artifact names but is no longer a configurable
+limit; the former roadmap `Max-Fixups` field was removed in format v2.
+For planning, a budget of three generally permits one initial `PLAN`
+plus two `REPLAN` invocations.
+
+## Results, statuses, and dispositions
+
+These concepts are intentionally separate.
+
+| Term | Definition | Examples |
+| --- | --- | --- |
+| **Roadmap status** | An optional operator-declared scheduling annotation on a roadmap PR, independent of the execution checkpoint and merge evidence. | PENDING, IN_PROGRESS, DONE, BLOCKED, FAILED, STOPPED |
+| **Roadmap hold** | A declared BLOCKED, FAILED or STOPPED roadmap status that prevents new execution of that PR without rewriting its saved stage, resetting budgets or satisfying dependencies. | A hold is released by a status edit on a subsequent invocation; runtime stops still require recovery/reconciliation |
+| **Execution status** | Whether a specific step execution produced trustworthy evidence, regardless of whether the step's conclusion was positive. | `SUCCEEDED`, `FAILED`, `INTERRUPTED` on a structured `StepResult` |
+| **Functional outcome** | The conclusion of a successfully executed step. Not populated when execution failed or was interrupted. | `POSITIVE`, `NEGATIVE`, `BLOCKED`, `PENDING` |
+| **Native verdict** | The step-specific decision retaining precise meaning beyond a generic functional outcome. | Planning: `READY` / `BLOCKED`; review: `PASS` / `CHANGES_REQUIRED` / `STOP`; verification: `CHECKS_PASSED` / `CHECKS_FAILED` |
+| **Failure category** | Machine-readable classification when a step could not produce a trustworthy outcome. | `ENVIRONMENT`, `PROTOCOL`, `CONFIGURATION`, `RECOVERY`, accompanied by an error code |
+| **Step Result** | The validated record combining a stage/step/attempt identity, execution status, and either a functional outcome/verdict or failure metadata. | Persisted in per-PR `step_results` / `last_step_result` and relevant attempt journal |
+| **Attempt status** | State of the durable invocation journal, distinct from a Step Result's execution status. | `RUNNING`, `SUCCEEDED`, `FAILED`, `INTERRUPTED`, `RECOVERED`, `SUPERSEDED` |
+| **Log disposition** | A structured log event's classification; interpret it in the context of the event type. | `STARTED`, `SUCCEEDED`, `FAILED`, `BLOCKED`, `NEGATIVE`, and step-specific progress values |
+| **PR stage** | Where the PR Cycle currently sits in the state machine. | `REVIEW`, `REPLAN`, `WAIT_MERGE` |
+
+For example, an independent review can have:
+
+```text
+PR stage:          REVIEW → REPLAN
+Step execution:    SUCCEEDED
+Functional outcome: NEGATIVE
+Native verdict:    CHANGES_REQUIRED
+```
+
+That is a **successful review invocation with a negative assessment**,
+*not* a failed review process. If `codex` cannot be started or its
+response violates the structured contract, execution instead fails and
+there is **no** trustworthy review verdict.
+
+A **blocked outcome** is a valid answer requiring operator attention
+(e.g. planning `BLOCKED`, review `STOP`). A **system/execution failure**
+means the step could not execute reliably (e.g. missing executable, disk
+exhaustion, malformed result). A **pending outcome** can mean an
+otherwise successful check found the PR still awaiting merge; it does
+not imply failure or completion.
+
+## Agent configuration terms
+
+**Reasoning effort** (`reasoning_effort`): Codegrinder's shared,
+vendor-neutral configuration key for how much reasoning an agent is
+requested to perform. It appears in each `[steps.plan]`,
+`[steps.code]`, and `[steps.review]` TOML table, in normalized
+adapter identity records, and in `grind explain`. This is a
+configuration request, not a guarantee about the reasoning a model
+will perform.
+
+The adapter translates the requested effort to its native harness
+option: Codex uses `model_reasoning_effort`, while Pi uses its
+`--thinking` CLI flag. **`thinking` is Pi's native CLI terminology,
+not a valid Codegrinder TOML key.** The available values are
+adapter-specific: Codex accepts `low`, `medium`, `high`,
+`xhigh`; Pi additionally supports `off`, `minimal`, and
+`max`. Codegrinder rejects unsupported values instead of silently
+mapping them.
+
+**Attempt Routing**: Codegrinder's deterministic, per-step choice
+of a complete adapter/model/reasoning configuration based on the next
+**one-based** Step Attempt number in a PR Cycle. The base
+`[steps.<step>]` configuration applies to attempt 1 unless a
+qualifying override exists. A `[[steps.<step>.overrides]]` entry
+contains a `from_attempt` integer and a **complete** adapter
+configuration. The rule with the **highest threshold not greater
+than the attempt** takes precedence. This is selection, not a
+request to execute another attempt.
+
+**Attempt number** (`attempt`): **ONE-BASED**, starting at **1**
+for each logical step within each PR Cycle. It increments on each
+durably admitted invocation, including retries and interrupted
+invocations that already received an admission. `PLAN` and
+`REPLAN` use the same planning counter; `CODE` and `CODE_FIXUP`
+share coding; independent reviews share the review counter. The
+attempt number is **not** the Workflow-wide execution journal ID,
+the Correction Cycle number, or the number of CLI invocations.
+
+**Selected adapter**: The exact identity (adapter, provider when
+applicable, model, and reasoning effort) frozen into an admitted
+Step Attempt's journal, together with the matching routing threshold.
+Recovery must validate and reuse this snapshot rather than
+re-evaluating the current schedule. Codex is valid for plan, code,
+and review; Pi is valid for code only.
+
+## Durability, recovery, and operator control
+
+**Checkpoint**: the durable workflow index in `state.json` containing
+frozen input hashes and per-PR stages, histories, results, and attempt
+references. It is evidence to inspect, not proof that GitHub has
+completed an operation.
+
+**Attempt journal**: the per-attempt record at
+`attempts/<PR-ID>/<attempt-id>.json`, used to reconcile interrupted
+operations and retain invocation identity and recovery evidence.
+A **Step Attempt** means this journaled invocation, not a review
+revision or PR cycle.
+
+**Recovery reconciliation**: the fail-closed comparison of saved
+execution evidence with process identity, worktree content, and where
+needed GitHub state. `grind run` invokes it automatically for normal
+workflow execution. It can safely resume, retry, replan, or stop for
+manual intervention; it must not invent a successful outcome.
+
+**Supersession**: an explicit, auditable operator decision to abandon
+eligible unfinished execution state in favor of a new, isolated
+planning attempt. `grind run --pr <PR-ID> --force` requests this
+operation; `--force` does **not** bypass active-process, dependency,
+Git, or journal checks. Superseded attempts remain in the audit trail,
+and existing worktrees are preserved.
+
+**PR selection override**: `grind run --pr <PR-ID>` selects exactly
+one PR instead of taking the next roadmap entry, subject to dependency,
+recovery, and conflict checks. A selection override is **not** by itself
+a Correction Cycle or a completed PR Cycle.
+
+**Merge confirmation**: verification against GitHub that the intended
+PR and baseline have actually merged. A local `DONE` label or agent
+report alone is insufficient. `WAIT_MERGE` is an active waiting stage;
+`DONE` requires confirmed merge evidence.
+
+## Usage guidance
+
+- Use **Workflow** for the roadmap-wide durable process, **PR Cycle** for
+  work on one PR, **Correction Cycle** for a bounded fixup round, and
+  **Step Attempt** for one recorded step invocation.
+- Use **stage** for `PLAN`, `REPLAN`, `REVIEW`, etc.; use **verdict**
+  for `READY`, `BLOCKED`, `PASS`, and `CHANGES_REQUIRED`.
+- Avoid calling a negative review an *execution failure* or calling a
+  successful step invocation a *successful PR Cycle*.
+- Avoid using the unqualified word *iteration* in logs, schemas, or
+  specifications: say **PR Cycle**, **Correction Cycle**, or
+  **Step Attempt** according to what actually repeats.
+- This glossary defines the vocabulary; it **does not introduce new
+  state-machine stages, new counters, or new persistence schemas**.
+
+Related references: [Architecture](ARCHITECTURE.md),
+[Configuration](CONFIGURATION.md),
+[Getting started](GETTING_STARTED.md), and
+[Troubleshooting](TROUBLESHOOTING.md).

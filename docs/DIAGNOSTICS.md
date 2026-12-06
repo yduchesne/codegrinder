@@ -1,0 +1,179 @@
+# Codegrinder diagnostics
+
+Use `grind explain` to inspect the effective configuration and the saved
+workflow checkpoint without starting or resuming execution. It is an
+offline diagnostic command: it never invokes an agent, queries GitHub,
+acquires the workflow runner lock, or creates/updates a checkpoint,
+prompt, guide, log or worktree.
+
+## Command line
+
+```bash
+grind explain
+grind explain -d
+grind explain -c prompts
+grind explain --category prompts --details
+grind explain -c state -d
+grind explain -c config -c roadmap
+grind explain -a
+grind explain --all --details
+grind explain -h
+grind explain --help
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-c CATEGORY`, `--category CATEGORY` | Display only the named category. Repeat to request multiple categories. |
+| `-d`, `--details` | Expand the overview or every selected category. |
+| `-a`, `--all` | Display the overview and every category, in the order config, roadmap, prompts, state. |
+| `-h`, `--help` | Show usage and admissible categories, with descriptions. |
+
+Without category options the command prints only the workflow overview.
+With `-d` alone it expands the overview without printing the complete
+category inventories. Repeated categories appear once, in the order first
+requested. `--all` and `--category` are mutually exclusive. Unknown category
+names and invalid argument combinations are CLI errors. Use the standard
+`-h` or `--help` options, not a positional `help` argument.
+
+The existing `--conf`, `-r/--roadmap` and `-g/--guide` options retain
+their meaning and path precedence. Run from the same working directory
+and with the same input options as the intended workflow. For example:
+
+```bash
+grind --conf /path/to/grind.toml explain -c prompts -d -r docs/ROADMAP_v01.md
+```
+
+## Workflow overview
+
+Start with `grind explain`. It identifies the target checkout, effective
+configuration, configured agent models and reasoning levels, selected
+authoring guide, supplemental prompt lookup mode and resolution errors,
+state directory and checkpoint, roadmap revision, completed-PR count,
+last PR/step/stage and disposition, offline next-PR candidate and input
+consistency. It calls out missing executables, invalid inputs, recovery
+blockers and saved authentication suspensions. Completion counts are based
+on saved merge evidence and do not represent fresh GitHub verification.
+
+`grind explain -d` adds configuration/attempt-routing settings, guide
+fingerprint, latest saved step result, recovery and provenance metadata,
+and saved selection override information, when available. It does not
+print the full prompt tree, roadmap inventory or state directory inventory.
+
+## Diagnostic categories
+
+| Category | Normal output | Additional output with `--details` |
+| --- | --- | --- |
+| `config` | Configuration path, input paths, prompt settings, agents, providers, models, reasoning levels, attempt limits, logging and CLI presence | Attempt routing thresholds, executable paths, configuration digest, log rotation and authentication configuration |
+| `roadmap` | Roadmap path/revision, merge policy, timeout, PR counts and status counts, last and next PR, input consistency and blockers | Ordered PR inventory, titles, dependencies, declared status, saved stage, effective offline status, saved merge evidence, required checks and roadmap fingerprints |
+| `prompts` | Ordered roots, effective layout, lookup mode, selected authoring guide paths and ordered selected templates for each step/state, with order values and errors | Complete supported-directory inventory, selected and shadowed candidates, override winners, source sizes and SHA-256 fingerprints |
+| `state` | Resolved state directory and state file, existence/status, last checkpoint, saved suspension, expected and actual top-level layout | Saved input fingerprints, per-PR checkpoint and attempt counters, last step results, recovery decisions and process observations, saved prompt/manifest references, latest selection override, saved authentication checks, bounded managed directory contents and attempt-journal summaries |
+
+The categories have different purposes. Roadmap diagnostics concern planned
+work and selection; state diagnostics concern saved execution. Authentication
+configuration belongs to config, saved authentication evidence to state.
+For live, non-refreshing authentication checks, use `grind auth check`.
+
+## Inspect prompt resolution
+
+```bash
+grind explain -c prompts
+grind explain -c prompts -d
+```
+
+The normal report answers which guide and supplemental templates would be
+used. The detailed report also explains why those files were selected,
+including state-specific directory replacement, missing matches,
+`first` versus `cumulative` lookup, and same-basename overrides. Selected
+files are sorted by ascending integer `prompt-order`; equal values retain
+lookup order. Fingerprints describe the original files, including headers.
+Invalid selected headers block the prediction rather than causing a
+fallback. Shadowed templates are not read. The diagnostic does not render
+bodies or validate substitutions.
+
+The report describes current sources, not necessarily the sources that an
+earlier attempt used. For historical prompt and manifest references use
+`grind explain -c state -d`. See
+[Supplemental prompt templates](CONFIGURATION.md#supplemental-prompt-templates)
+and [authoring guide lookup](CONFIGURATION.md#authoring-guide-lookup).
+
+## Inspect saved workflow state
+
+```bash
+grind explain -c state
+grind explain -c state -d
+```
+
+The state directory is derived from the resolved repository and roadmap
+paths, under `${XDG_STATE_HOME:-~/.local/state}/codegrinder/<workflow-id>/`.
+The top-level layout reports expected paths as present, missing or invalid,
+and also identifies observed unexpected paths. Expected directories may not
+exist until the associated workflow activity occurs.
+
+```text
+<state-dir>/
+├── state.json
+├── runner.lock
+├── attempts/
+│   └── <PR-ID>/
+│       └── <attempt-id>.json
+├── artifacts/
+├── inputs/
+├── logs/
+├── prompts/
+├── guide-inputs/
+├── overrides/
+└── worktrees/
+```
+
+Detailed inspection lists actual managed paths, file sizes and allowlisted
+attempt-journal metadata (stage, status and recovery disposition). It does
+not dump raw JSON or read generated prompt bodies, plans, agent reports,
+transcripts or raw logs. Worktrees are listed as directories, but their
+source trees are not traversed. Unexpected directories and symbolic links
+are not followed. An explicit logging directory outside the state root is
+reported by config; it is not recursively inventoried by state.
+
+Inspection is bounded: state and roadmap input reads are limited to
+16 MiB each, individual attempt journals to 1 MiB, each inventoried
+directory to 500 entries, the state inventory to 1,000 observed entries
+and a depth of three beneath the workflow root. Detailed PR and
+authentication lists are limited to 1,000 rows. Over-limit directories
+are explicitly marked truncated rather than showing an arbitrary partial
+directory listing. No diagnostic changes the files to work around a limit.
+
+A malformed or unreadable saved checkpoint does not prevent the directory
+inventory. State inspection does not require the roadmap to parse or the
+guide/templates to resolve. Likewise, prompt-only inspection does not load
+the saved PR checkpoint or execution journals. All categories share lazy
+local inputs where appropriate; there is no recursive state inventory in
+the default overview.
+
+## Troubleshooting
+
+| Question | Command |
+| --- | --- |
+| What is the next PR and why? | `grind explain -c roadmap -d` |
+| Why is this template not selected? | `grind explain -c prompts -d` |
+| What model is selected at a later attempt threshold? | `grind explain -c config -d` |
+| Where are the current prompt, plan and recovery artifacts? | `grind explain -c state -d` |
+| What was saved about authentication? | `grind explain -c state -d` |
+| Collect a complete local diagnostic report | `grind explain -a -d` |
+
+A successfully printed diagnostic report does not certify readiness to run.
+Missing or invalid inputs and reconciliation requirements are reported in
+the output. A malformed CLI invocation or configuration file still causes a
+nonzero exit; ordinary diagnostic findings are not execution verdicts.
+
+A state snapshot is not synchronized with a running worker: the command
+does not hold the runner lock. It does not verify remote merges,
+authenticate agents, verify prompt artifact bytes against pins, or decide
+whether forced selection is safe. Process observations and saved metadata
+are evidence for investigation, not permission to bypass locked recovery.
+
+Review diagnostic output before sharing it: paths, model identifiers,
+branch names and saved operational metadata can be project-sensitive. Never
+publish private prompt, plan, log or transcript contents in bug reports.
+
+See [Troubleshooting](TROUBLESHOOTING.md),
+[Configuration](CONFIGURATION.md), [Roadmaps](ROADMAP.md) and
+[Architecture](ARCHITECTURE.md#persistent-state-where-it-lives-and-why).
