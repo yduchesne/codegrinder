@@ -159,6 +159,13 @@ class TestAuthoringGuides(unittest.TestCase):
         self.assertIn("Preauthorized Architectural Decisions and Exception-Handling Matrix", guide)
         self.assertIn("Cost-aware verification scheduling", guide)
         self.assertIn("## Decision Matrix", guide)
+        self.assertIn("## Four decision categories", guide)
+        self.assertIn("| **CONTINUE** |", guide)
+        self.assertIn("### Termination admission and interrupted execution", guide)
+        self.assertIn("A checkpoint is a persistence boundary, not an execution boundary", guide)
+        self.assertIn("The negative readiness decision applies to the terminal gate, not to the execution session", guide)
+        self.assertIn("All agent-owned authorized work", guide)
+        self.assertIn("mandatory REPLAN", guide)
         for term in ("Quervant", "RustFS", "Lucene", "Tantivy", "QA_EXECUTION_POLICY.md"):
             self.assertNotIn(term, guide)
 

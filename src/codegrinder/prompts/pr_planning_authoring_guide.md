@@ -260,7 +260,7 @@ Before modifying production code, the coding agent must:
 1. map each invariant to the planned acceptance tests and affected paths;
 2. challenge the plan with concrete counterexamples and missing failure transitions;
 3. identify ambiguity or contradictions that affect correctness;
-4. **Apply the plan's preauthorized decision matrix**: AUTO-RESOLVE only under a precise preapproved rule; DEFER AND CONTINUE for safe independent work while recording the open decision; HARD STOP for affected work that cannot safely proceed. Do not silently invent a semantic or architectural choice. If a required matrix is missing, request a corrected plan.
+4. **Apply the plan's preauthorized decision matrix**: CONTINUE for ordinary authorized unblocked work; AUTO-RESOLVE only under a precise preapproved rule; DEFER AND CONTINUE for safe independent work while recording the open decision; HARD STOP for affected work that cannot safely proceed. Do not silently invent a semantic or architectural choice. If a required matrix is missing, request a corrected plan.
 
 The agent may identify missing cases, but may not redefine approved contracts or expand PR scope without authorization. Record the completed gate in the PR artifact report.
 
@@ -276,23 +276,57 @@ Both gates must pass before reporting a PR ready for acceptance. A green suite, 
 
 # 3F. Continuous execution authorization and non-blocking checkpoints
 
-Every detailed execution plan **MUST** include an explicit, plan-independent continuous-execution rule. Once the plan is approved and the coding agent is authorized to execute it, that authorization covers **all prescribed stages and routine checkpoints**, unless the plan explicitly defines a narrower authorization boundary. A successful baseline preflight, completion of a stage, an AUTO-RESOLVE exception, or a passing test gate **does not** require renewed permission to continue.
+Every detailed execution plan **MUST** include an explicit, plan-independent continuous-execution rule. Once the plan is approved and the coding agent is authorized to execute it, that authorization covers **all prescribed stages and routine checkpoints**, unless the user or the plan expressly defines a narrower authorization boundary requiring a human decision. A successful baseline preflight, completion of a stage, an AUTO-RESOLVE exception, or a passing test gate **does not** require renewed permission to continue. An ordinary checkpoint must never be designated as an implicit approval boundary.
+
+For Codegrinder, continuous execution applies within the coding agent's authorized implementation or fixup invocation. The plan must distinguish agent-owned tasks from the orchestrator's separate verification, publication, review, correction and merge operations. The agent must not execute or wait for an orchestrator-owned operation merely to avoid handing back control. A normal handoff after completing all agent-owned tasks is not an incomplete handoff, even if later orchestrator-owned gates remain pending.
 
 The plan **MUST** instruct the agent:
 
-> **Continuous execution authorization:** Execute the approved plan from its authorized starting point through all remaining prescribed work without asking for routine reconfirmation. Continue automatically after successful preflight, stage completion, permitted AUTO-RESOLVE decisions, and ordinary verification checkpoints. Stop affected work only for an explicitly applicable HARD STOP, a genuinely missing human decision, or an essential external dependency that prevents that work. When the obstacle is isolated, record its scope and continue every independent, safe, authorized task. Do not reinterpret an informational checkpoint as a request for approval.
+> **Continuous execution authorization:** Execute the approved plan from its authorized starting point through all remaining prescribed work within your authorized invocation without asking for routine reconfirmation. Continue automatically after successful preflight, stage completion, permitted AUTO-RESOLVE decisions, and ordinary verification checkpoints. A checkpoint is a persistence boundary, not an execution boundary: after recording its evidence, immediately execute the next authorized unfinished task in the same execution session. An unfinished mandatory task is not a blocker. A false terminal-readiness predicate prohibits the dependent terminal gate, not continued implementation. Stop affected work only for an explicitly applicable HARD STOP, a genuinely missing human decision, or an essential external dependency that prevents that work. When the obstacle is isolated, record its scope and continue every independent, safe, authorized task. Do not issue a terminal response or handoff merely because a checkpoint has been reached.
 
 ## Mandatory execution behavior
 
-1. **Classify before pausing.** Map each obstacle to the plan's exception-handling matrix using its exact rule, trigger and evidence. A generic uncertainty or desire to report progress is not a stopping condition.
+1. **Classify before pausing.** Map each actual obstacle to the plan's exception-handling matrix using its exact rule, trigger and evidence. If the next prescribed task is authorized and unblocked, the mandatory decision is CONTINUE. A generic uncertainty, incomplete inventory, or desire to report progress is not a stopping condition.
 2. **AUTO-RESOLVE means act and continue.** Apply an approved rule within its stated preconditions, record the outcome, and execute the next unblocked step.
 3. **DEFER AND CONTINUE means continue.** Mark the dependent decision or gate as blocked, preserve its evidence, and perform all independent authorized work without silently choosing an architecture.
 4. **HARD STOP is scoped.** Stop the affected work immediately. Stop the entire plan only when the blocker cannot be safely isolated or the plan expressly requires a global halt.
 5. **External blockers do not automatically block local work.** Missing credentials, unavailable external services, CI access, or human-run qualification environments must be documented accurately; they do not justify abandoning unrelated implementation, tests, evidence or documentation. Never claim an unverified gate passed.
 6. **Human approval remains mandatory where prescribed.** The continuous-execution rule does not authorize a new architecture, scope expansion, destructive action, merging, release, approval of residual risk, or bypassing acceptance gates. Explicit approval requirements in the plan remain binding.
-7. **Completion reporting is not a permission request.** Report completed work, immutable source revisions, test evidence, blocked gates, and the precise next action. Ask a question only when an unresolved decision is actually necessary for further dependent work.
+7. **Progress reporting does not terminate execution.** Record completed work, immutable source revisions where applicable, test evidence, blocked gates, and the precise next action. Routine reports and authorized checkpoint evidence are intermediate records, not final responses or handoffs. Ask a question only when an unresolved decision is actually necessary for dependent work; continue independent authorized work.
 
-The plan author must make this authorization explicit in the opening execution contract and reflect it in the exception matrix, the implementation sequence, and the final coding-agent instructions. Do not hardcode stage identifiers or a fixed number of stages into this generic rule: execution stages are **defined by the individual plan**.
+## Mandatory checkpoint continuation semantics
+
+Every generated plan **MUST** include the following checkpoint and termination rules in executable terms, adapted to its actual task IDs, dependencies, gate schedule, allowed paths and agent/orchestrator ownership boundaries. Referencing this section alone is insufficient.
+
+- A **checkpoint** records durable progress: the completed task IDs, evidence, any classified blockers, and the next unfinished task. Use the authorized progress/evidence mechanism; do not create files outside the permitted scope, alter the orchestrator's durable state, or make Git commits or pushes reserved for the orchestrator. A checkpoint is neither a completion disposition nor a request for renewed approval.
+- A **blocker** is an evidenced condition that prevents a specific authorized task from proceeding under the approved design and decision matrix. Missing implementation, missing assertions, unexecuted required tests, a failed readiness predicate, or the need to do more prescribed work are not blockers by themselves. A failed test requires classification and the prescribed corrective action or diagnosis; it is not evidence of an inability to finish merely because it failed.
+- **Default action: CONTINUE.** After persisting checkpoint evidence, select and begin the next unblocked authorized task without ending the current execution turn. If a stage is incomplete, complete its remaining cases before advancing where required by dependencies. If terminal readiness is false, return to the exact missing implementation, focused verification or prerequisite; do not freeze or launch the terminal gate.
+- A **terminal response or handoff** is permitted only under the termination admission rules below. Intermediate status reports may be emitted through a nonterminal reporting mechanism, or recorded in an authorized working ledger if no such mechanism exists. Do not invent an unauthorized ledger file; use the available progress or reporting mechanism. Do not substitute a final response for an intermediate update.
+
+### Mandatory continuation decision
+
+| Observable state | Required action |
+|---|---|
+| Routine checkpoint, successful gate, or completed batch; authorized unfinished work remains | CONTINUE immediately with the next unblocked task in the approved order. No reconfirmation or final response. |
+| Terminal readiness false because prescribed work or evidence is missing | CONTINUE that work or targeted diagnosis; keep the terminal gate blocked until its readiness predicate is true. |
+| Applicable AUTO-RESOLVE exception | Apply the exact authorized remedy, verify it, and CONTINUE. |
+| Applicable DEFER AND CONTINUE or scoped HARD STOP | Record the exact affected task, rule, evidence and decision owner. Do not perform the blocked work; CONTINUE every independent safe authorized task. |
+| All authorized implementation and focused verification complete; terminal gates admitted but unfinished | Execute the prescribed remaining terminal gates and evidence steps. Do not report completion early. |
+| All agent-owned authorized work and applicable agent-owned acceptance/evidence requirements complete | Issue the normal structured coding handoff; identify orchestrator-owned gates still pending. Do not perform separately controlled operations. |
+
+### Termination admission and interrupted execution
+
+Before issuing a final response while any required task is unfinished, the agent **MUST** account for every remaining authorized task and establish one of the following conditions:
+
+1. An applicable global HARD STOP, or an evidenced scoped blocker, essential external dependency, or expressly required human decision prevents all remaining safe authorized work. Name the exact matrix rule, observation, affected tasks/gates and required resolution.
+2. The user has explicitly stopped execution or the expressly approved authorization boundary has been reached. Do not infer such a boundary from a routine phase, checkpoint, or commit. An explicitly prescribed external-qualification-pending handoff is allowed only when its prerequisites are satisfied and no independent agent-owned authorized work remains. Hand off to the orchestrator at its defined boundary; do not claim that pending gates passed.
+3. An actual externally imposed execution limit or interruption prevents further work (for example, a runtime-enforced tool/session limit or explicit cancellation). If still able to act, preserve the latest safe checkpoint and exact next unfinished task, record the observed limit or interruption to the extent known, and accurately report the incomplete/interrupted work through the supported response and reporting contract, if the environment permits. Do not fabricate a limit or evidence; abrupt host termination may prevent reporting.
+
+Voluntary termination based on task size, anticipated context exhaustion, elapsed time alone, a desire to report progress, or completion of a local checkpoint is prohibited. An actual enforced limit is not permission to weaken gates, publish an incomplete candidate contrary to the plan, or mark unfinished work complete. If context compaction or another supported continuation mechanism is available, preserve the working ledger and resume the next task within the authorized execution session.
+
+**Pre-final-response check:** if a safe authorized unfinished task exists and none of the applicable termination conditions prevents it, do not send a terminal response. Execute that task instead. When genuinely interrupted, distinguish unfinished work from blocked work, preserve recoverable state, and identify the exact first unfinished task and next action. A continuation of an existing approved plan is not a new design phase. Any Codegrinder recovery or corrective planning boundary remains binding: the agent must not bypass the orchestrator's recovery checks, attempt budgets, or mandatory REPLAN.
+
+The plan author must make this authorization explicit in the opening execution contract and reflect it in the decision matrix, the implementation sequence, each routine checkpoint, the terminal disposition rules, and the final coding-agent instructions. Do not hardcode stage identifiers or a fixed number of stages into this generic rule: execution stages are **defined by the individual plan**.
 
 Continuous execution does not mean repeatedly running comprehensive acceptance gates before implementation is complete; authors must schedule terminal gates under Section 3G.
 
@@ -321,7 +355,7 @@ For each terminal gate or terminal group, the plan author MUST define an observa
 3. **Candidate stable:** source, tests, dependency manifests, feature configuration and any other inputs relevant to the gate have been frozen and identified by a fixed revision or an equally explicit immutable input identity; when the orchestrator owns commits, record the authorized worktree/candidate identity instead of committing. The plan states which changes invalidate that identity.
 4. **Execution prerequisites available:** the required topology, dependencies, resource limits, harness inputs and credentials are ready, or a specific documented blocker has been classified under the exception matrix. A genuine isolated blocker does not prevent independent authorized work.
 
-**If readiness is false, the generated plan must direct continued implementation or targeted diagnosis, not start terminal verification merely to record progress.** If readiness cannot be achieved because of a concrete HARD STOP or external dependency, preserve the incomplete status and do not claim terminal acceptance. Continue other safe, independent work under Section 3F.
+**If readiness is false, the generated plan must direct continued implementation or targeted diagnosis, not start terminal verification merely to record progress.** The negative readiness decision applies to the terminal gate, not to the execution session. Apply CONTINUE to the next missing authorized task, then re-evaluate readiness. An unfinished case is not a blocker. If readiness cannot be achieved because of a concrete HARD STOP or external dependency, preserve the incomplete status and do not claim terminal acceptance. Continue other safe, independent work under Section 3F; a terminal response requires the termination admission conditions in that section.
 
 ## Required gate schedule in every applicable execution plan
 
@@ -340,7 +374,7 @@ Assign applicable gates explicitly to focused local verification, hosted CI, sel
 Use a **two-stage validation cadence** in the generated implementation sequence:
 
 1. **Implement and validate incrementally.** Execute scoped, inexpensive checks after affected edits; finish all mandatory behavior and tests. Before any expensive final sweep, perform an explicit source-level inventory audit. Do not freeze a candidate while known mandatory rows are unfinished.
-2. **Admit and verify the final candidate.** Once the readiness predicate is true, freeze the candidate and run each mandatory terminal gate in the plan's specified order, recording its exact input revision and results. Only after all required gates pass may the plan authorize completion-status updates; human approvals, merges or releases remain separately controlled.
+2. **Admit and verify the final candidate.** Once pre-freeze implementation and focused-verification prerequisites are satisfied, identify the completed candidate, verify terminal execution readiness against that identity, and run each mandatory agent-owned terminal gate in the plan's specified order. Record its exact input identity and results. If the orchestrator owns a gate or commit, specify the handoff and required evidence instead of instructing the coding agent to perform or wait for that operation. Only after all required gates pass may completion be claimed; roadmap updates, publication, approvals, merges and releases remain separately controlled.
 
 For the normal successful path, **avoid repeated complete terminal campaigns on partial candidates**. A plan may group related terminal commands to minimize setup and compilation duplication, but must preserve every required configuration and acceptance topology. Prior results may be reused only where the plan explicitly demonstrates that the inputs, relevant code/test/configuration, toolchain, topology and acceptance scope are equivalent and the governing testing policy permits reuse.
 
@@ -380,8 +414,8 @@ Documentation updates
 Expected files changed
 Files that should normally not change
 Explicit reuse requirements
-Preauthorized Architectural Decisions and Exception-Handling Matrix (mandatory)
-STOP conditions and escalation
+Preauthorized Architectural Decisions and Exception-Handling Matrix (mandatory CONTINUE rule and applicable exception rules)
+Checkpoint continuation, termination admission, STOP conditions and escalation
 Recommended implementation sequence
 Reviewer checklist
 PR-level acceptance criteria
@@ -613,40 +647,45 @@ List existing interfaces, abstractions, implementations, helpers and test harnes
 
 ## Mandatory requirement and purpose
 
-**Every detailed PR plan MUST include a Preauthorized Architectural Decisions and Exception-Handling Matrix.** This applies to both implementation and investigation/documentation plans. The plan author must inspect current source and relevant approved contracts, anticipate foreseeable exceptions, and secure approval of substantive architectural rules *before* authorizing AUTO-RESOLVE.
+**Every detailed PR plan MUST include a Preauthorized Architectural Decisions and Exception-Handling Matrix with an explicit CONTINUE rule for ordinary execution and concrete rules for applicable exceptions.** This applies to both implementation and investigation/documentation plans. Scale the exception inventory to the actual scope; do not invent architectural questions merely to populate the matrix. The plan author must inspect current source and relevant approved contracts, anticipate foreseeable exceptions, and secure approval of substantive architectural rules *before* authorizing AUTO-RESOLVE.
 
 **The purpose is uninterrupted investigation and safe independent progress, not autonomous approval of unresolved architectural changes.** The matrix moves foreseeable decisions into planning; it never delegates architectural authority to the coding agent. Silence, an ambiguous instruction, or a general design principle is not preauthorization.
 
-## Three mandatory categories
+## Four decision categories
+
+CONTINUE is the mandatory normal-execution decision, not an exception or an architectural authorization. The other three categories govern actual exceptions; no ordinary unfinished task requires an exception classification.
 
 | Category | Trigger | Required agent behavior | Evidence and acceptance |
 |---|---|---|---|
+| **CONTINUE** | A prescribed task is authorized and unblocked, including after a checkpoint or when terminal readiness is false because prescribed work remains unfinished | Record the required checkpoint evidence and immediately execute the next such task in the approved order. If readiness is false, continue the missing work, not the terminal gate. | Record completed and next task IDs through the authorized working ledger or progress mechanism; no renewed approval or terminal response. Existing scope and approval boundaries remain binding. |
 | **AUTO-RESOLVE** | An exact, applicable rule is expressly preauthorized in the plan and its source-level preconditions hold | Apply only that rule, verify its bounds, and continue. Never generalize it or override existing invariants. | Record the trigger, rule ID, source evidence, action, and verification. |
 | **DEFER AND CONTINUE** | An architectural question remains open, but independent work can safely proceed without assuming its resolution | Record the question, options, implications, and recommendation; continue independent investigation/testing/documentation. Do not implement the dependent choice or finalize its contract. | Mark the affected gate DECISION REQUIRED/BLOCKED, identify dependent work, and obtain human approval before closure. |
 | **HARD STOP** | Continuing affected work would violate an approved invariant, risk corruption/data loss, exceed scope, rely on an unverified safety-critical assumption, or require an unapproved irreversible architectural choice | Halt affected work immediately; do not improvise or weaken tests/contracts. Continue other tasks only if isolation and safety are demonstrable; otherwise halt the PR. | Report exact file/symbol, observation, invariant/authorization issue, impact, alternatives, and the smallest decision required from a human reviewer. |
 
 ## Required matrix fields and example
 
-Every foreseeable condition must specify **ID, observable trigger/source check, category, authorized action or fallback, prohibited action, evidence, affected tasks/acceptance gates, and escalation/approval owner**. Prefer concrete repository-specific conditions. Example rows below are illustrative and are **not** blanket approvals for future PRs.
+Every foreseeable condition must specify **ID, observable trigger/source check, category, authorized action or fallback, prohibited action, evidence, affected tasks/acceptance gates, and escalation/approval owner**. Prefer concrete repository-specific conditions. Every plan must include a normal CONTINUE row covering routine checkpoints, unfinished authorized work and unmet terminal readiness caused by incomplete work; its escalation owner is not applicable while the task is unblocked. Example rows below are illustrative and are **not** blanket approvals for future PRs.
 
 | ID | Trigger / source check | Category | Authorized response | Prohibited action | Gate / escalation |
 |---|---|---|---|---|---|
+| D-00 | Routine checkpoint or unfinished authorized task; no applicable blocker | CONTINUE | Record actual evidence and next task ID; execute that task immediately | Terminal response, routine approval request, premature terminal gate | Continue authorized work; no escalation |
 | D-01 | Verified implementation differs from proposed design | DEFER AND CONTINUE | Preserve working behavior, document delta, continue unrelated audit | Rewrite implementation or approve a new contract | Affected contract DECISION REQUIRED; human reviewer |
 | D-02 | Exact approved compatibility rule applies, all preconditions verified | AUTO-RESOLVE | Apply stated rule and record proof | Generalize beyond the rule | Record rule ID and evidence |
-| D-03 | Next step would weaken durable publication or immutable snapshot visibility | HARD STOP | Halt affected work and request decision | Ship weaker guarantees | Human architecture approval |
+| D-03 | Next step would weaken an approved correctness, security or durability guarantee | HARD STOP | Halt affected work and request decision | Ship weaker guarantees | Human architecture approval |
 
 ## Execution protocol
 
-1. Evaluate the matrix **before** acting on a foreseeable ambiguity. If multiple categories apply, use the most restrictive; approved architectural invariants always prevail.
+1. Evaluate the matrix **before** acting on an actual ambiguity or blocker. For ordinary execution the default and mandatory decision is CONTINUE; do not classify an incomplete task as an unforeseen exception. If multiple exception categories apply to a task, use the most restrictive for that task; approved architectural invariants always prevail.
 2. AUTO-RESOLVE requires verified preconditions and an explicit preapproved rule. A surprising source finding does not authorize reinterpretation.
 3. DEFER AND CONTINUE requires a decision register, dependent-task map, and clear status of each open gate. Continue independent work; never report unresolved contracts as frozen or accepted.
 4. HARD STOP applies to affected work. Continue unrelated work only when it is demonstrably safe and independent. Otherwise halt the PR.
-5. If a new condition is not covered by the matrix, HARD STOP affected work and report it. Continue independent work only where the approved plan explicitly authorizes that isolation; otherwise stop the PR. Obtain an amended plan before dependent work proceeds.
+5. If an actual unforeseen ambiguity, contradiction or blocker is not covered by the matrix, HARD STOP the affected work and report it. Continue independent safe work only where the approved plan explicitly authorizes that isolation; otherwise stop the PR. Obtain an amended plan before dependent work proceeds. This fallback does not apply to routine transitions or missing work already prescribed by the plan; those require CONTINUE.
 6. Investigation/documentation PRs may report open decisions for review; they cannot authorize subsequent implementation or mark blocked gates PASS until approvals occur.
 7. Final reports must distinguish investigation, contract approval, implementation, test execution, and acceptance. Record applied rules, deferred decisions, and hard stops.
 8. The matrix never waives repository QA, required real-boundary tests, coverage, fault classification, or source evidence.
+9. Before ending execution with unfinished work, apply the termination admission rules in §3F. An exception affecting one task does not authorize a global stop if independent safe authorized work remains.
 
-Typical HARD STOP triggers include unapproved scope expansion, weakened correctness or durability, unverified external-system assumptions, unsafe side effects, unauthorized architectural changes, uncontrolled external services, or inability to meet mandatory correctness gates. Existing implementations that differ from a proposed plan require evidence and reconciliation—not automatic replacement.
+Typical HARD STOP triggers include unapproved scope expansion, weakened correctness or durability, unverified external-system assumptions, unsafe side effects, unauthorized architectural changes, uncontrolled external services, or an evidenced inability to meet a correctness gate without violating an approved invariant or requiring an unauthorized decision. An incomplete gate, a missing test, or a correctable failed assertion is not such an inability; execute the prescribed work or diagnosis. Existing implementations that differ from a proposed plan require evidence and reconciliation—not automatic replacement.
 
 ---
 
@@ -662,9 +701,11 @@ Phase 3: integrate affected real components and external boundaries as required.
 
 Phase 4: complete required implementation and test oracles; run **focused** deterministic unit, integration, recovery and fault-injection checks as changes are made.
 
-Phase 5: check terminal-gate readiness under Section 3G; run any required early diagnostic benchmarks only when justified, then run final correctness-gated benchmarks and instrumentation-overhead qualification at their prescribed admission boundary.
+Phase 5: audit terminal-gate readiness under Section 3G; if required implementation, fixtures or focused evidence are missing, CONTINUE the affected earlier phase. Run any required early diagnostic benchmarks only when independently justified as prerequisites or incremental checks. Do not freeze or execute final qualification on an incomplete candidate.
 
-Phase 6: freeze the completed candidate, execute the **terminal** repository-prescribed verification matrix (including formatting, linting, testing, coverage and real-boundary gates as applicable), and reconcile documentation with verified results.
+Phase 6: once pre-freeze readiness is satisfied, freeze the completed candidate and verify terminal execution readiness against its immutable identity. Execute the authorized agent-owned **terminal** repository-prescribed verification matrix (including formatting, linting, testing, coverage, real-boundary gates, final correctness-gated benchmarks and instrumentation-overhead qualification as applicable), and reconcile documentation with verified results. Hand off remaining orchestrator-owned verification or publication steps at their prescribed boundary; do not perform them directly.
+
+Each phase transition is a routine continuation unless an express approval boundary or applicable blocker prevents it. Record checkpoint evidence, then immediately execute the next prescribed unblocked task. Only the termination admission rules in §3F permit an incomplete handoff.
 
 Do not invent exact command names; inspect the repository's current CI and scripts. The plan's stage definitions must distinguish routine focused checks from terminal campaigns and specify which changes require rerunning final checks. Required preliminary, safety-critical, CI and recovery gates remain mandatory.
 
@@ -679,6 +720,7 @@ Do not invent exact command names; inspect the repository's current CI and scrip
 - [ ] Scope and non-goals are respected.
 - [ ] Benchmarks are correctness-gated and reproducible when applicable.
 - [ ] Required commands actually passed at their specified stage on the correct tested inputs; unresolved failures classified.
+- [ ] Routine checkpoints continued into the next authorized unfinished task; any incomplete handoff has an evidenced termination reason under §3F.
 - [ ] Terminal gates were admitted only after their readiness prerequisites, with invalidating changes and reruns accounted for.
 - [ ] Documentation reflects delivered behavior, not future promises.
 
@@ -715,7 +757,7 @@ Show the dependency-ordered sequence and identify the owner of deferred work. Do
 
 # 33. Critical coding-agent rules
 
-**Execute continuously under the approved plan:** do not stop for routine phase transitions, checkpoints, successful preflight, or AUTO-RESOLVE outcomes. Apply the scoped HARD STOP / DEFER AND CONTINUE / external-blocker rules in §3F and §27; continue safe independent work. Do not interpret a status report as a request for reconfirmation.
+**Execute continuously under the approved plan:** a checkpoint is a persistence boundary, not an execution boundary. Apply CONTINUE after routine phase transitions, checkpoints, successful preflight, or AUTO-RESOLVE outcomes; immediately execute the next authorized unfinished task in the same execution session. A false terminal-readiness predicate requires continuing the missing work, not terminating execution or starting terminal gates. Apply the scoped HARD STOP / DEFER AND CONTINUE / external-blocker rules in §3F and §27; continue safe independent work. Do not interpret a status report as a request for reconfirmation. Do not issue a terminal response while safe authorized work remains unless an actual termination condition under §3F prevents it. Respect the current coding invocation's authorization boundary; return control normally after completing agent-owned work, identifying any pending orchestrator-owned operations.
 
 **Reuse existing contracts. Do not invent architecture to resolve uncertainty. Fake external boundaries, not the core execution path. Preserve approved invariants, durability, security, compatibility and resource/performance constraints wherever applicable. STOP when the plan requires an architectural decision.**
 
@@ -828,8 +870,10 @@ Failure classification, cancellation and retry/idempotency behavior
 Documentation updates
 Expected files / normally unchanged files
 Explicit reuse requirements
-Preauthorized Architectural Decisions and Exception-Handling Matrix
-AUTO-RESOLVE / DEFER AND CONTINUE / HARD STOP handling and reports
+Preauthorized Architectural Decisions and Exception-Handling Matrix (mandatory CONTINUE rule and applicable exception rules)
+CONTINUE / AUTO-RESOLVE / DEFER AND CONTINUE / HARD STOP handling
+Checkpoint evidence, immediate next-task execution, termination admission and interruption/resume rules
+Agent-owned tasks and orchestrator-owned handoff boundaries
 Ordered phases (scoped baseline -> implementation and focused checks -> readiness admission and freeze -> terminal QA)
 Reviewer checklist and objective PR acceptance gates
 Suggested PR description and next-PR dependencies
@@ -855,8 +899,11 @@ Before delivering a detailed PR plan, verify:
 - [ ] Cross-component and sibling-API impact has been enumerated.
 - [ ] Adversarial counterexamples and an independent oracle strategy (or justified alternative) are specified.
 - [ ] The pre-implementation correctness gate and ambiguity-handling rules are explicit.
-- [ ] A Preauthorized Architectural Decisions and Exception-Handling Matrix includes concrete triggers, categories, actions, prohibitions, evidence, dependent gates, and escalation owners.
-- [ ] AUTO-RESOLVE, DEFER AND CONTINUE, and HARD STOP preserve human approval for unresolved architectural changes.
+- [ ] The Preauthorized Architectural Decisions and Exception-Handling Matrix includes the mandatory CONTINUE rule and concrete applicable exception triggers, categories, actions, prohibitions, evidence, dependent gates, and escalation owners.
+- [ ] CONTINUE is the default for authorized unfinished work, and AUTO-RESOLVE, DEFER AND CONTINUE, and HARD STOP preserve human approval for unresolved architectural changes.
+- [ ] Every routine checkpoint explicitly requires persistence of progress followed by immediate execution of the next authorized task, not a terminal response or renewed permission.
+- [ ] Incomplete handoffs require the explicit termination admission conditions in §3F; anticipated limits, voluntary stops and unfinished work alone do not qualify.
+- [ ] Agent-owned tasks and orchestrator-owned gates are distinguished; normal handoff is required when agent-owned work is complete.
 - [ ] Independent investigation can continue safely without prematurely closing dependent gates.
 - [ ] Implementation and correctness acceptance gates are separate.
 - [ ] Residual correctness risks and their dispositions are documented.
@@ -883,7 +930,7 @@ Before delivering a detailed PR plan, verify:
 - [ ] Roadmap/DONE status is explicitly downstream of successful acceptance gates.
 - [ ] Applicable local, hosted, real-boundary and milestone gates are assigned; coverage equivalence and classifier impact are explicit where relevant.
 - [ ] Baseline, incremental and terminal gates are classified, with task-specific timing, readiness and evidence.
-- [ ] Known unfinished required work prevents premature terminal acceptance; normal-case full verification is scheduled after completion, not after each partial fix.
+- [ ] Known unfinished required work prevents premature terminal acceptance and requires CONTINUE on the missing work; normal-case full verification is scheduled after completion, not after each partial fix.
 - [ ] Terminal reruns are tied to concrete failures or invalidating changes; no required gate is skipped and premature CI is not mistaken for acceptance.
 - [ ] Future PR responsibilities are not accidentally absorbed.
 
