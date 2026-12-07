@@ -426,7 +426,7 @@ class TestOrchestrator(unittest.TestCase):
         worker = self.make_orchestrator()
         before = (self.state_dir / "state.json").read_bytes()
         raw = self.roadmap.read_text(encoding="utf-8")
-        self.roadmap.write_text(raw.replace("merge-mode: manual", "merge-mode: auto"))
+        self.roadmap.write_text(raw.replace("command-timeout-seconds: 3600", "command-timeout-seconds: 7200"))
         with self.assertRaisesRegex(engine.StopWorkflow, "ROADMAP_CHANGED"):
             self.make_orchestrator()
         self.assertEqual(before, (self.state_dir / "state.json").read_bytes())

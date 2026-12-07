@@ -64,7 +64,7 @@ print the full prompt tree, roadmap inventory or state directory inventory.
 | Category | Normal output | Additional output with `--details` |
 | --- | --- | --- |
 | `config` | Configuration path, input paths, prompt settings, agents, providers, models, reasoning levels, attempt limits, logging and CLI presence | Attempt routing thresholds, executable paths, configuration digest, log rotation and authentication configuration |
-| `roadmap` | Roadmap path/revision, merge policy, timeout, PR counts and status counts, last and next PR, input consistency and blockers | Ordered PR inventory, titles, dependencies, declared status, saved stage, effective offline status, saved merge evidence, required checks and roadmap fingerprints |
+| `roadmap` | Roadmap path/revision, default and effective merge policy/source, timeout, PR counts and status counts, last and next PR, input consistency and blockers | Ordered PR inventory, titles, dependencies, declared status, saved stage, effective offline status, saved merge evidence, required checks and roadmap fingerprints |
 | `prompts` | Ordered roots, effective layout, lookup mode, selected authoring guide paths and ordered selected templates for each step/state, with order values and errors | Complete supported-directory inventory, selected and shadowed candidates, override winners, source sizes and SHA-256 fingerprints |
 | `state` | Resolved state directory and state file, existence/status, last checkpoint, saved suspension, expected and actual top-level layout | Saved input fingerprints, per-PR checkpoint and attempt counters, last step results, recovery decisions and process observations, saved prompt/manifest references, latest selection override, saved authentication checks, bounded managed directory contents and attempt-journal summaries |
 
@@ -177,3 +177,5 @@ publish private prompt, plan, log or transcript contents in bug reports.
 See [Troubleshooting](TROUBLESHOOTING.md),
 [Configuration](CONFIGURATION.md), [Roadmaps](ROADMAP.md) and
 [Architecture](ARCHITECTURE.md#persistent-state-where-it-lives-and-why).
+
+`grind explain --merge-mode manual|auto` previews the effective policy of a proposed run; it does not alter saved state or contact GitHub. The config and roadmap views identify the effective source; `-c state -d` shows the last applied saved policy, not live GitHub auto-merge status.

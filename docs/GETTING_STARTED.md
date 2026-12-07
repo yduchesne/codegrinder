@@ -307,18 +307,13 @@ Correction Cycles. The merge policy is separate from those steps.
 
 ### Automatic merging: `merge-mode: auto`
 
-To enable unattended **merge requests**, set this metadata in the
-versioned Markdown roadmap **before starting the Workflow**:
+To enable unattended **merge requests**, select effective mode `auto`. The roadmap default can be:
 
 ```yaml
 merge-mode: auto
 ```
 
-The example roadmap created in step 4 uses `merge-mode: manual` for
-safety. **Replace that line with `merge-mode: auto`** if you intend
-to exercise automatic merging. The merge mode is **not a
-`grind.toml` setting**, and there is no `grind run --auto` or
-`--merge-mode` command-line option.
+The example roadmap uses `merge-mode: manual` for safety. Rather than changing it, set optional `[workflow].merge_mode = "auto"` in `grind.toml` (a `[workflow]` table with `merge_mode = "auto"`), or use `grind run --merge-mode auto` for a single invocation. CLI overrides TOML; TOML overrides the roadmap.
 
 Then start or resume the Workflow:
 
@@ -348,8 +343,7 @@ It does not bypass approvals or force an immediate merge.
 
 ### Manual merging: `merge-mode: manual`
 
-To require an operator to make the merge decision, set this roadmap
-metadata **before starting the Workflow**:
+To require an operator to make the merge decision, select effective mode `manual`. The roadmap default can be:
 
 ```yaml
 merge-mode: manual
@@ -390,22 +384,14 @@ the merge, the still-running `grind run` invocation marks the PR
 
 ### Shared controls, waiting, and recovery
 
-The choice between automatic and manual merging is **only**
-`merge-mode: auto` versus `merge-mode: manual` in the roadmap.
-Neither `grind run` nor `grind run --pr PR-002` changes the
-merge policy. The latter selects **only PR-002**, subject to
-dependency and recovery checks; it does not process other PRs
-after that selected PR merges.
+Use `grind run --merge-mode manual` or `grind run --merge-mode auto` to override TOML and the roadmap for that invocation. `grind explain --merge-mode auto -c config` previews the effective value and its source. `grind run --pr PR-002 --merge-mode manual` selects only PR-002 with the override, subject to dependency and recovery checks.
 
 In either merge mode, `grind run` retains its Workflow lock while
 waiting in `WAIT_MERGE`. A concurrent invocation using the same
 Workflow state stops with `ANOTHER_RUNNER_ACTIVE`. Do not start a
 second runner to make Codegrinder move forward.
 
-The roadmap execution definition, guide and configuration are pinned to
-the saved Workflow. **Do not change `merge-mode` on an active Workflow**:
-that changes the definition hash and requires explicit reconciliation.
-You may update a PR's optional Status annotation between invocations.
+The roadmap execution definition, guide and non-policy configuration remain pinned. Stop the runner before changing merge policy, then run again with the desired override; a merge-mode-only change preserves compatible state. Manual mode does not cancel an existing GitHub auto-merge request; explicitly disable it with `gh pr merge PR_NUMBER --disable-auto` if needed. Older checkpoints may need the original TOML on their first upgraded invocation; see [merge policy](CONFIGURATION.md#merge-policy-automatic-first-manual-second). You may update a PR's optional Status annotation between invocations.
 Marking it blocked, failed or stopped holds execution without changing the
 saved checkpoint; completion labels still require a verified merge.
 Run `grind explain -c roadmap -d` to inspect declared statuses, saved stages and effective

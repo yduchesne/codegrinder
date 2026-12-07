@@ -11,6 +11,7 @@ from pathlib import Path
 from .engine import DefaultOrchestrator, StopWorkflow, single_runner
 from .interfaces import Orchestrator, WorkflowContext
 from .config import load_config, ConfigurationError
+from .merge_policy import MERGE_MODES
 from .roadmap import RoadmapFormatError
 from .diagnostics import CATEGORY_DESCRIPTIONS, explain
 from .initialization import initialize_project
@@ -38,6 +39,8 @@ def parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--conf", dest="run_conf", type=Path, metavar="PATH",
                      help="Optional TOML configuration (also accepted before run)")
+    run.add_argument("--merge-mode", choices=MERGE_MODES,
+                     help="Override TOML and roadmap merge policy for this invocation")
     run.add_argument("--pr", metavar="PR_ID",
                      help="Run exactly one PR identified in the roadmap (exact ID, no spaces)")
     run.add_argument("-f", "--force", action="store_true",
@@ -55,6 +58,8 @@ def parser() -> argparse.ArgumentParser:
         ) + "\n\nWithout category options, display a concise workflow overview.\n"
              "Use --details to expand the selected information."),
     )
+    detail.add_argument("--merge-mode", choices=MERGE_MODES,
+                        help="Inspect the effective policy for a run with this override")
     selection = detail.add_mutually_exclusive_group()
     selection.add_argument("-c", "--category", action="append", choices=tuple(CATEGORY_DESCRIPTIONS),
                            metavar="CATEGORY", help="Select a diagnostic category (repeatable)")
@@ -129,7 +134,8 @@ def main(argv: list[str] | None = None) -> int:
                 repo = None
             location = state_directory(repo, roadmap) if repo is not None and roadmap is not None else None
             print(explain(configuration, repo=repo, state_dir=location, roadmap=roadmap, guide=guide,
-                          categories=args.category, all_categories=args.all, details=args.details),
+                          categories=args.category, all_categories=args.all, details=args.details,
+                          cli_merge_mode=args.merge_mode),
                   end="")
             return 0
         os.umask(0o077)  # execution only; explain must not change process-wide umask
@@ -149,6 +155,9 @@ def main(argv: list[str] | None = None) -> int:
                 attempt_limits=configuration.attempt_limits,
                 attempt_routes=configuration.attempt_routes,
                 prompt_directory=configuration.prompt_directory, prompt_lookup=configuration.prompt_lookup,
+                configuration_definition_sha256=configuration.definition_sha256,
+                configuration_legacy_prefix_sha256s=configuration.legacy_prefix_sha256s,
+                configuration_merge_mode=configuration.merge_mode, cli_merge_mode=args.merge_mode,
             )
             orchestrator: Orchestrator = DefaultOrchestrator(
                 context=context, planner=planner, coder=coder, reviewer=reviewer,

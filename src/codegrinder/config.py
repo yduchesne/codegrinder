@@ -14,6 +14,8 @@ from .attempt_routing import (
     AttemptRoutingError, make_adapter, parse_step,
 )
 from .interfaces import PlanningStep, CodingStep, ReviewStep
+from .merge_policy import MERGE_MODES
+from .config_identity import definition_sha256, legacy_prefix_hashes
 from .run_logging import LoggingSettings
 from .authentication import AuthenticationSettings
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, PROMPT_LOOKUP_MODES
@@ -47,6 +49,9 @@ class GrindConfig:
     authentication: AuthenticationSettings = field(default_factory=AuthenticationSettings)
     prompt_directory: Path = field(default_factory=lambda: Path.cwd() / DEFAULT_PROMPT_DIRECTORY)
     prompt_lookup: str = "first"
+    merge_mode: str | None = None
+    definition_sha256: str | None = None
+    legacy_prefix_sha256s: tuple[str, ...] = ()
 
     def adapters(self) -> tuple[PlanningStep, CodingStep, ReviewStep]:
         """Construct phase adapters; the orchestration engine remains vendor-neutral."""
@@ -87,9 +92,15 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
             raise ConfigurationError(f"CONFIG_INVALID: cannot parse TOML {source}: {exc}") from exc
         source_path = source
-    allowed_top_level = {"steps", "plan", "logging", "authentication", "prompts"}
+    allowed_top_level = {"steps", "plan", "logging", "authentication", "prompts", "workflow"}
     if set(data) - allowed_top_level:
         raise ConfigurationError(f"CONFIG_INVALID: unknown top-level keys: {sorted(set(data) - allowed_top_level)}")
+    workflow = data.get("workflow", {})
+    if not isinstance(workflow, dict) or set(workflow) - {"merge_mode"}:
+        raise ConfigurationError("CONFIG_INVALID: workflow must be a TOML table containing only merge_mode")
+    merge_mode = workflow.get("merge_mode")
+    if "merge_mode" in workflow and merge_mode not in MERGE_MODES:
+        raise ConfigurationError("CONFIG_INVALID: workflow.merge_mode must be 'manual' or 'auto'")
     plan_files = data.get("plan", {})
     if not isinstance(plan_files, dict):
         raise ConfigurationError("CONFIG_INVALID: plan must be a TOML table")
@@ -194,6 +205,7 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         attempt_limits[phase] = limit
         resolved[phase] = identity
         attempt_routes[phase] = {"default": identity, "overrides": rules}
+    definition = definition_sha256(data)
     return GrindConfig(
         source=source_path,
         sha256=hashlib.sha256(raw).hexdigest() if raw is not None else None,
@@ -202,4 +214,6 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         logging=logging_settings, attempt_limits=attempt_limits,
         attempt_routes=attempt_routes, authentication=authentication,
         prompt_directory=prompt_directory, prompt_lookup=prompt_lookup,
+        merge_mode=merge_mode, definition_sha256=definition,
+        legacy_prefix_sha256s=legacy_prefix_hashes(raw, definition),
     )

@@ -65,7 +65,7 @@ for upstream references and compatible setup procedures.
 | `ATTEMPT_LIMITS_CHANGED` | The configured agent attempt budgets differ from the saved workflow | Restore the originally pinned limits or reconcile the workflow; do not reset step attempt counters |
 | `REPO_INVALID` | Not in intended Git checkout / missing Git repository | Change into correct checkout and verify `git rev-parse --show-toplevel` |
 | `ANOTHER_RUNNER_ACTIVE` | Nonblocking workflow lock is held | Do not remove lock; let the first runner finish, or inspect whether it has terminated and recover deliberately |
-| `CONFIG_CHANGED`, `ROADMAP_CHANGED`, `GUIDE_CHANGED`, `AGENT_CONFIG_CHANGED` | An input/agent identity differs from the frozen workflow checkpoint | Restore the original inputs or reconcile the workflow; do not overwrite state to bypass integrity checks |
+| `CONFIG_CHANGED`, `ROADMAP_CHANGED`, `GUIDE_CHANGED`, `AGENT_CONFIG_CHANGED` | A non-policy input/agent identity differs, or a legacy pin cannot be migrated | Restore original inputs or reconcile; use `grind run --merge-mode manual\|auto` with original TOML to migrate legacy pins. Do not overwrite state. |
 
 `grind explain` can show `N/A` for missing optional paths; this does
 not mean `grind run` will accept those paths. Similarly, a clean

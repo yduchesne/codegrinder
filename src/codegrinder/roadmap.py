@@ -301,16 +301,25 @@ def parse_roadmap(text: str) -> dict:
     }
 
 
-def roadmap_definition_sha256(config: dict) -> str:
-    """Hash the complete parsed execution contract, excluding only PR status."""
+def roadmap_definition_sha256(config: dict, *, legacy: bool = False) -> str:
+    """Hash the implementation contract; PR status and merge policy are operational."""
     definition = dict(config)
+    if not legacy:
+        definition.pop("merge_mode", None)
     definition["prs"] = [{key: value for key, value in pr.items() if key != "status"}
                          for pr in config["prs"]]
     encoded = json.dumps(definition, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
-def roadmap_input_status(state: dict, raw_sha256: str, definition_sha256: str) -> str:
+def legacy_roadmap_definitions(config: dict) -> tuple[str, ...]:
+    """Old semantic pins included one of two valid merge modes."""
+    return tuple(roadmap_definition_sha256(dict(config, merge_mode=mode), legacy=True)
+                 for mode in ("manual", "auto"))
+
+
+def roadmap_input_status(state: dict, raw_sha256: str, definition_sha256: str,
+                         legacy_definitions: tuple[str, ...] = ()) -> str:
     """Shared read-only checkpoint comparison for runtime and diagnostics.
 
     Legacy checkpoints can be upgraded only from their exact original bytes.
@@ -324,5 +333,7 @@ def roadmap_input_status(state: dict, raw_sha256: str, definition_sha256: str) -
                for value in (old_raw, old_definition)):
         return "INVALID"
     if old_definition != definition_sha256:
-        return "DEFINITION_CHANGED"
+        if old_definition not in legacy_definitions:
+            return "DEFINITION_CHANGED"
+        return "LEGACY_MATCH" if old_raw == raw_sha256 else "COMPATIBLE_UPDATE"
     return "MATCH" if old_raw == raw_sha256 else "COMPATIBLE_UPDATE"

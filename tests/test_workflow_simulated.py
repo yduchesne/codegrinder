@@ -183,6 +183,7 @@ class TestSimulatedRoadmap(unittest.TestCase):
                 "mergedAt": "2026-11-16T20:00:00Z" if self.merged[pid] else None,
                 "headRefOid": self.sha(pid),
                 "baseRefName": "main", "mergeCommit": {"oid": f"merged-{pid}"},
+                "autoMergeRequest": None,
             }))
         if command[:3] == ["gh", "pr", "checks"]:
             return completed(command, json.dumps([

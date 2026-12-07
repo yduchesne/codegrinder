@@ -41,8 +41,30 @@ class TestCli(unittest.TestCase):
         with self.assertRaises(SystemExit) as result, contextlib.redirect_stdout(io.StringIO()) as out:
             cli.parser().parse_args(["run", "--help"])
         self.assertEqual(0, result.exception.code)
-        for option in ("--guide", "-g", "--roadmap", "-r", "--conf", "--pr", "-f", "--force"):
+        for option in ("--guide", "-g", "--roadmap", "-r", "--conf", "--pr", "-f", "--force", "--merge-mode"):
             self.assertIn(option, out.getvalue())
+
+    def test_merge_mode_cli_override_is_passed_separately_from_toml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "grind.toml"
+            config.write_text('[workflow]\nmerge_mode = "manual"\n')
+            guide = root / "guide.md"
+            guide.write_text("Guide")
+            with (patch.object(cli, "_repo_root", return_value=root),
+                  patch.object(cli, "state_directory", return_value=root / "state"),
+                  patch.object(cli, "DefaultOrchestrator") as controller):
+                controller.return_value.run.return_value = 0
+                self.assertEqual(0, cli.main(["run", "--conf", str(config), "-r", str(SAMPLE),
+                                              "-g", str(guide), "--merge-mode", "auto"]))
+                ctx = controller.call_args.kwargs["context"]
+                self.assertEqual("manual", ctx.configuration_merge_mode)
+                self.assertEqual("auto", ctx.cli_merge_mode)
+                self.assertIsNotNone(ctx.configuration_definition_sha256)
+        for command in ("run", "explain"):
+            with self.subTest(command=command), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    cli.parser().parse_args([command, "--merge-mode", "invalid"])
 
     def test_root_help_includes_config(self):
         with self.assertRaises(SystemExit) as result, contextlib.redirect_stdout(io.StringIO()) as out:
@@ -287,6 +309,11 @@ class TestCli(unittest.TestCase):
             self.assertEqual(original.definition_hash, resumed.definition_hash)
             self.assertNotEqual(original.hash, resumed.hash)
             roadmap.write_text(SAMPLE.read_text().replace("merge-mode: manual", "merge-mode: auto"))
+            switched = Controller(repo, roadmap, state, guide)
+            self.addCleanup(switched.logs.close)
+            self.assertEqual("auto", switched.merge_policy.mode)
+            self.assertEqual(original.definition_hash, switched.definition_hash)
+            roadmap.write_text(SAMPLE.read_text().replace("command-timeout-seconds: 3600", "command-timeout-seconds: 7200"))
             with self.assertRaisesRegex(StopWorkflow, "ROADMAP_CHANGED"):
                 Controller(repo, roadmap, state, guide)
 

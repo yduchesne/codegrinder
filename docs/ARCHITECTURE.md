@@ -262,7 +262,7 @@ new `StepResult` execution dimension.
 
 `cli.py` calls `load_config()` in `config.py`. Without `--conf`, it reads `./grind.toml` in the **current working directory** if present; otherwise built-in agent/logging defaults apply. `--conf PATH` selects a different, **required** TOML file. The loader rejects malformed TOML, unknown keys, unsupported adapters, malformed identifiers, or invalid logging settings. It computes the file's SHA-256 hash when one exists.
 
-The roadmap path comes from `[plan.roadmap].path` or `-r/--roadmap`. A guide is optional in configuration: `-g/--guide` or `[plan.guide].path` selects one exclusive document; otherwise the orchestrator resolves the guide from the configured prompt roots. Both TOML and CLI **relative** paths are relative to the process's current working directory, *not* the configuration file's directory. The CLI constructs `WorkflowContext`, the configured step adapters, and the default orchestrator. The roadmap execution definition, guide, configuration hash, and adapter identities are pinned for resumption: conflicting inputs require reconciliation, not implicit acceptance. The exact roadmap bytes are hashed separately for audit/provenance; status-only and equivalent-format edits are allowed between invocations. Details and a complete TOML example are in [Configuration](CONFIGURATION.md).
+The roadmap path comes from `[plan.roadmap].path` or `-r/--roadmap`. A guide is optional in configuration: `-g/--guide` or `[plan.guide].path` selects one exclusive document; otherwise the orchestrator resolves the guide from the configured prompt roots. Both TOML and CLI **relative** paths are relative to the process's current working directory, *not* the configuration file's directory. The CLI constructs `WorkflowContext`, the configured step adapters, and the default orchestrator. The roadmap execution definition, guide, configuration hash, and adapter identities are pinned for resumption: conflicting inputs require reconciliation, not implicit acceptance. The exact roadmap/TOML bytes are hashed separately for audit/provenance; status, merge-policy and equivalent-format edits are allowed between invocations. Details and a complete TOML example are in [Configuration](CONFIGURATION.md).
 
 ## Roadmap parsing, identity and status reconciliation
 
@@ -289,16 +289,17 @@ A declaration cannot promote a partially executed or failed local
 checkpoint to DONE. Saved completions conflicting with a roadmap hold
 stop for reconciliation.
 
-The canonical roadmap definition digest excludes only status annotations
-from the parsed execution contract; it includes PR order and every
-execution-relevant field. A matching definition with a changed raw
+The canonical roadmap definition digest excludes status annotations and the operational merge mode from the parsed contract; it includes PR order and all remaining execution-relevant fields. A matching definition with a changed raw
 roadmap digest admits the new input snapshot and records the prior/new
 digest in roadmap_input_history. Original attempt manifests remain
 immutable. A legacy raw-only checkpoint is upgraded only with its
-exact original bytes and current validation. The same comparison function
-drives read-only diagnostics; no state is migrated by explain. No
+exact original bytes and current validation. Earlier semantic pins including either valid merge mode are recognized only when the remainder of the definition matches. The same comparison function drives read-only diagnostics; no state is migrated by explain. No
 automatic roadmap rewrite, live status polling or status-driven worker
 cancellation is performed.
+
+The optional TOML `[workflow].merge_mode` and CLI `--merge-mode` select an operational policy without changing the roadmap object or its implementation hash. CLI > TOML > roadmap. TOML stores a new canonical definition digest covering every parsed non-policy setting; raw file digests and their history remain for provenance. A legacy raw-only TOML pin must match the original bytes (including an exactly matching prefix before a conventional appended workflow table, or previously absent TOML with only policy supplied). Other changes still stop. State records the effective mode/source and transitions in merge_policy_history; prior PR journals, attempt counters and review evidence are preserved.
+
+WAIT_MERGE observes live GitHub autoMergeRequest. Manual mode does not issue a merge request or automatically cancel an existing one, and warns the operator about an active request. Auto mode requires the existing review/head/base/CI checks before requesting a merge. Neither mode changes the confirmed-merge acceptance gate. See [Configuration](CONFIGURATION.md#merge-policy-automatic-first-manual-second) for the operator contract.
 
 See [Roadmaps](ROADMAP.md) for the user-facing convention, exact
 grammar, status aliases and examples.
