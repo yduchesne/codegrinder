@@ -1,0 +1,4 @@
+<#
+# prompt-order: 0
+#>
+Investigate the blocker independently. Consult the actual worktree, binding architecture, previous planning input and observed failure. Do not edit or implement. A concrete mitigation must preserve the approved design, PR scope, all mandatory tests and safety constraints; the planner must still validate it. Do not assume a proposed provider mechanism is qualified. If resolving the block needs a human decision, return OPERATOR_REQUIRED with the exact missing information and considered alternatives. Keep resolution_prompt empty for deferral. Never turn a genuine safety or scope conflict into a speculative READY plan.
