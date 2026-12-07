@@ -201,7 +201,7 @@ flowchart TD
 | `PLAN` or `REPLAN`, valid `BLOCKED` response | `SUCCEEDED` | `BLOCKED / BLOCKED` | Stop for operator attention, **not** an adapter malfunction |
 | `CODE`/`CODE_FIXUP`, valid terminal result and final report | `SUCCEEDED` | `POSITIVE / COMPLETED` | Verify implementation; this does **not** certify code quality |
 | `VERIFY`, all checks pass | `SUCCEEDED` | `POSITIVE / CHECKS_PASSED` | Publish |
-| `VERIFY`, trustworthy test assertion failure | `SUCCEEDED` | `NEGATIVE / CHECKS_FAILED` | Persist structured feedback and replan |
+| `VERIFY`, trustworthy test assertion, linter or coverage-floor failure | `SUCCEEDED` | `NEGATIVE / CHECKS_FAILED` | Persist structured feedback and replan |
 | `REVIEW`, validated `PASS` | `SUCCEEDED` | `POSITIVE / PASS` | Wait for verified merge |
 | `REVIEW`, validated `CHANGES_REQUIRED` | `SUCCEEDED` | `NEGATIVE / CHANGES_REQUIRED` | Persist feedback and replan |
 | `REVIEW`, valid `STOP` | `SUCCEEDED` | `BLOCKED / STOP` | Controlled stop |
@@ -229,15 +229,17 @@ records**, not proof of a newly reverified GitHub merge or agent execution.
 
 ### Deterministic verification: no automatic blaming of the code
 
-`VERIFY` executes trusted roadmap check commands under `bash -lc`.
+The core PLAN and REPLAN prompts require a test strategy for every mandatory local roadmap check, with exact commands, topology and a decision matrix authorizing ordinary repairs and additional meaningful coverage tests. CODE and CODE_FIXUP receive the exact ordered commands directly from the pinned roadmap, independent of the frozen plan or supplemental prompts. The coding agent must obtain passing checks on the final candidate before a normal handoff; a coverage shortfall is a reason to keep working in the same invocation, not to stop. This is an agent instruction, not proof that the agent complied.
+
+`VERIFY` independently executes the same trusted roadmap check commands under `bash -lc`. A coding report never substitutes for this gate.
 A nonzero exit code **alone** cannot prove a test failed. The check classifier
 first recognizes known infrastructure problems (e.g. missing executables,
 shell exit codes 126/127, process termination, `ENOSPC`/disk full, permissions
 or memory exhaustion), which produce an **environment execution failure**.
 Recognizable assertion/test/linter diagnostics produce a **negative functional
-outcome** and enter `REPLAN`. Unrecognized nonzero results fail closed as
-`VERIFY_CHECK_UNCLASSIFIED` in the `PROTOCOL` category; they never
-automatically authorize the coding agent to change source.
+outcome** and enter `REPLAN`. A nonzero cargo-llvm-cov result with an explicit configured `--fail-under-lines` floor and a consistent complete LLVM line-total report below that floor is a recognizable negative outcome. Operational signatures take priority. The feedback includes the measured line counts, required floor and output references. Unrecognized nonzero results fail closed as `VERIFY_CHECK_UNCLASSIFIED` in the `PROTOCOL` category; they never automatically authorize the coding agent to change source.
+
+Check start/finish events identify the zero-based `Checks` index, and completed checks record their actual exit code. The private `artifacts/<PR-ID>/verify-<attempt-id>/check-N.{json,stdout,stderr}` files identify the exact configured command, outcome and raw output. The review uses the latest successful verification attempt's logs, with legacy `check-N` paths supported for older checkpoints. A new retry never overwrites legacy logs or another attempt's logs. Lifecycle logs do not expose raw shell arguments or output; the diagnostic points to the private command record.
 
 These signatures are deliberately conservative; they are not a semantic
 diagnosis of every shell tool. If a check does not expose recognizable failure
@@ -630,6 +632,7 @@ This table summarizes the *implemented* conservative outcomes. Rows are evaluate
 | Interrupted `PLAN`/`REPLAN` while process launch is uncertain | `LAUNCHING` but no process identity | **STOP** |
 | Interrupted `CODE` or `CODE_FIXUP`, trusted successful `CodingResult` | Same attempt/PR/phase/model; successful exit; validated allowed paths and HEAD | Record result and resume at `VERIFY`; **do not recode** |
 | Coding not launched | `NOT_STARTED` with identical baseline snapshot | Retry coding |
+| Failed completed `VERIFY` command (`VERIFY_CHECK_UNCLASSIFIED` or eligible `VERIFY_ENVIRONMENT_FAILURE`) | Matching full failed journal and result history, unchanged branch/worktree, intact pinned plan and successful coding journal/report; no agent admission during VERIFY, no roadmap hold | Restore VERIFY on ordinary `grind run`, run the exact checks again under a new attempt; pass → PUBLISH, recognized negative → REPLAN, unresolved → STOP. Preserve all prior evidence and attempt counts. |
 | Coding process exited, no valid result, *partial changed* worktree | Known exited process; same HEAD; every changed file is in allowed scope | Keep partial edits; create recovery feedback; enter `REPLAN` before any further coding |
 | Coding launched, no trusted result and *unchanged* worktree | External side effects cannot be excluded | **STOP**, not a speculative retry |
 | Coding result missing/malformed/mismatched or edits out of scope | Terminal proof or scope integrity fails | **STOP** |

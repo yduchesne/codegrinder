@@ -19,7 +19,7 @@ from .authentication import AuthReport, format_report
 from .engine import STAGES, StopWorkflow, validate_roadmap
 from .roadmap import RoadmapFormatError, parse_roadmap, roadmap_definition_sha256, roadmap_input_status
 from .selection import PRSelectionError, SequentialPRSelector, is_completed, roadmap_hold_reason
-from .recovery import preflight_retry_candidate, process_status
+from .recovery import preflight_retry_candidate, process_status, verification_retry_candidate
 from .preflight import preflight_failure_reason, safe_preflight_code
 from .step_results import StepResult
 from .prompt_artifacts import PromptArtifactError, read_snapshot, valid_fingerprint
@@ -222,7 +222,8 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
                                    ("RUNNING", "SUCCEEDED", "FAILED", "INTERRUPTED", "RECOVERED", "SUPERSEDED")):
             return f"N/A (invalid saved execution for {pid})"
         if (isinstance(record, dict) and record.get("status") == "FAILED"
-                and stage == record.get("stage") and not preflight_retry_candidate(entry)):
+                and stage == record.get("stage") and not preflight_retry_candidate(entry)
+                and not verification_retry_candidate(entry)):
             return f"{pid} (RECOVERY_BLOCKED; failed attempt requires reconciliation)"
         if pr.get("status") == "DONE" and not is_completed(entry.get("stage")):
             return f"N/A (roadmap completion for {pid} needs GitHub reconciliation)"
@@ -245,6 +246,8 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
     record = entries.get(pid, {}).get("execution")
     if preflight_retry_candidate(entries.get(pid, {})):
         return f"{pid} (PREFLIGHT_RETRY_PENDING; run must verify recovery evidence)"
+    if verification_retry_candidate(entries.get(pid, {})):
+        return f"{pid} (VERIFY_RETRY_PENDING; run must verify recovery evidence)"
     if isinstance(record, dict) and record.get("status") == "RUNNING":
         decision = record.get("recovery") or {}
         if isinstance(decision, dict) and decision.get("decision") == "MANUAL_REQUIRED":
@@ -453,6 +456,11 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
                 if code:
                     lines.append(f"  Preflight failure reason: {safe_preflight_code(code)}")
                 lines.append("  Can resume: PENDING (run must verify unlaunched preflight recovery evidence)")
+            elif verification_retry_candidate(entry):
+                evidence = record.get("verify_failure")
+                if isinstance(evidence, dict) and type(evidence.get("index")) is int and type(evidence.get("exit_code")) is int:
+                    lines.append(f"  Failed verification: CHECK-{evidence['index']} exit_code={evidence['exit_code']}")
+                lines.append("  Can resume: PENDING (run must verify completed-check recovery evidence)")
             else:
                 lines.append("  Can resume: NO (failed attempt needs reconciliation)")
         elif decision == "MANUAL_REQUIRED":

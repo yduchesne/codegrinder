@@ -647,6 +647,161 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual("STOPPED", resumed.entry(self.pid)["stage"])
         self.coder.execute.assert_not_called()
 
+    def stopped_verification(self, *, stopped=True, code="VERIFY_CHECK_UNCLASSIFIED"):
+        """Create the legacy durable shape of an actually completed CODE + failed VERIFY."""
+        self.begin("PLAN")
+        self.worker._admit_agent_attempt(self.pid, "plan")
+        plan = ("## Scope\n" + "Verified implementation design. " * 18
+                + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions\n")
+        self.worker._persist_handoff(self.pid, "plan.md", plan.encode("utf-8"))
+        entry = self.worker.entry(self.pid)
+        entry["active_plan"] = "plan.md"
+        self.worker._record_step_result(self.pid, stage="PLAN", outcome="POSITIVE", verdict="READY")
+        self.worker.transition(self.pid, "CODE")
+        self.worker._finish_attempt(self.pid, "SUCCEEDED")
+        coding = self.begin("CODE", launched=True)
+        self.worker._admit_agent_attempt(self.pid, "code")
+        result = asdict(self.coding_result(coding["id"]))
+        coding["result"] = result
+        entry["coding_results"] = [result]
+        entry["latest_coding_attempt"] = coding["id"]
+        self.worker._record_step_result(self.pid, stage="CODE", outcome="POSITIVE", verdict="COMPLETED")
+        self.worker.transition(self.pid, "VERIFY")
+        self.worker._finish_attempt(self.pid, "SUCCEEDED")
+        failed = self.begin("VERIFY")
+        failed["baseline"] = dict(EDITED)
+        self.worker._record_step_result(self.pid, stage="VERIFY", execution_status="FAILED",
+                                        failure_category="PROTOCOL" if code == "VERIFY_CHECK_UNCLASSIFIED" else "ENVIRONMENT",
+                                        error_code=code)
+        self.worker._finish_attempt(self.pid, "FAILED", code)
+        if stopped:
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.worker.stop(self.pid, "StepExecutionError: " + code)
+        # Historical logs had no persisted exit status. They must not be
+        # promoted to a verdict or overwritten when retrying.
+        (self.worker.artifact(self.pid) / "check-0.stdout").write_text("legacy coverage report")
+        return failed
+
+    def test_legacy_verify_retry_preserves_code_plan_and_history_then_replans(self):
+        from test_coverage_checks import COMMAND, REPORT
+        failed = self.stopped_verification()
+        old_id = failed["id"]
+        entry = self.worker.entry(self.pid)
+        audit = self.worker._attempt_path(self.pid, old_id)
+        old_audit = audit.read_bytes()
+        code_audit = self.worker._attempt_path(self.pid, entry["latest_coding_attempt"])
+        old_code_audit = code_audit.read_bytes()
+        plan = self.worker.artifact(self.pid) / "plan.md"
+        old_plan = plan.read_bytes()
+        legacy_log = self.worker.artifact(self.pid) / "check-0.stdout"
+        resumed = self.resumed()
+        self.retry_preflight(resumed, snapshot=EDITED)
+        self.assertEqual("VERIFY", resumed.entry(self.pid)["stage"])
+        self.assertEqual({"plan": 1, "code": 1, "review": 0}, resumed.entry(self.pid)["step_attempt_counts"])
+        # A restart before the retry revalidates evidence, never consumes an
+        # agent slot, and never replaces the old attempt record.
+        again = self.resumed()
+        with self.assertRaisesRegex(engine.StopWorkflow, "FAILED_ATTEMPT_REQUIRES_RECONCILIATION"):
+            again._begin_attempt(self.pid, "VERIFY")
+        self.retry_preflight(again, snapshot=EDITED)
+        pr = again.config["prs"][0]
+        # The fixture's pinned sample roadmap is deliberately small. Use
+        # the actual observed command/report at the verification boundary.
+        pr["checks"] = [COMMAND]
+        def check_run(command, cwd, **kwargs):
+            self.assertEqual(["bash", "-lc", COMMAND], command)
+            self.assertEqual(self.wt, cwd)
+            base = kwargs["output_base"]
+            base.with_suffix(".stdout").write_text(REPORT)
+            base.with_suffix(".stderr").write_text("test result: ok")
+            return subprocess.CompletedProcess(command, 1, REPORT, "test result: ok")
+        with (
+            patch.object(again, "prepare", return_value=(self.wt, f"prflow/{self.pid}")),
+            patch.object(engine, "worktree_snapshot", return_value=dict(EDITED)),
+            patch.object(engine, "modified_paths", return_value={"src/file.py"}),
+            patch.object(engine, "run", side_effect=check_run) as run,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            again.advance(pr)
+        run.assert_called_once()
+        self.coder.execute.assert_not_called()
+        entry = again.entry(self.pid)
+        self.assertEqual("REPLAN", entry["stage"])
+        self.assertEqual(1, entry["fixups"])
+        self.assertEqual({"plan": 1, "code": 1, "review": 0}, entry["step_attempt_counts"])
+        self.assertEqual(("SUCCEEDED", "NEGATIVE", "CHECKS_FAILED"),
+                         tuple(entry["last_step_result"][k] for k in ("execution_status", "functional_outcome", "verdict")))
+        feedback = json.loads((again.artifact(self.pid) / "feedback-1.json").read_text())
+        finding = feedback["findings"][0]
+        self.assertEqual("COVERAGE_BELOW_THRESHOLD", finding["reason"])
+        self.assertEqual(1559, finding["coverage"]["covered_lines"])
+        self.assertEqual("68.23%", finding["coverage"]["reported_percent"])
+        self.assertEqual(1, finding["exit_code"])
+        self.assertEqual(REPORT, Path(finding["stdout_path"]).read_text())
+        self.assertEqual("legacy coverage report", legacy_log.read_text())
+        self.assertEqual(old_audit, audit.read_bytes())
+        self.assertEqual(old_code_audit, code_audit.read_bytes())
+        self.assertEqual(old_plan, plan.read_bytes())
+
+    def test_verify_retry_rejects_changed_tree_plan_report_or_journal(self):
+        for fault, code in (
+            ("tree", "WORKTREE_CHANGED"), ("branch", "WORKTREE_CHANGED"),
+            ("plan", "PLAN_INVALID"), ("report", "CODING_EVIDENCE_INVALID"),
+            ("coding_journal", "CODING_EVIDENCE_INVALID"), ("verify_journal", "AUDIT_MISMATCH"),
+        ):
+            with self.subTest(fault=fault):
+                self.setUp()
+                failed = self.stopped_verification()
+                entry = self.worker.entry(self.pid)
+                if fault == "plan":
+                    (self.worker.artifact(self.pid) / "plan.md").write_text("tampered")
+                elif fault == "report":
+                    Path(entry["coding_results"][-1]["final_report_path"]).write_text("tampered")
+                elif fault == "coding_journal":
+                    self.worker._attempt_path(self.pid, entry["latest_coding_attempt"]).unlink()
+                elif fault == "verify_journal":
+                    self.worker._attempt_path(self.pid, failed["id"]).write_text("{}")
+                resumed = self.resumed()
+                with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_VERIFY_" + code):
+                    self.retry_preflight(resumed, snapshot=BASELINE if fault == "tree" else EDITED,
+                                         branch="different" if fault == "branch" else None)
+                self.assertEqual("STOPPED", resumed.entry(self.pid)["stage"])
+                self.coder.execute.assert_not_called()
+
+    def test_verify_retry_crash_window_and_roadmap_hold(self):
+        record = self.stopped_verification(stopped=False)
+        resumed = self.resumed()
+        resumed.config["prs"][0]["status"] = "BLOCKED"
+        self.retry_preflight(resumed, snapshot=EDITED)
+        with self.assertRaisesRegex(engine.StopWorkflow, "FAILED_ATTEMPT_REQUIRES_RECONCILIATION"):
+            resumed._begin_attempt(self.pid, "VERIFY")
+        resumed.config["prs"][0]["status"] = "PENDING"
+        self.retry_preflight(resumed, snapshot=EDITED)
+        self.assertEqual(record["id"], resumed.entry(self.pid)["execution"]["id"])
+        self.assertNotEqual(record["id"], resumed._begin_attempt(self.pid, "VERIFY")["id"])
+
+    def test_verify_signal_or_legacy_environment_failure_requires_reconciliation(self):
+        for rc in (None, 124, 137, -9):
+            with self.subTest(rc=rc):
+                self.setUp()
+                record = self.stopped_verification(code="VERIFY_ENVIRONMENT_FAILURE")
+                if rc is not None:
+                    record["verify_failure"] = {"index": 0, "exit_code": rc,
+                                                "reason": "VERIFY_ENVIRONMENT_FAILURE"}
+                    self.worker._save_attempt(self.pid)
+                resumed = self.resumed()
+                with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_VERIFY_CHECK_EVIDENCE_INVALID"):
+                    self.retry_preflight(resumed, snapshot=EDITED)
+                self.assertEqual("STOPPED", resumed.entry(self.pid)["stage"])
+                self.coder.execute.assert_not_called()
+
+    def test_verify_runner_failure_not_automatically_retried(self):
+        self.stopped_verification(code="VERIFY_RUNNER_FAILED")
+        resumed = self.resumed()
+        self.retry_preflight(resumed, snapshot=EDITED)
+        self.assertEqual("STOPPED", resumed.entry(self.pid)["stage"])
+        self.coder.execute.assert_not_called()
+
     def test_failed_unresolved_attempt_cannot_be_restarted(self):
         record = self.begin("CODE")
         record["status"] = "FAILED"

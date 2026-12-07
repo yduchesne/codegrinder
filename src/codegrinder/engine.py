@@ -57,6 +57,7 @@ from .prompt_artifacts import (
 )
 from .coding_reports import verified_report
 from .step_results import StepResult, StepExecutionError, classify_check_failure, execution_error
+from .coverage_checks import line_coverage_failure
 from .authentication import (
     AuthTarget, AuthenticationFailure, AuthenticationMonitor, GITHUB, ERROR_CODES,
     communicate_with_health, report_for, runtime_failure, target_for, targets_for,
@@ -295,7 +296,7 @@ class DefaultOrchestrator:
         )
         self.context = context
         self.authentication = authentication
-        self._preflight_retries: dict[str, str] = {}
+        self._failed_attempt_retries: dict[str, str] = {}
         self.attempt_limits = dict(context.attempt_limits or DEFAULT_MAX_ATTEMPTS)
         if set(self.attempt_limits) != {"plan", "code", "review"} or any(
             type(v) is not int or not 1 <= v <= 100 for v in self.attempt_limits.values()
@@ -668,8 +669,9 @@ class DefaultOrchestrator:
                        disposition="BLOCKED" if blocked else "FAILED",
                        level="WARNING" if blocked else "ERROR",
                        error_code=preflight_failure_reason(reason)
-                       or safe_error_code(StopWorkflow(reason.removeprefix("StopWorkflow: "))))
-        print("STOP: " + reason.removeprefix("StopWorkflow: "), file=sys.stderr, flush=True)
+                       or safe_error_code(StopWorkflow(reason.removeprefix("StopWorkflow: ").removeprefix("StepExecutionError: "))))
+        print("STOP: " + reason.removeprefix("StopWorkflow: ").removeprefix("StepExecutionError: "),
+              file=sys.stderr, flush=True)
 
     def _work_name(self, pid: str) -> str:
         """Derive safe Git/worktree/artifact naming from pinned override metadata."""
@@ -770,7 +772,7 @@ class DefaultOrchestrator:
             if old.get("status") == "FAILED" and ent.get("stage") == old.get("stage"):
                 # Only a fresh locked reconciliation can authorize replacing
                 # this pointer. The failed attempt's audit file is retained.
-                if self._preflight_retries.pop(pid, None) != old.get("id"):
+                if self._failed_attempt_retries.pop(pid, None) != old.get("id"):
                     raise StopWorkflow(f"FAILED_ATTEMPT_REQUIRES_RECONCILIATION: {pid}")
         counter = ent.get("attempt_counter", 0)
         if type(counter) is not int or counter < 0:
@@ -1012,6 +1014,17 @@ Read relevant repository code, architecture docs and CI contracts. Do not change
 Produce a complete autonomous low-reasoning-agent implementation plan with sections EXACTLY:
 ## Scope, ## Steps, ## Tests, ## Decision Matrix, ## Stop Conditions.
 Decision matrix must have predetermined conditions, actions and stop cases. No discretionary design left to coder.
+The PR definition's checks are mandatory local coding-agent gates AND independent
+orchestrator VERIFY gates. Plan exact commands, prerequisites, service setup,
+feature configurations, and a same-invocation repair/test/coverage loop.
+Authorize meaningful tests and narrow corrections within the approved design
+and allowed paths until every mandatory local check passes. Insufficient coverage,
+ordinary build/lint/test failures, and missing but provisionable fixtures are
+AUTO-RESOLVE/CONTINUE, not terminal handoffs. Never weaken checks or lower floors.
+Only evidenced genuine blockers or external execution limits permit incomplete
+handoff. This core contract governs local checks even if supplemental guidance
+normally avoids duplication; hosted CI, publication, review and merge remain
+orchestrator-owned.
 No PR may expand scope beyond listed allowed_paths. No guessed APIs, tests or migration ordering.
 If information is insufficient or conflicts with repository evidence, return BLOCKED and an explicit blocker.
 The JSON final answer must match the supplied schema. Only status READY warrants continuation.
@@ -1171,7 +1184,15 @@ or delegate design decisions to the coding agent.
 Write a complete REVISED FIXUP PLAN with exactly these headings:
 ## Scope, ## Steps, ## Tests, ## Decision Matrix, ## Stop Conditions.
 The plan must specify precise repairs, objective validation, predetermined
-choices, and explicit STOP cases. If findings are contradictory or the
+choices, and explicit STOP cases. Include every mandatory local roadmap check
+and its prerequisites, and authorize the same-invocation correction loop:
+diagnose and fix ordinary build/lint/test failures and add meaningful tests
+until coverage meets its configured floor. All mandatory checks must pass
+on the final candidate before normal coding handoff. Independent VERIFY repeats
+them; publication, hosted CI, review and merge remain orchestrator-owned.
+This core local-check contract takes precedence over guidance to avoid
+duplicating the orchestrator's local verification.
+If findings are contradictory or the
 implementation cannot safely meet them, return BLOCKED with a reason.
 Preserve already accepted design requirements and account for earlier attempts.
 Only READY and a valid detailed plan permits another coding invocation.
@@ -1209,17 +1230,38 @@ AUTHORITATIVE DETAILED PLAN AUTHORING GUIDE:
     def coding_prompt(self, pr: dict, fixup: bool, *, sources: list[dict] | None = None):
         pid = pr["id"]
         plan_name, plan = self._active_plan(pid, sources)
-        directive = """Execute the FROZEN plan below exactly. Work only on specified paths; run relevant tests.
+        directive = """Execute the FROZEN plan within its approved design and allowed paths.
 Do NOT invent alternate architecture, relax tests, edit the plan, create commits, push, merge, or operate on other PRs.
-Stop with explicit BLOCKED and explanation if any condition does not fit the decision matrix.
-Leave changed files in this worktree for the orchestrator to validate and commit."""
+MANDATORY LOCAL CHECK CONTRACT (applies to CODE and CODE_FIXUP):
+The exact ordered roadmap Checks below are authoritative, even if the plan or
+supplemental prompts omit them or reserve them for VERIFY. Run them in this
+worktree with the prescribed toolchain, features and required service setup.
+Use focused checks during implementation; on a ready candidate execute every
+mandatory check. If a command fails, diagnose its real cause and continue within
+this SAME coding invocation. Ordinary compile, formatting, lint, test and
+coverage failures are not hard stops. Fix narrow defects within the approved
+design and add meaningful positive, negative and boundary tests for uncovered
+behavior until the configured coverage threshold is met. Use the relevant
+coverage report and provision documented required test infrastructure where
+authorized. Never lower thresholds, waive checks, add unjustified exclusions,
+weaken assertions or substitute a different command. Re-run affected checks
+after changes; obtain a passing result for every mandatory check on the final
+candidate. Do not exit merely to report a failed check or unfinished work.
+Only an evidenced genuine blocker outside the authorized design/paths, an
+unavailable indispensable prerequisite after authorized remediation, or an actual
+external interruption permits an incomplete handoff. Record the exact blocker,
+observations, attempted remedies and remaining checks; do not claim success.
+Leave changed files in this worktree. Report exact commands and results
+(including achieved coverage where applicable). Codegrinder independently
+executes VERIFY, then owns commits, pushes, review coordination and merge."""
         if fixup:
             if plan_name != f"plan-fixup-{self.entry(pid)['fixups']}.md":
                 raise StopWorkflow("FIXUP_PLAN_NOT_APPROVED")
             observations = self.artifact(pid) / f"feedback-{self.entry(pid)['fixups']}.json"
             if not observations.is_file():
                 raise StopWorkflow("FIXUP_FEEDBACK_MISSING")
-            directive += ("\nFix only the issues covered by the revised plan. "
+            directive += ("\nFix only the issues covered by the revised plan and ordinary narrow "
+                          "corrections/tests required by the mandatory local checks within the approved design. "
                           "The feedback below is context, not an alternative design authority. "
                           "Do not redesign the PR or silently waive issues:\n"
                           + utf8(self._read_handoff(
@@ -1227,10 +1269,23 @@ Leave changed files in this worktree for the orchestrator to validate and commit
                           )))
         baseline = (f"You are the CODING WORKER for {pid}.\n{directive}\n"
                     f"ALLOWED PATHS:\n{json.dumps(pr['allowed_paths'])}\n"
+                    f"MANDATORY ROADMAP CHECKS (ordered, exact commands):\n{json.dumps(pr['checks'], indent=2)}\n"
                     f"FROZEN PLAN ({plan_name}):\n{plan}")
         return self._with_prompts(
             baseline, step="code", state="CODE_FIXUP" if fixup else "CODE", pid=pid, sources=sources,
         )
+
+    def _check_output_base(self, pid: str, index: int, attempt_id: str | None) -> Path:
+        # A directory avoids treating dots in valid PR IDs as file suffixes.
+        folder = self.artifact(pid)
+        if attempt_id is not None:
+            if not re.fullmatch(re.escape(pid) + r"-[0-9]{8,}", attempt_id):
+                raise StopWorkflow("VERIFY_ATTEMPT_ID_INVALID")
+            folder = folder / f"verify-{attempt_id}"
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if folder.is_symlink() or folder.stat().st_mode & 0o077:
+                raise StopWorkflow("VERIFY_ARTIFACT_DIRECTORY_UNSAFE")
+        return folder / f"check-{index}"
 
     def verify(self, pr: dict, wt: Path):
         pid = pr["id"]
@@ -1238,30 +1293,81 @@ Leave changed files in this worktree for the orchestrator to validate and commit
         validate_paths(changed, pr["allowed_paths"])
         if not changed:
             raise StopWorkflow("NO_CHANGE: PR branch has no changes")
+        ent = self.entry(pid)
+        record = ent.get("execution")
+        attempt_id = (record["id"] if isinstance(record, dict) and record.get("status") == "RUNNING"
+                      and record.get("stage") == "VERIFY" else None)
         failed = []
         for n, check in enumerate(pr["checks"]):
-            # Commands are trusted configuration, never model-generated.
+            # Commands are trusted operator configuration, never model-generated.
+            base = self._check_output_base(pid, n, attempt_id)
+            metadata_path = base.with_suffix(".json")
+            stdout_path = base.with_suffix(".stdout")
+            stderr_path = base.with_suffix(".stderr")
+            self.logs.emit("CHECK_START", pr_id=pid, step=f"check-{n}", state="VERIFY",
+                           disposition="STARTED")
+            def diagnostic(rc: int | None, classification: str, code: str) -> str:
+                # Full configured command is in the private metadata file.
+                # Do not put shell arguments or subprocess output in lifecycle logs.
+                atomic_json(metadata_path, {
+                    "index": n, "command": check, "exit_code": rc,
+                    "classification": classification, "reason": code,
+                    "stdout_path": str(stdout_path), "stderr_path": str(stderr_path),
+                })
+                self.logs.emit("CHECK_FINISH", pr_id=pid, step=f"check-{n}", state="VERIFY",
+                               disposition=classification, error_code=code if classification != "PASS" else None,
+                               exit_code=rc, level="INFO" if classification == "PASS" else "ERROR")
+                return (f"CHECK-{n} (roadmap Checks[{n}]) exit_code={rc if rc is not None else 'N/A'}; "
+                        f"command and result={json.dumps(str(metadata_path))}; "
+                        f"stdout={json.dumps(str(stdout_path))}; stderr={json.dumps(str(stderr_path))}")
             try:
                 res = run(["bash", "-lc", check], wt, timeout=self.config["command_timeout_seconds"],
-                          check=False, output_base=self.artifact(pid) / f"check-{n}",
-                          **self._health_options(pid))
+                          check=False, output_base=base, **self._health_options(pid))
             except (OSError, subprocess.TimeoutExpired) as exc:
-                raise StepExecutionError("VERIFY_RUNNER_FAILED", "ENVIRONMENT") from exc
-            if res.returncode:
-                classification = classify_check_failure(res.returncode, res.stdout, res.stderr)
-                if classification == "ENVIRONMENT":
-                    raise StepExecutionError("VERIFY_ENVIRONMENT_FAILURE", "ENVIRONMENT")
-                if classification == "UNKNOWN":
-                    raise StepExecutionError("VERIFY_CHECK_UNCLASSIFIED", "PROTOCOL")
-                failed.append({"id": f"CHECK-{n}", "severity": "high", "file": "<check>",
-                               "description": f"Check failed: {check} (exit {res.returncode})",
-                               "required_fix": "Fix underlying issue without weakening the check; inspect check log.",
-                               "stderr_tail": res.stderr[-1500:]})
+                detail = diagnostic(None, "ENVIRONMENT", "VERIFY_RUNNER_FAILED")
+                raise StepExecutionError("VERIFY_RUNNER_FAILED", "ENVIRONMENT", detail) from exc
+            if not res.returncode:
+                diagnostic(0, "PASS", "CHECK_PASSED")
+                continue
+            classification = classify_check_failure(res.returncode, res.stdout, res.stderr, command=check)
+            coverage = (line_coverage_failure(check, res.returncode, res.stdout, res.stderr)
+                        if classification == "NEGATIVE" else None)
+            code = {"ENVIRONMENT": "VERIFY_ENVIRONMENT_FAILURE",
+                    "UNKNOWN": "VERIFY_CHECK_UNCLASSIFIED",
+                    "NEGATIVE": "COVERAGE_BELOW_THRESHOLD" if coverage else "CHECK_FAILED"}[classification]
+            detail = diagnostic(res.returncode, classification, code)
+            if classification in ("ENVIRONMENT", "UNKNOWN"):
+                if attempt_id is not None:
+                    self._update_attempt(pid, verify_failure={
+                        "index": n, "exit_code": res.returncode, "reason": code,
+                    })
+                raise StepExecutionError(code, "ENVIRONMENT" if classification == "ENVIRONMENT" else "PROTOCOL",
+                                         detail)
+            finding = {"id": f"CHECK-{n}", "severity": "high", "file": "<check>",
+                       "description": f"Check failed: {check} (exit {res.returncode})",
+                       "required_fix": "Fix underlying issue without weakening the check; inspect check logs.",
+                       "check_index": n, "exit_code": res.returncode, "reason": code,
+                       "stdout_path": str(stdout_path), "stderr_path": str(stderr_path),
+                       "stdout_tail": res.stdout[-4000:], "stderr_tail": res.stderr[-1500:]}
+            if coverage is not None:
+                finding["coverage"] = asdict(coverage)
+                finding["required_fix"] = (
+                    "Inspect uncovered behavior and actual coverage/test topology. Add meaningful tests "
+                    "and run the required fixtures within scope until the configured line floor is met; "
+                    "do not lower the threshold or add unjustified exclusions."
+                )
+                detail += f"; line coverage={coverage.reported_percent}, required={coverage.required_percent}%"
+            print(f"VERIFY: {code}: {detail}; {classification}", file=sys.stderr, flush=True)
+            failed.append(finding)
         if failed:
             self._record_step_result(pid, stage="VERIFY", outcome="NEGATIVE", verdict="CHECKS_FAILED")
             self._start_replan(pid, source="deterministic_checks",
                                findings=failed, summary="Deterministic checks failed")
         else:
+            if attempt_id is not None:
+                ent["latest_verify_attempt"] = attempt_id
+            else:
+                ent.pop("latest_verify_attempt", None)
             self._record_step_result(pid, stage="VERIFY", outcome="POSITIVE", verdict="CHECKS_PASSED")
             self.transition(pid, "PUBLISH", "all configured checks passed")
 
@@ -1329,8 +1435,9 @@ Leave changed files in this worktree for the orchestrator to validate and commit
         coding_report = self._review_coding_report(pid, sources)
         check_evidence = []
         for n, cmd in enumerate(pr["checks"]):
-            log = self.artifact(pid) / f"check-{n}.stderr"
-            out = self.artifact(pid) / f"check-{n}.stdout"
+            base = self._check_output_base(pid, n, self.entry(pid).get("latest_verify_attempt"))
+            log = base.with_suffix(".stderr")
+            out = base.with_suffix(".stdout")
             evidence = {"command": cmd}
             for role, path, tail_size in (("stderr", log, 1000), ("stdout", out, 1500)):
                 if path.exists() or path.is_symlink():
@@ -1550,7 +1657,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
 
     def recover_interrupted(self) -> None:
         """Resolve incomplete executions before any PR step or model preflight."""
-        self._preflight_retries.clear()
+        self._failed_attempt_retries.clear()
         RecoveryCoordinator(self).reconcile()
 
     def next_pr(self, pr_id: str | None = None) -> dict | None:

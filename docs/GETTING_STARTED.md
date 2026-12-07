@@ -160,8 +160,7 @@ EOF
 
 **Before execution**, replace `REPLACE_WITH_REAL_GITHUB_CHECK_NAME`
 with the exact name of a **real, required CI check** that reports on PRs
-in your target repository. The `Checks` shell command validates the local
-changes; `required-checks` is a **GitHub check name**, not a shell command.
+in your target repository. The `Checks` shell command is mandatory for both the coding agent's completion and the independent orchestrator `VERIFY` stage. The agent fixes ordinary failures and insufficient coverage inside the same invocation before handing off. `required-checks` is a **GitHub check name**, not a shell command.
 The example does not create a GitHub Actions workflow. If the repository
 doesn't have the required CI, configure one first or choose another repository
 for the pilot. Do **not** put a fabricated name or weaken an existing gate
@@ -363,7 +362,7 @@ same command:
 grind run
 ```
 
-Codegrinder performs the same planning, coding, verification,
+Codegrinder performs the same planning, coding, independent verification,
 publication and independent review, but **does not request a
 merge**. It enters `WAIT_MERGE` and waits for the operator to
 merge the PR on GitHub.

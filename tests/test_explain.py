@@ -84,6 +84,21 @@ class TestExplain(unittest.TestCase):
         self.assertIn("PREFLIGHT_RETRY_PENDING", self.run_explain("-c", "roadmap"))
         self.assertEqual(before, (self.state / "state.json").read_bytes())
 
+    def test_explain_indicates_failed_verify_retry_candidate_and_exact_check(self):
+        self.saved({"PR-001": {
+            "stage": "STOPPED", "stopped_reason": "StepExecutionError: VERIFY_CHECK_UNCLASSIFIED",
+            "execution": {"id": "PR-001-00000004", "stage": "VERIFY", "status": "FAILED",
+                          "reason_code": "VERIFY_CHECK_UNCLASSIFIED", "launch_state": "NOT_STARTED",
+                          "verify_failure": {"index": 4, "exit_code": 1, "reason": "VERIFY_CHECK_UNCLASSIFIED"}},
+        }})
+        before = (self.state / "state.json").read_bytes()
+        output = self.run_explain("-c", "state", "-d")
+        self.assertIn("Stopped reason: VERIFY_CHECK_UNCLASSIFIED", output)
+        self.assertIn("Failed verification: CHECK-4 exit_code=1", output)
+        self.assertIn("Can resume: PENDING (run must verify completed-check recovery evidence)", output)
+        self.assertIn("VERIFY_RETRY_PENDING", self.run_explain("-c", "roadmap"))
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+
     def test_explain_displays_prompt_search_roots_and_lookup_mode(self):
         from codegrinder.prompt_templates import PROMPT_ROOT
         output = self.run_explain("-c", "prompts")

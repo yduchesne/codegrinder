@@ -48,7 +48,7 @@ def safe_text(value: object, *, limit: int = 512) -> str:
 
 def _error_code(value: object) -> str:
     if isinstance(value, str):
-        match = re.match(r"[A-Z][A-Z0-9_]{1,79}(?=:|\s|$)", value.removeprefix("StopWorkflow: "))
+        match = re.match(r"[A-Z][A-Z0-9_]{1,79}(?=:|\s|$)", value.removeprefix("StopWorkflow: ").removeprefix("StepExecutionError: "))
         if match:
             return match[0]
     return "N/A" if value is None else "REDACTED (unstructured reason)"

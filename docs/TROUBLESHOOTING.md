@@ -156,10 +156,19 @@ the two; exit code alone is not the step-outcome taxonomy.
 
 ## Verification and GitHub PR issues
 
+### Resume after a completed verification-command failure
+
+Run `grind explain -c state -d` and check for a `VERIFY_RETRY_PENDING` candidate in the roadmap diagnostics. After correcting the environment or upgrading Codegrinder's classifier, execute ordinary `grind run` from the same checkout with the same pinned inputs. The locked recovery checks the old failed attempt, completed coding journal/report, plan and worktree fingerprint, plus admission history. Legacy `STOPPED` checkpoints with `VERIFY_CHECK_UNCLASSIFIED` are eligible. A completed-command `VERIFY_ENVIRONMENT_FAILURE` is eligible only with a recorded ordinary nonzero exit status, not signal/timeout termination. Legacy environment failures without a saved exit code and runner/timeout failures require separate reconciliation. The old failed verdict is never reclassified from saved logs alone. The orchestrator executes the checks again on the existing candidate; a newly recognized coverage failure triggers REPLAN with concrete feedback, and the corrective agent must pass all mandatory local checks in the same invocation. No prior code or planning is discarded. A persistent ambiguous failure stops again rather than looping automatically. Holds and inconsistent evidence still block recovery.
+
+Each new verification attempt retains `check-N.json` (exact command, exit code, classification and output paths), `check-N.stdout` and `check-N.stderr` in its own `artifacts/<PR-ID>/verify-<attempt-id>/` directory. For a runner failure, an exit status or output file may not exist. The diagnostic names the check and the relevant paths; keep credentials out of roadmap commands and redact sensitive output before sharing. Older `check-N.*` files are preserved. `grind explain` does not run checks or certify recovery readiness.
+
+Keep the original frozen authoring guide bytes when upgrading mid-workflow. Existing explicit and seeded guides are unchanged by a tool reinstall. If an active workflow resolved the package guide directly and the update changed it, restore the exact prior guide through the existing lookup order (without changing pinned configuration) or reconcile deliberately. Never edit state.json or use force merely to work around a retry.
+
 | Error | Meaning and response |
 | --- | --- |
 | `VERIFY_ENVIRONMENT_FAILURE` | Check command failed with an environmental signature, e.g. `command not found`, disk exhaustion or signal termination. Repair host/dependencies; **do not** ask the coding agent to fix an unrelated environment |
-| `VERIFY_CHECK_UNCLASSIFIED` | Check returned nonzero without recognizable diagnostic evidence. Review the check logs and improve its reporting before continuing |
+| `VERIFY_CHECK_UNCLASSIFIED` | Check returned nonzero without recognizable diagnostic evidence. Inspect the reported check index, actual exit code, private command record and output; after correcting the cause or upgrading the classifier, retry the unchanged candidate with ordinary `grind run` |
+| `COVERAGE_BELOW_THRESHOLD` | Recognized cargo-llvm-cov line floor rejection; the report proves insufficient line coverage | Negative `CHECKS_FAILED` → REPLAN; the revised coding invocation must add meaningful tests and meet the configured floor before handing off |
 | `MAX_ATTEMPTS_REACHED` | An agent step's per-PR `max_attempts` budget is exhausted. The PR enters terminal `BLOCKED`; review the recorded counts and findings, rather than modifying limits or state during a run |
 | `NO_REQUIRED_CI_CONFIGURED` | Roadmap lacks a usable CI gate. Set the names of real required GitHub checks; don't use a fabricated placeholder |
 | `REQUIRED_CI_FAILED` | At least one required GitHub check reports fail/cancel. Inspect its GitHub job logs; distinguish actual test rejection from CI infrastructure failure |
