@@ -34,6 +34,7 @@ jobs:
           uv run --no-sync grind --help
           uv run --no-sync grind init --help
           uv run --no-sync grind run --help
+          uv run --no-sync grind resume --help
       - name: Run all pre-commit hooks (Ruff, mypy, Bandit, Semgrep, SBOM, Gitleaks)
         run: uv run --no-sync pre-commit run --all-files
       - name: Full Git-history secrets scan
@@ -64,6 +65,7 @@ jobs:
             uv tool install --python 3.14 --no-sources "$distribution"
             "${UV_TOOL_BIN_DIR}/grind" --help >/dev/null
             "${UV_TOOL_BIN_DIR}/grind" run --help >/dev/null
+            "${UV_TOOL_BIN_DIR}/grind" resume --help >/dev/null
             "${UV_TOOL_BIN_DIR}/grind" explain --help >/dev/null
             "${UV_TOOL_BIN_DIR}/grind" init --help >/dev/null
             init_dir="${RUNNER_TEMP}/codegrinder-init-${format}"

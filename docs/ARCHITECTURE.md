@@ -834,3 +834,35 @@ deleted. Treat the runner and its state directory as trusted; hashes
 are integrity evidence, not protection from an adversary able to
 rewrite both the state and the files. Direct library calls without an
 orchestrator attempt journal remain compatible with string tasks.
+
+## Operator-authorized planning continuation
+
+A completed PLAN or REPLAN with functional outcome BLOCKED and a
+PLANNING_BLOCKED stop is eligible for explicit operator continuation,
+not automatic retry. Under the normal workflow lock, the controller
+checks selected PR/holds/dependencies, other PR conflicts, matching
+terminal attempt and audit, StepResult history, agent admission counts,
+remaining budgets, exited process identity, pinned prior prompt, exact
+worktree/branch/baseline/scope and same-repository open PR/head/base (or
+confirmed absence for unpublished work). No new branch or correction
+cycle is allocated. Legacy/missing/mismatched evidence is a blocker.
+
+The controller writes the UTF-8 supplemental prompt once under the PR's
+private artifact directory, then atomically records its attempt-bound
+digest and STOPPED-to-original-stage transition in state.json. An orphan
+write can only be adopted with identical bytes; already admitted input
+cannot be replaced. The old journal remains immutable. Before replacing
+a completed blocked attempt at the same stage the controller rechecks
+the admission and live identities. A repeated identical explicit resume
+before the next attempt is admitted is idempotent. After admission,
+ordinary interrupted-execution recovery applies. New planning
+invocations consume their normal slots; subsequent corrections retain
+prior prompts as ordered, pinned supplemental context. Review receives
+the same context without waiving its independence. Coding authority is
+still the validated plan. Resumed planning uses attempt-specific raw
+response directories so prior blocked responses are not overwritten.
+
+The prompt snapshot is included in normal prompt-input provenance.
+It is neither part of the roadmap definition nor a configuration
+override. No force supersession, direct DONE transition, plan replacement,
+or gate bypass follows from operator continuation.

@@ -182,6 +182,93 @@ two separate validation gates. Refer to the
 [GitHub CLI PR checks reference](https://cli.github.com/manual/gh_pr_checks)
 and the target repository's CI workflow.
 
+
+## Workarounds: continue after a planning blocker
+
+### The planner stopped and asked you for a decision
+
+A planner can deliberately stop when it cannot safely choose an
+implementation. For example, it may discover that an external service
+does not enforce a required permission. In the console you will see
+`PLANNING_BLOCKED` and the selected PR in `STOPPED`. This is different
+from a crash: the planning agent returned a valid blocked result.
+
+1. From the project's normal Git checkout, inspect the saved state with
+   `grind explain -c state -d`. Identify the exact stopped PR ID and
+   reason. Inspect any existing GitHub PR and resolve the technical
+   question. Do not edit the worktree, roadmap, state.json or previous
+   plan to make the stop disappear.
+2. Write the missing instructions in plain language. Explain the
+   approved approach and constraints, including any tests that must
+   still pass. The prompt is input to the planning agent, not an
+   instruction to bypass the safety gate.
+3. Continue the same PR with one of these commands (replace `PR-002`
+   with your actual roadmap identifier):
+
+   ```bash
+   grind resume --pr PR-002 --prompt "Use the supported conditional policy; retain all negative tests."
+   ```
+
+   For a longer explanation, create a UTF-8 text or Markdown file:
+
+   ```bash
+   grind resume --pr PR-002 --prompt-file ./correction.md
+   ```
+
+   To request automatic merging after review and CI:
+
+   ```bash
+   grind resume --pr PR-002 --prompt-file ./correction.md --merge-mode auto
+   ```
+
+Codegrinder verifies the previous planner finished, its process exited,
+the saved attempt and worktree still agree, and any already published
+PR is open and unchanged. It verifies dependencies and remaining
+attempt budgets. It then stores a private copy of the prompt and
+returns to the original PLAN or REPLAN stage. A new planning attempt
+uses the original requirements, earlier findings and the supplied
+instructions. A successful plan proceeds through the normal coding,
+verification, independent review and merge stages on the same PR.
+Nothing is merged merely because you supplied a prompt.
+
+The original stop and attempt history are preserved. Supplemental
+prompts remain context for subsequent planning and review in that PR
+Cycle. The coding agent receives the validated plan, not an independent
+instruction to override it. Each fresh planner call consumes an ordinary
+planning attempt. If a new blocker remains, supply another prompt only
+after resolving it, provided there is remaining budget.
+
+### Which command should I use?
+
+| Situation | Command |
+| --- | --- |
+| Process interrupted, authentication fixed, or ordinary recovery needed | `grind run` |
+| Completed PLAN or REPLAN deliberately returned PLANNING_BLOCKED, and you now have the missing instructions | `grind resume --pr ID --prompt-file correction.md` |
+| Unpublished stopped work must be abandoned and planned afresh in a separate branch | `grind run --pr ID --force`, subject to its safety checks |
+| Published PR/worktree changed outside Codegrinder, another worker is active, or budget is exhausted | Stop and reconcile; neither resume nor force bypasses these safeguards |
+
+The resume command requires exactly one of `--prompt` and `--prompt-file`.
+It handles the selected PR only. Use the normal `grind run` after that
+PR merges to continue the roadmap. It supports the usual `--conf`,
+`--roadmap/-r`, `--guide/-g`, and `--merge-mode` overrides, but the
+original pinned execution inputs must remain compatible. Relative file
+paths are resolved from your current working directory.
+
+If interrupted after the resume input has been durably accepted, ordinary
+`grind run` can recover the admitted planning stage. Before a new
+attempt starts, repeating the same resume command with identical bytes
+is safe; different bytes cannot replace an already admitted prompt.
+If a new attempt has started, use ordinary recovery rather than
+resubmitting a prompt. If the operator prompt conflicts with the
+original scope, Codegrinder must still stop.
+
+Use a file for longer or potentially sensitive instructions (inline
+arguments may appear in shell history and process listings). Do not
+put credentials in either form: prompts are retained as private local
+artifacts and sent to the configured planning/review agents. Empty,
+non-UTF-8, nonregular, symlinked or larger-than-256-KiB prompt files
+are refused. Logs and explain show metadata, not the supplemental text.
+
 ## Explicit PR selection and forced restart
 
 `grind run --pr BM-15` selects only BM-15 from the roadmap.
