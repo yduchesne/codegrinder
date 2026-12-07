@@ -10,7 +10,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, TypeGuard
 from urllib.parse import urlsplit
 
 from .prompt_artifacts import read_snapshot
@@ -30,7 +30,7 @@ class PublicationError(RuntimeError):
     """Only controlled reason codes and sanitized identity observations."""
 
 
-def sha_valid(value: object) -> bool:
+def sha_valid(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and _SHA.fullmatch(value) is not None
 
 
