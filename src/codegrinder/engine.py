@@ -33,6 +33,7 @@ from .interfaces import (
     PlanningStep,
     CodingStep,
     ReviewStep,
+    BlockerStep,
     StructuredTask,
     CodingTask,
     CodingResult,
@@ -52,6 +53,7 @@ from .selection_override import (
 from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
 from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, validate_resume
+from . import blocker_handler
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
 from .prompt_artifacts import (
@@ -73,7 +75,7 @@ from .attempt_routing import AttemptRoutingError, make_adapter, select as select
 ROOT = Path(__file__).resolve().parent
 STAGES = {
     "PLAN", "CODE", "VERIFY", "PUBLISH", "REVIEW",
-    "REPLAN", "CODE_FIXUP", "FIXUP", "WAIT_MERGE", "DONE", "STOPPED", "BLOCKED",
+    "REPLAN", "CODE_FIXUP", "FIXUP", "WAIT_MERGE", "DONE", "STOPPED", "BLOCKED", "BLOCKER",
 }
 
 class StopWorkflow(Exception):
@@ -82,6 +84,10 @@ class StopWorkflow(Exception):
 
 class OutcomeBlocked(StopWorkflow):
     """A valid negative or blocking verdict ended execution by policy."""
+
+
+class PlanningBlocked(OutcomeBlocked):
+    """A completed planner returned a functional BLOCKED verdict."""
 
 
 class AttemptBudgetBlocked(OutcomeBlocked):
@@ -232,7 +238,7 @@ def validate_plan(data):
     if not isinstance(data, dict) or data.get("status") not in ("READY", "BLOCKED"):
         raise StopWorkflow("PLAN_SCHEMA_INVALID: bad status")
     if data["status"] == "BLOCKED":
-        raise OutcomeBlocked("PLANNING_BLOCKED: " + str(data.get("blocker", "unspecified")))
+        raise PlanningBlocked("PLANNING_BLOCKED: " + str(data.get("blocker", "unspecified")))
     markdown = data.get("plan_markdown", "")
     if not isinstance(markdown, str) or len(markdown) < 300:
         raise StopWorkflow("PLAN_SCHEMA_INVALID: insufficient detailed plan")
@@ -293,6 +299,7 @@ class DefaultOrchestrator:
                  *, planner: PlanningStep | None = None,
                  coder: CodingStep | None = None,
                  reviewer: ReviewStep | None = None,
+                 blocker: BlockerStep | None = None,
                  selector: PRSelector | None = None,
                  authentication: AuthenticationMonitor | None = None):
         repo, roadmap, state_dir, guide = (
@@ -302,16 +309,21 @@ class DefaultOrchestrator:
         self.authentication = authentication
         self._failed_attempt_retries: dict[str, str] = {}
         self.attempt_limits = dict(context.attempt_limits or DEFAULT_MAX_ATTEMPTS)
-        if set(self.attempt_limits) != {"plan", "code", "review"} or any(
+        self.blocker = blocker
+        if blocker is not None:
+            self.attempt_limits.setdefault("blocker", self.attempt_limits.get("plan", 3))
+        expected_steps = {"plan", "code", "review"} | ({"blocker"} if blocker is not None else set())
+        if set(self.attempt_limits) != expected_steps or any(
             type(v) is not int or not 1 <= v <= 100 for v in self.attempt_limits.values()
         ):
-            raise StopWorkflow("ATTEMPT_LIMITS_INVALID: expected plan/code/review limits in range 1..100")
+            raise StopWorkflow("ATTEMPT_LIMITS_INVALID: expected configured step limits in range 1..100")
         self.planner, self.coder, self.reviewer = planner, coder, reviewer
         self.attempt_routes = context.attempt_routes
+        if self.attempt_routes and blocker is not None and "blocker" not in self.attempt_routes:
+            self.attempt_routes = {**self.attempt_routes, "blocker": self.attempt_routes["plan"]}
         self.routing_active = bool(
             self.attempt_routes and any(
-                self.attempt_routes[step]["overrides"]
-                for step in ("plan", "code", "review")
+                self.attempt_routes[step]["overrides"] for step in expected_steps
             )
         )
         self.selector = selector if selector is not None else SequentialPRSelector()
@@ -321,6 +333,8 @@ class DefaultOrchestrator:
             "code": coder.identity() if coder else None,
             "review": reviewer.identity() if reviewer else None,
         }
+        if blocker is not None:
+            self.agents["blocker"] = blocker.identity()
         self.repo, self.roadmap, self.state_dir = repo.resolve(), roadmap.resolve(), state_dir.resolve()
         self.prompt_directory = (context.prompt_directory if context.prompt_directory is not None
                                  else Path.cwd() / DEFAULT_PROMPT_DIRECTORY).absolute()
@@ -381,6 +395,7 @@ class DefaultOrchestrator:
                 )
             if config_status in {"DEFINITION_CHANGED", "INVALID"}:
                 raise StopWorkflow("CONFIG_CHANGED: stop and reconcile the TOML before continuing")
+            blocker_handler.migrate_inherited_configuration(self)
             if self.state.get("agents") != self.agents:
                 raise StopWorkflow("AGENT_CONFIG_CHANGED: reconcile agent settings before resuming")
             if self.state.get("attempt_limits") != self.attempt_limits:
@@ -448,7 +463,7 @@ class DefaultOrchestrator:
         if pid not in self.state["prs"]:
             self.state["prs"][pid] = {
                 "stage": "PLAN", "fixups": 0, "history": [],
-                "step_attempt_counts": {"plan": 0, "code": 0, "review": 0},
+                "step_attempt_counts": {step: 0 for step in self.attempt_limits},
                 "step_attempt_admissions": [],
             }
             self.save()
@@ -476,7 +491,7 @@ class DefaultOrchestrator:
         The result is used for a new invocation only. Recovery always reads
         the prior attempt's journaled selected_adapter and never re-routes it.
         """
-        current = {"plan": self.planner, "code": self.coder, "review": self.reviewer}[step]
+        current = {"plan": self.planner, "code": self.coder, "review": self.reviewer, "blocker": self.blocker}[step]
         if not self.routing_active or self.attempt_routes is None:
             return current, None, None
         counts = self.entry(pid).get("step_attempt_counts", {})
@@ -533,7 +548,7 @@ class DefaultOrchestrator:
         if self.authentication is None:
             return
         step = {"PLAN": "plan", "REPLAN": "plan", "CODE": "code",
-                "CODE_FIXUP": "code", "REVIEW": "review"}.get(stage)
+                "CODE_FIXUP": "code", "REVIEW": "review", "BLOCKER": "blocker"}.get(stage)
         adapter = self._selected_adapter(pid, step)[0] if step else None
         self._check_authentication(
             self._auth_targets(adapter), refresh=True, pid=pid,
@@ -652,7 +667,7 @@ class DefaultOrchestrator:
         attempt_id = execution["id"] if running else None
         result = StepResult(
             stage=stage, step={"PLAN": "plan", "REPLAN": "plan",
-                              "CODE": "code", "CODE_FIXUP": "code",
+                              "CODE": "code", "CODE_FIXUP": "code", "BLOCKER": "blocker",
                               "REVIEW": "review", "VERIFY": "verify",
                               "PUBLISH": "publish", "WAIT_MERGE": "wait_merge"}.get(stage, stage.lower()),
             attempt_id=attempt_id,
@@ -823,6 +838,10 @@ class DefaultOrchestrator:
             "recovery": None,
         }
         ent["attempt_counter"] = counter
+        if stage in ("PLAN", "REPLAN"):
+            # The admitted continuation and its findings remain in history.
+            # Clear only the active source context atomically with the new attempt.
+            ent.pop("active_blocker", None)
         ent["execution"] = record
         self._save_attempt(pid)
         self.logs.emit("ATTEMPT_START", pr_id=pid, step=stage, state=stage,
@@ -891,14 +910,16 @@ class DefaultOrchestrator:
         state = self.entry(pid)["stage"]
         step = (
             "plan" if kind == "plan" or kind.startswith("replan-")
-            else "review" if kind.startswith("review-") else None
+            else "review" if kind.startswith("review-")
+            else "blocker" if kind == "blocker" else None
         )
         if step in ("plan", "review"):
             sources = list(sources or [])
             prompt = append_resume_prompts(self, pid, prompt, sources)
+            prompt = blocker_handler.append_findings(self, pid, prompt, sources)
         selected = None
         matched = None
-        if step is not None and self.routing_active:
+        if step is not None and (self.routing_active or step == "blocker"):
             adapter, selected, matched = self._selected_adapter(pid, step)
             self._preflight_selected(step, adapter)
         item = self._persist_step_prompt(pid, kind, adapter, selected, prompt, sources, schema)
@@ -922,7 +943,10 @@ class DefaultOrchestrator:
             artifacts = self.artifact(pid)
             # Resumed planning can invoke the same phase again. Preserve the
             # old raw response/stdout/stderr instead of overwriting by phase.
-            if step == "plan" and self.entry(pid).get("resume_prompts") and attempt_id:
+            if step == "blocker" and attempt_id:
+                artifacts = artifacts / "blockers" / attempt_id
+            elif step == "plan" and (self.entry(pid).get("resume_prompts") or
+                                     self.entry(pid).get("blocker_results")) and attempt_id:
                 artifacts = artifacts / "resumed-planning" / attempt_id
             result = adapter.execute(StructuredTask(
                 worktree=wt, pr_id=pid, phase=kind, prompt=prompt, schema=schema,
@@ -1086,8 +1110,8 @@ Base branch: {self.config['base_branch']}."""
                                 ROOT / "schemas" / "plan.schema.json", sources=sources)
         try:
             markdown = validate_plan(data)
-        except OutcomeBlocked:
-            self._record_step_result(pid, stage="PLAN", outcome="BLOCKED", verdict="BLOCKED")
+        except PlanningBlocked as exc:
+            blocker_handler.record_planning_block(self, pid, "PLAN", str(exc))
             raise
         self._persist_handoff(pid, "plan.md", (markdown + "\n").encode("utf-8"))
         self.entry(pid)["active_plan"] = "plan.md"
@@ -1264,8 +1288,8 @@ AUTHORITATIVE DETAILED PLAN AUTHORING GUIDE:
         )
         try:
             markdown = validate_plan(result)
-        except OutcomeBlocked:
-            self._record_step_result(pid, stage="REPLAN", outcome="BLOCKED", verdict="BLOCKED")
+        except PlanningBlocked as exc:
+            blocker_handler.record_planning_block(self, pid, "REPLAN", str(exc))
             raise
         self._persist_handoff(pid, next_name, (markdown + "\n").encode("utf-8"))
         ent["active_plan"] = next_name
@@ -1691,6 +1715,8 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         pid = pr["id"]
         if stage == "PLAN":
             self.plan(pr, wt)
+        elif stage == "BLOCKER":
+            blocker_handler.execute(self, pr, wt)
         elif stage == "CODE":
             sources: list[dict] = []
             prompt = self.coding_prompt(pr, False, sources=sources)
@@ -1733,7 +1759,13 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         stage = self.entry(pid)["stage"]
         if stage in ("DONE", "STOPPED", "BLOCKED"):
             return False
-        check_pending_resume(self, pid)
+        if stage == "BLOCKER" and blocker_handler.prepare_step(self, pid):
+            return True  # terminal handler decision was finalized without a new invocation
+        if stage in ("PLAN", "REPLAN"):
+            if blocker_handler.recover_planning_block(self, pid):
+                return True
+            check_pending_resume(self, pid)
+            blocker_handler.check_pending_planning(self, pid)
         self._stage_authentication(pid, stage)
         self._begin_attempt(pid, stage)
         try:
@@ -1742,7 +1774,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             moved = self._advance_stage(pr, wt, branch, stage)
             if self.entry(pid)["execution"].get("step_result") is None:
                 verdict = {
-                    "PLAN": "READY", "REPLAN": "READY",
+                    "PLAN": "READY", "REPLAN": "READY", "BLOCKER": "OPERATOR_REQUIRED",
                     "CODE": "COMPLETED", "CODE_FIXUP": "COMPLETED",
                     "VERIFY": "CHECKS_PASSED", "REVIEW": "PASS",
                     "PUBLISH": "PUBLISHED",
@@ -2089,6 +2121,11 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                 moved = self.advance(pr)
             except AuthenticationFailure as exc:
                 return self._suspend_authentication(exc, pid)
+            except PlanningBlocked as e:
+                if blocker_handler.schedule(self, pid, str(e)):
+                    continue
+                self.stop(pid, str(e), blocked=True)
+                return 2
             except OutcomeBlocked as e:
                 self.stop(pid, str(e), blocked=True)
                 return 2
@@ -2121,9 +2158,10 @@ class Controller(DefaultOrchestrator):
                  *, planner: PlanningStep | None = None,
                  coder: CodingStep | None = None,
                  reviewer: ReviewStep | None = None,
+                 blocker: BlockerStep | None = None,
                  configuration_sha256: str | None = None,
                  selector: PRSelector | None = None):
         super().__init__(
             WorkflowContext(repo, roadmap, state_dir, guide, configuration_sha256),
-            planner=planner, coder=coder, reviewer=reviewer, selector=selector,
+            planner=planner, coder=coder, reviewer=reviewer, blocker=blocker, selector=selector,
         )

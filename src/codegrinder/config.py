@@ -6,6 +6,7 @@ Configuration is loaded from ./grind.toml by default, or from an explicit
 from __future__ import annotations
 
 import hashlib
+from copy import deepcopy
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 from .attempt_routing import (
     AttemptRoutingError, make_adapter, parse_step,
 )
-from .interfaces import PlanningStep, CodingStep, ReviewStep
+from .interfaces import PlanningStep, CodingStep, ReviewStep, BlockerStep
 from .merge_policy import MERGE_MODES
 from .config_identity import definition_sha256, legacy_prefix_hashes
 from .run_logging import LoggingSettings
@@ -44,6 +45,8 @@ class GrindConfig:
     roadmap_path: Path | None
     guide_path: Path | None
     logging: LoggingSettings
+    blocker: dict[str, str] = field(default_factory=lambda: dict(DEFAULTS["plan"]))
+    blocker_inherited: bool = True
     attempt_limits: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_MAX_ATTEMPTS))
     attempt_routes: dict[str, dict] = field(default_factory=dict)
     authentication: AuthenticationSettings = field(default_factory=AuthenticationSettings)
@@ -66,6 +69,11 @@ class GrindConfig:
             make_adapter("code", identities[1]),
             make_adapter("review", identities[2]),
         )
+
+
+    def blocker_adapter(self) -> BlockerStep:
+        """Construct a read-only blocker handler independently of the planner."""
+        return make_adapter("blocker", self.blocker)
 
 
 def _nonempty_str(value: object, path: str) -> str:
@@ -176,8 +184,9 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
     steps = data.get("steps", {})
     if not isinstance(steps, dict):
         raise ConfigurationError("CONFIG_INVALID: steps must be a TOML table")
-    if set(steps) - set(DEFAULTS):
-        raise ConfigurationError(f"CONFIG_INVALID: unknown phases: {sorted(set(steps) - set(DEFAULTS))}")
+    known_steps = set(DEFAULTS) | {"blocker"}
+    if set(steps) - known_steps:
+        raise ConfigurationError(f"CONFIG_INVALID: unknown phases: {sorted(set(steps) - known_steps)}")
     resolved: dict[str, dict[str, str]] = {}
     attempt_limits: dict[str, int] = {}
     attempt_routes: dict[str, dict] = {}
@@ -205,11 +214,34 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         attempt_limits[phase] = limit
         resolved[phase] = identity
         attempt_routes[phase] = {"default": identity, "overrides": rules}
+    # An omitted blocker table inherits the *effective* planner, including
+    # its independent one-based routing schedule and limit. Explicit tables
+    # inherit scalar planner defaults but define their own override schedule.
+    inherited = "blocker" not in steps
+    if inherited:
+        resolved["blocker"] = dict(resolved["plan"])
+        attempt_limits["blocker"] = attempt_limits["plan"]
+        attempt_routes["blocker"] = deepcopy(attempt_routes["plan"])
+    else:
+        supplied = steps["blocker"]
+        if not isinstance(supplied, dict):
+            raise ConfigurationError("CONFIG_INVALID: steps.blocker must be a TOML table")
+        limit = supplied.get("max_attempts", attempt_limits["plan"])
+        if type(limit) is not int or not 1 <= limit <= MAX_ATTEMPTS_BOUND:
+            raise ConfigurationError("CONFIG_INVALID: steps.blocker.max_attempts must be an integer 1..100")
+        try:
+            identity, rules = parse_step("blocker", {**resolved["plan"], **supplied}, limit)
+        except AttemptRoutingError as exc:
+            raise ConfigurationError(str(exc)) from exc
+        resolved["blocker"] = identity
+        attempt_limits["blocker"] = limit
+        attempt_routes["blocker"] = {"default": identity, "overrides": rules}
     definition = definition_sha256(data)
     return GrindConfig(
         source=source_path,
         sha256=hashlib.sha256(raw).hexdigest() if raw is not None else None,
         plan=resolved["plan"], code=resolved["code"], review=resolved["review"],
+        blocker=resolved["blocker"], blocker_inherited=inherited,
         roadmap_path=roadmap_path, guide_path=guide_path,
         logging=logging_settings, attempt_limits=attempt_limits,
         attempt_routes=attempt_routes, authentication=authentication,

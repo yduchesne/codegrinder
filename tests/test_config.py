@@ -197,7 +197,7 @@ class TestConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             self.assertEqual(
-                {"plan": 3, "code": 3, "review": 3},
+                {"plan": 3, "code": 3, "review": 3, "blocker": 3},
                 load_config(cwd=root).attempt_limits,
             )
             (root / "grind.toml").write_text(
@@ -206,7 +206,7 @@ class TestConfig(unittest.TestCase):
                 "[steps.review]\nmax_attempts=7\n"
             )
             loaded = load_config(cwd=root)
-            self.assertEqual({"plan": 5, "code": 2, "review": 7}, loaded.attempt_limits)
+            self.assertEqual({"plan": 5, "code": 2, "review": 7, "blocker": 5}, loaded.attempt_limits)
             self.assertEqual("gpt-6-sol", loaded.plan["model"])
             self.assertNotIn("max_attempts", loaded.plan)
             self.assertEqual("pi", loaded.code["adapter"])

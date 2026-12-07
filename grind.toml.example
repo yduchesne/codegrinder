@@ -68,6 +68,15 @@ model = "gpt-6-sol"
 reasoning_effort = "high"
 max_attempts = 3
 
+# Optional blocker handler. When omitted, inherits the effective planning
+# adapter, model, reasoning effort, max_attempts and routing overrides.
+# Its attempt counter is independent of the planning counter.
+# [steps.blocker]
+# adapter = "codex"
+# model = "gpt-6-sol"
+# reasoning_effort = "xhigh"
+# max_attempts = 2
+
 # Authentication health checks do not invoke models or expose credentials.
 [authentication]
 check_interval_seconds = 300
