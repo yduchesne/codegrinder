@@ -236,32 +236,26 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual("RECOVERED", resumed.entry(self.pid)["execution"]["status"])
         self.coder.execute.assert_not_called()
 
-    def test_publish_recovery_confirms_existing_github_pr(self):
+    def test_publish_recovery_requires_verified_candidate_not_only_matching_pr(self):
         self.begin("PUBLISH")
         resumed = self.resumed()
-        data = {"number": 45, "url": "https://example.invalid/pull/45",
-                "headRefOid": "published-sha", "baseRefName": "main"}
-        def mock_git(_wd, *args, **_kw):
-            if args[0] == "branch":
-                return "prflow/PR-001"
-            if args[0] == "rev-parse":
-                return "published-sha"
-            return ""
-        with patch.object(engine, "git", side_effect=mock_git), \
-             patch("codegrinder.recovery_runner.worktree_snapshot", return_value=EDITED), \
-             patch.object(engine, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(data), "")):
-            resumed.recover_interrupted()
-        self.assertEqual("REVIEW", resumed.entry(self.pid)["stage"])
-        self.assertEqual("published-sha", resumed.entry(self.pid)["published_head"])
-        self.assertEqual("RECOVERED", resumed.entry(self.pid)["execution"]["status"])
+        with (patch("codegrinder.recovery_runner.worktree_snapshot", return_value=EDITED),
+              patch("codegrinder.publication.prove_publication",
+                    side_effect=engine.publication.PublicationError("PUBLISH_VERIFY_EVIDENCE_MISMATCH"))):
+            with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_PUBLISH_VERIFY_EVIDENCE_MISMATCH"):
+                resumed.recover_interrupted()
+        self.assertEqual("PUBLISH", resumed.entry(self.pid)["stage"])
+        self.assertEqual("MANUAL_REQUIRED", resumed.entry(self.pid)["execution"]["recovery"]["decision"])
 
     def test_publish_unknown_remote_state_fails_closed(self):
         self.begin("PUBLISH")
         resumed = self.resumed()
-        with patch("codegrinder.recovery_runner.worktree_snapshot", return_value=EDITED), \
-             patch.object(engine, "git", return_value="prflow/PR-001"), \
-             patch.object(engine, "run", side_effect=engine.StopWorkflow("CI_UNAVAILABLE")):
-            with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_PUBLISH_UNCONFIRMED"):
+        with (patch("codegrinder.recovery_runner.worktree_snapshot", return_value=EDITED),
+              patch("codegrinder.publication.prove_publication", return_value=("a" * 40, None)),
+              patch.object(engine, "modified_paths", return_value={"src/file.py"}),
+              patch("codegrinder.publication.confirm",
+                    side_effect=engine.publication.PublicationError("PUBLISH_CONFIRMATION_TIMEOUT"))):
+            with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_PUBLISH_CONFIRMATION_TIMEOUT"):
                 resumed.recover_interrupted()
 
     def test_legacy_incomplete_stage_cannot_relaunch_code(self):
@@ -484,16 +478,15 @@ class TestRecovery(unittest.TestCase):
         entry = self.worker.entry(self.pid)
         entry.update({
             "stage": "REVIEW", "pr_number": 42,
-            "published_head": "abc123", "pr_url": "https://example.invalid/42",
+            "published_head": "a" * 40, "pr_url": "https://example.invalid/owner/repo/pull/42",
         })
         self.worker.save()
         resumed = self.resumed()
-        evidence = {"number": 42, "headRefOid": "abc123", "baseRefName": "main"}
-        with patch("codegrinder.recovery_runner.process_status", return_value="EXITED"), \
-             patch.object(engine, "run", return_value=subprocess.CompletedProcess(
-                 [], 0, json.dumps(evidence), ""
-             )):
+        evidence = {"number": 42, "headRefOid": "a" * 40, "baseRefName": "main", "url": entry["pr_url"]}
+        with patch("codegrinder.recovery_runner.RecoveryCoordinator.confirmed_publication",
+                   return_value=(evidence, "a" * 40)) as confirm:
             resumed.recover_interrupted()
+        confirm.assert_called_once()
         self.assertEqual("RECOVERED", resumed.entry(self.pid)["execution"]["status"])
 
     def failed_preflight(self, *, legacy=False, stopped=True):

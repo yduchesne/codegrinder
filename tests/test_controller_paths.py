@@ -156,30 +156,82 @@ class ControllerFixture(unittest.TestCase):
                 self.controller.verify(self.pr, self.wt)
 
     def test_publish_existing_or_new_pr(self):
-        info = {"number": 3, "url": "https://example.invalid/pr/3", "headRefOid": "fakesha", "baseRefName": "main"}
-        git_results = ["", "src/file.py", "", "src/file.py", "", "", "fakesha"]
+        branch = "prflow/PR-001"
+        heads = ["a" * 40, "b" * 40, "c" * 40, "d" * 40]
+        current, remote = heads[0], None
+        created = False
+        stale_once = False
+        pushes = []
+        creates = []
+        mismatch = False
+
+        def fake_git(_wt, *args, **kwargs):
+            nonlocal current, remote, stale_once
+            if args == ("branch", "--show-current"):
+                return branch
+            if args[:2] == ("remote", "get-url"):
+                return "https://example.invalid/owner/repo.git"
+            if args == ("rev-parse", "HEAD"):
+                return current
+            if args == ("write-tree",) or args == ("rev-parse", "HEAD^{tree}"):
+                return "f" * 40
+            if args[:4] == ("rev-list", "--parents", "-n", "1"):
+                return current + " " + heads[heads.index(current) - 1]
+            if args[:3] == ("ls-remote", "--heads", "origin"):
+                return f"{remote}\trefs/heads/{branch}" if remote else ""
+            if args[:3] == ("diff", "--cached", "--name-only"):
+                return "src/file.py"
+            if args[:2] == ("diff", "--name-only"):
+                return "src/file.py"
+            if args[:2] == ("commit", "-m"):
+                current = heads[heads.index(current) + 1]
+            if args[:2] == ("push", "--set-upstream"):
+                stale_once = created
+                remote = current
+                pushes.append(current)
+            return ""
+
+        def fake_run(args, _wt, **kwargs):
+            nonlocal created, stale_once
+            if args[:3] == ["gh", "pr", "create"]:
+                self.assertFalse(created)
+                created = True
+                creates.append(current)
+                # The create response can be lost even though the PR exists.
+                return completed(returncode=1)
+            self.assertEqual(["gh", "pr", "list"], args[:3])
+            if not created:
+                return completed("[]")
+            observed = remote
+            if stale_once:
+                observed = "e" * 40 if mismatch else heads[heads.index(current) - 1]
+                stale_once = False
+            return completed(json.dumps([{
+                "number": 3, "url": "https://example.invalid/owner/repo/pull/3",
+                "headRefOid": observed, "baseRefName": "main", "headRefName": branch,
+                "state": "OPEN", "isCrossRepository": False,
+            }]))
+
         with (patch.object(engine, "modified_paths", return_value={"src/file.py"}),
-              patch.object(engine, "git", side_effect=git_results) as git,
-              patch.object(engine, "run", return_value=completed(json.dumps(info)))):
-            self.controller.publish(self.pr, self.wt, "prflow/PR-001")
-        self.assertEqual("REVIEW", self.controller.entry(self.pid)["stage"])
-        self.assertEqual(3, self.controller.entry(self.pid)["pr_number"])
-        self.assertTrue(any("push" in call.args for call in git.call_args_list))
-        self.controller.transition(self.pid, "PUBLISH")
-        git_results = ["", "src/file.py", "", "src/file.py", "", "", "fakesha"]
-        calls = iter([completed(returncode=1), completed(), completed(json.dumps(info))])
-        with (patch.object(engine, "modified_paths", return_value={"src/file.py"}),
-              patch.object(engine, "git", side_effect=git_results),
-              patch.object(engine, "run", side_effect=lambda *a, **kw: next(calls))):
-            self.controller.publish(self.pr, self.wt, "prflow/PR-001")
-        self.assertTrue((self.controller.artifact(self.pid) / "pr-body.md").is_file())
-        bad = dict(info, headRefOid="another-sha")
-        git_results = ["", "src/file.py", "", "src/file.py", "", "", "fakesha"]
-        with (patch.object(engine, "modified_paths", return_value={"src/file.py"}),
-              patch.object(engine, "git", side_effect=git_results),
-              patch.object(engine, "run", return_value=completed(json.dumps(bad)))):
-            with self.assertRaisesRegex(engine.StopWorkflow, "PUBLISHED_SHA_OR_BASE_MISMATCH"):
-                self.controller.publish(self.pr, self.wt, "prflow/PR-001")
+              patch.object(engine, "git", side_effect=fake_git),
+              patch.object(engine, "run", side_effect=fake_run),
+              patch("codegrinder.publication.time.sleep") as delay):
+            self.controller.publish(self.pr, self.wt, branch)
+            self.assertEqual("REVIEW", self.controller.entry(self.pid)["stage"])
+            self.assertEqual(3, self.controller.entry(self.pid)["pr_number"])
+            self.assertTrue((self.controller.artifact(self.pid) / "pr-body.md").is_file())
+            self.controller.transition(self.pid, "PUBLISH")
+            self.controller.publish(self.pr, self.wt, branch)
+            delay.assert_called_once()
+            self.assertEqual(heads[2], self.controller.entry(self.pid)["published_head"])
+            self.assertEqual([heads[1]], creates)
+            self.controller.transition(self.pid, "PUBLISH")
+            mismatch = True
+            with self.assertRaisesRegex(engine.StopWorkflow, "PUBLISHED_SHA_OR_BASE_MISMATCH: .*observed_head=" + "e" * 40):
+                self.controller.publish(self.pr, self.wt, branch)
+            self.assertEqual(heads[2], self.controller.entry(self.pid)["published_head"])
+        self.assertEqual(heads[1:], pushes)
+        self.assertEqual([heads[1]], creates)
 
     def test_review_accepts_or_requests_fixup(self):
         self.controller.entry(self.pid)["published_head"] = "abc"
