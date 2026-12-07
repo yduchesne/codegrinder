@@ -33,7 +33,8 @@ def prompt_bytes(*, prompt: str | None = None, prompt_file: Path | None = None) 
         data = read_snapshot(prompt_file.expanduser().absolute(), limit=MAX_RESUME_PROMPT_BYTES)
     else:
         try:
-            data = prompt.encode("utf-8")  # type: ignore[union-attr]
+            assert prompt is not None
+            data = prompt.encode("utf-8")
         except UnicodeError as exc:
             raise ResumeError("RESUME_PROMPT_ENCODING_INVALID") from exc
     return validate_prompt(data)
@@ -81,6 +82,13 @@ def _events(orch: Any, pid: str, entry: dict) -> list[dict]:
     events = entry.get("resume_prompts", [])
     if not isinstance(events, list):
         raise ResumeError("RESUME_HISTORY_INVALID")
+    if not events:
+        return events
+    history = entry.get("history")
+    results = entry.get("step_results")
+    if (not isinstance(history, list) or not isinstance(results, list)
+            or any(not isinstance(item, dict) for item in history + results)):
+        raise ResumeError("RESUME_HISTORY_INVALID")
     previous = 0
     for event in events:
         if not isinstance(event, dict) or set(event) != {"attempt_id", "stage", "pin"}:
@@ -93,6 +101,12 @@ def _events(orch: Any, pid: str, entry: dict) -> list[dict]:
         if number <= previous:
             raise ResumeError("RESUME_HISTORY_INVALID")
         previous = number
+        _historical_blocker(history, aid, event["stage"])
+        matched = [item for item in results if item.get("attempt_id") == aid]
+        if (len(matched) != 1 or matched[0].get("stage") != event["stage"]
+                or matched[0].get("step") != "plan" or matched[0].get("execution_status") != "SUCCEEDED"
+                or matched[0].get("functional_outcome") != "BLOCKED" or matched[0].get("verdict") != "BLOCKED"):
+            raise ResumeError("RESUME_HISTORY_INVALID")
         validate_prompt(read_pinned(_prompt_path(orch, pid, aid), event["pin"]))
     return events
 
@@ -108,6 +122,20 @@ def _prompt_path(orch: Any, pid: str, aid: str) -> Path:
 
 def _transition_reason(aid: str) -> str:
     return f"OPERATOR_RESUME: {aid}"
+
+
+def _historical_blocker(history: list[dict], aid: str, stage: str) -> str:
+    matches = [i for i, item in enumerate(history) if item.get("reason") == _transition_reason(aid)]
+    if len(matches) != 1 or matches[0] == 0:
+        raise ResumeError("RESUME_HISTORY_INVALID")
+    index = matches[0]
+    event, stop = history[index], history[index - 1]
+    reason = stop.get("reason")
+    if (event.get("from") != "STOPPED" or event.get("to") != stage
+            or stop.get("from") != stage or stop.get("to") != "STOPPED"
+            or not isinstance(reason, str) or not reason.startswith("PLANNING_BLOCKED:")):
+        raise ResumeError("RESUME_HISTORY_INVALID")
+    return reason
 
 
 def _stop_event(entry: dict, stage: str, aid: str, *, pending: bool) -> dict:
@@ -178,13 +206,15 @@ def _validate_publication(orch: Any, pid: str, entry: dict, stage: str, head: st
     repository = publication.origin_repository(wt, git)
     info = publication.lookup_pr(wt, branch, repository, run)
     number, url, published = entry.get("pr_number"), entry.get("pr_url"), entry.get("published_head")
+    if entry.get("accepted_head") is not None or entry.get("merge_requested"):
+        raise ResumeError("RESUME_ALREADY_ACCEPTED")
     if number is None and url is None and published is None:
         if remote is not None or info is not None:
             raise ResumeError("RESUME_UNRECORDED_PUBLICATION")
         return
     if (stage != "REPLAN" or not publication.sha_valid(published) or published != head
             or remote != head or info is None or type(number) is not int or number < 1
-            or not isinstance(url, str) or entry.get("accepted_head") is not None):
+            or not isinstance(url, str)):
         raise ResumeError("RESUME_PUBLICATION_MISMATCH")
     publication.check_identity(info, sha=head, branch=branch, base=base, number=number, url=url)
     if info["headRefOid"] != head:
@@ -302,7 +332,13 @@ def check_pending_resume(orch: Any, pid: str) -> None:
     """Do not implicitly replay a completed BLOCKED planner verdict."""
     entry = orch.state["prs"].get(pid, {})
     record = entry.get("execution")
-    if _blocked_planning(record) and entry.get("stage") == record["stage"]:
+    if not isinstance(record, dict) or entry.get("stage") != record.get("stage"):
+        return
+    result = record.get("step_result")
+    if (record.get("stage") in ("PLAN", "REPLAN") and isinstance(result, dict)
+            and result.get("functional_outcome") == "BLOCKED"):
+        if not _blocked_planning(record):
+            raise ResumeError("RESUME_BLOCKED_ATTEMPT_REQUIRES_RECONCILIATION")
         validate_resume(orch, pid)
 
 
@@ -318,7 +354,9 @@ def append_resume_prompts(orch: Any, pid: str, prompt: str, sources: list[dict])
         path = _prompt_path(orch, pid, aid)
         data = read_pinned(path, event["pin"])
         sources.append(source_entry("operator_resume_prompt", path, data))
-        blocks.append(f"Prior blocked attempt {aid} ({event['stage']}):\n{utf8(data)}")
+        blocker = _historical_blocker(entry["history"], aid, event["stage"])
+        blocks.append(f"Prior blocked attempt {aid} ({event['stage']}):\n{blocker}\n"
+                      f"Operator instructions:\n{utf8(data)}")
     return (
         prompt + "\n\nMAINTAINER SUPPLEMENTAL PROMPTS (ordered, scoped to this PR Cycle):\n"
         "Use these to resolve the planning blocker within the existing roadmap, scope and mandatory checks. "
