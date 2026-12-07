@@ -464,3 +464,17 @@ start a competing PR. After resolving the question, use
 short instructions). The command continues the same PR and retains all
 verification and review gates. Follow the [workaround guide](TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
 for examples and the difference from ordinary recovery and force.
+
+
+## Resume a stopped review or hosted CI gate
+
+After publishing, Codegrinder stays at `WAIT_CI` while required hosted checks are missing or pending. It invokes the independent reviewer only after all required checks pass; `WAIT_MERGE` subsequently verifies required checks again and waits for the configured merge policy. Recognized actionable hosted CI failures enter `REPLAN` without a reviewer invocation. Unknown or cancelled failures stop for investigation.
+
+When an earlier version stopped at `REVIEW_STOP` because CI was pending, or an eligible CI gate stopped, use the same repository, roadmap, guide and TOML as the stopped invocation:
+
+```bash
+grind explain -c state -d
+grind resume --pr PR_ID --ci
+```
+
+This explicitly restores `WAIT_CI`, not `PASS`. No state deletion, force selection, branch reset, or attempt-budget change is necessary or allowed. If the required checks pass, a fresh review runs; if actionable failure evidence is available, the existing bounded correction cycle runs. A missing/tampered attempt, changed worktree or PR identity, held PR, or exhausted agent budget fails closed. If the runner is interrupted after admission, use `grind run` with the original inputs to continue the durable CI wait.

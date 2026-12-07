@@ -27,6 +27,7 @@ from .recovery import (preflight_retry_candidate, process_status, verification_r
 from .preflight import preflight_failure_reason, safe_preflight_code
 from .step_results import StepResult
 from .operator_resume import planning_resume_candidate
+from .hosted_ci import resume_candidate as ci_resume_candidate
 from .prompt_artifacts import PromptArtifactError, read_snapshot, valid_fingerprint
 from .prompt_templates import (
     PromptSelectionInfo, describe_prompt_inventory, describe_prompt_selections,
@@ -189,6 +190,8 @@ def _last_checkpoint(entries: dict) -> tuple[str, str, str, str]:
                 outcome = "FAILED / STOPPED"
         else:
             outcome = "FAILED / STOPPED"
+    elif stage == "WAIT_CI":
+        outcome = "INCOMPLETE (awaiting required hosted CI)"
     elif stage == "WAIT_MERGE":
         outcome = "INCOMPLETE (awaiting confirmed merge)"
     else:
@@ -213,7 +216,7 @@ def _effective_status(pr: dict, entry: dict) -> str:
         return "MERGE_UNVERIFIED"
     if stage in {"BLOCKED", "STOPPED"}:
         return stage
-    if stage in {"CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN", "BLOCKER", "WAIT_MERGE"}:
+    if stage in {"CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "WAIT_CI", "REVIEW", "REPLAN", "BLOCKER", "WAIT_MERGE"}:
         return "IN_PROGRESS"
     if stage == "PLAN" and entry.get("execution"):
         return "IN_PROGRESS"
@@ -268,7 +271,7 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
             return f"{pid} (RECOVERY_BLOCKED; manual intervention required)"
         return f"{pid} (RECOVERY_PENDING; run must reconcile attempt)"
     if record is None and entries.get(pid, {}).get("stage") in {
-        "CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN", "BLOCKER",
+        "CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "WAIT_CI", "REVIEW", "REPLAN", "BLOCKER",
     }:
         return f"{pid} (LEGACY_CHECKPOINT_UNSAFE; manual reconciliation required)"
     if entries.get(pid, {}).get("stage") == "BLOCKED":
@@ -277,6 +280,8 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
                   else "manual reconciliation required")
         return f"{pid} (BLOCKED; {reason})"
     if entries.get(pid, {}).get("stage") == "STOPPED":
+        if ci_resume_candidate(entries[pid]):
+            return f"{pid} (STOPPED; grind resume --pr {pid} --ci may reconcile)"
         if planning_resume_candidate(entries[pid]):
             return f"{pid} (STOPPED; operator prompt may resume planning)"
         return f"{pid} (STOPPED; manual reconciliation required)"
@@ -483,7 +488,9 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
             lines.extend([f"  Previous process: {observed}",
                           "  Can resume: NO (reconcile interrupted attempt first)"])
         elif status == "FAILED":
-            if preflight_retry_candidate(entry):
+            if ci_resume_candidate(entry):
+                lines.append("  Can resume: PENDING (grind resume --pr PR-ID --ci; live admission required)")
+            elif preflight_retry_candidate(entry):
                 code = record.get("preflight_reason") or preflight_failure_reason(entry.get("stopped_reason"))
                 if code:
                     lines.append(f"  Preflight failure reason: {safe_preflight_code(code)}")
@@ -495,12 +502,14 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
                 lines.append("  Can resume: PENDING (run must verify completed-check recovery evidence)")
             elif publication_recovery_candidate(entry):
                 lines.append("  Can resume: PENDING (run must verify publication evidence)")
-            elif (entry.get("stage") == "REVIEW" and isinstance(entry.get("publication_reconciliation"), dict)
+            elif (entry.get("stage") in ("REVIEW", "WAIT_CI") and isinstance(entry.get("publication_reconciliation"), dict)
                   and entry["publication_reconciliation"].get("attempt_id") == record.get("id")
                   and entry["publication_reconciliation"].get("head") == entry.get("published_head")):
                 lines.append("  Can resume: subject to normal preflight; publication reconciled")
             else:
                 lines.append("  Can resume: NO (failed attempt needs reconciliation)")
+        elif ci_resume_candidate(entry):
+            lines.append("  Can resume: PENDING (grind resume --pr PR-ID --ci; live admission required)")
         elif planning_resume_candidate(entry):
             lines.append("  Can resume: PENDING (grind resume with supplemental prompt; live admission required)")
         elif decision == "MANUAL_REQUIRED":
@@ -509,7 +518,7 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
             lines.append("  Can resume: subject to normal preflight and merge checks")
     elif record is not None:
         lines.append("  Execution status: INVALID (saved record)")
-    elif entry.get("stage") in ("CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN", "BLOCKER"):
+    elif entry.get("stage") in ("CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "WAIT_CI", "REVIEW", "REPLAN", "BLOCKER"):
         lines.extend(["  Execution status: UNKNOWN (legacy checkpoint)",
                       "  Can resume: NO (missing execution journal)"])
     return lines

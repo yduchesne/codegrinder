@@ -474,3 +474,16 @@ noninteractive JSON mode must support non-TTY stdin as described in
 the [CLI documentation](https://docs.pi.dev/latest/cli). A local
 transport failure or provider context limit still stops the workflow.
 Do not expose the saved prompts or raw event files in operational logs.
+
+
+## Resume a stopped review or hosted CI gate
+
+A completed `REVIEW_STOP` is not an adapter crash. In older releases a reviewer could stop while hosted CI was still running. Install a version with the `WAIT_CI` gate, retain the original checkout and state directory, and explicitly request reconciliation:
+
+```bash
+grind resume --pr PR_ID --ci
+```
+
+Do not use `--force`, remove `state.json`, change pinned budgets, or manually mark the previous review PASS. The original audit, attempt admissions, plan and worktree must be intact; the old review process must have exited. Codegrinder checks that the same open PR, base, local HEAD and remote branch agree. It then re-enters `WAIT_CI`; the old review remains STOP. Missing/pending checks wait without agent admissions, all passing checks lead to a new review, and SHA-bound actionable failed-job evidence leads to REPLAN within the remaining budgets. For `CI_OPERATOR_REQUIRED` (e.g. cancelled, skipped, unknown or infrastructure-only failure), resolve the external issue or rerun the required GitHub job, then use the same command. `CI_STATUS_UNAVAILABLE` stops after bounded read retries; restore connectivity and use `--ci`. A failed identity or evidence check requires manual reconciliation rather than an override.
+
+If interrupted after recovery admission, continue with ordinary `grind run` using the original inputs. The original failed/stopped journal and raw reviewer response remain unchanged. Any subsequent reviewer receives its own attempt-specific raw output directory.

@@ -732,6 +732,7 @@ The CLI offers **path overrides**, not CLI switches for models, provider, reason
 | `grind run --pr BM-15` | Select exactly one PR | Respects dependencies; refuses conflicting unfinished state |
 | `grind run --pr BM-15 -f` | Start isolated fresh planning for selected PR | Audited supersession only if all force safety checks pass |
 | `grind resume --pr BM-15 --prompt-file correction.md` | Continue a blocked planning stage | Same PR, branch, worktree and budgets; verified operator prompt |
+| `grind resume --pr BM-15 --ci` | Re-enter hosted CI from an eligible review/CI stop | Same PR, HEAD, worktree and budgets; live reconciliation; never marks review PASS |
 | `grind explain` | Compact overview of effective inputs and saved workflow progress | Offline/read-only |
 | `grind explain -c CATEGORY [-d]` | Select config, roadmap, prompts or state | Repeat category to select several; details expand selected views |
 | `grind explain -a [-d]` | Overview plus every diagnostic category | Mutually exclusive with category selection; see [Diagnostics](DIAGNOSTICS.md) |
@@ -1184,3 +1185,8 @@ artifacts is 16 MiB; actual model limits remain provider-specific.
 Review input log snapshots are individually bounded at 128 MiB.
 These private files contain the full prompt, unlike operational logs;
 protect and retain them with the workflow state.
+
+
+### Required hosted CI gate
+
+The existing roadmap `required-checks` names are used both at `WAIT_CI` before independent review and at `WAIT_MERGE` before requesting a merge. Each required name must be present and passing; missing/pending checks wait, skipped/cancelled/ambiguous checks cannot qualify. The gate does not have a separate agent model or `max_attempts` setting. A failed hosted check can enter an existing correction cycle only with verified actionable GitHub Actions job diagnostics; remaining plan/code/review budgets still apply. The same `--merge-mode` override is supported by `grind resume --pr ID --ci`, and never waives either hosted CI or independent review.

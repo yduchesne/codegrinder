@@ -73,7 +73,7 @@ def selection_conflicts(config: dict, state: dict, selected_id: str) -> list[dic
         stuck_after_success = (
             isinstance(record, dict) and status in {"SUCCEEDED", "RECOVERED"}
             and record.get("stage") == stage
-            and stage not in {"WAIT_MERGE", "STOPPED"}
+            and stage not in {"WAIT_CI", "WAIT_MERGE", "STOPPED"}
         )
         legacy_unjournaled = status is None and stage not in {"PLAN", "DONE", "STOPPED"}
         unresolved = (
@@ -112,7 +112,7 @@ def assess_force_safety(orch, pr_id: str, conflicts: list[dict]) -> None:
     # A previous PR on the same roadmap ID cannot be silently abandoned; it
     # might still be open or may have been merged after our last checkpoint.
     if (target.get("pr_number") or target.get("published_head") or
-            target.get("stage") in {"PUBLISH", "REVIEW", "WAIT_MERGE"}):
+            target.get("stage") in {"PUBLISH", "WAIT_CI", "REVIEW", "WAIT_MERGE"}):
         raise SelectionOverrideError(f"FORCE_EXISTING_TARGET_PR: {pr_id} requires GitHub reconciliation")
     subjects = list(conflicts)
     if isinstance(target.get("execution"), dict) and not any(

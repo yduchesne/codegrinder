@@ -173,7 +173,7 @@ class TestPublication(unittest.TestCase):
         resumed = self.resume()
         self.recover(resumed)
         ent = resumed.entry(self.pid)
-        self.assertEqual("REVIEW", ent["stage"])
+        self.assertEqual("WAIT_CI", ent["stage"])
         self.assertEqual(head, ent["published_head"])
         self.assertEqual(155, ent["pr_number"])
         self.assertEqual({"plan": 3, "code": 3, "review": 1}, ent["step_attempt_counts"])
@@ -185,7 +185,7 @@ class TestPublication(unittest.TestCase):
         self.assertEqual(1, self.reads)
         self.recover(resumed)
         self.assertEqual(1, self.reads)  # Already reconciled; no repeat.
-        resumed._begin_attempt(self.pid, "REVIEW")
+        resumed._begin_attempt(self.pid, "WAIT_CI")
         self.assertEqual(original_audit, audit_path.read_bytes())
 
     def test_interrupted_publication_with_intended_commit_recovers_existing_pr(self):
@@ -193,7 +193,7 @@ class TestPublication(unittest.TestCase):
         resumed = self.resume()
         self.recover(resumed)
         ent = resumed.entry(self.pid)
-        self.assertEqual("REVIEW", ent["stage"])
+        self.assertEqual("WAIT_CI", ent["stage"])
         self.assertEqual(head, ent["published_head"])
         self.assertEqual(rec["id"], ent["execution"]["id"])
         self.assertEqual("RECOVERED", ent["execution"]["status"])
@@ -205,7 +205,7 @@ class TestPublication(unittest.TestCase):
               patch.object(engine, "run", side_effect=self.only_gh(self.gh_boundary)),
               patch("codegrinder.publication.sleep") as delay):
             self.worker.advance(self.pr)
-        self.assertEqual("REVIEW", self.worker.entry(self.pid)["stage"])
+        self.assertEqual("WAIT_CI", self.worker.entry(self.pid)["stage"])
         self.assertEqual([REAL_GIT(self.wt, "rev-parse", "HEAD")], self.pushes)
         self.assertEqual(self.remote, self.worker.entry(self.pid)["published_head"])
         delay.assert_called_once()
