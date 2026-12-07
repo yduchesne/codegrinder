@@ -215,7 +215,7 @@ class ControllerFixture(unittest.TestCase):
         with (patch.object(engine, "modified_paths", return_value={"src/file.py"}),
               patch.object(engine, "git", side_effect=fake_git),
               patch.object(engine, "run", side_effect=fake_run),
-              patch("codegrinder.publication.time.sleep") as delay):
+              patch("codegrinder.publication.sleep") as delay):
             self.controller.publish(self.pr, self.wt, branch)
             self.assertEqual("REVIEW", self.controller.entry(self.pid)["stage"])
             self.assertEqual(3, self.controller.entry(self.pid)["pr_number"])

@@ -154,7 +154,7 @@ class TestPublication(unittest.TestCase):
             return real_git(cwd, *args, **kwargs)
         with (patch.object(engine, "git", side_effect=readonly_git),
               patch.object(engine, "run", side_effect=self.only_gh(run_fn or self.gh_boundary)),
-              patch("codegrinder.publication.time.sleep")):
+              patch("codegrinder.publication.sleep")):
             worker.recover_interrupted()
 
     @staticmethod
@@ -203,7 +203,7 @@ class TestPublication(unittest.TestCase):
         self.verify_record()
         with (patch.object(engine, "git", side_effect=self.git_boundary),
               patch.object(engine, "run", side_effect=self.only_gh(self.gh_boundary)),
-              patch("codegrinder.publication.time.sleep") as delay):
+              patch("codegrinder.publication.sleep") as delay):
             self.worker.advance(self.pr)
         self.assertEqual("REVIEW", self.worker.entry(self.pid)["stage"])
         self.assertEqual([REAL_GIT(self.wt, "rev-parse", "HEAD")], self.pushes)
@@ -268,7 +268,7 @@ class TestPublication(unittest.TestCase):
             with self.subTest(changes=changes):
                 def bad(command, _cwd, **kwargs):
                     return subprocess.CompletedProcess(command, 0, json.dumps([self.row(**changes)]), "")
-                with (patch("codegrinder.publication.time.sleep") as delay,
+                with (patch("codegrinder.publication.sleep") as delay,
                       self.assertRaisesRegex(publication.PublicationError, reason)):
                     publication.confirm(self.wt, sha=head, branch=BRANCH, base="main", number=155,
                                         url=URL, prior_head=self.previous, git_fn=self.git_boundary,
@@ -283,7 +283,7 @@ class TestPublication(unittest.TestCase):
                 def stale(command, _cwd, **kwargs):
                     calls.append(command)
                     return subprocess.CompletedProcess(command, rc, json.dumps(rows), "")
-                with (patch("codegrinder.publication.time.sleep") as delay,
+                with (patch("codegrinder.publication.sleep") as delay,
                       self.assertRaisesRegex(publication.PublicationError, "PUBLISH_CONFIRMATION_TIMEOUT")):
                     publication.confirm(self.wt, sha=head, branch=BRANCH, base="main", number=155,
                                         url=URL, prior_head=self.previous, git_fn=self.git_boundary,

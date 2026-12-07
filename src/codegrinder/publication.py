@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-import time
+from time import sleep
 from pathlib import Path
 from typing import Callable, TypeGuard
 from urllib.parse import urlsplit
@@ -173,7 +173,7 @@ def confirm(wt: Path, *, sha: str, branch: str, base: str,
         if attempt + 1 < CONFIRM_ATTEMPTS:
             if on_retry is not None:
                 on_retry(attempt + 1, observed)
-            time.sleep(CONFIRM_DELAY_SECONDS)
+            sleep(CONFIRM_DELAY_SECONDS)
     raise PublicationError("PUBLISH_CONFIRMATION_TIMEOUT: "
                            + identity_detail(sha, branch, base, number, observed))
 

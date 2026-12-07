@@ -309,6 +309,11 @@ class TestCli(unittest.TestCase):
             self.assertEqual(original.definition_hash, resumed.definition_hash)
             self.assertNotEqual(original.hash, resumed.hash)
             roadmap.write_text(SAMPLE.read_text().replace("merge-mode: manual", "merge-mode: auto"))
+            switched = Controller(repo, roadmap, state, guide)
+            self.addCleanup(switched.logs.close)
+            self.assertEqual("auto", switched.merge_policy.mode)
+            self.assertEqual(original.definition_hash, switched.definition_hash)
+            roadmap.write_text(SAMPLE.read_text().replace("command-timeout-seconds: 3600", "command-timeout-seconds: 7200"))
             with self.assertRaisesRegex(StopWorkflow, "ROADMAP_CHANGED"):
                 Controller(repo, roadmap, state, guide)
 
