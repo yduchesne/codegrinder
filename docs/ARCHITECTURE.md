@@ -26,7 +26,7 @@ flowchart TD
   Recovery --> Engine
 ```
 
-The CLI assembles the components; it is **not** the workflow engine. The engine depends on interfaces (Python protocols), not hardcoded agent implementations. The two Codex instances may have different configured models/reasoning levels. All three steps use the vendor-neutral `reasoning_effort` TOML key and normalized adapter identity; Codex translates it into `model_reasoning_effort` while Pi translates it to its native `--thinking` flag. The available levels remain harness-specific. The coding adapter is the only agent step authorized to modify the dedicated worktree. Git and GitHub evidence—not a model's declaration—decide whether a change was published or merged.
+The CLI assembles the components; it is **not** the workflow engine. The engine depends on interfaces (Python protocols), not hardcoded agent implementations. The read-only Codex planning, review and blocker instances may have different configured models/reasoning levels. All agent steps use the vendor-neutral `reasoning_effort` TOML key and normalized adapter identity; Codex translates it into `model_reasoning_effort` while Pi translates it to its native `--thinking` flag. The available levels remain harness-specific. The coding adapter is the only agent step authorized to modify the dedicated worktree. Git and GitHub evidence—not a model's declaration—decide whether a change was published or merged.
 
 ## Main interfaces and default implementations
 
@@ -331,7 +331,7 @@ Before workflow admission, `authoring_guides.py` resolves the fixed-name `pr_pla
 
 Each agent invocation starts with the authoritative orchestrator-generated prompt. Before invoking its adapter, Codegrinder resolves optional plain-text templates from three roots: the invocation CWD's `.codegrinder/prompts/` (or `[prompts].directory`), the current workflow's `<state-dir>/prompts/`, and the installed package's `prompts/`. The configuration loader captures the primary path, independently of the location of `grind.toml`; the orchestrator does not resolve templates relative to an agent worktree.
 
-`[prompts].lookup = "first"` is the default. For each state it selects the first root with applicable `*.prompt.txt` files. `"cumulative"` selects applicable files from every root in search order, without visiting identical normalized roots twice. An exact basename is an override key within each step/state lookup: the first applicable copy wins, even if empty, and shadowed duplicates are not read, counted toward the size limit, or recorded as prompt sources. `grind init` seeds local copies with their original basenames so they override packaged copies. Within each root the existing lowercase state-specific directory replaces the general step directory even if empty (e.g. `plan/replan/` or `code/code_fixup/`); when it is absent, use files directly in `plan/`, `code/`, or `review/`. If the selected directory has no matching filenames, continue to the next root. An empty matching regular file counts as a match. Files within each directory are enumerated lexicographically. Missing matches at all roots add no supplemental text.
+`[prompts].lookup = "first"` is the default. For each state it selects the first root with applicable `*.prompt.txt` files. `"cumulative"` selects applicable files from every root in search order, without visiting identical normalized roots twice. An exact basename is an override key within each step/state lookup: the first applicable copy wins, even if empty, and shadowed duplicates are not read, counted toward the size limit, or recorded as prompt sources. `grind init` seeds local copies with their original basenames so they override packaged copies. Within each root the existing lowercase state-specific directory replaces the general step directory even if empty (e.g. `plan/replan/` or `code/code_fixup/`); when it is absent, use files directly in `plan/`, `code/`, `review/`, or `blocker/`. If the selected directory has no matching filenames, continue to the next root. An empty matching regular file counts as a match. Files within each directory are enumerated lexicographically. Missing matches at all roots add no supplemental text.
 
 Selection and aggregation are separate. Once the winning paths have been
 resolved, `prompt_templates.py` reads each selected file as a bounded
@@ -866,3 +866,66 @@ The prompt snapshot is included in normal prompt-input provenance.
 It is neither part of the roadmap definition nor a configuration
 override. No force supersession, direct DONE transition, plan replacement,
 or gate bypass follows from operator continuation.
+
+## Automatic blocker handling
+
+A new, valid functional BLOCKED result from PLAN or REPLAN is eligible
+for a separate read-only BLOCKER stage. The controller completes and
+journals the source planner attempt, preserves its exact blocker, and
+admits a handler only after proving the source identity, process exit,
+prompt provenance, worktree and published PR identity (or confirmed
+absence), allowed paths, dependencies and remaining budgets. Ordinary
+execution failures and roadmap holds are not handler requests.
+
+The handler owns a distinct per-PR Cycle step counter and routing
+schedule. Omitted configuration inherits the planner's effective
+identity, budget and overrides; explicit configuration has an independent
+schedule. Compatible legacy checkpoints gain only the inherited identity
+and an unused zero handler count. The agent runs read-only and receives
+the exact submitted source planning prompt, including its prior plan,
+feedback, guide and constraints. It cannot modify the candidate or
+approve a departure from the binding roadmap.
+
+A response must conform to blocker.schema.json and runtime validation:
+MITIGATION_PROPOSED with a nonempty resolution_prompt, or
+OPERATOR_REQUIRED with an empty resolution_prompt and a nonempty
+summary. Persist the response in a new private, attempt-specific
+decision.json and pin it in the handler journal. The original planning
+journal stays unchanged. BLOCKER records a successful execution with
+POSITIVE/MITIGATION_PROPOSED or BLOCKED/OPERATOR_REQUIRED, respectively.
+
+After the completed handler's process and evidence are verified, commit
+the decision reference and transition atomically:
+
+- BLOCKER -> original PLAN/REPLAN on MITIGATION_PROPOSED.
+- BLOCKER -> STOPPED on OPERATOR_REQUIRED, retaining the source attempt
+  and stop reason. Explicit operator resume can supply the missing input
+  against the same PR.
+
+No new Correction Cycle is allocated. Before admitting another planner
+attempt, revalidate the active handler/source and the continuation
+transition. Clear only the active source context in the new attempt's
+atomic state write; all decision history and artifacts remain. Historical
+handler decisions are digest-verified and appended to planning/review
+prompts, labelled as automated advice rather than maintainer authority.
+The planner must still return READY. A successful handler result does
+not authorize CODE/CODE_FIXUP. Do not re-invoke for the same normalized
+blocker in the same correction cycle after mitigation without new
+operator input. Independent budgets bound other repeated investigations.
+
+A crash after the planner's blocked result is recorded but before
+handler scheduling can recover that exact result, not rerun planning
+without admission. An interrupted read-only handler can retry after the
+normal process, audit, prompt and unchanged-worktree checks. A recorded
+completed functional decision is finished/reconciled without another
+handler call. A crash after finalization preserves the admitted
+continuation. Missing or inconsistent evidence fails closed. A deferred
+result is never automatically retried by ordinary run. Older STOPPED
+checkpoints are not retroactively unblocked by the upgrade.
+
+The artifacts remain in the private state directory, including exact
+handler prompts/manifests, attempt journals, raw adapter output and the
+normalized decision under artifacts/<worktree-label>/blockers/<attempt-id>/.
+Diagnostics expose identity/outcome metadata, not prompt or response
+content. The existing single-runner lock, immutable roadmap/config/guide
+pins, scope checks, review and merge gates remain binding.

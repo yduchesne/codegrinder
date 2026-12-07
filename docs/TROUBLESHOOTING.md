@@ -55,7 +55,7 @@ for upstream references and compatible setup procedures.
 | `ROUTING_FIELDS_INVALID` for `provider` | `provider` was supplied for Codex or omitted for Pi in a complete override | `provider` is Pi-only. Remove it for Codex; specify a real provider for Pi |
 | `ROUTING_UNKNOWN_FIELDS`, `ROUTING_FIELDS_INVALID` | Unrecognized TOML field or incomplete attempt override | See [Attempt Routing](CONFIGURATION.md#attempt-routing-choose-an-agent-by-attempt-number); every override must specify the full adapter/model/effort, plus provider for Pi |
 | `ROUTING_THRESHOLD_INVALID`, `ROUTING_THRESHOLDS_NOT_INCREASING` | A `from_attempt` is not a positive integer, exceeds `max_attempts`, or rules are not strictly ordered | Use **one-based** thresholds between 1 and `max_attempts`, increasing from top to bottom |
-| `ROUTING_UNSUPPORTED_ADAPTER`, `ROUTING_EFFORT_UNSUPPORTED` | Invalid adapter for the step, or unsupported effort for selected harness | Codex supports plan/code/review, Pi supports code; Codex accepts low/medium/high/xhigh, Pi supports off through max |
+| `ROUTING_UNSUPPORTED_ADAPTER`, `ROUTING_EFFORT_UNSUPPORTED` | Invalid adapter for the step, or unsupported effort for selected harness | Codex supports plan/code/review/blocker, Pi supports code; Codex accepts low/medium/high/xhigh, Pi supports off through max |
 | `ATTEMPT_ROUTING_CHANGED`, `RECOVERY_ROUTING_EVIDENCE_MISMATCH` | Saved selected-adapter identity or pinned schedule cannot be reconciled | Do not restart the attempt on another adapter; restore original config and investigate journal evidence |
 | `CODEX_CODING_...` | Codex coding process, JSONL stream, terminal report, or timeout failed | Inspect restricted attempt artifacts, verify Codex version/model and recover safely; never regard exit code alone as successful coding |
 | `ROADMAP_INVALID` | Roadmap syntax or required metadata/fields invalid | Run `grind explain` for the parsing error and source line; compare with [Roadmaps](ROADMAP.md) |
@@ -185,6 +185,33 @@ and the target repository's CI workflow.
 
 ## Workarounds: continue after a planning blocker
 
+### What happens automatically
+
+When a planner reports `PLANNING_BLOCKED`, Codegrinder now tries a
+read-only BLOCKER handler if there is sufficient remaining attempt
+budget. By default it uses the planning configuration; see
+[automatic blocker handling](CONFIGURATION.md#automatic-blocker-handling)
+for how to configure it separately.
+
+If the handler proposes a compatible fix, you do not need to do
+anything: Codegrinder returns to the original planning stage with
+that proposal. The planner still has to validate the approach and
+normal checks and review still apply.
+
+If the handler prints `OPERATOR_REQUIRED`, it has deliberately
+maintained the block. Read the private `decision.json` path printed
+in the console. It contains the summary and alternatives considered.
+Use `grind explain -c state -d` to locate the state directory and
+see the saved handler outcome/attempt. The normalized decisions,
+raw responses and logs are kept under
+`artifacts/<worktree-label>/blockers/<attempt-id>/`; the exact
+submitted prompts and attempt journals are kept in the usual
+`inputs/` and `attempts/` directories. Preserve these files.
+A mitigation that fails to change the blocker can also lead to a
+stop. Exhausted budgets or infrastructure failures are not a
+successful operator deferral; follow the corresponding recovery
+instructions instead of forcing a new PR.
+
 ### The planner stopped and asked you for a decision
 
 A planner can deliberately stop when it cannot safely choose an
@@ -226,8 +253,8 @@ the saved attempt and worktree still agree, and any already published
 PR is open and unchanged. It verifies dependencies and remaining
 attempt budgets. It then stores a private copy of the prompt and
 returns to the original PLAN or REPLAN stage. A new planning attempt
-uses the original requirements, earlier findings and the supplied
-instructions. A successful plan proceeds through the normal coding,
+uses the original requirements, earlier findings, any saved blocker-handler
+findings and the supplied instructions. A successful plan proceeds through the normal coding,
 verification, independent review and merge stages on the same PR.
 Nothing is merged merely because you supplied a prompt.
 

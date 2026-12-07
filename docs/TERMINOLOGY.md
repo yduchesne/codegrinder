@@ -81,7 +81,7 @@ valid functional outcome and stops the workflow rather than triggering
 coding.
 
 **Attempt budget** (`max_attempts`): the configured maximum number
-of invocations of a logical agent step (**plan**, **code**, or **review**)
+of invocations of a logical agent step (**plan**, **code**, **review**, or **blocker**)
 within one PR Cycle, including both initial and corrective work.
 The per-PR `step_attempt_counts` and `step_attempt_admissions` records
 persist admissions, even across interrupted runs. A consumed attempt is not
@@ -241,3 +241,12 @@ A bounded, private, immutable supplemental instruction supplied with
 stopped attempt and remains planning/review context within that PR Cycle.
 It is not a roadmap amendment, a new Correction Cycle, or permission to
 skip the normal attempt, verification, review or merge contracts.
+
+### Blocker handler
+
+The read-only `BLOCKER` step that investigates a completed blocked PLAN or
+REPLAN within the same PR Cycle and Correction Cycle (if applicable). A
+`MITIGATION_PROPOSED` result is supplemental planning advice, not operator
+authorization; `OPERATOR_REQUIRED` is a successful functional deferral,
+not an execution failure. Each handler invocation consumes its independent
+Step Attempt budget and preserves its pinned decision and raw artifacts.

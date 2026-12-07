@@ -179,3 +179,15 @@ See [Troubleshooting](TROUBLESHOOTING.md),
 [Architecture](ARCHITECTURE.md#persistent-state-where-it-lives-and-why).
 
 `grind explain --merge-mode manual|auto` previews the effective policy of a proposed run; it does not alter saved state or contact GitHub. The config and roadmap views identify the effective source; `-c state -d` shows the last applied saved policy, not live GitHub auto-merge status.
+
+## Inspect automatic blocker handling
+
+`grind explain -c config -d` shows the blocker model, reasoning effort,
+limit, routing and whether its configuration is inherited from plan.
+`grind explain -c state -d` shows its separate attempt count and latest
+saved decision/attempt identity. `BLOCKER` is an in-progress stage;
+`OPERATOR_REQUIRED` is a successful blocked result with manual continuation
+available subject to live admission. Read the private decision artifact in
+`artifacts/<worktree-label>/blockers/<attempt-id>/decision.json` for the
+actual explanation. Explain does not read or print its contents and does
+not establish that a saved decision is safe to use.

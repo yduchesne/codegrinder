@@ -374,6 +374,8 @@ def prepare_step(orch: Any, pid: str) -> bool:
     orch.logs.emit("BLOCKER_DECISION", pr_id=pid, step="blocker", state=target,
                    disposition=event["verdict"])
     if target == "STOPPED":
+        orch.logs.emit("WORKFLOW_STOPPED", pr_id=pid, state="STOPPED", disposition="BLOCKED",
+                       level="WARNING", error_code="PLANNING_BLOCKED")
         # No handler output goes to lifecycle logs. Private decision.json is
         # the complete explanation the operator can inspect.
         print(f"[{pid}] OPERATOR_REQUIRED: see {_decision_path(orch, pid, record['id'])}")
