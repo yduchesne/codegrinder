@@ -1,0 +1,324 @@
+"""Blocked planning -> independent mitigation or deliberate operator deferral."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from codegrinder import blocker_handler as handler, engine, operator_resume
+from codegrinder.config import ConfigurationError, load_config
+from codegrinder.interfaces import PreflightResult
+from codegrinder.prompt_artifacts import PromptArtifactError
+
+SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
+PID = "PR-001"
+HEAD = "a" * 40
+BASELINE = {"head": HEAD, "dirty": False, "fingerprint": "unchanged", "path_count": 0}
+BLOCK = "Provider rejected the required conditional policy."
+PLAN = "## Scope\n" + "Detailed implementation and qualification. " * 16 + (
+    "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions"
+)
+MITIGATION = {"status": "MITIGATION_PROPOSED", "summary": "A supported exact conditional policy exists.",
+              "resolution_prompt": "Qualify the stricter condition without relaxing any tests."}
+DEFER = {"status": "OPERATOR_REQUIRED", "summary": "No verified compatible policy; choose a supported provider.",
+         "resolution_prompt": ""}
+
+
+class TestBlockerConfiguration(unittest.TestCase):
+    def test_inheritance_includes_effective_plan_routes_and_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "grind.toml").write_text(
+                '[steps.plan]\nmodel="custom-model"\nreasoning_effort="medium"\nmax_attempts=4\n'
+                '[[steps.plan.overrides]]\nfrom_attempt=2\nadapter="codex"\n'
+                'model="escalated-model"\nreasoning_effort="xhigh"\n'
+            )
+            conf = load_config(cwd=root)
+            self.assertTrue(conf.blocker_inherited)
+            self.assertEqual(conf.plan, conf.blocker)
+            self.assertEqual(4, conf.attempt_limits["blocker"])
+            self.assertEqual(conf.attempt_routes["plan"], conf.attempt_routes["blocker"])
+            self.assertIsNot(conf.attempt_routes["plan"], conf.attempt_routes["blocker"])
+            self.assertEqual(conf.blocker, conf.blocker_adapter().identity())
+
+    def test_explicit_override_inherits_scalar_defaults_not_route_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "grind.toml").write_text(
+                '[steps.plan]\nmodel="planner-model"\nmax_attempts=4\n'
+                '[[steps.plan.overrides]]\nfrom_attempt=2\nadapter="codex"\n'
+                'model="escalated-model"\nreasoning_effort="xhigh"\n'
+                '[steps.blocker]\nreasoning_effort="xhigh"\nmax_attempts=2\n'
+            )
+            conf = load_config(cwd=root)
+            self.assertFalse(conf.blocker_inherited)
+            self.assertEqual("planner-model", conf.blocker["model"])
+            self.assertEqual("xhigh", conf.blocker["reasoning_effort"])
+            self.assertEqual(2, conf.attempt_limits["blocker"])
+            self.assertEqual([], conf.attempt_routes["blocker"]["overrides"])
+            for invalid in ('adapter="pi"', 'max_attempts=0', 'provider="vendor"', 'reasoning_effort="max"'):
+                (root / "grind.toml").write_text("[steps.blocker]\n" + invalid + "\n")
+                with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
+                    load_config(cwd=root)
+
+    def test_invalid_structured_decisions(self):
+        for invalid in (
+            None, {}, {**MITIGATION, "status": "READY"}, {**MITIGATION, "resolution_prompt": ""},
+            {**DEFER, "resolution_prompt": "Do it anyway"}, {**DEFER, "summary": " "},
+            {**DEFER, "extra": True}, {**DEFER, "summary": "\0"},
+            {**DEFER, "summary": "x" * (handler.MAX_DECISION_BYTES + 1)},
+        ):
+            with self.subTest(status=type(invalid).__name__), self.assertRaisesRegex(ValueError, "BLOCKER_RESPONSE_INVALID"):
+                handler.validate_decision(invalid)
+
+
+class TestBlockerWorkflow(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        (self.repo / ".git").mkdir()
+        self.roadmap = root / "roadmap.md"
+        self.roadmap.write_text(SAMPLE.read_text())
+        self.guide = root / "guide.md"
+        self.guide.write_text("Original guide and mandatory safety invariants")
+        self.state = root / "state"
+        self.planner, self.coder, self.reviewer, self.blocker = (Mock() for _ in range(4))
+        for phase, adapter in (("plan", self.planner), ("code", self.coder),
+                               ("review", self.reviewer), ("plan", self.blocker)):
+            adapter.identity.return_value = {"adapter": "fake", "model": phase}
+            adapter.preflight.return_value = PreflightResult.passed()
+        self.blocker.execute.side_effect = self.propose
+        self.planner.execute.side_effect = self.block_plan
+        self.worker = self.new_worker()
+        self.entry = self.worker.entry(PID)
+        self.wt = self.worker.wt(PID)
+        self.wt.mkdir(parents=True)
+        (self.wt / ".git").write_text("gitdir: fake")
+        for name, target, value in (
+            ("source_process", "codegrinder.operator_resume.process_status", "EXITED"),
+            ("handler_process", "codegrinder.blocker_handler.process_status", "EXITED"),
+            ("recover_process", "codegrinder.recovery_runner.process_status", "EXITED"),
+            ("source_snapshot", "codegrinder.operator_resume.worktree_snapshot", BASELINE),
+            ("handler_snapshot", "codegrinder.blocker_handler.worktree_snapshot", BASELINE),
+            ("recovery_snapshot", "codegrinder.recovery_runner.worktree_snapshot", BASELINE),
+            ("baseline", "codegrinder.engine.worktree_snapshot", BASELINE),
+            ("paths", "codegrinder.engine.modified_paths", set()),
+            ("clean", "codegrinder.engine.require_clean", None),
+            ("process_identity", "codegrinder.engine.process_identity", {"pid": 123, "boot_id": "test", "start_ticks": "1"}),
+            ("remote", "codegrinder.publication.remote_head", None),
+            ("repository", "codegrinder.publication.origin_repository", "github.com/test/project"),
+            ("remote_pr", "codegrinder.publication.lookup_pr", None),
+        ):
+            setattr(self, name, self.enterContext(patch(target, return_value=value)))
+        self.enterContext(patch.object(engine, "git", side_effect=self.git))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+
+    def new_worker(self, *, enabled=True):
+        worker = engine.Controller(self.repo, self.roadmap, self.state, self.guide,
+                                   planner=self.planner, coder=self.coder, reviewer=self.reviewer,
+                                   blocker=self.blocker if enabled else None)
+        self.addCleanup(worker.logs.close)
+        return worker
+
+    def git(self, cwd, *args, **kwargs):
+        if args == ("branch", "--show-current"):
+            return self.worker._branch(PID)
+        if args == ("rev-parse", "HEAD"):
+            return HEAD
+        return ""
+
+    def pr(self):
+        return self.worker.config["prs"][0]
+
+    def response(self, task, data):
+        if task.on_process_started:
+            task.on_process_started(123)
+        return data
+
+    def block_plan(self, task):
+        return self.response(task, {"status": "BLOCKED", "blocker": BLOCK, "plan_markdown": ""})
+
+    def ready_plan(self, task):
+        return self.response(task, {"status": "READY", "blocker": "", "plan_markdown": PLAN})
+
+    def propose(self, task):
+        return self.response(task, MITIGATION)
+
+    def defer(self, task):
+        return self.response(task, DEFER)
+
+    def prepare_blocked(self):
+        with self.assertRaises(engine.PlanningBlocked) as exc:
+            self.worker.advance(self.pr())
+        source = self.entry["execution"].copy()
+        self.assertEqual("SUCCEEDED", source["status"])
+        self.assertEqual("BLOCKED", source["step_result"]["verdict"])
+        self.assertTrue(handler.schedule(self.worker, PID, str(exc.exception)))
+        self.assertEqual("BLOCKER", self.entry["stage"])
+        return source
+
+    def execute_handler(self):
+        self.assertTrue(self.worker.advance(self.pr()))
+        self.assertEqual("BLOCKER", self.entry["stage"])
+        result = self.entry["execution"].copy()
+        self.assertEqual("SUCCEEDED", result["status"])
+        self.assertTrue(self.worker.advance(self.pr()))
+        return result
+
+    def test_initial_mitigation_replans_without_operator_or_new_branch(self):
+        source = self.prepare_blocked()
+        before = self.worker._attempt_path(PID, source["id"]).read_bytes()
+        result = self.execute_handler()
+        self.assertEqual("PLAN", self.entry["stage"])
+        self.assertEqual("MITIGATION_PROPOSED", result["step_result"]["verdict"])
+        self.assertEqual("POSITIVE", result["step_result"]["functional_outcome"])
+        self.assertEqual({"plan": 1, "code": 0, "review": 0, "blocker": 1}, self.entry["step_attempt_counts"])
+        self.assertEqual(0, self.entry["fixups"])
+        self.assertEqual(before, self.worker._attempt_path(PID, source["id"]).read_bytes())
+        self.assertNotIn("resume_prompts", self.entry)
+        task = self.blocker.execute.call_args.args[0]
+        self.assertIn(BLOCK, task.prompt)
+        self.assertIn("Original guide", task.prompt)
+        decision = task.artifacts / "decision.json"
+        self.assertEqual(MITIGATION, json.loads(decision.read_text()))
+        self.assertEqual(0o600, decision.stat().st_mode & 0o777)
+        self.assertEqual("BLOCKER", json.loads(Path(task.prompt_input.manifest_path).read_text())["stage"])
+        self.planner.execute.side_effect = self.ready_plan
+        # Reload the saved checkpoint between mitigation and planning.
+        self.worker = self.new_worker()
+        self.entry = self.worker.entry(PID)
+        self.worker.advance(self.pr())
+        self.assertEqual("CODE", self.entry["stage"])
+        self.assertNotIn("active_blocker", self.entry)
+        self.assertEqual(2, self.entry["step_attempt_counts"]["plan"])
+        self.assertIn(MITIGATION["resolution_prompt"], self.planner.execute.call_args.args[0].prompt)
+        self.assertIn("not operator authorization", self.planner.execute.call_args.args[0].prompt)
+        self.coder.execute.assert_not_called()
+
+    def test_published_replan_defers_then_manual_resume_keeps_original_pr(self):
+        self.worker._persist_handoff(PID, "plan.md", PLAN.encode())
+        self.entry["active_plan"] = "plan.md"
+        self.entry.update({"stage": "REVIEW", "published_head": HEAD, "pr_number": 157,
+                           "pr_url": "https://github.com/test/project/pull/157"})
+        self.worker._start_replan(PID, source="codex_review", summary="Correct the implementation",
+                                  reviewed_head=HEAD, review_markdown=PLAN)
+        self.remote.return_value = HEAD
+        self.remote_pr.return_value = {
+            "number": 157, "url": self.entry["pr_url"], "state": "OPEN", "headRefOid": HEAD,
+            "headRefName": self.worker._branch(PID), "baseRefName": "main", "isCrossRepository": False,
+        }
+        self.blocker.execute.side_effect = self.defer
+        source = self.prepare_blocked()
+        result = self.execute_handler()
+        self.assertEqual("STOPPED", self.entry["stage"])
+        self.assertEqual(("SUCCEEDED", "BLOCKED", "OPERATOR_REQUIRED"),
+                         tuple(result["step_result"][key] for key in ("execution_status", "functional_outcome", "verdict")))
+        self.assertTrue(operator_resume.planning_resume_candidate(self.entry))
+        self.assertEqual(2, self.worker.process(follow=False, selected_pr_id=PID))
+        self.blocker.execute.assert_called_once()
+        self.worker = self.new_worker()
+        self.entry = self.worker.entry(PID)
+        operator_resume.admit_resume(self.worker, PID, b"Operator confirms the supported approach.")
+        self.planner.execute.side_effect = self.ready_plan
+        self.worker.advance(self.pr())
+        self.assertEqual("CODE_FIXUP", self.entry["stage"])
+        self.assertEqual(157, self.entry["pr_number"])
+        self.assertEqual(HEAD, self.entry["published_head"])
+        self.assertEqual(1, self.entry["fixups"])
+        self.assertEqual(source["id"], self.entry["resume_prompts"][0]["attempt_id"])
+        prompt = self.planner.execute.call_args.args[0].prompt
+        for fragment in (BLOCK, DEFER["summary"], "Correct the implementation", "Operator confirms"):
+            self.assertIn(fragment, prompt)
+
+    def test_repeat_block_and_budgets_prevent_loop(self):
+        self.prepare_blocked()
+        self.execute_handler()
+        with self.assertRaises(engine.PlanningBlocked) as exc:
+            self.worker.advance(self.pr())
+        self.assertFalse(handler.schedule(self.worker, PID, str(exc.exception)))
+        self.blocker.execute.assert_called_once()
+        self.worker.stop(PID, str(exc.exception), blocked=True)
+        self.assertTrue(operator_resume.planning_resume_candidate(self.entry))
+
+    def test_exhausted_planning_budget_prevents_handler(self):
+        self.worker.attempt_limits["plan"] = 1
+        with self.assertRaises(engine.PlanningBlocked) as exc:
+            self.worker.advance(self.pr())
+        self.assertFalse(handler.schedule(self.worker, PID, str(exc.exception)))
+        self.blocker.execute.assert_not_called()
+
+    def test_exhausted_handler_budget_does_not_forbid_operator_resume(self):
+        self.worker.attempt_limits["blocker"] = 1
+        self.prepare_blocked()
+        self.blocker.execute.side_effect = self.defer
+        self.execute_handler()
+        operator_resume.admit_resume(self.worker, PID, b"New operator evidence.")
+        self.assertEqual("PLAN", self.entry["stage"])
+
+    def test_handler_cannot_mutate_worktree(self):
+        self.prepare_blocked()
+        self.handler_snapshot.return_value = {**BASELINE, "dirty": True}
+        with self.assertRaisesRegex(ValueError, "BLOCKER_WORKTREE_CHANGED"):
+            self.worker.advance(self.pr())
+        self.assertEqual("FAILED", self.entry["execution"]["status"])
+        self.coder.execute.assert_not_called()
+
+    def test_tampered_decision_cannot_authorize_planning(self):
+        self.prepare_blocked()
+        self.execute_handler()
+        task = self.blocker.execute.call_args.args[0]
+        (task.artifacts / "decision.json").write_text(json.dumps(DEFER))
+        with self.assertRaises(PromptArtifactError):
+            self.worker.advance(self.pr())
+        self.assertEqual(1, self.entry["step_attempt_counts"]["plan"])
+
+    def test_recovery_after_result_before_terminal_journal(self):
+        self.prepare_blocked()
+        real_finish = self.worker._finish_attempt
+
+        def crash(pid, status, reason=""):
+            if self.entry["stage"] == "BLOCKER":
+                raise KeyboardInterrupt
+            return real_finish(pid, status, reason)
+
+        with patch.object(self.worker, "_finish_attempt", side_effect=crash), self.assertRaises(KeyboardInterrupt):
+            self.worker.advance(self.pr())
+        self.assertEqual("RUNNING", self.entry["execution"]["status"])
+        self.worker = self.new_worker()
+        self.entry = self.worker.entry(PID)
+        self.worker.recover_interrupted()
+        self.assertEqual("SUCCEEDED", self.entry["execution"]["status"])
+        self.worker.advance(self.pr())
+        self.assertEqual("PLAN", self.entry["stage"])
+        self.blocker.execute.assert_called_once()
+
+    def test_upgrade_preserves_old_stopped_checkpoint_for_manual_resume(self):
+        # Create a pre-handler state using the compatible injected API.
+        self.worker.logs.close()
+        self.worker.state_file.unlink()
+        self.worker = self.new_worker(enabled=False)
+        self.entry = self.worker.entry(PID)
+        with self.assertRaises(engine.PlanningBlocked) as exc:
+            self.worker.advance(self.pr())
+        self.worker.stop(PID, str(exc.exception), blocked=True)
+        previous = self.entry["execution"].copy()
+        self.worker = self.new_worker()
+        self.entry = self.worker.entry(PID)
+        self.assertEqual(previous, self.entry["execution"])
+        self.assertEqual({"plan": 1, "code": 0, "review": 0, "blocker": 0}, self.entry["step_attempt_counts"])
+        self.assertEqual("STOPPED", self.entry["stage"])
+        self.blocker.execute.assert_not_called()
+        operator_resume.admit_resume(self.worker, PID, b"New operator input")
+        self.assertEqual("PLAN", self.entry["stage"])
+
+
+if __name__ == "__main__":
+    unittest.main()
