@@ -399,9 +399,15 @@ class ValidationEdges(unittest.TestCase):
             p.write_text("invalid-json\n")
             with self.assertRaisesRegex(engine.StopWorkflow, "PI_INVALID_JSONL"):
                 engine.check_pi_events(p)
-            p.write_text('\n'.join([json.dumps({"type": "agent_settled", "aborted": False}),
-                                    json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "error"}})]))
-            with self.assertRaisesRegex(engine.StopWorkflow, "PI_INCOMPLETE"):
+            # A message arriving after settlement is a distinct protocol error.
+            settled = {"type": "agent_settled", "aborted": False}
+            failed_message = {"type": "message_end", "message": {"role": "assistant", "stopReason": "error"}}
+            p.write_text('\n'.join(map(json.dumps, (settled, failed_message))))
+            with self.assertRaisesRegex(engine.StopWorkflow, "PI_MESSAGE_AFTER_SETTLED"):
+                engine.check_pi_events(p)
+            # In-order but unsuccessful assistant completion remains invalid.
+            p.write_text('\n'.join(map(json.dumps, (failed_message, settled))))
+            with self.assertRaisesRegex(engine.StopWorkflow, "PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL"):
                 engine.check_pi_events(p)
 
     def test_run_paths_and_require_clean(self):

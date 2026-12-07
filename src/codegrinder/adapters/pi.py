@@ -25,27 +25,114 @@ class PiAdapterError(AgentExecutionError):
     pass
 
 
-def validate_pi_events(text: str) -> None:
-    settled = None
-    last_assistant = None
+class PiCompletionError(PiAdapterError):
+    """An allowlisted terminal-event failure, never raw provider text."""
+
+    def __init__(self, code: str):
+        self.code = code
+        prefix = "PI_MESSAGE_AFTER_SETTLED" if code == "AFTER_SETTLED" else "PI_INCOMPLETE"
+        super().__init__(f"{prefix}: {code}")
+
+
+@dataclass
+class PiCompletion:
+    """Track the root invocation's final assistant and settled boundary.
+
+    Older Pi builds omit the abort flag. Accept that shape only with an
+    explicit final agent_end (willRetry=false) and successful assistant stop.
+    The explicit aborted=false form remains compatible with older streams
+    lacking agent_end. Never use agent_end alone as terminal evidence.
+    """
+
+    assistant: dict | None = None
+    settled: bool = False
+    aborted: bool | None = None
+    ended_without_retry: bool = False
+    retry_pending: bool = False
+    agent_running: bool = False
+
+    def observe(self, event: dict) -> None:
+        # Subagent events are not evidence for the root invocation.
+        if event.get("parentToolCallId") is not None:
+            return
+        kind = event["type"]
+        message = event.get("message")
+        assistant_end = (kind == "message_end" and isinstance(message, dict)
+                         and message.get("role") == "assistant")
+        if self.settled and (assistant_end or kind in {
+            "agent_start", "agent_end", "agent_settled", "turn_start",
+            "tool_execution_start", "tool_execution_end", "auto_retry_start", "auto_retry_end",
+            "compaction_start", "compaction_end", "message_start", "message_update",
+        }):
+            raise PiCompletionError("AFTER_SETTLED")
+        if kind == "agent_start":
+            self.agent_running = True
+            self.ended_without_retry = False
+            self.assistant = None
+        elif assistant_end:
+            self.assistant = message
+            self.ended_without_retry = False
+        elif kind == "agent_end":
+            self.agent_running = False
+            if "willRetry" in event and type(event["willRetry"]) is not bool:
+                raise PiCompletionError("INVALID_RETRY_FLAG")
+            if "willRetry" in event:
+                self.retry_pending = event["willRetry"]
+                self.ended_without_retry = not self.retry_pending
+            else:
+                self.ended_without_retry = False
+        elif kind == "auto_retry_start":
+            self.retry_pending = True
+            self.ended_without_retry = False
+        elif kind == "auto_retry_end":
+            if type(event.get("success")) is not bool:
+                raise PiCompletionError("INVALID_RETRY_FLAG")
+            self.retry_pending = not event["success"]
+        elif kind == "compaction_end" and "willRetry" in event:
+            if type(event["willRetry"]) is not bool:
+                raise PiCompletionError("INVALID_RETRY_FLAG")
+            if event["willRetry"]:
+                self.retry_pending = True
+                self.ended_without_retry = False
+        elif kind == "agent_settled":
+            if "aborted" in event and type(event["aborted"]) is not bool:
+                raise PiCompletionError("INVALID_ABORT_FLAG")
+            self.settled = True
+            self.aborted = event.get("aborted")
+
+    def finish(self) -> dict:
+        if not self.settled:
+            raise PiCompletionError("MISSING_SETTLED")
+        if self.aborted is True:
+            raise PiCompletionError("ABORTED")
+        if self.retry_pending or (self.agent_running and self.aborted is None):
+            raise PiCompletionError("RETRY_OR_RUN_PENDING")
+        if self.aborted is None and not self.ended_without_retry:
+            raise PiCompletionError("MISSING_TERMINAL_EVIDENCE")
+        if self.assistant is None:
+            raise PiCompletionError("MISSING_ASSISTANT")
+        if self.assistant.get("stopReason") != "stop":
+            raise PiCompletionError("ASSISTANT_NOT_SUCCESSFUL")
+        return self.assistant
+
+
+def decode_pi_event(line: str) -> dict:
+    try:
+        event = json.loads(line)
+    except (ValueError, TypeError) as exc:
+        raise PiAdapterError("PI_INVALID_JSONL") from exc
+    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+        raise PiAdapterError("PI_INVALID_JSONL: object/event type required")
+    return event
+
+
+def validate_pi_events(text: str) -> dict:
+    completion = PiCompletion()
+    # LF only: U+2028/U+2029 inside JSON strings are not record boundaries.
     for line in text.split("\n"):
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except (ValueError, TypeError) as exc:
-            raise PiAdapterError("PI_INVALID_JSONL") from exc
-        if not isinstance(event, dict):
-            raise PiAdapterError("PI_INVALID_JSONL: expected object event")
-        if event.get("type") == "agent_settled":
-            settled = event
-        if event.get("type") == "message_end" and isinstance(event.get("message"), dict):
-            if event["message"].get("role") == "assistant":
-                last_assistant = event["message"]
-    if settled is None or settled.get("aborted") is not False:
-        raise PiAdapterError("PI_INCOMPLETE: no successful agent_settled event")
-    if last_assistant is None or last_assistant.get("stopReason") in ("error", "aborted", "length", "pending", "toolUse"):
-        raise PiAdapterError("PI_INCOMPLETE: last assistant message did not finish normally")
+        if line.strip():
+            completion.observe(decode_pi_event(line))
+    return completion.finish()
 
 
 @dataclass(frozen=True)
@@ -81,6 +168,7 @@ class PiAdapter:
     def preflight(self, task: PreflightTask) -> PreflightResult:
         """Check auth and run a no-tools, no-session probe on the selected model."""
         timeout = max(1, min(task.timeout_seconds, 90))
+        probe_started = False
         try:
             auth = subprocess.run(
                 [
@@ -94,6 +182,7 @@ class PiAdapter:
             # Output is deliberately not logged (it may contain sensitive data).
             if auth.returncode:
                 return PreflightResult.failed(auth_code(auth.stderr) or "AUTH_NOT_READY")
+            probe_started = True
             probe = subprocess.run(
                 [
                     self.executable, "--mode", "json", "--no-session", "--no-tools",
@@ -108,35 +197,35 @@ class PiAdapter:
         except FileNotFoundError:
             return PreflightResult.failed("HARNESS_NOT_INSTALLED")
         except subprocess.TimeoutExpired:
-            return PreflightResult.failed("MODEL_PROBE_TIMEOUT")
+            return PreflightResult.failed("MODEL_PROBE_TIMEOUT" if probe_started else "AUTHENTICATION_CHECK_TIMEOUT")
+        except UnicodeError:
+            return PreflightResult.failed("MODEL_PROBE_INVALID_OUTPUT" if probe_started else "AUTHENTICATION_CHECK_FAILED")
         except OSError:
             return PreflightResult.failed("HARNESS_EXECUTION_FAILED")
-        failure_code = auth_code(probe.stderr) or pi_event_auth_code(probe.stdout)
+        failure_code = pi_event_auth_code(probe.stdout)
         if failure_code:
             return PreflightResult.failed(failure_code)
         if probe.returncode:
-            return PreflightResult.failed("MODEL_PROBE_FAILED")
+            return PreflightResult.failed(auth_code(probe.stderr) or "MODEL_PROBE_FAILED")
         try:
-            validate_pi_events(probe.stdout)
-            assistant = None
-            for line in probe.stdout.splitlines():
-                event = json.loads(line)
-                message = event.get("message") if isinstance(event, dict) else None
-                if event.get("type") == "message_end" and isinstance(message, dict):
-                    if message.get("role") == "assistant":
-                        assistant = message
-            if assistant is None or not any(
-                isinstance(item, dict)
-                and item.get("type") == "text"
-                and "CODEGRINDER_PREFLIGHT_OK" in str(item.get("text", ""))
-                for item in assistant.get("content", [])
-            ):
+            assistant = validate_pi_events(probe.stdout)
+            content = assistant.get("content")
+            if not isinstance(content, list) or not content:
                 return PreflightResult.failed("MODEL_PROBE_UNVERIFIED")
-            # Pi permits fuzzy --model matching. Verify which provider/model
-            # actually answered, rather than accepting a different selection.
+            text = "".join(item["text"] for item in content
+                           if isinstance(item, dict) and item.get("type") == "text"
+                           and isinstance(item.get("text"), str))
+            if text.strip() != "CODEGRINDER_PREFLIGHT_OK":
+                return PreflightResult.failed("MODEL_PROBE_UNVERIFIED")
+            # Pi permits fuzzy --model matching. Verify the actual selection.
             if (assistant.get("provider") != self.provider
                     or assistant.get("model") != self.model):
                 return PreflightResult.failed("MODEL_SELECTION_MISMATCH")
+            if ("thinkingLevel" in assistant
+                    and assistant["thinkingLevel"] != self.reasoning_effort):
+                return PreflightResult.failed("MODEL_THINKING_MISMATCH")
+        except PiCompletionError as exc:
+            return PreflightResult.failed("PI_PROBE_" + exc.code)
         except (PiAdapterError, ValueError, TypeError, AttributeError):
             return PreflightResult.failed("MODEL_PROBE_INVALID_OUTPUT")
         return PreflightResult.passed()
@@ -197,8 +286,7 @@ class PiAdapter:
         tool_calls = 0
         failed_tools = 0
         session_id: str | None = None
-        settled = False
-        assistant: dict | None = None
+        completion = PiCompletion()
         progress_sequence = 0
         updates = 0
         max_line_bytes = 4 * 1024 * 1024
@@ -226,28 +314,22 @@ class PiAdapter:
                 task.on_progress(progress)
 
         def consume(raw: bytes, progress_file) -> None:
-            nonlocal event_count, tool_calls, failed_tools, session_id, settled, assistant, updates
+            nonlocal event_count, tool_calls, failed_tools, session_id, updates
             if len(raw) > max_line_bytes:
                 raise PiAdapterError("PI_EVENT_TOO_LARGE")
             try:
-                event = json.loads(raw.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError) as exc:
+                event = decode_pi_event(raw.decode("utf-8"))
+            except UnicodeDecodeError as exc:
                 raise PiAdapterError("PI_INVALID_JSONL") from exc
-            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
-                raise PiAdapterError("PI_INVALID_JSONL: object/event type required")
+            completion.observe(event)
             event_count += 1
             if event_count > 1_000_000:
                 raise PiAdapterError("PI_EVENT_COUNT_LIMIT")
             kind = event["type"]
             if kind == "session" and isinstance(event.get("id"), str):
                 session_id = event["id"][:128]
-            if kind == "agent_settled":
-                settled = event.get("aborted") is False
             if kind == "message_end" and isinstance(event.get("message"), dict):
                 if event["message"].get("role") == "assistant":
-                    if settled:
-                        raise PiAdapterError("PI_MESSAGE_AFTER_SETTLED")
-                    assistant = event["message"]
                     record("assistant_message", progress_file)
             elif kind == "tool_execution_start":
                 tool_calls += 1
@@ -323,6 +405,7 @@ class PiAdapter:
             await _terminate_process(process)
             raise
 
+        assistant = completion.assistant
         if assistant is not None and assistant.get("stopReason") == "error":
             failure = runtime_failure(AuthTarget("pi", self.provider, self.model), assistant.get("errorMessage"))
             if failure is not None:
@@ -333,8 +416,7 @@ class PiAdapter:
             if failure is not None:
                 raise failure
             raise PiAdapterError(f"PI_FAILED({process.returncode})")
-        if not settled or assistant is None or assistant.get("stopReason") != "stop":
-            raise PiAdapterError("PI_INCOMPLETE: missing successful settled assistant")
+        assistant = completion.finish()
         if (
             assistant.get("provider") is not None
             and assistant.get("provider") != self.provider

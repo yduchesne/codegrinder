@@ -11,6 +11,8 @@ import re
 import subprocess
 from dataclasses import dataclass
 
+from .preflight import preflight_failure_category, preflight_failure_reason
+
 EXECUTION_STATUSES = frozenset({"SUCCEEDED", "FAILED", "INTERRUPTED"})
 FUNCTIONAL_OUTCOMES = frozenset({"POSITIVE", "NEGATIVE", "BLOCKED", "PENDING"})
 FAILURE_CATEGORIES = frozenset({"ENVIRONMENT", "PROTOCOL", "CONFIGURATION", "RECOVERY"})
@@ -108,6 +110,8 @@ def execution_error(exc: Exception) -> tuple[str, str]:
         "CODING_RESULT_INVALID", "CODING_REPORT_", "PROMPT_",
     )):
         return "PROTOCOL", code
+    if code == "ADAPTER_PREFLIGHT_FAILED":
+        return preflight_failure_category(preflight_failure_reason(msg) or "UNKNOWN_ERROR"), code
     if code.startswith((
         "PI_FAILED", "PI_LAUNCH", "PI_TIMEOUT", "CODEX_FAILED",
         "COMMAND_FAILED", "CI_STATUS_UNAVAILABLE", "ADAPTER_PREFLIGHT",

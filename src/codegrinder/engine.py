@@ -49,6 +49,7 @@ from .selection_override import (
 )
 from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
+from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
 from .prompt_artifacts import (
     MAX_CHECK_LOG_BYTES, PromptInput, fingerprint, json_bytes,
@@ -259,23 +260,11 @@ def validate_review(data):
 
 
 def check_pi_events(path: Path):
-    settled = None
-    last_assistant = None
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError as e:
-            raise StopWorkflow("PI_INVALID_JSONL: " + str(e))
-        if event.get("type") == "agent_settled":
-            settled = event
-        if event.get("type") == "message_end" and event.get("message", {}).get("role") == "assistant":
-            last_assistant = event["message"]
-    if settled is None or settled.get("aborted") is not False:
-        raise StopWorkflow("PI_INCOMPLETE: no successful agent_settled event")
-    if last_assistant is None or last_assistant.get("stopReason") in ("error", "aborted", "length", "pending", "toolUse"):
-        raise StopWorkflow("PI_INCOMPLETE: last assistant message did not finish normally")
+    from .adapters.pi import PiAdapterError, validate_pi_events
+    try:
+        validate_pi_events(path.read_text(encoding="utf-8"))
+    except PiAdapterError as exc:
+        raise StopWorkflow(str(exc)) from exc
 
 
 @contextmanager
@@ -306,6 +295,7 @@ class DefaultOrchestrator:
         )
         self.context = context
         self.authentication = authentication
+        self._preflight_retries: dict[str, str] = {}
         self.attempt_limits = dict(context.attempt_limits or DEFAULT_MAX_ATTEMPTS)
         if set(self.attempt_limits) != {"plan", "code", "review"} or any(
             type(v) is not int or not 1 <= v <= 100 for v in self.attempt_limits.values()
@@ -555,16 +545,11 @@ class DefaultOrchestrator:
         if not isinstance(result, PreflightResult):
             raise StopWorkflow(f"ADAPTER_PREFLIGHT_INVALID: phase={step}")
         if not result.ok:
-            code = result.code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", result.code) else "UNKNOWN_ERROR"
+            code = safe_preflight_code(result.code)
             self._check_preflight_auth_error(identity, code)
-            raise StopWorkflow(
-                f"ADAPTER_PREFLIGHT_FAILED: phase={step} "
-                f"adapter={identity.get('adapter', '<unknown>')} "
-                f"model={identity.get('model', '<unknown>')} "
-                f"reasoning_effort={identity.get('reasoning_effort', '<unknown>')} "
-                f"reason={code}; check the selected provider/model's "
-                f"supported reasoning levels and authentication"
-            )
+            self.logs.emit("ATTEMPT_ADAPTER_PREFLIGHT", step=step, state="PREFLIGHT",
+                           disposition="FAILED", level="ERROR", error_code=code)
+            raise StopWorkflow(preflight_failure_message(step, identity, code))
         self.logs.emit(
             "ATTEMPT_ADAPTER_PREFLIGHT", step=step, state="PREFLIGHT",
             disposition="SUCCEEDED",
@@ -682,8 +667,9 @@ class DefaultOrchestrator:
         self.logs.emit("WORKFLOW_STOPPED", pr_id=pid, state=terminal,
                        disposition="BLOCKED" if blocked else "FAILED",
                        level="WARNING" if blocked else "ERROR",
-                       error_code=safe_error_code(StopWorkflow(reason)))
-        print("STOP: " + reason, file=sys.stderr, flush=True)
+                       error_code=preflight_failure_reason(reason)
+                       or safe_error_code(StopWorkflow(reason.removeprefix("StopWorkflow: "))))
+        print("STOP: " + reason.removeprefix("StopWorkflow: "), file=sys.stderr, flush=True)
 
     def _work_name(self, pid: str) -> str:
         """Derive safe Git/worktree/artifact naming from pinned override metadata."""
@@ -782,7 +768,10 @@ class DefaultOrchestrator:
             if old.get("status") == "RUNNING":
                 raise StopWorkflow(f"UNRECONCILED_ATTEMPT: {pid}")
             if old.get("status") == "FAILED" and ent.get("stage") == old.get("stage"):
-                raise StopWorkflow(f"FAILED_ATTEMPT_REQUIRES_RECONCILIATION: {pid}")
+                # Only a fresh locked reconciliation can authorize replacing
+                # this pointer. The failed attempt's audit file is retained.
+                if self._preflight_retries.pop(pid, None) != old.get("id"):
+                    raise StopWorkflow(f"FAILED_ATTEMPT_REQUIRES_RECONCILIATION: {pid}")
         counter = ent.get("attempt_counter", 0)
         if type(counter) is not int or counter < 0:
             raise StopWorkflow("EXECUTION_COUNTER_INVALID")
@@ -1532,6 +1521,9 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             self._finish_attempt(pid, "SUCCEEDED")
             raise
         except Exception as exc:
+            preflight_reason = preflight_failure_reason(str(exc))
+            if preflight_reason is not None:
+                self._update_attempt(pid, preflight_reason=preflight_reason)
             existing = self.entry(pid)["execution"].get("step_result")
             if existing is None:
                 category, code = execution_error(exc)
@@ -1558,6 +1550,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
 
     def recover_interrupted(self) -> None:
         """Resolve incomplete executions before any PR step or model preflight."""
+        self._preflight_retries.clear()
         RecoveryCoordinator(self).reconcile()
 
     def next_pr(self, pr_id: str | None = None) -> dict | None:
@@ -1716,17 +1709,13 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                 raise
             if not result.ok:
                 # Never include raw harness output, credentials or tokens.
-                safe_code = result.code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", result.code) else "UNKNOWN_ERROR"
+                safe_code = safe_preflight_code(result.code)
                 self.logs.emit("STEP_FINISH", step=f"preflight_{phase}",
                                state="PREFLIGHT", disposition="FAILED", level="ERROR",
                                duration_ms=int((time.monotonic()-started)*1000),
                                error_code=safe_code)
                 self._check_preflight_auth_error(identity, safe_code)
-                raise StopWorkflow(
-                    f"ADAPTER_PREFLIGHT_FAILED: phase={phase} "
-                    f"adapter={identity.get('adapter', '<unknown>')} "
-                    f"model={identity.get('model', '<unknown>')} reason={safe_code}"
-                )
+                raise StopWorkflow(preflight_failure_message(phase, identity, safe_code))
             self.logs.emit("STEP_FINISH", step=f"preflight_{phase}",
                            state="PREFLIGHT", disposition="SUCCEEDED",
                            duration_ms=int((time.monotonic()-started)*1000))

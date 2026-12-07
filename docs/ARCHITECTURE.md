@@ -72,7 +72,7 @@ flowchart TD
 
 A rejection never sends review findings straight to coding. Instead the orchestrator validates and pins the reviewer's proposed `review-plan-N.md`, persists its reference in `feedback-N.json`, asks the planner for `plan-fixup-N.md` incorporating the previous plan, feedback, code, tests, decision matrix, and stop conditions, and only then permits `CODE_FIXUP`. Verification failures follow the same replan-first principle. Independent `max_attempts` budgets for the plan, code and review steps bound agent invocations throughout each PR Cycle, including Correction Cycles; exhausting a budget moves the PR to `BLOCKED` (see [Terminology](TERMINOLOGY.md#execution-hierarchy)). The selector does not advance until the corresponding GitHub PR is **confirmed merged** on the expected base; status words such as `DONE` in Markdown are only hints requiring reconciliation.
 
-For a fixed-adapter Workflow, the CLI runs the configured adapters' preflights at startup (after restart reconciliation). With attempt routing enabled, it statically validates **all** routes at load time, then preflights only the **currently selected adapter** immediately before each Step Attempt. Codex checks login and makes an ephemeral read-only model probe; Pi checks authentication and runs a no-tools/no-session model probe, rejecting unexpected provider/model substitution. Errors stop execution without model substitution. `grind explain` performs **none** of these agent or GitHub operations.
+For a fixed-adapter Workflow, the CLI runs the configured adapters' preflights at startup (after restart reconciliation). With attempt routing enabled, it statically validates **all** routes at load time, then preflights only the **currently selected adapter** immediately before each Step Attempt. Codex checks login and makes an ephemeral read-only model probe; Pi checks authentication and runs a no-tools/no-session model probe, rejecting unexpected provider/model substitution. Errors stop execution without model substitution, and the safe machine reason determines the diagnostic hint. A routed `ADAPTER_PREFLIGHT_FAILED` before any agent admission/launch can be retried on a subsequent ordinary `grind run` only after locked journal, admission, worktree and pinned handoff reconciliation. Legacy `STOPPED` preflight checkpoints can be recovered by that same proof; failed journals are preserved, and no attempt budget is reset. `grind explain` performs **none** of these agent or GitHub operations.
 
 ## Attempt Routing and selected-adapter recovery
 
@@ -648,7 +648,7 @@ intermediate assistant/tool messages, and terminal events. The adapter drains
 stdout/stderr concurrently to restricted diagnostic artifacts, but does **not**
 pass that full stream to Codex. It selects the **last completed assistant
 `message_end`**, checks that the process exited successfully and the agent
-emitted a non-aborted `agent_settled`, verifies provider/model identity, and
+emitted a successful root `agent_settled` (explicit `aborted: false`, or an omitted abort flag with a final `agent_end` reporting `willRetry: false` and no outstanding retry), verifies provider/model identity, and
 extracts only `type: "text"` content blocks. Tool results, thinking blocks,
 intermediate assistant messages and raw stderr are excluded.
 

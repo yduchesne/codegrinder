@@ -13,8 +13,12 @@ from typing import Any, NoReturn
 from .interfaces import CodingResult
 from .coding_reports import CodingReportError, verified_report
 from .step_results import StepResult
-from .prompt_artifacts import PromptArtifactError, validate_prompt_input
-from .recovery import RecoveryError, process_status, validate_attempt, worktree_snapshot
+from .prompt_artifacts import PromptArtifactError, read_snapshot, validate_prompt_input
+from .preflight import preflight_failure_reason, safe_preflight_code
+from .selection import roadmap_hold_reason
+from .recovery import (
+    RecoveryError, preflight_retry_candidate, process_status, validate_attempt, worktree_snapshot,
+)
 
 
 class RecoveryCoordinator:
@@ -359,6 +363,166 @@ class RecoveryCoordinator:
             return
         self.block(pid, "RECOVERY_UNSUPPORTED_STAGE")
 
+    def retry_preflight(self, pr: dict, record: dict) -> None:
+        """Re-admit a provably unlaunched invocation without rewriting its audit.
+
+        The old FAILED result remains historical truth. A crash after the
+        restored stage is saved but before a fresh attempt is admitted must
+        repeat these checks. Authorization is in-memory, not a durable bypass.
+        """
+        from .engine import StopWorkflow, git, validate_plan
+        pid = pr["id"]
+        entry = self.c.entry(pid)
+        stage = record.get("stage")
+        attempt_id = record.get("id")
+        steps = {"PLAN": "plan", "REPLAN": "plan", "CODE": "code",
+                 "CODE_FIXUP": "code", "REVIEW": "review"}
+
+        def refuse(code: str) -> NoReturn:
+            # Do not overwrite the failed attempt to explain why it is unsafe.
+            self.c.logs.emit("RECOVERY_BLOCKED", pr_id=pid, state=entry["stage"],
+                             disposition="FAILED", level="ERROR", error_code=code)
+            raise StopWorkflow(f"{code}: {pid}; preflight retry requires manual reconciliation")
+
+        counter = entry.get("attempt_counter")
+        if (stage not in steps or type(counter) is not int or counter < 1
+                or attempt_id != f"{pid}-{counter:08d}" or record.get("pr_id") != pid
+                or record.get("stage_after") != stage
+                or record.get("launch_state") != "NOT_STARTED"
+                or not {"process", "result", "recovery"}.issubset(record)
+                or record.get("process") is not None or record.get("result") is not None
+                or record.get("recovery") is not None
+                or any(key in record for key in ("attempt_budget", "selected_adapter",
+                                                 "matched_from_attempt", "prompt_input",
+                                                 "prompt_provenance_version"))):
+            refuse("RECOVERY_PREFLIGHT_LAUNCH_UNPROVEN")
+        # An operator stop/hold is not automatically converted into a retry.
+        history = entry.get("history")
+        if not isinstance(history, list) or any(not isinstance(event, dict) for event in history):
+            refuse("RECOVERY_PREFLIGHT_STOP_UNPROVEN")
+        if entry.get("stage") == "STOPPED":
+            last = history[-1] if history else None
+            if (not isinstance(last, dict) or last.get("from") != stage
+                    or last.get("to") != "STOPPED"
+                    or last.get("reason") != entry.get("stopped_reason")
+                    or preflight_failure_reason(last.get("reason")) is None
+                    or ("preflight_reason" in record and
+                        record["preflight_reason"] != preflight_failure_reason(last.get("reason")))):
+                refuse("RECOVERY_PREFLIGHT_STOP_UNPROVEN")
+        elif entry.get("stage") != stage or entry.get("stopped_reason") is not None:
+            refuse("RECOVERY_PREFLIGHT_STOP_UNPROVEN")
+        if ("preflight_reason" in record and
+                safe_preflight_code(record["preflight_reason"]) != record["preflight_reason"]):
+            refuse("RECOVERY_PREFLIGHT_STOP_UNPROVEN")
+        # Require the full failed record, not merely its ID or stage, to agree.
+        audit = self.c._attempt_path(pid, attempt_id)
+        try:
+            if audit.resolve() != audit:
+                refuse("RECOVERY_PREFLIGHT_AUDIT_INVALID")
+            audited = json.loads(read_snapshot(audit, limit=1024 * 1024))
+        except (PromptArtifactError, OSError, ValueError, RuntimeError):
+            refuse("RECOVERY_PREFLIGHT_AUDIT_INVALID")
+        if audited != record:
+            refuse("RECOVERY_PREFLIGHT_AUDIT_MISMATCH")
+        try:
+            result = StepResult(**record["step_result"])
+        except (KeyError, TypeError, ValueError):
+            refuse("RECOVERY_PREFLIGHT_RESULT_INVALID")
+        history_results = entry.get("step_results")
+        if (result.stage != stage or result.step != steps[stage]
+                or result.attempt_id != attempt_id or result.execution_status != "FAILED"
+                or result.error_code != "ADAPTER_PREFLIGHT_FAILED"
+                or entry.get("last_step_result") != record["step_result"]
+                or not isinstance(history_results, list)
+                or any(not isinstance(item, dict) for item in history_results)
+                or [item for item in history_results if item.get("attempt_id") == attempt_id]
+                    != [record["step_result"]]):
+            refuse("RECOVERY_PREFLIGHT_RESULT_INVALID")
+        counts = entry.get("step_attempt_counts")
+        admissions = entry.get("step_attempt_admissions")
+        if (not isinstance(counts, dict) or set(counts) != {"plan", "code", "review"}
+                or any(type(n) is not int or n < 0 for n in counts.values())
+                or not isinstance(admissions, list)):
+            refuse("RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN")
+        seen: set[str] = set()
+        actual = {"plan": 0, "code": 0, "review": 0}
+        for admission in admissions:
+            if not isinstance(admission, dict):
+                refuse("RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN")
+            admitted_id = admission.get("attempt_id")
+            phase = admission.get("step")
+            if (not isinstance(admitted_id, str) or admitted_id == attempt_id
+                    or admitted_id in seen or phase not in ("plan", "code", "review")
+                    or not isinstance(admission.get("stage"), str)
+                    or admission["stage"] not in steps
+                    or steps[admission["stage"]] != phase):
+                refuse("RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN")
+            seen.add(admitted_id)
+            actual[phase] += 1
+            if type(admission.get("number")) is not int or admission["number"] != actual[phase]:
+                refuse("RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN")
+        if counts != actual:
+            refuse("RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN")
+        wt = self.c.wt(pid)
+        baseline = record.get("baseline")
+        if not isinstance(baseline, dict) or record.get("worktree") != str(wt):
+            refuse("RECOVERY_PREFLIGHT_BASELINE_UNPROVEN")
+        try:
+            path_ok = wt.resolve() == wt and (wt / ".git").exists()
+        except (OSError, RuntimeError):
+            refuse("RECOVERY_PREFLIGHT_WORKTREE_UNREADABLE")
+        if not path_ok:
+            refuse("RECOVERY_PREFLIGHT_BASELINE_UNPROVEN")
+        try:
+            current_branch = git(wt, "branch", "--show-current")
+            snapshot = worktree_snapshot(wt, git)
+        except (RecoveryError, StopWorkflow, OSError, ValueError):
+            refuse("RECOVERY_PREFLIGHT_WORKTREE_UNREADABLE")
+        if current_branch != self.c._branch(pid) or snapshot != baseline:
+            refuse("RECOVERY_PREFLIGHT_WORKTREE_CHANGED")
+        if stage in ("PLAN", "REVIEW") and baseline.get("dirty") is not False:
+            refuse("RECOVERY_PREFLIGHT_WORKTREE_CHANGED")
+        # No persisted prompt/manifest for this invocation may exist: the
+        # routed preflight precedes prompt persistence and agent admission.
+        for suffix in (".prompt.md", ".manifest.json"):
+            path = self.c._input_dir(pid) / (attempt_id + suffix)
+            if path.exists() or path.is_symlink():
+                refuse("RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN")
+        coding_results = entry.get("coding_results", [])
+        if (not isinstance(coding_results, list)
+                or any(not isinstance(item, dict) or item.get("attempt_id") == attempt_id
+                       for item in coding_results)
+                or entry.get("latest_coding_attempt") == attempt_id):
+            refuse("RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN")
+        if stage != "PLAN":
+            revision = entry.get("fixups")
+            if type(revision) is not int or revision < 0:
+                refuse("RECOVERY_PREFLIGHT_PLAN_INVALID")
+            plan_revision = revision - 1 if stage == "REPLAN" else revision
+            if plan_revision < 0 or (stage == "CODE" and revision != 0) or (
+                    stage == "CODE_FIXUP" and revision == 0):
+                refuse("RECOVERY_PREFLIGHT_PLAN_INVALID")
+            expected = "plan.md" if plan_revision == 0 else f"plan-fixup-{plan_revision}.md"
+            try:
+                name, markdown = self.c._active_plan(pid)
+                if entry.get("active_plan") != expected or name != expected:
+                    refuse("RECOVERY_PREFLIGHT_PLAN_INVALID")
+                validate_plan({"status": "READY", "plan_markdown": markdown})
+                if stage in ("REPLAN", "CODE_FIXUP"):
+                    if entry.get("active_feedback") != f"feedback-{revision}.json":
+                        refuse("RECOVERY_PREFLIGHT_PLAN_INVALID")
+                    self.c._load_feedback(pid, revision, role="current_feedback")
+            except (StopWorkflow, PromptArtifactError, OSError, ValueError):
+                refuse("RECOVERY_PREFLIGHT_PLAN_INVALID")
+        # Restore stage atomically with the transition history, retaining the
+        # old failed result and journal. No counter or plan is reset.
+        if entry["stage"] == "STOPPED":
+            entry.pop("stopped_reason", None)
+            self.c.transition(pid, stage, f"RECOVERY_PREFLIGHT_RETRY: {attempt_id}")
+        self.c._preflight_retries[pid] = attempt_id
+        self.c.logs.emit("RECOVERY_PREFLIGHT_RETRY", pr_id=pid, step=stage, state=stage,
+                         disposition="SUCCEEDED", error_code="ADAPTER_PREFLIGHT_FAILED")
+
     def reconcile(self) -> None:
         """No agent is invoked until all RUNNING attempts have been resolved."""
         for pr in self.c.config["prs"]:
@@ -372,6 +536,10 @@ class RecoveryCoordinator:
                 # a potentially repeated step merely because its stage exists.
                 from .engine import StopWorkflow
                 raise StopWorkflow(f"RECOVERY_LEGACY_STATE_REQUIRES_RECONCILIATION: {pid}")
+            if preflight_retry_candidate(ent):
+                if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
+                    self.retry_preflight(pr, record)
+                continue
             if isinstance(record, dict) and record.get("status") == "FAILED":
                 if ent.get("stage") == record.get("stage"):
                     from .engine import StopWorkflow
