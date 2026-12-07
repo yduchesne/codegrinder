@@ -171,7 +171,7 @@ def _validate_admissions(orch: Any, pid: str, entry: dict, record: dict) -> None
         if not isinstance(item, dict):
             raise ResumeError("RESUME_ADMISSIONS_INVALID")
         aid, stage, step = item.get("attempt_id"), item.get("stage"), item.get("step")
-        if (not _attempt_id(pid, aid) or aid in seen or not isinstance(stage, str)
+        if (not isinstance(aid, str) or not _attempt_id(pid, aid) or aid in seen or not isinstance(stage, str)
                 or not isinstance(step, str) or step not in actual or steps.get(stage) != step):
             raise ResumeError("RESUME_ADMISSIONS_INVALID")
         seen.add(aid)
