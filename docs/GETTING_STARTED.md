@@ -453,6 +453,11 @@ require manual reconciliation to prevent duplicate Git and agent actions.
 
 ## Continue after a planner asks for your input
 
+Codegrinder first attempts automatic read-only blocker handling. By default,
+the handler inherits the planning configuration. If it proposes a compatible
+mitigation, planning resumes automatically; if it reports `OPERATOR_REQUIRED`,
+read the indicated private decision artifact and supply the missing instructions.
+
 If Codegrinder reports `PLANNING_BLOCKED`, do not delete its saved state or
 start a competing PR. After resolving the question, use
 `grind resume --pr PR_ID --prompt-file correction.md` (or `--prompt` for

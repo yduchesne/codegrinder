@@ -46,7 +46,7 @@ class TestDocumentedConfiguration(unittest.TestCase):
         )
         conf = self.load(sample)
         self.assertEqual("pi", conf.code["adapter"])
-        self.assertEqual({"plan": 3, "code": 3, "review": 3}, conf.attempt_limits)
+        self.assertEqual({"plan": 3, "code": 3, "review": 3, "blocker": 3}, conf.attempt_limits)
         self.assertEqual("first", conf.prompt_lookup)
         self.assertEqual(Path(".codegrinder/prompts"), Path(*conf.prompt_directory.parts[-2:]))
 
@@ -89,7 +89,7 @@ class TestDocumentedConfiguration(unittest.TestCase):
         seeded = self.load(example.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as directory:
             defaults = load_config(cwd=Path(directory))
-        for attr in ("plan", "code", "review", "attempt_limits", "attempt_routes",
+        for attr in ("plan", "code", "review", "blocker", "attempt_limits", "attempt_routes",
                      "logging", "authentication", "prompt_lookup"):
             self.assertEqual(getattr(defaults, attr), getattr(seeded, attr), attr)
         self.assertIsNone(seeded.roadmap_path)

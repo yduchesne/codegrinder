@@ -76,7 +76,9 @@ ordering semantics. See [the header contract](docs/CONFIGURATION.md#optional-tem
 ## Per-attempt adapter routing requirements
 
 Agent selection is defined only by a **one-based**, per-PR-Cycle
-logical step attempt number. TOML overrides use
+logical step attempt number. BLOCKER has its own attempt counter; if its
+configuration table is absent, inherit the effective plan identity, limit
+and route schedule without resetting any prior attempts. TOML overrides use
 `[[steps.<step>.overrides]]` with `from_attempt`, **not**
 unrestricted conditional expressions. Validate strictly increasing
 thresholds and complete, adapter-specific configurations. The
@@ -156,3 +158,13 @@ used in their ordinary senses.
 Glossary updates document established concepts; they must **not** be used
 to silently authorize changes to Codegrinder's state machine, schemas,
 or operator safety contracts.
+
+## Automatic blocker handling
+
+Treat a valid blocked planner verdict as input to read-only investigation,
+not a permission to bypass the original architecture, roadmap, scope or
+mandatory checks. Preserve original blocked-planning and handler attempt
+journals, exact submitted prompts and immutable decisions. Distinguish
+MITIGATION_PROPOSED from OPERATOR_REQUIRED and from execution failure.
+A handler never produces coding authority; only an independently validated
+READY plan does. Operator deferrals remain stopped until explicit resume.

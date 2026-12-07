@@ -1,6 +1,6 @@
 # Codegrinder
 
-Codegrinder is an installable Python package for executing a **versioned pull-request roadmap** through a deterministic, resumable workflow. It uses pluggable step interfaces: Codex plans, Pi codes, Codex independently reviews; the controller owns PR ordering, Git operations, CI gates, review/fixup cycles, and durable state. The framework is a **pilot**, not production-validated for unsupervised use.
+Codegrinder is an installable Python package for executing a **versioned pull-request roadmap** through a deterministic, resumable workflow. It uses pluggable step interfaces: Codex plans, Pi codes, Codex independently reviews and investigates blocked planning results; the controller owns PR ordering, Git operations, CI gates, review/fixup cycles, and durable state. The framework is a **pilot**, not production-validated for unsupervised use.
 
 
 ## Installation from GitHub
@@ -226,8 +226,10 @@ Only `codex` is supported for planning/review, while coding supports `pi` or `co
 
 Codegrinder records **execution status separately from functional outcome**.
 A valid Codex `CHANGES_REQUIRED` review is `SUCCEEDED / NEGATIVE` and
-leads to `REPLAN`; a valid `BLOCKED` plan or `STOP` review is
-`SUCCEEDED / BLOCKED` and causes a controlled stop. Missing executables,
+leads to `REPLAN`; a valid `BLOCKED` plan is `SUCCEEDED / BLOCKED` and
+triggers eligible blocker investigation, while a `STOP` review causes a
+controlled stop. An `OPERATOR_REQUIRED` handler result is likewise a
+successful blocked outcome, not an execution failure. Missing executables,
 disk exhaustion, malformed responses and uncertain verification output are
 execution failures, not code-quality verdicts. Each stage's structured result
 is retained in the workflow state/attempt journal and logged with separate
@@ -239,7 +241,7 @@ for the result model, error categories, decision matrix and recovery behavior.
 
 The public `Orchestrator` protocol exposes `run() -> int`. The default
 `DefaultOrchestrator` receives an immutable `WorkflowContext`, injected
-`PlanningStep`, `CodingStep`, and `ReviewStep` implementations, and an
+`PlanningStep`, `CodingStep`, `ReviewStep`, and `BlockerStep` implementations, and an
 optional `PRSelector`. The CLI constructs those dependencies; it does not
 own the lifecycle. The legacy `Controller` remains as a compatibility shim.
 
@@ -266,7 +268,7 @@ execution definition still requires explicit state reconciliation.
 
 ## Steps and contracts
 
-`src/codegrinder/interfaces.py` defines `PlanningStep`, `CodingStep`, and `ReviewStep` protocols, with immutable task data classes. `src/codegrinder/adapters/` houses the Codex and Pi implementations. The engine depends on those protocols, not specific agent CLI APIs; `config.py` is the adapter factory/validation boundary.
+`src/codegrinder/interfaces.py` defines `PlanningStep`, `CodingStep`, `ReviewStep`, and `BlockerStep` protocols, with immutable task data classes. `src/codegrinder/adapters/` houses the Codex and Pi implementations. The engine depends on those protocols, not specific agent CLI APIs; `config.py` is the adapter factory/validation boundary.
 
 1. Select or resume the **next unfinished PR** in roadmap order, after verifying completion evidence and dependencies; prepare or reuse its isolated Git worktree.
 2. **Plan** using Codex in a read-only sandbox, with the frozen detailed plan authoring guide; validate schema and required plan headings.
@@ -560,7 +562,7 @@ See [Configuration: optional template headers](docs/CONFIGURATION.md#optional-te
 
 ## File-backed agent inputs and handoff provenance
 
-Every journaled PLAN, CODE, REVIEW, REPLAN and CODE_FIXUP invocation
+Every journaled PLAN, CODE, REVIEW, REPLAN, CODE_FIXUP and BLOCKER invocation
 persists its exact assembled UTF-8 prompt and a versioned provenance
 manifest under `<state-dir>/inputs/<PR-ID>/<attempt-id>.prompt.md` and
 `<attempt-id>.manifest.json`. Both Pi and Codex receive the verified
@@ -574,6 +576,23 @@ must pass the existing recovery checks plus prompt/manifest verification.
 Older active workflows with unpinned plan/feedback must be reconciled
 rather than silently trusting their current file contents. See
 [Architecture: file-backed step inputs](docs/ARCHITECTURE.md#file-backed-step-inputs-and-handoff-integrity).
+
+### Automatic blocker handling
+
+When PLAN or REPLAN returns a valid blocked result, Codegrinder first
+attempts a bounded read-only investigation. The BLOCKER handler either
+proposes a compatible mitigation for the original planner to validate,
+or deliberately stops for your input. It cannot change files, authorize
+code or waive a test. Its independent attempt budget and immutable
+decision artifacts remain available in the local state directory.
+
+If `[steps.blocker]` is omitted, it inherits the effective planning
+configuration, including the model, reasoning effort, attempt limit and
+routing overrides. Configure it separately to use a stronger reasoning
+model or a smaller budget.
+
+See [automatic blocker handling](docs/CONFIGURATION.md#automatic-blocker-handling)
+and [the workarounds guide](docs/TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker).
 
 ### Continue after a planning blocker
 

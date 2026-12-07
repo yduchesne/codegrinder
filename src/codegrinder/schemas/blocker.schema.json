@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": [
+        "MITIGATION_PROPOSED",
+        "OPERATOR_REQUIRED"
+      ]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "resolution_prompt": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "status",
+    "summary",
+    "resolution_prompt"
+  ],
+  "additionalProperties": false
+}

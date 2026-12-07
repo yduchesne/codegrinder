@@ -64,6 +64,8 @@ class TestInitialization(unittest.TestCase):
         self.assertIn("COPIED: .codegrinder/prompts/review/general.prompt.txt", output)
         self.assertEqual(review_file.read_bytes(),
                          (target / ".codegrinder/prompts/review/general.prompt.txt").read_bytes())
+        self.assertEqual((prompt_templates.PROMPT_ROOT / "blocker/general.prompt.txt").read_bytes(),
+                         (target / ".codegrinder/prompts/blocker/general.prompt.txt").read_bytes())
         self.assertEqual({"grind.toml", ".codegrinder"}, {p.name for p in target.iterdir()})
         self.assertFalse((target / ".codegrinder/prompts/plan/plan").exists())
         self.assertFalse((target / ".codegrinder/prompts/code").exists())

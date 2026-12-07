@@ -1,6 +1,6 @@
 # Configuring Codegrinder
 
-Codegrinder's `grind` CLI executes a PR roadmap. You can configure its plan/code/review models, roadmap and authoring-guide files, and operational logging in a TOML file called `grind.toml`. A TOML file is a human-readable text file with named tables such as `[steps.plan]` and `key = value` entries. The repository includes a copyable [example](../grind.toml.example).
+Codegrinder's `grind` CLI executes a PR roadmap. You can configure its plan/code/review/blocker models, roadmap and authoring-guide files, and operational logging in a TOML file called `grind.toml`. A TOML file is a human-readable text file with named tables such as `[steps.plan]` and `key = value` entries. The repository includes a copyable [example](../grind.toml.example).
 
 ## Quick start
 
@@ -138,7 +138,9 @@ This is the structure currently accepted by `config.py`. Sections may be omitted
 | `[steps.review].adapter` | Independent review harness | `codex` only |
 | `[steps.review].model` | Exact reviewing model ID | `gpt-6-sol` |
 | `[steps.review].reasoning_effort` | Codex reviewing effort | `high`; same choices as planning |
-| `[[steps.<step>.overrides]]` | Complete adapter configuration applied from a specified attempt | Optional array of tables on `plan`, `code`, `review` |
+| `[steps.blocker].adapter`, `.model`, `.reasoning_effort` | Read-only blocker handler | Inherit effective plan settings when omitted |
+| `[steps.blocker].max_attempts` | Independent handler invocation budget | Inherit plan limit; integer 1–100 |
+| `[[steps.<step>.overrides]]` | Complete adapter configuration applied from a specified attempt | Optional array of tables on `plan`, `code`, `review`, `blocker` |
 | `from_attempt` | First **one-based** attempt using that override | Integer from `1` to that step's `max_attempts`; entries strictly increasing |
 | `[logging].level` | Operational log severity threshold | `INFO` |
 | `[logging].max_bytes` | Size of each rotating log file | `10485760` (10 MiB) |
@@ -158,7 +160,7 @@ invalid for Codex**, even in a coding override.
 
 | Setting | Codex adapter | Pi adapter |
 | --- | --- | --- |
-| `adapter` | `"codex"`: valid for `plan`, `code`, `review` | `"pi"`: valid for `code` **only** |
+| `adapter` | `"codex"`: valid for `plan`, `code`, `review`, `blocker` | `"pi"`: valid for `code` **only** |
 | `provider` | **Forbidden: omit this key entirely** | Required for a complete Pi override; an exact Pi provider ID such as `"deepseek"` |
 | `model` | Required in a complete override, e.g. `"gpt-6-sol"` | Required in a complete override, e.g. `"deepseek-flash"` |
 | `reasoning_effort` | **`"low"`, `"medium"`, `"high"`, `"xhigh"`** | **`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`** |
@@ -238,7 +240,7 @@ documentation rather than guessing or bypassing preflight.
 ## Attempt routing: choose an agent by attempt number
 
 **You do not need overrides for ordinary operation.** Every Step Attempt
-uses the base `[steps.plan]`, `[steps.code]`, or `[steps.review]`
+uses the base `[steps.plan]`, `[steps.code]`, `[steps.review]`, or `[steps.blocker]`
 configuration unless a matching override exists. To switch from
 Pi/DeepSeek on the first coding attempt to Codex on subsequent attempts,
 add one override **immediately after the `[steps.code]` table**:
@@ -343,7 +345,7 @@ not the read-only Codex planning/review adapter.
 | Selected adapter | Required fields (besides `from_attempt`) | Valid steps |
 | --- | --- | --- |
 | `pi` | `adapter`, `provider`, `model`, `reasoning_effort` | `code` only |
-| `codex` | `adapter`, `model`, `reasoning_effort` | `plan`, `code`, `review` |
+| `codex` | `adapter`, `model`, `reasoning_effort` | `plan`, `code`, `review`, `blocker` |
 
 An override is **not a partial patch**. Do not omit `adapter` or
 `reasoning_effort`, even if you only want to change the model.
@@ -439,10 +441,81 @@ Workflow using its original Codegrinder version and configuration, or
 perform a separately reviewed, explicit state migration before adopting
 the new contract. A fresh workflow may use the new key immediately.
 
+## Automatic blocker handling
+
+Codegrinder investigates a valid blocked PLAN or REPLAN result before
+requiring human intervention, provided that the planning, coding, review
+and blocker budgets still permit continuation. The BLOCKER step is a
+read-only reasoning agent, not a coding agent. It can either propose a
+compatible mitigation or maintain the block and defer to the operator.
+The original planner must independently return READY before any coding.
+
+If `[steps.blocker]` is absent, the handler inherits the effective
+`[steps.plan]` adapter, model, reasoning_effort, max_attempts and
+one-based override schedule. The handler has its own attempt count:
+its first invocation is blocker attempt 1, regardless of how many
+planner attempts have already been consumed.
+
+To configure it separately:
+
+```toml
+[steps.blocker]
+adapter = "codex"
+model = "gpt-6-sol"
+reasoning_effort = "xhigh"
+max_attempts = 2
+
+# Optional escalation for the second blocker invocation.
+# [[steps.blocker.overrides]]
+# from_attempt = 2
+# adapter = "codex"
+# model = "gpt-6-sol"
+# reasoning_effort = "xhigh"
+```
+
+An explicit blocker table inherits omitted scalar settings from the
+effective planner, but uses its own override list (empty unless
+specified). Codex is the supported read-only adapter. Model availability
+is checked when the handler is selected, not as a prerequisite for a
+workflow that never needs it. Limits are integers 1..100, as for other
+steps. Both handler and retried planner calls consume their ordinary
+independent budgets. The handler is not an extra planning allowance.
+
+The handler uses the original, pinned blocked planning input and its
+exact blocker. It returns `MITIGATION_PROPOSED` with concrete
+supplemental instructions or `OPERATOR_REQUIRED` with a useful
+explanation and empty resolution_prompt. Automated proposals are not
+operator authorization. Repeated identical normalized blockers in the
+same correction cycle without new operator input stop rather than loop.
+Other changed blockers remain subject to both budgets. A held roadmap
+item, execution failure, exhausted budget or unverified worktree/PR
+identity is not a reason to invoke this step.
+
+Each invocation preserves its prompt and manifest in `inputs/`, its
+attempt journal in `attempts/`, and raw response/logs plus a normalized
+pinned `decision.json` under
+`artifacts/<worktree-label>/blockers/<attempt-id>/` in the workflow state
+directory. Later planning and review receive the pinned findings as
+context. No raw proposal text is copied into lifecycle logs or explain.
+For project-specific handler instructions, use
+`.codegrinder/prompts/blocker/general.prompt.txt` (ordinary prompt
+lookup, ordering and substitution rules; no PATH_GENERATED_PLAN).
+`grind init` seeds the packaged template without overwriting existing
+customizations.
+
+Existing checkpoints with the original configuration can adopt the new
+inherited handler identity and zero handler counts without resetting
+any prior step. Previously stopped PRs remain stopped until the
+operator invokes resume. An explicit change to pinned agent settings
+during an existing workflow still requires reconciliation.
+
+See [Workarounds](TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
+for the operator recovery commands.
+
 ## Attempt limits and correction-cycle behavior
 
 Each agent step has an independent `max_attempts` integer in `grind.toml`
-under `[steps.plan]`, `[steps.code]`, or `[steps.review]`. All three
+under `[steps.plan]`, `[steps.code]`, or `[steps.review]`. These three
 default to **3** and accept values from **1** through **100**, inclusive.
 The limits count actual agent invocations **throughout a single PR Cycle**,
 including corrective invocations; they are not reset on a new Correction
@@ -852,9 +925,13 @@ The structure inside **each** root is identical:
 │   │   └── custom.prompt.txt
 │   └── code_fixup/
 │       └── custom.prompt.txt
-└── review/
+├── review/
+│   ├── general.prompt.txt
+│   └── review/
+│       └── custom.prompt.txt
+└── blocker/
     ├── general.prompt.txt
-    └── review/
+    └── blocker/
         └── custom.prompt.txt
 ```
 
@@ -870,8 +947,8 @@ contents are not loaded. An invalid winning file stops the lookup rather
 than falling back to a shadowed copy.
 
 The package supplies `plan/general.prompt.txt` (initial planning),
-`plan/replan/general.prompt.txt` (corrective planning), and
-`review/general.prompt.txt` (review). Use `grind init` to copy these and any
+`plan/replan/general.prompt.txt` (corrective planning),
+`review/general.prompt.txt` (review), and `blocker/general.prompt.txt` (blocker investigation). Use `grind init` to copy these and any
 future packaged templates into the default project root. The copies override matching packaged and
 workflow-state filenames. Projects and workflows can customize
 instructions without modifying or reinstalling Codegrinder.
@@ -985,7 +1062,7 @@ No directories or checkpoints are created.
 | Variable | Replacement |
 | --- | --- |
 | `{{STATE}}` | Current orchestrator stage, e.g. `PLAN`, `REPLAN`, `CODE_FIXUP` |
-| `{{STEP}}` | Logical step name: `plan`, `code`, `review` |
+| `{{STEP}}` | Logical step name: `plan`, `code`, `review`, `blocker` |
 | `{{PR_ID}}` | PR identifier **exactly** as parsed from the roadmap (e.g. `BM-01`) |
 | `{{PATH_ROADMAP}}` | Absolute, effective roadmap path after CLI/TOML precedence |
 | `{{PATH_AUTHORING_GUIDE}}` | Absolute effective guide path: a single selected guide, or the frozen combined guide for cumulative lookup |

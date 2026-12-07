@@ -131,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "auth":
             auth_repo = _repo_root()
             monitor = AuthenticationMonitor(auth_repo, configuration.authentication)
-            identities = [configuration.plan, configuration.code, configuration.review]
+            identities = [configuration.plan, configuration.code, configuration.review, configuration.blocker]
             for route in configuration.attempt_routes.values():
                 identities.extend(rule["identity"] for rule in route["overrides"])
             print("Authentication status (live; no refresh; LOCAL is not remote model authorization)")
@@ -177,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             orchestrator: Orchestrator = DefaultOrchestrator(
                 context=context, planner=planner, coder=coder, reviewer=reviewer,
+                blocker=configuration.blocker_adapter(),
                 authentication=AuthenticationMonitor(repo, configuration.authentication),
             )
             if supplemental_input is not None:

@@ -213,7 +213,7 @@ def _effective_status(pr: dict, entry: dict) -> str:
         return "MERGE_UNVERIFIED"
     if stage in {"BLOCKED", "STOPPED"}:
         return stage
-    if stage in {"CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN", "WAIT_MERGE"}:
+    if stage in {"CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN", "BLOCKER", "WAIT_MERGE"}:
         return "IN_PROGRESS"
     if stage == "PLAN" and entry.get("execution"):
         return "IN_PROGRESS"
@@ -268,7 +268,7 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
             return f"{pid} (RECOVERY_BLOCKED; manual intervention required)"
         return f"{pid} (RECOVERY_PENDING; run must reconcile attempt)"
     if record is None and entries.get(pid, {}).get("stage") in {
-        "CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN",
+        "CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN", "BLOCKER",
     }:
         return f"{pid} (LEGACY_CHECKPOINT_UNSAFE; manual reconciliation required)"
     if entries.get(pid, {}).get("stage") == "BLOCKED":
@@ -277,6 +277,8 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
                   else "manual reconciliation required")
         return f"{pid} (BLOCKED; {reason})"
     if entries.get(pid, {}).get("stage") == "STOPPED":
+        if planning_resume_candidate(entries[pid]):
+            return f"{pid} (STOPPED; operator prompt may resume planning)"
         return f"{pid} (STOPPED; manual reconciliation required)"
     return f"{pid} (offline candidate; GitHub not queried)"
 
@@ -299,13 +301,16 @@ def _configuration_summary(snapshot: DiagnosticSnapshot, *, details: bool, overv
             f"  Prompt lookup: {config.prompt_lookup}",
         ])
     lines.append("  Configured steps")
-    for phase, settings in (("plan", config.plan), ("code", config.code), ("review", config.review)):
+    for phase, settings in (("plan", config.plan), ("code", config.code), ("review", config.review),
+                            ("blocker", config.blocker)):
         provider = f" provider={safe_text(settings['provider'])}" if "provider" in settings else ""
         lines.append(
             f"    {phase}: adapter={safe_text(settings['adapter'])}{provider} "
             f"model={safe_text(settings['model'])} reasoning_effort={safe_text(settings['reasoning_effort'])}"
             + (f" max_attempts={config.attempt_limits[phase]}" if details or not overview else "")
         )
+        if phase == "blocker":
+            lines.append("      Configuration source: " + ("inherited plan" if config.blocker_inherited else "steps.blocker"))
         route = config.attempt_routes.get(phase)
         if details and isinstance(route, dict):
             for rule in route.get("overrides", []):
@@ -416,8 +421,8 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
         lines.append("  Last recorded step result: N/A (legacy or not started)")
     counts = entry.get("step_attempt_counts")
     if isinstance(counts, dict):
-        for phase in ("plan", "code", "review"):
-            value = counts.get(phase)
+        for phase in ("plan", "code", "review", "blocker"):
+            value = counts.get(phase, 0) if phase == "blocker" else counts.get(phase)
             if type(value) is int and value >= 0:
                 lines.append(f"  Step attempts {phase}: {value}/{config.attempt_limits[phase]}")
     for key, label in (("fixups", "Correction cycles"), ("attempt_counter", "Attempt counter"),
@@ -430,6 +435,13 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
     for key, label in (("blocked_reason", "Blocked reason"), ("stopped_reason", "Stopped reason")):
         if key in entry:
             lines.append(f"  {label}: {_error_code(entry[key])}")
+    blocker_results = entry.get("blocker_results")
+    if isinstance(blocker_results, list) and blocker_results:
+        last = blocker_results[-1]
+        if isinstance(last, dict) and last.get("verdict") in ("MITIGATION_PROPOSED", "OPERATOR_REQUIRED"):
+            lines.append(f"  Blocker decisions: {len(blocker_results)}; latest={last['verdict']}")
+            lines.append(f"  Blocker decision attempt: {safe_text(last.get('attempt_id'))} (saved metadata)")
+            lines.append("  Blocker artifacts: artifacts/<worktree label>/blockers/ (private; not reverified)")
     resume_prompts = entry.get("resume_prompts")
     if isinstance(resume_prompts, list) and resume_prompts:
         lines.append(f"  Operator supplemental prompts: {len(resume_prompts)} (saved metadata, not reverified)")
@@ -497,7 +509,7 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
             lines.append("  Can resume: subject to normal preflight and merge checks")
     elif record is not None:
         lines.append("  Execution status: INVALID (saved record)")
-    elif entry.get("stage") in ("CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN"):
+    elif entry.get("stage") in ("CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN", "BLOCKER"):
         lines.extend(["  Execution status: UNKNOWN (legacy checkpoint)",
                       "  Can resume: NO (missing execution journal)"])
     return lines

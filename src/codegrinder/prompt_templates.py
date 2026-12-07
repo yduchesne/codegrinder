@@ -24,6 +24,7 @@ STATE_STEPS = {
     "CODE": "code",
     "CODE_FIXUP": "code",
     "REVIEW": "review",
+    "BLOCKER": "blocker",
 }
 VARIABLES = frozenset({
     "STATE", "STEP", "PR_ID", "PATH_ROADMAP", "PATH_AUTHORING_GUIDE",

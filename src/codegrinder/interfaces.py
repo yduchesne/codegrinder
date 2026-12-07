@@ -1,4 +1,4 @@
-"""Tool-agnostic contracts for the three agent-driven workflow phases.
+"""Tool-agnostic contracts for the agent-driven workflow phases.
 
 The controller must depend on these protocols, never on a particular agent CLI.
 """
@@ -166,5 +166,12 @@ class CodingStep(PreflightCheck, Protocol):
 @runtime_checkable
 class ReviewStep(PreflightCheck, Protocol):
     """Produce a schema-constrained, read-only review response."""
+    def execute(self, task: StructuredTask) -> dict: ...
+    def identity(self) -> dict[str, str]: ...
+
+
+@runtime_checkable
+class BlockerStep(PreflightCheck, Protocol):
+    """Investigate a completed blocked plan without mutating the worktree."""
     def execute(self, task: StructuredTask) -> dict: ...
     def identity(self) -> dict[str, str]: ...

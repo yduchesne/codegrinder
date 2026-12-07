@@ -41,13 +41,15 @@ class TestMergePolicy(unittest.TestCase):
 
     def start(self, cli=None, *, legacy=False):
         config = load_config(cwd=self.repo)
+        planner, coder, reviewer = config.adapters()
         worker = engine.DefaultOrchestrator(WorkflowContext(
             repo=self.repo, roadmap=self.roadmap, guide=self.guide, state_dir=self.state,
             configuration_sha256=config.sha256, attempt_limits=config.attempt_limits,
+            attempt_routes=config.attempt_routes,
             configuration_definition_sha256=None if legacy else config.definition_sha256,
             configuration_legacy_prefix_sha256s=config.legacy_prefix_sha256s,
             configuration_merge_mode=config.merge_mode, cli_merge_mode=cli,
-        ))
+        ), planner=planner, coder=coder, reviewer=reviewer, blocker=config.blocker_adapter())
         self.addCleanup(worker.logs.close)
         return worker
 
@@ -58,7 +60,7 @@ class TestMergePolicy(unittest.TestCase):
         ent = worker.entry(self.pid)
         ent.update(stage="WAIT_MERGE", pr_number=155, published_head="reviewed",
                    accepted_head="reviewed", fixups=2,
-                   step_attempt_counts={"plan": 3, "code": 3, "review": 1})
+                   step_attempt_counts={"plan": 3, "code": 3, "review": 1, "blocker": 1})
         worker.save()
         return json.loads(json.dumps(ent))
 
@@ -94,6 +96,9 @@ class TestMergePolicy(unittest.TestCase):
         self.assertEqual("auto", resumed.merge_policy.mode)
         self.assertEqual("manual", resumed.config["merge_mode"])
         self.assertEqual(entry, resumed.entry(self.pid))
+        self.assertEqual(initial.attempt_limits, resumed.attempt_limits)
+        self.assertEqual(initial.attempt_routes, resumed.attempt_routes)
+        self.assertEqual(initial.agents, resumed.agents)
         self.assertEqual(initial.definition_hash, resumed.definition_hash)
         self.assertEqual(1, len(resumed.state["configuration_input_history"]))
         again = self.start("manual")

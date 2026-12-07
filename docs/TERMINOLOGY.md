@@ -56,6 +56,7 @@ functional verdict and does not prove a remote operation completed.
 | `PUBLISH` | Commit/push the branch and create or reconcile the GitHub PR |
 | `REVIEW` | Independently inspect the published PR and return a structured verdict |
 | `REPLAN` | Produce a revised, bounded correction plan using prior findings/evidence |
+| `BLOCKER` | Independently investigate a completed blocked planning result; propose a mitigation or defer |
 | `CODE_FIXUP` | Execute the approved correction plan through the coding step |
 | `WAIT_MERGE` | Check required CI and wait for evidence of a GitHub merge |
 | `DONE` | Terminal stage after verified completion/merge |
@@ -77,16 +78,15 @@ step remains the same abstraction. Likewise, the coding step handles
 **Initial planning**: a `PLAN` invocation that aims to return `READY`.
 **Corrective planning**: a `REPLAN` invocation after findings have been
 recorded. A planning agent can instead return `BLOCKED`, which is a
-valid functional outcome and stops the workflow rather than triggering
-coding.
+valid functional outcome and triggers bounded read-only blocker handling if eligible, otherwise a controlled stop. Neither a blocked plan nor a handler proposal authorizes coding.
 
 **Attempt budget** (`max_attempts`): the configured maximum number
-of invocations of a logical agent step (**plan**, **code**, or **review**)
+of invocations of a logical agent step (**plan**, **code**, **review**, or **blocker**)
 within one PR Cycle, including both initial and corrective work.
 The per-PR `step_attempt_counts` and `step_attempt_admissions` records
 persist admissions, even across interrupted runs. A consumed attempt is not
 refunded merely because its result is negative or the process is interrupted.
-A budget exhaustion transitions the PR to `BLOCKED`, not `STOPPED`.
+Exhaustion of a required step budget transitions the PR to `BLOCKED`. If no blocker attempt remains when planning reports a blocker, the planning stop is retained; manual continuation still requires available planning/coding/review budgets.
 
 **Correction counter** (`fixups`): the per-PR integer counting allocated
 Correction Cycles. It governs versioned `feedback-N.json` and
@@ -241,3 +241,12 @@ A bounded, private, immutable supplemental instruction supplied with
 stopped attempt and remains planning/review context within that PR Cycle.
 It is not a roadmap amendment, a new Correction Cycle, or permission to
 skip the normal attempt, verification, review or merge contracts.
+
+### Blocker handler
+
+The read-only `BLOCKER` step that investigates a completed blocked PLAN or
+REPLAN within the same PR Cycle and Correction Cycle (if applicable). A
+`MITIGATION_PROPOSED` result is supplemental planning advice, not operator
+authorization; `OPERATOR_REQUIRED` is a successful functional deferral,
+not an execution failure. Each handler invocation consumes its independent
+Step Attempt budget and preserves its pinned decision and raw artifacts.

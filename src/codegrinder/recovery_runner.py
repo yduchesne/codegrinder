@@ -12,7 +12,7 @@ from dataclasses import asdict
 from typing import Any, NoReturn
 
 from .interfaces import CodingResult
-from . import publication
+from . import publication, blocker_handler
 from .coding_reports import CodingReportError, verified_report
 from .step_results import StepResult
 from .prompt_artifacts import PromptArtifactError, read_snapshot, validate_prompt_input
@@ -410,14 +410,19 @@ class RecoveryCoordinator:
             )
             self.resolved(pid, "PARTIAL_CODING_REPLAN", retry=False)
             return
-        if original in {"PLAN", "REPLAN", "REVIEW", "VERIFY"}:
+        if original in {"PLAN", "REPLAN", "REVIEW", "VERIFY", "BLOCKER"}:
             if (current["fingerprint"] != baseline.get("fingerprint")
                     or current["dirty"] != baseline.get("dirty")):
                 self.block(pid, "RECOVERY_WORKTREE_CHANGED")
             if original in {"PLAN", "REVIEW"} and current["dirty"]:
                 self.block(pid, "RECOVERY_READONLY_STEP_DIRTY")
-            if record.get("launch_state") == "LAUNCHING" and record.get("process") is None:
+            if record.get("launch_state") in {"LAUNCHING", "LAUNCHED"} and record.get("process") is None:
                 self.block(pid, "RECOVERY_AGENT_PROCESS_UNKNOWN")
+            try:
+                if blocker_handler.recover_completed(self.c, pid, record):
+                    return
+            except (RecoveryError, ValueError, OSError, RuntimeError):
+                self.block(pid, "RECOVERY_BLOCKER_EVIDENCE_INVALID")
             self.resolved(pid, "SAFE_STEP_RETRY", retry=True)
             return
         if original == "PUBLISH":
@@ -442,7 +447,7 @@ class RecoveryCoordinator:
         stage = record.get("stage")
         attempt_id = record.get("id")
         steps = {"PLAN": "plan", "REPLAN": "plan", "CODE": "code",
-                 "CODE_FIXUP": "code", "REVIEW": "review"}
+                 "CODE_FIXUP": "code", "REVIEW": "review", "BLOCKER": "blocker"}
         verify_retry = verification_retry_candidate(entry)
         retry_code = record["reason_code"]
         retry_event = "RECOVERY_VERIFY_RETRY" if verify_retry else "RECOVERY_PREFLIGHT_RETRY"
@@ -517,19 +522,19 @@ class RecoveryCoordinator:
             refuse("RECOVERY_PREFLIGHT_RESULT_INVALID")
         counts = entry.get("step_attempt_counts")
         admissions = entry.get("step_attempt_admissions")
-        if (not isinstance(counts, dict) or set(counts) != {"plan", "code", "review"}
+        if (not isinstance(counts, dict) or set(counts) != set(self.c.attempt_limits)
                 or any(type(n) is not int or n < 0 for n in counts.values())
                 or not isinstance(admissions, list)):
             refuse("RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN")
         seen: set[str] = set()
-        actual = {"plan": 0, "code": 0, "review": 0}
+        actual = {step: 0 for step in self.c.attempt_limits}
         for admission in admissions:
             if not isinstance(admission, dict):
                 refuse("RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN")
             admitted_id = admission.get("attempt_id")
             phase = admission.get("step")
             if (not isinstance(admitted_id, str) or admitted_id == attempt_id
-                    or admitted_id in seen or phase not in ("plan", "code", "review")
+                    or admitted_id in seen or phase not in actual
                     or not isinstance(admission.get("stage"), str)
                     or admission["stage"] not in steps
                     or steps[admission["stage"]] != phase):
@@ -583,7 +588,12 @@ class RecoveryCoordinator:
                        for item in coding_results)
                 or entry.get("latest_coding_attempt") == attempt_id):
             refuse("RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN")
-        if stage != "PLAN":
+        if stage == "BLOCKER":
+            try:
+                blocker_handler.validate_active_source(self.c, pid)
+            except (StopWorkflow, PromptArtifactError, OSError, ValueError, RuntimeError):
+                refuse("RECOVERY_PREFLIGHT_BLOCKER_SOURCE_INVALID")
+        elif stage != "PLAN":
             revision = entry.get("fixups")
             if type(revision) is not int or revision < 0:
                 refuse("RECOVERY_PREFLIGHT_PLAN_INVALID")
@@ -661,7 +671,7 @@ class RecoveryCoordinator:
             ent = self.c.state["prs"].get(pid, {})
             record = ent.get("execution")
             if record is None and ent.get("stage") in {
-                "CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN",
+                "CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "REPLAN", "BLOCKER",
             }:
                 # Old versions have no per-invocation evidence. Never execute
                 # a potentially repeated step merely because its stage exists.

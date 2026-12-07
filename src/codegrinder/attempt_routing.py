@@ -14,12 +14,13 @@ from .adapters.codex_coding import CodexCodingAdapter
 CODEX_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 PI_EFFORTS = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
 MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
-STEPS = ("plan", "code", "review")
+STEPS = ("plan", "code", "review", "blocker")
 _DEFAULTS = {
     "plan": {"adapter": "codex", "model": "gpt-6-sol", "reasoning_effort": "high"},
     "code": {"adapter": "pi", "provider": "deepseek", "model": "deepseek-flash",
              "reasoning_effort": "high"},
     "review": {"adapter": "codex", "model": "gpt-6-sol", "reasoning_effort": "high"},
+    "blocker": {"adapter": "codex", "model": "gpt-6-sol", "reasoning_effort": "high"},
 }
 MAX_ATTEMPTS = 100
 EFFORT_ORDER = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
