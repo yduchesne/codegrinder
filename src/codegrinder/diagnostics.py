@@ -277,6 +277,8 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
                   else "manual reconciliation required")
         return f"{pid} (BLOCKED; {reason})"
     if entries.get(pid, {}).get("stage") == "STOPPED":
+        if planning_resume_candidate(entries[pid]):
+            return f"{pid} (STOPPED; operator prompt may resume planning)"
         return f"{pid} (STOPPED; manual reconciliation required)"
     return f"{pid} (offline candidate; GitHub not queried)"
 

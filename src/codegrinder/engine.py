@@ -238,7 +238,10 @@ def validate_plan(data):
     if not isinstance(data, dict) or data.get("status") not in ("READY", "BLOCKED"):
         raise StopWorkflow("PLAN_SCHEMA_INVALID: bad status")
     if data["status"] == "BLOCKED":
-        raise PlanningBlocked("PLANNING_BLOCKED: " + str(data.get("blocker", "unspecified")))
+        blocker = data.get("blocker")
+        if not isinstance(blocker, str) or not blocker.strip() or "\0" in blocker:
+            raise StopWorkflow("PLAN_SCHEMA_INVALID: missing or invalid blocker")
+        raise PlanningBlocked("PLANNING_BLOCKED: " + blocker)
     markdown = data.get("plan_markdown", "")
     if not isinstance(markdown, str) or len(markdown) < 300:
         raise StopWorkflow("PLAN_SCHEMA_INVALID: insufficient detailed plan")
@@ -1773,8 +1776,10 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             self._capture_baseline(pid, wt)
             moved = self._advance_stage(pr, wt, branch, stage)
             if self.entry(pid)["execution"].get("step_result") is None:
+                if stage == "BLOCKER":
+                    raise StopWorkflow("BLOCKER_RESULT_MISSING")
                 verdict = {
-                    "PLAN": "READY", "REPLAN": "READY", "BLOCKER": "OPERATOR_REQUIRED",
+                    "PLAN": "READY", "REPLAN": "READY",
                     "CODE": "COMPLETED", "CODE_FIXUP": "COMPLETED",
                     "VERIFY": "CHECKS_PASSED", "REVIEW": "PASS",
                     "PUBLISH": "PUBLISHED",

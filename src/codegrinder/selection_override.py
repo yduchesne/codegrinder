@@ -141,7 +141,7 @@ def assess_force_safety(orch, pr_id: str, conflicts: list[dict]) -> None:
         if status == "RUNNING":
             # Non-agent stages may have started untracked Git/GitHub or check
             # subprocesses. A RUNNING record cannot prove their completion.
-            if record.get("stage") not in {"PLAN", "REPLAN", "CODE", "CODE_FIXUP", "REVIEW"}:
+            if record.get("stage") not in {"PLAN", "REPLAN", "CODE", "CODE_FIXUP", "REVIEW", "BLOCKER"}:
                 raise SelectionOverrideError(f"FORCE_UNTRACKED_PROCESS: {pid}")
             if identity is None and record.get("launch_state") != "NOT_STARTED":
                 raise SelectionOverrideError(f"FORCE_PROCESS_UNKNOWN: {pid}")

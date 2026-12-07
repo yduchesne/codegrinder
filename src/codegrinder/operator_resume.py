@@ -333,6 +333,8 @@ def validate_resume(orch: Any, pid: str, data: bytes | None = None) -> tuple[dic
     if not _blocked_planning(record):
         raise ResumeError("RESUME_NOT_BLOCKED_PLANNING")
     stage, aid = record["stage"], record.get("id")
+    if not _attempt_id(pid, aid):
+        raise ResumeError("RESUME_ATTEMPT_INVALID")
     pending = entry.get("stage") == stage
     if not pending and not planning_resume_candidate(entry):
         raise ResumeError("RESUME_NOT_ELIGIBLE")
@@ -349,6 +351,7 @@ def validate_resume(orch: Any, pid: str, data: bytes | None = None) -> tuple[dic
         raise ResumeError("RESUME_PROMPT_REQUIRED")
     validate_blocked_source(orch, pid, record, blocker_suffix=context is not None)
     return entry, record, stage, pending
+
 
 def admit_resume(orch: Any, pid: str, data: bytes) -> None:
     """Persist private input then atomically restore the exact stopped stage."""

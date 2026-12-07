@@ -116,9 +116,11 @@ def _source(orch: Any, pid: str, context: object) -> dict:
     return source
 
 
-def _active_source(orch: Any, pid: str) -> tuple[dict, dict]:
+def validate_active_source(orch: Any, pid: str) -> tuple[dict, dict]:
     entry = orch.entry(pid)
     context = entry.get("active_blocker")
+    if not isinstance(context, dict):
+        raise ResumeError("BLOCKER_SOURCE_INVALID")
     source = _source(orch, pid, context)
     history = entry.get("history")
     if (context["fixups"] != entry.get("fixups") or not isinstance(history, list)
@@ -249,7 +251,7 @@ def schedule(orch: Any, pid: str, reason: str) -> bool:
                 orch.logs.emit("BLOCKER_REPEAT_STOP", pr_id=pid, step="blocker",
                                state=source["stage"], disposition="BLOCKED")
                 return False
-    except (AttemptBudgetBlocked, StopWorkflow, ResumeError, RecoveryError, publication.PublicationError,
+    except (AttemptBudgetBlocked, StopWorkflow, RecoveryError, publication.PublicationError,
             OSError, ValueError, subprocess.TimeoutExpired) as exc:
         orch.logs.emit("BLOCKER_NOT_SCHEDULED", pr_id=pid, step="blocker", state=entry["stage"],
                        disposition="BLOCKED", error_code=safe_error_code(exc))
@@ -283,7 +285,7 @@ def execute(orch: Any, pr: dict, wt: Path) -> None:
     from .engine import ROOT, git
 
     pid = pr["id"]
-    context, source = _active_source(orch, pid)
+    context, source = validate_active_source(orch, pid)
     record = orch.entry(pid)["execution"]
     if (record.get("status") != "RUNNING" or record.get("stage") != "BLOCKER"
             or record.get("baseline") != source.get("baseline")):
@@ -316,7 +318,7 @@ def execute(orch: Any, pr: dict, wt: Path) -> None:
     # Read-only boundary and live PR/source evidence must still agree after the worker exits.
     if worktree_snapshot(wt, git) != source["baseline"]:
         raise ResumeError("BLOCKER_WORKTREE_CHANGED")
-    _active_source(orch, pid)
+    validate_active_source(orch, pid)
     pin = write_once(_decision_path(orch, pid, record["id"]), json_bytes(value))
     record["blocker_decision"] = pin
     verdict = value["status"]
@@ -332,13 +334,14 @@ def prepare_step(orch: Any, pid: str) -> bool:
     if orch.blocker is None:
         raise ResumeError("BLOCKER_NOT_CONFIGURED")
     entry = orch.entry(pid)
-    context, source = _active_source(orch, pid)
+    context, source = validate_active_source(orch, pid)
     record = entry.get("execution")
     if record == source:
         orch._check_attempt_budget(pid, "blocker")
         return False
-    if (not isinstance(record, dict) or record.get("stage") != "BLOCKER"
-            or record.get("id") != f"{pid}-{entry.get('attempt_counter', 0):08d}"):
+    counter = entry.get("attempt_counter")
+    if (type(counter) is not int or counter < 1 or not isinstance(record, dict)
+            or record.get("stage") != "BLOCKER" or record.get("id") != f"{pid}-{counter:08d}"):
         raise ResumeError("BLOCKER_ATTEMPT_INVALID")
     if record.get("status") == "INTERRUPTED":
         recovery = record.get("recovery")
@@ -373,16 +376,17 @@ def prepare_step(orch: Any, pid: str) -> bool:
     if target == "STOPPED":
         # No handler output goes to lifecycle logs. Private decision.json is
         # the complete explanation the operator can inspect.
-        print(f"[{pid}] OPERATOR_REQUIRED: see { _decision_path(orch, pid, record['id']) }")
+        print(f"[{pid}] OPERATOR_REQUIRED: see {_decision_path(orch, pid, record['id'])}")
     return True
 
 
 def _finalized(orch: Any, pid: str) -> tuple[dict, dict]:
     entry = orch.entry(pid)
-    context, source = _active_source(orch, pid)
+    context, source = validate_active_source(orch, pid)
     record = entry.get("execution")
-    if (not isinstance(record, dict) or record.get("status") != "SUCCEEDED"
-            or record.get("id") != f"{pid}-{entry.get('attempt_counter', 0):08d}"):
+    counter = entry.get("attempt_counter")
+    if (type(counter) is not int or counter < 1 or not isinstance(record, dict)
+            or record.get("status") != "SUCCEEDED" or record.get("id") != f"{pid}-{counter:08d}"):
         raise ResumeError("BLOCKER_ATTEMPT_NOT_COMPLETE")
     event = _event(orch, pid, context, record, live=True)
     events = _history(orch, pid)
@@ -415,7 +419,7 @@ def check_pending_planning(orch: Any, pid: str) -> None:
 def recover_completed(orch: Any, pid: str, record: dict) -> bool:
     """Finish an already journaled functional result after a safe read-only crash."""
     if record.get("stage") == "BLOCKER" and record.get("step_result") is not None:
-        context, _ = _active_source(orch, pid)
+        context, _ = validate_active_source(orch, pid)
         _validated_result(orch, pid, context, record, live=True)
         orch._finish_attempt(pid, "SUCCEEDED")
         return True

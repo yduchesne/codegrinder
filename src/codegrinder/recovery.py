@@ -140,7 +140,7 @@ def preflight_retry_candidate(entry: dict) -> bool:
         isinstance(record, dict)
         and record.get("status") == "FAILED"
         and record.get("reason_code") == "ADAPTER_PREFLIGHT_FAILED"
-        and record.get("stage") in ("PLAN", "REPLAN", "CODE", "CODE_FIXUP", "REVIEW")
+        and record.get("stage") in ("PLAN", "REPLAN", "CODE", "CODE_FIXUP", "REVIEW", "BLOCKER")
         and entry.get("stage") in ("STOPPED", record.get("stage"))
     )
 
