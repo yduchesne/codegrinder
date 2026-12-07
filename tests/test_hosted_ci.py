@@ -233,11 +233,12 @@ class TestHostedCI(unittest.TestCase):
         self.assertEqual(old_bytes, audit.read_bytes())
         self.assertNotIn("accepted_head", self.entry)
         self.bucket = "pass"
-        self.worker.advance(self.pr)
-        self.worker.advance(self.pr)
-        self.assertEqual(2, self.entry["step_attempt_counts"]["review"])
+        again = self.new_worker()  # run() closes its logger; exercise a restart.
+        again.advance(again.config["prs"][0])
+        again.advance(again.config["prs"][0])
+        self.assertEqual(2, again.entry(PID)["step_attempt_counts"]["review"])
         self.assertEqual(old_bytes, audit.read_bytes())
-        self.assertEqual("WAIT_MERGE", self.entry["stage"])
+        self.assertEqual("WAIT_MERGE", again.entry(PID)["stage"])
 
     def test_resume_rejects_active_process_changed_worktree_or_audit(self):
         old = self.stopped_review()
@@ -316,3 +317,4 @@ class TestHostedCI(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
