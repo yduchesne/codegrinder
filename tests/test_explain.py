@@ -68,6 +68,22 @@ class TestExplain(unittest.TestCase):
         lock.assert_not_called()
         return output.getvalue()
 
+    def test_explain_identifies_legacy_preflight_stop_without_claiming_verified_recovery(self):
+        self.saved({"PR-001": {
+            "stage": "STOPPED",
+            "stopped_reason": ("StopWorkflow: ADAPTER_PREFLIGHT_FAILED: phase=code adapter=pi "
+                               "model=deepseek-flash reason=MODEL_PROBE_INVALID_OUTPUT; old hint"),
+            "execution": {"id": "PR-001-00000002", "stage": "CODE", "status": "FAILED",
+                          "reason_code": "ADAPTER_PREFLIGHT_FAILED", "launch_state": "NOT_STARTED"},
+        }})
+        before = (self.state / "state.json").read_bytes()
+        output = self.run_explain("-c", "state", "-d")
+        self.assertIn("Stopped reason: ADAPTER_PREFLIGHT_FAILED", output)
+        self.assertIn("Preflight failure reason: MODEL_PROBE_INVALID_OUTPUT", output)
+        self.assertIn("Can resume: PENDING (run must verify", output)
+        self.assertIn("PREFLIGHT_RETRY_PENDING", self.run_explain("-c", "roadmap"))
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+
     def test_explain_displays_prompt_search_roots_and_lookup_mode(self):
         from codegrinder.prompt_templates import PROMPT_ROOT
         output = self.run_explain("-c", "prompts")

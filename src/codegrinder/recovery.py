@@ -126,3 +126,15 @@ def validate_attempt(record: object, pid: str) -> dict:
     if not isinstance(attempt_id, str) or not attempt_id.startswith(pid + "-"):
         raise RecoveryError("RECOVERY_ATTEMPT_ID_INVALID")
     return record
+
+
+def preflight_retry_candidate(entry: dict) -> bool:
+    """Offline hint only; never substitutes for the locked evidence checks."""
+    record = entry.get("execution")
+    return (
+        isinstance(record, dict)
+        and record.get("status") == "FAILED"
+        and record.get("reason_code") == "ADAPTER_PREFLIGHT_FAILED"
+        and record.get("stage") in ("PLAN", "REPLAN", "CODE", "CODE_FIXUP", "REVIEW")
+        and entry.get("stage") in ("STOPPED", record.get("stage"))
+    )

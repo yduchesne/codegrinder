@@ -111,6 +111,34 @@ class TestPiStream(unittest.TestCase):
             (self.task.artifacts / "code-0.result.json").read_text()
         )["status"])
 
+    def test_stream_accepts_observed_fieldless_settled_and_preserves_report(self):
+        settled = line({"type": "agent_settled", "aborted": False})
+        output = good_events().removesuffix(settled) + line(
+            {"type": "agent_end", "willRetry": False}
+        ) + line({"type": "agent_settled"})
+        result = self.invoke(FakeProcess(output))
+        self.assertEqual("COMPLETED", result.status)
+        self.assertEqual("Sensitive final content", Path(result.final_report_path).read_text())
+        self.assertEqual(output, Path(result.stdout_path).read_bytes())
+
+    def test_stream_rejects_fieldless_settled_without_successful_end_and_pending_retry(self):
+        prefix = good_events().removesuffix(line({"type": "agent_settled", "aborted": False}))
+        settled = line({"type": "agent_settled"})
+        cases = [
+            (prefix + settled, "RETRY_OR_RUN_PENDING"),
+            (prefix + line({"type": "agent_end", "willRetry": True}) + settled,
+             "RETRY_OR_RUN_PENDING"),
+            (prefix + line({"type": "agent_end", "willRetry": False}), "MISSING_SETTLED"),
+            (prefix + line({"type": "agent_end", "willRetry": False})
+             + line({"type": "agent_settled", "aborted": True}), "ABORTED"),
+            (prefix + line({"type": "agent_end", "willRetry": False})
+             + line({"type": "agent_settled", "aborted": "false"}), "INVALID_ABORT_FLAG"),
+        ]
+        for output, code in cases:
+            with self.subTest(code=code), self.assertRaisesRegex(PiAdapterError, code):
+                self.invoke(FakeProcess(output))
+        self.assertFalse((self.task.artifacts / "code-0.result.json").exists())
+
     def test_real_subprocess_accepts_large_utf8_prompt_without_argv_limit(self):
         # A fake executable exercises the actual Linux subprocess transport,
         # not Pi's service or a mocked subprocess boundary.

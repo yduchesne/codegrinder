@@ -80,12 +80,35 @@ package never authenticates them.
 | --- | --- | --- |
 | `HARNESS_NOT_INSTALLED` | `codex` or `pi` binary missing | `command -v codex` / `command -v pi`, then follow official install guides |
 | `AUTH_NOT_READY` | Agent's own auth probe reports unavailable credentials | For Codex run `codex login` and `codex login status`. For Pi, use interactive `pi` then `/login`, or configure the chosen provider's API key, as documented by Pi |
-| `MODEL_PROBE_FAILED` / `MODEL_PROBE_UNVERIFIED` | Authenticated CLI did not produce the exact expected model response | Verify provider/model exists and is authorized, check rate limits/network access, review configured model ID and `reasoning_effort`; preflight is fail-closed |
+| `MODEL_PROBE_FAILED` | Model probe subprocess exited nonzero | Reproduce the model probe and inspect its exit status and private CLI diagnostics; the code alone does not establish an authentication or configuration failure |
+| `MODEL_PROBE_UNVERIFIED` | Model response did not contain the required probe response | Inspect the actual response; do not infer an authentication failure |
+| `MODEL_PROBE_INVALID_OUTPUT` | Model probe output was malformed or incompatible with the expected JSON/event protocol | Inspect Pi's installed version and JSONL output; this does not identify a credential or thinking-level error |
+| `PI_PROBE_*` | Pi terminal evidence is missing, aborted, invalid, still retrying, or otherwise inconsistent | The suffix identifies the failed completion check; inspect the actual terminal events |
+| `MODEL_THINKING_MISMATCH` | Pi reported a different effective thinking level | Check the reported level and the selected model's reasoning settings |
 | `MODEL_SELECTION_MISMATCH` | Pi responded with a different provider/model than requested | Choose an **exact** available ID; Pi can resolve fuzzy names, but Codegrinder refuses substitutions |
-| `MODEL_PROBE_TIMEOUT` | Preflight agent probe timed out | Inspect connectivity/provider availability and system load; do not assume coding failed |
+| `MODEL_PROBE_TIMEOUT` | Model probe timed out after the authentication check | Inspect connectivity/provider availability and system load; do not assume coding failed |
+| `AUTHENTICATION_CHECK_TIMEOUT` | Authentication subprocess timed out before model probing | Inspect the CLI authentication command separately |
 | `HARNESS_EXECUTION_FAILED` | Agent subprocess could not execute | Check executable permissions, working environment, and OS diagnostics |
 | `PI_INVALID_JSONL`, `PI_INCOMPLETE`, `CODING_REPORT_...` | Agent returned malformed/incomplete terminal evidence | Inspect private attempt artifacts securely, check Pi distribution/version compatibility, and reconcile before retrying |
 | `CODEX_INVALID_JSON`, `CODEX_MISSING_OUTPUT`, `PLAN_SCHEMA_INVALID`, `REVIEW_SCHEMA_INVALID` | Structured agent response invalid or absent | Inspect the schema-contract mismatch; do not fabricate a plan or verdict |
+
+### Retry a failed, unlaunched adapter preflight
+
+A failed routed preflight before agent admission is distinct from a
+failed coding or planning execution. If `grind explain -c state -d`
+reports a preflight recovery candidate, correct the indicated problem
+(for a protocol defect, upgrade Codegrinder), retain the pinned config,
+roadmap, guide, worktree and state, and rerun `grind run` without
+`--force`. The ordinary locked recovery path can restore the failed
+agent stage, including legacy `STOPPED` checkpoints with
+`ADAPTER_PREFLIGHT_FAILED`, only after verifying the matching failed
+journal, absence of admission/launch, unchanged worktree baseline,
+and applicable pinned plan/feedback. Previously completed planning
+work is retained. Failed audit records and attempt counts are not reset.
+A fresh attempt gets a fresh journal ID; it consumes an agent attempt
+only if admitted. If the proof fails or the roadmap is on hold, execution
+does not resume. `grind explain` reports only a candidate, not verified
+recovery readiness. Never edit or delete the state to bypass a refusal.
 
 ### Pi CLI compatibility and authentication
 
@@ -102,7 +125,7 @@ resolve it in the adapter or choose a verified compatible Pi build,
 After interactive authentication, check the model/provider IDs with
 Pi's `/model` selector. For a DeepSeek API-key configuration, follow
 the current [Pi provider guide](https://docs.pi.dev/latest/providers).
-For other Pi invocation flags and JSONL event output, see the
+Pi completion requires a successful final root assistant message, a successful process exit, and a terminal `agent_settled`. Builds that omit the `aborted` field are supported when a preceding final `agent_end` explicitly reports `willRetry: false`. Explicit aborts, missing terminal evidence, invalid flags, and pending retries remain failures. Codegrinder uses LF-only JSONL framing. For other Pi invocation flags and JSONL event output, see the
 [Pi CLI reference](https://docs.pi.dev/latest/cli) and
 [JSON event documentation](https://docs.pi.dev/latest/json).
 

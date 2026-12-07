@@ -187,17 +187,23 @@ def runtime_failure(target: AuthTarget, message: object) -> AuthenticationFailur
 
 
 def pi_event_auth_code(text: str) -> str | None:
-    for line in text.splitlines():
+    """Classify only the last root assistant outcome, not earlier retries."""
+    assistant = None
+    for line in text.split("\n"):
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        if isinstance(event, dict) and event.get("type") == "message_end":
+        if not isinstance(event, dict) or event.get("parentToolCallId") is not None:
+            continue
+        if event.get("type") == "agent_start":
+            assistant = None
+        elif event.get("type") == "message_end":
             msg = event.get("message")
-            if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("stopReason") == "error":
-                code = auth_code(msg.get("errorMessage"))
-                if code:
-                    return code
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                assistant = msg
+    if assistant is not None and assistant.get("stopReason") == "error":
+        return auth_code(assistant.get("errorMessage"))
     return None
 
 

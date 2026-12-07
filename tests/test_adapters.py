@@ -122,6 +122,104 @@ class TestAdapterContracts(unittest.TestCase):
             position = invocations[1].index("--thinking")
             self.assertEqual("medium", invocations[1][position + 1])
 
+    def test_pi_probe_accepts_observed_fieldless_settled_with_lf_framing(self):
+        from codegrinder.interfaces import PreflightTask
+        assistant = {"role": "assistant", "stopReason": "stop",
+                     "provider": "deepseek", "model": "deepseek-flash", "thinkingLevel": "high",
+                     "content": [{"type": "text", "text": "CODEGRINDER_PREFLIGHT_OK"}]}
+        events = [
+            {"type": "session", "version": 3},
+            {"type": "agent_start"},
+            {"type": "message_end", "message": {"role": "system", "content": "x\u2028y\u2029z"}},
+            {"type": "message_end", "message": assistant},
+            {"type": "turn_end", "message": assistant, "toolResults": []},
+            {"type": "agent_end", "messages": [assistant], "willRetry": False},
+            {"type": "agent_settled"},
+        ]
+        output = "\n".join(json.dumps(event, ensure_ascii=False) for event in events) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            task = PreflightTask(Path(tmp), "code", 30)
+            auth = subprocess.CompletedProcess([], 0, "", "")
+            probe = subprocess.CompletedProcess([], 0, output, "authentication token has expired (earlier diagnostic)")
+            with patch("codegrinder.adapters.pi.subprocess.run", side_effect=[auth, probe]):
+                self.assertTrue(PiAdapter().preflight(task).ok)
+
+    def test_pi_probe_terminal_evidence_and_response_are_fail_closed(self):
+        from codegrinder.interfaces import PreflightTask
+        assistant = {"role": "assistant", "stopReason": "stop",
+                     "provider": "deepseek", "model": "deepseek-flash", "thinkingLevel": "high",
+                     "content": [{"type": "text", "text": "CODEGRINDER_PREFLIGHT_OK"}]}
+        message = {"type": "message_end", "message": assistant}
+        ended = {"type": "agent_end", "messages": [assistant], "willRetry": False}
+        settled = {"type": "agent_settled"}
+        cases = [
+            ([message, ended], "PI_PROBE_MISSING_SETTLED", 0),
+            ([message, settled], "PI_PROBE_MISSING_TERMINAL_EVIDENCE", 0),
+            ([message, {**ended, "willRetry": True}, settled], "PI_PROBE_RETRY_OR_RUN_PENDING", 0),
+            ([message, {**ended, "willRetry": "false"}, settled], "PI_PROBE_INVALID_RETRY_FLAG", 0),
+            ([message, ended, {**settled, "aborted": True}], "PI_PROBE_ABORTED", 0),
+            ([message, ended, {**settled, "aborted": None}], "PI_PROBE_INVALID_ABORT_FLAG", 0),
+            ([message, ended, {**settled, "aborted": 0}], "PI_PROBE_INVALID_ABORT_FLAG", 0),
+            ([message, ended, settled, message], "PI_PROBE_AFTER_SETTLED", 0),
+            ([ended, settled], "PI_PROBE_MISSING_ASSISTANT", 0),
+            ([{"type": "message_end", "message": {**assistant, "stopReason": "length"}},
+              ended, settled], "PI_PROBE_ASSISTANT_NOT_SUCCESSFUL", 0),
+            ([{"type": "message_end", "message": {**assistant, "thinkingLevel": "low"}},
+              ended, settled], "MODEL_THINKING_MISMATCH", 0),
+            ([{"type": "message_end", "message": {**assistant,
+              "content": [{"type": "text", "text": "not CODEGRINDER_PREFLIGHT_OK"}]}},
+              ended, settled], "MODEL_PROBE_UNVERIFIED", 0),
+            ([message, ended, settled], "MODEL_PROBE_FAILED", 1),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            task = PreflightTask(Path(tmp), "code", 30)
+            auth = subprocess.CompletedProcess([], 0, "", "")
+            for events, code, rc in cases:
+                with self.subTest(code=code, events=events):
+                    probe = subprocess.CompletedProcess([], rc, "\n".join(map(json.dumps, events)), "")
+                    with patch("codegrinder.adapters.pi.subprocess.run", side_effect=[auth, probe]):
+                        self.assertEqual(code, PiAdapter().preflight(task).code)
+
+    def test_pi_probe_retry_does_not_misclassify_earlier_auth_failure(self):
+        from codegrinder.interfaces import PreflightTask
+        failed = {"role": "assistant", "stopReason": "error",
+                  "errorMessage": "authentication token has expired"}
+        successful = {"role": "assistant", "stopReason": "stop",
+                      "provider": "deepseek", "model": "deepseek-flash",
+                      "content": [{"type": "text", "text": "CODEGRINDER_PREFLIGHT_OK"}]}
+        events = [
+            {"type": "agent_start"},
+            {"type": "message_end", "message": failed},
+            {"type": "agent_end", "willRetry": True},
+            {"type": "auto_retry_start"},
+            {"type": "agent_start"},
+            {"type": "message_end", "message": successful},
+            {"type": "auto_retry_end", "success": True},
+            {"type": "agent_end", "willRetry": False},
+            {"type": "agent_settled"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            task = PreflightTask(Path(tmp), "code", 30)
+            probe = subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, events)), "")
+            with patch("codegrinder.adapters.pi.subprocess.run",
+                       side_effect=[subprocess.CompletedProcess([], 0, "", ""), probe]):
+                self.assertTrue(PiAdapter().preflight(task).ok)
+
+    def test_preflight_distinguishes_auth_check_and_model_timeout(self):
+        from codegrinder.interfaces import PreflightTask
+        with tempfile.TemporaryDirectory() as tmp:
+            for adapter in (PiAdapter(), CodexAdapter()):
+                task = PreflightTask(Path(tmp), "code", 30)
+                module = "pi" if isinstance(adapter, PiAdapter) else "codex"
+                with self.subTest(adapter=module):
+                    with patch(f"codegrinder.adapters.{module}.subprocess.run",
+                               side_effect=subprocess.TimeoutExpired("cli", 20)):
+                        self.assertEqual("AUTHENTICATION_CHECK_TIMEOUT", adapter.preflight(task).code)
+                    with patch(f"codegrinder.adapters.{module}.subprocess.run",
+                               side_effect=[subprocess.CompletedProcess([], 0, "", ""),
+                                            subprocess.TimeoutExpired("cli", 30)]):
+                        self.assertEqual("MODEL_PROBE_TIMEOUT", adapter.preflight(task).code)
+
     def test_pi_identity_is_uniform_but_cli_keeps_native_thinking_option(self):
         adapter = PiAdapter(provider="example", model="model-x", reasoning_effort="max")
         self.assertEqual(

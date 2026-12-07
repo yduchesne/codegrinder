@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from codegrinder import engine
 from codegrinder.coding_reports import persist_report, report_path
-from codegrinder.interfaces import CodingResult
+from codegrinder.interfaces import CodingResult, PreflightResult
 from codegrinder.recovery import process_identity, process_status, worktree_snapshot
 
 SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
@@ -495,6 +495,157 @@ class TestRecovery(unittest.TestCase):
              )):
             resumed.recover_interrupted()
         self.assertEqual("RECOVERED", resumed.entry(self.pid)["execution"]["status"])
+
+    def failed_preflight(self, *, legacy=False, stopped=True):
+        """Reproduce PLAN success followed by a pre-admission CODE failure."""
+        self.begin("PLAN")
+        self.worker._admit_agent_attempt(self.pid, "plan")
+        plan = ("## Scope\n" + "Verified implementation design. " * 18
+                + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions\n")
+        self.worker._persist_handoff(self.pid, "plan.md", plan.encode("utf-8"))
+        entry = self.worker.entry(self.pid)
+        entry["active_plan"] = "plan.md"
+        self.worker._record_step_result(self.pid, stage="PLAN", outcome="POSITIVE", verdict="READY")
+        self.worker.transition(self.pid, "CODE")
+        self.worker._finish_attempt(self.pid, "SUCCEEDED")
+        pr = self.worker.config["prs"][0]
+        self.coder.preflight.return_value = PreflightResult.failed("MODEL_PROBE_INVALID_OUTPUT")
+        with (
+            patch.object(self.worker, "prepare", return_value=(self.wt, f"prflow/{self.pid}")),
+            patch.object(engine, "worktree_snapshot", return_value=dict(BASELINE)),
+            patch.object(self.worker, "_advance_stage",
+                         side_effect=lambda *_: self.worker._preflight_selected("code", self.coder)),
+            self.assertRaisesRegex(engine.StopWorkflow, "ADAPTER_PREFLIGHT_FAILED") as failure,
+        ):
+            self.worker.advance(pr)
+        message = str(failure.exception)
+        self.assertIn("reason=MODEL_PROBE_INVALID_OUTPUT", message)
+        self.assertIn("JSON", message)
+        self.assertNotIn("authentication", message)
+        self.assertNotIn("supported reasoning levels", message)
+        record = entry["execution"]
+        self.assertEqual("MODEL_PROBE_INVALID_OUTPUT", record["preflight_reason"])
+        self.assertEqual("PROTOCOL", record["step_result"]["failure_category"])
+        self.assertEqual("NOT_STARTED", record["launch_state"])
+        if legacy:
+            # Match the pre-fix durable format, including its generic category.
+            record.pop("preflight_reason")
+            for result in (record["step_result"], entry["last_step_result"],
+                           entry["step_results"][-1]):
+                result["failure_category"] = "ENVIRONMENT"
+            self.worker._save_attempt(self.pid)
+            message = ("ADAPTER_PREFLIGHT_FAILED: phase=code adapter=pi model=deepseek-flash "
+                       "reasoning_effort=high reason=MODEL_PROBE_INVALID_OUTPUT; check the selected "
+                       "provider/model's supported reasoning levels and authentication")
+        if stopped:
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.worker.stop(self.pid, "StopWorkflow: " + message)
+        self.coder.execute.assert_not_called()
+        return record
+
+    def retry_preflight(self, worker, *, snapshot=BASELINE, branch=None):
+        with (
+            patch.object(engine, "git", return_value=branch or f"prflow/{self.pid}"),
+            patch("codegrinder.recovery_runner.worktree_snapshot", return_value=dict(snapshot)),
+        ):
+            worker.recover_interrupted()
+
+    def test_legacy_stopped_preflight_reuses_original_plan_without_consuming_attempt(self):
+        record = self.failed_preflight(legacy=True)
+        old_id = record["id"]
+        audit = self.worker._attempt_path(self.pid, old_id)
+        original_audit = audit.read_bytes()
+        plan = self.worker.artifact(self.pid) / "plan.md"
+        original_plan = plan.read_bytes()
+        resumed = self.resumed()
+        self.retry_preflight(resumed)
+        entry = resumed.entry(self.pid)
+        self.assertEqual("CODE", entry["stage"])
+        self.assertEqual({"plan": 1, "code": 0, "review": 0}, entry["step_attempt_counts"])
+        self.assertEqual("FAILED", entry["execution"]["status"])
+        self.assertEqual(original_audit, audit.read_bytes())
+        self.assertEqual(original_plan, plan.read_bytes())
+        # Crash/restart before a new attempt must repeat the locked proof.
+        again = self.resumed()
+        with self.assertRaisesRegex(engine.StopWorkflow, "FAILED_ATTEMPT_REQUIRES_RECONCILIATION"):
+            again._begin_attempt(self.pid, "CODE")
+        self.retry_preflight(again)
+        self.coder.execute.side_effect = lambda task: self.coding_result(task.attempt_id)
+        with (
+            patch.object(again, "prepare", return_value=(self.wt, f"prflow/{self.pid}")),
+            patch.object(engine, "worktree_snapshot", return_value=dict(BASELINE)),
+        ):
+            again.advance(again.config["prs"][0])
+        self.coder.execute.assert_called_once()
+        entry = again.entry(self.pid)
+        self.assertEqual("VERIFY", entry["stage"])
+        self.assertEqual({"plan": 1, "code": 1, "review": 0}, entry["step_attempt_counts"])
+        self.assertEqual("PR-001-00000003", entry["execution"]["id"])
+        self.assertEqual(original_audit, audit.read_bytes())
+        self.assertEqual(original_plan, plan.read_bytes())
+
+    def test_retry_preflight_crash_before_stopped_transition(self):
+        record = self.failed_preflight(stopped=False)
+        resumed = self.resumed()
+        self.retry_preflight(resumed)
+        self.assertEqual("CODE", resumed.entry(self.pid)["stage"])
+        self.assertEqual(record["id"], resumed.entry(self.pid)["execution"]["id"])
+        self.assertEqual("PR-001-00000003", resumed._begin_attempt(self.pid, "CODE")["id"])
+
+    def test_retry_preflight_rejects_changed_worktree_or_branch(self):
+        self.failed_preflight()
+        for snapshot, branch in ((EDITED, None), (BASELINE, "another-branch")):
+            with self.subTest(branch=branch, snapshot=snapshot):
+                resumed = self.resumed()
+                with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_PREFLIGHT_WORKTREE_CHANGED"):
+                    self.retry_preflight(resumed, snapshot=snapshot, branch=branch)
+                self.assertEqual("STOPPED", resumed.entry(self.pid)["stage"])
+        self.coder.execute.assert_not_called()
+
+    def test_retry_preflight_requires_exact_journal(self):
+        record = self.failed_preflight()
+        path = self.worker._attempt_path(self.pid, record["id"])
+        changed = {**record, "finished_at": "different"}
+        path.write_text(json.dumps(changed))
+        resumed = self.resumed()
+        with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_PREFLIGHT_AUDIT_MISMATCH"):
+            self.retry_preflight(resumed)
+        self.assertEqual(changed, json.loads(path.read_text()))
+        self.coder.execute.assert_not_called()
+
+    def test_retry_preflight_requires_pinned_plan(self):
+        self.failed_preflight()
+        (self.worker.artifact(self.pid) / "plan.md").write_text("changed")
+        resumed = self.resumed()
+        with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_PREFLIGHT_PLAN_INVALID"):
+            self.retry_preflight(resumed)
+        self.coder.execute.assert_not_called()
+
+    def test_retry_preflight_refuses_admitted_or_launched_attempt(self):
+        record = self.failed_preflight()
+        entry = self.worker.entry(self.pid)
+        entry["step_attempt_counts"]["code"] = 1
+        entry["step_attempt_admissions"].append(
+            {"attempt_id": record["id"], "stage": "CODE", "step": "code", "number": 1}
+        )
+        self.worker.save()
+        resumed = self.resumed()
+        with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN"):
+            self.retry_preflight(resumed)
+        record["launch_state"] = "LAUNCHING"
+        self.worker._save_attempt(self.pid)
+        resumed = self.resumed()
+        with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_PREFLIGHT_LAUNCH_UNPROVEN"):
+            self.retry_preflight(resumed)
+        self.coder.execute.assert_not_called()
+
+    def test_retry_preflight_does_not_override_operator_hold(self):
+        self.failed_preflight()
+        resumed = self.resumed()
+        resumed.config["prs"][0]["status"] = "BLOCKED"
+        self.retry_preflight(resumed)
+        self.assertEqual("STOPPED", resumed.entry(self.pid)["stage"])
+        self.coder.execute.assert_not_called()
 
     def test_failed_unresolved_attempt_cannot_be_restarted(self):
         record = self.begin("CODE")

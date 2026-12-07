@@ -43,6 +43,7 @@ class CodexAdapter:
         No CLI stderr or credential-bearing output is retained or surfaced.
         """
         timeout = max(1, min(task.timeout_seconds, 90))
+        probe_started = False
         try:
             auth = subprocess.run(
                 [self.executable, "login", "status"],
@@ -51,6 +52,7 @@ class CodexAdapter:
             )
             if auth.returncode:
                 return PreflightResult.failed(auth_code(auth.stdout + "\n" + auth.stderr) or "AUTH_NOT_READY")
+            probe_started = True
             probe = subprocess.run(
                 [
                     self.executable, "exec", "--ephemeral",
@@ -66,7 +68,9 @@ class CodexAdapter:
         except FileNotFoundError:
             return PreflightResult.failed("HARNESS_NOT_INSTALLED")
         except subprocess.TimeoutExpired:
-            return PreflightResult.failed("MODEL_PROBE_TIMEOUT")
+            return PreflightResult.failed("MODEL_PROBE_TIMEOUT" if probe_started else "AUTHENTICATION_CHECK_TIMEOUT")
+        except UnicodeError:
+            return PreflightResult.failed("MODEL_PROBE_INVALID_OUTPUT" if probe_started else "AUTHENTICATION_CHECK_FAILED")
         except OSError:
             return PreflightResult.failed("HARNESS_EXECUTION_FAILED")
         if probe.returncode:
