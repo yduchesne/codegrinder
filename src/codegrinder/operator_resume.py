@@ -67,6 +67,18 @@ def _blocked_planning(record: object) -> TypeGuard[dict]:
     )
 
 
+def _deferred_blocker(entry: dict) -> bool:
+    record = entry.get("execution")
+    context = entry.get("active_blocker")
+    result = record.get("step_result") if isinstance(record, dict) else None
+    return (
+        isinstance(context, dict) and isinstance(record, dict)
+        and record.get("stage") == "BLOCKER" and record.get("status") == "SUCCEEDED"
+        and isinstance(result, dict) and result.get("execution_status") == "SUCCEEDED"
+        and result.get("functional_outcome") == "BLOCKED" and result.get("verdict") == "OPERATOR_REQUIRED"
+    )
+
+
 def planning_resume_candidate(entry: dict) -> bool:
     """Offline hint only; live admission requires all the checks below."""
     reason = entry.get("stopped_reason")
@@ -74,7 +86,7 @@ def planning_resume_candidate(entry: dict) -> bool:
         entry.get("stage") == "STOPPED"
         and isinstance(reason, str)
         and reason.startswith("PLANNING_BLOCKED:")
-        and _blocked_planning(entry.get("execution"))
+        and (_blocked_planning(entry.get("execution")) or _deferred_blocker(entry))
     )
 
 
@@ -124,6 +136,16 @@ def _transition_reason(aid: str) -> str:
     return f"OPERATOR_RESUME: {aid}"
 
 
+def _matching_stop(stop: dict, aid: str, stage: str) -> bool:
+    return stop.get("to") == "STOPPED" and (
+        stop.get("from") == stage or (
+            stop.get("from") == "BLOCKER"
+            and stop.get("source_attempt_id") == aid
+            and stop.get("source_stage") == stage
+        )
+    )
+
+
 def _historical_blocker(history: list[dict], aid: str, stage: str) -> str:
     matches = [i for i, item in enumerate(history) if item.get("reason") == _transition_reason(aid)]
     if len(matches) != 1 or matches[0] == 0:
@@ -132,7 +154,7 @@ def _historical_blocker(history: list[dict], aid: str, stage: str) -> str:
     event, stop = history[index], history[index - 1]
     reason = stop.get("reason")
     if (event.get("from") != "STOPPED" or event.get("to") != stage
-            or stop.get("from") != stage or stop.get("to") != "STOPPED"
+            or not _matching_stop(stop, aid, stage)
             or not isinstance(reason, str) or not reason.startswith("PLANNING_BLOCKED:")):
         raise ResumeError("RESUME_HISTORY_INVALID")
     return reason
@@ -151,20 +173,21 @@ def _stop_event(entry: dict, stage: str, aid: str, *, pending: bool) -> dict:
     else:
         stop = history[-1]
     reason = stop.get("reason")
-    if (stop.get("from") != stage or stop.get("to") != "STOPPED"
+    if (not _matching_stop(stop, aid, stage)
             or not isinstance(reason, str) or not reason.startswith("PLANNING_BLOCKED:")
             or (not pending and reason != entry.get("stopped_reason"))):
         raise ResumeError("RESUME_STOP_UNPROVEN")
     return stop
 
 
-def _validate_admissions(orch: Any, pid: str, entry: dict, record: dict) -> None:
-    steps = {"PLAN": "plan", "REPLAN": "plan", "CODE": "code", "CODE_FIXUP": "code", "REVIEW": "review"}
+def _validate_admissions(orch: Any, pid: str, entry: dict, record: dict, *, blocker_suffix: bool = False) -> None:
+    steps = {"PLAN": "plan", "REPLAN": "plan", "CODE": "code", "CODE_FIXUP": "code",
+             "REVIEW": "review", "BLOCKER": "blocker"}
     counts = entry.get("step_attempt_counts")
     admissions = entry.get("step_attempt_admissions")
     if not isinstance(counts, dict) or not isinstance(admissions, list):
         raise ResumeError("RESUME_ADMISSIONS_INVALID")
-    actual = {"plan": 0, "code": 0, "review": 0}
+    actual = {step: 0 for step in orch.attempt_limits}
     seen: set[str] = set()
     matched = None
     for item in admissions:
@@ -174,6 +197,8 @@ def _validate_admissions(orch: Any, pid: str, entry: dict, record: dict) -> None
         if (not isinstance(aid, str) or not _attempt_id(pid, aid) or aid in seen or not isinstance(stage, str)
                 or not isinstance(step, str) or step not in actual or steps.get(stage) != step):
             raise ResumeError("RESUME_ADMISSIONS_INVALID")
+        if matched is not None and (not blocker_suffix or step != "blocker"):
+            raise ResumeError("RESUME_ADMISSIONS_INVALID")
         seen.add(aid)
         actual[step] += 1
         if type(item.get("number")) is not int or item["number"] != actual[step]:
@@ -181,10 +206,10 @@ def _validate_admissions(orch: Any, pid: str, entry: dict, record: dict) -> None
         if aid == record["id"]:
             matched = item
     if (set(counts) != set(actual) or any(type(n) is not int for n in counts.values())
-            or counts != actual or matched is None or matched != admissions[-1]
+            or counts != actual or matched is None
             or matched["stage"] != record["stage"] or matched["step"] != "plan"
             or record.get("attempt_budget") != {
-                "step": "plan", "number": actual["plan"], "limit": orch.attempt_limits["plan"],
+                "step": "plan", "number": matched["number"], "limit": orch.attempt_limits["plan"],
             }):
         raise ResumeError("RESUME_ADMISSIONS_INVALID")
     if orch.routing_active and (
@@ -193,7 +218,7 @@ def _validate_admissions(orch: Any, pid: str, entry: dict, record: dict) -> None
         or not isinstance(record.get("selected_adapter"), dict)
     ):
         raise ResumeError("RESUME_ROUTING_EVIDENCE_INVALID")
-    for step in actual:
+    for step in ("plan", "code", "review"):
         orch._check_attempt_budget(pid, step)
 
 
@@ -221,45 +246,30 @@ def _validate_publication(orch: Any, pid: str, entry: dict, stage: str, head: st
         raise ResumeError("RESUME_PUBLICATION_MISMATCH")
 
 
-def validate_resume(orch: Any, pid: str, data: bytes | None = None) -> tuple[dict, dict, str, bool]:
-    """Read-only admission; re-used immediately before the next agent attempt.
+def validate_blocked_source(orch: Any, pid: str, record: dict, *, blocker_suffix: bool = False) -> str:
+    """Shared live admission for operator and automated planning continuation.
 
-    A repeated command with the same prompt can re-enter an admission that
-    committed but has not yet started its next attempt. Never skip a live or
-    unresolved attempt. A new blocked attempt requires a new operator action.
+    The source remains the immutable planning attempt, not the handler's
+    verdict. Later admissions may only be blocker attempts for this source.
     """
     from .engine import git, modified_paths, validate_paths
 
     pr = selected_pr(orch.config, orch.state, pid)
-    conflicts = selection_conflicts(orch.config, orch.state, pid)
-    if any(item["pr_id"] != pid for item in conflicts):
+    if any(item["pr_id"] != pid for item in selection_conflicts(orch.config, orch.state, pid)):
         raise ResumeError("RESUME_OTHER_PR_ACTIVE")
     entry = orch.state["prs"].get(pid)
     if not isinstance(entry, dict) or entry.get("superseded_by"):
         raise ResumeError("RESUME_NOT_ELIGIBLE")
-    record = entry.get("execution")
     if not _blocked_planning(record):
         raise ResumeError("RESUME_NOT_BLOCKED_PLANNING")
     stage, aid = record["stage"], record.get("id")
     counter = entry.get("attempt_counter")
-    if (type(counter) is not int or counter < 1 or aid != f"{pid}-{counter:08d}"
+    if (type(counter) is not int or counter < 1 or not _attempt_id(pid, aid)
+            or int(aid.rsplit("-", 1)[1]) > counter
+            or (not blocker_suffix and aid != f"{pid}-{counter:08d}")
             or record.get("pr_id") != pid or record.get("stage_after") != stage
             or not record.get("finished_at") or record.get("recovery") is not None):
         raise ResumeError("RESUME_ATTEMPT_INVALID")
-    pending = entry.get("stage") == stage
-    if not pending and not planning_resume_candidate(entry):
-        raise ResumeError("RESUME_NOT_ELIGIBLE")
-    _stop_event(entry, stage, aid, pending=pending)
-    events = _events(orch, pid, entry)
-    if pending:
-        if not events or events[-1]["attempt_id"] != aid or events[-1]["stage"] != stage:
-            raise ResumeError("RESUME_AUTHORIZATION_MISSING")
-        if data is not None and fingerprint(validate_prompt(data)) != events[-1]["pin"]:
-            raise ResumeError("RESUME_PROMPT_CONFLICT")
-    elif events and events[-1]["attempt_id"] == aid:
-        raise ResumeError("RESUME_HISTORY_CONFLICT")
-    elif data is None:
-        raise ResumeError("RESUME_PROMPT_REQUIRED")
     if record.get("launch_state") != "LAUNCHED" or process_status(record.get("process")) != "EXITED":
         raise ResumeError("RESUME_PROCESS_NOT_CONFIRMED_EXITED")
     if publication.read_audit(orch, pid, aid) != record:
@@ -270,11 +280,11 @@ def validate_resume(orch: Any, pid: str, data: bytes | None = None) -> tuple[dic
         raise ResumeError("RESUME_RESULT_INVALID") from exc
     results = entry.get("step_results")
     if (result.stage != stage or result.step != "plan" or result.attempt_id != aid
-            or entry.get("last_step_result") != record["step_result"]
+            or (not blocker_suffix and entry.get("last_step_result") != record["step_result"])
             or not isinstance(results, list) or any(not isinstance(item, dict) for item in results)
             or [item for item in results if item.get("attempt_id") == aid] != [record["step_result"]]):
         raise ResumeError("RESUME_RESULT_INVALID")
-    _validate_admissions(orch, pid, entry, record)
+    _validate_admissions(orch, pid, entry, record, blocker_suffix=blocker_suffix)
     if record.get("prompt_provenance_version") != 1:
         raise ResumeError("RESUME_PROMPT_EVIDENCE_MISSING")
     validate_prompt_input(orch._input_dir(pid), attempt_id=aid, pr_id=pid,
@@ -305,8 +315,40 @@ def validate_resume(orch: Any, pid: str, data: bytes | None = None) -> tuple[dic
         for index in range(1, revision):
             orch._load_feedback(pid, index, role="feedback_history")
     _validate_publication(orch, pid, entry, stage, baseline["head"])
-    return entry, record, stage, pending
+    return stage
 
+
+def validate_resume(orch: Any, pid: str, data: bytes | None = None) -> tuple[dict, dict, str, bool]:
+    """Read-only admission; re-used immediately before the next agent attempt."""
+    selected_pr(orch.config, orch.state, pid)
+    entry = orch.state["prs"].get(pid)
+    if not isinstance(entry, dict) or entry.get("superseded_by"):
+        raise ResumeError("RESUME_NOT_ELIGIBLE")
+    context = entry.get("active_blocker")
+    if context is not None:
+        from .blocker_handler import deferred_source
+        record = deferred_source(orch, pid)
+    else:
+        record = entry.get("execution")
+    if not _blocked_planning(record):
+        raise ResumeError("RESUME_NOT_BLOCKED_PLANNING")
+    stage, aid = record["stage"], record.get("id")
+    pending = entry.get("stage") == stage
+    if not pending and not planning_resume_candidate(entry):
+        raise ResumeError("RESUME_NOT_ELIGIBLE")
+    _stop_event(entry, stage, aid, pending=pending)
+    events = _events(orch, pid, entry)
+    if pending:
+        if not events or events[-1]["attempt_id"] != aid or events[-1]["stage"] != stage:
+            raise ResumeError("RESUME_AUTHORIZATION_MISSING")
+        if data is not None and fingerprint(validate_prompt(data)) != events[-1]["pin"]:
+            raise ResumeError("RESUME_PROMPT_CONFLICT")
+    elif events and events[-1]["attempt_id"] == aid:
+        raise ResumeError("RESUME_HISTORY_CONFLICT")
+    elif data is None:
+        raise ResumeError("RESUME_PROMPT_REQUIRED")
+    validate_blocked_source(orch, pid, record, blocker_suffix=context is not None)
+    return entry, record, stage, pending
 
 def admit_resume(orch: Any, pid: str, data: bytes) -> None:
     """Persist private input then atomically restore the exact stopped stage."""
