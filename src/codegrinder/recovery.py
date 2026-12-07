@@ -138,3 +138,21 @@ def preflight_retry_candidate(entry: dict) -> bool:
         and record.get("stage") in ("PLAN", "REPLAN", "CODE", "CODE_FIXUP", "REVIEW")
         and entry.get("stage") in ("STOPPED", record.get("stage"))
     )
+
+
+# Only completed deterministic commands with a known nonzero outcome can
+# retry this way. A launch/runner failure or timeout is not such evidence.
+VERIFY_RETRY_CODES = frozenset({"VERIFY_CHECK_UNCLASSIFIED", "VERIFY_ENVIRONMENT_FAILURE"})
+
+
+def verification_retry_candidate(entry: dict) -> bool:
+    """Offline candidate detection; locked recovery must verify the evidence."""
+    record = entry.get("execution")
+    return (
+        isinstance(record, dict)
+        and record.get("status") == "FAILED"
+        and record.get("stage") == "VERIFY"
+        and isinstance(record.get("reason_code"), str)
+        and record["reason_code"] in VERIFY_RETRY_CODES
+        and entry.get("stage") in ("STOPPED", "VERIFY")
+    )

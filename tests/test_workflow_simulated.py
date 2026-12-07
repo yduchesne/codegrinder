@@ -524,6 +524,34 @@ class TestSimulatedRoadmap(unittest.TestCase):
         self.assertEqual("FAILED", entry["execution"]["status"])
         self.assertEqual(0, len(self.coder.calls))
 
+    def test_core_prompts_require_local_checks_before_each_coding_handoff(self):
+        with (
+            patch.object(self.controller, "prepare", side_effect=self.prepare),
+            patch.object(engine, "git", side_effect=self.mock_git),
+            patch.object(engine, "modified_paths", return_value={"src/file.py"}),
+            patch.object(engine, "require_clean"),
+            patch.object(engine, "run", side_effect=self.mock_run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(0, self.controller.process(follow=False))
+        for task in self.planner.calls:
+            self.assertIn("mandatory", task.prompt.lower())
+            self.assertIn("coverage", task.prompt.lower())
+            self.assertIn("same-invocation", task.prompt)
+        self.assertTrue(any(task.phase == "fixup" for task in self.coder.calls))
+        for task in self.coder.calls:
+            pr = next(p for p in self.controller.config["prs"] if p["id"] == task.pr_id)
+            self.assertIn(json.dumps(pr["checks"], indent=2), task.prompt)
+            self.assertIn("SAME coding invocation", task.prompt)
+            self.assertIn("coverage threshold is met", task.prompt)
+            self.assertIn("Never lower thresholds", task.prompt)
+            self.assertIn("independently", task.prompt)
+        # A coding claim cannot replace VERIFY: each initial/fixup coding
+        # invocation is followed by the actual orchestrator check commands.
+        self.assertEqual(sum(len(next(p for p in self.controller.config["prs"] if p["id"] == t.pr_id)["checks"])
+                             for t in self.coder.calls),
+                         sum(op[0] == "verify" for op in self.operations))
+
     def test_verify_infrastructure_and_ambiguous_checks_never_start_replan(self):
         for rc, stderr, category, code in (
             (127, "bash: uv: command not found", "ENVIRONMENT", "VERIFY_ENVIRONMENT_FAILURE"),
@@ -555,6 +583,12 @@ class TestSimulatedRoadmap(unittest.TestCase):
                 self.assertIsNone(result["functional_outcome"])
                 self.assertEqual(category, result["failure_category"])
                 self.assertEqual(code, result["error_code"])
+                failure = entry["execution"]["verify_failure"]
+                self.assertEqual({"index": 0, "exit_code": rc, "reason": code}, failure)
+                check = self.controller.artifact("PR-001") / f"verify-{entry['execution']['id']}" / "check-0.json"
+                evidence = json.loads(check.read_text())
+                self.assertEqual(self.controller.config["prs"][0]["checks"][0], evidence["command"])
+                self.assertEqual(rc, evidence["exit_code"])
                 self.assertEqual([], self.reviewer.calls)
 
     def test_two_review_rejections_force_two_replans_before_next_pr(self):

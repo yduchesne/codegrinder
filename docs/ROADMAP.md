@@ -215,7 +215,9 @@ Markdown sections. Use their exact titles.
 | `### Dependencies` | A bullet list of earlier PR IDs required before this work may begin. Use `- none` when there are no dependencies. |
 | `### Acceptance` | Nonempty bullet list of concrete, independently verifiable success criteria. |
 | `### Allowed Paths` | Nonempty bullet list of relative file paths or path patterns defining the permitted changes. |
-| `### Checks` | Nonempty bullet list of local shell commands used to verify the implementation. |
+| `### Checks` | Nonempty, ordered bullet list of trusted local shell commands. Every command must pass before a normal coding handoff, and the orchestrator independently executes the same commands in `VERIFY`. |
+
+Checks must be deterministic, repeatable on the same candidate, and fail with meaningful diagnostics and nonzero status. Include the actual toolchain, features, prerequisites and required test/coverage topology (using owned fixture setup/cleanup where needed). Do not include credentials in shell commands; exact commands and output are retained in private verification artifacts. A coverage floor is a requirement, not a hint. The coding agent must add meaningful tests or correct ordinary defects within the authorized design and paths, without returning merely to report a shortfall. Only the orchestrator owns publication, hosted CI coordination, independent review and merge.
 
 The optional `### Status` section is described below. The sections may
 appear in any order within a planned PR. Write one bullet per list

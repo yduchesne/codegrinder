@@ -270,10 +270,10 @@ execution definition still requires explicit state reconciliation.
 
 1. Select or resume the **next unfinished PR** in roadmap order, after verifying completion evidence and dependencies; prepare or reuse its isolated Git worktree.
 2. **Plan** using Codex in a read-only sandbox, with the frozen detailed plan authoring guide; validate schema and required plan headings.
-3. **Code** using Pi, restricted by a plan, allowed paths, and a decision matrix. The coding agent cannot create the PR or merge it.
-4. **Verify** changed-file scope and configured deterministic test commands.
+3. **Code** using the selected coding adapter, restricted by a plan, allowed paths, and a decision matrix. Execute every mandatory local roadmap check, diagnose failures, and repair code or add meaningful tests until all checks (including coverage floors) pass within the same coding invocation. The coding agent cannot create the PR or merge it.
+4. **Verify** independently: enforce changed-file scope and rerun every configured deterministic test command. A recognized coverage failure triggers a corrective plan; unknown failures stop with precise check diagnostics.
 5. **Publish** the branch/PR via GitHub CLI and independently **review** at the frozen commit SHA using Codex.
-6. **Fix up** via Pi when necessary, within a limited budget; repeat verification and review.
+6. **Fix up** via the selected coding adapter when necessary, within a limited budget; apply the same mandatory local-check contract and independently repeat verification and review.
 7. **Wait for merge** and required checks. Only GitHub-confirmed merges advance the roadmap.
 
 The run is pinned to SHA-256 hashes of the parsed roadmap execution definition, the guide, and (when present) TOML configuration. The exact roadmap file hash is separately retained for provenance; status annotations and formatting that leave the execution definition unchanged may change between invocations. Changes to the execution definition, guide, configuration or adapter identities require reconciliation. Legacy checkpoints can acquire the definition hash only from their exact original roadmap bytes. Runtime state, plans, session traces, and logs reside outside the checkout under `${XDG_STATE_HOME:-~/.local/state}/codegrinder/<stable-repo-roadmap-id>/`. A lock blocks concurrent execution of the same workflow.

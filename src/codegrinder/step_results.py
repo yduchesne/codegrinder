@@ -12,6 +12,7 @@ import subprocess
 from dataclasses import dataclass
 
 from .preflight import preflight_failure_category, preflight_failure_reason
+from .coverage_checks import line_coverage_failure
 
 EXECUTION_STATUSES = frozenset({"SUCCEEDED", "FAILED", "INTERRUPTED"})
 FUNCTIONAL_OUTCOMES = frozenset({"POSITIVE", "NEGATIVE", "BLOCKED", "PENDING"})
@@ -37,10 +38,11 @@ _TEST_FAILURE_MARKERS = (
 class StepExecutionError(RuntimeError):
     """A step cannot deliver a trustworthy outcome for a classified reason."""
 
-    def __init__(self, code: str, category: str):
+    def __init__(self, code: str, category: str, detail: str = ""):
         if category not in FAILURE_CATEGORIES or not _TOKEN.fullmatch(code):
             raise ValueError("STEP_EXECUTION_ERROR_INVALID")
-        super().__init__(code)
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
         self.failure_category = category
 
 
@@ -82,7 +84,7 @@ class StepResult:
 def execution_error(exc: Exception) -> tuple[str, str]:
     """Return safe (category, code) for a failed invocation or transition."""
     if isinstance(exc, StepExecutionError):
-        return exc.failure_category, str(exc)
+        return exc.failure_category, exc.code
     if isinstance(exc, subprocess.TimeoutExpired):
         return "ENVIRONMENT", "PROCESS_TIMEOUT"
     if isinstance(exc, FileNotFoundError):
@@ -121,7 +123,7 @@ def execution_error(exc: Exception) -> tuple[str, str]:
     return "PROTOCOL", code
 
 
-def classify_check_failure(returncode: int, stdout: str, stderr: str) -> str:
+def classify_check_failure(returncode: int, stdout: str, stderr: str, *, command: str = "") -> str:
     """Classify a nonzero deterministic check as ENVIRONMENT, NEGATIVE or UNKNOWN.
 
     UNKNOWN stops for operator reconciliation. A process's exit status alone
@@ -130,10 +132,12 @@ def classify_check_failure(returncode: int, stdout: str, stderr: str) -> str:
     if type(returncode) is not int or returncode == 0:
         raise ValueError("CHECK_FAILURE_STATUS_INVALID")
     output = (stdout + "\n" + stderr).casefold()
-    if returncode < 0 or returncode in {124, 126, 127, 137, 143}:
+    if returncode < 0 or returncode >= 128 or returncode in {124, 126, 127}:
         return "ENVIRONMENT"
     if any(marker in output for marker in _ENVIRONMENT_MARKERS):
         return "ENVIRONMENT"
+    if line_coverage_failure(command, returncode, stdout, stderr) is not None:
+        return "NEGATIVE"
     if output.strip() in {"failed", "failure"}:
         return "NEGATIVE"
     if any(marker in output for marker in _TEST_FAILURE_MARKERS):
