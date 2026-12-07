@@ -218,6 +218,8 @@ def review_evidence(orch: Any, pid: str, head: str, sources: list[dict]) -> dict
     if not isinstance(evidence, dict):
         raise ValueError("CI_PASS_EVIDENCE_INVALID")
     aid = evidence.get("attempt_id")
+    if not isinstance(aid, str) or not aid:
+        raise ValueError("CI_PASS_EVIDENCE_INVALID")
     record = publication.read_audit(orch, pid, aid)
     result = _valid_pass(orch, entry, record, head)
     if record.get("status") not in ("SUCCEEDED", "RECOVERED") or record.get("stage_after") != "REVIEW":

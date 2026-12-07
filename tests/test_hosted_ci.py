@@ -275,6 +275,22 @@ class TestHostedCI(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CI_PASS_EVIDENCE_INVALID"):
             hosted_ci.review_evidence(again, PID, HEAD, [])
 
+    def test_review_rejects_missing_or_non_string_ci_attempt_id(self):
+        self.bucket = "pass"
+        self.assertTrue(self.worker.advance(self.pr))
+        evidence = self.entry["hosted_ci"]
+        for invalid in (None, 123, [], {}, ""):
+            with self.subTest(invalid=invalid):
+                evidence["attempt_id"] = invalid
+                with patch.object(hosted_ci.publication, "read_audit") as audit:
+                    with self.assertRaisesRegex(ValueError, "CI_PASS_EVIDENCE_INVALID"):
+                        hosted_ci.review_evidence(self.worker, PID, HEAD, [])
+                    audit.assert_not_called()
+        evidence.pop("attempt_id")
+        with self.assertRaisesRegex(ValueError, "CI_PASS_EVIDENCE_INVALID"):
+            hosted_ci.review_evidence(self.worker, PID, HEAD, [])
+        self.reviewer.execute.assert_not_called()
+
     def test_legacy_published_checkpoint_enters_gate(self):
         self.entry["stage"] = "REVIEW"
         self.worker.advance(self.pr)
@@ -317,4 +333,3 @@ class TestHostedCI(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
