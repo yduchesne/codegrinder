@@ -45,7 +45,9 @@ grind --conf /path/to/grind.toml explain -c prompts -d -r docs/ROADMAP_v01.md
 
 ## Workflow overview
 
-Start with `grind explain`. It identifies the target checkout, effective
+Start with `grind explain`. The **Recovery** section immediately below the overview heading identifies the affected PR and saved stage, the next action, and the exact recommended command if one is available. A deliberate stop may require operator input; an active/unknown worker, an exhausted budget, invalid inputs or a refused safety check may instead require manual reconciliation. Plain `explain` is enough to discover the next command. The CLI prints the same guidance at stops and mismatched command invocations, so operators do not need to memorize recovery rules. The focused `state` and `roadmap` views also show it; the state-only view does not load the roadmap/guide and labels its recommendation as a saved-state indication. All indications are advisory, not live admission or GitHub verification.
+
+The overview also identifies the target checkout, effective
 configuration, configured agent models and reasoning levels, selected
 authoring guide, supplemental prompt lookup mode and resolution errors,
 state directory and checkpoint, roadmap revision, completed-PR count,
@@ -152,6 +154,7 @@ the default overview.
 
 | Question | Command |
 | --- | --- |
+| Which command should I execute after interruption or a stop? | `grind explain` (Recovery section at top) |
 | What is the next PR and why? | `grind explain -c roadmap -d` |
 | Why is this template not selected? | `grind explain -c prompts -d` |
 | What model is selected at a later attempt threshold? | `grind explain -c config -d` |

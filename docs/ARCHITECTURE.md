@@ -402,6 +402,8 @@ State and attempt-journal writes use atomic replacement and file/directory `fsyn
 
 ## Read-only diagnostic collection
 
+The recovery guidance module (`recovery_guidance.py`) classifies saved checkpoint candidates using the existing recovery/admission predicates. Both execution refusals and the prominent `grind explain` recovery section use it. The renderer never edits state, acquires a workflow lock, executes agents, or substitutes for live recovery checks. The state-only view remains independent of the roadmap and guide; the overview also checks pinned input consistency. Only a supported candidate gets a command; manual reconciliation or waiting is explicit otherwise. Explicit CLI input/merge-policy flags are presentation context, not part of the execution identity.
+
 `diagnostics.py` uses lazy shared local input snapshots and separate
 overview/category renderers. The CLI can select config, roadmap, prompts
 or state, with an independent details flag, or all categories. Prompt

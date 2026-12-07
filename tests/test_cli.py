@@ -86,6 +86,16 @@ class TestCli(unittest.TestCase):
         self.assertEqual(Path("roadmap.md"), args.roadmap)
         self.assertIsNone(args.guide)
 
+    def test_inconsistent_syntax_includes_discovery_guidance(self):
+        for args in (["resume", "--pr", "PR-001"], ["run", "--ci"],
+                     ["resume", "--pr", "PR-001", "--ci", "--prompt", "x"]):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as exc:
+                    cli.parser().parse_args(args)
+                self.assertEqual(2, exc.exception.code)
+                self.assertIn("grind explain", err.getvalue())
+                self.assertIn("grind resume --help", err.getvalue())
+
     def test_unknown_subcommand(self):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):

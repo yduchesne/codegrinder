@@ -17,6 +17,8 @@ complete local report. See [Diagnostics](DIAGNOSTICS.md).
 
 ## Quick diagnostic sequence
 
+Read the **Recovery** section printed after a stop, invalid workflow command or interruption. If the terminal was closed, run plain `grind explain` first; recovery appears at the top of the overview. Follow its next action and recommended command, or the manual-reconciliation indication if no automatic execution is safe. The `state` and `roadmap` diagnostic views also surface this guidance. You do not need to remember the internal stage names or command decision matrix.
+
 ```bash
 # Run these inside the repository the workflow is meant to modify.
 git rev-parse --show-toplevel
@@ -267,15 +269,31 @@ after resolving it, provided there is remaining budget.
 
 ### Which command should I use?
 
+Start with the CLI's recovery recommendation rather than memorizing the table below. For example, a stopped review can show:
+
+```text
+Recovery: REVIEW_STOP
+  PR: D04-B | Stage: STOPPED
+  Next action: Inspect and resolve the reported review or CI stop, then explicitly re-enter hosted CI.
+  Recommended command: grind resume --pr D04-B --ci
+```
+
+If you invoke `grind run` when a deliberate stop requires `resume`, the CLI refuses the mismatched command and identifies the supported continuation. Conversely, if you invoke `resume` on an ordinary interrupted or waiting checkpoint, the refusal points to ordinary `run`. Invalid options display usage and a way to discover the correct command. A live/uncertain worker, incompatible input, exhausted budget, or failed safety check can require reconciliation rather than any automatic command.
+
 | Situation | Command |
 | --- | --- |
 | Process interrupted, authentication fixed, or ordinary recovery needed | `grind run` |
 | Completed PLAN or REPLAN deliberately returned PLANNING_BLOCKED, and you now have the missing instructions | `grind resume --pr ID --prompt-file correction.md` |
+| Eligible REVIEW_STOP or WAIT_CI stop, after investigating the cause | `grind resume --pr ID --ci` |
 | Unpublished stopped work must be abandoned and planned afresh in a separate branch | `grind run --pr ID --force`, subject to its safety checks |
 | Published PR/worktree changed outside Codegrinder, another worker is active, or budget is exhausted | Stop and reconcile; neither resume nor force bypasses these safeguards |
 
-The resume command requires exactly one of `--prompt` and `--prompt-file`.
-It handles the selected PR only. Use the normal `grind run` after that
+The resume command requires exactly one of `--prompt`, `--prompt-file`, or `--ci`.
+Use the mode shown by the recovery hint. For `--prompt-file`, create the file with
+supplemental instructions and substitute its path if necessary. The hint includes
+explicit overrides supplied to the current invocation; if you originally used other
+`--conf`, `--roadmap`, `--guide`, or `--merge-mode` flags, retain them when diagnosing
+and continuing. It handles the selected PR only. Use the normal `grind run` after that
 PR merges to continue the roadmap. It supports the usual `--conf`,
 `--roadmap/-r`, `--guide/-g`, and `--merge-mode` overrides, but the
 original pinned execution inputs must remain compatible. Relative file

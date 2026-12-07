@@ -28,6 +28,7 @@ from .preflight import preflight_failure_reason, safe_preflight_code
 from .step_results import StepResult
 from .operator_resume import planning_resume_candidate
 from .hosted_ci import resume_candidate as ci_resume_candidate
+from .recovery_guidance import entry_hint, manual, workflow_hint
 from .prompt_artifacts import PromptArtifactError, read_snapshot, valid_fingerprint
 from .prompt_templates import (
     PromptSelectionInfo, describe_prompt_inventory, describe_prompt_selections,
@@ -88,6 +89,7 @@ class DiagnosticSnapshot:
     guide: Path | None
     trace_prompts: bool
     cli_merge_mode: str | None = None
+    recovery_options: tuple[str, ...] = ()
 
     @cached_property
     def merge_policy(self):
@@ -237,8 +239,7 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
                                    ("RUNNING", "SUCCEEDED", "FAILED", "INTERRUPTED", "RECOVERED", "SUPERSEDED")):
             return f"N/A (invalid saved execution for {pid})"
         if (isinstance(record, dict) and record.get("status") == "FAILED"
-                and stage == record.get("stage") and not preflight_retry_candidate(entry)
-                and not verification_retry_candidate(entry) and not publication_recovery_candidate(entry)):
+                and stage == record.get("stage") and entry_hint(pid, entry).action == "manual"):
             return f"{pid} (RECOVERY_BLOCKED; failed attempt requires reconciliation)"
         if pr.get("status") == "DONE" and not is_completed(entry.get("stage")):
             return f"N/A (roadmap completion for {pid} needs GitHub reconciliation)"
@@ -482,45 +483,27 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
             lines.append("  Prompt evidence: INVALID (reconciliation required)")
         else:
             lines.append("  Prompt evidence: N/A (not generated or legacy attempt)")
+        observed = None
         if status == "RUNNING":
             identity = record.get("process")
             observed = process_status(identity) if identity else "NOT_RECORDED"
-            lines.extend([f"  Previous process: {observed}",
-                          "  Can resume: NO (reconcile interrupted attempt first)"])
-        elif status == "FAILED":
-            if ci_resume_candidate(entry):
-                lines.append("  Can resume: PENDING (grind resume --pr PR-ID --ci; live admission required)")
-            elif preflight_retry_candidate(entry):
-                code = record.get("preflight_reason") or preflight_failure_reason(entry.get("stopped_reason"))
-                if code:
-                    lines.append(f"  Preflight failure reason: {safe_preflight_code(code)}")
-                lines.append("  Can resume: PENDING (run must verify unlaunched preflight recovery evidence)")
-            elif verification_retry_candidate(entry):
-                evidence = record.get("verify_failure")
-                if isinstance(evidence, dict) and type(evidence.get("index")) is int and type(evidence.get("exit_code")) is int:
-                    lines.append(f"  Failed verification: CHECK-{evidence['index']} exit_code={evidence['exit_code']}")
-                lines.append("  Can resume: PENDING (run must verify completed-check recovery evidence)")
-            elif publication_recovery_candidate(entry):
-                lines.append("  Can resume: PENDING (run must verify publication evidence)")
-            elif (entry.get("stage") in ("REVIEW", "WAIT_CI") and isinstance(entry.get("publication_reconciliation"), dict)
-                  and entry["publication_reconciliation"].get("attempt_id") == record.get("id")
-                  and entry["publication_reconciliation"].get("head") == entry.get("published_head")):
-                lines.append("  Can resume: subject to normal preflight; publication reconciled")
-            else:
-                lines.append("  Can resume: NO (failed attempt needs reconciliation)")
-        elif ci_resume_candidate(entry):
-            lines.append("  Can resume: PENDING (grind resume --pr PR-ID --ci; live admission required)")
-        elif planning_resume_candidate(entry):
-            lines.append("  Can resume: PENDING (grind resume with supplemental prompt; live admission required)")
-        elif decision == "MANUAL_REQUIRED":
-            lines.append("  Can resume: NO (manual recovery required)")
-        else:
-            lines.append("  Can resume: subject to normal preflight and merge checks")
-    elif record is not None:
-        lines.append("  Execution status: INVALID (saved record)")
-    elif entry.get("stage") in ("CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "WAIT_CI", "REVIEW", "REPLAN", "BLOCKER"):
-        lines.extend(["  Execution status: UNKNOWN (legacy checkpoint)",
-                      "  Can resume: NO (missing execution journal)"])
+            lines.append(f"  Previous process: {observed}")
+        if preflight_retry_candidate(entry):
+            code = record.get("preflight_reason") or preflight_failure_reason(entry.get("stopped_reason"))
+            if code:
+                lines.append(f"  Preflight failure reason: {safe_preflight_code(code)}")
+        if verification_retry_candidate(entry):
+            evidence = record.get("verify_failure")
+            if isinstance(evidence, dict) and type(evidence.get("index")) is int and type(evidence.get("exit_code")) is int:
+                lines.append(f"  Failed verification: CHECK-{evidence['index']} exit_code={evidence['exit_code']}")
+        hint = entry_hint(pid, entry, observed=observed)
+    else:
+        if record is not None:
+            lines.append("  Execution status: INVALID (saved record)")
+        elif entry.get("stage") in ("CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "WAIT_CI", "REVIEW", "REPLAN", "BLOCKER"):
+            lines.append("  Execution status: UNKNOWN (legacy checkpoint)")
+        hint = entry_hint(pid, entry)
+    lines.append(f"  Can resume: {hint.eligibility}")
     return lines
 
 
@@ -685,6 +668,26 @@ def _roadmap_summary(snapshot: DiagnosticSnapshot, *, details: bool, overview: b
     return lines
 
 
+def _recovery_summary(snapshot: DiagnosticSnapshot, *, full: bool) -> list[str]:
+    state, status = snapshot.state
+    if status.startswith("INVALID"):
+        hint = manual("INVALID_STATE", "Saved state is invalid; inspect it without overwriting it.")
+    elif status.startswith("N/A"):
+        hint = manual("INPUTS_UNAVAILABLE", "Run from the target checkout with its configured roadmap.")
+    elif full and (snapshot.repo is None or snapshot.roadmap_input.config is None
+                   or snapshot.selected_guide[0] is None):
+        hint = manual("INPUTS_UNAVAILABLE", "Correct the checkout, roadmap or authoring guide before executing.")
+    elif full and not _input_consistency(snapshot)[1]:
+        hint = manual("INPUTS_CHANGED", "Restore the pinned inputs or reconcile their changes before executing.")
+    else:
+        roadmap = snapshot.roadmap_input.config if full else None
+        hint = workflow_hint(state, roadmap["prs"] if roadmap is not None else None)
+    lines = hint.lines(snapshot.recovery_options)
+    if not full:
+        lines.append("  Saved-state indication only; use plain grind explain to compare current inputs.")
+    return lines
+
+
 def _overview(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
     lines = ["Codegrinder — Workflow overview"]
     lines.extend(_configuration_summary(snapshot, details=details, overview=True))
@@ -773,6 +776,7 @@ def explain(
     roadmap: Path | None = None, guide: Path | None = None,
     categories: Sequence[str] | None = None, all_categories: bool = False,
     details: bool = False, cli_merge_mode: str | None = None,
+    recovery_options: tuple[str, ...] = (),
 ) -> str:
     """Compose only the selected read-only diagnostic views, using lazy shared inputs."""
     if all_categories and categories:
@@ -783,13 +787,21 @@ def explain(
     snapshot = DiagnosticSnapshot(
         config, repo, state_dir, config.roadmap_path if roadmap is None else roadmap,
         config.guide_path if guide is None else guide, trace_prompts=details and "prompts" in selected,
-        cli_merge_mode=cli_merge_mode,
+        cli_merge_mode=cli_merge_mode, recovery_options=recovery_options,
     )
     sections: list[list[str]] = []
+    shown_recovery = False
     if not selected or all_categories:
-        sections.append(_overview(snapshot, details=details))
+        overview = _overview(snapshot, details=details)
+        overview[1:1] = _recovery_summary(snapshot, full=True)
+        sections.append(overview)
+        shown_recovery = True
     for category in selected:
-        sections.append(_RENDERERS[category](snapshot, details=details))
+        section = _RENDERERS[category](snapshot, details=details)
+        if category in ("state", "roadmap") and not shown_recovery:
+            section[1:1] = _recovery_summary(snapshot, full="roadmap" in selected)
+            shown_recovery = True
+        sections.append(section)
     sections.append(["Note: read-only local diagnostics; no agent execution or GitHub merge verification was performed."])
     # Saved paths, labels and error strings may contain terminal control
     # characters. Escape them at the final output boundary as well.

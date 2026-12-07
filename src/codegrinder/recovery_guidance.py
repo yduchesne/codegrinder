@@ -1,0 +1,303 @@
+"""Advisory recovery commands shared by execution errors and read-only explain.
+
+Never acquire the runner lock, edit state, or authorize recovery here. The
+existing orchestrator admission/reconciliation checks remain authoritative.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import re
+import shlex
+
+from .hosted_ci import resume_candidate as ci_resume_candidate
+from .operator_resume import planning_resume_candidate
+from .pr_identifiers import validate_pr_identifier
+from .recovery import (
+    preflight_retry_candidate, process_status, publication_recovery_candidate,
+    verification_retry_candidate,
+)
+from .selection import is_completed, roadmap_hold_reason
+from .step_results import StepResult
+
+ACTIVE_STAGES = frozenset({
+    "PLAN", "CODE", "VERIFY", "PUBLISH", "WAIT_CI", "REVIEW", "REPLAN",
+    "CODE_FIXUP", "BLOCKER", "WAIT_MERGE",
+})
+STATUSES = frozenset({"RUNNING", "SUCCEEDED", "FAILED", "INTERRUPTED", "RECOVERED", "SUPERSEDED"})
+
+
+@dataclass(frozen=True)
+class RecoveryHint:
+    action: str
+    code: str
+    message: str
+    pid: str | None = None
+    stage: str | None = None
+    eligibility: str = "NO (manual reconciliation required)"
+
+    def command(self, options: tuple[str, ...] = ()) -> str | None:
+        if self.action == "run":
+            args = ["grind", "run"]
+        elif self.action in ("plan", "ci") and self.pid is not None:
+            args = ["grind", "resume", "--pr", self.pid]
+            args.extend(["--prompt-file", "correction.md"] if self.action == "plan" else ["--ci"])
+        else:
+            return None
+        return shlex.join([*args, *options])
+
+    def lines(self, options: tuple[str, ...] = ()) -> list[str]:
+        lines = [f"Recovery: {self.code}"]
+        if self.pid is not None:
+            lines.append(f"  PR: {self.pid}" + (f" | Stage: {self.stage}" if self.stage else ""))
+        lines.append(f"  Next action: {self.message}")
+        command = self.command(options)
+        if command is not None:
+            lines.extend([f"  Recommended command: {command}",
+                          "  Use the original checkout and pinned inputs; retain any original CLI overrides."])
+            if self.action == "run":
+                lines.append("  Normal run reconciles saved work and follows roadmap order; it does not force a restart.")
+            lines.append("  Recovery remains subject to the runner lock and live evidence checks.")
+        elif self.action != "none":
+            lines.append("  No automatic execution command recommended until this condition is resolved.")
+        if self.action != "none":
+            lines.append("  Inspect: " + shlex.join(["grind", "explain", "-c", "state", "-d", *options]))
+        # Even trusted operator-selected paths may contain terminal controls.
+        return ["".join(c if c.isprintable() else ascii(c)[1:-1] for c in line) for line in lines]
+
+
+def manual(code: str, message: str, pid: str | None = None, stage: str | None = None) -> RecoveryHint:
+    return RecoveryHint("manual", code, message, pid, stage)
+
+
+def _stop_code(entry: dict) -> str:
+    reason = entry.get("stopped_reason")
+    if isinstance(reason, str):
+        match = re.match(r"^([A-Z][A-Z0-9_]{2,79})(?=:|$)",
+                         reason.removeprefix("StopWorkflow: ").removeprefix("StepExecutionError: "))
+        if match:
+            return match.group(1)
+    return "STOPPED"
+
+
+def _valid_result(raw: object) -> bool:
+    if raw is None:
+        return True
+    if not isinstance(raw, dict):
+        return False
+    try:
+        StepResult(**raw)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _admitted_ci(entry: dict, record: dict) -> bool:
+    history = entry.get("history")
+    if (entry.get("stage") != "WAIT_CI" or record.get("stage") != "WAIT_CI"
+            or record.get("status") != "FAILED" or record.get("reason_code") != "CI_STATUS_UNAVAILABLE"
+            or not isinstance(record.get("id"), str)
+            or not isinstance(history, list) or len(history) < 2
+            or not all(isinstance(event, dict) for event in history[-2:])):
+        return False
+    stop, admission = history[-2:]
+    return (stop.get("from") == "WAIT_CI" and stop.get("to") == "STOPPED"
+            and isinstance(stop.get("reason"), str)
+            and stop["reason"].startswith("StepExecutionError: CI_STATUS_UNAVAILABLE:")
+            and admission.get("from") == "STOPPED" and admission.get("to") == "WAIT_CI"
+            and admission.get("reason") == "OPERATOR_RESUME_CI: " + record["id"])
+
+
+def entry_hint(pid: str, entry: dict, *, observed: str | None = None) -> RecoveryHint:
+    """Describe a local candidate, never assert that live admission will pass."""
+    try:
+        validate_pr_identifier(pid)
+    except ValueError:
+        return manual("INVALID_PR_ID", "Saved PR identifier is invalid; inspect the checkpoint.")
+    raw_stage = entry.get("stage", "PLAN")
+    if not isinstance(raw_stage, str) or (raw_stage not in ACTIVE_STAGES | {"STOPPED", "BLOCKED", "FIXUP"}
+                                        and not is_completed(raw_stage)):
+        return manual("INVALID_STAGE", "Saved stage is invalid; reconcile the checkpoint.", pid)
+    stage = raw_stage
+    record = entry.get("execution")
+    if record is not None and (not isinstance(record, dict) or not isinstance(record.get("status"), str)
+                               or record.get("status") not in STATUSES
+                               or not _valid_result(record.get("step_result"))):
+        return manual("INVALID_ATTEMPT", "Saved attempt evidence is invalid; reconcile it.", pid, stage)
+    if not _valid_result(entry.get("last_step_result")):
+        return manual("INVALID_STEP_RESULT", "Saved step result is invalid; reconcile it.", pid, stage)
+    if isinstance(record, dict):
+        recovery = record.get("recovery")
+        if isinstance(recovery, dict) and recovery.get("decision") == "MANUAL_REQUIRED":
+            return manual("RECOVERY_BLOCKED", "Resolve the recorded recovery refusal before restarting.", pid, stage)
+    if isinstance(record, dict) and record.get("status") == "RUNNING":
+        if stage in ("STOPPED", "BLOCKED") or is_completed(stage):
+            return manual("RECOVERY_BLOCKED", "Terminal stage conflicts with a running attempt.", pid, stage)
+        identity = record.get("process")
+        if identity is not None:
+            observation = observed if observed is not None else process_status(identity)
+            if observation == "ACTIVE":
+                return RecoveryHint("wait", "PREVIOUS_PROCESS_ACTIVE",
+                                    "Wait for the existing runner and worker to exit; then inspect again.", pid, stage,
+                                    "NO (previous process active)")
+            if observation != "EXITED":
+                return manual("RECOVERY_BLOCKED", "Previous worker identity is uncertain; reconcile it.", pid, stage)
+        elif record.get("launch_state") in ("LAUNCHING", "LAUNCHED"):
+            return manual("RECOVERY_BLOCKED", "The worker may have launched without a recorded identity.", pid, stage)
+        return RecoveryHint("run", "RECOVERY_PENDING",
+                            "Once the previous runner has exited, let Codegrinder reconcile the interrupted attempt.",
+                            pid, stage, "PENDING (run must reconcile interrupted attempt)")
+    if entry.get("superseded_by"):
+        return RecoveryHint("none", "SUPERSEDED", "This checkpoint was superseded; do not resume it.", pid, stage,
+                            "NO (superseded)")
+    if stage == "BLOCKED":
+        return manual("ATTEMPT_BUDGET_EXHAUSTED" if str(entry.get("blocked_reason", "")).startswith(
+            "MAX_ATTEMPTS_REACHED:") else "BLOCKED",
+            "Resolve the recorded block; neither run nor resume bypasses attempt budgets.", pid, stage)
+    if stage == "FIXUP":
+        return manual("LEGACY_CHECKPOINT_UNSAFE", "Legacy FIXUP requires reconciliation.", pid, stage)
+    if is_completed(stage):
+        if not (entry.get("merged_at") and entry.get("merge_commit")):
+            return manual("MERGE_UNVERIFIED", "Saved completion lacks merge evidence.", pid, stage)
+        return RecoveryHint("none", "COMPLETED", "This PR is saved as merged; no PR recovery is required.", pid, stage,
+                            "N/A (completed)")
+    if planning_resume_candidate(entry):
+        return RecoveryHint("plan", "PLANNING_BLOCKED",
+                            "Resolve the planning blocker, create correction.md with supplemental instructions, "
+                            "then explicitly continue the same PR.", pid, stage,
+                            "PENDING (grind resume with supplemental prompt; live admission required)")
+    if ci_resume_candidate(entry):
+        return RecoveryHint("ci", _stop_code(entry),
+                            "Inspect and resolve the reported review or CI stop, then explicitly re-enter hosted CI. "
+                            "The previous STOP is not converted into PASS.", pid, stage,
+                            "PENDING (grind resume --ci; live admission required)")
+    if preflight_retry_candidate(entry):
+        return RecoveryHint("run", "PREFLIGHT_RETRY_PENDING",
+                            "Correct the reported preflight failure, then retry normal execution.", pid, stage,
+                            "PENDING (run must verify unlaunched preflight recovery evidence)")
+    if verification_retry_candidate(entry):
+        return RecoveryHint("run", "VERIFY_RETRY_PENDING",
+                            "Correct the verification environment or diagnose the failed check, then retry normal execution.",
+                            pid, stage, "PENDING (run must verify completed-check recovery evidence)")
+    if publication_recovery_candidate(entry):
+        return RecoveryHint("run", "PUBLISH_RECONCILIATION_PENDING",
+                            "Resolve the publication confirmation issue; normal run verifies the existing publication.",
+                            pid, stage, "PENDING (run must verify publication evidence)")
+    if stage == "STOPPED":
+        return manual(_stop_code(entry), "Inspect the recorded stop; there is no supported automatic continuation for it.", pid, stage)
+    if isinstance(record, dict) and record.get("status") == "FAILED":
+        reconciliation = entry.get("publication_reconciliation")
+        if (stage in ("REVIEW", "WAIT_CI") and isinstance(reconciliation, dict)
+                and reconciliation.get("attempt_id") == record.get("id")
+                and reconciliation.get("head") == entry.get("published_head")) or _admitted_ci(entry, record):
+            return RecoveryHint("run", "RECOVERY_ADMITTED", "Continuation is already admitted; use normal run.",
+                                pid, stage, "PENDING (run must reconcile admitted continuation)")
+        return manual("RECOVERY_BLOCKED", "The failed attempt requires reconciliation before another invocation.", pid, stage)
+    if isinstance(record, dict) and record.get("status") == "SUPERSEDED":
+        return manual("INVALID_ATTEMPT", "Superseded attempt lacks a corresponding checkpoint marker.", pid, stage)
+    if record is None and stage in ACTIVE_STAGES - {"PLAN", "WAIT_MERGE"}:
+        return manual("LEGACY_CHECKPOINT_UNSAFE", "Required attempt journal is missing; reconcile the checkpoint.", pid, stage)
+    if (isinstance(record, dict) and record.get("status") in ("SUCCEEDED", "RECOVERED")
+            and record.get("stage") == stage and stage not in ("WAIT_CI", "WAIT_MERGE", "BLOCKER")):
+        result = record.get("step_result")
+        if not (stage in ("PLAN", "REPLAN") and isinstance(result, dict) and result.get("verdict") == "BLOCKED"):
+            return manual("RECOVERY_BLOCKED", "A successful attempt did not advance; reconcile its outcome.", pid, stage)
+    if stage in ("WAIT_CI", "WAIT_MERGE"):
+        subject = "required hosted CI" if stage == "WAIT_CI" else "the GitHub merge"
+        return RecoveryHint("run", stage, f"If the runner is no longer active, continue waiting for {subject}.",
+                            pid, stage, "PENDING (ordinary run)")
+    if stage == "PLAN" and record is None:
+        return RecoveryHint("run", "READY_TO_RUN", "Start or continue the next eligible roadmap PR.", pid, stage,
+                            "PENDING (ordinary run)")
+    return RecoveryHint("run", "CHECKPOINT_PENDING", "Continue the saved workflow with normal run after the runner exits.",
+                        pid, stage, "PENDING (ordinary run; live reconciliation required)")
+
+
+def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
+                  requested_pr: str | None = None) -> RecoveryHint:
+    """Prioritize unfinished work over historical completed/superseded entries.
+
+    The state-only view intentionally does not read the roadmap or guide.
+    """
+    entries = {} if state is None else state.get("prs")
+    if not isinstance(entries, dict) or any(not isinstance(k, str) or not isinstance(v, dict)
+                                           for k, v in entries.items()):
+        return manual("INVALID_STATE", "Saved workflow state is invalid; reconcile it.")
+    if prs is not None:
+        if set(entries) - {pr["id"] for pr in prs}:
+            return manual("INVALID_STATE", "Saved PR identifiers do not match the configured roadmap.")
+        ordered = [pr["id"] for pr in prs]
+    else:
+        ordered = sorted(entries)
+    hints = {pid: entry_hint(pid, entries[pid]) for pid in ordered if pid in entries}
+    if prs is not None:
+        for pr in prs:
+            pid = pr["id"]
+            entry = entries.get(pid, {})
+            hold = roadmap_hold_reason(pr, entry)
+            if hold is not None:
+                hints[pid] = manual("ROADMAP_HOLD", "Resolve the declared roadmap hold or inconsistent status.", pid)
+            elif pr.get("status") == "DONE" and not is_completed(entry.get("stage")):
+                hints[pid] = manual("MERGE_UNVERIFIED", "Reconcile the declared completion with GitHub.", pid)
+    # A live or unreconciled worker anywhere in the workflow takes precedence.
+    attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci")
+                 or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING",
+                               "PUBLISH_RECONCILIATION_PENDING", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
+                               "WAIT_CI", "WAIT_MERGE")]
+    if len(attention) > 1:
+        hint = manual("MULTIPLE_CHECKPOINTS",
+                      "Multiple unfinished checkpoints need attention; inspect the detailed state before selecting a PR.")
+    elif attention:
+        hint = attention[0]
+    elif requested_pr is not None and requested_pr in hints and hints[requested_pr].action != "none":
+        hint = hints[requested_pr]
+    elif prs is not None:
+        next_pr = next((pr for pr in prs if not is_completed(entries.get(pr["id"], {}).get("stage"))
+                        and not entries.get(pr["id"], {}).get("superseded_by")), None)
+        if next_pr is None:
+            hint = RecoveryHint("none", "ROADMAP_COMPLETE", "No unfinished PR in saved roadmap state.")
+        else:
+            hint = entry_hint(next_pr["id"], entries.get(next_pr["id"], {}))
+    else:
+        hint = next((h for h in hints.values() if h.action != "none"),
+                    RecoveryHint("run", "READY_TO_RUN", "Use normal run to select the next eligible PR.",
+                                 eligibility="PENDING (ordinary run)"))
+    if isinstance(state, dict) and isinstance(state.get("authentication_suspension"), dict):
+        hint = replace(hint, code="AUTHENTICATION_SUSPENDED",
+                       message="Restore the affected CLI authentication (grind auth check), then: " + hint.message)
+    return hint
+
+
+def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryHint:
+    """Explain refusals without advertising an action the same live check rejected."""
+    if code == "ANOTHER_RUNNER_ACTIVE":
+        return RecoveryHint("wait", code, "Wait for the existing runner to exit; do not start another runner.")
+    if code == "FORCE_REQUIRES_PR":
+        return replace(hint, message="Remove --force for ordinary recovery. "
+                       "A deliberately fresh cycle requires an exact --pr and separate safety checks. " + hint.message)
+    if code == "CONFIG_DUPLICATE":
+        return manual(code, "Pass --conf only once, either before or after the command.")
+    if code.startswith(("CONFIG_", "ROADMAP_", "GUIDE_", "AGENT_CONFIG_", "ATTEMPT_LIMITS_",
+                        "ATTEMPT_ROUTING_", "DEPENDENCY_", "PR_SELECTION_INVALID", "PR_SELECTION_NOT_FOUND",
+                        "PR_DEPENDENCIES_", "PR_ALREADY_COMPLETED", "FORCE_")):
+        return manual(code, "Correct the reported inputs or selection. Use grind explain to identify the eligible PR.")
+    if code.startswith("RECOVERY_") and code != "RECOVERY_REQUIRED":
+        return manual(code, "A recovery safety check refused execution. Resolve the reported evidence conflict.",
+                      hint.pid, hint.stage)
+    if requested in ("plan", "ci"):
+        if code in ("RESUME_OTHER_PR_ACTIVE", "CI_RESUME_OTHER_PR_ACTIVE"):
+            return replace(hint, message="Another PR requires attention before this continuation. " + hint.message)
+        if hint.action != requested and hint.action in ("plan", "ci", "run", "wait"):
+            return replace(hint, message="The requested resume mode does not match the saved checkpoint. " + hint.message)
+        if code.startswith(("RESUME_", "CI_RESUME_", "PROMPT_", "PUBLISH_", "SCOPE_", "MAX_ATTEMPTS_")):
+            return manual(code, "The requested continuation was refused. Resolve the reported cause before retrying.",
+                          hint.pid, hint.stage)
+    if code in ("PR_SELECTION_CONFLICT", "RECOVERY_REQUIRED"):
+        return replace(hint, message="Explicit PR selection conflicts with existing work. " + hint.message)
+    if code == "ADAPTER_PREFLIGHT_FAILED":
+        return replace(hint, message="Correct the reported adapter preflight failure first. " + hint.message)
+    if code == "OPERATOR_RESUME_REQUIRED":
+        return hint
+    if hint.action == "run" and requested == "run":
+        return manual(code, "Correct the reported execution error before restarting; inspect the saved state.",
+                      hint.pid, hint.stage)
+    return hint

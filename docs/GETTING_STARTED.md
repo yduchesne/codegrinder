@@ -397,10 +397,19 @@ saved checkpoint; completion labels still require a verified merge.
 Run `grind explain -c roadmap -d` to inspect declared statuses, saved stages and effective
 offline statuses. Codegrinder does not rewrite the roadmap. See the
 [roadmap status contract](ROADMAP.md#annotate-pr-progress-with-a-status).
-If the terminal was interrupted, inspect `grind explain` and
-follow the [recovery documentation](ARCHITECTURE.md#restart-and-crash-recovery)
-before restarting. Never delete `state.json`, attempt journals or
-`runner.lock` to bypass recovery.
+If execution stops or the terminal is interrupted, read the **Recovery** section
+printed by the CLI. If the terminal is gone, run plain `grind explain` from the
+same checkout: the recovery section appears at the top without additional flags.
+It identifies the affected PR, the next action, and the command to use when one
+is supported. Use `grind explain -c state -d` for evidence and diagnostics.
+Ordinary interruptions generally use `grind run`; deliberate planning or review/CI
+stops may require a specific `grind resume` command. The CLI also explains a
+mismatched invocation. There is no need to memorize the distinction.
+Preserve original input overrides; the displayed command includes those supplied
+to the current invocation. For planning stops, create the suggested correction.md
+file (or use your own path). Recommendations are not permission to bypass live
+reconciliation or a runner lock. Never delete `state.json`, attempt journals or
+`runner.lock` to bypass recovery. See [Troubleshooting](TROUBLESHOOTING.md#which-command-should-i-use).
 
 ## Optional: select one PR or request a controlled fresh plan
 

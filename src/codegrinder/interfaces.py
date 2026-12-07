@@ -30,6 +30,7 @@ class WorkflowContext:
     configuration_legacy_prefix_sha256s: tuple[str, ...] = ()
     configuration_merge_mode: str | None = None
     cli_merge_mode: str | None = None
+    recovery_cli_options: tuple[str, ...] = ()  # presentation only; never part of execution identity
 
 
 @runtime_checkable

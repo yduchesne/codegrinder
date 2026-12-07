@@ -88,7 +88,8 @@ class TestSelectionOverride(unittest.TestCase):
         self.assertIn("RECOVERY_REQUIRED", output.getvalue())
         self.assertIn("PR-001", output.getvalue())
         self.assertIn(record["id"], output.getvalue())
-        self.assertIn("grind run --pr PR-003 -f", output.getvalue())
+        self.assertIn("Follow the recovery recommendation", output.getvalue())
+        self.assertNotIn("Recommended command: grind run --pr PR-003 -f", output.getvalue())
         self.assertEqual("RUNNING", self.worker.entry("PR-001")["execution"]["status"])
 
     def test_success_without_stage_advancement_requires_recovery_not_duplicate_code(self):
