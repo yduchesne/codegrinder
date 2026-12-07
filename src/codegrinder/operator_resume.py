@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from . import publication
 from .prompt_artifacts import (
@@ -49,11 +49,11 @@ def validate_prompt(data: bytes) -> bytes:
     return data
 
 
-def _attempt_id(pid: str, value: object) -> bool:
+def _attempt_id(pid: str, value: object) -> TypeGuard[str]:
     return isinstance(value, str) and re.fullmatch(re.escape(pid) + r"-[0-9]{8,}", value) is not None
 
 
-def _blocked_planning(record: object) -> bool:
+def _blocked_planning(record: object) -> TypeGuard[dict]:
     if not isinstance(record, dict):
         return False
     result = record.get("step_result")
