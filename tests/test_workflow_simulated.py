@@ -115,12 +115,18 @@ class TestSimulatedRoadmap(unittest.TestCase):
         self.repos_by_number = {1: "PR-001", 2: "PR-002"}
         self.merged = {"PR-001": True, "PR-002": True}
         self.published: list[str] = []
+        self.remote_heads: dict[str, str] = {}
+        self.created_prs: set[str] = set()
         self.operations: list[tuple[str, str]] = []
 
     def prepare(self, pid: str):
         wt = self.state / "worktrees" / pid
         wt.mkdir(parents=True, exist_ok=True)
         return wt, f"prflow/{pid}"
+
+    def sha(self, pid, version=None):
+        value = self.sha_versions[pid] if version is None else version
+        return hashlib.sha1(f"{pid}:{value}".encode(), usedforsecurity=False).hexdigest()
 
     def mock_git(self, cwd, *args, **kwargs):
         pid = Path(cwd).name
@@ -129,33 +135,53 @@ class TestSimulatedRoadmap(unittest.TestCase):
         if args[:2] == ("diff", "--name-only"):
             return "src/file.py"
         if args[:2] == ("rev-parse", "HEAD"):
-            return f"{pid}-sha-{self.sha_versions[pid]}"
+            return self.sha(pid)
+        if args == ("branch", "--show-current"):
+            return f"prflow/{pid}"
+        if args[:2] == ("remote", "get-url"):
+            return "https://example.invalid/owner/repo.git"
+        if args == ("write-tree",) or args == ("rev-parse", "HEAD^{tree}"):
+            return "f" * 40
+        if args[:4] == ("rev-list", "--parents", "-n", "1"):
+            return f"{self.sha(pid)} {self.sha(pid, self.sha_versions[pid] - 1)}"
+        if args[:3] == ("ls-remote", "--heads", "origin"):
+            remote = self.remote_heads.get(pid)
+            return f"{remote}\trefs/heads/prflow/{pid}" if remote else ""
         if args[:2] == ("commit", "-m"):
             self.sha_versions[pid] += 1
             self.operations.append(("commit", pid))
         if args[:2] == ("push", "--set-upstream"):
             self.published.append(pid)
+            self.remote_heads[pid] = self.sha(pid)
         return ""
 
     def mock_run(self, command, cwd, **kwargs):
         if command[:2] == ["bash", "-lc"]:
             self.operations.append(("verify", Path(cwd).name))
             return completed(command)
+        if command[:3] == ["gh", "pr", "list"]:
+            branch = command[command.index("--head") + 1]
+            pid = branch.removeprefix("prflow/")
+            number = 1 if pid == "PR-001" else 2
+            if pid not in self.created_prs:
+                return completed(command, "[]")
+            return completed(command, json.dumps([{
+                "number": number, "url": f"https://example.invalid/owner/repo/pull/{number}",
+                "headRefOid": self.remote_heads[pid], "baseRefName": "main",
+                "headRefName": branch, "state": "OPEN", "isCrossRepository": False,
+            }]))
+        if command[:3] == ["gh", "pr", "create"]:
+            pid = command[command.index("--head") + 1].removeprefix("prflow/")
+            if pid in self.created_prs:
+                raise AssertionError("duplicate PR create")
+            self.created_prs.add(pid)
+            return completed(command)
         if command[:3] == ["gh", "pr", "view"]:
-            target = command[3]
-            if target.startswith("prflow/"):
-                pid = target.removeprefix("prflow/")
-                number = 1 if pid == "PR-001" else 2
-                return completed(command, json.dumps({
-                    "number": number, "url": f"https://example.invalid/pull/{number}",
-                    "headRefOid": f"{pid}-sha-{self.sha_versions[pid]}",
-                    "baseRefName": "main",
-                }))
-            pid = self.repos_by_number[int(target)]
+            pid = self.repos_by_number[int(command[3])]
             return completed(command, json.dumps({
                 "state": "MERGED" if self.merged[pid] else "OPEN",
                 "mergedAt": "2026-11-16T20:00:00Z" if self.merged[pid] else None,
-                "headRefOid": f"{pid}-sha-{self.sha_versions[pid]}",
+                "headRefOid": self.sha(pid),
                 "baseRefName": "main", "mergeCommit": {"oid": f"merged-{pid}"},
             }))
         if command[:3] == ["gh", "pr", "checks"]:

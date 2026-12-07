@@ -211,6 +211,29 @@ its generated branch. It deliberately reports the force safety evaluation
 as **not evaluated offline**, since reliable process/Git checks require
 the exclusive run lock and live validation.
 
+## Publication confirmation and recovery
+
+A successful Git push may become visible before GitHub updates the PR's
+head SHA. Codegrinder pins the intended candidate before the push and
+retries read-only confirmation on the exact origin branch and PR. The
+retry budget is bounded. An unrelated head, wrong base or repository,
+multiple PRs, or missing/inconsistent evidence is a stop.
+
+For `PUBLISHED_SHA_OR_BASE_MISMATCH` or `PUBLISH_CONFIRMATION_TIMEOUT`,
+inspect the expected/observed identities and run `grind explain -c state -d`.
+If the checkpoint is a publication reconciliation candidate, run ordinary
+`grind run` from the original target checkout with the same configuration.
+It can adopt the existing PR and resume at REVIEW after confirming the
+saved successful VERIFY and exact committed candidate, the live origin ref
+and the open same-repository PR. It also supports correction cycles where
+the saved published SHA is the parent of a newer verified commit. The
+failed publication journal is preserved; no agent attempt is reset.
+Legacy checkpoints require an unambiguous reproducible worktree fingerprint.
+If proof fails, preserve the state and obtain manual reconciliation.
+
+Do not use force, edit state.json, create another PR, or merge an
+unreviewed head to work around a publication-confirmation failure.
+
 ## Crash recovery and concurrent execution
 
 The state root is normally

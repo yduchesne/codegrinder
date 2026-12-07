@@ -58,6 +58,7 @@ from .prompt_artifacts import (
 from .coding_reports import verified_report
 from .step_results import StepResult, StepExecutionError, classify_check_failure, execution_error
 from .coverage_checks import line_coverage_failure
+from . import publication
 from .authentication import (
     AuthTarget, AuthenticationFailure, AuthenticationMonitor, GITHUB, ERROR_CODES,
     communicate_with_health, report_for, runtime_failure, target_for, targets_for,
@@ -1374,32 +1375,112 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
     def publish(self, pr: dict, wt: Path, branch: str):
         pid = pr["id"]
         base = self.config["base_branch"]
-        validate_paths(modified_paths(wt, base), pr["allowed_paths"])
-        git(wt, "add", "--all")
-        staged = git(wt, "diff", "--cached", "--name-only")
-        if staged:
-            git(wt, "commit", "-m", f"{pid}: {pr['title']}")
-        if not git(wt, "diff", "--name-only", f"origin/{base}...HEAD"):
-            raise StopWorkflow("NO_COMMITS: no changes to publish")
-        require_clean(wt)
-        git(wt, "push", "--set-upstream", "origin", branch)
-        gh = run(["gh", "pr", "view", branch, "--json", "number,url,headRefOid,baseRefName"], wt, check=False)
-        if gh.returncode:
-            body = self.artifact(pid) / "pr-body.md"
-            body.write_text(f"## Goal\n{pr['goal']}\n\n## Acceptance\n" +
-                            "\n".join("- " + a for a in pr["acceptance"]) +
-                            f"\n\nOrchestrated PR {pid}. Frozen plan and review evidence retained outside checkout.\n",
-                            encoding="utf-8")
-            run(["gh", "pr", "create", "--base", base, "--head", branch, "--title",
-                 f"{pid}: {pr['title']}", "--body-file", str(body)], wt, timeout=120)
-            gh = run(["gh", "pr", "view", branch, "--json", "number,url,headRefOid,baseRefName"], wt)
-        info = json.loads(gh.stdout)
-        sha = git(wt, "rev-parse", "HEAD")
-        if info.get("headRefOid") != sha or info.get("baseRefName") != base:
-            raise StopWorkflow("PUBLISHED_SHA_OR_BASE_MISMATCH")
         ent = self.entry(pid)
+        record = ent.get("execution")
+        journaled = isinstance(record, dict) and record.get("status") == "RUNNING" and record.get("stage") == "PUBLISH"
+        prior_head, number, url = ent.get("published_head"), ent.get("pr_number"), ent.get("pr_url")
+        try:
+            if branch != self._branch(pid) or git(wt, "branch", "--show-current") != branch:
+                raise publication.PublicationError("PUBLISH_WRONG_BRANCH")
+            validate_paths(modified_paths(wt, base), pr["allowed_paths"])
+            parent = git(wt, "rev-parse", "HEAD")
+            if not publication.sha_valid(parent):
+                raise publication.PublicationError("PUBLISH_LOCAL_HEAD_INVALID")
+            if (prior_head is not None or number is not None or url is not None) and (
+                    prior_head != parent or type(number) is not int or number < 1
+                    or not isinstance(url, str) or not url.startswith("https://")):
+                raise publication.PublicationError("PUBLISH_PREVIOUS_IDENTITY_MISMATCH")
+            verify_id = None
+            if journaled and (wt / ".git").exists():
+                verify_id, baseline = publication.verified_baseline(self, pr, record)
+                if worktree_snapshot(wt, git) != baseline:
+                    raise publication.PublicationError("PUBLISH_VERIFIED_CANDIDATE_CHANGED")
+            # Discover the existing PR before any push. An unsuccessful lookup
+            # is never proof of absence; an existing PR must match saved identity.
+            repository = publication.origin_repository(wt, git)
+            existing = publication.lookup_pr(wt, branch, repository, run)
+            if existing is not None:
+                publication.check_identity(existing, sha=parent, branch=branch, base=base,
+                                           number=number, url=url)
+                if existing["headRefOid"] != parent:
+                    raise publication.PublicationError("PUBLISHED_SHA_OR_BASE_MISMATCH: "
+                        + publication.identity_detail(parent, branch, base, number, existing))
+                number, url = existing["number"], existing["url"]
+            elif number is not None:
+                raise publication.PublicationError("PUBLISH_CONFIRMATION_UNAVAILABLE")
+            before_push = publication.remote_head(wt, branch, git)
+            if before_push is not None and before_push != parent:
+                raise publication.PublicationError(
+                    f"PUBLISH_REMOTE_HEAD_MISMATCH: expected_head={parent} observed_head={before_push}")
+            if existing is not None and before_push != parent:
+                raise publication.PublicationError("PUBLISH_REMOTE_REF_MISSING")
+            if verify_id is not None and worktree_snapshot(wt, git) != record["baseline"]:
+                raise publication.PublicationError("PUBLISH_VERIFIED_CANDIDATE_CHANGED")
+            git(wt, "add", "--all")
+            staged = git(wt, "diff", "--cached", "--name-only")
+            tree = git(wt, "write-tree")
+            if not publication.sha_valid(tree):
+                raise publication.PublicationError("PUBLISH_STAGED_TREE_INVALID")
+            if staged:
+                git(wt, "commit", "-m", f"{pid}: {pr['title']}")
+            sha = git(wt, "rev-parse", "HEAD")
+            if (not publication.sha_valid(sha)
+                    or git(wt, "rev-parse", "HEAD^{tree}") != tree
+                    or (staged and git(wt, "rev-list", "--parents", "-n", "1", sha).split() != [sha, parent])
+                    or (not staged and sha != parent)):
+                raise publication.PublicationError("PUBLISH_COMMIT_TREE_MISMATCH")
+            if not git(wt, "diff", "--name-only", f"origin/{base}...HEAD"):
+                raise StopWorkflow("NO_COMMITS: no changes to publish")
+            require_clean(wt)
+            # Pin commit identity before any remote mutation. The previous
+            # published SHA is distinct from the intended new correction SHA.
+            if journaled:
+                self._update_attempt(pid, publication={
+                    "head": sha, "tree": tree, "branch": branch, "base": base, "repository": repository,
+                    "verify_attempt": verify_id, "previous_head": prior_head,
+                    "pr_number": number, "pr_url": url,
+                })
+            if before_push != sha:
+                git(wt, "push", "--set-upstream", "origin", branch)
+            remote = publication.remote_head(wt, branch, git)
+            if remote != sha:
+                raise publication.PublicationError(
+                    f"PUBLISH_REMOTE_HEAD_MISMATCH: expected_head={sha} observed_head={remote}")
+            if existing is None:
+                # Recheck after the push, in case a PR appeared meanwhile.
+                existing = publication.lookup_pr(wt, branch, repository, run)
+                if existing is not None:
+                    publication.check_identity(existing, sha=sha, branch=branch, base=base,
+                                               number=number, url=url)
+                    number, url = existing["number"], existing["url"]
+                else:
+                    body = self.artifact(pid) / "pr-body.md"
+                    body.write_text(f"## Goal\n{pr['goal']}\n\n## Acceptance\n" +
+                                    "\n".join("- " + item for item in pr["acceptance"]) +
+                                    f"\n\nOrchestrated PR {pid}. Frozen plan and review evidence retained outside checkout.\n",
+                                    encoding="utf-8")
+                    # A lost create response may still mean creation succeeded.
+                    # Confirm read-only; never repeat the create mutation.
+                    try:
+                        run(["gh", "pr", "create", "--repo", repository, "--base", base, "--head", branch, "--title",
+                             f"{pid}: {pr['title']}", "--body-file", str(body)], wt,
+                            timeout=120, check=False)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+
+            def on_retry(attempt: int, observed: dict | None) -> None:
+                self.logs.emit("PUBLISH_CONFIRMATION_RETRY", pr_id=pid, step="publish",
+                               state="PUBLISH", disposition="PENDING")
+                print(f"[{pid}] Publication confirmation retry {attempt}/{publication.CONFIRM_ATTEMPTS - 1}: "
+                      + publication.identity_detail(sha, branch, base, number, observed), flush=True)
+
+            info = publication.confirm(wt, sha=sha, branch=branch, base=base, number=number, url=url,
+                                       prior_head=parent if existing is not None else None,
+                                       git_fn=git, run_fn=run, on_retry=on_retry)
+            require_clean(wt)
+        except (publication.PublicationError, RecoveryError) as exc:
+            raise StopWorkflow(str(exc)) from exc
         ent.update({"pr_number": info["number"], "pr_url": info["url"], "published_head": sha})
-        self.save()
         self.transition(pid, "REVIEW", "published head " + sha[:12])
 
     def _review_coding_report(self, pid: str, sources: list[dict] | None = None) -> str:

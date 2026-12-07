@@ -31,6 +31,11 @@ def worktree_snapshot(worktree: Path, git_fn: Callable) -> dict:
     changed = git_fn(worktree, "ls-files", "-z", "--modified", "--others", "--exclude-standard")
     staged = git_fn(worktree, "diff", "--cached", "--name-only", "-z")
     paths = sorted(set(filter(None, changed.split("\0") + staged.split("\0"))))
+    return changed_snapshot(worktree, head, porcelain, paths)
+
+
+def changed_snapshot(worktree: Path, head: str, porcelain: str, paths: list[str]) -> dict:
+    """The same byte-level fingerprint used by saved worktree baselines."""
     if len(paths) > 50000:
         raise RecoveryError("RECOVERY_TOO_MANY_CHANGED_FILES")
     digest = hashlib.sha256()
@@ -155,4 +160,21 @@ def verification_retry_candidate(entry: dict) -> bool:
         and isinstance(record.get("reason_code"), str)
         and record["reason_code"] in VERIFY_RETRY_CODES
         and entry.get("stage") in ("STOPPED", "VERIFY")
+    )
+
+
+PUBLISH_RECOVERY_CODES = frozenset({
+    "PUBLISHED_SHA_OR_BASE_MISMATCH", "PUBLISH_CONFIRMATION_TIMEOUT",
+    "PUBLISH_CONFIRMATION_UNAVAILABLE", "PUBLISH_CREATE_UNCONFIRMED",
+})
+
+
+def publication_recovery_candidate(entry: dict) -> bool:
+    record = entry.get("execution")
+    return (
+        isinstance(record, dict) and record.get("status") == "FAILED"
+        and record.get("stage") == "PUBLISH"
+        and isinstance(record.get("reason_code"), str)
+        and record["reason_code"] in PUBLISH_RECOVERY_CODES
+        and entry.get("stage") in ("STOPPED", "PUBLISH")
     )

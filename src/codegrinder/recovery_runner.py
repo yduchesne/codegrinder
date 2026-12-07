@@ -12,6 +12,7 @@ from dataclasses import asdict
 from typing import Any, NoReturn
 
 from .interfaces import CodingResult
+from . import publication
 from .coding_reports import CodingReportError, verified_report
 from .step_results import StepResult
 from .prompt_artifacts import PromptArtifactError, read_snapshot, validate_prompt_input
@@ -19,7 +20,7 @@ from .preflight import preflight_failure_reason, safe_preflight_code
 from .selection import roadmap_hold_reason
 from .recovery import (
     RecoveryError, preflight_retry_candidate, process_status, validate_attempt, worktree_snapshot,
-    verification_retry_candidate,
+    verification_retry_candidate, publication_recovery_candidate,
 )
 
 
@@ -150,53 +151,116 @@ class RecoveryCoordinator:
             self.block(pid, "RECOVERY_CODING_REPORT_INVALID")
         return result
 
-    def published_evidence(self, pid: str) -> None:
-        from .engine import run, StopWorkflow
+    def confirmed_publication(self, pr: dict, record: dict) -> tuple[dict, str]:
+        """Read-only proof shared by failed and interrupted publication."""
+        from .engine import git, run, modified_paths, validate_paths, StopWorkflow
+        pid = pr["id"]
         ent = self.c.entry(pid)
-        try:
-            output = run([
-                "gh", "pr", "view", str(ent["pr_number"]),
-                "--json", "number,url,headRefOid,baseRefName",
-            ], self.c.wt(pid), timeout=120)
-            info = json.loads(output.stdout)
-        except (StopWorkflow, OSError, TypeError, ValueError, KeyError):
-            self.block(pid, "RECOVERY_PUBLISH_EVIDENCE_UNAVAILABLE")
-        if (not isinstance(info, dict) or info.get("number") != ent["pr_number"]
-                or info.get("headRefOid") != ent["published_head"]
-                or info.get("baseRefName") != self.c.config["base_branch"]):
-            self.block(pid, "RECOVERY_PUBLISH_EVIDENCE_CONFLICT")
+        wt = self.c.wt(pid)
+        sha, previous = publication.prove_publication(self.c, pr, record, git_fn=git)
+        validate_paths(modified_paths(wt, self.c.config["base_branch"]), pr["allowed_paths"])
+        intent = record.get("publication") or {}
+        number = ent.get("pr_number") or intent.get("pr_number")
+        url = ent.get("pr_url") or intent.get("pr_url")
+        if (number is not None or url is not None or ent.get("published_head") is not None) and (
+                type(number) is not int or number < 1 or not isinstance(url, str)):
+            raise StopWorkflow("RECOVERY_PUBLISH_PRIOR_IDENTITY_INVALID")
+        info = publication.confirm(
+            wt, sha=sha, branch=self.c._branch(pid), base=self.c.config["base_branch"],
+            number=number, url=url, prior_head=previous, git_fn=git, run_fn=run,
+        )
+        if worktree_snapshot(wt, git)["dirty"]:
+            raise StopWorkflow("RECOVERY_PUBLISH_WORKTREE_CHANGED")
+        return info, sha
 
     def reconcile_publish(self, pid: str) -> None:
-        """Only adopt a uniquely confirmed published PR; never blindly recreate."""
-        from .engine import git, run, StopWorkflow
-        wt = self.c.wt(pid)
-        branch = self.c._branch(pid)
-        try:
-            if git(wt, "branch", "--show-current") != branch:
-                self.block(pid, "RECOVERY_WRONG_BRANCH")
-            sha = git(wt, "rev-parse", "HEAD")
-            output = run([
-                "gh", "pr", "view", branch,
-                "--json", "number,url,headRefOid,baseRefName",
-            ], wt, timeout=120)
-            data = json.loads(output.stdout)
-        except (OSError, ValueError, StopWorkflow):
-            self.block(pid, "RECOVERY_PUBLISH_UNCONFIRMED")
-        if (not isinstance(data, dict) or
-                data.get("baseRefName") != self.c.config["base_branch"] or
-                data.get("headRefOid") != sha or
-                type(data.get("number")) is not int or
-                not isinstance(data.get("url"), str)):
-            self.block(pid, "RECOVERY_PUBLISH_MISMATCH")
+        """Adopt an existing confirmed PR, never repeat an uncertain mutation."""
+        from .engine import StopWorkflow
         ent = self.c.entry(pid)
-        if ent.get("published_head") not in (None, sha):
-            self.block(pid, "RECOVERY_PUBLISHED_HEAD_CONFLICT")
-        ent.update({
-            "pr_number": data["number"], "pr_url": data["url"],
-            "published_head": sha,
-        })
-        self.c.save()
-        self.c.transition(pid, "REVIEW", "recovered confirmed published PR")
+        record = ent["execution"]
+        pr = next(item for item in self.c.config["prs"] if item["id"] == pid)
+        try:
+            info, sha = self.confirmed_publication(pr, record)
+        except (publication.PublicationError, RecoveryError, PromptArtifactError,
+                OSError, ValueError, TypeError, KeyError, StopWorkflow) as exc:
+            # Preserve precise safe publication reason for the operator.
+            code = str(exc).split(":", 1)[0]
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code):
+                code = "PUBLISH_EVIDENCE_UNAVAILABLE"
+            self.block(pid, "RECOVERY_" + code)
+        ent.update({"pr_number": info["number"], "pr_url": info["url"], "published_head": sha})
+        if ent["stage"] != "REVIEW":
+            self.c.transition(pid, "REVIEW", "recovered confirmed published PR")
+        else:
+            self.c.save()
+
+    def recover_failed_publication(self, pr: dict, record: dict) -> None:
+        """Adopt a completed legacy/new failed publication; preserve FAILED audit."""
+        from .engine import StopWorkflow
+        pid = pr["id"]
+        ent = self.c.entry(pid)
+        attempt_id = record.get("id")
+
+        def refuse(code: str) -> NoReturn:
+            self.c.logs.emit("RECOVERY_BLOCKED", pr_id=pid, step="publish",
+                             state=ent["stage"], disposition="FAILED", level="ERROR", error_code=code)
+            raise StopWorkflow(f"{code}: {pid} requires manual publication reconciliation")
+
+        counter = ent.get("attempt_counter")
+        if (type(counter) is not int or counter < 1
+                or attempt_id != f"{pid}-{counter:08d}" or record.get("pr_id") != pid
+                or record.get("stage_after") != "PUBLISH"
+                or record.get("launch_state") != "NOT_STARTED"
+                or not {"process", "result", "recovery"}.issubset(record)
+                or any(record.get(key) is not None for key in ("process", "result", "recovery"))
+                or any(key in record for key in ("attempt_budget", "prompt_input", "selected_adapter"))):
+            refuse("RECOVERY_PUBLISH_ATTEMPT_INVALID")
+        try:
+            audited = publication.read_audit(self.c, pid, attempt_id)
+            step = StepResult(**record["step_result"])
+        except (publication.PublicationError, PromptArtifactError, OSError, ValueError, TypeError, KeyError):
+            refuse("RECOVERY_PUBLISH_AUDIT_INVALID")
+        if audited != record:
+            refuse("RECOVERY_PUBLISH_AUDIT_MISMATCH")
+        history = ent.get("step_results")
+        admissions = ent.get("step_attempt_admissions")
+        if (step.stage != "PUBLISH" or step.step != "publish" or step.attempt_id != attempt_id
+                or step.execution_status != "FAILED" or step.error_code != record["reason_code"]
+                or ent.get("last_step_result") != record["step_result"]
+                or not isinstance(history, list) or any(not isinstance(x, dict) for x in history)
+                or [x for x in history if x.get("attempt_id") == attempt_id] != [record["step_result"]]
+                or not isinstance(admissions, list)
+                or any(not isinstance(x, dict) or x.get("attempt_id") == attempt_id for x in admissions)):
+            refuse("RECOVERY_PUBLISH_RESULT_INVALID")
+        transitions = ent.get("history")
+        last = transitions[-1] if isinstance(transitions, list) and transitions else None
+        if ent["stage"] == "STOPPED":
+            reason = ent.get("stopped_reason")
+            if (not isinstance(last, dict) or last.get("from") != "PUBLISH" or last.get("to") != "STOPPED"
+                    or last.get("reason") != reason or not isinstance(reason, str)
+                    or reason.removeprefix("StopWorkflow: ").split(":", 1)[0] != record["reason_code"]):
+                refuse("RECOVERY_PUBLISH_STOP_UNPROVEN")
+        elif ent["stage"] != "PUBLISH" or ent.get("stopped_reason") is not None:
+            refuse("RECOVERY_PUBLISH_STOP_UNPROVEN")
+        try:
+            info, sha = self.confirmed_publication(pr, record)
+        except (publication.PublicationError, RecoveryError, PromptArtifactError,
+                OSError, ValueError, TypeError, KeyError, StopWorkflow) as exc:
+            code = str(exc).split(":", 1)[0]
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code):
+                code = "PUBLISH_EVIDENCE_UNAVAILABLE"
+            refuse("RECOVERY_" + code)
+        # One atomic state transition. Preserve the exact historical failed
+        # attempt and step result; the reconciliation is a separate fact.
+        ent["publication_reconciliation"] = {
+            "attempt_id": attempt_id, "previous_head": ent.get("published_head"),
+            "head": sha, "pr_number": info["number"], "verify_attempt": ent.get("latest_verify_attempt"),
+        }
+        ent.update({"pr_number": info["number"], "pr_url": info["url"], "published_head": sha})
+        ent.pop("stopped_reason", None)
+        self.c.transition(pid, "REVIEW", f"RECOVERY_PUBLISH_RECONCILED: {attempt_id}")
+        self.c.logs.emit("RECOVERY_PUBLISH_RECONCILED", pr_id=pid, step="publish",
+                         state="REVIEW", disposition="SUCCEEDED")
 
     def _changed_stage(self, pid: str, record: dict, stage: str) -> None:
         ent = self.c.entry(pid)
@@ -265,7 +329,7 @@ class RecoveryCoordinator:
         if previous == "PUBLISH":
             if not ent.get("pr_number") or not ent.get("published_head"):
                 self.block(pid, "RECOVERY_PUBLISH_EVIDENCE_MISSING")
-            self.published_evidence(pid)
+            self.reconcile_publish(pid)
         if previous == "REVIEW":
             if stage == "WAIT_MERGE" and not ent.get("accepted_head"):
                 self.block(pid, "RECOVERY_REVIEW_EVIDENCE_MISSING")
@@ -603,6 +667,10 @@ class RecoveryCoordinator:
                 # a potentially repeated step merely because its stage exists.
                 from .engine import StopWorkflow
                 raise StopWorkflow(f"RECOVERY_LEGACY_STATE_REQUIRES_RECONCILIATION: {pid}")
+            if publication_recovery_candidate(ent):
+                if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
+                    self.recover_failed_publication(pr, record)
+                continue
             if preflight_retry_candidate(ent) or verification_retry_candidate(ent):
                 if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
                     self.retry_failed_stage(pr, record)
@@ -643,6 +711,11 @@ class RecoveryCoordinator:
                     self.block(pid, "RECOVERY_AUDIT_MISMATCH")
             except (OSError, ValueError, TypeError):
                 self.block(pid, "RECOVERY_AUDIT_UNREADABLE")
+            if record["stage"] == "PUBLISH" and (
+                    record.get("baseline") != audited.get("baseline")
+                    or record.get("worktree") != audited.get("worktree")
+                    or record.get("publication") != audited.get("publication")):
+                self.block(pid, "RECOVERY_PUBLISH_AUDIT_MISMATCH")
             process = record.get("process")
             if process is not None:
                 status = process_status(process)
