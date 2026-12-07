@@ -233,3 +233,11 @@ Related references: [Architecture](ARCHITECTURE.md),
 [Configuration](CONFIGURATION.md),
 [Getting started](GETTING_STARTED.md), and
 [Troubleshooting](TROUBLESHOOTING.md).
+
+### Operator continuation prompt
+
+A bounded, private, immutable supplemental instruction supplied with
+`grind resume` for a completed blocked PLAN or REPLAN. It is bound to the
+stopped attempt and remains planning/review context within that PR Cycle.
+It is not a roadmap amendment, a new Correction Cycle, or permission to
+skip the normal attempt, verification, review or merge contracts.

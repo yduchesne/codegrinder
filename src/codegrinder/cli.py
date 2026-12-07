@@ -16,6 +16,7 @@ from .roadmap import RoadmapFormatError
 from .diagnostics import CATEGORY_DESCRIPTIONS, explain
 from .initialization import initialize_project
 from .authentication import AuthenticationMonitor, format_report, targets_for
+from .operator_resume import prompt_bytes
 
 
 def parser() -> argparse.ArgumentParser:
@@ -49,6 +50,19 @@ def parser() -> argparse.ArgumentParser:
                      help="Optional exclusive authoring guide (overrides TOML and automatic lookup; relative paths use CWD)")
     run.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
                      help="Versioned roadmap (overrides [plan.roadmap] path in TOML; relative paths use CWD)")
+    resume = commands.add_parser(
+        "resume", help="Continue stopped planning with supplemental instructions",
+        description="Resume the same PR after a completed blocked PLAN or REPLAN. "
+                    "Preserves the branch, worktree, attempts and all review gates.",
+    )
+    resume.add_argument("--pr", required=True, metavar="PR_ID", help="Exact stopped roadmap PR identifier")
+    supplemental = resume.add_mutually_exclusive_group(required=True)
+    supplemental.add_argument("--prompt", metavar="CONTENT", help="Supplemental planning instructions")
+    supplemental.add_argument("--prompt-file", type=Path, metavar="PATH", help="UTF-8 file with supplemental instructions")
+    resume.add_argument("--merge-mode", choices=MERGE_MODES, help="Override merge policy for this invocation")
+    resume.add_argument("--conf", dest="resume_conf", type=Path, metavar="PATH", help="Optional TOML configuration")
+    resume.add_argument("-g", "--guide", type=Path, metavar="PATH", help="Use the original authoring guide")
+    resume.add_argument("-r", "--roadmap", type=Path, metavar="PATH", help="Use the original roadmap")
     detail = commands.add_parser(
         "explain", help="Show read-only configuration and saved workflow status",
         description="Report configuration and saved PR progress without executing agents or contacting GitHub.",
@@ -145,6 +159,8 @@ def main(argv: list[str] | None = None) -> int:
             raise StopWorkflow(f"GUIDE_MISSING: {guide}")
         if not roadmap.is_file():
             raise StopWorkflow(f"ROADMAP_MISSING: {roadmap}")
+        supplemental_input = (prompt_bytes(prompt=args.prompt, prompt_file=args.prompt_file)
+                              if args.command == "resume" else None)
         repo = _repo_root()
         planner, coder, reviewer = configuration.adapters()
         state_dir = state_directory(repo, roadmap)
@@ -163,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
                 context=context, planner=planner, coder=coder, reviewer=reviewer,
                 authentication=AuthenticationMonitor(repo, configuration.authentication),
             )
+            if supplemental_input is not None:
+                return orchestrator.resume(pr_id=args.pr, prompt=supplemental_input)
             if args.pr is not None:
                 return orchestrator.run(pr_id=args.pr, force=args.force)
             return orchestrator.run()

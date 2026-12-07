@@ -658,6 +658,7 @@ The CLI offers **path overrides**, not CLI switches for models, provider, reason
 | `grind run` | Execute or resume the roadmap | Uses TOML paths or requires both path flags |
 | `grind run --pr BM-15` | Select exactly one PR | Respects dependencies; refuses conflicting unfinished state |
 | `grind run --pr BM-15 -f` | Start isolated fresh planning for selected PR | Audited supersession only if all force safety checks pass |
+| `grind resume --pr BM-15 --prompt-file correction.md` | Continue a blocked planning stage | Same PR, branch, worktree and budgets; verified operator prompt |
 | `grind explain` | Compact overview of effective inputs and saved workflow progress | Offline/read-only |
 | `grind explain -c CATEGORY [-d]` | Select config, roadmap, prompts or state | Repeat category to select several; details expand selected views |
 | `grind explain -a [-d]` | Overview plus every diagnostic category | Mutually exclusive with category selection; see [Diagnostics](DIAGNOSTICS.md) |
@@ -681,6 +682,22 @@ grind --conf /etc/codegrinder/team.toml explain
 ```
 
 All CLI and TOML paths support `~` expansion; relative paths are resolved against the process's **current working directory**. Locating `--conf` in another directory never changes that base. The same rule applies to `[logging].directory`.
+
+## Continue blocked planning with a supplemental prompt
+
+Use `grind resume --pr PR_ID --prompt CONTENT` or
+`grind resume --pr PR_ID --prompt-file PATH` after a completed PLAN or
+REPLAN returned PLANNING_BLOCKED. Both prompt forms are exclusive and
+required; input is nonempty UTF-8 (up to 256 KiB). The file is snapshotted
+once. The command also accepts `--conf`, `-r/--roadmap`, `-g/--guide`,
+and `--merge-mode manual|auto`, using the normal path and merge-policy
+rules. It does not accept `--force`. It resumes only the identified PR,
+not the remaining roadmap. The existing configuration, execution
+definition, guide, adapter routing and attempt limits remain pinned.
+
+See [Workarounds: continue after a planning blocker](TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
+for a step-by-step example, safe retry behavior, and when to use ordinary
+run instead.
 
 ## Explicit PR selection and recovery override
 

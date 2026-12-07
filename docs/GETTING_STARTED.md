@@ -450,3 +450,12 @@ a category and error code).
 If the first run stops, consult [Troubleshooting](TROUBLESHOOTING.md)
 before modifying workflow files or replaying a stage. Codegrinder may
 require manual reconciliation to prevent duplicate Git and agent actions.
+
+## Continue after a planner asks for your input
+
+If Codegrinder reports `PLANNING_BLOCKED`, do not delete its saved state or
+start a competing PR. After resolving the question, use
+`grind resume --pr PR_ID --prompt-file correction.md` (or `--prompt` for
+short instructions). The command continues the same PR and retains all
+verification and review gates. Follow the [workaround guide](TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
+for examples and the difference from ordinary recovery and force.

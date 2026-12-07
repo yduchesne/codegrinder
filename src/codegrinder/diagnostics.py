@@ -26,6 +26,7 @@ from .recovery import (preflight_retry_candidate, process_status, verification_r
                        publication_recovery_candidate)
 from .preflight import preflight_failure_reason, safe_preflight_code
 from .step_results import StepResult
+from .operator_resume import planning_resume_candidate
 from .prompt_artifacts import PromptArtifactError, read_snapshot, valid_fingerprint
 from .prompt_templates import (
     PromptSelectionInfo, describe_prompt_inventory, describe_prompt_selections,
@@ -429,6 +430,9 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
     for key, label in (("blocked_reason", "Blocked reason"), ("stopped_reason", "Stopped reason")):
         if key in entry:
             lines.append(f"  {label}: {_error_code(entry[key])}")
+    resume_prompts = entry.get("resume_prompts")
+    if isinstance(resume_prompts, list) and resume_prompts:
+        lines.append(f"  Operator supplemental prompts: {len(resume_prompts)} (saved metadata, not reverified)")
     record = entry.get("execution")
     if isinstance(record, dict):
         status = record.get("status")
@@ -485,6 +489,8 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
                 lines.append("  Can resume: subject to normal preflight; publication reconciled")
             else:
                 lines.append("  Can resume: NO (failed attempt needs reconciliation)")
+        elif planning_resume_candidate(entry):
+            lines.append("  Can resume: PENDING (grind resume with supplemental prompt; live admission required)")
         elif decision == "MANUAL_REQUIRED":
             lines.append("  Can resume: NO (manual recovery required)")
         else:

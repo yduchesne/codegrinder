@@ -574,3 +574,11 @@ must pass the existing recovery checks plus prompt/manifest verification.
 Older active workflows with unpinned plan/feedback must be reconciled
 rather than silently trusting their current file contents. See
 [Architecture: file-backed step inputs](docs/ARCHITECTURE.md#file-backed-step-inputs-and-handoff-integrity).
+
+### Continue after a planning blocker
+
+When a completed planner asks for a missing design decision, use
+`grind resume --pr PR_ID --prompt "Your supplemental instructions"` or
+`grind resume --pr PR_ID --prompt-file correction.md`. This retains the
+existing PR, branch and attempt history. See the [workarounds guide](docs/TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
+for options and recovery limits.

@@ -37,6 +37,7 @@ class Orchestrator(Protocol):
     """Public contract for an executable, resumable roadmap workflow."""
 
     def run(self, *, pr_id: str | None = None, force: bool = False) -> int: ...
+    def resume(self, *, pr_id: str, prompt: bytes) -> int: ...
 
 
 class AgentExecutionError(RuntimeError):

@@ -51,6 +51,7 @@ from .selection_override import (
 )
 from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
+from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, validate_resume
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
 from .prompt_artifacts import (
@@ -892,6 +893,9 @@ class DefaultOrchestrator:
             "plan" if kind == "plan" or kind.startswith("replan-")
             else "review" if kind.startswith("review-") else None
         )
+        if step in ("plan", "review"):
+            sources = list(sources or [])
+            prompt = append_resume_prompts(self, pid, prompt, sources)
         selected = None
         matched = None
         if step is not None and self.routing_active:
@@ -915,9 +919,14 @@ class DefaultOrchestrator:
                 self._coding_started(pid, child_pid)
             on_process_started = on_started
         try:
+            artifacts = self.artifact(pid)
+            # Resumed planning can invoke the same phase again. Preserve the
+            # old raw response/stdout/stderr instead of overwriting by phase.
+            if step == "plan" and self.entry(pid).get("resume_prompts") and attempt_id:
+                artifacts = artifacts / "resumed-planning" / attempt_id
             result = adapter.execute(StructuredTask(
                 worktree=wt, pr_id=pid, phase=kind, prompt=prompt, schema=schema,
-                artifacts=self.artifact(pid), timeout_seconds=self.config["command_timeout_seconds"],
+                artifacts=artifacts, timeout_seconds=self.config["command_timeout_seconds"],
                 attempt_id=attempt_id, on_process_started=on_process_started,
                 prompt_input=item, **self._health_options(pid, adapter),
             ))
@@ -1724,6 +1733,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         stage = self.entry(pid)["stage"]
         if stage in ("DONE", "STOPPED", "BLOCKED"):
             return False
+        check_pending_resume(self, pid)
         self._stage_authentication(pid, stage)
         self._begin_attempt(pid, stage)
         try:
@@ -1960,8 +1970,15 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                            state="PREFLIGHT", disposition="SUCCEEDED",
                            duration_ms=int((time.monotonic()-started)*1000))
 
-    def run(self, *, pr_id: str | None = None, force: bool = False) -> int:
-        """Preflight, optional explicit PR selection/supersession, then run."""
+    def resume(self, *, pr_id: str, prompt: bytes) -> int:
+        """Explicitly continue a blocked planning stage with private operator input."""
+        return self.run(pr_id=pr_id, resume_prompt=prompt)
+
+    def run(self, *, pr_id: str | None = None, force: bool = False,
+            resume_prompt: bytes | None = None) -> int:
+        """Preflight, optional explicit selection/supersession/continuation, then run."""
+        if resume_prompt is not None and (pr_id is None or force):
+            raise StopWorkflow("RESUME_SELECTION_INVALID")
         if force and pr_id is None:
             raise StopWorkflow("FORCE_REQUIRES_PR: -f/--force requires --pr")
 
@@ -1972,7 +1989,18 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         self.logs.emit("WORKFLOW_START", state="PREFLIGHT", disposition="STARTED")
         try:
             try:
-                if pr_id is None:
+                if resume_prompt is not None:
+                    assert pr_id is not None
+                    # No worker refresh or state transition until the saved
+                    # stopped attempt and existing publication are proven.
+                    selected_pr(self.config, self.state, pr_id, check_dependencies=False)
+                    self._check_authentication((GITHUB,), refresh=False, force=True)
+                    validate_resume(self, pr_id, resume_prompt)
+                    self._check_authentication(self._auth_targets(), refresh=True, force=True)
+                    self.preflight()
+                    self.reconcile_completed()
+                    admit_resume(self, pr_id, resume_prompt)
+                elif pr_id is None:
                     # Do not refresh agent credentials while a prior worker may
                     # still be alive. Recovery retains ownership of that decision.
                     self._check_authentication((GITHUB,), refresh=False, force=True)
@@ -2001,7 +2029,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                         conflicts = selection_conflicts(self.config, self.state, pr_id)
                         commit_force_selection(self, pr_id, conflicts)
             except (StopWorkflow, SelectionOverrideError, AgentExecutionError,
-                    OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    publication.PublicationError, RecoveryError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 self.logs.emit("WORKFLOW_FINISH", state="STOPPED",
                                disposition="FAILED", level="ERROR",
                                error_code=safe_error_code(exc))
@@ -2064,8 +2092,8 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             except OutcomeBlocked as e:
                 self.stop(pid, str(e), blocked=True)
                 return 2
-            except (StopWorkflow, StepExecutionError, AgentExecutionError,
-                    subprocess.TimeoutExpired, OSError, ValueError) as e:
+            except (StopWorkflow, StepExecutionError, AgentExecutionError, publication.PublicationError,
+                    RecoveryError, subprocess.TimeoutExpired, OSError, ValueError) as e:
                 self.stop(pid, f"{type(e).__name__}: {e}")
                 return 2
             if stage_before == "WAIT_MERGE" and not moved:
