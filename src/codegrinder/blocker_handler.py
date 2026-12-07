@@ -136,7 +136,8 @@ def validate_active_source(orch: Any, pid: str) -> tuple[dict, dict]:
 
 def _validated_result(orch: Any, pid: str, context: dict, record: dict, *, live: bool) -> dict:
     aid = record.get("id")
-    if (not _attempt_id(pid, aid) or record.get("pr_id") != pid or record.get("stage") != "BLOCKER"
+    if (not isinstance(aid, str) or not _attempt_id(pid, aid)
+            or record.get("pr_id") != pid or record.get("stage") != "BLOCKER"
             or record.get("blocker_source") != context or record.get("status") not in ("RUNNING", "SUCCEEDED")
             or record.get("recovery") is not None
             or record.get("prompt_provenance_version") != 1

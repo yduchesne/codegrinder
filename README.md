@@ -226,8 +226,10 @@ Only `codex` is supported for planning/review, while coding supports `pi` or `co
 
 Codegrinder records **execution status separately from functional outcome**.
 A valid Codex `CHANGES_REQUIRED` review is `SUCCEEDED / NEGATIVE` and
-leads to `REPLAN`; a valid `BLOCKED` plan or `STOP` review is
-`SUCCEEDED / BLOCKED` and causes a controlled stop. Missing executables,
+leads to `REPLAN`; a valid `BLOCKED` plan is `SUCCEEDED / BLOCKED` and
+triggers eligible blocker investigation, while a `STOP` review causes a
+controlled stop. An `OPERATOR_REQUIRED` handler result is likewise a
+successful blocked outcome, not an execution failure. Missing executables,
 disk exhaustion, malformed responses and uncertain verification output are
 execution failures, not code-quality verdicts. Each stage's structured result
 is retained in the workflow state/attempt journal and logged with separate

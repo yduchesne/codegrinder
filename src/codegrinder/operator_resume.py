@@ -264,7 +264,7 @@ def validate_blocked_source(orch: Any, pid: str, record: dict, *, blocker_suffix
         raise ResumeError("RESUME_NOT_BLOCKED_PLANNING")
     stage, aid = record["stage"], record.get("id")
     counter = entry.get("attempt_counter")
-    if (type(counter) is not int or counter < 1 or not _attempt_id(pid, aid)
+    if (type(counter) is not int or counter < 1 or not isinstance(aid, str) or not _attempt_id(pid, aid)
             or int(aid.rsplit("-", 1)[1]) > counter
             or (not blocker_suffix and aid != f"{pid}-{counter:08d}")
             or record.get("pr_id") != pid or record.get("stage_after") != stage
@@ -325,6 +325,7 @@ def validate_resume(orch: Any, pid: str, data: bytes | None = None) -> tuple[dic
     if not isinstance(entry, dict) or entry.get("superseded_by"):
         raise ResumeError("RESUME_NOT_ELIGIBLE")
     context = entry.get("active_blocker")
+    record: object
     if context is not None:
         from .blocker_handler import deferred_source
         record = deferred_source(orch, pid)
@@ -333,7 +334,7 @@ def validate_resume(orch: Any, pid: str, data: bytes | None = None) -> tuple[dic
     if not _blocked_planning(record):
         raise ResumeError("RESUME_NOT_BLOCKED_PLANNING")
     stage, aid = record["stage"], record.get("id")
-    if not _attempt_id(pid, aid):
+    if not isinstance(aid, str) or not _attempt_id(pid, aid):
         raise ResumeError("RESUME_ATTEMPT_INVALID")
     pending = entry.get("stage") == stage
     if not pending and not planning_resume_candidate(entry):

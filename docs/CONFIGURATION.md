@@ -138,6 +138,8 @@ This is the structure currently accepted by `config.py`. Sections may be omitted
 | `[steps.review].adapter` | Independent review harness | `codex` only |
 | `[steps.review].model` | Exact reviewing model ID | `gpt-6-sol` |
 | `[steps.review].reasoning_effort` | Codex reviewing effort | `high`; same choices as planning |
+| `[steps.blocker].adapter`, `.model`, `.reasoning_effort` | Read-only blocker handler | Inherit effective plan settings when omitted |
+| `[steps.blocker].max_attempts` | Independent handler invocation budget | Inherit plan limit; integer 1–100 |
 | `[[steps.<step>.overrides]]` | Complete adapter configuration applied from a specified attempt | Optional array of tables on `plan`, `code`, `review`, `blocker` |
 | `from_attempt` | First **one-based** attempt using that override | Integer from `1` to that step's `max_attempts`; entries strictly increasing |
 | `[logging].level` | Operational log severity threshold | `INFO` |
@@ -923,9 +925,13 @@ The structure inside **each** root is identical:
 │   │   └── custom.prompt.txt
 │   └── code_fixup/
 │       └── custom.prompt.txt
-└── review/
+├── review/
+│   ├── general.prompt.txt
+│   └── review/
+│       └── custom.prompt.txt
+└── blocker/
     ├── general.prompt.txt
-    └── review/
+    └── blocker/
         └── custom.prompt.txt
 ```
 
@@ -941,8 +947,8 @@ contents are not loaded. An invalid winning file stops the lookup rather
 than falling back to a shadowed copy.
 
 The package supplies `plan/general.prompt.txt` (initial planning),
-`plan/replan/general.prompt.txt` (corrective planning), and
-`review/general.prompt.txt` (review). Use `grind init` to copy these and any
+`plan/replan/general.prompt.txt` (corrective planning),
+`review/general.prompt.txt` (review), and `blocker/general.prompt.txt` (blocker investigation). Use `grind init` to copy these and any
 future packaged templates into the default project root. The copies override matching packaged and
 workflow-state filenames. Projects and workflows can customize
 instructions without modifying or reinstalling Codegrinder.
