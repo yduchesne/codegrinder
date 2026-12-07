@@ -293,7 +293,7 @@ class ControllerFixture(unittest.TestCase):
     def test_wait_merge_success_ci_pending_failure_and_auto(self):
         ent = self.controller.entry(self.pid)
         ent.update({"accepted_head": "sha", "pr_number": 5})
-        base = {"state": "OPEN", "headRefOid": "sha", "baseRefName": "main"}
+        base = {"state": "OPEN", "headRefOid": "sha", "baseRefName": "main", "autoMergeRequest": None}
         def wait(info, checks=None, code=0):
             responses = [completed(json.dumps(info)), completed(json.dumps(checks or []), code)]
             with patch.object(engine, "run", side_effect=responses) as runner:
@@ -311,7 +311,7 @@ class ControllerFixture(unittest.TestCase):
         with self.assertRaisesRegex(engine.StopWorkflow, "CI_STATUS_INVALID"):
             with patch.object(engine, "run", side_effect=[completed(json.dumps(base)), completed("invalid")]):
                 self.controller.wait_merge(self.pr, self.wt)
-        self.controller.config["merge_mode"] = "auto"
+        self.controller.merge_policy = engine.resolve_merge_policy("auto")
         checks = [{"name": "REPLACE_WITH_REAL_GITHUB_CHECK_NAME", "bucket": "pass"}]
         responses = iter([completed(json.dumps(base)), completed(json.dumps(checks)), completed()])
         with patch.object(engine, "run", side_effect=lambda *a, **kw: next(responses)) as runner:
@@ -324,7 +324,7 @@ class ControllerFixture(unittest.TestCase):
     def test_failed_github_required_ci_is_blocked_verdict_not_runner_failure(self):
         entry = self.controller.entry(self.pid)
         entry.update({"stage": "WAIT_MERGE", "pr_number": 8, "accepted_head": "sha"})
-        info = {"state": "OPEN", "headRefOid": "sha", "baseRefName": "main"}
+        info = {"state": "OPEN", "headRefOid": "sha", "baseRefName": "main", "autoMergeRequest": None}
 
         def fake_run(cmd, cwd, **kwargs):
             if cmd[:3] == ["gh", "pr", "view"]:

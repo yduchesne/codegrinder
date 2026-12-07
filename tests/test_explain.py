@@ -68,6 +68,20 @@ class TestExplain(unittest.TestCase):
         lock.assert_not_called()
         return output.getvalue()
 
+    def test_merge_mode_explain_uses_precedence_and_does_not_mutate_state(self):
+        self.saved({"PR-001": {"stage": "WAIT_MERGE"}}, changes={
+            "merge_policy": {"mode": "manual", "source": "roadmap"},
+        })
+        before = (self.state / "state.json").read_bytes()
+        self.assertIn("Effective merge mode: manual (source: roadmap", self.run_explain())
+        self.conf.write_text(self.conf.read_text() + '\n[workflow]\nmerge_mode = "auto"\n')
+        self.assertIn("Effective merge mode: auto (source: TOML", self.run_explain("-c", "config"))
+        self.assertIn("Effective merge mode: manual (source: command line",
+                      self.run_explain("-c", "roadmap", "--merge-mode", "manual"))
+        self.assertIn("Input consistency: MATCH", self.run_explain("-c", "roadmap"))
+        self.assertIn("Last applied merge mode (saved): manual", self.run_explain("-c", "state", "-d"))
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+
     def test_explain_identifies_legacy_preflight_stop_without_claiming_verified_recovery(self):
         self.saved({"PR-001": {
             "stage": "STOPPED",

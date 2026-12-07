@@ -429,8 +429,7 @@ thinking = "high"
 reasoning_effort = "high"
 ```
 
-Changing a `grind.toml` file already pinned to an active Workflow
-changes its SHA-256 and is refused with `CONFIG_CHANGED`.
+Changing non-policy TOML settings already pinned to an active Workflow is refused with `CONFIG_CHANGED`. Merge-mode-only and formatting changes are compatible once the execution-definition pin has been established.
 Even without a TOML file, earlier persisted Pi adapter identity used
 `thinking`, whereas the new identity uses `reasoning_effort`;
 resume therefore fails closed with `AGENT_CONFIG_CHANGED`.
@@ -538,57 +537,76 @@ identities and attempt budgets still require reconciliation.
 
 ## Merge policy: automatic first, manual second
 
-**Merge policy is configured in the versioned Markdown roadmap, not
-in `grind.toml` and not by a `grind run` command-line flag.**
-`grind run` chooses the next unfinished PR Cycle, resumes it when
-safe, and proceeds sequentially after confirmed merges.
+The roadmap's required `merge-mode` is the default. Resolve the effective
+policy in descending precedence:
 
-### Automatic merging — `merge-mode: auto`
+1. `grind run --merge-mode manual|auto` (this invocation only).
+2. Optional `[workflow].merge_mode` in `grind.toml` (including `--conf`).
+3. The roadmap's `merge-mode: manual|auto`.
 
-Set `merge-mode: auto` in your roadmap **before starting**:
-
-```yaml
-merge-mode: auto
+```toml
+[workflow]
+merge_mode = "auto"
 ```
 
-After accepted independent review and passing required GitHub CI
-checks, Codegrinder asks GitHub to enable **auto-merge using squash**
-for the reviewed commit. GitHub branch protections, mandatory
-approvals, repository auto-merge availability, and permissions still
-apply. Codegrinder waits for an actual GitHub-confirmed merge before
-marking the PR `DONE` and advancing to the next unfinished PR.
+The table accepts only the optional `merge_mode` key and the exact strings
+`"manual"` and `"auto"`. Omit the setting to inherit the roadmap. Invalid
+configuration is refused even if the CLI provides an override. Inspect
+the effective value and source before running:
 
-Start with `grind run`; do **not** invent `--auto` or
-`--merge-mode` flags. A failed auto-merge request or failing
-required CI does not authorize bypassing the safety rules.
-
-### Manual merging — `merge-mode: manual`
-
-Set `merge-mode: manual` in the roadmap (the setting shown in
-the example roadmap):
-
-```yaml
-merge-mode: manual
+```bash
+grind explain -c config
+grind explain --merge-mode manual -c roadmap
+grind run --merge-mode manual
 ```
 
-With `grind run`, Codegrinder plans, implements, verifies,
-publishes and reviews the next eligible PR, then pauses its
-progression at `WAIT_MERGE` without requesting a merge.
-The operator must inspect and merge the PR using the GitHub UI
-or `gh pr merge <PR_NUMBER>`. Upon confirmed merge,
-Codegrinder advances to the next unfinished PR automatically.
+### Automatic merging
 
-`grind run --pr PR_ID` restricts the command to one selected PR;
-it does **not** toggle manual or automatic merging. Selecting
-another roadmap with `-r` or `--roadmap` selects its *entire*
-versioned specification, including its merge policy; doing so
-must respect existing pinned Workflow state.
+Select effective mode `auto`. After accepted independent review and passing
+all required GitHub CI checks, Codegrinder requests GitHub auto-merge using
+squash and the reviewed HEAD. GitHub branch protection, mandatory approvals,
+repository auto-merge availability and permissions still apply. An existing
+live auto-merge request is not duplicated. Only GitHub-confirmed merge
+advances the roadmap. A failed request or failed required check never
+authorizes bypassing the safety rules.
 
-**Do not switch the merge mode mid-Workflow.** The roadmap definition hash
-is pinned, so a change between invocations causes
-`ROADMAP_CHANGED` and requires explicit reconciliation rather
-than silently modifying merge behavior. See
-[Getting started: run or resume the next PR Cycle](GETTING_STARTED.md#6-run-or-resume-the-next-pr-cycle).
+### Manual merging
+
+Select effective mode `manual`. Codegrinder waits at `WAIT_MERGE` without
+requesting a merge. Inspect and merge through GitHub or `gh pr merge PR_NUMBER`.
+After the actual merge is confirmed, the next unfinished PR is selected.
+
+### Switching modes and resuming existing checkpoints
+
+Stop the current runner (Ctrl+C, preferably at a step boundary or
+WAIT_MERGE), then invoke it again with the desired override. A merge-mode
+change alone does not change the pinned implementation definition, reset
+attempts, invalidate a verified candidate or restart planning/coding.
+The policy applies for the new invocation, not to a process already running.
+`grind run --pr PR_ID` may also use the override, but still obeys its
+normal selection and recovery rules.
+
+**Manual mode does not cancel an already enabled GitHub auto-merge.**
+Codegrinder checks live `autoMergeRequest` and warns when manual mode
+encounters an existing request. If you want to cancel it, explicitly run
+`gh pr merge PR_NUMBER --disable-auto` against the correct repository
+before it merges. A request already merged cannot be undone by this switch.
+
+The raw roadmap and TOML SHA-256 values remain as provenance. Semantic
+definition pins exclude only PR statuses and merge policy from the roadmap,
+and the validated workflow table from TOML. Formatting/comment-only
+changes are compatible; non-policy changes remain fail-closed.
+
+For checkpoints created before this feature, old roadmap definition hashes
+that included either valid merge mode can migrate when the rest of the
+definition agrees. Raw-only roadmap pins still require exact original bytes.
+Legacy raw TOML pins migrate from exact original bytes, from previously
+absent TOML when only merge policy is added, or from an appended
+`[workflow]` table when the original exact byte prefix matches the saved
+hash and all non-policy settings agree. If that proof is unavailable,
+restore the original TOML and run with `--merge-mode` once to migrate,
+then edit the optional TOML setting. Never edit state.json. Explain
+reports compatibility but does not perform the migration.
 
 ## External CLI models and credentials
 
@@ -1000,7 +1018,7 @@ for the full transition matrix and durable step-result contract.
 
 Unknown top-level keys or nested configuration keys, unsupported adapters, invalid model/provider ID syntax, invalid reasoning levels, malformed TOML, and invalid logging settings are refused. Explicit `--conf` pointing to a missing file is an error, but a missing **default** `./grind.toml` is allowed. For `run`, a missing roadmap, an unresolved or invalid authoring guide, or a nonexistent explicitly selected path is an error. `explain` is more tolerant about missing optional paths because its job is diagnostics, but it still reports invalid configuration.
 
-The roadmap itself specifies PR dependencies, allowed paths, validation commands, required checks, and merge rules; per-agent attempt budgets are configured in TOML, not the roadmap; these are **workflow specifications**, not `grind.toml` keys. Refer to [Roadmaps](ROADMAP.md) for the complete format and status rules. The roadmap execution definition, configuration and guide are pinned when a run starts; status-only edits are supported between invocations, while definition changes require explicit reconciliation.
+The roadmap specifies PR dependencies, allowed paths, validation commands and required checks; per-agent attempt budgets are configured in TOML. The roadmap also provides the default merge policy, which can be overridden operationally. Refer to [Roadmaps](ROADMAP.md) for the complete format and status rules. The implementation definition, non-policy configuration and guide are pinned when a run starts; status, merge policy and equivalent-format edits are supported between invocations, while other definition changes require explicit reconciliation.
 
 For a conceptual overview of the state machine and injected interfaces, read [Architecture](ARCHITECTURE.md).
 

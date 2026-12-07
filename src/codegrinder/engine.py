@@ -22,7 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from .roadmap import parse_roadmap, roadmap_definition_sha256, roadmap_input_status
+from .roadmap import parse_roadmap, roadmap_definition_sha256, roadmap_input_status, legacy_roadmap_definitions
+from .merge_policy import resolve_merge_policy
+from .config_identity import configuration_input_status
 from .pr_identifiers import pr_identifier_key
 from .authoring_guides import resolve_authoring_guide
 from .run_logging import WorkflowEventLogger, safe_error_code
@@ -342,6 +344,10 @@ class DefaultOrchestrator:
         validate_roadmap(self.config)
         self.hash = hashlib.sha256(roadmap_bytes).hexdigest()
         self.definition_hash = roadmap_definition_sha256(self.config)
+        # Resolve operational policy without mutating the roadmap contract.
+        self.merge_policy = resolve_merge_policy(
+            self.config["merge_mode"], context.configuration_merge_mode, context.cli_merge_mode,
+        )
         self.workflow_sources = [
             source_entry("roadmap", self.roadmap, roadmap_bytes),
             *guide_selection.manifest(),
@@ -352,7 +358,8 @@ class DefaultOrchestrator:
             if (not isinstance(self.state, dict) or not isinstance(self.state.get("prs"), dict)
                     or any(not isinstance(entry, dict) for entry in self.state["prs"].values())):
                 raise StopWorkflow("WORKFLOW_STATE_INVALID")
-            input_status = roadmap_input_status(self.state, self.hash, self.definition_hash)
+            input_status = roadmap_input_status(self.state, self.hash, self.definition_hash,
+                                                legacy_roadmap_definitions(self.config))
             if input_status == "LEGACY_CHANGED":
                 raise StopWorkflow(
                     "ROADMAP_CHANGED: legacy checkpoint requires the original exact roadmap bytes "
@@ -362,7 +369,16 @@ class DefaultOrchestrator:
                 raise StopWorkflow("ROADMAP_CHANGED: execution definition or fingerprint invalid; reconcile before continuing")
             if self.state.get("guide_sha256") != self.guide_hash:
                 raise StopWorkflow("GUIDE_CHANGED: stop and reconcile the guide before continuing")
-            if self.state.get("configuration_sha256") != self.configuration_sha256:
+            config_status = configuration_input_status(
+                self.state, self.configuration_sha256, context.configuration_definition_sha256,
+                context.configuration_legacy_prefix_sha256s,
+            )
+            if config_status == "LEGACY_CHANGED":
+                raise StopWorkflow(
+                    "CONFIG_CHANGED: legacy checkpoint requires the original TOML bytes before migration; "
+                    "restore them and use --merge-mode for the first run with this version"
+                )
+            if config_status in {"DEFINITION_CHANGED", "INVALID"}:
                 raise StopWorkflow("CONFIG_CHANGED: stop and reconcile the TOML before continuing")
             if self.state.get("agents") != self.agents:
                 raise StopWorkflow("AGENT_CONFIG_CHANGED: reconcile agent settings before resuming")
@@ -382,7 +398,14 @@ class DefaultOrchestrator:
                 history.append({"at": utcnow(), "from_sha256": self.state["roadmap_sha256"],
                                 "to_sha256": self.hash})
                 self.state["roadmap_sha256"] = self.hash
-            # Migrate an exact legacy input, without changing any execution evidence.
+            if config_status == "COMPATIBLE_UPDATE":
+                history = self.state.setdefault("configuration_input_history", [])
+                if not isinstance(history, list):
+                    raise StopWorkflow("WORKFLOW_STATE_INVALID: configuration_input_history")
+                history.append({"at": utcnow(), "from_sha256": self.state.get("configuration_sha256"),
+                                "to_sha256": self.configuration_sha256})
+                self.state["configuration_sha256"] = self.configuration_sha256
+            # Migrate compatible legacy pins, without changing execution evidence.
             self.state["roadmap_definition_sha256"] = self.definition_hash
         else:
             self.state = {"roadmap_sha256": self.hash, "roadmap_definition_sha256": self.definition_hash,
@@ -392,6 +415,16 @@ class DefaultOrchestrator:
                           "attempt_limits": self.attempt_limits,
                           "attempt_routes": self.attempt_routes,
                           "prs": {}, "created_at": utcnow()}
+        if context.configuration_definition_sha256 is not None:
+            self.state["configuration_definition_sha256"] = context.configuration_definition_sha256
+        policy = {"mode": self.merge_policy.mode, "source": self.merge_policy.source}
+        previous_policy = self.state.get("merge_policy")
+        if previous_policy != policy:
+            policy_history = self.state.setdefault("merge_policy_history", [])
+            if not isinstance(policy_history, list):
+                raise StopWorkflow("WORKFLOW_STATE_INVALID: merge_policy_history")
+            policy_history.append({"at": utcnow(), "from": previous_policy, "to": policy})
+            self.state["merge_policy"] = policy
         # Freeze the composite only after all input/legacy checkpoint checks.
         # Existing attempts retain their original provenance and prompt bytes.
         guide_selection.materialize(self.state_dir)
@@ -402,6 +435,9 @@ class DefaultOrchestrator:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.logs = WorkflowEventLogger(self.state_dir, context.logging)
         self.logs.emit("WORKFLOW_INITIALIZED", state="INITIALIZED", disposition="SUCCEEDED")
+        self.logs.emit("MERGE_POLICY_SELECTED", step="merge", state="INITIALIZED",
+                       disposition="SUCCEEDED", merge_mode=self.merge_policy.mode,
+                       merge_mode_source=self.merge_policy.source)
         self.save()  # pin both input hashes before the first potentially interrupted stage
 
     def save(self):
@@ -1583,7 +1619,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         pid = pr["id"]
         ent = self.entry(pid)
         info = json.loads(run(["gh", "pr", "view", str(ent["pr_number"]),
-                               "--json", "state,mergedAt,headRefOid,baseRefName,mergeCommit"], wt).stdout)
+                               "--json", "state,mergedAt,headRefOid,baseRefName,mergeCommit,autoMergeRequest"], wt).stdout)
         if info.get("headRefOid") != ent.get("accepted_head"):
             raise StopWorkflow("PR_HEAD_CHANGED_AFTER_REVIEW: do not merge unreviewed code")
         if info.get("baseRefName") != self.config["base_branch"]:
@@ -1613,7 +1649,23 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             # prove the check runner itself failed or that source is defective.
             raise OutcomeBlocked("REQUIRED_CI_FAILED: " + repr(names))
         checks_passed = all(names.get(name) == "pass" for name in required)
-        if self.config.get("merge_mode", "manual") == "auto" and checks_passed and not ent.get("merge_requested"):
+        # A policy override never cancels an external merge request. Observe
+        # live GitHub state, including requests made outside Codegrinder or
+        # before an interrupted merge-command response.
+        if "autoMergeRequest" not in info or (
+                info["autoMergeRequest"] is not None and not isinstance(info["autoMergeRequest"], dict)):
+            raise StopWorkflow("PR_AUTO_MERGE_STATUS_INVALID")
+        auto_pending = info["autoMergeRequest"] is not None
+        mode = self.merge_policy.mode
+        if ent.get("merge_requested") != auto_pending:
+            ent["merge_requested"] = auto_pending
+            self.save()
+        if mode == "manual" and auto_pending:
+            print(f"[{pid}] WARNING: GitHub auto-merge is already enabled. Manual mode does not cancel it. "
+                  f"To cancel: gh pr merge {ent['pr_number']} --disable-auto", file=sys.stderr, flush=True)
+            self.logs.emit("AUTO_MERGE_ALREADY_ENABLED", pr_id=pid, step="wait_merge",
+                           state="WAIT_MERGE", disposition="PENDING", level="WARNING")
+        if mode == "auto" and checks_passed and not auto_pending:
             # GitHub enforces branch protection/required approvals. Do not bypass them.
             self._check_authentication((GITHUB,), refresh=True, force=True, pid=pid)
             run(["gh", "pr", "merge", str(ent["pr_number"]), "--auto", "--squash",
@@ -1621,7 +1673,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             ent["merge_requested"] = True
             self.save()
         if checks_passed:
-            print(f"[{pid}] CI passed. Waiting for GitHub merge (mode={self.config.get('merge_mode')}).")
+            print(f"[{pid}] CI passed. Waiting for GitHub merge (mode={mode}).")
         else:
             print(f"[{pid}] Waiting for required CI: " + repr({k: names.get(k) for k in required}))
         return False

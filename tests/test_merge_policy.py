@@ -1,0 +1,250 @@
+"""Merge policy is operational, not an implementation or review waiver."""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from codegrinder import engine
+from codegrinder.config import ConfigurationError, load_config
+from codegrinder.config_identity import configuration_input_status
+from codegrinder.interfaces import WorkflowContext
+from codegrinder.merge_policy import resolve_merge_policy
+from codegrinder.roadmap import parse_roadmap, roadmap_definition_sha256
+
+SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
+
+
+class TestMergePolicy(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        (self.repo / ".git").mkdir()
+        self.roadmap = self.repo / "roadmap.md"
+        self.roadmap.write_text(SAMPLE.read_text())
+        self.guide = self.repo / "guide.md"
+        self.guide.write_text("Planning guide")
+        self.conf = self.repo / "grind.toml"
+        self.original = '[steps.code]\nmax_attempts = 8\n'
+        self.conf.write_text(self.original)
+        self.state = self.root / "state"
+        self.pid = "PR-001"
+
+    def start(self, cli=None, *, legacy=False):
+        config = load_config(cwd=self.repo)
+        worker = engine.DefaultOrchestrator(WorkflowContext(
+            repo=self.repo, roadmap=self.roadmap, guide=self.guide, state_dir=self.state,
+            configuration_sha256=config.sha256, attempt_limits=config.attempt_limits,
+            configuration_definition_sha256=None if legacy else config.definition_sha256,
+            configuration_legacy_prefix_sha256s=config.legacy_prefix_sha256s,
+            configuration_merge_mode=config.merge_mode, cli_merge_mode=cli,
+        ))
+        self.addCleanup(worker.logs.close)
+        return worker
+
+    def policy(self, mode):
+        self.conf.write_text(self.original + f'\n[workflow]\nmerge_mode = "{mode}"\n')
+
+    def checkpoint(self, worker):
+        ent = worker.entry(self.pid)
+        ent.update(stage="WAIT_MERGE", pr_number=155, published_head="reviewed",
+                   accepted_head="reviewed", fixups=2,
+                   step_attempt_counts={"plan": 3, "code": 3, "review": 1})
+        worker.save()
+        return json.loads(json.dumps(ent))
+
+    def test_precedence_and_validation(self):
+        for roadmap, conf, cli, mode, source in (
+            ("manual", None, None, "manual", "roadmap"),
+            ("auto", None, None, "auto", "roadmap"),
+            ("manual", "auto", None, "auto", "configuration"),
+            ("auto", "manual", None, "manual", "configuration"),
+            ("manual", "manual", "auto", "auto", "cli"),
+            ("auto", "auto", "manual", "manual", "cli"),
+            (None, None, None, None, "unresolved"),
+        ):
+            with self.subTest(roadmap=roadmap, conf=conf, cli=cli):
+                selected = resolve_merge_policy(roadmap, conf, cli)
+                self.assertEqual((mode, source), (selected.mode, selected.source))
+        with self.assertRaisesRegex(ValueError, "MERGE_MODE_INVALID"):
+            resolve_merge_policy("invalid", "manual", "auto")
+        for text in ('workflow = "auto"', '[workflow]\nmode="auto"',
+                     '[workflow]\nmerge_mode=true', '[workflow]\nmerge_mode=[]',
+                     '[workflow]\nmerge_mode="AUTO"', '[workflow]\nmerge_mode=" auto "',
+                     '[workflow.merge_mode]\nvalue="auto"'):
+            with self.subTest(text=text):
+                self.conf.write_text(text)
+                with self.assertRaisesRegex(ConfigurationError, "CONFIG_INVALID"):
+                    load_config(cwd=self.repo)
+
+    def test_switch_modes_on_existing_checkpoint_without_reset(self):
+        initial = self.start()
+        entry = self.checkpoint(initial)
+        self.policy("auto")
+        resumed = self.start()
+        self.assertEqual("auto", resumed.merge_policy.mode)
+        self.assertEqual("manual", resumed.config["merge_mode"])
+        self.assertEqual(entry, resumed.entry(self.pid))
+        self.assertEqual(initial.definition_hash, resumed.definition_hash)
+        self.assertEqual(1, len(resumed.state["configuration_input_history"]))
+        again = self.start("manual")
+        self.assertEqual("manual", again.merge_policy.mode)
+        self.assertEqual("cli", again.merge_policy.source)
+        self.assertEqual(entry, again.entry(self.pid))
+        self.assertEqual(3, len(again.state["merge_policy_history"]))
+        self.assertEqual(again.state["merge_policy_history"], self.start("manual").state["merge_policy_history"])
+        self.conf.write_text(self.original)
+        self.roadmap.write_text(self.roadmap.read_text().replace("merge-mode: manual", "merge-mode: auto"))
+        fallback = self.start()
+        self.assertEqual(("auto", "roadmap"), (fallback.merge_policy.mode, fallback.merge_policy.source))
+        self.assertEqual(entry, fallback.entry(self.pid))
+        self.assertEqual(initial.definition_hash, fallback.definition_hash)
+        self.assertEqual(2, len(fallback.state["configuration_input_history"]))
+        self.assertEqual(1, len(fallback.state["roadmap_input_history"]))
+
+    def test_legacy_appended_workflow_and_old_roadmap_hash_migrate(self):
+        old = self.start(legacy=True)
+        entry = self.checkpoint(old)
+        old.state["roadmap_definition_sha256"] = roadmap_definition_sha256(old.config, legacy=True)
+        old.state.pop("merge_policy", None)
+        old.state.pop("merge_policy_history", None)
+        old.save()
+        self.assertNotIn("configuration_definition_sha256", old.state)
+        self.policy("manual")
+        self.roadmap.write_text(self.roadmap.read_text().replace("merge-mode: manual", "merge-mode: auto"))
+        resumed = self.start()
+        self.assertEqual(entry, resumed.entry(self.pid))
+        self.assertEqual("manual", resumed.merge_policy.mode)
+        self.assertEqual(roadmap_definition_sha256(resumed.config), resumed.state["roadmap_definition_sha256"])
+        self.assertEqual(load_config(cwd=self.repo).definition_sha256, resumed.state["configuration_definition_sha256"])
+        self.assertEqual(hashlib.sha256(self.original.encode()).hexdigest(),
+                         resumed.state["configuration_input_history"][0]["from_sha256"])
+
+    def test_legacy_unproven_edit_refused_but_cli_can_migrate_unchanged_config(self):
+        old = self.start(legacy=True)
+        entry = self.checkpoint(old)
+        before = (self.state / "state.json").read_bytes()
+        self.conf.write_text('[workflow]\nmerge_mode="auto"\n' + self.original)
+        with self.assertRaisesRegex(engine.StopWorkflow, "CONFIG_CHANGED: legacy checkpoint"):
+            self.start()
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+        self.conf.write_text(self.original)
+        migrated = self.start("auto")
+        self.assertEqual(entry, migrated.entry(self.pid))
+        self.conf.write_text('[workflow]\nmerge_mode="manual"\n' + self.original)
+        self.assertEqual("manual", self.start().merge_policy.mode)
+
+    def test_legacy_no_config_may_add_policy_only(self):
+        self.conf.unlink()
+        old = self.start(legacy=True)
+        entry = self.checkpoint(old)
+        self.conf.write_text('[workflow]\nmerge_mode="auto"\n')
+        self.assertEqual(entry, self.start().entry(self.pid))
+
+    def test_nonpolicy_changes_and_bad_pins_still_refused(self):
+        worker = self.start()
+        self.checkpoint(worker)
+        before = (self.state / "state.json").read_bytes()
+        for text in (self.original.replace("8", "9"), self.original + '\n[logging]\nlevel="DEBUG"\n',
+                     self.original + '\n[prompts]\nlookup="cumulative"\n'):
+            with self.subTest(text=text):
+                self.conf.write_text(text + '\n[workflow]\nmerge_mode="auto"\n')
+                with self.assertRaisesRegex(engine.StopWorkflow, "CONFIG_CHANGED"):
+                    self.start()
+                self.assertEqual(before, (self.state / "state.json").read_bytes())
+        self.conf.write_text(self.original)
+        raw = self.roadmap.read_text()
+        self.roadmap.write_text(raw.replace("merge-mode: manual", "merge-mode: auto")
+                                .replace("REPLACE_WITH_REAL_TEST_COMMAND", "different-check", 1))
+        with self.assertRaisesRegex(engine.StopWorkflow, "ROADMAP_CHANGED"):
+            self.start()
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+        self.roadmap.write_text(raw)
+        worker.state["configuration_definition_sha256"] = "invalid"
+        worker.save()
+        with self.assertRaisesRegex(engine.StopWorkflow, "CONFIG_CHANGED"):
+            self.start()
+
+    def test_configuration_identity_validates_legacy_hash_candidates(self):
+        self.policy("auto")
+        config = load_config(cwd=self.repo)
+        exact = hashlib.sha256(self.original.encode()).hexdigest()
+        self.assertEqual("COMPATIBLE_UPDATE", configuration_input_status(
+            {"configuration_sha256": exact}, config.sha256, config.definition_sha256,
+            config.legacy_prefix_sha256s))
+        self.assertEqual("LEGACY_CHANGED", configuration_input_status(
+            {"configuration_sha256": "f" * 64}, config.sha256, config.definition_sha256,
+            config.legacy_prefix_sha256s))
+        self.assertEqual("INVALID", configuration_input_status(
+            {"configuration_sha256": "invalid"}, config.sha256, config.definition_sha256))
+        self.assertEqual("DEFINITION_CHANGED", configuration_input_status(
+            {"configuration_sha256": exact, "configuration_definition_sha256": "f" * 64},
+            config.sha256, config.definition_sha256))
+
+    def test_wait_merge_live_policy_switch_never_cancels_or_bypasses_ci(self):
+        initial = self.start()
+        self.checkpoint(initial)
+        pr = parse_roadmap(self.roadmap.read_text())["prs"][0]
+        commands = []
+        info = {"state": "OPEN", "headRefOid": "reviewed", "baseRefName": "main", "autoMergeRequest": None}
+        bucket = "pass"
+
+        def fake_run(args, cwd, **kwargs):
+            commands.append(args)
+            if args[:3] == ["gh", "pr", "view"]:
+                self.assertIn("autoMergeRequest", args[-1])
+                result = info
+            elif args[:3] == ["gh", "pr", "checks"]:
+                result = [{"name": "REPLACE_WITH_REAL_GITHUB_CHECK_NAME", "bucket": bucket}]
+            else:
+                self.assertEqual(["gh", "pr", "merge", "155", "--auto", "--squash",
+                                  "--match-head-commit", "reviewed"], args)
+                result = {}
+            return subprocess.CompletedProcess(args, 0, json.dumps(result), "")
+
+        def wait(worker):
+            commands.clear()
+            with (patch.object(engine, "run", side_effect=fake_run),
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err):
+                self.assertFalse(worker.wait_merge(pr, worker.wt(self.pid)))
+            return err.getvalue()
+
+        self.assertEqual("", wait(initial))
+        self.assertEqual(2, len(commands))
+        self.policy("auto")
+        auto = self.start()
+        bucket = "pending"
+        wait(auto)
+        self.assertEqual(2, len(commands))
+        bucket = "pass"
+        wait(auto)
+        self.assertEqual(3, len(commands))
+        self.assertTrue(auto.entry(self.pid)["merge_requested"])
+        info["autoMergeRequest"] = {"enabledAt": "now"}
+        wait(auto)
+        self.assertEqual(2, len(commands))
+        manual = self.start("manual")
+        self.assertIn("Manual mode does not cancel it", wait(manual))
+        self.assertEqual(2, len(commands))
+        info["autoMergeRequest"] = None  # Explicit operator cancellation.
+        wait(manual)
+        self.assertFalse(manual.entry(self.pid)["merge_requested"])
+        wait(self.start())
+        self.assertEqual(3, len(commands))
+        info.pop("autoMergeRequest")
+        with (patch.object(engine, "run", side_effect=fake_run),
+              self.assertRaisesRegex(engine.StopWorkflow, "PR_AUTO_MERGE_STATUS_INVALID")):
+            self.start().wait_merge(pr, self.repo)
+
+
+if __name__ == "__main__":
+    unittest.main()

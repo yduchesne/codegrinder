@@ -136,6 +136,7 @@ class WorkflowEventLogger:
         execution_status: str | None = None, outcome: str | None = None,
         verdict: str | None = None, failure_category: str | None = None,
         prompt_bytes: int | None = None, exit_code: int | None = None,
+        merge_mode: str | None = None, merge_mode_source: str | None = None,
     ) -> None:
         fields = (
             f"event={_token(event)} pr={_token(pr_id) if pr_id else '_run'} "
@@ -158,6 +159,10 @@ class WorkflowEventLogger:
             fields += f" verdict={_token(verdict)}"
         if failure_category:
             fields += f" failure_category={_token(failure_category)}"
+        if merge_mode:
+            fields += f" merge_mode={_token(merge_mode)}"
+        if merge_mode_source:
+            fields += f" merge_mode_source={_token(merge_mode_source)}"
         logger = self._get(pr_id)
         logger.log(getattr(logging, level), fields)
 

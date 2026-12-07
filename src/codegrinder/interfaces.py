@@ -26,6 +26,10 @@ class WorkflowContext:
     attempt_routes: dict[str, dict] | None = None
     prompt_directory: Path | None = None
     prompt_lookup: str = "first"
+    configuration_definition_sha256: str | None = None
+    configuration_legacy_prefix_sha256s: tuple[str, ...] = ()
+    configuration_merge_mode: str | None = None
+    cli_merge_mode: str | None = None
 
 
 @runtime_checkable

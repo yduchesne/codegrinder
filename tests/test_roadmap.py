@@ -134,10 +134,11 @@ class TestMarkdownRoadmap(unittest.TestCase):
         self.assertEqual(["Status: exposed to the caller."], config["prs"][0]["acceptance"])
         self.assertEqual("PENDING", config["prs"][0]["status"])
 
-    def test_definition_digest_excludes_status_and_normalized_formatting_only(self):
+    def test_definition_digest_excludes_status_merge_policy_and_normalized_formatting(self):
         raw = SAMPLE.read_text(encoding="utf-8")
         baseline = roadmap_definition_sha256(parse_roadmap(raw))
         for text in (raw.replace("pending", "blocked", 1),
+                     raw.replace("merge-mode: manual", "merge-mode: auto"),
                      raw.replace("### Status\npending\n\n", "", 1),
                      raw.replace("### Status\npending", "###\tStatus\n- COMPLETED"),
                      "\ufeff" + raw.replace("\n", "\r\n"),
@@ -145,7 +146,6 @@ class TestMarkdownRoadmap(unittest.TestCase):
             with self.subTest(text=text[:80]):
                 self.assertEqual(baseline, roadmap_definition_sha256(parse_roadmap(text)))
         for text in (raw.replace("PR-001", "PR-003"), raw.replace("first real deliverable", "new deliverable"),
-                     raw.replace("merge-mode: manual", "merge-mode: auto"),
                      raw.replace("- PR-001", "- none"),
                      raw.replace("src/**", "other/**", 1),
                      raw.replace("independently verifiable", "different"),

@@ -15,9 +15,12 @@ from pathlib import Path
 from typing import Sequence
 
 from .config import GrindConfig
+from .merge_policy import resolve_merge_policy
+from .config_identity import configuration_input_status
 from .authentication import AuthReport, format_report
 from .engine import STAGES, StopWorkflow, validate_roadmap
-from .roadmap import RoadmapFormatError, parse_roadmap, roadmap_definition_sha256, roadmap_input_status
+from .roadmap import (RoadmapFormatError, parse_roadmap, roadmap_definition_sha256, roadmap_input_status,
+                      legacy_roadmap_definitions)
 from .selection import PRSelectionError, SequentialPRSelector, is_completed, roadmap_hold_reason
 from .recovery import (preflight_retry_candidate, process_status, verification_retry_candidate,
                        publication_recovery_candidate)
@@ -82,6 +85,13 @@ class DiagnosticSnapshot:
     roadmap: Path | None
     guide: Path | None
     trace_prompts: bool
+    cli_merge_mode: str | None = None
+
+    @cached_property
+    def merge_policy(self):
+        roadmap = self.roadmap_input.config
+        return resolve_merge_policy(roadmap["merge_mode"] if roadmap else None,
+                                    self.config.merge_mode, self.cli_merge_mode)
 
     @cached_property
     def state(self) -> tuple[dict | None, str]:
@@ -278,9 +288,11 @@ def _configuration_summary(snapshot: DiagnosticSnapshot, *, details: bool, overv
         f"  Repository: {safe_text(snapshot.repo) if snapshot.repo else 'N/A (not a Git checkout)'}",
         f"  Configuration: {safe_text(config.source) if config.source else 'N/A (built-in defaults)'}",
     ]
+    lines.append(f"  Effective merge mode: {snapshot.merge_policy.describe()}")
     if not overview:
         lines.extend([
             f"  Roadmap: {_path_label(snapshot.roadmap)}",
+            f"  TOML merge mode override: {config.merge_mode or 'N/A (inherit roadmap)'}",
             f"  Explicit authoring guide: {_path_label(snapshot.guide)}",
             f"  Prompt directory: {safe_text(config.prompt_directory)}",
             f"  Prompt lookup: {config.prompt_lookup}",
@@ -319,6 +331,7 @@ def _configuration_summary(snapshot: DiagnosticSnapshot, *, details: bool, overv
                 f"    Timeout: {config.authentication.check_timeout_seconds}s",
                 f"    Before each step: {str(config.authentication.check_before_each_step).lower()}",
                 f"  Configuration SHA-256: {config.sha256 or 'N/A (built-in defaults)'}",
+                f"  Configuration definition SHA-256: {config.definition_sha256 or 'N/A'}",
             ])
     if details:
         lines.append("  Installed CLIs (presence only; authentication and models not tested)")
@@ -543,13 +556,25 @@ def _input_consistency(snapshot: DiagnosticSnapshot) -> tuple[list[str], bool]:
     extra = set(snapshot.entries) - {pr["id"] for pr in roadmap.config["prs"]}
     if extra:
         return ["  Input consistency: INVALID (unknown saved PR identifiers)"], False
-    status = roadmap_input_status(state, roadmap.raw_sha256, roadmap.definition_sha256)
+    status = roadmap_input_status(state, roadmap.raw_sha256, roadmap.definition_sha256,
+                                  legacy_roadmap_definitions(roadmap.config))
     selection, _ = snapshot.selected_guide
-    changed = [name.removesuffix("_sha256") for name, digest in (
-        ("guide_sha256", selection.sha256 if selection is not None else None),
-        ("configuration_sha256", snapshot.config.sha256),
-    ) if state.get(name) != digest]
+    changed = ["guide"] if state.get("guide_sha256") != (selection.sha256 if selection is not None else None) else []
+    config_status = configuration_input_status(
+        state, snapshot.config.sha256, snapshot.config.definition_sha256,
+        snapshot.config.legacy_prefix_sha256s,
+    )
     lines: list[str] = []
+    if config_status in {"DEFINITION_CHANGED", "INVALID", "LEGACY_CHANGED"}:
+        changed.append("configuration")
+        if config_status == "LEGACY_CHANGED":
+            lines.append("  Configuration fingerprint: legacy checkpoint needs original TOML before migration")
+        elif config_status == "INVALID":
+            lines.append("  Configuration fingerprint: INVALID")
+    elif config_status == "COMPATIBLE_UPDATE":
+        lines.append("  Configuration fingerprint: definition MATCH; merge policy/format changed (reconcile on run)")
+    elif config_status == "LEGACY_MATCH":
+        lines.append("  Configuration fingerprint: legacy exact match (migrate on run)")
     if status in {"LEGACY_CHANGED", "DEFINITION_CHANGED", "INVALID"}:
         changed.insert(0, "roadmap")
         if status == "LEGACY_CHANGED":
@@ -557,7 +582,7 @@ def _input_consistency(snapshot: DiagnosticSnapshot) -> tuple[list[str], bool]:
         elif status == "INVALID":
             lines.append("  Roadmap fingerprint: INVALID")
     elif status == "COMPATIBLE_UPDATE":
-        lines.append("  Roadmap fingerprint: definition MATCH; status/format changed (reconcile on run)")
+        lines.append("  Roadmap fingerprint: definition MATCH; status/format changed or merge policy changed (reconcile on run)")
     elif status == "LEGACY_MATCH":
         lines.append("  Roadmap fingerprint: legacy exact match (migrate on run)")
     if changed:
@@ -580,7 +605,8 @@ def _roadmap_summary(snapshot: DiagnosticSnapshot, *, details: bool, overview: b
                   f"  Roadmap PRs: {len(prs)}"])
     if not overview:
         lines.extend([f"  Base branch: {safe_text(config['base_branch'])}",
-                      f"  Merge mode: {config['merge_mode']}",
+                      f"  Roadmap merge mode: {config['merge_mode']}",
+                      f"  Effective merge mode: {snapshot.merge_policy.describe()}",
                       f"  Command timeout: {config['command_timeout_seconds']}s"])
         if details:
             lines.append("  Required GitHub checks: " + ", ".join(safe_text(check) for check in config["required_checks"]))
@@ -689,8 +715,13 @@ def _state_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]
         state = snapshot.state[0]
         if state is not None:
             lines.append("  Saved input fingerprints (not compared to current sources)")
-            for key in ("roadmap_sha256", "roadmap_definition_sha256", "guide_sha256", "configuration_sha256"):
+            for key in ("roadmap_sha256", "roadmap_definition_sha256", "guide_sha256",
+                        "configuration_sha256", "configuration_definition_sha256"):
                 lines.append(f"    {key}: {safe_text(state.get(key))}")
+            policy = state.get("merge_policy")
+            if isinstance(policy, dict):
+                lines.append(f"  Last applied merge mode (saved): {safe_text(policy.get('mode'))} "
+                             f"(source: {safe_text(policy.get('source'))})")
             lines.append("  Saved PR checkpoints")
             for pid in sorted(snapshot.entries)[:MAX_PR_ROWS]:
                 entry = snapshot.entries[pid]
@@ -714,7 +745,7 @@ def explain(
     config: GrindConfig, *, repo: Path | None, state_dir: Path | None,
     roadmap: Path | None = None, guide: Path | None = None,
     categories: Sequence[str] | None = None, all_categories: bool = False,
-    details: bool = False,
+    details: bool = False, cli_merge_mode: str | None = None,
 ) -> str:
     """Compose only the selected read-only diagnostic views, using lazy shared inputs."""
     if all_categories and categories:
@@ -725,6 +756,7 @@ def explain(
     snapshot = DiagnosticSnapshot(
         config, repo, state_dir, config.roadmap_path if roadmap is None else roadmap,
         config.guide_path if guide is None else guide, trace_prompts=details and "prompts" in selected,
+        cli_merge_mode=cli_merge_mode,
     )
     sections: list[list[str]] = []
     if not selected or all_categories:

@@ -127,7 +127,7 @@ spellings shown below.
 | `roadmap-revision` | Roadmap revision identifier: 1–64 ASCII letters, digits, periods, underscores or hyphens, beginning with a letter or digit. |
 | `base-branch` | Branch into which the planned PRs are to be merged, such as `main`. |
 | `command-timeout-seconds` | Positive integer timeout in seconds for workflow commands. |
-| `merge-mode` | `manual` for operator merging or `auto` for GitHub auto-merge, subject to review and CI. |
+| `merge-mode` | Required default policy: `manual` or `auto`; optional TOML `[workflow].merge_mode` and CLI `--merge-mode` may override it. Review and CI remain mandatory. |
 | `required-checks` | Nonempty bullet list of exact GitHub CI check names required for merging. |
 
 The global CI check names are not shell commands. Local shell commands
@@ -395,7 +395,7 @@ reconciliation; adding or removing PRs also changes the definition.
 
 The checkpoint retains two fingerprints: the exact roadmap file
 hash for provenance, and a hash of the parsed execution definition
-excluding status annotations. Compatible input updates preserve the
+excluding status annotations and the operational merge policy. Compatible input updates preserve the
 execution definition and the original attempt evidence. Older
 checkpoints that have only the file hash must be upgraded using the
 exact original roadmap bytes before accepting edits. If the original

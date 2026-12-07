@@ -9,6 +9,11 @@
 # [plan.guide]
 # path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
 
+# Optional operational merge policy; omit to inherit the roadmap.
+# CLI --merge-mode takes precedence over this setting.
+# [workflow]
+# merge_mode = "manual" # manual | auto
+
 # Supplemental templates: CWD/configured root, workflow state/prompts, package.
 # first stops at the first matching directory; cumulative combines unique filenames.
 # An identical filename always uses the highest-priority applicable copy.
