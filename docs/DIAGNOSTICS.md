@@ -191,3 +191,8 @@ available subject to live admission. Read the private decision artifact in
 `artifacts/<worktree-label>/blockers/<attempt-id>/decision.json` for the
 actual explanation. Explain does not read or print its contents and does
 not establish that a saved decision is safe to use.
+
+
+### Hosted CI gate
+
+`WAIT_CI` is an active, resumable, non-agent stage. `grind explain -c state -d` displays the saved checkpoint and offline eligibility for `grind resume --pr PR_ID --ci` after an eligible `REVIEW_STOP` or CI stop. This is only a hint: the resume command must prove the original attempt, worktree and live GitHub PR identities. Explain does not contact GitHub or display raw failed-job logs.

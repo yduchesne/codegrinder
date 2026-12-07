@@ -217,7 +217,7 @@ class ControllerFixture(unittest.TestCase):
               patch.object(engine, "run", side_effect=fake_run),
               patch("codegrinder.publication.sleep") as delay):
             self.controller.publish(self.pr, self.wt, branch)
-            self.assertEqual("REVIEW", self.controller.entry(self.pid)["stage"])
+            self.assertEqual("WAIT_CI", self.controller.entry(self.pid)["stage"])
             self.assertEqual(3, self.controller.entry(self.pid)["pr_number"])
             self.assertTrue((self.controller.artifact(self.pid) / "pr-body.md").is_file())
             self.controller.transition(self.pid, "PUBLISH")
@@ -365,7 +365,8 @@ class ControllerFixture(unittest.TestCase):
     def test_dispatch_all_stages(self):
         with patch.object(self.controller, "prepare", return_value=(self.wt, "branch")):
             for stage, method in [("PLAN", "plan"), ("CODE", "_coding"), ("VERIFY", "verify"),
-                                  ("PUBLISH", "publish"), ("REVIEW", "review"), ("WAIT_MERGE", "wait_merge")]:
+                                  ("PUBLISH", "publish"), ("WAIT_CI", "wait_ci"),
+                                  ("REVIEW", "review"), ("WAIT_MERGE", "wait_merge")]:
                 with self.subTest(stage=stage), patch.object(self.controller, method) as mocked:
                     self.controller.entry(self.pid)["stage"] = stage
                     if stage == "CODE":

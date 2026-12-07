@@ -29,7 +29,7 @@ _EXPECTED = {
     **{name: "directory" for name in sorted(_MANAGED_DIRECTORIES)},
 }
 _ATTEMPT_STATUS = frozenset({"RUNNING", "SUCCEEDED", "FAILED", "INTERRUPTED", "RECOVERED", "SUPERSEDED"})
-_STAGES = frozenset({"PLAN", "CODE", "VERIFY", "PUBLISH", "REVIEW", "REPLAN",
+_STAGES = frozenset({"PLAN", "CODE", "VERIFY", "PUBLISH", "WAIT_CI", "REVIEW", "REPLAN",
                      "CODE_FIXUP", "FIXUP", "WAIT_MERGE", "DONE", "STOPPED", "BLOCKED", "BLOCKER"})
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
 

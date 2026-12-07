@@ -59,7 +59,11 @@ flowchart TD
   Code --> Verify["VERIFY<br/>scope + deterministic checks"]
   Verify -->|pass| Publish["PUBLISH<br/>branch + GitHub PR"]
   Verify -->|fail with correctable evidence| Replan["REPLAN<br/>Codex correction plan"]
-  Publish --> Review["REVIEW<br/>Codex at frozen HEAD"]
+  Publish --> CI["WAIT_CI<br/>required hosted checks at frozen HEAD"]
+  CI -->|all passed| Review["REVIEW<br/>Codex at frozen HEAD"]
+  CI -->|actionable failed job evidence| Replan
+  CI -->|pending| CI
+  CI -->|cancelled, skipped, or unclassified| Stop
   Review -->|approved| Merge["WAIT_MERGE<br/>required checks + verified merge"]
   Review -->|changes required| Replan
   Replan -->|READY| Fix["CODE_FIXUP<br/>Pi or Codex"]
@@ -212,6 +216,11 @@ flowchart TD
 | `REVIEW`, validated `PASS` | `SUCCEEDED` | `POSITIVE / PASS` | Wait for verified merge |
 | `REVIEW`, validated `CHANGES_REQUIRED` | `SUCCEEDED` | `NEGATIVE / CHANGES_REQUIRED` | Persist feedback and replan |
 | `REVIEW`, valid `STOP` | `SUCCEEDED` | `BLOCKED / STOP` | Controlled stop |
+| `WAIT_CI`, missing or pending required checks | `SUCCEEDED` | `PENDING / CI_PENDING` | Wait/recheck without an agent attempt |
+| `WAIT_CI`, all required checks pass | `SUCCEEDED` | `POSITIVE / CI_PASSED` | Pin the exact published HEAD and check observation; invoke independent review |
+| `WAIT_CI`, actionable hosted failure evidence | `SUCCEEDED` | `NEGATIVE / CI_FAILED` | Preserve job diagnostics and enter bounded REPLAN |
+| `WAIT_CI`, cancelled, skipped or unclassified required check | `SUCCEEDED` | `BLOCKED / CI_OPERATOR_REQUIRED` | Stop for operator reconciliation |
+| `WAIT_CI`, GitHub status query unavailable after bounded retries | `FAILED` | `ENVIRONMENT / CI_STATUS_UNAVAILABLE` | Stop; explicit CI resume after restoring connectivity |
 | `WAIT_MERGE`, GitHub PR still open | `SUCCEEDED` | `PENDING / WAITING` | Wait/recheck without claiming completion |
 | `WAIT_MERGE`, required GitHub CI failed or was canceled | `SUCCEEDED` | `BLOCKED / REQUIRED_CI_FAILED` | Stop for investigation; CI outcome alone does not identify code versus runner failure |
 | Missing command, disk exhaustion, unavailable runner | `FAILED` | No functional outcome; `ENVIRONMENT` | Stop; repair execution environment |
@@ -425,7 +434,7 @@ If another `grind run` already holds that lock, the second invocation
 **does not queue or wait**. It prints `STOP: ANOTHER_RUNNER_ACTIVE` and exits
 with status **2**, before it constructs or runs its orchestrator. The lock is
 held until that `grind run` exits, including while it remains in
-`WAIT_MERGE` awaiting CI or a GitHub merge. The operating system releases the
+`WAIT_CI` awaiting hosted checks or `WAIT_MERGE` awaiting a GitHub merge. The operating system releases the
 lock when the file descriptor closes, including after a process terminates;
 the `runner.lock` file can remain on disk and should not be manually deleted
 to bypass locking.
@@ -435,7 +444,7 @@ flowchart TD
   A["Terminal A: grind run"] --> K["Workflow directory:<br/>repository + roadmap hash"]
   B["Terminal B: grind run<br/>same repository + roadmap"] --> K
   K --> L{"runner.lock<br/>exclusive nonblocking flock"}
-  L -->|first holder| R["Run workflow<br/>lock held through WAIT_MERGE"]
+  L -->|first holder| R["Run workflow<br/>lock held through WAIT_CI and WAIT_MERGE"]
   L -->|lock already held| S["STOP: ANOTHER_RUNNER_ACTIVE<br/>exit code 2"]
 ```
 
@@ -644,8 +653,9 @@ This table summarizes the *implemented* conservative outcomes. Rows are evaluate
 | Coding process exited, no valid result, *partial changed* worktree | Known exited process; same HEAD; every changed file is in allowed scope | Keep partial edits; create recovery feedback; enter `REPLAN` before any further coding |
 | Coding launched, no trusted result and *unchanged* worktree | External side effects cannot be excluded | **STOP**, not a speculative retry |
 | Coding result missing/malformed/mismatched or edits out of scope | Terminal proof or scope integrity fails | **STOP** |
-| Interrupted `PUBLISH` or failed publication confirmation | Matching VERIFY journal and check results, exact verified candidate proven by publication intent or an unambiguous legacy fingerprint, clean worktree, matching origin ref, and one open same-repository PR with the expected branch/base/number and HEAD | Adopt confirmed PR; move to `REVIEW` without another commit, push or PR creation. Keep a failed journal unchanged and record a separate reconciliation. |
+| Interrupted `PUBLISH` or failed publication confirmation | Matching VERIFY journal and check results, exact verified candidate proven by publication intent or an unambiguous legacy fingerprint, clean worktree, matching origin ref, and one open same-repository PR with the expected branch/base/number and HEAD | Adopt confirmed PR; move to `WAIT_CI` without another commit, push or PR creation. Keep a failed journal unchanged and record a separate reconciliation. |
 | Publish cannot be confirmed, conflicts with recorded SHA/base/number, or verified candidate cannot be proven | Inadequate publication evidence | **STOP** |
+| Interrupted `WAIT_CI` | Unchanged clean worktree, no agent launched, and durable stage/attempt evidence | Requery CI; validate committed pass/failure handoff before recovering an already completed transition |
 | Interrupted `WAIT_MERGE` | Safe to check external merge status again | Retry merge query; only confirmed merge advances roadmap |
 | Stage advanced in `state.json` but attempt still `RUNNING` | Transition legal and stage-specific artifact/PR/merge evidence valid | Mark committed transition reconciled, not a duplicate execution |
 | Changed HEAD, modified read-only worktree, invalid attempt/state, missing evidence, unknown stage | Cannot prove safe continuation | **STOP** |

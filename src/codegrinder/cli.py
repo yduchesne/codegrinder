@@ -51,14 +51,16 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
                      help="Versioned roadmap (overrides [plan.roadmap] path in TOML; relative paths use CWD)")
     resume = commands.add_parser(
-        "resume", help="Continue stopped planning with supplemental instructions",
-        description="Resume the same PR after a completed blocked PLAN or REPLAN. "
+        "resume", help="Continue stopped planning or re-enter hosted CI",
+        description="Resume the same PR after a blocked PLAN, REPLAN or eligible review/CI stop. "
                     "Preserves the branch, worktree, attempts and all review gates.",
     )
     resume.add_argument("--pr", required=True, metavar="PR_ID", help="Exact stopped roadmap PR identifier")
     supplemental = resume.add_mutually_exclusive_group(required=True)
     supplemental.add_argument("--prompt", metavar="CONTENT", help="Supplemental planning instructions")
     supplemental.add_argument("--prompt-file", type=Path, metavar="PATH", help="UTF-8 file with supplemental instructions")
+    supplemental.add_argument("--ci", action="store_true",
+                              help="Reconcile an eligible REVIEW_STOP or CI stop and wait for hosted CI again")
     resume.add_argument("--merge-mode", choices=MERGE_MODES, help="Override merge policy for this invocation")
     resume.add_argument("--conf", dest="resume_conf", type=Path, metavar="PATH", help="Optional TOML configuration")
     resume.add_argument("-g", "--guide", type=Path, metavar="PATH", help="Use the original authoring guide")
@@ -160,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
         if not roadmap.is_file():
             raise StopWorkflow(f"ROADMAP_MISSING: {roadmap}")
         supplemental_input = (prompt_bytes(prompt=args.prompt, prompt_file=args.prompt_file)
-                              if args.command == "resume" else None)
+                              if args.command == "resume" and not args.ci else None)
         repo = _repo_root()
         planner, coder, reviewer = configuration.adapters()
         state_dir = state_directory(repo, roadmap)
@@ -180,6 +182,8 @@ def main(argv: list[str] | None = None) -> int:
                 blocker=configuration.blocker_adapter(),
                 authentication=AuthenticationMonitor(repo, configuration.authentication),
             )
+            if args.command == "resume" and args.ci:
+                return orchestrator.resume_ci(pr_id=args.pr)
             if supplemental_input is not None:
                 return orchestrator.resume(pr_id=args.pr, prompt=supplemental_input)
             if args.pr is not None:

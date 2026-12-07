@@ -371,6 +371,8 @@ class TestSimulatedRoadmap(unittest.TestCase):
         transitions = [item["to"] for item in self.controller.entry("PR-001")["history"]]
         self.assertIn("REPLAN", transitions)
         self.assertIn("CODE_FIXUP", transitions)
+        self.assertEqual(2, transitions.count("WAIT_CI"))
+        self.assertLess(transitions.index("WAIT_CI"), transitions.index("REVIEW"))
         self.assertLess(transitions.index("REPLAN"), transitions.index("CODE_FIXUP"))
         self.assertEqual("DONE", transitions[-1])
         persisted = json.loads((self.state / "state.json").read_text())
@@ -410,6 +412,8 @@ class TestSimulatedRoadmap(unittest.TestCase):
                 self.assertTrue(supplemental[0]["path"].endswith("/plan/replan/general.prompt.txt"))
             if task.phase.startswith("review-"):
                 self.assertIn("coding_report", roles)
+                self.assertIn("hosted_ci", roles)
+                self.assertIn("HOSTED CI EVIDENCE", task.prompt)
             journal = json.loads(self.controller._attempt_path(task.pr_id, task.attempt_id).read_text())
             self.assertEqual(item.sha256, journal["prompt_input"]["sha256"])
             self.assertEqual(1, journal["prompt_provenance_version"])

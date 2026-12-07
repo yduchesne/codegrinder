@@ -601,3 +601,10 @@ When a completed planner asks for a missing design decision, use
 `grind resume --pr PR_ID --prompt-file correction.md`. This retains the
 existing PR, branch and attempt history. See the [workarounds guide](docs/TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
 for options and recovery limits.
+
+
+### Hosted CI and resuming a stopped review
+
+After each publication, `WAIT_CI` polls the configured required checks for the unchanged published PR HEAD. Pending/missing checks do not consume agent attempts. All required checks must pass before independent `REVIEW`. On a failed required GitHub Actions check, Codegrinder verifies the completed run belongs to the same HEAD, collects bounded failed-job log excerpts (including underlying jobs behind an aggregate check), and enters mandatory `REPLAN` only when actionable diagnostic evidence exists. Cancelled, skipped, infrastructure-only, unsupported, or unclassified failures stop for operator reconciliation. `WAIT_MERGE` still rechecks required CI and the reviewed HEAD before an automatic merge request.
+
+For an existing `REVIEW_STOP` or eligible `WAIT_CI` stop, run `grind resume --pr PR_ID --ci` from the same repository with the same roadmap and configuration (and optionally `--merge-mode manual|auto`). The command verifies the saved attempt, prompt/audit evidence as applicable, unchanged clean worktree, origin branch and open GitHub PR identity. It does not turn STOP into PASS, reset attempt counts, modify the branch, or skip CI or review. The original attempt is preserved; a fresh independent review or correction cycle uses the remaining configured budgets. Use ordinary `grind run` to continue an already admitted pending CI wait after interruption. See [Troubleshooting](docs/TROUBLESHOOTING.md#resume-a-stopped-review-or-hosted-ci-gate).

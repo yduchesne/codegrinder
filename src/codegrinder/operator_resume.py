@@ -180,7 +180,8 @@ def _stop_event(entry: dict, stage: str, aid: str, *, pending: bool) -> dict:
     return stop
 
 
-def _validate_admissions(orch: Any, pid: str, entry: dict, record: dict, *, blocker_suffix: bool = False) -> None:
+def _validate_admissions(orch: Any, pid: str, entry: dict, record: dict, *, blocker_suffix: bool = False,
+                         source_step: str = "plan", require_remaining: bool = True) -> None:
     steps = {"PLAN": "plan", "REPLAN": "plan", "CODE": "code", "CODE_FIXUP": "code",
              "REVIEW": "review", "BLOCKER": "blocker"}
     counts = entry.get("step_attempt_counts")
@@ -207,9 +208,9 @@ def _validate_admissions(orch: Any, pid: str, entry: dict, record: dict, *, bloc
             matched = item
     if (set(counts) != set(actual) or any(type(n) is not int for n in counts.values())
             or counts != actual or matched is None
-            or matched["stage"] != record["stage"] or matched["step"] != "plan"
+            or matched["stage"] != record["stage"] or matched["step"] != source_step
             or record.get("attempt_budget") != {
-                "step": "plan", "number": matched["number"], "limit": orch.attempt_limits["plan"],
+                "step": source_step, "number": matched["number"], "limit": orch.attempt_limits[source_step],
             }):
         raise ResumeError("RESUME_ADMISSIONS_INVALID")
     if orch.routing_active and (
@@ -218,8 +219,9 @@ def _validate_admissions(orch: Any, pid: str, entry: dict, record: dict, *, bloc
         or not isinstance(record.get("selected_adapter"), dict)
     ):
         raise ResumeError("RESUME_ROUTING_EVIDENCE_INVALID")
-    for step in ("plan", "code", "review"):
-        orch._check_attempt_budget(pid, step)
+    if require_remaining:
+        for step in ("plan", "code", "review"):
+            orch._check_attempt_budget(pid, step)
 
 
 def _validate_publication(orch: Any, pid: str, entry: dict, stage: str, head: str) -> None:
@@ -309,7 +311,7 @@ def validate_blocked_source(orch: Any, pid: str, record: dict, *, blocker_suffix
         previous_name, _ = orch._active_plan(pid)
         feedback = orch._load_feedback(pid, revision, role="current_feedback")
         if (feedback.get("previous_plan") != previous_name
-                or (feedback.get("source") == "codex_review"
+                or (feedback.get("source") in ("codex_review", "hosted_ci")
                     and (baseline.get("dirty") is not False or feedback.get("reviewed_head") != baseline["head"]))):
             raise ResumeError("RESUME_FEEDBACK_INVALID")
         for index in range(1, revision):
