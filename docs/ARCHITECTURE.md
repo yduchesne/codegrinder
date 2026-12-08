@@ -720,20 +720,26 @@ worker exited.
 
 By contrast, Codex planning/review uses `--output-schema` and a dedicated
 JSON artifact, rather than parsing its console narration. The review result
-must have a validated `verdict`, brief `summary`, and `plan_markdown`.
+must have a validated `verdict`, brief `summary`, `findings` array, and
+`plan_markdown`. Each finding has a unique ID, severity
+(critical/high/medium/low), file, positive line or null, description,
+and required fix. PASS requires an empty findings array; CHANGES_REQUIRED
+requires at least one finding; STOP may include blocking findings.
 PASS and STOP require an empty plan_markdown. On CHANGES_REQUIRED, the
 orchestrator validates the plan against the same minimum structural
 requirements as planning and pins it as `review-plan-N.md`, even if
-no correction budget remains. For an admitted correction it writes
-`feedback-N.json` with the summary and pinned plan reference, then
-supplies the complete review plan (including findings) as plan_markdown,
-its summary, the previous frozen plan and all earlier feedback to the
-same PR's next planning invocation. These are mandatory baseline prompt
+no correction budget remains. Before checking correction budgets it writes
+`feedback-N.json` with the summary, pinned plan reference, full
+`review_findings` and any CI findings separately in `findings`. It supplies
+these, the expanded plan_markdown, previous frozen plan and all earlier
+feedback to the same PR's next planning invocation. These are mandatory baseline prompt
 inputs, not optional supplemental template substitutions. Missing,
 unpinned, tampered or invalid required feedback stops before planning
-agent invocation. Historical structured findings remain readable;
-deterministic verification failures still use synthetic structured
-findings. The reviewer does not directly invoke coding: REPLAN must
+agent invocation. Historical pinned review results and feedback without
+`review_findings` remain readable; legacy plans are not rewritten and no
+finding list is inferred. New live review responses must include
+`findings`. Deterministic verification failures still use synthetic
+structured findings. The reviewer does not directly invoke coding: REPLAN must
 independently validate and produce an approved plan before CODE_FIXUP.
 
 The implementation boundaries are
@@ -745,7 +751,16 @@ and `recovery_runner.py` (restart reconciliation).
 
 ## Observability and relevant source files
 
-The orchestrator logs INFO-level start/finish events around each step, with state, disposition, and duration, plus stop/error events. Console and rotating file outputs are independently configurable and may both be enabled. Persistent file logs default to the state directory's `logs/_run/` and `logs/<PR-ID>/`; raw agent stdout/stderr are separate restricted diagnostics. See [Configuration](CONFIGURATION.md) for log settings.
+The orchestrator logs INFO-level start/finish events around each step, with state, disposition, and duration, plus stop/error events. Console and rotating file outputs are independently configurable and may both be enabled. Persistent file logs default to the state directory's `logs/_run/` and `logs/<PR-ID>/`; raw agent stdout/stderr are separate restricted diagnostics. Validated review
+and observed CI outcomes produce separate INFO `FINDINGS_SUMMARY` events
+before transition/replanning (including budget-denied corrections). Each
+bullet is a normalized single-line description of at most 80 characters;
+the original structured content stays in the pinned artifacts. CI summaries
+distinguish actionable errors from inconclusive or environment observations
+and use job/check names rather than dumping raw logs. PASS is reported only
+on the relevant successful gate. Reconciliation may repeat a summary, but
+does not consume another agent attempt. See [Configuration](CONFIGURATION.md)
+for log settings.
 
 For further reading: `src/codegrinder/cli.py` (entry point and state path), `config.py` (loader/factory), `interfaces.py` (contracts), `engine.py` (state machine), `selection.py` (PR ordering), `recovery.py` and `recovery_runner.py` (recovery), `diagnostics.py` (`explain`), `run_logging.py` (logging), and `adapters/` (agent harnesses).
 
@@ -959,7 +974,7 @@ pins, scope checks, review and merge gates remain binding.
 
 The external GitHub Actions run is asynchronous; Codegrinder does not need agent threads. Publication transitions directly to REVIEW. A validated PASS or CHANGES_REQUIRED is written once to `review-decisions/<attempt-id>.json`, pinned in the review attempt and checkpoint, and reconciled at WAIT_CI. The accepted HEAD is assigned only after the pinned review PASS and live required CI pass on the same published HEAD. Earlier sequential WAIT_CI and stopped-review recovery checkpoints remain admissible through the legacy safe path, which still requires review before merge.
 
-`parallel_review.py` handles rejection. It reads required check observations and discovers pull_request workflow runs with the exact HEAD and branch, requires explicit exclusive PR/repository/base association before cancellation, collects bounded failed-job logs (including completed jobs in active runs), and preserves unavailable diagnostic markers. It rechecks identity and collects newly observable child failures immediately before attempting cancellation. The journal contains cancellation intent and outcome; an interrupted intent is marked unknown and not blindly repeated. Unverified identity, incomplete diagnostics or failed cancellation do not authorize skipping review findings or weakening checks. The consolidated `feedback-N.json` retains the pinned complete reviewer plan reference, structured CI findings, and check/run/cancellation observation; planner prompts require both to be addressed. Cancellation does not wait for the run to finish and may miss future errors. Existing limits apply: only validated corrective plans and fresh verification, publication, review and CI can qualify a corrected HEAD.
+`parallel_review.py` handles rejection. It reads required check observations and discovers pull_request workflow runs with the exact HEAD and branch, requires explicit exclusive PR/repository/base association before cancellation, collects bounded failed-job logs (including completed jobs in active runs), and preserves unavailable diagnostic markers. It rechecks identity and collects newly observable child failures immediately before attempting cancellation. The journal contains cancellation intent and outcome; an interrupted intent is marked unknown and not blindly repeated. Unverified identity, incomplete diagnostics or failed cancellation do not authorize skipping review findings or weakening checks. The consolidated `feedback-N.json` retains the pinned complete reviewer plan reference, structured reviewer findings in `review_findings`, structured CI findings in `findings`, and check/run/cancellation observation; planner prompts require both to be addressed. Cancellation does not wait for the run to finish and may miss future errors. Existing limits apply: only validated corrective plans and fresh verification, publication, review and CI can qualify a corrected HEAD.
 
 
 ### Budget-exhaustion continuation

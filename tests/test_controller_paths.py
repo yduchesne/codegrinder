@@ -250,7 +250,7 @@ class ControllerFixture(unittest.TestCase):
             ).__dict__,
         ]
         with (patch.object(engine, "git", return_value="abc"), patch.object(engine, "require_clean"),
-              patch.object(self.controller, "_structured", return_value={"verdict": "PASS", "plan_markdown": "", "summary": "done"})):
+              patch.object(self.controller, "_structured", return_value={"verdict": "PASS", "plan_markdown": "", "summary": "done", "findings": []})):
             self.controller.review(self.pr, self.wt)
         self.assertEqual("WAIT_MERGE", self.controller.entry(self.pid)["stage"])
         self.assertEqual("abc", self.controller.entry(self.pid)["accepted_head"])
@@ -269,7 +269,9 @@ class ControllerFixture(unittest.TestCase):
         persist_report(report, "Coding summary to verify independently.")
         with (patch.object(engine, "git", return_value="abc"), patch.object(engine, "require_clean"),
               patch.object(self.controller, "_structured", return_value={
-                  "verdict": "CHANGES_REQUIRED", "summary": "bug", "plan_markdown": VALID_PLAN})):
+                  "verdict": "CHANGES_REQUIRED", "summary": "bug", "plan_markdown": VALID_PLAN,
+                  "findings": [{"id": "F1", "severity": "high", "file": "src/file.py", "line": 12,
+                    "description": "Simulated defect in src/file.py", "required_fix": "Fix the simulated defect"}]})):
             self.controller.review(self.pr, self.wt)
         self.assertEqual("REPLAN", self.controller.entry(self.pid)["stage"])
         self.assertEqual("codex_review", json.loads(

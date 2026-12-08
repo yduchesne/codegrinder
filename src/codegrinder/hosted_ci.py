@@ -181,6 +181,7 @@ def poll(orch: Any, pr: dict, wt: Path) -> bool:
               + "Waiting for required hosted CI.")
         return False
     if all(row["bucket"] == "pass" for row in rows):
+        orch.logs.ci_summary(pid, [], passed=True)
         orch._record_step_result(pid, stage="WAIT_CI", outcome="POSITIVE", verdict="CI_PASSED")
         entry["hosted_ci"] = evidence
         if decision is None:
@@ -195,16 +196,17 @@ def poll(orch: Any, pr: dict, wt: Path) -> bool:
     actionable = False
     if any(row["bucket"] == "fail" for row in rows):
         findings, actionable = _failure_findings(wt, repo, head, rows)
-        for index, row in enumerate(rows):
-            if row["bucket"] in ("cancel", "skipping"):
-                findings.append({"id": f"CI-NONQUALIFYING-{index}", "severity": "high", "file": "<hosted-ci>",
-                                 "description": f"Required check {row['name']} was {row['bucket']} at {head}",
-                                 "required_fix": "Investigate the missing qualification; do not treat cancellation "
-                                                 "or skipping as a source failure or waive the required check.",
-                                 "classification": "UNKNOWN", "diagnostics": "UNAVAILABLE", "log_tail": ""})
+    for index, row in enumerate(rows):
+        if row["bucket"] in ("cancel", "skipping"):
+            findings.append({"id": f"CI-NONQUALIFYING-{index}", "severity": "high", "file": "<hosted-ci>",
+                             "description": f"Required check {row['name']} was {row['bucket']} at {head}",
+                             "required_fix": "Investigate the missing qualification; do not treat cancellation "
+                                             "or skipping as a source failure or waive the required check.",
+                             "classification": "UNKNOWN", "diagnostics": "UNAVAILABLE", "log_tail": ""})
     if _identity(orch, pid, wt) != (repo, head):
         raise ValueError("CI_HEAD_CHANGED")
     orch._update_attempt(pid, hosted_ci_findings=findings)
+    orch.logs.ci_summary(pid, findings)
     if not actionable:
         orch._record_step_result(pid, stage="WAIT_CI", outcome="BLOCKED", verdict="CI_OPERATOR_REQUIRED")
         raise OutcomeBlocked("CI_OPERATOR_REQUIRED: cancelled, skipped, unavailable or unclassified required CI")

@@ -1,7 +1,8 @@
 """Standard-library, per-run and per-PR rotating execution logs.
 
-Logs contain lifecycle metadata, not prompts, model output, tool arguments,
-subprocess stderr or authentication data. Raw adapter traces remain separate.
+Logs contain lifecycle metadata and bounded operator-facing finding summaries,
+not raw prompts, model responses, tool arguments, subprocess logs or authentication
+data. Raw adapter traces remain separate.
 """
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
@@ -61,6 +63,21 @@ def safe_error_code(exc: Exception) -> str:
     """Only the leading machine-readable error code; never exception details."""
     match = re.match(r"^([A-Z][A-Z0-9_]{2,79})(?::|\b)", str(exc))
     return match.group(1) if match else type(exc).__name__.upper()[:64]
+
+
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CREDENTIAL = re.compile(
+    r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{8,}"
+    r"|(?:bearer|password\s*[:=]|(?:api[_ -]?key|token|secret)\s*[:=])\s*[^\s,;]+)"
+)
+
+
+def short_finding(value: str) -> str:
+    """Normalize an operator summary, mask obvious credentials and cap at 80 characters."""
+    plain = _ANSI.sub("", value)
+    plain = "".join(" " if unicodedata.category(c).startswith("C") else c for c in plain)
+    plain = _CREDENTIAL.sub("[redacted]", " ".join(plain.split()))
+    return plain if len(plain) <= 80 else plain[:77] + "..."
 
 
 class _PrivateRotatingFileHandler(RotatingFileHandler):
@@ -165,6 +182,56 @@ class WorkflowEventLogger:
             fields += f" merge_mode_source={_token(merge_mode_source)}"
         logger = self._get(pr_id)
         logger.log(getattr(logging, level), fields)
+
+    def _summary(self, pr_id: str, *, step: str, message: str) -> None:
+        # Only the narrow summary methods below may log operator-facing text.
+        state = "REVIEW" if step == "review" else "WAIT_CI"
+        self._get(pr_id).info("event=FINDINGS_SUMMARY pr=%s step=%s state=%s %s",
+                              _token(pr_id), step, state, message)
+
+    def review_summary(self, pr_id: str, data: dict) -> None:
+        """Report a validated review verdict, not raw agent output."""
+        def log(message: str) -> None:
+            self._summary(pr_id, step="review", message=message)
+
+        verdict, findings = data["verdict"], data.get("findings")
+        if verdict == "PASS":
+            log("The review found no issues.")
+            return
+        if verdict == "STOP":
+            log("The review is blocked: " + short_finding(data["summary"]))
+            if findings:
+                log(f"Found {len(findings)} blocking " + ("finding:" if len(findings) == 1 else "findings:"))
+        elif findings is None:
+            log("The review requires changes; legacy review has no structured findings.")
+        else:
+            log(f"Found {len(findings)} " + ("issue to fix:" if len(findings) == 1 else "issues to fix:"))
+        for finding in findings or []:
+            log("  - " + short_finding(finding["description"]))
+
+    def ci_summary(self, pr_id: str, findings: list[dict], *, passed: bool = False) -> None:
+        """Report confirmed failures separately from incomplete or non-actionable observations."""
+        def log(message: str) -> None:
+            self._summary(pr_id, step="ci", message=message)
+
+        if passed:
+            log("All required CI checks passed.")
+            return
+        actionable = [f for f in findings if f.get("classification") == "NEGATIVE"]
+        other = [f for f in findings if f.get("classification") != "NEGATIVE"]
+        if actionable:
+            log(f"Found {len(actionable)} CI " + ("issue to fix:" if len(actionable) == 1 else "issues to fix:"))
+            for finding in actionable:
+                log("  - " + short_finding(finding["description"]))
+        if other:
+            log(f"Found {len(other)} other CI " + ("observation requiring investigation:" if len(other) == 1
+                                                 else "observations requiring investigation:"))
+            for finding in other:
+                classification = finding.get("classification")
+                prefix = ("Environment failure: " if classification == "ENVIRONMENT" else
+                          "Diagnostics unavailable: " if finding.get("diagnostics") != "AVAILABLE" else
+                          "Unclassified: ")
+                log("  - " + short_finding(prefix + finding["description"]))
 
     @property
     def closed(self) -> bool:

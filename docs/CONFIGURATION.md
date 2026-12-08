@@ -149,7 +149,7 @@ This is the structure currently accepted by `config.py`. Sections may be omitted
 | `[logging].files` | Emit rotating operational log files | `true` |
 | `[logging].directory` | Optional **log** root, with `_run/` and `<PR-ID>/` children | By default, workflow state directory's `logs/` |
 
-Both `logging.stdout` and `logging.files` can be enabled at once; disabling both is rejected. The directory setting changes **logs only**, not the persistent workflow checkpoint or attempt journal. Avoid storing credentials in the TOML file; configure agent authentication in Codex and Pi themselves. Model IDs are passed exactly to the harnesses and preflight-checked; Codegrinder does not auto-substitute another model.
+Both `logging.stdout` and `logging.files` can be enabled at once; disabling both is rejected. Validated review and hosted-CI finding summaries are INFO-level events routed to these same destinations; the per-finding description is capped at 80 characters while the complete finding remains in the private state artifacts. The directory setting changes **logs only**, not the persistent workflow checkpoint or attempt journal. Avoid storing credentials in the TOML file; configure agent authentication in Codex and Pi themselves. Model IDs are passed exactly to the harnesses and preflight-checked; Codegrinder does not auto-substitute another model.
 
 ## Adapter-specific settings and accepted values
 
@@ -959,7 +959,7 @@ within the same root. Rerun `grind init` after upgrading to seed the new
 state-specific file; an existing higher-priority step-wide template may
 otherwise win according to the configured lookup rules. The authoritative
 replanning prompt always includes the complete, verified current feedback
-(review summary and plan_markdown, or structured check/recovery findings)
+(review summary, structured review_findings and plan_markdown, plus any structured check/recovery findings)
 and earlier feedback history, independently of supplemental template selection.
 
 ### Optional template headers and aggregation order

@@ -465,13 +465,19 @@ sandbox guarantees; use an isolated runner.
 ## Review rejection and mandatory replanning
 
 An actionable review rejection **never transitions directly to coding**.
-For `CHANGES_REQUIRED`, the reviewer returns a brief summary and a detailed
-`plan_markdown`; Codegrinder validates and pins it as `review-plan-N.md`.
-The orchestrator saves the summary and plan reference in `feedback-N.json`,
-allocates one bounded corrective cycle, then enters `REPLAN`. The same
-injected `PlanningStep` receives the previous frozen plan, the complete
-feedback history (including the reviewer's complete findings and proposed
-fixes in `plan_markdown`), the current code, the PR requirements and the
+For `CHANGES_REQUIRED`, the reviewer returns a brief summary, a nonempty
+structured `findings` array, and a detailed `plan_markdown`; Codegrinder
+validates the response and pins the plan as `review-plan-N.md`.
+Each finding has an ID, severity, file, line (or null), description, and
+required fix. PASS requires an empty findings array; STOP may include
+blocking findings and must summarize the blocker.
+The orchestrator saves the full reviewer findings in `feedback-N.json`
+as `review_findings`, separate from the existing `findings` array for CI
+observations, along with the summary and pinned plan reference. It allocates
+one bounded corrective cycle, then enters `REPLAN`. The same injected
+`PlanningStep` receives the previous frozen plan, the complete feedback
+history (including the structured findings and proposed fixes in
+`plan_markdown`), the current code, the PR requirements and the
 authoring guide. The state-specific supplemental template
 `plan/replan/general.prompt.txt` accompanies these inputs; the controller
 refuses to invoke replanning with missing or invalid required feedback.
@@ -481,6 +487,22 @@ conditions. Only a valid `READY` plan permits `CODE_FIXUP`, which calls the
 injected `CodingStep`. Every correction then goes through validation,
 publication and independent review again. The next PR stays blocked until
 the current PR has a GitHub-confirmed merge.
+
+The operational logs report the validated review's result at INFO level:
+`Found N issues to fix:` followed by one bullet per finding, or
+`The review found no issues.` for PASS. STOP is identified as blocked.
+Hosted CI summaries appear separately when failures are observed or all
+required checks pass. A CI bullet describes a failed job or required
+check; missing diagnostics, environment failures, and nonqualifying
+observations are distinguished from actionable errors. Pending or cancelled
+obsolete CI is not reported as passing. Descriptions are normalized to
+one line and capped at 80 characters (77 plus `...` when truncated).
+The full descriptions remain in private state artifacts. Summary logs
+respect the normal log level and configured destinations. Reviewers are
+instructed not to put secrets or raw output in log-facing descriptions;
+obvious credential forms are masked, but this is not a secret scanner.
+Historical pinned reviews without structured findings remain readable and
+are identified as legacy rather than assigned an invented issue count.
 
 Deterministic verification failures also route through `REPLAN`, so their
 diagnostics are incorporated into an explicit corrective plan rather than

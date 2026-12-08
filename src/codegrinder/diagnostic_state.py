@@ -210,10 +210,22 @@ def review_response_details(directory: Path | None, pid: str, entry: dict) -> li
             raise ValueError("review journal mismatch")
         raw, path, provenance = _review_response(directory, label, pid, aid, record)
         data = json.loads(raw)
-        if (not isinstance(data, dict) or set(data) != {"verdict", "summary", "plan_markdown"}
+        legacy_fields = {"verdict", "summary", "plan_markdown"}
+        if (not isinstance(data, dict) or set(data) not in (legacy_fields, legacy_fields | {"findings"})
                 or data.get("verdict") != verdict or not isinstance(data.get("summary"), str)
                 or not data["summary"].strip() or not isinstance(data.get("plan_markdown"), str)):
             raise ValueError("review response mismatch")
+        if "findings" in data:
+            # Reuse the live contract for the new response shape; legacy
+            # diagnostic-only evidence retains its existing compatibility.
+            from .engine import OutcomeBlocked, StopWorkflow, validate_review
+            try:
+                validate_review(data)
+            except OutcomeBlocked:
+                # STOP is a valid review response, not malformed evidence.
+                pass
+            except StopWorkflow as exc:
+                raise ValueError("review response mismatch") from exc
         baseline = record.get("baseline")
         if isinstance(baseline, dict) and isinstance(baseline.get("head"), str):
             lines.append(f"  Last reviewed HEAD: {safe_text(baseline['head'])}")

@@ -70,7 +70,7 @@ def _decision(orch: Any, pid: str, head: str, record: dict, *, terminal: bool) -
     validate_prompt_input(orch._input_dir(pid), attempt_id=obs["attempt_id"], pr_id=pid,
                           stage="REVIEW", raw=record.get("prompt_input"))
     data = json.loads(read_pinned(_decision_path(orch, pid, obs["attempt_id"]), obs.get("pin")))
-    verdict, _ = validate_review(data)
+    verdict, _ = validate_review(data, allow_legacy=True)
     if verdict != obs.get("verdict"):
         raise ValueError("REVIEW_OBSERVATION_VERDICT_MISMATCH")
     raw = record.get("step_result")
@@ -95,6 +95,7 @@ def commit_review(orch: Any, pid: str, record: dict) -> None:
     head = entry.get("published_head")
     data = _decision(orch, pid, head, record, terminal=False)
     verdict = data["verdict"]
+    orch.logs.review_summary(pid, data)
     orch._record_step_result(pid, stage="REVIEW", outcome="POSITIVE" if verdict == "PASS" else "NEGATIVE",
                              verdict=verdict)
     entry["review_observation"] = record["review_observation"]
@@ -401,10 +402,11 @@ def rejected_review(orch: Any, pr: dict, wt: Path, repo: str, head: str, decisio
     _cancel(orch, pid, wt, repo, head, snapshot)
     if _identity(orch, pid, wt) != (repo, head):
         raise ValueError("CI_HEAD_CHANGED")
+    orch.logs.ci_summary(pid, snapshot["findings"])
     orch._record_step_result(pid, stage="WAIT_CI", outcome="NEGATIVE", verdict="REVIEW_REJECTED")
     orch._start_replan(pid, source="codex_review", review_markdown=decision["plan_markdown"],
                        summary=decision["summary"], reviewed_head=head, findings=snapshot["findings"],
-                       ci_observation=_feedback_context(snapshot))
+                       ci_observation=_feedback_context(snapshot), review_findings=decision.get("findings"))
     return True
 
 
@@ -426,5 +428,6 @@ def validate_replan_transition(orch: Any, pid: str, record: dict) -> None:
             or feedback.get("summary") != decision["summary"]
             or feedback.get("plan_markdown") != decision["plan_markdown"] + "\n"
             or feedback.get("findings") != snapshot["findings"]
+            or feedback.get("review_findings") != decision.get("findings")
             or feedback.get("ci_observation") != _feedback_context(snapshot)):
         raise ValueError("CI_REJECTION_FEEDBACK_INVALID")
