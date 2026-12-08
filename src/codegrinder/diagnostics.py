@@ -35,7 +35,7 @@ from .prompt_templates import (
     inspect_prompt_selections, prompt_search_roots,
 )
 from .authoring_guides import AuthoringGuideError, GuideSelection, resolve_authoring_guide
-from .diagnostic_state import _error_code, _read_state, describe_state_inventory, safe_text
+from .diagnostic_state import (_error_code, _read_state, describe_state_inventory, review_response_details, safe_text)
 
 CATEGORY_DESCRIPTIONS = {
     "config": "Configuration, agents, models and operational settings.",
@@ -415,8 +415,8 @@ def _step_result(entry: dict) -> tuple[StepResult | None, bool]:
         return None, True
 
 
-def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
-    """Render allowlisted checkpoint metadata only; never arbitrary payloads."""
+def _entry_details(pid: str, entry: dict, config: GrindConfig, state_dir: Path | None = None) -> list[str]:
+    """Render allowlisted checkpoint metadata and the bounded last review summary."""
     lines: list[str] = []
     result, invalid = _step_result(entry)
     if invalid:
@@ -453,6 +453,7 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
         lines.append(f"  Independent review: {observation['verdict']} (saved; not reverified)")
         lines.append(f"  Reviewed head: {safe_text(observation.get('head'))}")
         lines.append(f"  Review decision attempt: {safe_text(observation.get('attempt_id'))}")
+    lines.extend(review_response_details(state_dir, pid, entry))
     blocker_results = entry.get("blocker_results")
     if isinstance(blocker_results, list) and blocker_results:
         last = blocker_results[-1]
@@ -585,6 +586,7 @@ def _input_consistency(snapshot: DiagnosticSnapshot) -> tuple[list[str], bool]:
     config_status = configuration_input_status(
         state, snapshot.config.sha256, snapshot.config.definition_sha256,
         snapshot.config.legacy_prefix_sha256s,
+        current_data=snapshot.config.definition_data, current_limits=snapshot.config.attempt_limits,
     )
     lines: list[str] = []
     if config_status in {"DEFINITION_CHANGED", "INVALID", "LEGACY_CHANGED"}:
@@ -593,6 +595,8 @@ def _input_consistency(snapshot: DiagnosticSnapshot) -> tuple[list[str], bool]:
             lines.append("  Configuration fingerprint: legacy checkpoint needs original TOML before migration")
         elif config_status == "INVALID":
             lines.append("  Configuration fingerprint: INVALID")
+    elif config_status == "BUDGET_INCREASE":
+        lines.append("  Configuration fingerprint: compatible max_attempts increase (reconcile on run)")
     elif config_status == "COMPATIBLE_UPDATE":
         lines.append("  Configuration fingerprint: definition MATCH; merge policy/format changed (reconcile on run)")
     elif config_status == "LEGACY_MATCH":
@@ -693,7 +697,8 @@ def _recovery_summary(snapshot: DiagnosticSnapshot, *, full: bool) -> list[str]:
         hint = manual("INPUTS_CHANGED", "Restore the pinned inputs or reconcile their changes before executing.")
     else:
         roadmap = snapshot.roadmap_input.config if full else None
-        hint = workflow_hint(state, roadmap["prs"] if roadmap is not None else None)
+        hint = workflow_hint(state, roadmap["prs"] if roadmap is not None else None,
+                             attempt_limits=snapshot.config.attempt_limits)
     lines = hint.lines(snapshot.recovery_options)
     if not full:
         lines.append("  Saved-state indication only; use plain grind explain to compare current inputs.")
@@ -718,7 +723,7 @@ def _overview(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
         lines.extend(_saved_override(snapshot))
         pid = snapshot.checkpoint[0]
         if pid in snapshot.entries:
-            lines.extend(_entry_details(pid, snapshot.entries[pid], snapshot.config))
+            lines.extend(_entry_details(pid, snapshot.entries[pid], snapshot.config, snapshot.state_dir))
     lines.extend(_roadmap_summary(snapshot, details=False, overview=True))
     return lines
 
@@ -768,7 +773,7 @@ def _state_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]
             for pid in sorted(snapshot.entries)[:MAX_PR_ROWS]:
                 entry = snapshot.entries[pid]
                 lines.append(f"    {safe_text(pid)}: stage={safe_text(entry.get('stage'))}")
-                lines.extend("    " + line for line in _entry_details(pid, entry, snapshot.config))
+                lines.extend("    " + line for line in _entry_details(pid, entry, snapshot.config, snapshot.state_dir))
             if len(snapshot.entries) > MAX_PR_ROWS:
                 lines.append(f"    TRUNCATED (first {MAX_PR_ROWS} saved PR rows)")
     lines.extend(describe_state_inventory(snapshot.state_dir, details=details))

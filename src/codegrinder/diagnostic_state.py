@@ -1,7 +1,9 @@
 """Bounded, no-follow inspection of local workflow state and journals.
 
 Diagnostic reads are not a replacement for locked recovery/verification.
-Never open prompt, report, log, worktree, or other artifact payloads here.
+Never open prompt, coding report, log or worktree payloads here.
+Detailed review diagnostics alone read a bounded, attempt-associated structured
+response to display its verdict and summary; never display its corrective plan.
 """
 from __future__ import annotations
 
@@ -9,11 +11,12 @@ import json
 import os
 import re
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Iterator
 
 from .pr_identifiers import validate_pr_identifier
+from .prompt_artifacts import MAX_INPUT_BYTES, fingerprint, valid_fingerprint
 
 MAX_STATE_BYTES = 16 * 1024 * 1024
 MAX_JOURNAL_BYTES = 1024 * 1024
@@ -63,7 +66,7 @@ def _open_root(directory: Path) -> Iterator[int]:
         os.close(fd)
 
 
-def _read_json(fd: int, name: str, limit: int) -> object:
+def _read_bytes(fd: int, name: str, limit: int) -> bytes:
     child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     with os.fdopen(child, "rb") as reader:
         info = os.fstat(reader.fileno())
@@ -76,7 +79,151 @@ def _read_json(fd: int, name: str, limit: int) -> object:
             raise ValueError("file exceeds size limit")
         if not data:
             raise ValueError("empty file")
-    return json.loads(data.decode("utf-8"))
+    return data
+
+
+def _read_json(fd: int, name: str, limit: int) -> object:
+    return json.loads(_read_bytes(fd, name, limit).decode("utf-8"))
+
+
+def _read_relative(directory: Path, parts: tuple[str, ...], limit: int) -> bytes:
+    """Read a derived path without following any child symlink or special file."""
+    if not parts or any(part in ("", ".", "..") or "/" in part or "\0" in part for part in parts):
+        raise ValueError("unsafe diagnostic path")
+    with ExitStack() as stack:
+        fd = stack.enter_context(_open_root(directory))
+        for part in parts[:-1]:
+            fd = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            stack.callback(os.close, fd)
+        return _read_bytes(fd, parts[-1], limit)
+
+
+def _artifact_label(pid: str, entry: dict) -> str:
+    validate_pr_identifier(pid)
+    if not any(key in entry for key in ("branch", "worktree_name", "artifacts_name")):
+        return pid
+    label = entry.get("artifacts_name")
+    if (not isinstance(label, str) or not re.fullmatch(re.escape(pid) + r"-force-[0-9]{8}", label)
+            or entry.get("worktree_name") != label or entry.get("branch") != "prflow/" + label):
+        raise ValueError("invalid artifact label")
+    return label
+
+
+def _latest_review(entry: dict) -> dict | None:
+    rows = entry.get("step_results")
+    if not isinstance(rows, list) or not rows:
+        rows = [entry.get("last_step_result")]
+    for row in reversed(rows):
+        if (isinstance(row, dict) and row.get("stage") == "REVIEW"
+                and row.get("step") == "review" and row.get("execution_status") == "SUCCEEDED"
+                and (row.get("functional_outcome"), row.get("verdict")) in (
+                    ("POSITIVE", "PASS"), ("NEGATIVE", "CHANGES_REQUIRED"), ("BLOCKED", "STOP"))):
+            return row
+    return None
+
+
+def _legacy_review_phase(directory: Path, label: str, pid: str, aid: str, record: dict) -> str:
+    """Derive the phase from the old journal's pinned prompt manifest, not mtime."""
+    prompt = record.get("prompt_input")
+    if not isinstance(prompt, dict):
+        raise ValueError("legacy prompt manifest missing")
+    parts = ("inputs", label, aid + ".manifest.json")
+    pin = {"sha256": prompt.get("manifest_sha256"), "size_bytes": prompt.get("manifest_size_bytes")}
+    if not valid_fingerprint(pin):
+        raise ValueError("legacy prompt manifest pin invalid")
+    raw = _read_relative(directory, parts, MAX_INPUT_BYTES)
+    if fingerprint(raw) != pin:
+        raise ValueError("legacy prompt manifest digest mismatch")
+    manifest = json.loads(raw)
+    if (not isinstance(manifest, dict) or manifest.get("pr_id") != pid or manifest.get("attempt_id") != aid
+            or manifest.get("stage") != "REVIEW"):
+        raise ValueError("legacy prompt manifest identity invalid")
+    phase = manifest.get("phase")
+    if not isinstance(phase, str) or not re.fullmatch(r"review-[0-9]+", phase):
+        raise ValueError("legacy review phase invalid")
+    return phase
+
+
+def _review_response(directory: Path, label: str, pid: str, aid: str, record: dict) -> tuple[bytes, Path, str]:
+    base = ("artifacts", label)
+    response = record.get("structured_response")
+    observation = record.get("review_observation")
+    if response is not None:
+        if (not isinstance(response, dict) or not isinstance(response.get("phase"), str)
+                or not re.fullmatch(r"review-[0-9]+", response["phase"])
+                or not valid_fingerprint(response.get("pin"))):
+            raise ValueError("invalid structured response reference")
+        parts = (*base, "review-attempts", aid, "response.json")
+        raw = _read_relative(directory, parts, MAX_INPUT_BYTES)
+        if fingerprint(raw) != response["pin"]:
+            raise ValueError("structured response digest mismatch")
+        return raw, directory.absolute().joinpath(*parts), "attempt-pinned"
+    if observation is not None:
+        if (not isinstance(observation, dict) or observation.get("attempt_id") != aid
+                or not valid_fingerprint(observation.get("pin"))):
+            raise ValueError("invalid review decision reference")
+        decision_parts = (*base, "review-decisions", aid + ".json")
+        raw = _read_relative(directory, decision_parts, MAX_INPUT_BYTES)
+        if fingerprint(raw) != observation["pin"]:
+            raise ValueError("review decision digest mismatch")
+        return raw, directory.absolute().joinpath(*decision_parts), "attempt-pinned decision"
+    phase = _legacy_review_phase(directory, label, pid, aid, record)
+    attempt_parts = (*base, "review-attempts", aid, phase + ".json")
+    try:
+        raw = _read_relative(directory, attempt_parts, MAX_INPUT_BYTES)
+    except FileNotFoundError:
+        # Older versions wrote directly to the PR artifact directory. That
+        # phase file may have been replaced by another attempt: label it.
+        legacy_parts = (*base, phase + ".json")
+        raw = _read_relative(directory, legacy_parts, MAX_INPUT_BYTES)
+        return raw, directory.absolute().joinpath(*legacy_parts), "legacy phase file; unpinned, may have been replaced"
+    return raw, directory.absolute().joinpath(*attempt_parts), "legacy attempt file; unpinned"
+
+
+def review_response_details(directory: Path | None, pid: str, entry: dict) -> list[str]:
+    """Display the last recorded reviewer verdict and safely located response.
+
+    A later CI/plan/coding attempt must not hide the last review. Missing or
+    inconsistent evidence is reported, not replaced by an older verdict/file.
+    """
+    lines: list[str] = []
+    if directory is not None:
+        try:
+            root = directory.absolute() / "artifacts" / _artifact_label(pid, entry)
+            lines.extend([f"  Artifact directory: {safe_text(root, limit=4096)}",
+                          f"  Planning attempts directory: {safe_text(root / 'plan-attempts', limit=4096)}",
+                          f"  Review attempts directory: {safe_text(root / 'review-attempts', limit=4096)}"])
+        except ValueError:
+            lines.append("  Artifact directory: INVALID (unsafe saved label)")
+    row = _latest_review(entry)
+    if row is None:
+        return [*lines, "  Last review: N/A (no recorded reviewer verdict)"]
+    aid, verdict = row.get("attempt_id"), row["verdict"]
+    lines.extend([f"  Last review verdict: {verdict}", f"  Last review attempt: {safe_text(aid)}"])
+    try:
+        label = _artifact_label(pid, entry)
+        if directory is None or not isinstance(aid, str) or not re.fullmatch(re.escape(pid) + r"-[0-9]{8,}", aid):
+            raise ValueError("invalid or unavailable attempt identity")
+        record = json.loads(_read_relative(directory, ("attempts", pid, aid + ".json"), MAX_JOURNAL_BYTES))
+        if (not isinstance(record, dict) or record.get("pr_id") != pid or record.get("id") != aid
+                or record.get("stage") != "REVIEW" or record.get("step_result") != row):
+            raise ValueError("review journal mismatch")
+        raw, path, provenance = _review_response(directory, label, pid, aid, record)
+        data = json.loads(raw)
+        if (not isinstance(data, dict) or set(data) != {"verdict", "summary", "plan_markdown"}
+                or data.get("verdict") != verdict or not isinstance(data.get("summary"), str)
+                or not data["summary"].strip() or not isinstance(data.get("plan_markdown"), str)):
+            raise ValueError("review response mismatch")
+        baseline = record.get("baseline")
+        if isinstance(baseline, dict) and isinstance(baseline.get("head"), str):
+            lines.append(f"  Last reviewed HEAD: {safe_text(baseline['head'])}")
+        lines.extend([f"  Last review summary: {safe_text(data['summary'], limit=4096)}",
+                      f"  Last review response: {safe_text(path, limit=4096)}",
+                      f"  Last review response evidence: {provenance} (local diagnostic only)"])
+    except (OSError, ValueError, TypeError, RecursionError):
+        lines.extend(["  Last review summary: unavailable (missing, invalid or unsafe response evidence)",
+                      "  Last review response: unavailable; inspect the private PR artifact directory"])
+    return lines
 
 
 def _read_state(directory: Path | None) -> tuple[dict | None, str]:

@@ -11,8 +11,9 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from codegrinder import cli, engine, hosted_ci, parallel_review
-from codegrinder.interfaces import PreflightResult
+from codegrinder import budget_recovery, cli, engine, hosted_ci, parallel_review, recovery_guidance
+from codegrinder.config_identity import definition_sha256
+from codegrinder.interfaces import PreflightResult, WorkflowContext
 from codegrinder.prompt_artifacts import persist_prompt
 from codegrinder.selection_override import selection_conflicts
 
@@ -512,6 +513,151 @@ class TestHostedCI(unittest.TestCase):
         self.assertEqual([], self.cancel_calls)
         self.assertEqual(0, self.check_calls)
         self.planner.execute.assert_not_called()
+        from codegrinder.diagnostic_state import review_response_details
+        details = "\n".join(review_response_details(self.state, PID, self.entry))
+        self.assertIn("Last review verdict: STOP", details)
+        self.assertIn("Last review summary: genuine unresolved blocker", details)
+        task = self.reviewer.execute.call_args.args[0]
+        self.assertIn(str(task.artifacts / "response.json"), details)
+
+    def exhaust_step(self, step, stage):
+        # Seed individually journaled historical admissions; no model call is
+        # required to test recovery of the next budget-denied operation.
+        for _ in range(self.worker.attempt_limits[step]):
+            self.entry["stage"] = stage
+            self.worker._begin_attempt(PID, stage)
+            self.worker._admit_agent_attempt(PID, step)
+            self.worker._record_step_result(PID, stage=stage, outcome="POSITIVE", verdict="READY" if step == "plan" else "PASS")
+            self.worker._finish_attempt(PID, "SUCCEEDED")
+
+    def reload_after_budget_increase(self, step):
+        # Simulate a previous release's existing exact TOML definition pin,
+        # then pass only the changed max_attempts to the new constructor.
+        old = {"steps": {key: {"max_attempts": value} for key, value in self.worker.attempt_limits.items()}}
+        old_definition = definition_sha256(old)
+        self.worker.state.update(configuration_sha256=old_definition,
+                                 configuration_definition_sha256=old_definition)
+        self.worker.save()
+        limits = {**self.worker.attempt_limits, step: self.worker.attempt_limits[step] + 1}
+        new = {"steps": {key: {"max_attempts": value} for key, value in limits.items()}}
+        digest = definition_sha256(new)
+        again = engine.DefaultOrchestrator(
+            WorkflowContext(self.repo, self.roadmap, self.state, self.guide,
+                            configuration_sha256=digest, configuration_definition_sha256=digest,
+                            configuration_definition_data=new, attempt_limits=limits),
+            planner=self.planner, coder=self.coder, reviewer=self.reviewer,
+        )
+        self.addCleanup(again.logs.close)
+        self.enterContext(patch.object(again, "_review_coding_report", return_value="pinned coding report"))
+        self.assertEqual(limits, again.state["attempt_limits"])
+        self.assertEqual(self.worker.attempt_limits, again.state["attempt_limit_history"][-1]["from"])
+        return again
+
+    def test_exhausted_replan_retains_both_review_and_ci_and_resumes_without_repeating(self):
+        self.exhaust_step("plan", "PLAN")
+        self.start_review("CHANGES_REQUIRED")
+        self.prepare_partial_failure()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("BLOCKED", self.entry["stage"])
+        self.assertEqual(0, self.entry["fixups"])
+        self.assertEqual({"plan": 3, "code": 0, "review": 1}, self.entry["step_attempt_counts"])
+        self.assertIn("steps.plan.max_attempts = 4 (or higher)", err.getvalue())
+        self.assertIn("Recommended command: grind run --pr PR-001", err.getvalue())
+        record = self.entry["execution"]
+        self.assertEqual("REVIEW_REJECTED", record["step_result"]["verdict"])
+        self.assertEqual("feedback-1.json", record["pending_replan"]["name"])
+        old = self.worker._attempt_path(PID, record["id"])
+        old_bytes = old.read_bytes()
+        checks_before = self.check_calls
+        again = self.reload_after_budget_increase("plan")
+        with patch.object(budget_recovery, "worktree_snapshot", return_value=BASELINE):
+            self.assertTrue(budget_recovery.admit(again, PID))
+        self.assertEqual("REPLAN", again.entry(PID)["stage"])
+        self.assertEqual(1, again.entry(PID)["fixups"])
+        self.assertEqual(1, self.reviewer.execute.call_count)
+        self.assertEqual([42], self.cancel_calls)
+        self.assertEqual(checks_before, self.check_calls)
+        feedback = again._load_feedback(PID, 1, role="current_feedback")
+        self.assertEqual(PLAN + "\n", feedback["plan_markdown"])
+        self.assertIn("unresolved import", str(feedback["findings"]))
+        self.assertEqual(old_bytes, old.read_bytes())
+        self.assertTrue(again.advance(again.config["prs"][0]))
+        self.assertEqual("CODE_FIXUP", again.entry(PID)["stage"])
+        self.assertEqual(4, again.entry(PID)["step_attempt_counts"]["plan"])
+        self.assertIn("unresolved import", self.planner.execute.call_args.args[0].prompt)
+        self.assertEqual(old_bytes, old.read_bytes())
+
+    def test_legacy_review_budget_stop_recovers_pinned_plan_without_new_review(self):
+        self.exhaust_step("plan", "PLAN")
+        self.entry["stage"] = "REVIEW"
+        rec = self.worker._begin_attempt(PID, "REVIEW")
+        item = persist_prompt(self.worker._input_dir(PID), attempt_id=rec["id"], pr_id=PID,
+                              stage="REVIEW", phase="review-0", adapter=self.reviewer.identity(),
+                              prompt="Legacy independent review", sources=[], baseline=BASELINE)
+        self.worker._update_attempt(PID, baseline=BASELINE, worktree=str(self.wt),
+                                    prompt_provenance_version=1, prompt_input=asdict(item))
+        self.worker._admit_agent_attempt(PID, "review")
+        self.worker._update_attempt(PID, launch_state="LAUNCHED",
+                                    process={"pid": 123, "boot_id": "test", "start_ticks": "1"})
+        self.worker._persist_handoff(PID, "review-plan-1.md", (PLAN + "\n").encode())
+        self.worker._record_step_result(PID, stage="REVIEW", outcome="NEGATIVE", verdict="CHANGES_REQUIRED")
+        self.worker._finish_attempt(PID, "SUCCEEDED")
+        self.worker.stop(PID, "MAX_ATTEMPTS_REACHED: PR=PR-001 step=plan used=3 limit=3", blocked=True)
+        old = self.worker._attempt_path(PID, rec["id"])
+        before = old.read_bytes()
+        again = self.reload_after_budget_increase("plan")
+        path = again.artifact(PID) / "review-plan-1.md"
+        plan_bytes = path.read_bytes()
+        with (patch.object(budget_recovery, "worktree_snapshot", return_value=BASELINE),
+              patch.object(budget_recovery, "process_status", return_value="EXITED")):
+            path.write_text("tampered")
+            with self.assertRaisesRegex(ValueError, "PROMPT_ARTIFACT_DIGEST_MISMATCH"):
+                budget_recovery.admit(again, PID)
+            self.assertEqual("BLOCKED", again.entry(PID)["stage"])
+            path.write_bytes(plan_bytes)
+            self.assertTrue(budget_recovery.admit(again, PID))
+        self.assertEqual("REPLAN", again.entry(PID)["stage"])
+        self.assertEqual(PLAN + "\n", again._load_feedback(PID, 1, role="current_feedback")["plan_markdown"])
+        self.reviewer.execute.assert_not_called()
+        self.assertEqual(before, old.read_bytes())
+
+    def test_never_launched_review_retry_rechecks_saved_worktree_after_restart(self):
+        self.exhaust_step("review", "REVIEW")
+        self.entry["stage"] = "REVIEW"
+        self.worker.save()
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("BLOCKED", self.entry["stage"])
+        self.reviewer.execute.assert_not_called()
+        self.assertEqual("MAX_ATTEMPTS_REACHED", self.entry["last_step_result"]["verdict"])
+        again = self.reload_after_budget_increase("review")
+        with patch.object(budget_recovery, "worktree_snapshot", return_value=BASELINE):
+            self.assertTrue(budget_recovery.admit(again, PID))
+        self.assertEqual("REVIEW", again.entry(PID)["stage"])
+        self.assertEqual(3, again.entry(PID)["step_attempt_counts"]["review"])
+        with patch.object(budget_recovery, "worktree_snapshot", return_value={**BASELINE, "dirty": True}):
+            with self.assertRaisesRegex(ValueError, "BUDGET_RECOVERY_WORKTREE_CHANGED"):
+                again.advance(again.config["prs"][0])
+        self.reviewer.execute.assert_not_called()
+        with patch.object(budget_recovery, "worktree_snapshot", return_value=BASELINE):
+            self.assertTrue(again.advance(again.config["prs"][0]))
+        self.assertEqual(4, again.entry(PID)["step_attempt_counts"]["review"])
+        self.assertEqual(1, self.reviewer.execute.call_count)
+
+    def test_exhausted_correction_hint_names_all_needed_limits_and_full_command(self):
+        self.exhaust_step("plan", "PLAN")
+        self.exhaust_step("review", "REVIEW")
+        # A completed old reviewer with a negative verdict is enough for the
+        # advisory hint; live recovery still requires the full journal proof.
+        rec = self.entry["execution"]
+        rec["step_result"].update(functional_outcome="NEGATIVE", verdict="CHANGES_REQUIRED")
+        self.worker.stop(PID, "MAX_ATTEMPTS_REACHED: PR=PR-001 step=plan used=3 limit=3", blocked=True)
+        hint = recovery_guidance.entry_hint(PID, self.entry, attempt_limits=self.worker.attempt_limits)
+        self.assertEqual("budget", hint.action)
+        self.assertIn("steps.plan.max_attempts = 4", hint.message)
+        self.assertIn("steps.review.max_attempts = 4", hint.message)
+        self.assertEqual("grind run --pr PR-001 --conf 'custom config.toml' --merge-mode auto",
+                         hint.command(("--conf", "custom config.toml", "--merge-mode", "auto")))
 
     def test_not_yet_reported_checks_are_pending(self):
         with patch.object(engine, "run", return_value=subprocess.CompletedProcess(

@@ -54,6 +54,8 @@ def selected_pr(config: dict, state: dict, pr_id: str, *, check_dependencies: bo
 
 def selection_conflicts(config: dict, state: dict, selected_id: str) -> list[dict]:
     """Find evidence requiring recovery or explicit supersession before selection."""
+    from .budget_recovery import unlaunched_admitted
+
     conflicts: list[dict] = []
     known = {pr["id"] for pr in config["prs"]}
     for pid, ent in state["prs"].items():
@@ -74,6 +76,7 @@ def selection_conflicts(config: dict, state: dict, selected_id: str) -> list[dic
             isinstance(record, dict) and status in {"SUCCEEDED", "RECOVERED"}
             and record.get("stage") == stage
             and stage not in {"WAIT_CI", "WAIT_MERGE", "STOPPED"}
+            and not (pid == selected_id and unlaunched_admitted(ent, record))
         )
         legacy_unjournaled = status is None and stage not in {"PLAN", "DONE", "STOPPED"}
         unresolved = (

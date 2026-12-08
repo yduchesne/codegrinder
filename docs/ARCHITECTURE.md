@@ -150,11 +150,11 @@ recovery requires a new slot.
 Before allocating another Correction Cycle, `_start_replan()` checks
 whether the three required planning/coding/review steps have remaining budget. If any is
 exhausted, the state machine does **not** authorize a partial new round:
-it raises `MAX_ATTEMPTS_REACHED`, then persists the reason, counts and
-limits and transitions the PR to the terminal **`BLOCKED`** stage.
+it pins the complete pending corrective feedback, raises `MAX_ATTEMPTS_REACHED`, then persists the reason, counts and
+limits and transitions the PR to **`BLOCKED`**.
 The CLI still exits nonzero (2). Unlike the existing `STOPPED` stage,
 `BLOCKED` specifically indicates a bounded agent attempt budget has
-been reached. Neither stage is treated as `DONE`.
+been reached. Neither stage is treated as `DONE`. A verified monotonic budget increase can restore an eligible blocked checkpoint; historical admissions and verdicts are never rewritten.
 
 The existing per-PR `fixups` counter is retained to number Correction
 Cycles and their feedback and plan artifacts, but no longer sets the
@@ -960,3 +960,8 @@ pins, scope checks, review and merge gates remain binding.
 The external GitHub Actions run is asynchronous; Codegrinder does not need agent threads. Publication transitions directly to REVIEW. A validated PASS or CHANGES_REQUIRED is written once to `review-decisions/<attempt-id>.json`, pinned in the review attempt and checkpoint, and reconciled at WAIT_CI. The accepted HEAD is assigned only after the pinned review PASS and live required CI pass on the same published HEAD. Earlier sequential WAIT_CI and stopped-review recovery checkpoints remain admissible through the legacy safe path, which still requires review before merge.
 
 `parallel_review.py` handles rejection. It reads required check observations and discovers pull_request workflow runs with the exact HEAD and branch, requires explicit exclusive PR/repository/base association before cancellation, collects bounded failed-job logs (including completed jobs in active runs), and preserves unavailable diagnostic markers. It rechecks identity and collects newly observable child failures immediately before attempting cancellation. The journal contains cancellation intent and outcome; an interrupted intent is marked unknown and not blindly repeated. Unverified identity, incomplete diagnostics or failed cancellation do not authorize skipping review findings or weakening checks. The consolidated `feedback-N.json` retains the pinned complete reviewer plan reference, structured CI findings, and check/run/cancellation observation; planner prompts require both to be addressed. Cancellation does not wait for the run to finish and may miss future errors. Existing limits apply: only validated corrective plans and fresh verification, publication, review and CI can qualify a corrected HEAD.
+
+
+### Budget-exhaustion continuation
+
+The configuration identity comparison proves a limit-only increase by reconstructing the bounded set of possible prior explicit/default/inherited `max_attempts` values and matching the exact saved execution-definition digest; it does not exclude arbitrary settings from that digest. The new effective limits are monotone, the previous routing/agent definition stays pinned, and an append-only `attempt_limit_history` preserves historical limit validation. `budget_recovery.py` checks the exhausted stop reason and counts, matching terminal attempt journal and verdict, admission history, exited worker or unlaunched operation, unchanged worktree, allowed paths, pinned plan/feedback and exact PR publication identity. A valid new pending correction handoff is allocated once after sufficient capacity exists. A legacy rejected review may reconstruct the handoff from its immutable pinned plan; a legacy CI failure may recover exact saved job observations. A legacy local VERIFY rejection can retry the deterministic checks on the unchanged snapshot. The state transition is audited separately from the old attempt; a recovered unlaunched step revalidates its admission after interruption. `grind run --pr ID` is ordinary explicit selection, not force selection or a budget reset. Unsupported or ambiguous stops do not receive automatic admission.

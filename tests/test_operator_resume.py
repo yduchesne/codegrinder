@@ -189,7 +189,8 @@ class TestResumeAdmission(unittest.TestCase):
         task = self.planner.execute.call_args.args[0]
         self.assertIn(PROMPT.decode(), task.prompt)
         self.assertIn("missing operator instructions", task.prompt)
-        self.assertIn("resumed-planning", str(task.artifacts))
+        self.assertIn("plan-attempts", str(task.artifacts))
+        self.assertTrue((task.artifacts / "response.json").is_file())
         manifest = json.loads(Path(task.prompt_input.manifest_path).read_text())
         self.assertTrue(any(item["role"] == "operator_resume_prompt" for item in manifest["sources"]))
         self.assertIn(PROMPT.decode(), Path(task.prompt_input.path).read_text())

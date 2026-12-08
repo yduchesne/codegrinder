@@ -419,6 +419,16 @@ class TestSimulatedRoadmap(unittest.TestCase):
             journal = json.loads(self.controller._attempt_path(task.pr_id, task.attempt_id).read_text())
             self.assertEqual(item.sha256, journal["prompt_input"]["sha256"])
             self.assertEqual(1, journal["prompt_provenance_version"])
+            if task.phase == "plan" or task.phase.startswith(("replan-", "review-")):
+                response = journal["structured_response"]
+                step = "review" if task.phase.startswith("review-") else "plan"
+                self.assertEqual(task.artifacts.parent.name, step + "-attempts")
+                self.assertEqual(task.attempt_id, task.artifacts.name)
+                self.assertEqual(task.phase, response["phase"])
+                raw = (task.artifacts / "response.json").read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), response["pin"]["sha256"])
+                self.assertEqual(len(raw), response["pin"]["size_bytes"])
+                self.assertEqual(0o600, (task.artifacts / "response.json").stat().st_mode & 0o777)
             for source in manifest["sources"]:
                 if source["role"] not in {"check_stdout", "check_stderr"}:
                     self.assertEqual(hashlib.sha256(Path(source["path"]).read_bytes()).hexdigest(),

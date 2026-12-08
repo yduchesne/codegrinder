@@ -783,7 +783,7 @@ class RecoveryCoordinator:
             except (OSError, ValueError, TypeError):
                 self.block(pid, "RECOVERY_AUDIT_UNREADABLE")
             if record["stage"] in ("REVIEW", "WAIT_CI") and any(
-                    record.get(key) != audited.get(key) for key in ("review_observation", "rejected_ci", "hosted_ci", "hosted_ci_findings")):
+                    record.get(key) != audited.get(key) for key in ("review_observation", "rejected_ci", "hosted_ci", "hosted_ci_findings", "structured_response", "pending_replan")):
                 self.block(pid, "RECOVERY_PARALLEL_EVIDENCE_MISMATCH")
             if record["stage"] == "PUBLISH" and (
                     record.get("baseline") != audited.get("baseline")

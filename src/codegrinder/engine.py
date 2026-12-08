@@ -24,7 +24,7 @@ from typing import Callable
 
 from .roadmap import parse_roadmap, roadmap_definition_sha256, roadmap_input_status, legacy_roadmap_definitions
 from .merge_policy import resolve_merge_policy
-from .config_identity import configuration_input_status
+from .config_identity import configuration_input_status, historical_limits
 from .pr_identifiers import pr_identifier_key
 from .authoring_guides import resolve_authoring_guide
 from .run_logging import WorkflowEventLogger, safe_error_code
@@ -53,7 +53,7 @@ from .selection_override import (
 from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
 from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, validate_resume
-from . import blocker_handler, hosted_ci, parallel_review, recovery_guidance
+from . import blocker_handler, budget_recovery, hosted_ci, parallel_review, recovery_guidance
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
 from .prompt_artifacts import (
@@ -390,6 +390,7 @@ class DefaultOrchestrator:
             config_status = configuration_input_status(
                 self.state, self.configuration_sha256, context.configuration_definition_sha256,
                 context.configuration_legacy_prefix_sha256s,
+                current_data=context.configuration_definition_data, current_limits=self.attempt_limits,
             )
             if config_status == "LEGACY_CHANGED":
                 raise StopWorkflow(
@@ -401,13 +402,25 @@ class DefaultOrchestrator:
             blocker_handler.migrate_inherited_configuration(self)
             if self.state.get("agents") != self.agents:
                 raise StopWorkflow("AGENT_CONFIG_CHANGED: reconcile agent settings before resuming")
-            if self.state.get("attempt_limits") != self.attempt_limits:
+            old_limits = self.state.get("attempt_limits")
+            if config_status == "BUDGET_INCREASE":
+                if not isinstance(old_limits, dict):
+                    raise StopWorkflow("ATTEMPT_LIMIT_HISTORY_INVALID")
+                historical_limits(self.state, old_limits)
+                if self.state.get("attempt_routes") != self.attempt_routes:
+                    raise StopWorkflow("ATTEMPT_ROUTING_CHANGED: budget increases cannot change the routing schedule")
+                self.state.setdefault("attempt_limit_history", []).append({
+                    "at": utcnow(), "from": dict(old_limits), "to": dict(self.attempt_limits),
+                })
+                self.state["attempt_limits"] = dict(self.attempt_limits)
+            elif old_limits != self.attempt_limits:
                 raise StopWorkflow(
-                    "ATTEMPT_LIMITS_CHANGED: recorded budgets differ; "
-                    "do not reset counts or change limits during a PR Cycle"
+                    "ATTEMPT_LIMITS_CHANGED: only proven increases to TOML max_attempts are supported; "
+                    "never reset counts or reduce an existing limit"
                 )
             if self.routing_active and self.state.get("attempt_routes") != self.attempt_routes:
                 raise StopWorkflow("ATTEMPT_ROUTING_CHANGED: reconcile old routing schedule")
+            historical_limits(self.state, self.attempt_limits)
             if set(self.state["prs"]) - {pr["id"] for pr in self.config["prs"]}:
                 raise StopWorkflow("WORKFLOW_STATE_INVALID: unknown saved PR identifiers")
             if input_status == "COMPATIBLE_UPDATE":
@@ -417,7 +430,7 @@ class DefaultOrchestrator:
                 history.append({"at": utcnow(), "from_sha256": self.state["roadmap_sha256"],
                                 "to_sha256": self.hash})
                 self.state["roadmap_sha256"] = self.hash
-            if config_status == "COMPATIBLE_UPDATE":
+            if config_status in ("COMPATIBLE_UPDATE", "BUDGET_INCREASE"):
                 history = self.state.setdefault("configuration_input_history", [])
                 if not isinstance(history, list):
                     raise StopWorkflow("WORKFLOW_STATE_INVALID: configuration_input_history")
@@ -715,7 +728,8 @@ class DefaultOrchestrator:
 
     def _print_recovery(self, pid: str | None = None, *, error: Exception | None = None,
                         requested: str = "run") -> None:
-        hint = recovery_guidance.workflow_hint(self.state, self.config["prs"], requested_pr=pid)
+        hint = recovery_guidance.workflow_hint(self.state, self.config["prs"], requested_pr=pid,
+                                               attempt_limits=self.attempt_limits)
         if error is not None:
             hint = recovery_guidance.rejected_command(hint, safe_error_code(error), requested)
         print("\n".join(hint.lines(self.context.recovery_cli_options)), file=sys.stderr, flush=True)
@@ -947,27 +961,41 @@ class DefaultOrchestrator:
         on_process_started = None
         if isinstance(attempt, dict) and attempt.get("status") == "RUNNING":
             attempt_id = attempt["id"]
-            self._update_attempt(pid, launch_state="LAUNCHING")
             def on_started(child_pid: int) -> None:
                 self._coding_started(pid, child_pid)
             on_process_started = on_started
         try:
             artifacts = self.artifact(pid)
-            # Resumed planning can invoke the same phase again. Preserve the
-            # old raw response/stdout/stderr instead of overwriting by phase.
+            # All journaled planning and review attempts have private
+            # directories, even on initial invocation. Preserve legacy files.
             if step == "blocker" and attempt_id:
                 artifacts = artifacts / "blockers" / attempt_id
-            elif step == "review" and attempt_id:
-                artifacts = artifacts / "review-attempts" / attempt_id
-            elif step == "plan" and (self.entry(pid).get("resume_prompts") or
-                                     self.entry(pid).get("blocker_results")) and attempt_id:
-                artifacts = artifacts / "resumed-planning" / attempt_id
+            elif step in ("plan", "review") and attempt_id:
+                artifacts = artifacts / (step + "-attempts") / attempt_id
+                if artifacts.resolve() != artifacts:
+                    raise StopWorkflow("STRUCTURED_RESPONSE_PATH_INVALID")
+                artifacts.mkdir(mode=0o700, parents=True, exist_ok=False)
+                if artifacts.stat().st_mode & 0o077:
+                    raise StopWorkflow("STRUCTURED_RESPONSE_DIRECTORY_UNSAFE")
+            if attempt_id:
+                self._update_attempt(pid, launch_state="LAUNCHING")
             result = adapter.execute(StructuredTask(
                 worktree=wt, pr_id=pid, phase=kind, prompt=prompt, schema=schema,
                 artifacts=artifacts, timeout_seconds=self.config["command_timeout_seconds"],
                 attempt_id=attempt_id, on_process_started=on_process_started,
                 prompt_input=item, **self._health_options(pid, adapter),
             ))
+            if step in ("plan", "review") and attempt_id:
+                # Preserve the returned structured dictionary independently of
+                # the adapter's raw CLI output. Functional validation follows.
+                if not isinstance(result, dict):
+                    raise StopWorkflow("STRUCTURED_RESPONSE_INVALID")
+                response = artifacts / "response.json"
+                if response.resolve() != response:
+                    raise StopWorkflow("STRUCTURED_RESPONSE_PATH_INVALID")
+                self._update_attempt(pid, structured_response={
+                    "phase": kind, "pin": write_once(response, json_bytes(result)),
+                })
         except Exception as exc:
             self.logs.emit("STEP_FINISH", pr_id=pid, step=kind,
                            state=self.entry(pid)["stage"], disposition="FAILED",
@@ -1164,10 +1192,6 @@ Base branch: {self.config['base_branch']}."""
             self._persist_handoff(pid, review_name, (review_markdown + "\n").encode("utf-8"))
         elif not findings:
             raise StopWorkflow("REPLAN_FEEDBACK_EMPTY")
-        # Each correction round requires a new plan, code execution and review.
-        # Do not allocate a correction cycle if any of those budgets is exhausted.
-        for step in ("plan", "code", "review"):
-            self._check_attempt_budget(pid, step)
         feedback_name = f"feedback-{revision}.json"
         feedback = {
             "source": source,
@@ -1185,6 +1209,14 @@ Base branch: {self.config['base_branch']}."""
                 raise StopWorkflow("REPLAN_CI_OBSERVATION_INVALID")
             feedback["ci_observation"] = ci_observation
         self._persist_handoff(pid, feedback_name, json_bytes(feedback))
+        # Pin the entire pending corrective handoff BEFORE checking budgets.
+        # A valid negative verdict can be resumed without replaying the review.
+        record = ent.get("execution")
+        if isinstance(record, dict) and record.get("status") == "RUNNING":
+            self._update_attempt(pid, pending_replan={"name": feedback_name,
+                                 "pin": ent["handoff_artifacts"][feedback_name], "revision": revision})
+        for step in ("plan", "code", "review"):
+            self._check_attempt_budget(pid, step)
         # Legacy name remains as a convenience for diagnostics; the history is
         # retained separately and the plan revision is the coding authority.
         atomic_json(self.artifact(pid) / "fixup.json", feedback)
@@ -1826,6 +1858,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         stage = self.entry(pid)["stage"]
         if stage in ("DONE", "STOPPED", "BLOCKED"):
             return False
+        budget_recovery.check_pending_unlaunched(self, pid)
         if stage == "BLOCKER" and blocker_handler.prepare_step(self, pid):
             return True  # terminal handler decision was finalized without a new invocation
         if stage in ("PLAN", "REPLAN"):
@@ -2203,6 +2236,15 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             elif once and current != pid:
                 print(f"ONE_PR_COMPLETE: {current}")
                 return 0
+            if self.entry(pid)["stage"] == "BLOCKED":
+                try:
+                    if budget_recovery.admit(self, pid):
+                        continue
+                except (StopWorkflow, SelectionOverrideError, publication.PublicationError, RecoveryError,
+                        OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    print(f"STOP: {exc}", file=sys.stderr)
+                    self._print_recovery(pid, error=exc)
+                    return 2
             if self.entry(pid)["stage"] in {"STOPPED", "BLOCKED"}:
                 print(f"[{pid}] {self.entry(pid)['stage']}: {self.entry(pid).get('stopped_reason')}")
                 self._print_recovery(pid)

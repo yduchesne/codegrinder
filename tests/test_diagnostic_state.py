@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from codegrinder import diagnostic_state
+from codegrinder.prompt_artifacts import fingerprint
 
 
 class TestStateInventory(unittest.TestCase):
@@ -92,6 +93,87 @@ class TestStateInventory(unittest.TestCase):
         result = "\n".join(diagnostic_state.describe_state_inventory(missing, details=False))
         self.assertIn("Directory: MISSING", result)
         self.assertFalse(missing.exists())
+
+    def review_fixture(self, *, layout="current", verdict="CHANGES_REQUIRED"):
+        pid, aid = "PR-001", "PR-001-00000007"
+        outcome = {"PASS": "POSITIVE", "CHANGES_REQUIRED": "NEGATIVE", "STOP": "BLOCKED"}[verdict]
+        result = {"stage": "REVIEW", "step": "review", "attempt_id": aid,
+                  "execution_status": "SUCCEEDED", "functional_outcome": outcome, "verdict": verdict}
+        record = {"id": aid, "pr_id": pid, "stage": "REVIEW", "status": "SUCCEEDED",
+                  "step_result": result, "baseline": {"head": "a" * 40}}
+        data = json.dumps({"verdict": verdict, "summary": "Review summary\n\u001b[31m",
+                           "plan_markdown": "PRIVATE CORRECTIVE PLAN" if verdict == "CHANGES_REQUIRED" else ""})
+        if layout == "current":
+            path = self.write(f"artifacts/{pid}/review-attempts/{aid}/response.json", data)
+            record["structured_response"] = {"phase": "review-2", "pin": fingerprint(path.read_bytes())}
+        elif layout == "decision":
+            path = self.write(f"artifacts/{pid}/review-decisions/{aid}.json", data)
+            record["review_observation"] = {"attempt_id": aid, "pin": fingerprint(path.read_bytes())}
+        else:
+            manifest = self.write(f"inputs/{pid}/{aid}.manifest.json", json.dumps({
+                "pr_id": pid, "attempt_id": aid, "stage": "REVIEW", "phase": "review-2",
+            }))
+            pin = fingerprint(manifest.read_bytes())
+            record["prompt_input"] = {"manifest_sha256": pin["sha256"], "manifest_size_bytes": pin["size_bytes"]}
+            prefix = f"artifacts/{pid}/review-attempts/{aid}" if layout == "attempt" else f"artifacts/{pid}"
+            path = self.write(prefix + "/review-2.json", data)
+        self.write(f"attempts/{pid}/{aid}.json", json.dumps(record))
+        entry = {"stage": "WAIT_CI", "step_results": [
+            {"stage": "REVIEW", "step": "review", "execution_status": "SUCCEEDED", "functional_outcome": "POSITIVE",
+             "verdict": "PASS", "attempt_id": pid + "-00000001"},
+            result, {"stage": "WAIT_CI", "step": "wait_ci", "execution_status": "SUCCEEDED",
+                     "functional_outcome": "PENDING", "verdict": "CI_PENDING"},
+        ]}
+        return pid, entry, path
+
+    def test_review_details_current_and_legacy_layouts(self):
+        for layout, verdict, expected in (
+            ("current", "CHANGES_REQUIRED", "attempt-pinned"),
+            ("decision", "PASS", "attempt-pinned decision"),
+            ("attempt", "STOP", "legacy attempt file; unpinned"),
+            ("flat", "CHANGES_REQUIRED", "legacy phase file; unpinned, may have been replaced"),
+        ):
+            with self.subTest(layout=layout):
+                pid, entry, path = self.review_fixture(layout=layout, verdict=verdict)
+                before = path.read_bytes()
+                output = "\n".join(diagnostic_state.review_response_details(self.state, pid, entry))
+                self.assertIn("Last review verdict: " + verdict, output)
+                self.assertIn("Last review summary: Review summary", output)
+                self.assertIn(str(path), output)
+                self.assertIn(expected, output)
+                self.assertNotIn("PRIVATE CORRECTIVE PLAN", output)
+                self.assertNotIn("\x1b", output)
+                self.assertEqual(before, path.read_bytes())
+                path.unlink()
+
+    def test_review_details_refuse_tampered_missing_or_symlinked_response(self):
+        pid, entry, path = self.review_fixture()
+        path.write_text("modified")
+        for mode in ("tampered", "missing", "symlink"):
+            with self.subTest(mode=mode):
+                if mode == "missing":
+                    path.unlink()
+                elif mode == "symlink":
+                    path.symlink_to(self.outside / "private-file")
+                output = "\n".join(diagnostic_state.review_response_details(self.state, pid, entry))
+                self.assertIn("Last review verdict: CHANGES_REQUIRED", output)
+                self.assertIn("Last review summary: unavailable", output)
+                self.assertNotIn("PRIVATE CONTENT", output)
+        self.assertIn("no recorded reviewer verdict", "\n".join(
+            diagnostic_state.review_response_details(self.state, pid, {})))
+
+    def test_review_details_refuse_parent_symlink_and_invalid_override(self):
+        pid, entry, path = self.review_fixture()
+        parent = path.parent
+        moved = self.outside / "review"
+        parent.rename(moved)
+        parent.symlink_to(moved, target_is_directory=True)
+        output = "\n".join(diagnostic_state.review_response_details(self.state, pid, entry))
+        self.assertIn("Last review summary: unavailable", output)
+        self.assertNotIn("Review summary", output)
+        entry["artifacts_name"] = "../outside"
+        self.assertIn("response: unavailable", "\n".join(
+            diagnostic_state.review_response_details(self.state, pid, entry)))
 
     def test_invalid_journal_and_inventory_limits(self):
         self.write("attempts/PR-001/PR-001-00000001.json", "not-json")

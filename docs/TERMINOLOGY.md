@@ -62,7 +62,7 @@ functional verdict and does not prove a remote operation completed.
 | `WAIT_MERGE` | Check required CI and wait for evidence of a GitHub merge |
 | `DONE` | Terminal stage after verified completion/merge |
 | `STOPPED` | Terminal stage requiring an operator/policy decision before further processing |
-| `BLOCKED` | Terminal stage reached when an agent-step `max_attempts` budget is exhausted; no further automatic Correction Cycle is authorized |
+| `BLOCKED` | Stage reached when an agent-step `max_attempts` budget is exhausted; no further Correction Cycle is authorized until a compatible increase and verified recovery |
 | `FIXUP` | **Legacy-only** stage, rejected on resume; not a supported new-workflow path |
 
 **Transition**: the orchestrator's recorded movement from one stage to

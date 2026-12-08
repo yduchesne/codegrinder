@@ -31,6 +31,7 @@ class WorkflowContext:
     configuration_merge_mode: str | None = None
     cli_merge_mode: str | None = None
     recovery_cli_options: tuple[str, ...] = ()  # presentation only; never part of execution identity
+    configuration_definition_data: dict | None = None  # validated TOML; not persisted
 
 
 @runtime_checkable

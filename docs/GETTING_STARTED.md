@@ -486,4 +486,9 @@ grind explain -c state -d
 grind resume --pr PR_ID --ci
 ```
 
-This explicitly restores `WAIT_CI`, not `PASS`. No state deletion, force selection, branch reset, or attempt-budget change is necessary or allowed. If required checks pass and a review PASS is already pinned, no second review runs. A legacy pre-review checkpoint or a recovered REVIEW_STOP still requires a fresh review. Actionable failure evidence is passed to the existing bounded correction cycle. A missing/tampered attempt, changed worktree or PR identity, held PR, or exhausted agent budget fails closed. If the runner is interrupted after admission, use `grind run` with the original inputs to continue the durable CI wait.
+This explicitly restores `WAIT_CI`, not `PASS`. No state deletion, force selection or branch reset is necessary or allowed. If an attempt budget is exhausted, follow the separate budget-increase recovery hint. If required checks pass and a review PASS is already pinned, no second review runs. A legacy pre-review checkpoint or a recovered REVIEW_STOP still requires a fresh review. Actionable failure evidence is passed to the existing bounded correction cycle. A missing/tampered attempt, changed worktree or PR identity, held PR, or exhausted agent budget fails closed. If the runner is interrupted after admission, use `grind run` with the original inputs to continue the durable CI wait.
+
+
+### Continue an exhausted attempt budget
+
+If Codegrinder stops at `MAX_ATTEMPTS_REACHED`, consult the printed **Recovery** section or plain `grind explain`. For a supported checkpoint the CLI supplies the minimum required `max_attempts` increases and an executable command such as `grind run --pr D04-B --merge-mode auto`. Edit the existing TOML step table(s), retaining the rest of the configuration, and run the displayed command. Do not reset state, use `--force`, or repeat an already completed review. A genuine planning or review STOP is a separate condition and may still require the appropriate `grind resume` mode.

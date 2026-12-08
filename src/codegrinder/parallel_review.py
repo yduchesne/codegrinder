@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 
 from . import publication
 from .authentication import AuthenticationFailure
+from .config_identity import historical_budget_valid
 from .prompt_artifacts import json_bytes, read_pinned, validate_prompt_input, write_once
 from .step_results import StepExecutionError, StepResult, classify_check_failure
 
@@ -63,8 +64,7 @@ def _decision(orch: Any, pid: str, head: str, record: dict, *, terminal: bool) -
     budget = record.get("attempt_budget")
     matched = [a for a in admissions if isinstance(a, dict) and a.get("attempt_id") == record["id"]] if isinstance(admissions, list) else []
     if (len(matched) != 1 or matched[0].get("step") != "review" or matched[0].get("stage") != "REVIEW"
-            or not isinstance(budget, dict) or budget.get("step") != "review"
-            or budget.get("number") != matched[0].get("number")
+            or not historical_budget_valid(orch.state, orch.attempt_limits, budget, "review", matched[0].get("number"))
             or record.get("prompt_provenance_version") != 1):
         raise ValueError("REVIEW_OBSERVATION_ADMISSION_INVALID")
     validate_prompt_input(orch._input_dir(pid), attempt_id=obs["attempt_id"], pr_id=pid,
@@ -415,6 +415,7 @@ def validate_replan_transition(orch: Any, pid: str, record: dict) -> None:
     snapshot = record.get("rejected_ci")
     result = StepResult(**record["step_result"])
     if (decision is None or decision["verdict"] != "CHANGES_REQUIRED"
+            or not isinstance(snapshot, dict)
             or not _snapshot_valid(snapshot, head, entry["review_observation"]["attempt_id"])
             or result.attempt_id != record["id"] or result.stage != "WAIT_CI"
             or (result.execution_status, result.functional_outcome, result.verdict)
