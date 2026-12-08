@@ -99,9 +99,9 @@ def override_warning(selected_id: str, conflicts: list[dict]) -> str:
     )
     return (
         f"{problem}: requested {selected_id}; unfinished execution: {details}. "
-        f"Run 'grind run' to reconcile the existing workflow, or "
-        f"'grind run --pr {selected_id} -f' to request a controlled fresh PLAN. "
-        f"Force never bypasses active processes, dependencies or Git safety checks."
+        "Follow the recovery recommendation for existing work. "
+        "Force is only for a deliberately fresh unpublished cycle; it never bypasses "
+        "active processes, dependencies or Git safety checks."
     )
 
 

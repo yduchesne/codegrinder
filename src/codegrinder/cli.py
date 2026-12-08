@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 from .engine import DefaultOrchestrator, StopWorkflow, single_runner
 from .interfaces import Orchestrator, WorkflowContext
@@ -17,13 +18,29 @@ from .diagnostics import CATEGORY_DESCRIPTIONS, explain
 from .initialization import initialize_project
 from .authentication import AuthenticationMonitor, format_report, targets_for
 from .operator_resume import prompt_bytes
+from .diagnostic_state import _read_state
+from .recovery_guidance import manual, rejected_command, workflow_hint
+from .run_logging import safe_error_code
+
+
+class GuidanceParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}", file=sys.stderr)
+        if self.prog.endswith(" resume") or any(flag in message for flag in ("--ci", "--prompt", "--prompt-file")):
+            print("A deliberate stop requires an exact PR and one resume mode. "
+                  "An ordinary interruption uses grind run. Inspect grind explain for the actual command.",
+                  file=sys.stderr)
+        print("Use grind --help, grind run --help or grind resume --help for valid options. "
+              "Use grind explain to find the recovery command for the saved workflow.", file=sys.stderr)
+        self.exit(2)
 
 
 def parser() -> argparse.ArgumentParser:
-    root = argparse.ArgumentParser(
+    root = GuidanceParser(
         prog="grind",
         description="Run a versioned Markdown PR roadmap through Codex planning/review and Pi coding.",
-        epilog="Run 'grind run --help' for execution options."
+        epilog="Run 'grind explain' to find the recommended recovery action."
     )
     root.add_argument("--conf", type=Path, metavar="PATH",
                       help="Optional TOML configuration (default: ./grind.toml when present)")
@@ -36,7 +53,7 @@ def parser() -> argparse.ArgumentParser:
                       help="Target directory (default: current working directory)")
     run = commands.add_parser(
         "run", help="Execute or resume the full PR roadmap",
-        description="Execute the complete, ordered roadmap. State is retained outside the Git checkout."
+        description="Execute or recover the ordered roadmap. For a deliberate stop, follow the recovery hint in grind explain."
     )
     run.add_argument("--conf", dest="run_conf", type=Path, metavar="PATH",
                      help="Optional TOML configuration (also accepted before run)")
@@ -67,7 +84,7 @@ def parser() -> argparse.ArgumentParser:
     resume.add_argument("-r", "--roadmap", type=Path, metavar="PATH", help="Use the original roadmap")
     detail = commands.add_parser(
         "explain", help="Show read-only configuration and saved workflow status",
-        description="Report configuration and saved PR progress without executing agents or contacting GitHub.",
+        description="Show the recommended recovery action, configuration and saved PR progress without executing agents or contacting GitHub.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=("Available categories:\n" + "\n".join(
             f"  {name:<8} {description}" for name, description in CATEGORY_DESCRIPTIONS.items()
@@ -116,6 +133,8 @@ def state_directory(repo: Path, roadmap: Path) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    state_dir: Path | None = None
+    recovery_options: tuple[str, ...] = ()
     try:
         if args.command == "init":
             if args.conf is not None:
@@ -127,6 +146,14 @@ def main(argv: list[str] | None = None) -> int:
                             if path is not None]
         if len(supplied_configs) > 1:
             raise ConfigurationError("CONFIG_DUPLICATE: pass --conf only once")
+        if args.command in ("run", "resume", "explain"):
+            options: list[str] = []
+            if supplied_configs:
+                options.extend(["--conf", str(supplied_configs[0])])
+            for flag, value in (("--roadmap", args.roadmap), ("--guide", args.guide), ("--merge-mode", args.merge_mode)):
+                if value is not None:
+                    options.extend([flag, str(value)])
+            recovery_options = tuple(options)
         if args.command == "run" and args.force and args.pr is None:
             raise ConfigurationError("FORCE_REQUIRES_PR: -f/--force requires --pr")
         configuration = load_config(supplied_configs[0] if supplied_configs else None)
@@ -151,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
             location = state_directory(repo, roadmap) if repo is not None and roadmap is not None else None
             print(explain(configuration, repo=repo, state_dir=location, roadmap=roadmap, guide=guide,
                           categories=args.category, all_categories=args.all, details=args.details,
-                          cli_merge_mode=args.merge_mode),
+                          cli_merge_mode=args.merge_mode, recovery_options=recovery_options),
                   end="")
             return 0
         os.umask(0o077)  # execution only; explain must not change process-wide umask
@@ -161,11 +188,11 @@ def main(argv: list[str] | None = None) -> int:
             raise StopWorkflow(f"GUIDE_MISSING: {guide}")
         if not roadmap.is_file():
             raise StopWorkflow(f"ROADMAP_MISSING: {roadmap}")
+        repo = _repo_root()
+        state_dir = state_directory(repo, roadmap)
         supplemental_input = (prompt_bytes(prompt=args.prompt, prompt_file=args.prompt_file)
                               if args.command == "resume" and not args.ci else None)
-        repo = _repo_root()
         planner, coder, reviewer = configuration.adapters()
-        state_dir = state_directory(repo, roadmap)
         with single_runner(state_dir):
             context = WorkflowContext(
                 repo=repo, roadmap=roadmap, state_dir=state_dir, guide=guide,
@@ -176,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
                 configuration_definition_sha256=configuration.definition_sha256,
                 configuration_legacy_prefix_sha256s=configuration.legacy_prefix_sha256s,
                 configuration_merge_mode=configuration.merge_mode, cli_merge_mode=args.merge_mode,
+                recovery_cli_options=recovery_options,
             )
             orchestrator: Orchestrator = DefaultOrchestrator(
                 context=context, planner=planner, coder=coder, reviewer=reviewer,
@@ -191,7 +219,25 @@ def main(argv: list[str] | None = None) -> int:
             return orchestrator.run()
     except (StopWorkflow, RoadmapFormatError, ConfigurationError, FileNotFoundError, OSError, ValueError) as exc:
         print(f"STOP: {exc}", file=sys.stderr)
+        if args.command in ("run", "resume"):
+            state, status = _read_state(state_dir)
+            hint = (manual("INVALID_STATE", "Saved state is unreadable; reconcile it.")
+                    if status.startswith("INVALID") else workflow_hint(state, requested_pr=args.pr))
+            requested = "ci" if args.command == "resume" and args.ci else "plan" if args.command == "resume" else "run"
+            hint = rejected_command(hint, safe_error_code(exc), requested)
+            if state_dir is None and hint.action == "run" and safe_error_code(exc) != "FORCE_REQUIRES_PR":
+                hint = manual(safe_error_code(exc), "Correct the reported error and inspect the workflow before restarting.")
+            print("\n".join(hint.lines(recovery_options)), file=sys.stderr)
+        else:
+            print(f"Use grind {args.command} --help for valid options.", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print("INTERRUPTED: resume by running the same command", file=sys.stderr)
+        print("INTERRUPTED: execution was interrupted", file=sys.stderr)
+        if args.command in ("run", "resume"):
+            state, status = _read_state(state_dir)
+            hint = (manual("INVALID_STATE", "Saved state is unreadable; reconcile it.")
+                    if status.startswith("INVALID") else workflow_hint(state, requested_pr=args.pr))
+            print("\n".join(hint.lines(recovery_options)), file=sys.stderr)
+        else:
+            print("Repeat the read-only diagnostic or initialization command when ready.", file=sys.stderr)
         return 130

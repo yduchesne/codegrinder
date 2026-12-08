@@ -68,6 +68,37 @@ class TestExplain(unittest.TestCase):
         lock.assert_not_called()
         return output.getvalue()
 
+    def test_recovery_action_is_prominent_without_details(self):
+        result = {"stage": "REVIEW", "step": "review", "attempt_id": "PR-001-00000004",
+                  "execution_status": "SUCCEEDED", "functional_outcome": "BLOCKED", "verdict": "STOP"}
+        self.saved({"PR-001": {"stage": "STOPPED", "stopped_reason": "REVIEW_STOP: private details",
+                               "execution": {"stage": "REVIEW", "status": "SUCCEEDED", "step_result": result},
+                               "last_step_result": result}})
+        before = (self.state / "state.json").read_bytes()
+        for args in ((), ("-c", "state"), ("-c", "roadmap"), ("-a", "-d")):
+            with self.subTest(args=args):
+                output = self.run_explain(*args)
+                self.assertEqual(1, output.count("Recommended command: grind resume --pr PR-001 --ci"))
+                self.assertLess(output.index("Recovery: REVIEW_STOP"), output.index("Last PR:"))
+                self.assertIn("PR: PR-001 | Stage: STOPPED", output)
+                self.assertNotIn("private details", output)
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+
+    def test_explain_recovery_command_retains_supplied_options(self):
+        self.saved({"PR-001": {"stage": "WAIT_MERGE"}})
+        output = self.run_explain("--merge-mode", "auto", "-r", str(self.roadmap))
+        self.assertIn(f"Recommended command: grind run --roadmap {self.roadmap} --merge-mode auto", output)
+
+    def test_explain_changed_inputs_and_unknown_state_do_not_recommend_execution(self):
+        self.saved({"PR-001": {"stage": "WAIT_MERGE"}}, changes={"guide_sha256": "different"})
+        output = self.run_explain()
+        self.assertIn("Recovery: INPUTS_CHANGED", output)
+        self.assertNotIn("Recommended command:", output)
+        self.saved({"PR-001": {"stage": "BLOCKED", "blocked_reason": "MAX_ATTEMPTS_REACHED: budget"}})
+        output = self.run_explain()
+        self.assertIn("Recovery: ATTEMPT_BUDGET_EXHAUSTED", output)
+        self.assertNotIn("Recommended command:", output)
+
     def test_merge_mode_explain_uses_precedence_and_does_not_mutate_state(self):
         self.saved({"PR-001": {"stage": "WAIT_MERGE"}}, changes={
             "merge_policy": {"mode": "manual", "source": "roadmap"},

@@ -733,7 +733,7 @@ The CLI offers **path overrides**, not CLI switches for models, provider, reason
 | `grind run --pr BM-15 -f` | Start isolated fresh planning for selected PR | Audited supersession only if all force safety checks pass |
 | `grind resume --pr BM-15 --prompt-file correction.md` | Continue a blocked planning stage | Same PR, branch, worktree and budgets; verified operator prompt |
 | `grind resume --pr BM-15 --ci` | Re-enter hosted CI from an eligible review/CI stop | Same PR, HEAD, worktree and budgets; live reconciliation; never marks review PASS |
-| `grind explain` | Compact overview of effective inputs and saved workflow progress | Offline/read-only |
+| `grind explain` | Recovery recommendation first, then effective inputs and saved workflow progress | Offline/read-only; use it to discover `run` versus `resume` |
 | `grind explain -c CATEGORY [-d]` | Select config, roadmap, prompts or state | Repeat category to select several; details expand selected views |
 | `grind explain -a [-d]` | Overview plus every diagnostic category | Mutually exclusive with category selection; see [Diagnostics](DIAGNOSTICS.md) |
 | `grind --conf PATH run` | Select another TOML file | Overrides default `./grind.toml` discovery; explicit file must exist |

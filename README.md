@@ -146,7 +146,12 @@ and [Configuration](docs/CONFIGURATION.md#explicit-pr-selection-and-recovery-ove
 
 `grind explain` is read-only. By default it prints a compact workflow
 overview: effective inputs, configured agents, last checkpoint, next PR,
-saved progress and important diagnostic findings.
+saved progress and important diagnostic findings. If the workflow is stopped,
+interrupted or waiting, the **Recovery** section at the top identifies the affected
+PR, next action and recommended command (when one is supported). Start there;
+you do not need to memorize when to use `run` versus `resume`. Execution errors
+and interruptions print the same guidance, including a corrective alternative
+when a command does not match the saved state.
 
 ```bash
 grind explain

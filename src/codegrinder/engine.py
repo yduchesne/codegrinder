@@ -53,7 +53,7 @@ from .selection_override import (
 from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
 from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, validate_resume
-from . import blocker_handler, hosted_ci
+from . import blocker_handler, hosted_ci, recovery_guidance
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
 from .prompt_artifacts import (
@@ -578,6 +578,7 @@ class DefaultOrchestrator:
         self.logs.emit("AUTHENTICATION_SUSPENDED", pr_id=pid, state="AUTHENTICATION_SUSPENDED",
                        disposition="FAILED", error_code=result.code, level="ERROR")
         print(f"STOP: {failure}", file=sys.stderr, flush=True)
+        self._print_recovery(pid)
         return 2
 
     def _check_preflight_auth_error(self, identity: dict, code: str) -> None:
@@ -712,6 +713,13 @@ class DefaultOrchestrator:
         self.logs.emit("STATE_TRANSITION", pr_id=pid, step=old_stage, state=stage,
                        disposition=disposition or ("FAILED" if stage == "STOPPED" else "SUCCEEDED"))
 
+    def _print_recovery(self, pid: str | None = None, *, error: Exception | None = None,
+                        requested: str = "run") -> None:
+        hint = recovery_guidance.workflow_hint(self.state, self.config["prs"], requested_pr=pid)
+        if error is not None:
+            hint = recovery_guidance.rejected_command(hint, safe_error_code(error), requested)
+        print("\n".join(hint.lines(self.context.recovery_cli_options)), file=sys.stderr, flush=True)
+
     def stop(self, pid: str, reason: str, *, blocked: bool = False):
         terminal = "BLOCKED" if reason.startswith("MAX_ATTEMPTS_REACHED:") else "STOPPED"
         entry = self.entry(pid)
@@ -728,6 +736,7 @@ class DefaultOrchestrator:
                        or safe_error_code(StopWorkflow(reason.removeprefix("StopWorkflow: ").removeprefix("StepExecutionError: "))))
         print("STOP: " + reason.removeprefix("StopWorkflow: ").removeprefix("StepExecutionError: "),
               file=sys.stderr, flush=True)
+        self._print_recovery(pid)
 
     def _work_name(self, pid: str) -> str:
         """Derive safe Git/worktree/artifact naming from pinned override metadata."""
@@ -2076,6 +2085,9 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                     self._check_authentication((GITHUB,), refresh=False, force=True)
                     self.recover_interrupted()
                     self._check_initial_roadmap_hold()
+                    hint = recovery_guidance.workflow_hint(self.state, self.config["prs"])
+                    if hint.action in ("plan", "ci"):
+                        raise StopWorkflow("OPERATOR_RESUME_REQUIRED: saved workflow needs explicit continuation")
                     self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()
                     self.reconcile_completed()
@@ -2104,6 +2116,8 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                                disposition="FAILED", level="ERROR",
                                error_code=safe_error_code(exc))
                 print(f"STOP: {exc}", file=sys.stderr)
+                self._print_recovery(pr_id, error=exc,
+                                     requested="ci" if resume_hosted_ci else "plan" if resume_prompt is not None else "run")
                 return 2
             if self.state.pop("authentication_suspension", None) is not None:
                 self.save()
@@ -2134,6 +2148,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             except StopWorkflow as exc:
                 # Selection holds must not create or overwrite a PR checkpoint.
                 print(f"STOP: {exc}", file=sys.stderr)
+                self._print_recovery(selected_pr_id, error=exc)
                 self.logs.emit("WORKFLOW_SELECTION_BLOCKED", state="STOPPED",
                                disposition="BLOCKED", error_code=safe_error_code(exc))
                 return 2
@@ -2153,6 +2168,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                 return 0
             if self.entry(pid)["stage"] in {"STOPPED", "BLOCKED"}:
                 print(f"[{pid}] {self.entry(pid)['stage']}: {self.entry(pid).get('stopped_reason')}")
+                self._print_recovery(pid)
                 return 2
             stage_before = self.entry(pid)["stage"]
             try:
@@ -2178,6 +2194,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                     wait_started = time.monotonic()
                 if max_wait_minutes is not None and time.monotonic() - wait_started >= max_wait_minutes * 60:
                     print(f"[{pid}] WAIT_BUDGET_EXHAUSTED: resume later; stage is durable")
+                    self._print_recovery(pid)
                     return 3
                 time.sleep(wait_seconds)
             else:
