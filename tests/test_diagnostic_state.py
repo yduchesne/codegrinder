@@ -94,15 +94,29 @@ class TestStateInventory(unittest.TestCase):
         self.assertIn("Directory: MISSING", result)
         self.assertFalse(missing.exists())
 
-    def review_fixture(self, *, layout="current", verdict="CHANGES_REQUIRED"):
+    def review_fixture(self, *, layout="current", verdict="CHANGES_REQUIRED",
+                       structured=False, invalid_findings=False):
         pid, aid = "PR-001", "PR-001-00000007"
         outcome = {"PASS": "POSITIVE", "CHANGES_REQUIRED": "NEGATIVE", "STOP": "BLOCKED"}[verdict]
         result = {"stage": "REVIEW", "step": "review", "attempt_id": aid,
                   "execution_status": "SUCCEEDED", "functional_outcome": outcome, "verdict": verdict}
         record = {"id": aid, "pr_id": pid, "stage": "REVIEW", "status": "SUCCEEDED",
                   "step_result": result, "baseline": {"head": "a" * 40}}
-        data = json.dumps({"verdict": verdict, "summary": "Review summary\n\u001b[31m",
-                           "plan_markdown": "PRIVATE CORRECTIVE PLAN" if verdict == "CHANGES_REQUIRED" else ""})
+        response = {"verdict": verdict, "summary": "Review summary\n\u001b[31m",
+                    "plan_markdown": "PRIVATE CORRECTIVE PLAN" if verdict == "CHANGES_REQUIRED" else ""}
+        if structured:
+            response["findings"] = ([{
+                "id": "F1", "severity": "high", "file": "src/private.py", "line": 1,
+                "description": "PRIVATE FINDING", "required_fix": "PRIVATE FIX",
+            }] if verdict != "PASS" else [])
+            if verdict == "CHANGES_REQUIRED":
+                response["plan_markdown"] = (
+                    "## Scope\n" + "PRIVATE CORRECTIVE PLAN " * 20
+                    + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions"
+                )
+            if invalid_findings:
+                response["findings"] = [{"description": "PRIVATE INVALID FINDING"}]
+        data = json.dumps(response)
         if layout == "current":
             path = self.write(f"artifacts/{pid}/review-attempts/{aid}/response.json", data)
             record["structured_response"] = {"phase": "review-2", "pin": fingerprint(path.read_bytes())}
@@ -145,6 +159,25 @@ class TestStateInventory(unittest.TestCase):
                 self.assertNotIn("\x1b", output)
                 self.assertEqual(before, path.read_bytes())
                 path.unlink()
+
+    def test_review_details_accept_structured_responses_without_exposing_findings(self):
+        for layout, verdict in (("current", "STOP"), ("decision", "PASS"), ("decision", "CHANGES_REQUIRED")):
+            with self.subTest(layout=layout, verdict=verdict):
+                pid, entry, path = self.review_fixture(layout=layout, verdict=verdict, structured=True)
+                before = path.read_bytes()
+                output = "\n".join(diagnostic_state.review_response_details(self.state, pid, entry))
+                self.assertIn("Last review verdict: " + verdict, output)
+                self.assertIn("Last review summary: Review summary", output)
+                self.assertIn(str(path), output)
+                self.assertNotIn("PRIVATE", output)
+                self.assertEqual(before, path.read_bytes())
+                path.unlink()
+
+    def test_review_details_refuse_invalid_structured_findings_even_when_pinned(self):
+        pid, entry, _ = self.review_fixture(structured=True, invalid_findings=True)
+        output = "\n".join(diagnostic_state.review_response_details(self.state, pid, entry))
+        self.assertIn("Last review summary: unavailable", output)
+        self.assertNotIn("PRIVATE", output)
 
     def test_review_details_refuse_tampered_missing_or_symlinked_response(self):
         pid, entry, path = self.review_fixture()

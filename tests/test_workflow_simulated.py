@@ -341,7 +341,15 @@ class TestSimulatedRoadmap(unittest.TestCase):
         self.assertIn("The review found no issues.", operational_log)
         self.assertIn(str(artifacts / "review-plan-1.md"), self.reviewer.calls[0].prompt)
         self.assertNotIn("review-plan-2.md", {p.name for p in artifacts.iterdir()})
-        self.assertNotIn("Simulated defect in src/file.py", self.coder.calls[1].prompt)
+        # Structured findings may be provided as context, just as CI findings
+        # are; the rejected review's proposed design must never reach coding
+        # as an alternative to the approved revised plan.
+        coding_prompt = self.coder.calls[1].prompt
+        self.assertIn("Simulated defect in src/file.py", coding_prompt)
+        self.assertIn("feedback below is context, not an alternative design authority", coding_prompt)
+        self.assertNotIn(REVIEW_PLAN, coding_prompt)
+        self.assertNotIn("Simulated defect in src/file.py. Fix the simulated defect.", coding_prompt)
+        self.assertIn("FROZEN PLAN (plan-fixup-1.md):", coding_prompt)
         self.assertTrue((self.controller.artifact("PR-001") / "plan-fixup-1.md").exists())
         self.assertEqual(
             [("PR-001", "code", 0), ("PR-001", "fixup", 1), ("PR-002", "code", 0)],
