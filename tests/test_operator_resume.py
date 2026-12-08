@@ -23,13 +23,18 @@ PLAN = "## Scope\n" + "Detailed instructions. " * 20 + "\n## Steps\n## Tests\n##
 
 
 class TestResumeCLI(unittest.TestCase):
-    def test_parser_requires_exactly_one_prompt_and_pr(self):
+    def test_parser_requires_pr_and_accepts_at_most_one_resume_mode(self):
         valid = cli.parser().parse_args(["resume", "--pr", PID, "--prompt", "instructions", "--merge-mode", "auto"])
         self.assertEqual("auto", valid.merge_mode)
         self.assertEqual(PID, valid.pr)
+        bare = cli.parser().parse_args(["resume", "--pr", PID])
+        self.assertEqual(PID, bare.pr)
+        self.assertIsNone(bare.prompt)
+        self.assertIsNone(bare.prompt_file)
+        self.assertFalse(bare.ci)
         for args in (
             ["resume", "--prompt", "x"],
-            ["resume", "--pr", PID],
+            ["resume", "--pr", PID, "--ci", "--prompt", "x"],
             ["resume", "--pr", PID, "--prompt", "x", "--prompt-file", "file"],
             ["resume", "--pr", PID, "--prompt", "x", "--force"],
         ):
@@ -194,6 +199,34 @@ class TestResumeAdmission(unittest.TestCase):
         manifest = json.loads(Path(task.prompt_input.manifest_path).read_text())
         self.assertTrue(any(item["role"] == "operator_resume_prompt" for item in manifest["sources"]))
         self.assertIn(PROMPT.decode(), Path(task.prompt_input.path).read_text())
+
+    def test_promptless_resume_without_amendment_or_prior_admission_is_refused(self):
+        self.blocked()
+        before = self.worker.state_file.read_bytes()
+        with (
+            patch.object(self.worker, "process") as process,
+            patch.object(self.worker, "preflight") as preflight,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(2, self.worker.resume(pr_id=PID))
+            self.assertIn("RESUME_PROMPT_REQUIRED", err.getvalue())
+            process.assert_not_called()
+            preflight.assert_not_called()
+        self.assertEqual(before, self.worker.state_file.read_bytes())
+        self.assertEqual("STOPPED", self.entry["stage"])
+        self.planner.execute.assert_not_called()
+
+    def test_promptless_resume_reuses_previously_admitted_input(self):
+        self.blocked()
+        resume.admit_resume(self.worker, PID, PROMPT)
+        again = self.new_worker()
+        before = again.state_file.read_bytes()
+        with patch.object(again, "process", return_value=0) as process:
+            self.assertEqual(0, again.resume(pr_id=PID))
+            process.assert_called_once_with(follow=True, max_wait_minutes=None, selected_pr_id=PID)
+        self.assertEqual(before, again.state_file.read_bytes())
+        self.assertEqual(1, len(again.entry(PID)["resume_prompts"]))
+        self.assertEqual(PROMPT, resume.pending_prompt(again, PID))
 
     def test_published_replan_keeps_identity_revision_feedback_and_review(self):
         prior = self.published_replan()
