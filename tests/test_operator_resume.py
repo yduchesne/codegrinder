@@ -23,7 +23,7 @@ PLAN = "## Scope\n" + "Detailed instructions. " * 20 + "\n## Steps\n## Tests\n##
 
 
 class TestResumeCLI(unittest.TestCase):
-    def test_parser_requires_pr_and_accepts_at_most_one_resume_mode(self):
+    def test_parser_accepts_optional_pr_and_at_most_one_resume_mode(self):
         valid = cli.parser().parse_args(["resume", "--pr", PID, "--prompt", "instructions", "--merge-mode", "auto"])
         self.assertEqual("auto", valid.merge_mode)
         self.assertEqual(PID, valid.pr)
@@ -32,8 +32,14 @@ class TestResumeCLI(unittest.TestCase):
         self.assertIsNone(bare.prompt)
         self.assertIsNone(bare.prompt_file)
         self.assertFalse(bare.ci)
+        inferred = cli.parser().parse_args(["resume"])
+        self.assertIsNone(inferred.pr)
+        self.assertIsNone(inferred.prompt)
+        self.assertFalse(inferred.ci)
+        self.assertIsNone(cli.parser().parse_args(["resume", "--ci"]).pr)
+        self.assertEqual("x", cli.parser().parse_args(["resume", "--prompt", "x"]).prompt)
         for args in (
-            ["resume", "--prompt", "x"],
+            ["resume", "--pr"],
             ["resume", "--pr", PID, "--ci", "--prompt", "x"],
             ["resume", "--pr", PID, "--prompt", "x", "--prompt-file", "file"],
             ["resume", "--pr", PID, "--prompt", "x", "--force"],

@@ -319,7 +319,12 @@ cancellation is performed.
 
 ### Explicit blocked-planning roadmap amendment
 
-The CLI supplies the exact resume PR to the workflow context only for
+Under the runner lock the CLI resolves an omitted resume PR from the
+saved state, before constructing the orchestrator. Only a unique stopped
+planning or review/CI resume candidate can be inferred; ambiguity requires
+explicit selection. The requested mode remains unchanged, and normal live
+admission still checks conflicts, dependencies, scope and pinned evidence.
+The CLI supplies the resolved exact PR to the workflow context only for
 explicit planning resume. `roadmap_amendment.py` preserves immutable
 private raw snapshots by SHA-256 under `roadmap-snapshots/`. A preexisting
 checkpoint without a snapshot may use the local Git blob from the stopped

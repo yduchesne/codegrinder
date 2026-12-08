@@ -642,8 +642,9 @@ When a completed planner asks for a missing design decision, use
 `grind resume --pr PR_ID --prompt-file correction.md`. This retains the
 existing PR, branch and attempt history. If planning is blocked by
 insufficient allowed paths, merge a separate roadmap amendment, pull it
-into the original checkout, and run `grind resume --pr PR_ID` without
-supplemental instructions. Only a compatible amendment is admitted;
+into the original checkout, and run `grind resume` without supplemental
+instructions. The unique eligible stopped PR is selected automatically;
+use `--pr PR_ID` if multiple candidates exist. Only a compatible amendment is admitted;
 existing execution evidence and budgets remain intact. See the [workarounds guide](docs/TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
 for options and recovery limits.
 

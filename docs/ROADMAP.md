@@ -397,8 +397,9 @@ reconciliation; adding or removing PRs also changes the definition.
 
 Stop the runner, authorize the roadmap change in the original checkout
 (prefer a separate reviewed roadmap-only PR), then pull the merged change
-and run `grind resume --pr PR_ID` with the original CLI configuration
-overrides. No extra flag or correction file is required when the amendment
+and run `grind resume` with the original CLI configuration overrides.
+The unique eligible stopped PR is inferred; specify `--pr PR_ID` if needed.
+No extra flag or correction file is required when the amendment
 adds allowed paths to the stopped PR. Optional supplemental instructions
 may still be supplied.
 

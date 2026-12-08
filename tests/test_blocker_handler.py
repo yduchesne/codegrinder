@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from codegrinder import blocker_handler as handler, engine, operator_resume
+from codegrinder import blocker_handler as handler, engine, operator_resume, recovery_guidance
 from codegrinder.config import ConfigurationError, load_config
 from codegrinder.interfaces import PreflightResult
 from codegrinder.prompt_artifacts import PromptArtifactError
@@ -225,7 +225,9 @@ class TestBlockerWorkflow(unittest.TestCase):
         self.roadmap.write_text(raw.replace("### Allowed Paths\n", "### Allowed Paths\n- catalog/codec.py\n", 1))
         with self.assertRaisesRegex(engine.StopWorkflow, "ROADMAP_CHANGED"):
             self.new_worker()
-        amended = self.new_worker(roadmap_resume_pr=PID)
+        selected = recovery_guidance.infer_resume_pr(old)
+        self.assertEqual(PID, selected)
+        amended = self.new_worker(roadmap_resume_pr=selected)
         self.worker = amended
         self.entry = amended.entry(PID)
         self.assertEqual(old["roadmap_definition_sha256"], amended.state["roadmap_definition_sha256"])

@@ -276,10 +276,12 @@ merging it, from the original checkout on the base branch:
 
 ```bash
 git pull --ff-only origin main
-grind resume --pr D04-D --conf out/grind.toml --merge-mode auto
+grind resume --conf out/grind.toml --merge-mode auto
 ```
 
-Replace the PR ID, base branch and configuration options as appropriate.
+Replace the base branch and configuration options as appropriate.
+Codegrinder selects the unique eligible stopped PR. If multiple stopped PRs
+qualify, specify `--pr PR_ID`; if none qualifies, inspect `grind explain`.
 No `--prompt-file` is required for an additive active scope correction;
 you can still supply one if you have additional guidance. The old
 definition must be provable from a private saved snapshot or the stopped
@@ -311,7 +313,10 @@ If you invoke `grind run` when a deliberate stop requires `resume`, the CLI refu
 | Unpublished stopped work must be abandoned and planned afresh in a separate branch | `grind run --pr ID --force`, subject to its safety checks |
 | Published PR/worktree changed outside Codegrinder, another worker is active, or budget is exhausted | Stop and reconcile; neither resume nor force bypasses these safeguards |
 
-The resume command accepts at most one of `--prompt`, `--prompt-file`, or `--ci`.
+The resume command accepts an optional `--pr` and at most one of
+`--prompt`, `--prompt-file`, or `--ci`. Omitting the PR selects only a
+unique eligible stopped checkpoint; it never silently switches modes
+or falls back to ordinary run.
 A prompt is required for a fresh blocked-planning continuation unless
 an admissible active scope amendment provides the context. Use the mode
 shown by the recovery hint. For `--prompt-file`, create the file with

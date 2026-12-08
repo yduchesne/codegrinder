@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -87,7 +88,7 @@ class TestCli(unittest.TestCase):
         self.assertIsNone(args.guide)
 
     def test_inconsistent_syntax_includes_discovery_guidance(self):
-        for args in (["resume"], ["run", "--ci"],
+        for args in (["resume", "--pr"], ["run", "--ci"],
                      ["resume", "--pr", "PR-001", "--ci", "--prompt", "x"]):
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as err:
                 with self.assertRaises(SystemExit) as exc:
@@ -111,6 +112,80 @@ class TestCli(unittest.TestCase):
                 controller.return_value.resume.assert_called_once_with(pr_id="PR-001", prompt=None)
                 controller.return_value.run.assert_not_called()
                 self.assertEqual("PR-001", controller.call_args.kwargs["context"].roadmap_resume_pr)
+
+    def test_implicit_resume_selects_saved_stopped_pr_before_orchestrator_construction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guide = root / "guide.md"
+            guide.write_text("Guide")
+            directory = root / "state"
+            directory.mkdir(mode=0o700)
+            state_file = directory / "state.json"
+            config = root / "grind.toml"
+            config.write_text("")
+            result = {
+                "stage": "BLOCKER", "step": "blocker", "attempt_id": "PR-002-00000002",
+                "execution_status": "SUCCEEDED", "functional_outcome": "BLOCKED", "verdict": "OPERATOR_REQUIRED",
+            }
+            entry = {
+                "stage": "STOPPED", "stopped_reason": "PLANNING_BLOCKED: scope",
+                "active_blocker": {}, "execution": {"stage": "BLOCKER", "status": "SUCCEEDED", "step_result": result},
+            }
+            state_file.write_text(json.dumps({"prs": {"PR-001": {"stage": "DONE"}, "PR-002": entry}}))
+            original = state_file.read_bytes()
+            args = ["resume", "--conf", str(config), "--merge-mode", "auto", "-r", str(SAMPLE), "-g", str(guide)]
+            with (
+                patch.object(cli, "_repo_root", return_value=root),
+                patch.object(cli, "state_directory", return_value=directory),
+                patch.object(cli, "DefaultOrchestrator") as controller,
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                controller.return_value.resume.return_value = 0
+                self.assertEqual(0, cli.main(args))
+                controller.return_value.resume.assert_called_once_with(pr_id="PR-002", prompt=None)
+                controller.return_value.run.assert_not_called()
+                self.assertEqual("PR-002", controller.call_args.kwargs["context"].roadmap_resume_pr)
+                self.assertEqual("auto", controller.call_args.kwargs["context"].cli_merge_mode)
+                self.assertIn("Selected stopped PR: PR-002", out.getvalue())
+            self.assertEqual(original, state_file.read_bytes())
+
+    def test_implicit_resume_refuses_ambiguous_missing_or_invalid_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guide = root / "guide.md"
+            guide.write_text("Guide")
+            directory = root / "state"
+            directory.mkdir(mode=0o700)
+            state_file = directory / "state.json"
+            result = {
+                "stage": "PLAN", "step": "plan", "attempt_id": "PR-001-00000001",
+                "execution_status": "SUCCEEDED", "functional_outcome": "BLOCKED", "verdict": "BLOCKED",
+            }
+            entry = {
+                "stage": "STOPPED", "stopped_reason": "PLANNING_BLOCKED: scope",
+                "execution": {"stage": "PLAN", "status": "SUCCEEDED", "step_result": result},
+            }
+            args = ["resume", "-r", str(SAMPLE), "-g", str(guide)]
+            for raw, code in (
+                (json.dumps({"prs": {"PR-001": entry, "PR-002": entry}}), "RESUME_SELECTION_AMBIGUOUS"),
+                (json.dumps({"prs": {"PR-001": {"stage": "PLAN"}}}), "RESUME_SELECTION_NONE"),
+                ("not JSON", "RESUME_SELECTION_STATE_INVALID"),
+            ):
+                state_file.write_text(raw)
+                with (
+                    self.subTest(code=code),
+                    patch.object(cli, "_repo_root", return_value=root),
+                    patch.object(cli, "state_directory", return_value=directory),
+                    patch.object(cli, "DefaultOrchestrator") as controller,
+                    contextlib.redirect_stderr(io.StringIO()) as err,
+                ):
+                    self.assertEqual(2, cli.main(args))
+                    self.assertIn(code, err.getvalue())
+                    controller.assert_not_called()
+                    if code == "RESUME_SELECTION_AMBIGUOUS":
+                        self.assertIn("--pr PR_ID", err.getvalue())
+                        self.assertNotIn("Recommended command:", err.getvalue())
+                self.assertEqual(raw, state_file.read_text())
 
     def test_unknown_subcommand(self):
         with contextlib.redirect_stderr(io.StringIO()):
