@@ -52,7 +52,8 @@ from .selection_override import (
 )
 from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
-from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, validate_resume
+from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, pending_prompt, validate_resume
+from . import roadmap_amendment
 from . import blocker_handler, budget_recovery, hosted_ci, parallel_review, recovery_guidance
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
@@ -401,6 +402,7 @@ class DefaultOrchestrator:
             *guide_selection.manifest(),
         ]
         self.state_file = self.state_dir / "state.json"
+        self.pending_roadmap_amendment: roadmap_amendment.Amendment | None = None
         if self.state_file.exists():
             self.state = load_json(self.state_file)
             if (not isinstance(self.state, dict) or not isinstance(self.state.get("prs"), dict)
@@ -408,13 +410,19 @@ class DefaultOrchestrator:
                 raise StopWorkflow("WORKFLOW_STATE_INVALID")
             input_status = roadmap_input_status(self.state, self.hash, self.definition_hash,
                                                 legacy_roadmap_definitions(self.config))
-            if input_status == "LEGACY_CHANGED":
+            if input_status in {"DEFINITION_CHANGED", "LEGACY_CHANGED"} and context.roadmap_resume_pr is not None:
+                # Stage a candidate only. Live stopped-attempt validation and
+                # the atomic resume admission own acceptance of new pins.
+                self.pending_roadmap_amendment = roadmap_amendment.prepare(
+                    self, context.roadmap_resume_pr, roadmap_bytes,
+                )
+            elif input_status == "LEGACY_CHANGED":
                 raise StopWorkflow(
                     "ROADMAP_CHANGED: legacy checkpoint requires the original exact roadmap bytes "
                     "before migration; restore them or explicitly reconcile"
                 )
-            if input_status in {"DEFINITION_CHANGED", "INVALID"}:
-                raise StopWorkflow("ROADMAP_CHANGED: execution definition or fingerprint invalid; reconcile before continuing")
+            elif input_status in {"DEFINITION_CHANGED", "INVALID"}:
+                raise StopWorkflow("ROADMAP_CHANGED: use explicit grind resume for a compatible blocked-planning amendment")
             if self.state.get("guide_sha256") != self.guide_hash:
                 raise StopWorkflow("GUIDE_CHANGED: stop and reconcile the guide before continuing")
             config_status = configuration_input_status(
@@ -468,7 +476,8 @@ class DefaultOrchestrator:
                                 "to_sha256": self.configuration_sha256})
                 self.state["configuration_sha256"] = self.configuration_sha256
             # Migrate compatible legacy pins, without changing execution evidence.
-            self.state["roadmap_definition_sha256"] = self.definition_hash
+            if self.pending_roadmap_amendment is None:
+                self.state["roadmap_definition_sha256"] = self.definition_hash
         else:
             self.state = {"roadmap_sha256": self.hash, "roadmap_definition_sha256": self.definition_hash,
                           "roadmap_input_history": [], "guide_sha256": self.guide_hash,
@@ -495,6 +504,8 @@ class DefaultOrchestrator:
         self.state["guide_sources"] = guide_selection.manifest()
         self.state["guide_lookup"] = guide_selection.mode
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        if self.pending_roadmap_amendment is None:
+            roadmap_amendment.preserve_snapshot(self.state_dir, roadmap_bytes)
         self.logs = WorkflowEventLogger(self.state_dir, context.logging)
         self.logs.emit("WORKFLOW_INITIALIZED", state="INITIALIZED", disposition="SUCCEEDED")
         self.logs.emit("MERGE_POLICY_SELECTED", step="merge", state="INITIALIZED",
@@ -2161,21 +2172,26 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                            state="PREFLIGHT", disposition="SUCCEEDED",
                            duration_ms=int((time.monotonic()-started)*1000))
 
-    def resume(self, *, pr_id: str, prompt: bytes) -> int:
-        """Explicitly continue a blocked planning stage with private operator input."""
-        return self.run(pr_id=pr_id, resume_prompt=prompt)
+    def resume(self, *, pr_id: str, prompt: bytes | None = None) -> int:
+        """Explicitly continue a blocked planning stage, including compatible roadmap edits."""
+        return self.run(pr_id=pr_id, resume_prompt=prompt, resume_planning=True)
 
     def resume_ci(self, *, pr_id: str) -> int:
         """Re-enter hosted qualification after an explicitly authorized stop."""
         return self.run(pr_id=pr_id, resume_hosted_ci=True)
 
     def run(self, *, pr_id: str | None = None, force: bool = False,
-            resume_prompt: bytes | None = None, resume_hosted_ci: bool = False) -> int:
+            resume_prompt: bytes | None = None, resume_hosted_ci: bool = False,
+            resume_planning: bool = False) -> int:
         """Preflight, optional explicit selection/supersession/continuation, then run."""
-        if resume_hosted_ci and (pr_id is None or force or resume_prompt is not None):
+        planning = resume_planning or resume_prompt is not None
+        if resume_hosted_ci and (pr_id is None or force or planning):
             raise StopWorkflow("RESUME_SELECTION_INVALID")
-        if resume_prompt is not None and (pr_id is None or force):
+        if planning and (pr_id is None or force):
             raise StopWorkflow("RESUME_SELECTION_INVALID")
+        amendment = self.pending_roadmap_amendment
+        if amendment is not None and (not planning or amendment.pr_id != pr_id):
+            raise StopWorkflow("ROADMAP_AMENDMENT_EXPLICIT_RESUME_REQUIRED")
         if force and pr_id is None:
             raise StopWorkflow("FORCE_REQUIRES_PR: -f/--force requires --pr")
 
@@ -2194,17 +2210,42 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                     self.preflight()
                     self.reconcile_completed()
                     hosted_ci.admit_resume(self, pr_id)
-                elif resume_prompt is not None:
+                elif planning:
                     assert pr_id is not None
                     # No worker refresh or state transition until the saved
                     # stopped attempt and existing publication are proven.
                     selected_pr(self.config, self.state, pr_id, check_dependencies=False)
                     self._check_authentication((GITHUB,), refresh=False, force=True)
+                    if resume_prompt is None:
+                        resume_prompt = (amendment.supplemental_prompt() if amendment is not None
+                                         else pending_prompt(self, pr_id))
                     validate_resume(self, pr_id, resume_prompt)
+                    if amendment is not None:
+                        old_pr = next(pr for pr in amendment.old_config["prs"] if pr["id"] == pr_id)
+                        # A scope expansion cannot retroactively legitimize
+                        # an out-of-scope old candidate.
+                        validate_paths(modified_paths(self.wt(pr_id), self.config["base_branch"]),
+                                       old_pr["allowed_paths"])
                     self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()
                     self.reconcile_completed()
-                    admit_resume(self, pr_id, resume_prompt)
+                    if amendment is None:
+                        admit_resume(self, pr_id, resume_prompt)
+                    else:
+                        # Recheck admissibility immediately before the shared
+                        # atomic state save; no agent sees uncommitted pins.
+                        def accept_amendment(record: dict) -> None:
+                            roadmap_amendment.compatible_changes(
+                                amendment.old_config, self.config, self.state, pr_id,
+                            )
+                            validate_paths(modified_paths(self.wt(pr_id), self.config["base_branch"]),
+                                           old_pr["allowed_paths"])
+                            roadmap_amendment.commit(self, amendment, record)
+
+                        admit_resume(self, pr_id, resume_prompt, on_admit=accept_amendment)
+                        self.pending_roadmap_amendment = None
+                        self.logs.emit("ROADMAP_AMENDMENT_ACCEPTED", pr_id=pr_id, step="plan",
+                                       state=self.entry(pr_id)["stage"], disposition="SUCCEEDED")
                 elif pr_id is None:
                     # Do not refresh agent credentials while a prior worker may
                     # still be alive. Recovery retains ownership of that decision.
@@ -2243,7 +2284,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                                error_code=safe_error_code(exc))
                 print(f"STOP: {exc}", file=sys.stderr)
                 self._print_recovery(pr_id, error=exc,
-                                     requested="ci" if resume_hosted_ci else "plan" if resume_prompt is not None else "run")
+                                     requested="ci" if resume_hosted_ci else "plan" if planning else "run")
                 return 2
             if self.state.pop("authentication_suspension", None) is not None:
                 self.save()

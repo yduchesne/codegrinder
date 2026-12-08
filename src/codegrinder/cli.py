@@ -19,7 +19,7 @@ from .initialization import initialize_project
 from .authentication import AuthenticationMonitor, format_report, targets_for
 from .operator_resume import prompt_bytes
 from .diagnostic_state import _read_state
-from .recovery_guidance import manual, rejected_command, workflow_hint
+from .recovery_guidance import infer_resume_pr, manual, rejected_command, workflow_hint
 from .run_logging import safe_error_code
 
 
@@ -28,7 +28,8 @@ class GuidanceParser(argparse.ArgumentParser):
         self.print_usage(sys.stderr)
         print(f"{self.prog}: error: {message}", file=sys.stderr)
         if self.prog.endswith(" resume") or any(flag in message for flag in ("--ci", "--prompt", "--prompt-file")):
-            print("A deliberate stop requires an exact PR and one resume mode. "
+            print("Resume selects a unique stopped PR or requires --pr to disambiguate. "
+                  "Use --ci for eligible review/CI stops and a prompt for planning unless an amendment suffices. "
                   "An ordinary interruption uses grind run. Inspect grind explain for the actual command.",
                   file=sys.stderr)
         print("Use grind --help, grind run --help or grind resume --help for valid options. "
@@ -70,18 +71,20 @@ def parser() -> argparse.ArgumentParser:
     resume = commands.add_parser(
         "resume", help="Continue stopped planning or re-enter hosted CI",
         description="Resume the same PR after a blocked PLAN, REPLAN or eligible review/CI stop. "
+                    "Accepts compatible roadmap amendments on explicit planning resume. "
                     "Preserves the branch, worktree, attempts and all review gates.",
     )
-    resume.add_argument("--pr", required=True, metavar="PR_ID", help="Exact stopped roadmap PR identifier")
-    supplemental = resume.add_mutually_exclusive_group(required=True)
-    supplemental.add_argument("--prompt", metavar="CONTENT", help="Supplemental planning instructions")
+    resume.add_argument("--pr", metavar="PR_ID",
+                        help="Exact stopped roadmap PR identifier (default: the unique eligible stopped PR)")
+    supplemental = resume.add_mutually_exclusive_group()
+    supplemental.add_argument("--prompt", metavar="CONTENT", help="Supplemental planning instructions (optional for an additive scope amendment)")
     supplemental.add_argument("--prompt-file", type=Path, metavar="PATH", help="UTF-8 file with supplemental instructions")
     supplemental.add_argument("--ci", action="store_true",
                               help="Reconcile an eligible REVIEW_STOP or CI stop and wait for hosted CI again")
     resume.add_argument("--merge-mode", choices=MERGE_MODES, help="Override merge policy for this invocation")
     resume.add_argument("--conf", dest="resume_conf", type=Path, metavar="PATH", help="Optional TOML configuration")
     resume.add_argument("-g", "--guide", type=Path, metavar="PATH", help="Use the original authoring guide")
-    resume.add_argument("-r", "--roadmap", type=Path, metavar="PATH", help="Use the original roadmap")
+    resume.add_argument("-r", "--roadmap", type=Path, metavar="PATH", help="Use the original roadmap path, including any compatible amendment")
     detail = commands.add_parser(
         "explain", help="Show read-only configuration and saved workflow status",
         description="Show the recommended recovery action, configuration and saved PR progress without executing agents or contacting GitHub.",
@@ -193,9 +196,15 @@ def main(argv: list[str] | None = None) -> int:
         repo = _repo_root()
         state_dir = state_directory(repo, roadmap)
         supplemental_input = (prompt_bytes(prompt=args.prompt, prompt_file=args.prompt_file)
-                              if args.command == "resume" and not args.ci else None)
+                              if args.command == "resume" and (args.prompt is not None or args.prompt_file is not None) else None)
         planner, coder, reviewer = configuration.adapters()
         with single_runner(state_dir):
+            if args.command == "resume" and args.pr is None:
+                saved, status = _read_state(state_dir)
+                if status.startswith("INVALID"):
+                    raise StopWorkflow("RESUME_SELECTION_STATE_INVALID: saved state is unreadable")
+                args.pr = infer_resume_pr(saved, ci=args.ci)
+                print(f"Selected stopped PR: {args.pr}")
             context = WorkflowContext(
                 repo=repo, roadmap=roadmap, state_dir=state_dir, guide=guide,
                 configuration_sha256=configuration.sha256, logging=configuration.logging,
@@ -207,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
                 configuration_definition_data=configuration.definition_data,
                 configuration_merge_mode=configuration.merge_mode, cli_merge_mode=args.merge_mode,
                 recovery_cli_options=recovery_options,
+                roadmap_resume_pr=args.pr if args.command == "resume" and not args.ci else None,
             )
             orchestrator: Orchestrator = DefaultOrchestrator(
                 context=context, planner=planner, coder=coder, reviewer=reviewer,
@@ -215,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if args.command == "resume" and args.ci:
                 return orchestrator.resume_ci(pr_id=args.pr)
-            if supplemental_input is not None:
+            if args.command == "resume":
                 return orchestrator.resume(pr_id=args.pr, prompt=supplemental_input)
             if args.pr is not None:
                 return orchestrator.run(pr_id=args.pr, force=args.force)

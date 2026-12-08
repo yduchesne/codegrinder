@@ -41,9 +41,12 @@ class RecoveryHint:
             args = ["grind", "run"]
         elif self.action == "budget" and self.pid is not None:
             args = ["grind", "run", "--pr", self.pid]
-        elif self.action in ("plan", "ci") and self.pid is not None:
+        elif self.action in ("plan", "ci", "amend") and self.pid is not None:
             args = ["grind", "resume", "--pr", self.pid]
-            args.extend(["--prompt-file", "correction.md"] if self.action == "plan" else ["--ci"])
+            if self.action == "plan":
+                args.extend(["--prompt-file", "correction.md"])
+            elif self.action == "ci":
+                args.append("--ci")
         else:
             return None
         return shlex.join([*args, *options])
@@ -72,6 +75,17 @@ class RecoveryHint:
 
 def manual(code: str, message: str, pid: str | None = None, stage: str | None = None) -> RecoveryHint:
     return RecoveryHint("manual", code, message, pid, stage)
+
+
+def roadmap_amendment_hint(hint: RecoveryHint) -> RecoveryHint:
+    """Advisory only: the old definition and live evidence must still be proven."""
+    if hint.action != "plan" or hint.pid is None:
+        return manual("ROADMAP_CHANGED", "Restore pinned inputs or reconcile the roadmap before continuing.")
+    return replace(hint, action="amend", code="ROADMAP_AMENDMENT_PENDING",
+                   message="If the roadmap now contains an authorized additive scope correction, explicitly resume "
+                           "the stopped PR. Codegrinder must prove the prior definition and accept only compatible edits; "
+                           "add --prompt-file correction.md if additional instructions are needed.",
+                   eligibility="PENDING (roadmap amendment and live admission not verified)")
 
 
 def _stop_code(entry: dict) -> str:
@@ -297,6 +311,40 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
     return hint
 
 
+def infer_resume_pr(state: dict | None, *, ci: bool = False) -> str:
+    """Select a unique stopped resume candidate, never authorize its admission.
+
+    The CLI calls this under the runner lock, before constructing the
+    orchestrator (which may need the chosen PR to reconcile a roadmap).
+    Count candidates across both modes; never resolve ambiguity by guessing.
+    """
+    entries = {} if state is None else state.get("prs")
+    if not isinstance(entries, dict) or any(not isinstance(k, str) or not isinstance(v, dict)
+                                           for k, v in entries.items()):
+        raise ValueError("RESUME_SELECTION_STATE_INVALID: inspect grind explain -c state -d")
+    candidates: list[RecoveryHint] = []
+    for pid, entry in entries.items():
+        try:
+            validate_pr_identifier(pid)
+        except ValueError as exc:
+            raise ValueError("RESUME_SELECTION_STATE_INVALID: invalid saved PR identifier") from exc
+        if entry.get("stage") != "STOPPED":
+            continue
+        hint = entry_hint(pid, entry)
+        if hint.action in ("plan", "ci"):
+            candidates.append(hint)
+    if not candidates:
+        raise ValueError("RESUME_SELECTION_NONE: no eligible stopped PR; inspect grind explain")
+    if len(candidates) != 1:
+        identifiers = ", ".join(sorted(h.pid for h in candidates if h.pid is not None))
+        raise ValueError(f"RESUME_SELECTION_AMBIGUOUS: multiple stopped PRs ({identifiers}); specify --pr PR_ID")
+    candidate = candidates[0]
+    if candidate.action != ("ci" if ci else "plan"):
+        raise ValueError("RESUME_SELECTION_MODE_MISMATCH: use the resume mode shown by grind explain")
+    assert candidate.pid is not None
+    return candidate.pid
+
+
 def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryHint:
     """Explain refusals without advertising an action the same live check rejected."""
     if code == "ANOTHER_RUNNER_ACTIVE":
@@ -304,6 +352,12 @@ def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryH
     if code == "FORCE_REQUIRES_PR":
         return replace(hint, message="Remove --force for ordinary recovery. "
                        "A deliberately fresh cycle requires an exact --pr and separate safety checks. " + hint.message)
+    if code == "ROADMAP_CHANGED" and requested == "run" and hint.action == "plan":
+        return roadmap_amendment_hint(hint)
+    if code == "RESUME_SELECTION_AMBIGUOUS":
+        return manual(code, "Multiple stopped PRs qualify for selection; inspect the state and specify --pr PR_ID.")
+    if code == "RESUME_SELECTION_STATE_INVALID":
+        return manual(code, "Inspect the saved state; do not repair it by resetting or guessing the PR.")
     if code == "CONFIG_DUPLICATE":
         return manual(code, "Pass --conf only once, either before or after the command.")
     if code.startswith(("CONFIG_", "ROADMAP_", "GUIDE_", "AGENT_CONFIG_", "ATTEMPT_LIMITS_",

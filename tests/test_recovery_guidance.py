@@ -45,6 +45,9 @@ class TestRecoveryHint(unittest.TestCase):
         hint = self.assert_action(plan, "plan", "PLANNING_BLOCKED")
         self.assertEqual("grind resume --pr PR-001 --prompt-file correction.md", hint.command())
         self.assertIn("create correction.md", hint.message)
+        amendment = guidance.roadmap_amendment_hint(hint)
+        self.assertEqual("grind resume --pr PR-001 --conf custom.toml", amendment.command(("--conf", "custom.toml")))
+        self.assertEqual("ROADMAP_AMENDMENT_PENDING", amendment.code)
         self.assertNotIn("private", "\n".join(hint.lines()))
         blocker = stopped("BLOCKER", "OPERATOR_REQUIRED", "PLANNING_BLOCKED: private")
         blocker["active_blocker"] = {}
@@ -67,6 +70,33 @@ class TestRecoveryHint(unittest.TestCase):
             {"from": "STOPPED", "to": "WAIT_CI", "reason": "OPERATOR_RESUME_CI: " + PID + "-00000001"},
         ]
         self.assert_action(wait_failure, "run", "RECOVERY_ADMITTED")
+
+    def test_infer_resume_pr_selects_unique_candidate_without_authorizing_it(self):
+        plan = stopped("PLAN", "BLOCKED", "PLANNING_BLOCKED: missing scope", step="plan")
+        replan = stopped("REPLAN", "BLOCKED", "PLANNING_BLOCKED: correction", step="plan")
+        blocker = stopped("BLOCKER", "OPERATOR_REQUIRED", "PLANNING_BLOCKED: scope")
+        blocker["active_blocker"] = {}
+        review = stopped("REVIEW", "STOP", "REVIEW_STOP: pending")
+        for entry in (plan, replan, blocker):
+            state = {"prs": {PID: entry, "OLD-001": {"stage": "DONE"},
+                             "OLD-002": {**plan, "superseded_by": PID}}}
+            self.assertEqual(PID, guidance.infer_resume_pr(state))
+            with self.assertRaisesRegex(ValueError, "RESUME_SELECTION_MODE_MISMATCH"):
+                guidance.infer_resume_pr(state, ci=True)
+        state = {"prs": {PID: review}}
+        self.assertEqual(PID, guidance.infer_resume_pr(state, ci=True))
+        with self.assertRaisesRegex(ValueError, "RESUME_SELECTION_MODE_MISMATCH"):
+            guidance.infer_resume_pr(state)
+        for ci in (False, True):
+            with self.assertRaisesRegex(ValueError, "RESUME_SELECTION_AMBIGUOUS"):
+                guidance.infer_resume_pr({"prs": {PID: plan, "PR-002": review}}, ci=ci)
+            for state in (None, {"prs": {}}, {"prs": {PID: {"stage": "PLAN"}}},
+                          {"prs": {PID: running()}}):
+                with self.assertRaisesRegex(ValueError, "RESUME_SELECTION_NONE"):
+                    guidance.infer_resume_pr(state, ci=ci)
+        for state in ({"prs": []}, {"prs": {"invalid id": plan}}, {"prs": {PID: []}}):
+            with self.assertRaisesRegex(ValueError, "RESUME_SELECTION_STATE_INVALID"):
+                guidance.infer_resume_pr(state)
 
     def test_interruption_and_process_identity(self):
         self.assert_action(running(), "run", "RECOVERY_PENDING")

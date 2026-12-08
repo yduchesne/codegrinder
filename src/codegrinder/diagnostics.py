@@ -28,7 +28,7 @@ from .preflight import preflight_failure_reason, safe_preflight_code
 from .step_results import StepResult
 from .operator_resume import planning_resume_candidate
 from .hosted_ci import resume_candidate as ci_resume_candidate
-from .recovery_guidance import entry_hint, manual, workflow_hint
+from .recovery_guidance import entry_hint, manual, roadmap_amendment_hint, workflow_hint
 from .prompt_artifacts import PromptArtifactError, read_snapshot, valid_fingerprint
 from .prompt_templates import (
     PromptSelectionInfo, describe_prompt_inventory, describe_prompt_selections,
@@ -694,10 +694,22 @@ def _recovery_summary(snapshot: DiagnosticSnapshot, *, full: bool) -> list[str]:
                    or snapshot.selected_guide[0] is None):
         hint = manual("INPUTS_UNAVAILABLE", "Correct the checkout, roadmap or authoring guide before executing.")
     elif full and not _input_consistency(snapshot)[1]:
-        hint = manual("INPUTS_CHANGED", "Restore the pinned inputs or reconcile their changes before executing.")
+        consistency, _ = _input_consistency(snapshot)
+        roadmap = snapshot.roadmap_input
+        if (state is not None and roadmap.config is not None and roadmap.raw_sha256 is not None
+                and roadmap.definition_sha256 is not None
+                and "  Input consistency: CHANGED (roadmap)" in consistency
+                and roadmap_input_status(state, roadmap.raw_sha256, roadmap.definition_sha256,
+                                         legacy_roadmap_definitions(roadmap.config))
+                    in {"DEFINITION_CHANGED", "LEGACY_CHANGED"}):
+            candidate = workflow_hint(state, roadmap.config["prs"], attempt_limits=snapshot.config.attempt_limits)
+            hint = (roadmap_amendment_hint(candidate) if candidate.action == "plan"
+                    else manual("INPUTS_CHANGED", "Restore the pinned inputs or reconcile their changes before executing."))
+        else:
+            hint = manual("INPUTS_CHANGED", "Restore the pinned inputs or reconcile their changes before executing.")
     else:
-        roadmap = snapshot.roadmap_input.config if full else None
-        hint = workflow_hint(state, roadmap["prs"] if roadmap is not None else None,
+        parsed_roadmap = snapshot.roadmap_input.config if full else None
+        hint = workflow_hint(state, parsed_roadmap["prs"] if parsed_roadmap is not None else None,
                              attempt_limits=snapshot.config.attempt_limits)
     lines = hint.lines(snapshot.recovery_options)
     if not full:

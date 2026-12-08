@@ -1,14 +1,15 @@
 """Operator-authorized continuation of a completed, blocked planning attempt.
 
-This is not forced selection, crash recovery or permission to change the
-roadmap. The caller holds the workflow lock. Preserve the prior attempt and
+This is not forced selection or crash recovery. Roadmap amendments require
+separate compatibility proof and are committed with this admission.
+The caller holds the workflow lock. Preserve the prior attempt and
 validate its durable evidence before restoring its planning stage.
 """
 from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any, Callable, TypeGuard
 
 from . import publication
 from .config_identity import historical_budget_valid
@@ -356,7 +357,8 @@ def validate_resume(orch: Any, pid: str, data: bytes | None = None) -> tuple[dic
     return entry, record, stage, pending
 
 
-def admit_resume(orch: Any, pid: str, data: bytes) -> None:
+def admit_resume(orch: Any, pid: str, data: bytes, *,
+                 on_admit: Callable[[dict], None] | None = None) -> None:
     """Persist private input then atomically restore the exact stopped stage."""
     from .engine import utcnow
 
@@ -365,6 +367,8 @@ def admit_resume(orch: Any, pid: str, data: bytes) -> None:
     if not pending:
         aid = record["id"]
         pin = write_once(_prompt_path(orch, pid, aid), data)
+        if on_admit is not None:
+            on_admit(record)
         # A crash before this state write leaves the same immutable input
         # adoptable on retry. Different bytes must not replace the orphan.
         entry.setdefault("resume_prompts", []).append({"attempt_id": aid, "stage": stage, "pin": pin})
@@ -374,6 +378,18 @@ def admit_resume(orch: Any, pid: str, data: bytes) -> None:
         entry["stage"] = stage
         orch.save()
     orch.logs.emit("OPERATOR_RESUME", pr_id=pid, step=stage, state=stage, disposition="SUCCEEDED")
+
+
+def pending_prompt(orch: Any, pid: str) -> bytes:
+    """Read previously admitted input for an interrupted explicit resume."""
+    entry = orch.state["prs"].get(pid, {})
+    if entry.get("stage") not in ("PLAN", "REPLAN"):
+        raise ResumeError("RESUME_PROMPT_REQUIRED: supply --prompt or --prompt-file unless scope was expanded")
+    entry, record, _, pending = validate_resume(orch, pid)
+    if not pending:
+        raise ResumeError("RESUME_PROMPT_REQUIRED")
+    event = entry["resume_prompts"][-1]
+    return validate_prompt(read_pinned(_prompt_path(orch, pid, record["id"]), event["pin"]))
 
 
 def check_pending_resume(orch: Any, pid: str) -> None:

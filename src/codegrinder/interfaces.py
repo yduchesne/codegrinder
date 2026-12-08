@@ -32,6 +32,7 @@ class WorkflowContext:
     cli_merge_mode: str | None = None
     recovery_cli_options: tuple[str, ...] = ()  # presentation only; never part of execution identity
     configuration_definition_data: dict | None = None  # validated TOML; not persisted
+    roadmap_resume_pr: str | None = None  # explicit planning resume selection, not execution identity
 
 
 @runtime_checkable
@@ -39,7 +40,7 @@ class Orchestrator(Protocol):
     """Public contract for an executable, resumable roadmap workflow."""
 
     def run(self, *, pr_id: str | None = None, force: bool = False) -> int: ...
-    def resume(self, *, pr_id: str, prompt: bytes) -> int: ...
+    def resume(self, *, pr_id: str, prompt: bytes | None = None) -> int: ...
     def resume_ci(self, *, pr_id: str) -> int: ...
 
 
