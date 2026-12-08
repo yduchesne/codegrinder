@@ -397,7 +397,9 @@ The orchestrator appends the corresponding bundle after supplemental and
 applicable resume/mitigation input assembly, before persisting the exact
 prompt, admitting the attempt or invoking the adapter. The example
 source path, byte size and SHA-256 are recorded as a
-`structured_examples` manifest source. A missing or malformed bundle
+`structured_examples` manifest source. Each bundle identifies its workflow
+state and must contain at least two uniquely identified demonstrations.
+A missing, malformed, oversized, symlinked or wrong-state bundle
 fails closed before agent invocation. Historical frozen prompts and
 journals are not rewritten. A blocker prompt can contain examples inside
 the earlier blocked-planning input; these remain illustrations, not

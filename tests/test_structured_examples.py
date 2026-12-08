@@ -35,6 +35,7 @@ class TestStructuredExamples(unittest.TestCase):
                     response = case["response"]
                     validator.validate(response)
                     outcome = response["verdict"] if step == "review" else response["status"]
+                    self.assertNotIn(outcome, observed)
                     observed.add(outcome)
                     if step in {"plan", "replan"}:
                         if outcome == "BLOCKED":
@@ -66,7 +67,16 @@ class TestStructuredExamples(unittest.TestCase):
                 self.assertIn("ILLUSTRATIVE STRUCTURED RESPONSE EXAMPLES — " + step.upper(), prompt)
                 self.assertIn("Do not copy example paths", prompt)
                 self.assertIn("Return one structured response", prompt)
+                self.assertIn("takes precedence over supplemental template instructions", prompt)
+                self.assertIn("Do not treat any example disposition as a default", prompt)
+                self.assertEqual(prompt, structured_examples.append_examples("ACTUAL TASK", step, []))
                 bundle, source = structured_examples.load_bundle(step)
+                self.assertEqual(step.upper(), bundle["state"])
+                for other in structured_examples.EXAMPLE_STEPS:
+                    if other != step:
+                        other_bundle, _ = structured_examples.load_bundle(other)
+                        for case in other_bundle["examples"]:
+                            self.assertNotIn(json.dumps(case["id"]), prompt)
                 self.assertIn(json.dumps(bundle["examples"], indent=2, ensure_ascii=True), prompt)
                 self.assertEqual([{"role": "existing_source"}, source], sources)
                 self.assertEqual("structured_examples", source["role"])
@@ -77,21 +87,36 @@ class TestStructuredExamples(unittest.TestCase):
     def test_invalid_or_missing_bundle_is_not_silently_ignored(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(structured_examples, "EXAMPLE_ROOT", Path(tmp)):
             path = Path(tmp) / "plan.json"
-            with self.assertRaises(PromptArtifactError):
+            with self.assertRaisesRegex(PromptArtifactError, "PROMPT_ARTIFACT_UNREADABLE"):
                 structured_examples.load_bundle("plan")
             case = {"id": "example", "scenario": "Fictional case", "response": {}}
+            second = {**case, "id": "second"}
+            valid = {"version": 1, "state": "PLAN", "examples": [case, second]}
             for invalid in (
-                "not JSON", "[]", '{"version": true, "examples": []}',
-                json.dumps({"version": 2, "examples": [case]}),
-                json.dumps({"version": 1, "examples": []}),
-                json.dumps({"version": 1, "examples": [case, case]}),
-                json.dumps({"version": 1, "examples": [{**case, "response": []}]}),
-                json.dumps({"version": 1, "examples": [{**case, "scenario": " "}]}),
-                " " * (structured_examples.MAX_EXAMPLE_BYTES + 1),
+                "not JSON", "[]", json.dumps({**valid, "version": True}),
+                json.dumps({**valid, "version": 2}),
+                json.dumps({**valid, "state": "REVIEW"}),
+                json.dumps({k: v for k, v in valid.items() if k != "state"}),
+                json.dumps({**valid, "examples": []}),
+                json.dumps({**valid, "examples": [case]}),
+                json.dumps({**valid, "examples": [case, case]}),
+                json.dumps({**valid, "examples": [case, {**second, "response": []}]}),
+                json.dumps({**valid, "examples": [case, {**second, "scenario": " "}]}),
             ):
                 with self.subTest(value=invalid[:80]):
                     path.write_text(invalid, encoding="utf-8")
-                    with self.assertRaises(PromptArtifactError):
-                        structured_examples.append_examples("ACTUAL TASK", "plan", [])
+                    sources = []
+                    with self.assertRaisesRegex(PromptArtifactError, "PROMPT_EXAMPLES_INVALID"):
+                        structured_examples.append_examples("ACTUAL TASK", "plan", sources)
+                    self.assertEqual([], sources)
+            path.write_bytes(b"x" * (structured_examples.MAX_EXAMPLE_BYTES + 1))
+            with self.assertRaisesRegex(PromptArtifactError, "PROMPT_ARTIFACT_TOO_LARGE"):
+                structured_examples.load_bundle("plan")
+            path.unlink()
+            target = Path(tmp) / "outside.json"
+            target.write_text(json.dumps(valid), encoding="utf-8")
+            path.symlink_to(target)
+            with self.assertRaisesRegex(PromptArtifactError, "PROMPT_ARTIFACT_UNREADABLE"):
+                structured_examples.load_bundle("plan")
             with self.assertRaisesRegex(PromptArtifactError, "PROMPT_EXAMPLES_STEP_INVALID"):
                 structured_examples.load_bundle("../other")

@@ -25,9 +25,10 @@ def load_bundle(step: str) -> tuple[dict, dict]:
         bundle = json.loads(utf8(raw))
     except (ValueError, RecursionError) as exc:
         raise PromptArtifactError("PROMPT_EXAMPLES_INVALID") from exc
-    if (not isinstance(bundle, dict) or set(bundle) != {"version", "examples"}
+    if (not isinstance(bundle, dict) or set(bundle) != {"version", "state", "examples"}
             or type(bundle["version"]) is not int or bundle["version"] != 1
-            or not isinstance(bundle["examples"], list) or not bundle["examples"]):
+            or bundle["state"] != step.upper()
+            or not isinstance(bundle["examples"], list) or len(bundle["examples"]) < 2):
         raise PromptArtifactError("PROMPT_EXAMPLES_INVALID")
     seen: set[str] = set()
     for case in bundle["examples"]:
@@ -52,7 +53,9 @@ def append_examples(prompt: str, step: str, sources: list[dict]) -> str:
         + "response format, decision boundaries, and appropriate specificity. They are NOT "
         + "repository facts, actual findings, test evidence, or authorization to change scope. "
         + "Do not copy example paths, APIs, commands, IDs, or decisions into the real response. "
-        + "Any examples embedded in prior prompts are likewise illustrative, not evidence.\n"
+        + "Any examples embedded in prior prompts are likewise illustrative, not evidence. "
+        + "Do not treat any example disposition as a default. The core response contract "
+        + "takes precedence over supplemental template instructions.\n"
         + json.dumps(bundle["examples"], indent=2, ensure_ascii=True)
         + "\nEND ILLUSTRATIVE STRUCTURED RESPONSE EXAMPLES\n"
         + "Now respond only to the actual task above, using verified evidence and the supplied "
