@@ -532,7 +532,7 @@ also consumes a new slot if it was actually admitted for execution.
 
 When the next attempt would exceed a limit, Codegrinder saves the
 `MAX_ATTEMPTS_REACHED` reason, the applicable limits and observed counts,
-then transitions the PR to the terminal `BLOCKED` state. It does not
+then transitions the PR to `BLOCKED` until a compatible increase and live recovery checks permit continuation. It does not
 silently start a new plan. `STOPPED` remains the ordinary
 execution/policy-failure state; `BLOCKED` explicitly identifies an
 exhausted attempt budget.
@@ -1113,7 +1113,7 @@ for the full transition matrix and durable step-result contract.
 
 Unknown top-level keys or nested configuration keys, unsupported adapters, invalid model/provider ID syntax, invalid reasoning levels, malformed TOML, and invalid logging settings are refused. Explicit `--conf` pointing to a missing file is an error, but a missing **default** `./grind.toml` is allowed. For `run`, a missing roadmap, an unresolved or invalid authoring guide, or a nonexistent explicitly selected path is an error. `explain` is more tolerant about missing optional paths because its job is diagnostics, but it still reports invalid configuration.
 
-The roadmap specifies PR dependencies, allowed paths, validation commands and required checks; per-agent attempt budgets are configured in TOML. The roadmap also provides the default merge policy, which can be overridden operationally. Refer to [Roadmaps](ROADMAP.md) for the complete format and status rules. The implementation definition, non-policy configuration and guide are pinned when a run starts; status, merge policy and equivalent-format edits are supported between invocations, while other definition changes require explicit reconciliation.
+The roadmap specifies PR dependencies, allowed paths, validation commands and required checks; per-agent attempt budgets are configured in TOML. The roadmap also provides the default merge policy, which can be overridden operationally. Refer to [Roadmaps](ROADMAP.md) for the complete format and status rules. The implementation definition, non-policy configuration and guide are pinned when a run starts; status, merge policy and equivalent-format edits are supported between invocations, while compatible monotonic `max_attempts` increases are also supported; other definition changes require explicit reconciliation.
 
 For a conceptual overview of the state machine and injected interfaces, read [Architecture](ARCHITECTURE.md).
 
@@ -1189,4 +1189,9 @@ protect and retain them with the workflow state.
 
 ### Required hosted CI gate
 
-The existing roadmap `required-checks` names are used both at `WAIT_CI` before independent review and at `WAIT_MERGE` before requesting a merge. Each required name must be present and passing; missing/pending checks wait, skipped/cancelled/ambiguous checks cannot qualify. The gate does not have a separate agent model or `max_attempts` setting. A failed hosted check can enter an existing correction cycle only with verified actionable GitHub Actions job diagnostics; remaining plan/code/review budgets still apply. The same `--merge-mode` override is supported by `grind resume --pr ID --ci`, and never waives either hosted CI or independent review.
+The existing roadmap `required-checks` names are used at `WAIT_CI` after independent review and at `WAIT_MERGE` before requesting a merge. Review and GitHub Actions run concurrently by default after publication; there is no new configuration setting. Each required name must be present and passing; missing/pending checks wait, skipped/cancelled/ambiguous checks cannot qualify. The gate does not have a separate agent model or `max_attempts` setting. A passing review with failed hosted checks enters a correction cycle only with verified actionable GitHub Actions job diagnostics. A rejected review enters a single correction cycle with both the full reviewer plan and all bounded available CI failure observations, whether or not obsolete-run cancellation succeeds; the existing plan/code/review budgets still apply. The same `--merge-mode` override is supported by `grind resume --pr ID --ci`, and never waives either hosted CI or independent review.
+
+
+### Increase attempt budgets for an existing workflow
+
+A `max_attempts` increase is a narrow operational configuration change permitted against the exact previous TOML execution-definition fingerprint. Existing explicit/default/inherited limits may rise without changing any other non-policy definition; the effective adapter routing schedule and identities must stay unchanged. The allowed range remains 1–100 and no effective step limit may decrease. Old attempt records retain their original limit, ordinal and journal; the workflow records the monotonic limit history separately. If the CLI is budget-blocked, its Recovery section gives all required minimum new values and an executable `grind run --pr ID` command with the current explicit options. New correction feedback is pinned before budget checking; successful locked reconciliation continues the same PR rather than consuming another review attempt. A legacy checkpoint without sufficient identity or feedback evidence fails closed.

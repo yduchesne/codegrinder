@@ -15,6 +15,7 @@ from . import publication
 from .operator_resume import (
     ResumeError, _attempt_id, _blocked_planning, validate_blocked_source, validate_resume,
 )
+from .config_identity import historical_budget_valid
 from .prompt_artifacts import (
     fingerprint, json_bytes, read_pinned, source_entry, utf8,
     valid_fingerprint, validate_prompt_input, write_once,
@@ -173,9 +174,8 @@ def _validated_result(orch: Any, pid: str, context: dict, record: dict, *, live:
                 != [record["step_result"]]
             or (live and entry.get("last_step_result") != record["step_result"])
             or len(matched) != 1 or matched[0].get("stage") != "BLOCKER" or matched[0].get("step") != "blocker"
-            or record.get("attempt_budget") != {
-                "step": "blocker", "number": matched[0].get("number"), "limit": orch.attempt_limits["blocker"],
-            }
+            or not historical_budget_valid(orch.state, orch.attempt_limits, record.get("attempt_budget"),
+                                           "blocker", matched[0].get("number"))
             or (orch.routing_active and (matched[0].get("selected_adapter") != record.get("selected_adapter")
                 or matched[0].get("from_attempt") != record.get("matched_from_attempt")
                 or not isinstance(record.get("selected_adapter"), dict)))):

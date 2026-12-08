@@ -229,5 +229,46 @@ class TestConfig(unittest.TestCase):
                 load_config(cwd=Path(d))
 
 
+class TestBudgetConfigurationIdentity(unittest.TestCase):
+    def test_proves_increases_to_default_explicit_and_inherited_limits(self):
+        from codegrinder.config_identity import configuration_input_status, definition_sha256
+        for old, new, old_limits, new_limits in (
+            ({}, {"steps": {"plan": {"max_attempts": 9}}},
+             {"plan": 3, "code": 3, "review": 3, "blocker": 3},
+             {"plan": 9, "code": 3, "review": 3, "blocker": 9}),
+            ({"steps": {"plan": {"max_attempts": 8}, "code": {"max_attempts": 8},
+                        "review": {"max_attempts": 8}}},
+             {"steps": {"plan": {"max_attempts": 9}, "code": {"max_attempts": 10},
+                        "review": {"max_attempts": 8}}},
+             {"plan": 8, "code": 8, "review": 8, "blocker": 8},
+             {"plan": 9, "code": 10, "review": 8, "blocker": 9}),
+        ):
+            with self.subTest(new=new):
+                state = {"configuration_sha256": "a" * 64,
+                         "configuration_definition_sha256": definition_sha256(old),
+                         "attempt_limits": old_limits}
+                self.assertEqual("BUDGET_INCREASE", configuration_input_status(
+                    state, "b" * 64, definition_sha256(new), current_data=new, current_limits=new_limits))
+                self.assertEqual(old_limits, state["attempt_limits"])
+                self.assertEqual("DEFINITION_CHANGED", configuration_input_status(
+                    state, "b" * 64, definition_sha256(new), current_data=new,
+                    current_limits={**new_limits, "code": 1}))
+                changed = {**new, "logging": {"stdout": False}}
+                self.assertEqual("DEFINITION_CHANGED", configuration_input_status(
+                    state, "b" * 64, definition_sha256(changed), current_data=changed, current_limits=new_limits))
+
+    def test_historical_limits_remain_valid_but_unrecorded_limits_do_not(self):
+        from codegrinder.config_identity import historical_budget_valid, historical_limits
+        old = {"plan": 8, "code": 8, "review": 8, "blocker": 8}
+        new = {**old, "plan": 10, "blocker": 10}
+        state = {"attempt_limit_history": [{"from": old, "to": new}]}
+        self.assertEqual([old, new], historical_limits(state, new))
+        for limit, valid in ((8, True), (9, False), (10, True), (7, False), (11, False)):
+            self.assertEqual(valid, historical_budget_valid(
+                state, new, {"step": "plan", "number": 8, "limit": limit}, "plan", 8))
+        with self.assertRaisesRegex(ValueError, "ATTEMPT_LIMIT_HISTORY_INVALID"):
+            historical_limits(state, old)
+
+
 if __name__ == "__main__":
     unittest.main()

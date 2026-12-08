@@ -10,6 +10,7 @@ import re
 import shlex
 
 from .hosted_ci import resume_candidate as ci_resume_candidate
+from . import budget_recovery
 from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
 from .recovery import (
@@ -38,6 +39,8 @@ class RecoveryHint:
     def command(self, options: tuple[str, ...] = ()) -> str | None:
         if self.action == "run":
             args = ["grind", "run"]
+        elif self.action == "budget" and self.pid is not None:
+            args = ["grind", "run", "--pr", self.pid]
         elif self.action in ("plan", "ci") and self.pid is not None:
             args = ["grind", "resume", "--pr", self.pid]
             args.extend(["--prompt-file", "correction.md"] if self.action == "plan" else ["--ci"])
@@ -56,6 +59,8 @@ class RecoveryHint:
                           "  Use the original checkout and pinned inputs; retain any original CLI overrides."])
             if self.action == "run":
                 lines.append("  Normal run reconciles saved work and follows roadmap order; it does not force a restart.")
+            elif self.action == "budget":
+                lines.append("  This command continues the same PR and preserves consumed attempts; do not use --force.")
             lines.append("  Recovery remains subject to the runner lock and live evidence checks.")
         elif self.action != "none":
             lines.append("  No automatic execution command recommended until this condition is resolved.")
@@ -107,7 +112,8 @@ def _admitted_ci(entry: dict, record: dict) -> bool:
             and admission.get("reason") == "OPERATOR_RESUME_CI: " + record["id"])
 
 
-def entry_hint(pid: str, entry: dict, *, observed: str | None = None) -> RecoveryHint:
+def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
+               attempt_limits: dict | None = None) -> RecoveryHint:
     """Describe a local candidate, never assert that live admission will pass."""
     try:
         validate_pr_identifier(pid)
@@ -150,6 +156,20 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None) -> Recover
         return RecoveryHint("none", "SUPERSEDED", "This checkpoint was superseded; do not resume it.", pid, stage,
                             "NO (superseded)")
     if stage == "BLOCKED":
+        stop = budget_recovery.candidate(pid, entry)
+        if stop is not None:
+            limits = attempt_limits if attempt_limits is not None else entry["blocked_attempt_limits"]
+            missing = budget_recovery.missing_limits(stop, limits)
+            if any(n > 100 for n in missing.values()):
+                return manual("ATTEMPT_BUDGET_EXHAUSTED", "The required limit exceeds the supported maximum of 100.", pid, stage)
+            if missing:
+                settings = ", ".join(f"steps.{step}.max_attempts = {n} (or higher)" for step, n in missing.items())
+                message = ("Increase the following limits in grind.toml (or your --conf file): " + settings
+                           + ". Then run the command below. Existing attempts and feedback are preserved.")
+            else:
+                message = "The configured limits permit continuation. Run the command below to reconcile the saved stop."
+            return RecoveryHint("budget", "ATTEMPT_BUDGET_EXHAUSTED" if missing else "ATTEMPT_BUDGET_RESUME_READY",
+                                message, pid, stage, "PENDING (budget increase and live reconciliation required)")
         return manual("ATTEMPT_BUDGET_EXHAUSTED" if str(entry.get("blocked_reason", "")).startswith(
             "MAX_ATTEMPTS_REACHED:") else "BLOCKED",
             "Resolve the recorded block; neither run nor resume bypasses attempt budgets.", pid, stage)
@@ -192,6 +212,9 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None) -> Recover
             return RecoveryHint("run", "RECOVERY_ADMITTED", "Continuation is already admitted; use normal run.",
                                 pid, stage, "PENDING (run must reconcile admitted continuation)")
         return manual("RECOVERY_BLOCKED", "The failed attempt requires reconciliation before another invocation.", pid, stage)
+    if isinstance(record, dict) and budget_recovery.unlaunched_admitted(entry, record):
+        return RecoveryHint("budget", "RECOVERY_ADMITTED", "Budget continuation already admitted; continue the same PR.",
+                            pid, stage, "PENDING (ordinary run; live reconciliation required)")
     if isinstance(record, dict) and record.get("status") == "SUPERSEDED":
         return manual("INVALID_ATTEMPT", "Superseded attempt lacks a corresponding checkpoint marker.", pid, stage)
     if record is None and stage in ACTIVE_STAGES - {"PLAN", "WAIT_MERGE"}:
@@ -203,7 +226,14 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None) -> Recover
             return manual("RECOVERY_BLOCKED", "A successful attempt did not advance; reconcile its outcome.", pid, stage)
     if stage in ("WAIT_CI", "WAIT_MERGE"):
         subject = "required hosted CI" if stage == "WAIT_CI" else "the GitHub merge"
-        return RecoveryHint("run", stage, f"If the runner is no longer active, continue waiting for {subject}.",
+        message = f"If the runner is no longer active, continue waiting for {subject}."
+        review_observation = entry.get("review_observation")
+        if stage == "WAIT_CI" and isinstance(review_observation, dict):
+            if review_observation.get("verdict") == "PASS":
+                message = "Independent review passed; continue waiting for required hosted CI after the runner exits."
+            elif review_observation.get("verdict") == "CHANGES_REQUIRED":
+                message = "Review requires changes; resume CI diagnostic collection and corrective planning after the runner exits."
+        return RecoveryHint("run", stage, message,
                             pid, stage, "PENDING (ordinary run)")
     if stage == "PLAN" and record is None:
         return RecoveryHint("run", "READY_TO_RUN", "Start or continue the next eligible roadmap PR.", pid, stage,
@@ -213,7 +243,7 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None) -> Recover
 
 
 def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
-                  requested_pr: str | None = None) -> RecoveryHint:
+                  requested_pr: str | None = None, attempt_limits: dict | None = None) -> RecoveryHint:
     """Prioritize unfinished work over historical completed/superseded entries.
 
     The state-only view intentionally does not read the roadmap or guide.
@@ -228,7 +258,7 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
         ordered = [pr["id"] for pr in prs]
     else:
         ordered = sorted(entries)
-    hints = {pid: entry_hint(pid, entries[pid]) for pid in ordered if pid in entries}
+    hints = {pid: entry_hint(pid, entries[pid], attempt_limits=attempt_limits) for pid in ordered if pid in entries}
     if prs is not None:
         for pr in prs:
             pid = pr["id"]
@@ -239,7 +269,7 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
             elif pr.get("status") == "DONE" and not is_completed(entry.get("stage")):
                 hints[pid] = manual("MERGE_UNVERIFIED", "Reconcile the declared completion with GitHub.", pid)
     # A live or unreconciled worker anywhere in the workflow takes precedence.
-    attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci")
+    attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci", "budget")
                  or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING",
                                "PUBLISH_RECONCILIATION_PENDING", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
                                "WAIT_CI", "WAIT_MERGE")]
@@ -280,13 +310,15 @@ def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryH
                         "ATTEMPT_ROUTING_", "DEPENDENCY_", "PR_SELECTION_INVALID", "PR_SELECTION_NOT_FOUND",
                         "PR_DEPENDENCIES_", "PR_ALREADY_COMPLETED", "FORCE_")):
         return manual(code, "Correct the reported inputs or selection. Use grind explain to identify the eligible PR.")
+    if code.startswith("BUDGET_RECOVERY_"):
+        return manual(code, "Budget recovery evidence could not be verified; reconcile the reported cause.", hint.pid, hint.stage)
     if code.startswith("RECOVERY_") and code != "RECOVERY_REQUIRED":
         return manual(code, "A recovery safety check refused execution. Resolve the reported evidence conflict.",
                       hint.pid, hint.stage)
     if requested in ("plan", "ci"):
         if code in ("RESUME_OTHER_PR_ACTIVE", "CI_RESUME_OTHER_PR_ACTIVE"):
             return replace(hint, message="Another PR requires attention before this continuation. " + hint.message)
-        if hint.action != requested and hint.action in ("plan", "ci", "run", "wait"):
+        if hint.action != requested and hint.action in ("plan", "ci", "run", "wait", "budget"):
             return replace(hint, message="The requested resume mode does not match the saved checkpoint. " + hint.message)
         if code.startswith(("RESUME_", "CI_RESUME_", "PROMPT_", "PUBLISH_", "SCOPE_", "MAX_ATTEMPTS_")):
             return manual(code, "The requested continuation was refused. Resolve the reported cause before retrying.",

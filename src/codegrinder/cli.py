@@ -135,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     state_dir: Path | None = None
     recovery_options: tuple[str, ...] = ()
+    configured_limits: dict | None = None
     try:
         if args.command == "init":
             if args.conf is not None:
@@ -157,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run" and args.force and args.pr is None:
             raise ConfigurationError("FORCE_REQUIRES_PR: -f/--force requires --pr")
         configuration = load_config(supplied_configs[0] if supplied_configs else None)
+        configured_limits = configuration.attempt_limits
         if args.command == "auth":
             auth_repo = _repo_root()
             monitor = AuthenticationMonitor(auth_repo, configuration.authentication)
@@ -202,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
                 prompt_directory=configuration.prompt_directory, prompt_lookup=configuration.prompt_lookup,
                 configuration_definition_sha256=configuration.definition_sha256,
                 configuration_legacy_prefix_sha256s=configuration.legacy_prefix_sha256s,
+                configuration_definition_data=configuration.definition_data,
                 configuration_merge_mode=configuration.merge_mode, cli_merge_mode=args.merge_mode,
                 recovery_cli_options=recovery_options,
             )
@@ -222,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in ("run", "resume"):
             state, status = _read_state(state_dir)
             hint = (manual("INVALID_STATE", "Saved state is unreadable; reconcile it.")
-                    if status.startswith("INVALID") else workflow_hint(state, requested_pr=args.pr))
+                    if status.startswith("INVALID") else workflow_hint(state, requested_pr=args.pr, attempt_limits=configured_limits))
             requested = "ci" if args.command == "resume" and args.ci else "plan" if args.command == "resume" else "run"
             hint = rejected_command(hint, safe_error_code(exc), requested)
             if state_dir is None and hint.action == "run" and safe_error_code(exc) != "FORCE_REQUIRES_PR":
@@ -236,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in ("run", "resume"):
             state, status = _read_state(state_dir)
             hint = (manual("INVALID_STATE", "Saved state is unreadable; reconcile it.")
-                    if status.startswith("INVALID") else workflow_hint(state, requested_pr=args.pr))
+                    if status.startswith("INVALID") else workflow_hint(state, requested_pr=args.pr, attempt_limits=configured_limits))
             print("\n".join(hint.lines(recovery_options)), file=sys.stderr)
         else:
             print("Repeat the read-only diagnostic or initialization command when ready.", file=sys.stderr)

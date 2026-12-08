@@ -84,6 +84,63 @@ class TestExplain(unittest.TestCase):
                 self.assertNotIn("private details", output)
         self.assertEqual(before, (self.state / "state.json").read_bytes())
 
+    def test_state_details_show_last_review_even_after_ci_and_replan(self):
+        from codegrinder.prompt_artifacts import fingerprint
+        pid, aid = "PR-001", "PR-001-00000004"
+        result = {"stage": "REVIEW", "step": "review", "attempt_id": aid,
+                  "execution_status": "SUCCEEDED", "functional_outcome": "NEGATIVE", "verdict": "CHANGES_REQUIRED"}
+        self.saved({pid: {"stage": "REPLAN", "step_results": [result],
+                          "execution": {"stage": "WAIT_CI", "status": "SUCCEEDED"}}})
+        response = self.state / "artifacts" / pid / "review-attempts" / aid / "response.json"
+        response.parent.mkdir(parents=True)
+        response.write_text(json.dumps({"verdict": "CHANGES_REQUIRED", "summary": "Repair test contract",
+                                        "plan_markdown": "PRIVATE PLAN BODY"}))
+        journal = self.state / "attempts" / pid / (aid + ".json")
+        journal.parent.mkdir(parents=True)
+        journal.write_text(json.dumps({"id": aid, "pr_id": pid, "stage": "REVIEW", "step_result": result,
+                                       "structured_response": {"phase": "review-0",
+                                                               "pin": fingerprint(response.read_bytes())}}))
+        before = response.read_bytes()
+        output = self.run_explain("-c", "state", "-d")
+        self.assertIn("Last review verdict: CHANGES_REQUIRED", output)
+        self.assertIn("Last review summary: Repair test contract", output)
+        self.assertIn("Last review response: " + str(response), output)
+        self.assertNotIn("PRIVATE PLAN BODY", output)
+        self.assertNotIn("Repair test contract", self.run_explain())
+        self.assertEqual(before, response.read_bytes())
+
+    def test_explain_budget_increase_guidance_before_and_after_edit(self):
+        from codegrinder.config import load_config
+        from codegrinder.config_identity import definition_sha256
+        old = load_config(self.conf, cwd=self.repo)
+        pid, aid = "PR-001", "PR-001-00000004"
+        reason = "MAX_ATTEMPTS_REACHED: PR=PR-001 step=plan used=3 limit=3"
+        counts = {"plan": 3, "code": 1, "review": 1, "blocker": 0}
+        result = {"stage": "REVIEW", "step": "review", "attempt_id": aid,
+                  "execution_status": "SUCCEEDED", "functional_outcome": "NEGATIVE", "verdict": "CHANGES_REQUIRED"}
+        self.saved({pid: {"stage": "BLOCKED", "blocked_reason": reason, "stopped_reason": reason,
+                          "blocked_attempt_limits": old.attempt_limits, "blocked_attempt_counts": counts,
+                          "step_attempt_counts": counts, "attempt_counter": 4,
+                          "history": [{"from": "REVIEW", "to": "BLOCKED", "reason": reason}],
+                          "execution": {"id": aid, "pr_id": pid, "stage": "REVIEW", "stage_after": "REVIEW",
+                                        "status": "SUCCEEDED", "finished_at": "now", "step_result": result},
+                          "last_step_result": result}},
+                   changes={"attempt_limits": old.attempt_limits,
+                            "configuration_definition_sha256": old.definition_sha256})
+        before = (self.state / "state.json").read_bytes()
+        output = self.run_explain("--merge-mode", "auto")
+        self.assertIn("steps.plan.max_attempts = 4 (or higher)", output)
+        self.assertIn("Recommended command: grind run --pr PR-001 --merge-mode auto", output)
+        self.conf.write_text(self.conf.read_text().replace(
+            '[steps.plan]\n', '[steps.plan]\nmax_attempts = 4\n'))
+        new = load_config(self.conf, cwd=self.repo)
+        self.assertNotEqual(old.definition_sha256, definition_sha256(new.definition_data))
+        output = self.run_explain("--merge-mode", "auto")
+        self.assertIn("Recovery: ATTEMPT_BUDGET_RESUME_READY", output)
+        self.assertIn("compatible max_attempts increase", output)
+        self.assertIn("Recommended command: grind run --pr PR-001 --merge-mode auto", output)
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+
     def test_explain_recovery_command_retains_supplied_options(self):
         self.saved({"PR-001": {"stage": "WAIT_MERGE"}})
         output = self.run_explain("--merge-mode", "auto", "-r", str(self.roadmap))

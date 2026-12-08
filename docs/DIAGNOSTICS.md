@@ -198,4 +198,9 @@ not establish that a saved decision is safe to use.
 
 ### Hosted CI gate
 
-`WAIT_CI` is an active, resumable, non-agent stage. `grind explain -c state -d` displays the saved checkpoint and offline eligibility for `grind resume --pr PR_ID --ci` after an eligible `REVIEW_STOP` or CI stop. This is only a hint: the resume command must prove the original attempt, worktree and live GitHub PR identities. Explain does not contact GitHub or display raw failed-job logs.
+`WAIT_CI` is an active, resumable, non-agent stage following independent review for new publications. The overview distinguishes a saved review PASS waiting on CI from a rejection being reconciled with available failed-job diagnostics. The detailed state view reports the saved review verdict, reviewed HEAD and review attempt identifier; these are not live verification. `grind explain -c state -d` displays the saved checkpoint and offline eligibility for `grind resume --pr PR_ID --ci` after an eligible `REVIEW_STOP` or CI stop. This is only a hint: the resume command must prove the original attempt, worktree and live GitHub PR identities. Explain does not contact GitHub or display raw failed-job logs.
+
+
+### Inspect an exhausted budget
+
+The Recovery section in plain `grind explain` identifies eligible `MAX_ATTEMPTS_REACHED` stops. It names every required exhausted step and the minimum new `max_attempts` setting, with a complete `grind run --pr ID` command preserving the supplied flags. After a compatible TOML increase the overview reports `ATTEMPT_BUDGET_RESUME_READY`; this is an offline indication, not a substitute for the locked live checks. The detailed state view also reports the saved counts and configured limits. No diagnostic command updates the budget or changes state.

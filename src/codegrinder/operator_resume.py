@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, TypeGuard
 
 from . import publication
+from .config_identity import historical_budget_valid
 from .prompt_artifacts import (
     fingerprint, read_pinned, read_snapshot, source_entry, utf8,
     valid_fingerprint, validate_prompt_input, write_once,
@@ -209,9 +210,8 @@ def _validate_admissions(orch: Any, pid: str, entry: dict, record: dict, *, bloc
     if (set(counts) != set(actual) or any(type(n) is not int for n in counts.values())
             or counts != actual or matched is None
             or matched["stage"] != record["stage"] or matched["step"] != source_step
-            or record.get("attempt_budget") != {
-                "step": source_step, "number": matched["number"], "limit": orch.attempt_limits[source_step],
-            }):
+            or not historical_budget_valid(orch.state, orch.attempt_limits, record.get("attempt_budget"),
+                                           source_step, matched["number"])):
         raise ResumeError("RESUME_ADMISSIONS_INVALID")
     if orch.routing_active and (
         matched.get("selected_adapter") != record.get("selected_adapter")
@@ -381,6 +381,9 @@ def check_pending_resume(orch: Any, pid: str) -> None:
     entry = orch.state["prs"].get(pid, {})
     record = entry.get("execution")
     if not isinstance(record, dict) or entry.get("stage") != record.get("stage"):
+        return
+    from .budget_recovery import unlaunched_admitted
+    if unlaunched_admitted(entry, record):
         return
     result = record.get("step_result")
     if (record.get("stage") in ("PLAN", "REPLAN") and isinstance(result, dict)

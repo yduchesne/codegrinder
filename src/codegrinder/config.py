@@ -55,6 +55,7 @@ class GrindConfig:
     merge_mode: str | None = None
     definition_sha256: str | None = None
     legacy_prefix_sha256s: tuple[str, ...] = ()
+    definition_data: dict | None = field(default=None, repr=False)
 
     def adapters(self) -> tuple[PlanningStep, CodingStep, ReviewStep]:
         """Construct phase adapters; the orchestration engine remains vendor-neutral."""
@@ -247,5 +248,5 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         attempt_routes=attempt_routes, authentication=authentication,
         prompt_directory=prompt_directory, prompt_lookup=prompt_lookup,
         merge_mode=merge_mode, definition_sha256=definition,
-        legacy_prefix_sha256s=legacy_prefix_hashes(raw, definition),
+        legacy_prefix_sha256s=legacy_prefix_hashes(raw, definition), definition_data=data,
     )

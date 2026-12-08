@@ -217,7 +217,7 @@ class ControllerFixture(unittest.TestCase):
               patch.object(engine, "run", side_effect=fake_run),
               patch("codegrinder.publication.sleep") as delay):
             self.controller.publish(self.pr, self.wt, branch)
-            self.assertEqual("WAIT_CI", self.controller.entry(self.pid)["stage"])
+            self.assertEqual("REVIEW", self.controller.entry(self.pid)["stage"])
             self.assertEqual(3, self.controller.entry(self.pid)["pr_number"])
             self.assertTrue((self.controller.artifact(self.pid) / "pr-body.md").is_file())
             self.controller.transition(self.pid, "PUBLISH")

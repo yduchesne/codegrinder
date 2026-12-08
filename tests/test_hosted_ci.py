@@ -11,8 +11,9 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from codegrinder import cli, engine, hosted_ci
-from codegrinder.interfaces import PreflightResult
+from codegrinder import budget_recovery, cli, engine, hosted_ci, parallel_review, recovery_guidance
+from codegrinder.config_identity import definition_sha256
+from codegrinder.interfaces import PreflightResult, WorkflowContext
 from codegrinder.prompt_artifacts import persist_prompt
 from codegrinder.selection_override import selection_conflicts
 
@@ -77,6 +78,10 @@ class TestHostedCI(unittest.TestCase):
         }
         self.logs = {10: "Required job did not pass", 11: "error[E0432]: unresolved import"}
         self.check_calls = 0
+        self.api_runs = []
+        self.api_details = {}
+        self.cancel_calls = []
+        self.cancel_returncode = 0
         for name, target, value in (
             ("process_status", "codegrinder.hosted_ci.process_status", "EXITED"),
             ("resume_snapshot", "codegrinder.hosted_ci.worktree_snapshot", BASELINE),
@@ -118,6 +123,20 @@ class TestHostedCI(unittest.TestCase):
                 "name": self.required, "bucket": self.bucket,
                 "link": f"https://{REPO}/actions/runs/42/job/10",
             }], 8 if self.bucket == "pending" else 1 if self.bucket == "fail" else 0)
+        if cmd[:2] == ["gh", "api"]:
+            endpoint = cmd[-1]
+            if "/actions/runs?" in endpoint:
+                return completed(cmd, {"workflow_runs": self.api_runs, "total_count": len(self.api_runs)})
+            if "/actions/runs/" in endpoint:
+                return completed(cmd, self.api_details.get(int(endpoint.rsplit("/", 1)[1]), {}))
+            if "/actions/jobs/" in endpoint:
+                return subprocess.CompletedProcess(cmd, 1, "", "logs unavailable")
+        if cmd[:3] == ["gh", "run", "cancel"]:
+            run_id = int(cmd[3])
+            record = self.worker.entry(PID)["execution"]
+            self.assertEqual("INTENT", record["rejected_ci"]["cancellation"][str(run_id)])
+            self.cancel_calls.append(run_id)
+            return subprocess.CompletedProcess(cmd, self.cancel_returncode, "", "")
         if cmd[:3] == ["gh", "run", "view"]:
             if "--job" in cmd:
                 job = int(cmd[cmd.index("--job") + 1])
@@ -153,6 +172,9 @@ class TestHostedCI(unittest.TestCase):
         self.assertEqual("REVIEW", self.entry["stage"])
         proof = hosted_ci.review_evidence(self.worker, PID, HEAD, [])
         self.assertEqual(HEAD, proof["head"])
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("WAIT_CI", self.entry["stage"])
+        self.assertNotIn("accepted_head", self.entry)
         self.assertTrue(self.worker.advance(self.pr))
         self.assertEqual("WAIT_MERGE", self.entry["stage"])
         self.assertEqual(HEAD, self.entry["accepted_head"])
@@ -236,6 +258,7 @@ class TestHostedCI(unittest.TestCase):
         again = self.new_worker()  # run() closes its logger; exercise a restart.
         again.advance(again.config["prs"][0])
         again.advance(again.config["prs"][0])
+        again.advance(again.config["prs"][0])
         self.assertEqual(2, again.entry(PID)["step_attempt_counts"]["review"])
         self.assertEqual(old_bytes, audit.read_bytes())
         self.assertEqual("WAIT_MERGE", again.entry(PID)["stage"])
@@ -291,11 +314,350 @@ class TestHostedCI(unittest.TestCase):
             hosted_ci.review_evidence(self.worker, PID, HEAD, [])
         self.reviewer.execute.assert_not_called()
 
-    def test_legacy_published_checkpoint_enters_gate(self):
+    def start_review(self, verdict="PASS"):
         self.entry["stage"] = "REVIEW"
-        self.worker.advance(self.pr)
+        self.worker.save()
+        self.reviewer.execute.return_value = {
+            "verdict": verdict, "summary": "independent review",
+            "plan_markdown": PLAN if verdict == "CHANGES_REQUIRED" else "",
+        }
+        self.assertTrue(self.worker.advance(self.pr))
         self.assertEqual("WAIT_CI", self.entry["stage"])
+        self.assertNotIn("accepted_head", self.entry)
+        self.assertEqual(0, self.check_calls, "review must not wait for or query CI before running")
+        self.assertEqual(verdict, self.entry["review_observation"]["verdict"])
+
+    def scoped_run(self, run_id=42, status="in_progress"):
+        repo = {"id": 1, "full_name": "test/project"}
+        return {"id": run_id, "head_sha": HEAD, "head_branch": self.branch, "event": "pull_request",
+                "status": status, "repository": repo, "head_repository": repo,
+                "pull_requests": [{"number": 157, "head": {"sha": HEAD, "ref": self.branch, "repo": repo},
+                                   "base": {"ref": "main", "repo": repo}}]}
+
+    def prepare_partial_failure(self):
+        self.run_data["status"] = "in_progress"
+        self.run_data["conclusion"] = None
+        self.run_data["jobs"][0].update(status="in_progress", conclusion=None)
+        scope = self.scoped_run()
+        self.api_runs = [scope]
+        self.api_details[42] = scope
+
+    def test_review_starts_immediately_and_ci_wait_survives_restart(self):
+        self.start_review()
+        aid = self.entry["review_observation"]["attempt_id"]
+        self.assertEqual(3, self.worker.process(follow=False))
+        self.assertEqual("CI_PENDING", self.entry["last_step_result"]["verdict"])
+        self.assertEqual(1, self.entry["step_attempt_counts"]["review"])
+        self.assertNotIn("accepted_head", self.entry)
+        again = self.new_worker()
+        self.bucket = "pass"
+        self.assertTrue(again.advance(again.config["prs"][0]))
+        self.assertEqual("WAIT_MERGE", again.entry(PID)["stage"])
+        self.assertEqual(HEAD, again.entry(PID)["accepted_head"])
+        self.assertEqual(aid, again.entry(PID)["review_observation"]["attempt_id"])
+        self.assertEqual(1, self.reviewer.execute.call_count)
+        parallel_review.require_merge_qualification(again, PID)
+
+    def test_pass_then_failed_ci_supplies_planner_diagnostics_without_re_review(self):
+        self.start_review()
+        self.bucket = "fail"
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("REPLAN", self.entry["stage"])
+        data = self.worker._load_feedback(PID, 1, role="current_feedback")
+        self.assertEqual("hosted_ci", data["source"])
+        self.assertIn("unresolved import", str(data["findings"]))
+        self.assertNotIn("accepted_head", self.entry)
+        self.assertEqual(1, self.reviewer.execute.call_count)
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertIn("unresolved import", self.planner.execute.call_args.args[0].prompt)
+        self.assertEqual("CODE_FIXUP", self.entry["stage"])
+
+    def test_ci_failure_missing_one_job_log_does_not_discard_other_actionable_error(self):
+        self.start_review()
+        self.bucket = "fail"
+        self.logs[10] = ""  # Aggregate log unavailable, child compile diagnostic still actionable.
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("REPLAN", self.entry["stage"])
+        data = self.worker._load_feedback(PID, 1, role="current_feedback")
+        self.assertEqual(["UNAVAILABLE", "AVAILABLE"], [f["diagnostics"] for f in data["findings"]])
+        self.assertIn("unresolved import", str(data["findings"]))
+        self.assertEqual(1, self.reviewer.execute.call_count)
+
+    def test_rejection_collects_child_failure_while_aggregate_pending_then_cancels(self):
+        self.start_review("CHANGES_REQUIRED")
+        self.prepare_partial_failure()
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("REPLAN", self.entry["stage"])
+        self.assertEqual([42], self.cancel_calls)
+        self.assertEqual(1, self.entry["fixups"])
+        feedback = self.worker._load_feedback(PID, 1, role="current_feedback")
+        self.assertEqual(PLAN + "\n", feedback["plan_markdown"])
+        self.assertEqual(HEAD, feedback["reviewed_head"])
+        self.assertEqual(["CI-42-11"], [f["id"] for f in feedback["findings"]])
+        self.assertIn("unresolved import", str(feedback["findings"]))
+        self.assertEqual("REQUESTED", feedback["ci_observation"]["cancellation"]["42"])
+        self.assertTrue(self.worker.advance(self.pr))
+        prompt = self.planner.execute.call_args.args[0].prompt
+        self.assertIn("unresolved import", prompt)
+        self.assertIn("independent review", prompt)
+        self.assertIn("Precise implementation design", prompt)
+        self.assertEqual(1, self.reviewer.execute.call_count)
+
+    def test_completed_failed_ci_and_review_are_combined_without_cancelling(self):
+        self.start_review("CHANGES_REQUIRED")
+        self.bucket = "fail"
+        scope = self.scoped_run(status="completed")
+        self.api_runs = [scope]
+        self.api_details[42] = scope
+        self.assertTrue(self.worker.advance(self.pr))
+        data = self.worker._load_feedback(PID, 1, role="current_feedback")
+        self.assertEqual(PLAN + "\n", data["plan_markdown"])
+        self.assertEqual(["CI-42-10", "CI-42-11"], [f["id"] for f in data["findings"]])
+        self.assertEqual("ALREADY_COMPLETED", data["ci_observation"]["cancellation"]["42"])
+        self.assertEqual([], self.cancel_calls)
+
+    def test_cancel_failure_does_not_block_correction_and_wrong_pr_is_not_cancelled(self):
+        self.start_review("CHANGES_REQUIRED")
+        self.prepare_partial_failure()
+        wrong = self.scoped_run(43)
+        wrong["pull_requests"][0]["number"] = 999
+        shared = self.scoped_run(44)
+        shared["pull_requests"].append({"number": 999})
+        wrong_head = self.scoped_run(45)
+        wrong_head["head_sha"] = "b" * 40
+        self.api_runs.extend([wrong, shared, wrong_head])
+        self.cancel_returncode = 1
+        self.assertTrue(self.worker.advance(self.pr))
+        data = self.worker._load_feedback(PID, 1, role="current_feedback")
+        self.assertEqual([42], self.cancel_calls)
+        self.assertEqual({"42": "REQUEST_FAILED"}, data["ci_observation"]["cancellation"])
+        self.assertIn("unresolved import", str(data["findings"]))
+
+    def test_unavailable_child_logs_preserve_failure_and_do_not_cancel_run(self):
+        self.start_review("CHANGES_REQUIRED")
+        self.prepare_partial_failure()
+        self.logs[11] = ""
+        self.assertTrue(self.worker.advance(self.pr))
+        data = self.worker._load_feedback(PID, 1, role="current_feedback")
+        self.assertEqual("UNAVAILABLE", data["findings"][0]["diagnostics"])
+        self.assertEqual("UNKNOWN", data["findings"][0]["classification"])
+        self.assertEqual("NOT_CANCELLED_DIAGNOSTICS_INCOMPLETE", data["ci_observation"]["cancellation"]["42"])
+        self.assertEqual([], self.cancel_calls)
+
+    def test_cancellation_identity_rechecked_immediately_before_mutation(self):
+        self.start_review("CHANGES_REQUIRED")
+        self.prepare_partial_failure()
+        self.api_details[42] = self.scoped_run()
+        self.api_details[42]["head_sha"] = "b" * 40
+        self.assertTrue(self.worker.advance(self.pr))
+        data = self.worker._load_feedback(PID, 1, role="current_feedback")
+        self.assertEqual("NOT_CANCELLED_IDENTITY_UNVERIFIED", data["ci_observation"]["cancellation"]["42"])
+        self.assertEqual([], self.cancel_calls)
+
+    def test_crash_during_cancellation_preserves_findings_and_does_not_repeat_mutation(self):
+        self.start_review("CHANGES_REQUIRED")
+        self.prepare_partial_failure()
+        original = self.run_command
+        def interrupted(cmd, cwd, **kwargs):
+            if cmd[:3] == ["gh", "run", "cancel"]:
+                raise KeyboardInterrupt
+            return original(cmd, cwd, **kwargs)
+        with patch.object(engine, "run", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            self.worker.advance(self.pr)
+        self.assertEqual("INTENT", self.entry["execution"]["rejected_ci"]["cancellation"]["42"])
+        again = self.new_worker()
+        again.recover_interrupted()
+        self.assertEqual("REPLAN", again.entry(PID)["stage"])
+        data = again._load_feedback(PID, 1, role="current_feedback")
+        self.assertEqual("UNKNOWN_AFTER_INTERRUPTION", data["ci_observation"]["cancellation"]["42"])
+        self.assertIn("unresolved import", str(data["findings"]))
+        self.assertEqual([], self.cancel_calls)
+        self.assertEqual(1, again.entry(PID)["fixups"])
+
+    def test_recover_review_decision_before_stage_transition_without_second_review(self):
+        self.entry["stage"] = "REVIEW"
+        self.worker.save()
+        with patch.object(parallel_review, "commit_review", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.worker.advance(self.pr)
+        rec = self.entry["execution"]
+        self.assertIn("review_observation", rec)
+        self.worker._update_attempt(PID, launch_state="LAUNCHED",
+                                    process={"pid": 123, "boot_id": "test", "start_ticks": "1"})
+        again = self.new_worker()
+        with patch("codegrinder.recovery_runner.process_status", return_value="EXITED"):
+            again.recover_interrupted()
+        self.assertEqual("WAIT_CI", again.entry(PID)["stage"])
+        self.assertEqual("RECOVERED", again.entry(PID)["execution"]["status"])
+        self.assertEqual(1, self.reviewer.execute.call_count)
+        self.bucket = "pass"
+        again.advance(again.config["prs"][0])
+        self.assertEqual("WAIT_MERGE", again.entry(PID)["stage"])
+
+    def test_tampered_review_receipt_refused_before_ci_or_merge(self):
+        self.start_review()
+        aid = self.entry["review_observation"]["attempt_id"]
+        path = parallel_review._decision_path(self.worker, PID, aid)
+        path.write_text("tampered")
+        with self.assertRaisesRegex(ValueError, "PROMPT_ARTIFACT_DIGEST_MISMATCH"):
+            self.worker.advance(self.pr)
+        self.assertEqual(0, self.check_calls)
+        self.assertNotIn("accepted_head", self.entry)
+
+    def test_stop_does_not_cancel_or_replan(self):
+        self.entry["stage"] = "REVIEW"
+        self.worker.save()
+        self.reviewer.execute.return_value = {"verdict": "STOP", "summary": "genuine unresolved blocker", "plan_markdown": ""}
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("STOPPED", self.entry["stage"])
+        self.assertEqual([], self.cancel_calls)
+        self.assertEqual(0, self.check_calls)
+        self.planner.execute.assert_not_called()
+        from codegrinder.diagnostic_state import review_response_details
+        details = "\n".join(review_response_details(self.state, PID, self.entry))
+        self.assertIn("Last review verdict: STOP", details)
+        self.assertIn("Last review summary: genuine unresolved blocker", details)
+        task = self.reviewer.execute.call_args.args[0]
+        self.assertIn(str(task.artifacts / "response.json"), details)
+
+    def exhaust_step(self, step, stage):
+        # Seed individually journaled historical admissions; no model call is
+        # required to test recovery of the next budget-denied operation.
+        for _ in range(self.worker.attempt_limits[step]):
+            self.entry["stage"] = stage
+            self.worker._begin_attempt(PID, stage)
+            self.worker._admit_agent_attempt(PID, step)
+            self.worker._record_step_result(PID, stage=stage, outcome="POSITIVE", verdict="READY" if step == "plan" else "PASS")
+            self.worker._finish_attempt(PID, "SUCCEEDED")
+
+    def reload_after_budget_increase(self, step):
+        # Simulate a previous release's existing exact TOML definition pin,
+        # then pass only the changed max_attempts to the new constructor.
+        old = {"steps": {key: {"max_attempts": value} for key, value in self.worker.attempt_limits.items()}}
+        old_definition = definition_sha256(old)
+        self.worker.state.update(configuration_sha256=old_definition,
+                                 configuration_definition_sha256=old_definition)
+        self.worker.save()
+        limits = {**self.worker.attempt_limits, step: self.worker.attempt_limits[step] + 1}
+        new = {"steps": {key: {"max_attempts": value} for key, value in limits.items()}}
+        digest = definition_sha256(new)
+        again = engine.DefaultOrchestrator(
+            WorkflowContext(self.repo, self.roadmap, self.state, self.guide,
+                            configuration_sha256=digest, configuration_definition_sha256=digest,
+                            configuration_definition_data=new, attempt_limits=limits),
+            planner=self.planner, coder=self.coder, reviewer=self.reviewer,
+        )
+        self.addCleanup(again.logs.close)
+        self.enterContext(patch.object(again, "_review_coding_report", return_value="pinned coding report"))
+        self.assertEqual(limits, again.state["attempt_limits"])
+        self.assertEqual(self.worker.attempt_limits, again.state["attempt_limit_history"][-1]["from"])
+        return again
+
+    def test_exhausted_replan_retains_both_review_and_ci_and_resumes_without_repeating(self):
+        self.exhaust_step("plan", "PLAN")
+        self.start_review("CHANGES_REQUIRED")
+        self.prepare_partial_failure()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("BLOCKED", self.entry["stage"])
+        self.assertEqual(0, self.entry["fixups"])
+        self.assertEqual({"plan": 3, "code": 0, "review": 1}, self.entry["step_attempt_counts"])
+        self.assertIn("steps.plan.max_attempts = 4 (or higher)", err.getvalue())
+        self.assertIn("Recommended command: grind run --pr PR-001", err.getvalue())
+        record = self.entry["execution"]
+        self.assertEqual("REVIEW_REJECTED", record["step_result"]["verdict"])
+        self.assertEqual("feedback-1.json", record["pending_replan"]["name"])
+        old = self.worker._attempt_path(PID, record["id"])
+        old_bytes = old.read_bytes()
+        checks_before = self.check_calls
+        again = self.reload_after_budget_increase("plan")
+        with patch.object(budget_recovery, "worktree_snapshot", return_value=BASELINE):
+            self.assertTrue(budget_recovery.admit(again, PID))
+        self.assertEqual("REPLAN", again.entry(PID)["stage"])
+        self.assertEqual(1, again.entry(PID)["fixups"])
+        self.assertEqual(1, self.reviewer.execute.call_count)
+        self.assertEqual([42], self.cancel_calls)
+        self.assertEqual(checks_before, self.check_calls)
+        feedback = again._load_feedback(PID, 1, role="current_feedback")
+        self.assertEqual(PLAN + "\n", feedback["plan_markdown"])
+        self.assertIn("unresolved import", str(feedback["findings"]))
+        self.assertEqual(old_bytes, old.read_bytes())
+        self.assertTrue(again.advance(again.config["prs"][0]))
+        self.assertEqual("CODE_FIXUP", again.entry(PID)["stage"])
+        self.assertEqual(4, again.entry(PID)["step_attempt_counts"]["plan"])
+        self.assertIn("unresolved import", self.planner.execute.call_args.args[0].prompt)
+        self.assertEqual(old_bytes, old.read_bytes())
+
+    def test_legacy_review_budget_stop_recovers_pinned_plan_without_new_review(self):
+        self.exhaust_step("plan", "PLAN")
+        self.entry["stage"] = "REVIEW"
+        rec = self.worker._begin_attempt(PID, "REVIEW")
+        item = persist_prompt(self.worker._input_dir(PID), attempt_id=rec["id"], pr_id=PID,
+                              stage="REVIEW", phase="review-0", adapter=self.reviewer.identity(),
+                              prompt="Legacy independent review", sources=[], baseline=BASELINE)
+        self.worker._update_attempt(PID, baseline=BASELINE, worktree=str(self.wt),
+                                    prompt_provenance_version=1, prompt_input=asdict(item))
+        self.worker._admit_agent_attempt(PID, "review")
+        self.worker._update_attempt(PID, launch_state="LAUNCHED",
+                                    process={"pid": 123, "boot_id": "test", "start_ticks": "1"})
+        self.worker._persist_handoff(PID, "review-plan-1.md", (PLAN + "\n").encode())
+        self.worker._record_step_result(PID, stage="REVIEW", outcome="NEGATIVE", verdict="CHANGES_REQUIRED")
+        self.worker._finish_attempt(PID, "SUCCEEDED")
+        self.worker.stop(PID, "MAX_ATTEMPTS_REACHED: PR=PR-001 step=plan used=3 limit=3", blocked=True)
+        old = self.worker._attempt_path(PID, rec["id"])
+        before = old.read_bytes()
+        again = self.reload_after_budget_increase("plan")
+        path = again.artifact(PID) / "review-plan-1.md"
+        plan_bytes = path.read_bytes()
+        with (patch.object(budget_recovery, "worktree_snapshot", return_value=BASELINE),
+              patch.object(budget_recovery, "process_status", return_value="EXITED")):
+            path.write_text("tampered")
+            with self.assertRaisesRegex(ValueError, "PROMPT_ARTIFACT_DIGEST_MISMATCH"):
+                budget_recovery.admit(again, PID)
+            self.assertEqual("BLOCKED", again.entry(PID)["stage"])
+            path.write_bytes(plan_bytes)
+            self.assertTrue(budget_recovery.admit(again, PID))
+        self.assertEqual("REPLAN", again.entry(PID)["stage"])
+        self.assertEqual(PLAN + "\n", again._load_feedback(PID, 1, role="current_feedback")["plan_markdown"])
         self.reviewer.execute.assert_not_called()
+        self.assertEqual(before, old.read_bytes())
+
+    def test_never_launched_review_retry_rechecks_saved_worktree_after_restart(self):
+        self.exhaust_step("review", "REVIEW")
+        self.entry["stage"] = "REVIEW"
+        self.worker.save()
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("BLOCKED", self.entry["stage"])
+        self.reviewer.execute.assert_not_called()
+        self.assertEqual("MAX_ATTEMPTS_REACHED", self.entry["last_step_result"]["verdict"])
+        again = self.reload_after_budget_increase("review")
+        with patch.object(budget_recovery, "worktree_snapshot", return_value=BASELINE):
+            self.assertTrue(budget_recovery.admit(again, PID))
+        self.assertEqual("REVIEW", again.entry(PID)["stage"])
+        self.assertEqual(3, again.entry(PID)["step_attempt_counts"]["review"])
+        with patch.object(budget_recovery, "worktree_snapshot", return_value={**BASELINE, "dirty": True}):
+            with self.assertRaisesRegex(ValueError, "BUDGET_RECOVERY_WORKTREE_CHANGED"):
+                again.advance(again.config["prs"][0])
+        self.reviewer.execute.assert_not_called()
+        with patch.object(budget_recovery, "worktree_snapshot", return_value=BASELINE):
+            self.assertTrue(again.advance(again.config["prs"][0]))
+        self.assertEqual(4, again.entry(PID)["step_attempt_counts"]["review"])
+        self.assertEqual(1, self.reviewer.execute.call_count)
+
+    def test_exhausted_correction_hint_names_all_needed_limits_and_full_command(self):
+        self.exhaust_step("plan", "PLAN")
+        self.exhaust_step("review", "REVIEW")
+        # A completed old reviewer with a negative verdict is enough for the
+        # advisory hint; live recovery still requires the full journal proof.
+        rec = self.entry["execution"]
+        rec["step_result"].update(functional_outcome="NEGATIVE", verdict="CHANGES_REQUIRED")
+        self.worker.stop(PID, "MAX_ATTEMPTS_REACHED: PR=PR-001 step=plan used=3 limit=3", blocked=True)
+        hint = recovery_guidance.entry_hint(PID, self.entry, attempt_limits=self.worker.attempt_limits)
+        self.assertEqual("budget", hint.action)
+        self.assertIn("steps.plan.max_attempts = 4", hint.message)
+        self.assertIn("steps.review.max_attempts = 4", hint.message)
+        self.assertEqual("grind run --pr PR-001 --conf 'custom config.toml' --merge-mode auto",
+                         hint.command(("--conf", "custom config.toml", "--merge-mode", "auto")))
 
     def test_not_yet_reported_checks_are_pending(self):
         with patch.object(engine, "run", return_value=subprocess.CompletedProcess(

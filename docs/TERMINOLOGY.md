@@ -16,7 +16,7 @@ conventions, consult [Roadmaps](ROADMAP.md).
 | **Planned PR** | A roadmap work item describing a coherent deliverable, identified by a stable PR ID before an actual GitHub pull request is created. | Its logical PR ID is distinct from the GitHub PR number; one planned PR corresponds to one PR Cycle |
 | **Workflow** | The logical orchestration of a roadmap, potentially covering several PRs, with durable state and recovery. | Encompasses one or more **PR Cycles**; it can span multiple invocations of `grind run` |
 | **PR Cycle** | The end-to-end lifecycle of one roadmap PR, from initial planning through implementation, verification, publication, independent review, and confirmed merge—or until blocked or stopped. | One roadmap PR ID; can contain zero or more **Correction Cycles** and many **Step Attempts** |
-| **Correction Cycle** | One bounded round of corrective planning and execution for a PR in response to review findings, recognized verification failures, or recoverable interrupted coding. | Begins at `REPLAN`, includes `CODE_FIXUP` and `VERIFY`, and can proceed to `PUBLISH`/`WAIT_CI`/`REVIEW` where appropriate. It does **not** begin with initial `PLAN` |
+| **Correction Cycle** | One bounded round of corrective planning and execution for a PR in response to review findings, recognized verification failures, or recoverable interrupted coding. | Begins at `REPLAN`, includes `CODE_FIXUP` and `VERIFY`, and can proceed to `PUBLISH`/`REVIEW`/`WAIT_CI` where appropriate. It does **not** begin with initial `PLAN` |
 | **Step** | A logical operation performed by the orchestrator (for example planning, coding, verification, publication, or independent review). | A step can be invoked again within the same PR Cycle; it is not equivalent to one process execution |
 | **Step Attempt** | A single journaled invocation of a step at a particular PR stage. | Identified by an attempt ID such as `PR-001-00000003`; repeated invocations create distinct attempts |
 | **CLI invocation** (or **run invocation**) | One execution of the `grind run` command/process. | May resume a prior workflow, execute multiple PR Cycles, or stop during one PR Cycle; **not** synonymous with Workflow |
@@ -24,7 +24,7 @@ conventions, consult [Roadmaps](ROADMAP.md).
 ```text
 Workflow (one roadmap, durable across invocations)
 ├── PR Cycle: PR-001
-│   ├── initial PLAN / CODE / VERIFY / PUBLISH / WAIT_CI / REVIEW
+│   ├── initial PLAN / CODE / VERIFY / PUBLISH / REVIEW / WAIT_CI
 │   ├── Correction Cycle 1: REPLAN / CODE_FIXUP / VERIFY / ...
 │   ├── Correction Cycle 2: REPLAN / CODE_FIXUP / VERIFY / ...
 │   └── WAIT_MERGE → DONE (only after verified GitHub merge)
@@ -58,11 +58,11 @@ functional verdict and does not prove a remote operation completed.
 | `REPLAN` | Produce a revised, bounded correction plan using prior findings/evidence |
 | `BLOCKER` | Independently investigate a completed blocked planning result; propose a mitigation or defer |
 | `CODE_FIXUP` | Execute the approved correction plan through the coding step |
-| `WAIT_CI` | Poll required hosted CI for the exact published HEAD, prior to independent review; actionable failures enter REPLAN |
+| `WAIT_CI` | Reconcile independent review and hosted CI for the exact published HEAD; wait after review PASS or collect diagnostics and cancel obsolete runs after review rejection; failures enter REPLAN |
 | `WAIT_MERGE` | Check required CI and wait for evidence of a GitHub merge |
 | `DONE` | Terminal stage after verified completion/merge |
 | `STOPPED` | Terminal stage requiring an operator/policy decision before further processing |
-| `BLOCKED` | Terminal stage reached when an agent-step `max_attempts` budget is exhausted; no further automatic Correction Cycle is authorized |
+| `BLOCKED` | Stage reached when an agent-step `max_attempts` budget is exhausted; no further Correction Cycle is authorized until a compatible increase and verified recovery |
 | `FIXUP` | **Legacy-only** stage, rejected on resume; not a supported new-workflow path |
 
 **Transition**: the orchestrator's recorded movement from one stage to
