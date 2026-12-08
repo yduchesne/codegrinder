@@ -12,7 +12,7 @@ from dataclasses import asdict
 from typing import Any, NoReturn
 
 from .interfaces import CodingResult
-from . import publication, blocker_handler, hosted_ci
+from . import publication, blocker_handler, hosted_ci, parallel_review
 from .coding_reports import CodingReportError, verified_report
 from .step_results import StepResult
 from .prompt_artifacts import PromptArtifactError, read_snapshot, validate_prompt_input
@@ -191,9 +191,11 @@ class RecoveryCoordinator:
                 code = "PUBLISH_EVIDENCE_UNAVAILABLE"
             self.block(pid, "RECOVERY_" + code)
         ent.update({"pr_number": info["number"], "pr_url": info["url"], "published_head": sha})
-        if ent["stage"] != "WAIT_CI":
+        if ent["stage"] != "REVIEW":
             ent.pop("hosted_ci", None)
-            self.c.transition(pid, "WAIT_CI", "recovered confirmed published PR")
+            ent.pop("review_observation", None)
+            ent.pop("accepted_head", None)
+            self.c.transition(pid, "REVIEW", "recovered confirmed published PR")
         else:
             self.c.save()
 
@@ -262,9 +264,11 @@ class RecoveryCoordinator:
         ent.update({"pr_number": info["number"], "pr_url": info["url"], "published_head": sha})
         ent.pop("stopped_reason", None)
         ent.pop("hosted_ci", None)
-        self.c.transition(pid, "WAIT_CI", f"RECOVERY_PUBLISH_RECONCILED: {attempt_id}")
+        ent.pop("review_observation", None)
+        ent.pop("accepted_head", None)
+        self.c.transition(pid, "REVIEW", f"RECOVERY_PUBLISH_RECONCILED: {attempt_id}")
         self.c.logs.emit("RECOVERY_PUBLISH_RECONCILED", pr_id=pid, step="publish",
-                         state="WAIT_CI", disposition="SUCCEEDED")
+                         state="REVIEW", disposition="SUCCEEDED")
 
     def _changed_stage(self, pid: str, record: dict, stage: str) -> None:
         ent = self.c.entry(pid)
@@ -273,8 +277,8 @@ class RecoveryCoordinator:
             "PLAN": {"CODE"}, "REPLAN": {"CODE_FIXUP"},
             "CODE": {"VERIFY", "REPLAN"}, "CODE_FIXUP": {"VERIFY", "REPLAN"},
             "VERIFY": {"PUBLISH", "REPLAN"},
-            "PUBLISH": {"WAIT_CI", "REVIEW"}, "WAIT_CI": {"REVIEW", "REPLAN"},
-            "REVIEW": {"WAIT_MERGE", "REPLAN"},
+            "PUBLISH": {"WAIT_CI", "REVIEW"}, "WAIT_CI": {"REVIEW", "REPLAN", "WAIT_MERGE"},
+            "REVIEW": {"WAIT_CI", "WAIT_MERGE", "REPLAN"},
             "WAIT_MERGE": {"DONE"},
         }
         if stage not in allowed.get(previous, set()):
@@ -342,6 +346,12 @@ class RecoveryCoordinator:
             except (ValueError, OSError, RuntimeError, KeyError, TypeError, StopWorkflow):
                 self.block(pid, "RECOVERY_CI_EVIDENCE_INVALID")
         if previous == "REVIEW":
+            if stage == "WAIT_CI":
+                from .engine import StopWorkflow
+                try:
+                    parallel_review.validate_review_transition(self.c, pid, record)
+                except (ValueError, OSError, RuntimeError, KeyError, TypeError, StopWorkflow):
+                    self.block(pid, "RECOVERY_REVIEW_EVIDENCE_INVALID")
             if stage == "WAIT_MERGE" and not ent.get("accepted_head"):
                 self.block(pid, "RECOVERY_REVIEW_EVIDENCE_MISSING")
             if stage == "REPLAN" and not ent.get("active_feedback"):
@@ -429,6 +439,13 @@ class RecoveryCoordinator:
                 self.block(pid, "RECOVERY_READONLY_STEP_DIRTY")
             if record.get("launch_state") in {"LAUNCHING", "LAUNCHED"} and record.get("process") is None:
                 self.block(pid, "RECOVERY_AGENT_PROCESS_UNKNOWN")
+            if original == "REVIEW" and record.get("review_observation") is not None:
+                try:
+                    parallel_review.commit_review(self.c, pid, record)
+                except (ValueError, OSError, RuntimeError, KeyError, TypeError, StopWorkflow):
+                    self.block(pid, "RECOVERY_REVIEW_EVIDENCE_INVALID")
+                self.resolved(pid, "COMMITTED_TRANSITION_RECONCILED", retry=False)
+                return
             try:
                 if blocker_handler.recover_completed(self.c, pid, record):
                     return
@@ -443,6 +460,32 @@ class RecoveryCoordinator:
         if original == "WAIT_CI":
             if current != baseline or current["dirty"] or record.get("launch_state") != "NOT_STARTED":
                 self.block(pid, "RECOVERY_CI_WORKTREE_CHANGED")
+            from .engine import OutcomeBlocked
+            if record.get("rejected_ci") is not None:
+                try:
+                    repo, head = hosted_ci._identity(self.c, pid, self.c.wt(pid))
+                    decision = parallel_review.current_decision(self.c, pid, head)
+                    if decision is None or decision["verdict"] != "CHANGES_REQUIRED":
+                        raise ValueError("CI_REVIEW_QUALIFICATION_INVALID")
+                    parallel_review.rejected_review(self.c, pr, self.c.wt(pid), repo, head, decision)
+                except OutcomeBlocked as exc:
+                    self.c._finish_attempt(pid, "SUCCEEDED")
+                    self.c.stop(pid, str(exc), blocked=True)
+                    return
+                except (ValueError, OSError, RuntimeError, KeyError, TypeError, StopWorkflow):
+                    self.block(pid, "RECOVERY_CI_EVIDENCE_INVALID")
+                self.resolved(pid, "COMMITTED_TRANSITION_RECONCILED", retry=False)
+                return
+            try:
+                if hosted_ci.recover_failed_poll(self.c, pr, self.c.wt(pid), record):
+                    self.resolved(pid, "COMMITTED_TRANSITION_RECONCILED", retry=False)
+                    return
+            except OutcomeBlocked as exc:
+                self.c._finish_attempt(pid, "SUCCEEDED")
+                self.c.stop(pid, str(exc), blocked=True)
+                return
+            except (ValueError, OSError, RuntimeError, KeyError, TypeError, StopWorkflow):
+                self.block(pid, "RECOVERY_CI_EVIDENCE_INVALID")
             self.resolved(pid, "CI_QUERY_RETRY", retry=True)
             return
         if original == "WAIT_MERGE":
@@ -739,6 +782,9 @@ class RecoveryCoordinator:
                     self.block(pid, "RECOVERY_AUDIT_MISMATCH")
             except (OSError, ValueError, TypeError):
                 self.block(pid, "RECOVERY_AUDIT_UNREADABLE")
+            if record["stage"] in ("REVIEW", "WAIT_CI") and any(
+                    record.get(key) != audited.get(key) for key in ("review_observation", "rejected_ci", "hosted_ci", "hosted_ci_findings")):
+                self.block(pid, "RECOVERY_PARALLEL_EVIDENCE_MISMATCH")
             if record["stage"] == "PUBLISH" and (
                     record.get("baseline") != audited.get("baseline")
                     or record.get("worktree") != audited.get("worktree")

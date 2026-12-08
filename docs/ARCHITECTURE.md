@@ -59,13 +59,16 @@ flowchart TD
   Code --> Verify["VERIFY<br/>scope + deterministic checks"]
   Verify -->|pass| Publish["PUBLISH<br/>branch + GitHub PR"]
   Verify -->|fail with correctable evidence| Replan["REPLAN<br/>Codex correction plan"]
-  Publish --> CI["WAIT_CI<br/>required hosted checks at frozen HEAD"]
-  CI -->|all passed| Review["REVIEW<br/>Codex at frozen HEAD"]
-  CI -->|actionable failed job evidence| Replan
-  CI -->|pending| CI
-  CI -->|cancelled, skipped, or unclassified| Stop
-  Review -->|approved| Merge["WAIT_MERGE<br/>required checks + verified merge"]
-  Review -->|changes required| Replan
+  Publish --> Review["REVIEW<br/>Codex at frozen HEAD"]
+  Publish -. triggers concurrently .-> Hosted["Hosted GitHub Actions<br/>same published HEAD"]
+  Review -->|PASS or CHANGES_REQUIRED| CI["WAIT_CI<br/>reconcile both results"]
+  Hosted -. check observations .-> CI
+  Review -->|genuine STOP| Stop
+  CI -->|review PASS + required checks pass| Merge["WAIT_MERGE<br/>required checks + verified merge"]
+  CI -->|review PASS + pending| CI
+  CI -->|actionable CI failure| Replan
+  CI -->|review rejected; collect CI errors and best-effort cancel| Replan
+  CI -->|no actionable evidence / unsafe| Stop
   Replan -->|READY| Fix["CODE_FIXUP<br/>Pi or Codex"]
   Fix --> Verify
   Merge -->|verified| Done["DONE<br/>advance to next PR"]
@@ -213,11 +216,12 @@ flowchart TD
 | `CODE`/`CODE_FIXUP`, valid terminal result and final report | `SUCCEEDED` | `POSITIVE / COMPLETED` | Verify implementation; this does **not** certify code quality |
 | `VERIFY`, all checks pass | `SUCCEEDED` | `POSITIVE / CHECKS_PASSED` | Publish |
 | `VERIFY`, trustworthy test assertion, linter or coverage-floor failure | `SUCCEEDED` | `NEGATIVE / CHECKS_FAILED` | Persist structured feedback and replan |
-| `REVIEW`, validated `PASS` | `SUCCEEDED` | `POSITIVE / PASS` | Wait for verified merge |
-| `REVIEW`, validated `CHANGES_REQUIRED` | `SUCCEEDED` | `NEGATIVE / CHANGES_REQUIRED` | Persist feedback and replan |
+| `REVIEW`, validated `PASS` | `SUCCEEDED` | `POSITIVE / PASS` | Pin review verdict; enter WAIT_CI, not merge admission |
+| `REVIEW`, validated `CHANGES_REQUIRED` | `SUCCEEDED` | `NEGATIVE / CHANGES_REQUIRED` | Pin full review decision; enter WAIT_CI to collect available CI diagnostics |
 | `REVIEW`, valid `STOP` | `SUCCEEDED` | `BLOCKED / STOP` | Controlled stop |
 | `WAIT_CI`, missing or pending required checks | `SUCCEEDED` | `PENDING / CI_PENDING` | Wait/recheck without an agent attempt |
-| `WAIT_CI`, all required checks pass | `SUCCEEDED` | `POSITIVE / CI_PASSED` | Pin the exact published HEAD and check observation; invoke independent review |
+| `WAIT_CI`, review PASS and all required checks pass | `SUCCEEDED` | `POSITIVE / CI_PASSED` | Pin exact published HEAD and check observation; enter WAIT_MERGE |
+| `WAIT_CI`, review rejected | `SUCCEEDED` | `NEGATIVE / REVIEW_REJECTED` | Collect observed failed jobs; request scoped best-effort cancellation; persist one consolidated REPLAN feedback revision |
 | `WAIT_CI`, actionable hosted failure evidence | `SUCCEEDED` | `NEGATIVE / CI_FAILED` | Preserve job diagnostics and enter bounded REPLAN |
 | `WAIT_CI`, cancelled, skipped or unclassified required check | `SUCCEEDED` | `BLOCKED / CI_OPERATOR_REQUIRED` | Stop for operator reconciliation |
 | `WAIT_CI`, GitHub status query unavailable after bounded retries | `FAILED` | `ENVIRONMENT / CI_STATUS_UNAVAILABLE` | Stop; explicit CI resume after restoring connectivity |
@@ -655,9 +659,10 @@ This table summarizes the *implemented* conservative outcomes. Rows are evaluate
 | Coding process exited, no valid result, *partial changed* worktree | Known exited process; same HEAD; every changed file is in allowed scope | Keep partial edits; create recovery feedback; enter `REPLAN` before any further coding |
 | Coding launched, no trusted result and *unchanged* worktree | External side effects cannot be excluded | **STOP**, not a speculative retry |
 | Coding result missing/malformed/mismatched or edits out of scope | Terminal proof or scope integrity fails | **STOP** |
-| Interrupted `PUBLISH` or failed publication confirmation | Matching VERIFY journal and check results, exact verified candidate proven by publication intent or an unambiguous legacy fingerprint, clean worktree, matching origin ref, and one open same-repository PR with the expected branch/base/number and HEAD | Adopt confirmed PR; move to `WAIT_CI` without another commit, push or PR creation. Keep a failed journal unchanged and record a separate reconciliation. |
+| Interrupted `PUBLISH` or failed publication confirmation | Matching VERIFY journal and check results, exact verified candidate proven by publication intent or an unambiguous legacy fingerprint, clean worktree, matching origin ref, and one open same-repository PR with the expected branch/base/number and HEAD | Adopt confirmed PR; move to `REVIEW` without another commit, push or PR creation. Keep a failed journal unchanged and record a separate reconciliation. |
 | Publish cannot be confirmed, conflicts with recorded SHA/base/number, or verified candidate cannot be proven | Inadequate publication evidence | **STOP** |
-| Interrupted `WAIT_CI` | Unchanged clean worktree, no agent launched, and durable stage/attempt evidence | Requery CI; validate committed pass/failure handoff before recovering an already completed transition |
+| Interrupted `REVIEW` after terminal decision pinned | Exited worker, matching worktree and prompt/audit evidence, valid pinned review decision and attempt admission | Reconcile the existing verdict and enter WAIT_CI without another review invocation |
+| Interrupted `WAIT_CI` | Unchanged clean worktree, no agent launched, durable review/CI attempt evidence | Requery pending CI; finish a journaled rejected-review or CI-failure handoff without repeating the review or uncertain cancellation mutation |
 | Interrupted `WAIT_MERGE` | Safe to check external merge status again | Retry merge query; only confirmed merge advances roadmap |
 | Stage advanced in `state.json` but attempt still `RUNNING` | Transition legal and stage-specific artifact/PR/merge evidence valid | Mark committed transition reconciled, not a duplicate execution |
 | Changed HEAD, modified read-only worktree, invalid attempt/state, missing evidence, unknown stage | Cannot prove safe continuation | **STOP** |
@@ -948,3 +953,10 @@ normalized decision under artifacts/<worktree-label>/blockers/<attempt-id>/.
 Diagnostics expose identity/outcome metadata, not prompt or response
 content. The existing single-runner lock, immutable roadmap/config/guide
 pins, scope checks, review and merge gates remain binding.
+
+
+### Concurrent review / hosted CI join
+
+The external GitHub Actions run is asynchronous; Codegrinder does not need agent threads. Publication transitions directly to REVIEW. A validated PASS or CHANGES_REQUIRED is written once to `review-decisions/<attempt-id>.json`, pinned in the review attempt and checkpoint, and reconciled at WAIT_CI. The accepted HEAD is assigned only after the pinned review PASS and live required CI pass on the same published HEAD. Earlier sequential WAIT_CI and stopped-review recovery checkpoints remain admissible through the legacy safe path, which still requires review before merge.
+
+`parallel_review.py` handles rejection. It reads required check observations and discovers pull_request workflow runs with the exact HEAD and branch, requires explicit exclusive PR/repository/base association before cancellation, collects bounded failed-job logs (including completed jobs in active runs), and preserves unavailable diagnostic markers. It rechecks identity and collects newly observable child failures immediately before attempting cancellation. The journal contains cancellation intent and outcome; an interrupted intent is marked unknown and not blindly repeated. Unverified identity, incomplete diagnostics or failed cancellation do not authorize skipping review findings or weakening checks. The consolidated `feedback-N.json` retains the pinned complete reviewer plan reference, structured CI findings, and check/run/cancellation observation; planner prompts require both to be addressed. Cancellation does not wait for the run to finish and may miss future errors. Existing limits apply: only validated corrective plans and fresh verification, publication, review and CI can qualify a corrected HEAD.

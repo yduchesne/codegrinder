@@ -203,7 +203,14 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None) -> Recover
             return manual("RECOVERY_BLOCKED", "A successful attempt did not advance; reconcile its outcome.", pid, stage)
     if stage in ("WAIT_CI", "WAIT_MERGE"):
         subject = "required hosted CI" if stage == "WAIT_CI" else "the GitHub merge"
-        return RecoveryHint("run", stage, f"If the runner is no longer active, continue waiting for {subject}.",
+        message = f"If the runner is no longer active, continue waiting for {subject}."
+        observation = entry.get("review_observation")
+        if stage == "WAIT_CI" and isinstance(observation, dict):
+            if observation.get("verdict") == "PASS":
+                message = "Independent review passed; continue waiting for required hosted CI after the runner exits."
+            elif observation.get("verdict") == "CHANGES_REQUIRED":
+                message = "Review requires changes; resume CI diagnostic collection and corrective planning after the runner exits."
+        return RecoveryHint("run", stage, message,
                             pid, stage, "PENDING (ordinary run)")
     if stage == "PLAN" and record is None:
         return RecoveryHint("run", "READY_TO_RUN", "Start or continue the next eligible roadmap PR.", pid, stage,

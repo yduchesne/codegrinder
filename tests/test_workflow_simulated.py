@@ -185,6 +185,8 @@ class TestSimulatedRoadmap(unittest.TestCase):
                 "baseRefName": "main", "mergeCommit": {"oid": f"merged-{pid}"},
                 "autoMergeRequest": None,
             }))
+        if command[:2] == ["gh", "api"] and "/actions/runs?" in command[-1]:
+            return completed(command, json.dumps({"workflow_runs": [], "total_count": 0}))
         if command[:3] == ["gh", "pr", "checks"]:
             return completed(command, json.dumps([
                 {"name": "REPLACE_WITH_REAL_GITHUB_CHECK_NAME", "bucket": "pass"}
@@ -372,7 +374,7 @@ class TestSimulatedRoadmap(unittest.TestCase):
         self.assertIn("REPLAN", transitions)
         self.assertIn("CODE_FIXUP", transitions)
         self.assertEqual(2, transitions.count("WAIT_CI"))
-        self.assertLess(transitions.index("WAIT_CI"), transitions.index("REVIEW"))
+        self.assertLess(transitions.index("REVIEW"), transitions.index("WAIT_CI"))
         self.assertLess(transitions.index("REPLAN"), transitions.index("CODE_FIXUP"))
         self.assertEqual("DONE", transitions[-1])
         persisted = json.loads((self.state / "state.json").read_text())
@@ -412,7 +414,7 @@ class TestSimulatedRoadmap(unittest.TestCase):
                 self.assertTrue(supplemental[0]["path"].endswith("/plan/replan/general.prompt.txt"))
             if task.phase.startswith("review-"):
                 self.assertIn("coding_report", roles)
-                self.assertIn("hosted_ci", roles)
+                self.assertNotIn("hosted_ci", roles)  # New publications do not wait for CI before review.
                 self.assertIn("HOSTED CI EVIDENCE", task.prompt)
             journal = json.loads(self.controller._attempt_path(task.pr_id, task.attempt_id).read_text())
             self.assertEqual(item.sha256, journal["prompt_input"]["sha256"])

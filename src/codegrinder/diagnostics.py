@@ -193,7 +193,14 @@ def _last_checkpoint(entries: dict) -> tuple[str, str, str, str]:
         else:
             outcome = "FAILED / STOPPED"
     elif stage == "WAIT_CI":
-        outcome = "INCOMPLETE (awaiting required hosted CI)"
+        observation = entry.get("review_observation")
+        verdict = observation.get("verdict") if isinstance(observation, dict) else None
+        if verdict == "PASS":
+            outcome = "INCOMPLETE (review passed; awaiting required hosted CI)"
+        elif verdict == "CHANGES_REQUIRED":
+            outcome = "INCOMPLETE (review rejected; reconciling CI diagnostics)"
+        else:
+            outcome = "INCOMPLETE (awaiting required hosted CI)"
     elif stage == "WAIT_MERGE":
         outcome = "INCOMPLETE (awaiting confirmed merge)"
     else:
@@ -441,6 +448,11 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig) -> list[str]:
     for key, label in (("blocked_reason", "Blocked reason"), ("stopped_reason", "Stopped reason")):
         if key in entry:
             lines.append(f"  {label}: {_error_code(entry[key])}")
+    observation = entry.get("review_observation")
+    if isinstance(observation, dict) and observation.get("verdict") in ("PASS", "CHANGES_REQUIRED"):
+        lines.append(f"  Independent review: {observation['verdict']} (saved; not reverified)")
+        lines.append(f"  Reviewed head: {safe_text(observation.get('head'))}")
+        lines.append(f"  Review decision attempt: {safe_text(observation.get('attempt_id'))}")
     blocker_results = entry.get("blocker_results")
     if isinstance(blocker_results, list) and blocker_results:
         last = blocker_results[-1]
