@@ -45,6 +45,9 @@ class TestRecoveryHint(unittest.TestCase):
         hint = self.assert_action(plan, "plan", "PLANNING_BLOCKED")
         self.assertEqual("grind resume --pr PR-001 --prompt-file correction.md", hint.command())
         self.assertIn("create correction.md", hint.message)
+        amendment = guidance.roadmap_amendment_hint(hint)
+        self.assertEqual("grind resume --pr PR-001 --conf custom.toml", amendment.command(("--conf", "custom.toml")))
+        self.assertEqual("ROADMAP_AMENDMENT_PENDING", amendment.code)
         self.assertNotIn("private", "\n".join(hint.lines()))
         blocker = stopped("BLOCKER", "OPERATOR_REQUIRED", "PLANNING_BLOCKED: private")
         blocker["active_blocker"] = {}

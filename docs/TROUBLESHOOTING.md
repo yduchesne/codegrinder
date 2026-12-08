@@ -225,8 +225,9 @@ from a crash: the planning agent returned a valid blocked result.
 1. From the project's normal Git checkout, inspect the saved state with
    `grind explain -c state -d`. Identify the exact stopped PR ID and
    reason. Inspect any existing GitHub PR and resolve the technical
-   question. Do not edit the worktree, roadmap, state.json or previous
-   plan to make the stop disappear.
+   question. Do not edit the managed worktree, state.json or previous
+   plan to make the stop disappear. If the scope itself needs to change,
+   follow the roadmap amendment procedure below.
 2. Write the missing instructions in plain language. Explain the
    approved approach and constraints, including any tests that must
    still pass. The prompt is input to the planning agent, not an
@@ -267,6 +268,28 @@ instruction to override it. Each fresh planner call consumes an ordinary
 planning attempt. If a new blocker remains, supply another prompt only
 after resolving it, provided there is remaining budget.
 
+### The planner needs more allowed paths
+
+Approve a separate roadmap-only PR, adding the required paths to the
+blocked PR's Allowed Paths without changing its design or tests. After
+merging it, from the original checkout on the base branch:
+
+```bash
+git pull --ff-only origin main
+grind resume --pr D04-D --conf out/grind.toml --merge-mode auto
+```
+
+Replace the PR ID, base branch and configuration options as appropriate.
+No `--prompt-file` is required for an additive active scope correction;
+you can still supply one if you have additional guidance. The old
+definition must be provable from a private saved snapshot or the stopped
+attempt's local Git commit. If it is unavailable, temporarily restore
+the exact prior roadmap, run `grind run` with the original options to
+seed its snapshot (the stopped workflow remains blocked), restore the
+authorized amended roadmap and resume. Do not change state hashes.
+Unsupported changes stop without accepting the new roadmap pins. See
+[roadmap amendment policy](ROADMAP.md#amend-a-roadmap-after-a-planning-blocker).
+
 ### Which command should I use?
 
 Start with the CLI's recovery recommendation rather than memorizing the table below. For example, a stopped review can show:
@@ -288,8 +311,10 @@ If you invoke `grind run` when a deliberate stop requires `resume`, the CLI refu
 | Unpublished stopped work must be abandoned and planned afresh in a separate branch | `grind run --pr ID --force`, subject to its safety checks |
 | Published PR/worktree changed outside Codegrinder, another worker is active, or budget is exhausted | Stop and reconcile; neither resume nor force bypasses these safeguards |
 
-The resume command requires exactly one of `--prompt`, `--prompt-file`, or `--ci`.
-Use the mode shown by the recovery hint. For `--prompt-file`, create the file with
+The resume command accepts at most one of `--prompt`, `--prompt-file`, or `--ci`.
+A prompt is required for a fresh blocked-planning continuation unless
+an admissible active scope amendment provides the context. Use the mode
+shown by the recovery hint. For `--prompt-file`, create the file with
 supplemental instructions and substitute its path if necessary. The hint includes
 explicit overrides supplied to the current invocation; if you originally used other
 `--conf`, `--roadmap`, `--guide`, or `--merge-mode` flags, retain them when diagnosing

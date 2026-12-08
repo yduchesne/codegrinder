@@ -121,10 +121,13 @@ class TestBlockerWorkflow(unittest.TestCase):
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
-    def new_worker(self, *, enabled=True):
-        worker = engine.Controller(self.repo, self.roadmap, self.state, self.guide,
-                                   planner=self.planner, coder=self.coder, reviewer=self.reviewer,
-                                   blocker=self.blocker if enabled else None)
+    def new_worker(self, *, enabled=True, roadmap_resume_pr=None):
+        worker = engine.DefaultOrchestrator(
+            engine.WorkflowContext(self.repo, self.roadmap, self.state, self.guide,
+                                   roadmap_resume_pr=roadmap_resume_pr),
+            planner=self.planner, coder=self.coder, reviewer=self.reviewer,
+            blocker=self.blocker if enabled else None,
+        )
         self.addCleanup(worker.logs.close)
         return worker
 
@@ -207,6 +210,63 @@ class TestBlockerWorkflow(unittest.TestCase):
         self.assertEqual(2, self.entry["step_attempt_counts"]["plan"])
         self.assertIn(MITIGATION["resolution_prompt"], self.planner.execute.call_args.args[0].prompt)
         self.assertIn("not operator authorization", self.planner.execute.call_args.args[0].prompt)
+        self.coder.execute.assert_not_called()
+
+    def test_deferred_blocker_resumes_with_amended_roadmap_without_prompt(self):
+        self.prepare_blocked()
+        self.blocker.execute.side_effect = self.defer
+        self.execute_handler()
+        self.assertEqual("STOPPED", self.entry["stage"])
+        old = json.loads(self.worker.state_file.read_text())
+        audit_paths = list((self.state / "attempts" / PID).glob("*.json"))
+        audits = {path: path.read_bytes() for path in audit_paths}
+        # Add exactly one path to the blocked PR, retaining its other requirements.
+        raw = self.roadmap.read_text()
+        self.roadmap.write_text(raw.replace("### Allowed Paths\n", "### Allowed Paths\n- catalog/codec.py\n", 1))
+        with self.assertRaisesRegex(engine.StopWorkflow, "ROADMAP_CHANGED"):
+            self.new_worker()
+        amended = self.new_worker(roadmap_resume_pr=PID)
+        self.worker = amended
+        self.entry = amended.entry(PID)
+        self.assertEqual(old["roadmap_definition_sha256"], amended.state["roadmap_definition_sha256"])
+        self.assertEqual("STOPPED", self.entry["stage"])
+        # Newly allowed paths cannot legalize an existing out-of-scope diff.
+        self.paths.return_value = {"catalog/codec.py"}
+        with patch.object(amended, "process") as process:
+            self.assertEqual(2, amended.resume(pr_id=PID))
+            process.assert_not_called()
+        self.assertEqual(old["roadmap_definition_sha256"], json.loads(amended.state_file.read_text())[
+            "roadmap_definition_sha256"])
+        self.assertEqual("STOPPED", self.entry["stage"])
+        self.paths.return_value = set()
+        with patch.object(amended, "preflight", side_effect=engine.StopWorkflow("PREFLIGHT_FAILED")):
+            self.assertEqual(2, amended.resume(pr_id=PID))
+        self.assertEqual(old["roadmap_definition_sha256"], json.loads(amended.state_file.read_text())[
+            "roadmap_definition_sha256"])
+        self.assertEqual("STOPPED", self.entry["stage"])
+        self.assertNotIn("roadmap_amendment_history", amended.state)
+        with patch.object(amended, "process", return_value=0) as process:
+            self.assertEqual(0, amended.resume(pr_id=PID))
+            process.assert_called_once_with(follow=True, max_wait_minutes=None, selected_pr_id=PID)
+        self.assertEqual("PLAN", self.entry["stage"])
+        self.assertEqual(old["prs"][PID]["step_attempt_counts"], self.entry["step_attempt_counts"])
+        self.assertEqual(old["prs"][PID]["blocker_results"], self.entry["blocker_results"])
+        self.assertEqual(amended.definition_hash, amended.state["roadmap_definition_sha256"])
+        event = amended.state["roadmap_amendment_history"][0]
+        self.assertEqual(["catalog/codec.py"], event["added_allowed_paths"])
+        self.assertEqual(old["roadmap_definition_sha256"], event["from_definition_sha256"])
+        self.assertEqual("snapshot", event["prior_source"])
+        for path, data in audits.items():
+            self.assertEqual(data, path.read_bytes())
+        self.planner.execute.side_effect = self.ready_plan
+        self.worker = self.new_worker()
+        self.entry = self.worker.entry(PID)
+        self.worker.advance(self.pr())
+        self.assertEqual("CODE", self.entry["stage"])
+        self.assertEqual(2, self.entry["step_attempt_counts"]["plan"])
+        task = self.planner.execute.call_args.args[0]
+        self.assertIn("catalog/codec.py", task.prompt)
+        self.assertIn("The operator explicitly resumed after amending the roadmap", task.prompt)
         self.coder.execute.assert_not_called()
 
     def test_published_replan_defers_then_manual_resume_keeps_original_pr(self):

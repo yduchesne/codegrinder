@@ -87,7 +87,7 @@ class TestCli(unittest.TestCase):
         self.assertIsNone(args.guide)
 
     def test_inconsistent_syntax_includes_discovery_guidance(self):
-        for args in (["resume", "--pr", "PR-001"], ["run", "--ci"],
+        for args in (["resume"], ["run", "--ci"],
                      ["resume", "--pr", "PR-001", "--ci", "--prompt", "x"]):
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as err:
                 with self.assertRaises(SystemExit) as exc:
@@ -95,6 +95,22 @@ class TestCli(unittest.TestCase):
                 self.assertEqual(2, exc.exception.code)
                 self.assertIn("grind explain", err.getvalue())
                 self.assertIn("grind resume --help", err.getvalue())
+
+    def test_promptless_resume_routes_only_to_explicit_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guide = root / "guide.md"
+            guide.write_text("Guide")
+            with (
+                patch.object(cli, "_repo_root", return_value=root),
+                patch.object(cli, "state_directory", return_value=root / "state"),
+                patch.object(cli, "DefaultOrchestrator") as controller,
+            ):
+                controller.return_value.resume.return_value = 0
+                self.assertEqual(0, cli.main(["resume", "--pr", "PR-001", "-r", str(SAMPLE), "-g", str(guide)]))
+                controller.return_value.resume.assert_called_once_with(pr_id="PR-001", prompt=None)
+                controller.return_value.run.assert_not_called()
+                self.assertEqual("PR-001", controller.call_args.kwargs["context"].roadmap_resume_pr)
 
     def test_unknown_subcommand(self):
         with contextlib.redirect_stderr(io.StringIO()):

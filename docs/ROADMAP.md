@@ -393,14 +393,37 @@ identifier, title, goal, dependencies, acceptance criteria, paths,
 checks, order, or shared execution metadata requires explicit
 reconciliation; adding or removing PRs also changes the definition.
 
+### Amend a roadmap after a planning blocker
+
+Stop the runner, authorize the roadmap change in the original checkout
+(prefer a separate reviewed roadmap-only PR), then pull the merged change
+and run `grind resume --pr PR_ID` with the original CLI configuration
+overrides. No extra flag or correction file is required when the amendment
+adds allowed paths to the stopped PR. Optional supplemental instructions
+may still be supplied.
+
+Only explicit PLAN/REPLAN resume, including a finalized BLOCKER deferral,
+can admit a changed definition. Existing allowed paths must be retained in
+their original order; the stopped PR's goal, title, dependencies, acceptance
+and checks cannot change. Existing later PRs with no saved cycle and no
+completion declaration may be edited, provided the full roadmap still
+validates. Future-only edits still require a supplemental prompt for the
+blocked PR. Changes to earlier or started PRs, shared execution metadata,
+PR order, identifiers, additions/removals of PRs and scope removals are
+refused. Status and merge-policy changes keep their ordinary rules.
+
 The checkpoint retains two fingerprints: the exact roadmap file
 hash for provenance, and a hash of the parsed execution definition
 excluding status annotations and the operational merge policy. Compatible input updates preserve the
-execution definition and the original attempt evidence. Older
-checkpoints that have only the file hash must be upgraded using the
-exact original roadmap bytes before accepting edits. If the original
-bytes cannot be restored, reconcile the workflow explicitly rather
-than editing its checkpoint. See
+execution definition and the original attempt evidence. Exact roadmap
+snapshots are retained privately under `roadmap-snapshots/<sha256>.md`.
+For older checkpoints without snapshots, explicit resume can recover the
+prior roadmap from the recorded stopped attempt's local Git commit only
+if its parsed definition matches the saved semantic fingerprint (or its
+exact bytes match a raw-only legacy fingerprint). Otherwise restore the
+original roadmap, invoke ordinary `grind run` to seed the snapshot
+(the deliberate stop remains), restore the authorized amendment, and
+resume. Never edit the saved fingerprints. See
 [Architecture](ARCHITECTURE.md#roadmap-parsing-identity-and-status-reconciliation)
 for the persistence and recovery contract.
 

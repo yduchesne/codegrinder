@@ -477,8 +477,11 @@ read the indicated private decision artifact and supply the missing instructions
 If Codegrinder reports `PLANNING_BLOCKED`, do not delete its saved state or
 start a competing PR. After resolving the question, use
 `grind resume --pr PR_ID --prompt-file correction.md` (or `--prompt` for
-short instructions). The command continues the same PR and retains all
-verification and review gates. Follow the [workaround guide](TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
+short instructions). If the blocker requires expanding the allowed paths,
+merge a separate roadmap correction, pull it into the original checkout
+and run `grind resume --pr PR_ID` without a correction file. Codegrinder
+validates the amendment against the previous definition. The command
+continues the same PR and retains all verification and review gates. Follow the [workaround guide](TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
 for examples and the difference from ordinary recovery and force.
 
 

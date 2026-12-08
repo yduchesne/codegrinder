@@ -731,6 +731,7 @@ The CLI offers **path overrides**, not CLI switches for models, provider, reason
 | `grind run` | Execute or resume the roadmap | Uses TOML paths or requires both path flags |
 | `grind run --pr BM-15` | Select exactly one PR | Respects dependencies; refuses conflicting unfinished state |
 | `grind run --pr BM-15 -f` | Start isolated fresh planning for selected PR | Audited supersession only if all force safety checks pass |
+| `grind resume --pr BM-15` | Continue after a compatible additive roadmap amendment | Same PR, branch, worktree and budgets; old definition and live evidence verified |
 | `grind resume --pr BM-15 --prompt-file correction.md` | Continue a blocked planning stage | Same PR, branch, worktree and budgets; verified operator prompt |
 | `grind resume --pr BM-15 --ci` | Re-enter hosted CI from an eligible review/CI stop | Same PR, HEAD, worktree and budgets; live reconciliation; never marks review PASS |
 | `grind explain` | Recovery recommendation first, then effective inputs and saved workflow progress | Offline/read-only; use it to discover `run` versus `resume` |
@@ -761,13 +762,20 @@ All CLI and TOML paths support `~` expansion; relative paths are resolved agains
 
 Use `grind resume --pr PR_ID --prompt CONTENT` or
 `grind resume --pr PR_ID --prompt-file PATH` after a completed PLAN or
-REPLAN returned PLANNING_BLOCKED. Both prompt forms are exclusive and
-required; input is nonempty UTF-8 (up to 256 KiB). The file is snapshotted
-once. The command also accepts `--conf`, `-r/--roadmap`, `-g/--guide`,
+REPLAN returned PLANNING_BLOCKED. The prompt forms are mutually exclusive;
+input is nonempty UTF-8 (up to 256 KiB). The file is snapshotted once.
+If the blocker required additional allowed paths, amend the roadmap in
+a separate operator-approved change, pull it into the original checkout,
+and use `grind resume --pr PR_ID` without a prompt. Codegrinder verifies
+the amendment and supplies deterministic supplemental context; future-only
+edits still require a prompt. Neither a bare resume on an unchanged
+stopped roadmap nor `--ci` authorizes a roadmap amendment. The command also accepts `--conf`, `-r/--roadmap`, `-g/--guide`,
 and `--merge-mode manual|auto`, using the normal path and merge-policy
 rules. It does not accept `--force`. It resumes only the identified PR,
 not the remaining roadmap. The existing configuration, execution
-definition, guide, adapter routing and attempt limits remain pinned.
+definition (except a validated explicit amendment), guide, adapter routing
+and attempt limits remain pinned. See [Roadmaps](ROADMAP.md#amend-a-roadmap-after-a-planning-blocker)
+for the exact compatibility policy.
 
 See [Workarounds: continue after a planning blocker](TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
 for a step-by-step example, safe retry behavior, and when to use ordinary

@@ -317,6 +317,40 @@ exact original bytes and current validation. Earlier semantic pins including eit
 automatic roadmap rewrite, live status polling or status-driven worker
 cancellation is performed.
 
+### Explicit blocked-planning roadmap amendment
+
+The CLI supplies the exact resume PR to the workflow context only for
+explicit planning resume. `roadmap_amendment.py` preserves immutable
+private raw snapshots by SHA-256 under `roadmap-snapshots/`. A preexisting
+checkpoint without a snapshot may use the local Git blob from the stopped
+attempt's recorded HEAD, but only if it proves the old semantic pin (or
+the exact raw-only legacy pin). No Git history search or guessed hash is
+used. A corrupt saved snapshot cannot fall back to a Git object.
+
+The amendment policy retains shared execution metadata and PR order/IDs,
+permits ordered additive scope changes only on the stopped PR, and allows
+edits to later untouched PR definitions without completion declarations.
+The full parser still validates dependencies. All earlier/started and
+active non-scope contracts remain immutable. Ordinary run, forced
+selection and CI resume cannot admit a changed definition.
+
+During construction the amendment is only a candidate; saved definition
+pins remain old. Normal live planning-resume checks prove the immutable
+blocked source, finalized handler deferral where applicable, exited
+process, unchanged worktree, dependency state and publication identity.
+The previous allowed paths are checked as well, so newly authorized
+paths cannot legitimize an earlier unauthorized diff. After preflight,
+the amendment is rechecked and the new roadmap bytes re-read. Both
+snapshots, the exact from/to fingerprints, prior proof source, added paths,
+future changed fields and blocked attempt ID are recorded in
+`roadmap_amendment_history`. The new fingerprints and transition back
+to planning are committed in the same atomic state save as normal
+resume admission. No previous journal or attempt count is rewritten.
+A missing prompt is replaced with deterministic instructions only for
+an additive active-scope correction. An interrupted, already-admitted
+resume can reuse its pinned prompt. No amendment permits bypassing
+verification or review.
+
 The optional TOML `[workflow].merge_mode` and CLI `--merge-mode` select an operational policy without changing the roadmap object or its implementation hash. CLI > TOML > roadmap. TOML stores a new canonical definition digest covering every parsed non-policy setting; raw file digests and their history remain for provenance. A legacy raw-only TOML pin must match the original bytes (including an exactly matching prefix before a conventional appended workflow table, or previously absent TOML with only policy supplied). Other changes still stop. State records the effective mode/source and transitions in merge_policy_history; prior PR journals, attempt counters and review evidence are preserved.
 
 WAIT_MERGE observes live GitHub autoMergeRequest. Manual mode does not issue a merge request or automatically cancel an existing one, and warns the operator about an active request. Auto mode requires the existing review/head/base/CI checks before requesting a merge. Neither mode changes the confirmed-merge acceptance gate. See [Configuration](CONFIGURATION.md#merge-policy-automatic-first-manual-second) for the operator contract.
