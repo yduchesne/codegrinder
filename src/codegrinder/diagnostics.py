@@ -708,8 +708,8 @@ def _recovery_summary(snapshot: DiagnosticSnapshot, *, full: bool) -> list[str]:
         else:
             hint = manual("INPUTS_CHANGED", "Restore the pinned inputs or reconcile their changes before executing.")
     else:
-        roadmap = snapshot.roadmap_input.config if full else None
-        hint = workflow_hint(state, roadmap["prs"] if roadmap is not None else None,
+        parsed_roadmap = snapshot.roadmap_input.config if full else None
+        hint = workflow_hint(state, parsed_roadmap["prs"] if parsed_roadmap is not None else None,
                              attempt_limits=snapshot.config.attempt_limits)
     lines = hint.lines(snapshot.recovery_options)
     if not full:
