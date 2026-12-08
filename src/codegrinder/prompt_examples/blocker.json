@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "examples": [
+    {
+      "id": "blocker-mitigation-proposed",
+      "scenario": "The fictional planner blocked because a required enqueue_batch helper is absent. Read-only investigation finds an existing queue.submit_batch method in src/queue.py whose signature, atomic behavior and errors are documented and exercised by existing tests. The approved contract is interface-independent, src/batch.py is an allowed consumer path, and no API or scope change is necessary. The planner must still verify the evidence.",
+      "response": {
+        "status": "MITIGATION_PROPOSED",
+        "summary": "The existing queue.submit_batch method satisfies the required batch submission contract; no new interface is needed.",
+        "resolution_prompt": "Reinspect src/queue.py and its existing atomic submission and error tests. If they confirm the documented queue.submit_batch contract, revise the plan to use that method from the allowed src/batch.py consumer; preserve the approved validation, error and side-effect semantics. Include the required positive and negative tests and all roadmap checks. If the method fails independent verification, return BLOCKED with the conflicting evidence. Do not change the queue interface or relax acceptance."
+      }
+    },
+    {
+      "id": "blocker-operator-required",
+      "scenario": "A fictional planner blocked on two mutually exclusive binding requirements for the same batch. The handler independently confirmed both apply to the same operation, found no precedence, examined retaining either rule and a separate mode, and verified that each option needs a contract change outside the allowed paths.",
+      "response": {
+        "status": "OPERATOR_REQUIRED",
+        "summary": "Neither retaining acceptance nor rejection satisfies both contracts, and a new mode is not authorized. The operator must choose the governing requirement or approve an explicit contract change.",
+        "resolution_prompt": ""
+      }
+    }
+  ]
+}

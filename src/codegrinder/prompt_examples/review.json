@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "examples": [
+    {
+      "id": "review-pass",
+      "scenario": "For the fictional Batch project, the frozen published diff and local evidence show the guard accepts 1 and 100, rejects 0 and 101 before queue mutation, preserves the API, and includes passing meaningful boundary tests. Independent inspection found no actionable source or local-evidence issues. Hosted CI is still pending.",
+      "response": {
+        "verdict": "PASS",
+        "summary": "The implementation and local evidence satisfy the approved batch validation contract; hosted qualification remains independent.",
+        "findings": [],
+        "plan_markdown": ""
+      }
+    },
+    {
+      "id": "review-changes-required",
+      "scenario": "Independent inspection of the frozen fictional diff finds src/batch.py line 42 rejects size >= 100, contradicting the approved inclusive range. Existing tests do not cover 100. The issue is reproducible and repairable in the approved src/batch.py and tests/test_batch.py paths. The roadmap mandates python -m unittest discover -s tests.",
+      "response": {
+        "verdict": "CHANGES_REQUIRED",
+        "summary": "One correctness issue: a valid boundary batch is rejected.",
+        "findings": [
+          {
+            "id": "F1",
+            "severity": "high",
+            "file": "src/batch.py",
+            "line": 42,
+            "description": "Size 100 is rejected despite the inclusive upper bound.",
+            "required_fix": "Correct the existing predicate and add boundary tests proving valid enqueue and rejected no-side-effect behavior."
+          }
+        ],
+        "plan_markdown": "## Scope\nAddress F1 in the original allowed files, src/batch.py and tests/test_batch.py. The required range is 1..100 inclusive; the observed exclusive upper-bound guard rejects a valid batch.\n\n## Steps\n1. Change the existing size predicate from rejecting size >= 100 to rejecting size > 100; retain the lower bound and the existing ValueError path before any queue call.\n2. Add the upper boundary regression tests in the existing test class. Do not alter public API, queue behavior, error mapping or unrelated files.\n3. Require the replanner to independently verify this diagnosis against the frozen candidate and produce an approved corrective plan before coding.\n\n## Tests\nF1: prove 100 enqueues exactly once and 101 raises the existing ValueError without enqueueing; retain tests for 0, 1 and typical valid batches. Execute the exact roadmap local check `python -m unittest discover -s tests`; the coding agent must correct ordinary in-scope failures and pass the check before independent VERIFY.\n\n## Decision Matrix\n| ID | Observed condition | Authorized action | Prohibited action |\n|---|---|---|---|\n| D1 | Inspection confirms the exclusive upper bound | Use the specified inclusive predicate and regression tests | Change the accepted limit |\n| D2 | Routine test or build failure within scope | Repair and rerun all mandatory checks | Weaken the test oracle |\n| D3 | A binding contradictory limit is discovered | Report the evidence and stop affected work | Invent a resolution |\n\n## Stop Conditions\nStop only on a genuine unresolved scope, contract, safety or indispensable prerequisite conflict, or externally imposed interruption. Do not stop at routine checkpoints. Coding authority comes only from the independently validated revised plan, not this review proposal."
+      }
+    },
+    {
+      "id": "review-stop",
+      "scenario": "A fictional PR has two incompatible binding contracts for the same input under the same configuration. An earlier document requires acceptance of size 100 and an independently inspected mandatory security policy requires rejection; no precedence or distinguishing mode exists. The reviewer has no authorization to resolve the conflict by changing either contract. This is not a pending-CI problem.",
+      "response": {
+        "verdict": "STOP",
+        "summary": "The same input has incompatible binding acceptance and security requirements; an operator decision is necessary.",
+        "findings": [
+          {
+            "id": "F1",
+            "severity": "critical",
+            "file": "<repository>",
+            "line": null,
+            "description": "Binding contracts require opposite results for size 100.",
+            "required_fix": "Obtain an authoritative decision resolving the contradictory contract before proposing code changes."
+          }
+        ],
+        "plan_markdown": ""
+      }
+    }
+  ]
+}

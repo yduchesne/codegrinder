@@ -17,6 +17,7 @@ grind = "codegrinder.cli:main"
 [dependency-groups]
 dev = [
     "pytest>=8.4",
+    "jsonschema==4.25.1",
     "pytest-cov>=6.2",
     "ruff>=0.13",
     "mypy>=1.18",
@@ -30,7 +31,7 @@ dev = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-codegrinder = ["grind.toml.example", "schemas/*.json", "prompts/pr_planning_authoring_guide.md", "prompts/*/*.prompt.txt", "prompts/*/*/*.prompt.txt"]
+codegrinder = ["grind.toml.example", "schemas/*.json", "prompt_examples/*.json", "prompts/pr_planning_authoring_guide.md", "prompts/*/*.prompt.txt", "prompts/*/*/*.prompt.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

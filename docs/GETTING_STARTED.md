@@ -305,6 +305,13 @@ checks, publishes the branch and GitHub PR, and performs an
 independent review. Negative review findings can trigger bounded
 Correction Cycles. The merge policy is separate from those steps.
 
+Planning, corrective planning, review and blocker investigation include
+built-in few-shot examples of valid structured responses for each
+outcome. They demonstrate when the agent should continue, propose fixes,
+or defer to an operator. These fictional examples are included even
+when you customize the supplemental prompts; they do not change the
+actual PR scope, acceptance criteria, or merge gates.
+
 ### Automatic merging: `merge-mode: auto`
 
 To enable unattended **merge requests**, select effective mode `auto`. The roadmap default can be:

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "examples": [
+    {
+      "id": "plan-ready",
+      "scenario": "The fictional Batch project requires enqueue_batch to accept 1..100 inclusive, reject other sizes with its existing ValueError before any queue call, and preserve its public API. Inspection confirms src/batch.py contains the guard and tests/test_batch.py contains the queue mock. These are the only allowed files. The roadmap mandates python -m unittest discover -s tests. No requirement conflicts or missing prerequisites are present.",
+      "response": {
+        "status": "READY",
+        "blocker": "",
+        "plan_markdown": "## Scope\nIn this fictional repository, implement the specified batch size boundary only in src/batch.py and tests/test_batch.py. Preserve the existing public signature, the ValueError contract, and rejection before any queue operation.\n\n## Steps\n1. Inspect the existing enqueue_batch function and its queue mock. In src/batch.py, reject sizes outside the inclusive range 1..100 using the existing ValueError path before the first queue call.\n2. Keep the existing enqueue path unchanged for accepted sizes. Do not introduce another queue API or change error types.\n3. Add regression tests in tests/test_batch.py; execute the supplied mandatory local check and repair ordinary failures within the allowed paths.\n\n## Tests\nUse the existing fake queue to assert that sizes 1 and 100 enqueue exactly once, sizes 0 and 101 raise ValueError, and neither rejection calls the queue. Exercise the unchanged happy path. Run the roadmap's `python -m unittest discover -s tests` command; the coding agent must obtain a pass before the orchestrator repeats verification.\n\n## Decision Matrix\n| ID | Observed condition | Authorized action | Prohibited action |\n|---|---|---|---|\n| D1 | Existing ValueError path and queue mock match the inspected contract | Continue with the guard and tests | Change queue semantics |\n| D2 | Ordinary regression, syntax or test failure within allowed files | Diagnose, fix and rerun affected and mandatory tests in the same invocation | Skip or weaken assertions |\n| D3 | Existing API contradicts the approved error or no-side-effect contract | Stop affected work, report the contradiction and request a decision | Invent a new interface |\n\n## Stop Conditions\nStop only for an evidenced contract/scope conflict, unavailable indispensable prerequisite after authorized remediation, or enforced execution interruption. Routine checkpoints or unfinished tests are not stops. Do not commit, push or merge; hand off verified code to the orchestrator."
+      }
+    },
+    {
+      "id": "plan-blocked",
+      "scenario": "The same fictional project has two binding requirements for the identical public operation and configuration: every batch of size 100 must be accepted, and every batch of size 100 must be rejected. Inspection confirms both requirements apply to the same call with no distinguishing mode. No precedence rule exists; changing either requirement is outside the PR scope.",
+      "response": {
+        "status": "BLOCKED",
+        "blocker": "The two binding requirements disagree on the result for the identical size-100 call. A mode distinction and changing the limit were considered, but neither is authorized. The operator must identify which requirement governs, or approve a revised contract, before planning can proceed.",
+        "plan_markdown": ""
+      }
+    }
+  ]
+}

@@ -382,6 +382,35 @@ Supported substitutions include `{{STATE}}`, `{{STEP}}`, `{{PR_ID}}`, `{{PATH_RO
 
 See [Configuration](CONFIGURATION.md#supplemental-prompt-templates) for examples and the variable table.
 
+### Core structured response demonstrations
+
+Versioned JSON bundles under `src/codegrinder/prompt_examples/` contain
+fictional scenario/response pairs for PLAN, REPLAN, REVIEW and BLOCKER.
+PLAN and REPLAN share the production plan schema but have distinct
+examples. REVIEW demonstrates PASS with no findings even when hosted CI
+is pending, CHANGES_REQUIRED with both findings and a complete corrective
+plan referencing the finding IDs, and STOP for a genuine unresolved
+blocker. BLOCKER contrasts a verified compatible mitigation with a
+decision that must be deferred to an operator.
+
+The orchestrator appends the corresponding bundle after supplemental and
+applicable resume/mitigation input assembly, before persisting the exact
+prompt, admitting the attempt or invoking the adapter. The example
+source path, byte size and SHA-256 are recorded as a
+`structured_examples` manifest source. A missing or malformed bundle
+fails closed before agent invocation. Historical frozen prompts and
+journals are not rewritten. A blocker prompt can contain examples inside
+the earlier blocked-planning input; these remain illustrations, not
+evidence. CODE and CODE_FIXUP receive no separate structured example
+bundle.
+
+The bundles are package resources, not supplemental prompt files, and
+cannot be shadowed by project or workflow-state templates. They are
+validated in CI against the production JSON schemas and semantic
+validators; installed wheel and sdist smoke tests also check the
+packaged resources. This adds no runtime dependency or workflow state
+transition, and does not alter the response schemas.
+
 ## Persistent state: where it lives and why
 
 Codegrinder does **not** keep its operational checkpoint inside the project's Git checkout. On Linux, unless `XDG_STATE_HOME` is defined, its root is:
