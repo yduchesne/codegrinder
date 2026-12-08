@@ -82,8 +82,10 @@ class FakeReviewer:
                 and task.phase.startswith("review-")
                 and int(task.phase.removeprefix("review-")) < self.failures_for_first_pr):
             return {"verdict": "CHANGES_REQUIRED", "plan_markdown": REVIEW_PLAN,
-                    "summary": "Review found a simulated defect"}
-        return {"verdict": "PASS", "plan_markdown": "", "summary": "Accepted by fake reviewer"}
+                    "summary": "Review found a simulated defect",
+                    "findings": [{"id": "F1", "severity": "high", "file": "src/file.py", "line": 12,
+                    "description": "Simulated defect in src/file.py", "required_fix": "Fix the simulated defect"}]}
+        return {"verdict": "PASS", "plan_markdown": "", "summary": "Accepted by fake reviewer", "findings": []}
 
 
 def completed(args, output="", returncode=0):
@@ -329,7 +331,14 @@ class TestSimulatedRoadmap(unittest.TestCase):
         feedback = json.loads((artifacts / "feedback-1.json").read_text())
         self.assertEqual("review-plan-1.md", feedback["review_plan"])
         self.assertEqual([], feedback["findings"])
+        self.assertEqual([{"id": "F1", "severity": "high", "file": "src/file.py", "line": 12,
+                    "description": "Simulated defect in src/file.py", "required_fix": "Fix the simulated defect"}], feedback["review_findings"])
+        self.assertEqual(feedback["review_findings"], current["review_findings"])
         self.assertNotIn("plan_markdown", feedback)
+        operational_log = "\n".join(p.read_text() for p in (self.state / "logs" / "PR-001").glob("*.log"))
+        self.assertIn("Found 1 issue to fix:", operational_log)
+        self.assertIn("  - Simulated defect in src/file.py", operational_log)
+        self.assertIn("The review found no issues.", operational_log)
         self.assertIn(str(artifacts / "review-plan-1.md"), self.reviewer.calls[0].prompt)
         self.assertNotIn("review-plan-2.md", {p.name for p in artifacts.iterdir()})
         self.assertNotIn("Simulated defect in src/file.py", self.coder.calls[1].prompt)
@@ -784,7 +793,7 @@ class TestSimulatedRoadmap(unittest.TestCase):
     def test_review_stop_is_blocked_outcome_not_execution_failure(self):
         def stop_review(task: StructuredTask) -> dict:
             self.reviewer.calls.append(task)
-            return {"verdict": "STOP", "summary": "Manual decision required", "plan_markdown": ""}
+            return {"verdict": "STOP", "summary": "Manual decision required", "plan_markdown": "", "findings": []}
 
         with (
             patch.object(self.reviewer, "execute", side_effect=stop_review),

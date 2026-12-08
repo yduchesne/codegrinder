@@ -47,17 +47,45 @@ class TestRoadmap(unittest.TestCase):
     def test_review_mismatch(self):
         plan = "## Scope\n" + "Detailed repair. " * 25 + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions"
         self.assertEqual(("PASS", ""), validate_review({
-            "verdict": "PASS", "plan_markdown": "", "summary": "fine",
+            "verdict": "PASS", "plan_markdown": "", "summary": "fine", "findings": [],
         }))
         self.assertEqual(("CHANGES_REQUIRED", plan), validate_review({
             "verdict": "CHANGES_REQUIRED", "plan_markdown": plan, "summary": "repair needed",
+            "findings": [{"id": "F1", "severity": "high", "file": "src/file.py", "line": 12,
+                    "description": "Simulated defect in src/file.py", "required_fix": "Fix the simulated defect"}],
         }))
         for verdict, markdown in (("CHANGES_REQUIRED", ""), ("CHANGES_REQUIRED", "x" * 310),
                                   ("PASS", plan), ("STOP", plan), ("PASS", None)):
             with self.subTest(verdict=verdict, markdown=markdown), self.assertRaises(StopWorkflow):
-                validate_review({"verdict": verdict, "plan_markdown": markdown, "summary": "review"})
+                validate_review({"verdict": verdict, "plan_markdown": markdown, "summary": "review",
+                                 "findings": [{"id": "F1", "severity": "high", "file": "src/file.py", "line": 12,
+                    "description": "Simulated defect in src/file.py", "required_fix": "Fix the simulated defect"}] if verdict == "CHANGES_REQUIRED" else []})
         with self.assertRaises(StopWorkflow):
             validate_review({"verdict": "PASS", "findings": [], "summary": "legacy"})
+
+    def test_review_findings_strict_live_and_legacy(self):
+        from codegrinder.engine import OutcomeBlocked
+        plan = "## Scope\n" + "Precise repair. " * 25 + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions"
+        issue = {"id": "F1", "severity": "high", "file": "src/file.py", "line": 12,
+                    "description": "Simulated defect in src/file.py", "required_fix": "Fix the simulated defect"}
+        live = {"verdict": "CHANGES_REQUIRED", "summary": "Fix defect", "plan_markdown": plan, "findings": [issue]}
+        self.assertEqual(("CHANGES_REQUIRED", plan), validate_review(live))
+        legacy = {key: value for key, value in live.items() if key != "findings"}
+        with self.assertRaisesRegex(StopWorkflow, "REVIEW_SCHEMA_INVALID"):
+            validate_review(legacy)
+        self.assertEqual(("CHANGES_REQUIRED", plan), validate_review(legacy, allow_legacy=True))
+        for findings in ([], None, {}, [issue, issue], [{**issue, "line": True}],
+                         [{**issue, "line": 0}], [{**issue, "severity": "unknown"}],
+                         [{**issue, "id": "  "}], [{**issue, "description": " "}],
+                         [{**issue, "extra": "not allowed"}],
+                         [{k: v for k, v in issue.items() if k != "required_fix"}]):
+            with self.subTest(findings=findings), self.assertRaises(StopWorkflow):
+                validate_review({**live, "findings": findings})
+        self.assertEqual(("CHANGES_REQUIRED", plan), validate_review({**live, "findings": [{**issue, "line": None}]}))
+        with self.assertRaisesRegex(StopWorkflow, "PASS requires zero findings"):
+            validate_review({**live, "verdict": "PASS", "plan_markdown": ""})
+        with self.assertRaisesRegex(OutcomeBlocked, "REVIEW_STOP"):
+            validate_review({**live, "verdict": "STOP", "plan_markdown": ""})
 
     def test_pi_completion(self):
         with tempfile.TemporaryDirectory() as tmp:

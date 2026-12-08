@@ -15,12 +15,63 @@
     "plan_markdown": {
       "type": "string",
       "description": "Complete corrective plan for CHANGES_REQUIRED; empty string for PASS or STOP."
+    },
+    "findings": {
+      "type": "array",
+      "description": "Individually identifiable findings. Empty for PASS; at least one for CHANGES_REQUIRED; blocking findings if any for STOP.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Unique finding ID within this review."
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "file": {
+            "type": "string",
+            "description": "Repository-relative file or <repository> for a cross-cutting issue."
+          },
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "One-based line number or null when not applicable."
+          },
+          "description": {
+            "type": "string",
+            "description": "Concise issue description suitable for an operator log; no secrets, raw logs or sensitive values."
+          },
+          "required_fix": {
+            "type": "string",
+            "description": "Required resolution; refer to the detailed plan for corrective steps."
+          }
+        },
+        "required": [
+          "id",
+          "severity",
+          "file",
+          "line",
+          "description",
+          "required_fix"
+        ],
+        "additionalProperties": false
+      }
     }
   },
   "required": [
     "verdict",
     "summary",
-    "plan_markdown"
+    "plan_markdown",
+    "findings"
   ],
   "additionalProperties": false
 }

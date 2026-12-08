@@ -206,6 +206,7 @@ def _feedback(orch: Any, pid: str, entry: dict, record: dict, head: str) -> dict
             if (decision is None or decision["verdict"] != "CHANGES_REQUIRED" or not isinstance(snapshot, dict)
                     or data.get("plan_markdown") != decision["plan_markdown"] + "\n"
                     or data.get("findings") != snapshot.get("findings")
+                    or data.get("review_findings") != decision.get("findings")
                     or data.get("ci_observation") != _feedback_context(snapshot)):
                 raise ValueError("BUDGET_RECOVERY_FEEDBACK_INVALID")
         return data
@@ -218,7 +219,8 @@ def _feedback(orch: Any, pid: str, entry: dict, record: dict, head: str) -> dict
         name = f"review-plan-{revision}.md"
         markdown = orch._read_handoff(pid, name, role="review_plan").decode("utf-8")
         summary = f"Recovered rejected review {record['id']}; use its complete pinned review plan"
-        validate_review({"verdict": "CHANGES_REQUIRED", "summary": summary, "plan_markdown": markdown})
+        validate_review({"verdict": "CHANGES_REQUIRED", "summary": summary, "plan_markdown": markdown},
+                        allow_legacy=True)
         return {"source": "codex_review", "summary": summary, "findings": [], "revision": revision,
                 "previous_plan": entry.get("active_plan", "plan.md"), "reviewed_head": head, "review_plan": name}
     if source_stage == "WAIT_CI" and record["step_result"]["verdict"] == "CI_FAILED":

@@ -12,7 +12,7 @@ from codegrinder.config import ConfigurationError, load_config
 from codegrinder.coding_reports import persist_report, report_path
 from codegrinder.engine import Controller
 from codegrinder.interfaces import CodingResult, PreflightResult
-from codegrinder.run_logging import LoggingSettings, WorkflowEventLogger, safe_error_code
+from codegrinder.run_logging import LoggingSettings, WorkflowEventLogger, safe_error_code, short_finding
 
 SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
 
@@ -140,6 +140,61 @@ class TestLogging(unittest.TestCase):
             log = next((Path(temp) / "logs" / "UNSPECIFIED").glob("*.log"))
             self.assertNotIn("private credential", log.read_text())
             self.assertIn("error_code=AUTH_FAILED", log.read_text())
+
+    def test_summary_description_limits_and_normalization(self):
+        self.assertEqual("a" * 80, short_finding("a" * 80))
+        self.assertEqual("a" * 77 + "...", short_finding("a" * 81))
+        self.assertEqual("a" * 77 + "...", short_finding("a" * 1000))
+        self.assertEqual("one two three", short_finding("one\n\t two \x1b[31mthree\x1b[0m"))
+        self.assertEqual("one two", short_finding("one\u202etwo"))
+        self.assertEqual("Found [redacted]", short_finding("Found ghp_1234567890ABCDEF"))
+        self.assertEqual("Found [redacted]", short_finding("Found password=secret-value"))
+
+    def test_review_and_ci_summaries_use_same_configured_destinations(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            output = io.StringIO()
+            descriptions = [{"description": "x" * 90}, {"description": "Missing\ncheck"}]
+            with contextlib.redirect_stdout(output):
+                logs = WorkflowEventLogger(state)
+                logs.review_summary("PR-1", {"verdict": "CHANGES_REQUIRED", "findings": descriptions})
+                logs.review_summary("PR-1", {"verdict": "PASS", "findings": []})
+                logs.review_summary("PR-1", {"verdict": "STOP", "summary": "Approval required", "findings": []})
+                logs.review_summary("PR-1", {"verdict": "CHANGES_REQUIRED", "summary": "Legacy"})
+                logs.ci_summary("PR-1", [
+                    {"classification": "NEGATIVE", "description": "compile failed", "log_tail": "PRIVATE"},
+                    {"classification": "UNKNOWN", "description": "required check failed", "diagnostics": "UNAVAILABLE"},
+                    {"classification": "ENVIRONMENT", "description": "test host failed", "diagnostics": "AVAILABLE"},
+                ])
+                logs.ci_summary("PR-1", [])  # No observations do not establish CI success.
+                logs.ci_summary("PR-1", [], passed=True)
+                logs.close()
+            log = next((state / "logs" / "PR-1").glob("*.log")).read_text()
+            self.assertEqual(log, output.getvalue())
+            self.assertIn("Found 2 issues to fix:", log)
+            self.assertIn("  - " + "x" * 77 + "...\n", log)
+            self.assertIn("  - Missing check\n", log)
+            self.assertIn("The review found no issues.", log)
+            self.assertIn("The review is blocked: Approval required", log)
+            self.assertIn("legacy review has no structured findings.", log)
+            self.assertIn("Found 1 CI issue to fix:", log)
+            self.assertIn("Found 2 other CI observations requiring investigation:", log)
+            self.assertIn("Diagnostics unavailable: required check failed", log)
+            self.assertIn("Environment failure: test host failed", log)
+            self.assertNotIn("PRIVATE", log)
+            self.assertEqual(1, log.count("All required CI checks passed."))
+            self.assertTrue(all(" INFO " in line and "pr=PR-1" in line for line in log.splitlines()))
+            self.assertEqual("x" * 90, descriptions[0]["description"])
+
+    def test_findings_summaries_respect_log_level_and_files_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                logs = WorkflowEventLogger(Path(temp), LoggingSettings(stdout=False, files=True, level="WARNING"))
+                logs.review_summary("PR-1", {"verdict": "PASS", "findings": []})
+                logs.close()
+            self.assertEqual("", output.getvalue())
+            self.assertEqual("", next((Path(temp) / "logs" / "PR-1").glob("*.log")).read_text())
 
     def test_config_accepts_independent_outputs_and_cwd_relative_root(self):
         with tempfile.TemporaryDirectory() as temp:

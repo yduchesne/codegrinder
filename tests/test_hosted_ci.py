@@ -25,6 +25,9 @@ URL = f"https://{REPO}/pull/157"
 BASELINE = {"head": HEAD, "dirty": False, "fingerprint": "unchanged", "path_count": 0}
 PLAN = ("## Scope\n" + "Precise implementation design. " * 18
         + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions")
+REVIEW_FINDING = {"id": "F1", "severity": "high", "file": "src/file.py", "line": None,
+                  "description": "Independent reviewer found an implementation defect",
+                  "required_fix": "Repair the implementation according to the review plan"}
 
 
 def completed(cmd, data, rc=0):
@@ -49,7 +52,7 @@ class TestHostedCI(unittest.TestCase):
             adapter.identity.return_value = {"adapter": "fake", "model": step}
             adapter.preflight.return_value = PreflightResult.passed()
         self.planner.execute.return_value = {"status": "READY", "plan_markdown": PLAN}
-        self.reviewer.execute.return_value = {"verdict": "PASS", "summary": "independent review", "plan_markdown": ""}
+        self.reviewer.execute.return_value = {"verdict": "PASS", "summary": "independent review", "plan_markdown": "", "findings": []}
         self.worker = self.new_worker()
         self.entry = self.worker.entry(PID)
         self.pr = self.worker.config["prs"][0]
@@ -320,6 +323,7 @@ class TestHostedCI(unittest.TestCase):
         self.reviewer.execute.return_value = {
             "verdict": verdict, "summary": "independent review",
             "plan_markdown": PLAN if verdict == "CHANGES_REQUIRED" else "",
+            "findings": [REVIEW_FINDING] if verdict == "CHANGES_REQUIRED" else [],
         }
         self.assertTrue(self.worker.advance(self.pr))
         self.assertEqual("WAIT_CI", self.entry["stage"])
@@ -394,6 +398,12 @@ class TestHostedCI(unittest.TestCase):
         self.assertEqual(PLAN + "\n", feedback["plan_markdown"])
         self.assertEqual(HEAD, feedback["reviewed_head"])
         self.assertEqual(["CI-42-11"], [f["id"] for f in feedback["findings"]])
+        self.assertEqual([REVIEW_FINDING], feedback["review_findings"])
+        operational_log = "\n".join(p.read_text() for p in (self.state / "logs" / PID).glob("*.log"))
+        self.assertIn("Found 1 issue to fix:", operational_log)
+        self.assertIn("Found 1 CI issue to fix:", operational_log)
+        self.assertIn("Independent reviewer found an implementation defect", operational_log)
+        self.assertNotIn("unresolved import", operational_log)  # No raw CI log excerpts.
         self.assertIn("unresolved import", str(feedback["findings"]))
         self.assertEqual("REQUESTED", feedback["ci_observation"]["cancellation"]["42"])
         self.assertTrue(self.worker.advance(self.pr))
@@ -507,7 +517,7 @@ class TestHostedCI(unittest.TestCase):
     def test_stop_does_not_cancel_or_replan(self):
         self.entry["stage"] = "REVIEW"
         self.worker.save()
-        self.reviewer.execute.return_value = {"verdict": "STOP", "summary": "genuine unresolved blocker", "plan_markdown": ""}
+        self.reviewer.execute.return_value = {"verdict": "STOP", "summary": "genuine unresolved blocker", "plan_markdown": "", "findings": []}
         self.assertEqual(2, self.worker.process(follow=False))
         self.assertEqual("STOPPED", self.entry["stage"])
         self.assertEqual([], self.cancel_calls)
@@ -580,7 +590,11 @@ class TestHostedCI(unittest.TestCase):
         self.assertEqual(checks_before, self.check_calls)
         feedback = again._load_feedback(PID, 1, role="current_feedback")
         self.assertEqual(PLAN + "\n", feedback["plan_markdown"])
+        self.assertEqual([REVIEW_FINDING], feedback["review_findings"])
         self.assertIn("unresolved import", str(feedback["findings"]))
+        operational_log = "\n".join(p.read_text() for p in (self.state / "logs" / PID).glob("*.log"))
+        self.assertIn("Found 1 issue to fix:", operational_log)
+        self.assertIn("Found 1 CI issue to fix:", operational_log)
         self.assertEqual(old_bytes, old.read_bytes())
         self.assertTrue(again.advance(again.config["prs"][0]))
         self.assertEqual("CODE_FIXUP", again.entry(PID)["stage"])
@@ -618,7 +632,9 @@ class TestHostedCI(unittest.TestCase):
             path.write_bytes(plan_bytes)
             self.assertTrue(budget_recovery.admit(again, PID))
         self.assertEqual("REPLAN", again.entry(PID)["stage"])
-        self.assertEqual(PLAN + "\n", again._load_feedback(PID, 1, role="current_feedback")["plan_markdown"])
+        recovered = again._load_feedback(PID, 1, role="current_feedback")
+        self.assertEqual(PLAN + "\n", recovered["plan_markdown"])
+        self.assertNotIn("review_findings", recovered)
         self.reviewer.execute.assert_not_called()
         self.assertEqual(before, old.read_bytes())
 
