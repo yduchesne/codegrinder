@@ -962,6 +962,22 @@ replanning prompt always includes the complete, verified current feedback
 (review summary, structured review_findings and plan_markdown, plus any structured check/recovery findings)
 and earlier feedback history, independently of supplemental template selection.
 
+### Core few-shot examples
+
+PLAN, REPLAN, REVIEW and BLOCKER receive a built-in set of worked
+scenario/response examples in addition to the baseline and any selected
+supplemental templates. These examples are not searched under
+`.codegrinder/prompts` or the workflow-state prompt root and are not
+copied by `grind init`. The `first` and `cumulative` lookup policies and
+`prompt-order` apply only to supplemental templates. There is no separate
+configuration setting for the core examples. To change them, update the
+Codegrinder package and its schema/semantic validation tests together.
+
+Project overrides must remain consistent with the installed response
+schema (including the mandatory review `findings` array and retained
+`plan_markdown`). The examples illustrate the contract; they cannot
+authorize changes to real PR requirements or replace repository evidence.
+
 ### Optional template headers and aggregation order
 
 A `*.prompt.txt` template can begin with a header containing comments and

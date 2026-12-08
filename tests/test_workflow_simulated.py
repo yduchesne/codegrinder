@@ -419,6 +419,17 @@ class TestSimulatedRoadmap(unittest.TestCase):
             self.assertEqual(len(payload), manifest["prompt"]["size_bytes"])
             roles = {source["role"] for source in manifest["sources"]}
             self.assertTrue({"roadmap", "authoring_guide"} <= roles)
+            example_sources = [source for source in manifest["sources"] if source["role"] == "structured_examples"]
+            example_step = ("plan" if task.phase == "plan" else
+                            "replan" if task.phase.startswith("replan-") else
+                            "review" if task.phase.startswith("review-") else None)
+            if example_step is not None:
+                self.assertEqual(1, len(example_sources))
+                self.assertTrue(example_sources[0]["path"].endswith("/prompt_examples/" + example_step + ".json"))
+                self.assertIn("ILLUSTRATIVE STRUCTURED RESPONSE EXAMPLES — " + example_step.upper(), task.prompt)
+            else:
+                self.assertEqual([], example_sources)
+                self.assertNotIn("ILLUSTRATIVE STRUCTURED RESPONSE EXAMPLES", task.prompt)
             if task.phase != "plan":
                 self.assertIn("active_plan", roles)
             if task.phase == "fixup" or task.phase.startswith("replan-"):
@@ -503,6 +514,10 @@ class TestSimulatedRoadmap(unittest.TestCase):
         self.assertIn("GENERAL-REVIEW-REVIEW-" + str(self.state / "artifacts" / "PR-001" / "review-plan-1.md"),
                       self.reviewer.calls[0].prompt)
         self.assertIn("INDEPENDENT READ-ONLY REVIEWER", self.reviewer.calls[0].prompt)
+        self.assertIn("ILLUSTRATIVE STRUCTURED RESPONSE EXAMPLES — PLAN", initial)
+        self.assertIn("ILLUSTRATIVE STRUCTURED RESPONSE EXAMPLES — REPLAN", revised)
+        self.assertIn("ILLUSTRATIVE STRUCTURED RESPONSE EXAMPLES — REVIEW", self.reviewer.calls[0].prompt)
+        self.assertNotIn("ILLUSTRATIVE STRUCTURED RESPONSE EXAMPLES", self.coder.calls[0].prompt)
 
     def test_cumulative_templates_reach_agent_and_provenance(self):
         from dataclasses import replace
@@ -531,7 +546,10 @@ class TestSimulatedRoadmap(unittest.TestCase):
         ):
             self.controller.advance(pr)
         task = self.planner.calls[0]
-        self.assertTrue(task.prompt.endswith("PACKAGE-UNIQUE\n\nSTATE-GENERAL\n\nPROJECT-PLAN"))
+        actual, marker, examples = task.prompt.partition("\n\nILLUSTRATIVE STRUCTURED RESPONSE EXAMPLES — PLAN")
+        self.assertTrue(actual.endswith("PACKAGE-UNIQUE\n\nSTATE-GENERAL\n\nPROJECT-PLAN"))
+        self.assertTrue(marker)
+        self.assertIn("plan-ready", examples)
         self.assertNotIn("prompt-order:", task.prompt)
         self.assertNotIn("hidden {{UNKNOWN}}", task.prompt)
         self.assertNotIn("PROJECT-GENERAL", task.prompt)

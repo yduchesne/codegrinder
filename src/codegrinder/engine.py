@@ -62,6 +62,7 @@ from .prompt_artifacts import (
 )
 from .coding_reports import verified_report
 from .step_results import StepResult, StepExecutionError, classify_check_failure, execution_error
+from .structured_examples import append_examples
 from .coverage_checks import line_coverage_failure
 from . import publication
 from .authentication import (
@@ -972,6 +973,12 @@ class DefaultOrchestrator:
             sources = list(sources or [])
             prompt = append_resume_prompts(self, pid, prompt, sources)
             prompt = blocker_handler.append_findings(self, pid, prompt, sources)
+        if step is not None:
+            sources = list(sources or [])
+            example_step = "replan" if kind.startswith("replan-") else step
+            # Core demonstrations cannot be shadowed by supplemental templates.
+            # Freeze the rendered examples and source digest with this attempt.
+            prompt = append_examples(prompt, example_step, sources)
         selected = None
         matched = None
         if step is not None and (self.routing_active or step == "blocker"):

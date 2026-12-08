@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "state": "REPLAN",
+  "examples": [
+    {
+      "id": "replan-ready",
+      "scenario": "The prior fictional plan requires inclusive 1..100 validation. The independent reviewer reports F1: the implemented guard rejects size 100. Inspection of the candidate confirms the incorrect >= comparison, and the required local check is python -m unittest discover -s tests. Existing lower-bound tests pass. Repair is within the original allowed paths src/batch.py and tests/test_batch.py.",
+      "response": {
+        "status": "READY",
+        "blocker": "",
+        "plan_markdown": "## Scope\nCorrect F1 in src/batch.py and tests/test_batch.py without changing the previously approved batch contract. Preserve the passing lower-bound tests, public signature and all other accepted behavior.\n\n## Steps\n1. Reproduce F1 with size 100; inspect the frozen guard and review evidence. Replace the exclusive upper-bound check with the inclusive 1..100 predicate already required by the PR. Keep validation before queue mutation.\n2. Add focused tests for size 100 (one enqueue) and 101 (ValueError and zero enqueues). Retain existing tests. The previous design remains authoritative except for this specified correction.\n3. Run the focused tests, then the mandatory full local check. If it fails for an ordinary in-scope reason, diagnose and correct it without waiting for a further review.\n\n## Tests\nTrace F1 to tests for 99, 100 and 101. Keep the existing size 0 and 1 tests. Run the roadmap's `python -m unittest discover -s tests`; require a pass. Do not substitute hosted CI for local execution. The orchestrator will verify and publish independently.\n\n## Decision Matrix\n| ID | Observed condition | Authorized action | Prohibited action |\n|---|---|---|---|\n| D1 | Existing guard rejects 100 as observed | Implement the specified inclusive comparison and tests | Change the 100 limit |\n| D2 | Ordinary in-scope test failure | Repair and rerun the same required check | Remove failing cases |\n| D3 | Reproduction reveals conflicting binding limits | Stop affected work and identify the required operator decision | Choose a limit speculatively |\n\n## Stop Conditions\nReturn an incomplete handoff only for a genuine evidenced blocker or enforced interruption. Do not stop at ordinary test failures or local checkpoints; do not edit the frozen plan or publish."
+      }
+    },
+    {
+      "id": "replan-blocked",
+      "scenario": "The review requests that every size-100 batch be accepted, but a newly identified binding security rule requires the same call to reject all batches of size 100. The roadmap requires both and provides no precedence; the reviewer proposal cannot override either. Both alternatives have been investigated and violate a binding rule.",
+      "response": {
+        "status": "BLOCKED",
+        "blocker": "F1 cannot be reconciled with the binding security rule for the identical size-100 call. Retaining the current guard violates the review requirement; accepting 100 violates the security rule. No authorized distinction was found. The operator must resolve the conflicting requirements before a revised plan can be approved.",
+        "plan_markdown": ""
+      }
+    }
+  ]
+}

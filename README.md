@@ -462,6 +462,20 @@ the workflow. For an untrusted project, remember that harness-specific local
 extensions/configuration and login-status commands are outside Codegrinder's
 sandbox guarantees; use an isolated runner.
 
+## Few-shot examples for structured agent steps
+
+Every new PLAN, REPLAN, REVIEW and BLOCKER prompt includes packaged
+input/response examples that demonstrate the required decision boundaries,
+not just JSON syntax. They cover READY/BLOCKED, PASS/CHANGES_REQUIRED/STOP
+and MITIGATION_PROPOSED/OPERATOR_REQUIRED. The examples for a review
+rejection retain both the structured findings and a corrective plan.
+These are fictional illustrations, not evidence about your PR or
+permission to copy example APIs, commands, or conclusions. They are
+included regardless of project-specific supplemental prompt overrides,
+and their exact source digest is included in the prompt input manifest.
+The examples are shipped with Codegrinder and validated against its
+response schemas and semantic validators in CI.
+
 ## Review rejection and mandatory replanning
 
 An actionable review rejection **never transitions directly to coding**.

@@ -92,6 +92,13 @@ Invalid selected headers block the prediction rather than causing a
 fallback. Shadowed templates are not read. The diagnostic does not render
 bodies or validate substitutions.
 
+Core structured-response examples are separate from supplemental lookup and are
+not listed as candidate templates. To inspect the exact examples used in a
+completed structured attempt, locate its saved prompt and manifest using
+`grind explain -c state -d`. The prompt contains the rendered examples, and the
+manifest's `structured_examples` source records the installed resource path,
+SHA-256 and byte size.
+
 The report describes current sources, not necessarily the sources that an
 earlier attempt used. For historical prompt and manifest references use
 `grind explain -c state -d`. See
