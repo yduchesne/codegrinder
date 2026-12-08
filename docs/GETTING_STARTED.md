@@ -210,6 +210,11 @@ grind.toml
 .codegrinder/prompts/review/general.prompt.txt
 ```
 
+PLAN, REPLAN, REVIEW and BLOCKER also receive worked examples of their
+structured JSON responses from the installed Codegrinder package. These
+examples are always included in the core prompts and are not seeded into
+the project by `grind init`. No extra configuration is needed.
+
 Future versions can supply more templates. Initialization preserves the
 packaged relative paths and filenames. Repeating `grind init` after an
 upgrade copies missing guide and template files while retaining existing

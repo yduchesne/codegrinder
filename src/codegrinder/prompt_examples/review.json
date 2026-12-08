@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "state": "REVIEW",
+  "examples": [
+    {
+      "id": "independent-pass-ci-pending",
+      "input": "Fictional EX-301. The frozen candidate adds the approved strict input guard at the only entry point. Diff inspection and independently verified local evidence cover valid boundaries, invalid inputs and no-write rejection. No source, test, scope or evidence-integrity defects remain. Hosted CI is pending.",
+      "response": {
+        "verdict": "PASS",
+        "summary": "The reviewed changes satisfy the specified input guard and local acceptance requirements. Hosted CI is pending and remains an independent merge gate.",
+        "plan_markdown": "",
+        "findings": []
+      }
+    },
+    {
+      "id": "actionable-review-changes",
+      "input": "Fictional EX-302. The approved pagination contract says omitted limit defaults to 50, integer 0–100 is preserved, and invalid values raise InvalidLimit before querying. src/pagination.py:18 uses value or 50; inspection confirms the query is unbounded if it receives no valid limit. Existing tests/test_pagination.py covers only omitted and positive limits, not zero or rejected inputs. Existing InvalidLimit and recording query fixture are available. Allowed paths: src/pagination.py and tests/test_pagination.py. Mandatory check: python -m pytest. No unresolved architectural decision is required.",
+      "response": {
+        "verdict": "CHANGES_REQUIRED",
+        "summary": "Two actionable pagination defects: explicit zero is replaced by the default, and boundary/no-query regression evidence is missing.",
+        "plan_markdown": "## Scope\nRepair F1 and F2 in the fictional pagination module. Preserve the documented contract: omitted limit defaults to 50, explicit integer 0–100 is respected, invalid values raise InvalidLimit before querying. Only src/pagination.py and tests/test_pagination.py may change.\n## Steps\n1. F1: inspect parse_limit in src/pagination.py and the list_items call path. Replace the truthiness default (value or 50) with the existing mapping's get('limit', 50). Require type(value) is int and 0 <= value <= 100; use the existing InvalidLimit for invalid values. Preserve limit=0, without issuing an unbounded query.\n2. F2: extend tests/test_pagination.py using the existing recording query fixture. Parameterize omitted, zero, one and one hundred; assert the exact limit passed to the query. For -1, 101, True, None and '0', assert InvalidLimit and no query call. Do not rewrite the existing query layer or weaken the assertions.\n## Tests\nRun python -m pytest tests/test_pagination.py, then the mandatory python -m pytest. Demonstrate the F1 regression fails before the repair and passes afterwards, and that F2's invalid inputs have no side effects. Keep all prior passing tests; fix ordinary in-scope failures and meaningful coverage gaps in the same coding invocation, then rerun the mandatory command.\n## Decision Matrix\n| Trigger | Authorized action | Prohibited action |\n|---|---|---|\n| D1: The current truthiness default reproduces the defect | CONTINUE with the explicit default and range guard | Change the query API or allow coercion |\n| D2: An ordinary in-scope test fails | AUTO-RESOLVE the narrow defect and rerun checks | Skip tests or reduce required coverage |\n| D3: Verified query semantics cannot support limit=0 within the allowed paths | HARD STOP affected work; ask for an explicit scope or contract decision | Return unbounded results or modify unapproved paths |\n## Stop Conditions\nStop for D3, a demonstrated mandatory-contract conflict, or an actual unavailable indispensable prerequisite after authorized remediation. Otherwise continue until all mandatory local checks pass. This is a proposed corrective design; REPLAN must independently validate it before coding. The orchestrator owns publication, review, CI and merge.",
+        "findings": [
+          {
+            "id": "F1",
+            "severity": "high",
+            "file": "src/pagination.py",
+            "line": 18,
+            "description": "Explicit limit=0 is replaced by the default limit.",
+            "required_fix": "Default only an omitted value; validate the exact allowed integer range."
+          },
+          {
+            "id": "F2",
+            "severity": "medium",
+            "file": "tests/test_pagination.py",
+            "line": null,
+            "description": "Tests omit zero-limit and invalid-input no-query cases.",
+            "required_fix": "Add boundary and negative tests using the existing recording query fixture."
+          }
+        ]
+      }
+    },
+    {
+      "id": "unresolved-review-stop",
+      "input": "Fictional EX-303. The frozen PR changes identity encoding; a binding security contract requires canonical encoding A and a separate mandatory compatibility contract requires incompatible encoding B for the same input. Inspection of both documents confirms they are mandatory; no compatible adapter is allowed and changing the contract is outside PR scope. This is not a pending-CI condition and cannot be fixed by a bounded in-scope corrective plan.",
+      "response": {
+        "verdict": "STOP",
+        "summary": "The canonical identity encoding and mandatory compatibility rules conflict. An operator must resolve which contract governs; no authorized corrective plan can satisfy both.",
+        "plan_markdown": "",
+        "findings": [
+          {
+            "id": "F1",
+            "severity": "critical",
+            "file": "<repository>",
+            "line": null,
+            "description": "Binding identity encoding requirements are mutually incompatible.",
+            "required_fix": "Obtain an explicit operator decision on contract precedence or approved scope before replanning."
+          }
+        ]
+      }
+    }
+  ]
+}

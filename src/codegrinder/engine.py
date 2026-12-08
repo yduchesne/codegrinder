@@ -28,6 +28,7 @@ from .config_identity import configuration_input_status, historical_limits
 from .pr_identifiers import pr_identifier_key
 from .authoring_guides import resolve_authoring_guide
 from .run_logging import WorkflowEventLogger, safe_error_code
+from .structured_examples import append_examples
 from .interfaces import (
     AgentExecutionError,
     PlanningStep,
@@ -1122,7 +1123,8 @@ class DefaultOrchestrator:
         self, baseline: str, *, step: str, state: str, pid: str,
         generated_plan: Path | None = None, sources: list[dict] | None = None,
     ) -> str:
-        """Append packaged step/state instructions; leave the baseline untouched."""
+        """Append core demonstrations and selected supplemental step/state instructions."""
+        baseline = append_examples(baseline, state=state, sources=sources)
         variables = {
             "STATE": state,
             "STEP": step,

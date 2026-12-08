@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "state": "PLAN",
+  "examples": [
+    {
+      "id": "verified-contract-ready",
+      "input": "Fictional PR EX-101: enforce ASCII alphanumeric identifiers of length 1–16; no normalization; invalid values raise InvalidIdentifier before writes. Allowed paths are src/identifiers.py and tests/test_identifiers.py. Inspection confirms the existing validate_identifier helper, its pre-write call from create_record, the error type and a recording storage test fixture. The mandatory check is python -m pytest. No conflicting contracts were found.",
+      "response": {
+        "status": "READY",
+        "blocker": "",
+        "plan_markdown": "## Scope\nImplement the documented ASCII identifier rule in the existing fictional example repository. Accept exactly 1–16 ASCII letters or digits. Reject invalid input with the existing InvalidIdentifier error before any record write. Keep the public API, storage format and all unrelated validation unchanged. Only src/identifiers.py and tests/test_identifiers.py may change.\n## Steps\n1. Inspect src/identifiers.py and the caller create_record; confirm that validate_identifier is called before the first storage operation and that InvalidIdentifier already exists. If the inspected contract differs from the supplied evidence, apply the decision matrix instead of inventing an API.\n2. In validate_identifier, require a string and use re.fullmatch(r'[A-Za-z0-9]{1,16}', value); on no match or a non-string value raise InvalidIdentifier. Do not trim, case-fold or otherwise normalize the supplied identifier. Keep the accepted value unchanged.\n3. Add parameterized tests to the existing test_identifiers module and extend its create_record test with a recording storage fake to prove rejection causes no write. Use the existing fixture rather than creating a second validation path.\n## Tests\nRun python -m pytest tests/test_identifiers.py for focused feedback. Run the mandatory python -m pytest before handoff using the repository's existing environment. Test one and sixteen ASCII characters, empty input, seventeen characters, a space, punctuation, newline, non-ASCII letters and a non-string value. Assert InvalidIdentifier and zero writes on rejection; accepted identifiers must be persisted unchanged. Diagnose and fix ordinary test failures or coverage gaps in the same coding invocation, within the allowed paths; rerun affected and mandatory checks.\n## Decision Matrix\n| Trigger | Authorized action | Prohibited action |\n|---|---|---|\n| D1: Existing validator and error match the evidence | CONTINUE through implementation and tests | Add a second validator or change the error contract |\n| D2: Build/test failure within scope | AUTO-RESOLVE the narrow cause and rerun checks | Weaken assertions or skip the full suite |\n| D3: Actual callers bypass the validator and require edits outside allowed paths | HARD STOP the affected work; report caller, path, and required approval | Modify unapproved callers |\n## Stop Conditions\nStop only for D3, a demonstrated contradiction in the mandatory identifier contract, or an indispensable prerequisite unavailable after authorized remediation. Report the exact evidence and smallest decision required. Routine checkpoints, unfinished tests and ordinary failures require continuation. Once all mandatory checks pass on the final candidate, hand off to the orchestrator without committing, pushing or merging."
+      }
+    },
+    {
+      "id": "incompatible-contract-blocked",
+      "input": "Fictional PR EX-102 must retain existing case-sensitive identifiers byte-for-byte while a binding storage contract requires lowercasing every identifier before storage. Inspection of docs/identifier-contract.md and docs/storage-contract.md confirms both are mandatory, and the public API and storage format cannot change. No authorized compatible alternative exists; approval to change either contract is outside scope.",
+      "response": {
+        "status": "BLOCKED",
+        "blocker": "docs/identifier-contract.md requires byte-for-byte case preservation, but docs/storage-contract.md requires lowercasing before storage. For identifier Ab, both cannot hold. An adapter would violate the existing storage contract or public API, both outside scope. Operator must decide which contract has precedence or authorize a compatible storage-format change. No safe implementation plan can be produced under the current requirements.",
+        "plan_markdown": ""
+      }
+    }
+  ]
+}

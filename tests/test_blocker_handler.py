@@ -190,7 +190,13 @@ class TestBlockerWorkflow(unittest.TestCase):
         decision = task.artifacts / "decision.json"
         self.assertEqual(MITIGATION, json.loads(decision.read_text()))
         self.assertEqual(0o600, decision.stat().st_mode & 0o777)
-        self.assertEqual("BLOCKER", json.loads(Path(task.prompt_input.manifest_path).read_text())["stage"])
+        manifest = json.loads(Path(task.prompt_input.manifest_path).read_text())
+        self.assertEqual("BLOCKER", manifest["stage"])
+        examples = [source for source in manifest["sources"] if source["role"] == "structured_examples"]
+        self.assertEqual(1, len(examples))
+        self.assertEqual("blocker.json", Path(examples[0]["path"]).name)
+        self.assertIn("compatible-existing-api", task.prompt)
+        self.assertIn("operator-decision-required", task.prompt)
         self.planner.execute.side_effect = self.ready_plan
         # Reload the saved checkpoint between mitigation and planning.
         self.worker = self.new_worker()

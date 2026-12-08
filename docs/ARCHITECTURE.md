@@ -345,6 +345,28 @@ are tested for byte equality and consistency with built-in defaults.
 Distribution smoke tests exercise initialization from installed wheels
 and source distributions.
 
+## Core structured-response examples
+
+`structured_examples.py` loads a bounded UTF-8 JSON resource from the installed
+package's `prompt_examples/` directory for each of PLAN, REPLAN, REVIEW and
+BLOCKER. The resource envelope contains version, state and an ordered list of
+example IDs, fictional input scenarios and complete response objects. The
+orchestrator renders those examples into the baseline prompt before
+supplemental lookup, marks them as non-authoritative illustrations, and records
+the exact source bytes' SHA-256 and size in the attempt manifest with role
+`structured_examples`. Missing, malformed or oversized resources fail closed.
+Examples are not loaded for CODE or CODE_FIXUP. The original prompt artifact
+remains authoritative for a historical attempt, so upgrades never regenerate
+its prompt from the current package examples.
+
+Each supported structured disposition has a worked example, including blocked
+planning, independent review PASS with pending CI, actionable corrections,
+review STOP and operator deferral. Tests validate every example response
+against the corresponding packaged production JSON schema and runtime semantic
+validator, treating intentional blocking exceptions as valid outcomes.
+Distribution smoke tests load the resources from installed wheels and source
+distributions. No runtime JSON-schema validation dependency is introduced.
+
 ## Supplemental prompt templates
 
 Before workflow admission, `authoring_guides.py` resolves the fixed-name `pr_planning_authoring_guide.md` in the same roots as supplemental prompts. An explicit guide is exclusive. Automatic `first` stops at the first matching file, while `cumulative` includes all distinct roots in priority order. A multi-source effective guide is published once to a private SHA-256-named immutable file under `guide-inputs/`, after checking saved workflow input compatibility. The effective digest is the existing `guide_sha256` pin; original ordered source fingerprints and the effective composite are included in prompt provenance. Legacy single-guide hashes retain their original meaning. The effective text is included in PLAN, REPLAN and REVIEW. See [authoring guide lookup](CONFIGURATION.md#authoring-guide-lookup).

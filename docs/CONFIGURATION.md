@@ -886,7 +886,7 @@ guide path and digest without creating that file or changing state.
 
 ## Supplemental prompt templates
 
-Codegrinder constructs the authoritative prompt for each agent stage and appends supplemental instructions from external or packaged templates. Configure the optional `[prompts]` table in `grind.toml`:
+Codegrinder constructs the authoritative prompt for each agent stage and appends supplemental instructions from external or packaged templates. The structured stages PLAN, REPLAN, REVIEW and BLOCKER always include the installed package's schema-aligned input/output examples in their core prompt. The examples are not searched in the supplemental roots, cannot be replaced by a same-named template, and are not controlled by `[prompts].lookup`. They illustrate decision-making and the output contract without authorizing example-specific actions. Configure the optional `[prompts]` table in `grind.toml`:
 
 ```toml
 [prompts]

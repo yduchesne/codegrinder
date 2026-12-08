@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "state": "BLOCKER",
+  "examples": [
+    {
+      "id": "compatible-existing-api",
+      "input": "Fictional EX-401. The planner blocked because the assumed write_if_absent helper does not exist. Read-only inspection identifies src/store.py's existing create_only(key, value), documented to atomically reject duplicates with AlreadyExists, plus tests/test_store.py's concurrent-creation test exercising that exact API. The roadmap requires atomic create-only behavior, not a particular helper name. The caller and tests are within allowed paths; the existing storage adapter is not to be modified.",
+      "response": {
+        "status": "MITIGATION_PROPOSED",
+        "summary": "The verified create_only API satisfies the same atomic-create contract without changing scope. Its documented duplicate error and concurrent-creation test address the planner's missing-API assumption.",
+        "resolution_prompt": "Reinspect src/store.py:create_only and tests/test_store.py's concurrent-creation test. Revise the blocked plan to call the existing create_only(key, value) API and handle AlreadyExists using the required duplicate mapping. Preserve atomic create-only semantics, the existing storage adapter, allowed paths and all mandatory acceptance gates. Independently verify that the active provider supports the same contract; if that verification fails or the API differs from the observed evidence, return BLOCKED instead of inventing an alternative."
+      }
+    },
+    {
+      "id": "operator-decision-required",
+      "input": "Fictional EX-402. The planner blocked because a mandatory externally visible ID must both be case-sensitive and be stored using a mandatory case-insensitive uniqueness constraint. Read-only inspection confirms the approved storage format and public API cannot change in this PR. The handler considered escaping the ID (changes the approved storage representation) and case-folding (changes the public identity semantics); both violate binding constraints. No safe compatible mitigation was established.",
+      "response": {
+        "status": "OPERATOR_REQUIRED",
+        "summary": "Case-sensitive public identity conflicts with the mandatory case-insensitive storage uniqueness rule. Escaping changes the approved representation; case-folding changes public identity. Operator must authorize a compatible storage representation or revise the identity contract. Neither option is currently in scope.",
+        "resolution_prompt": ""
+      }
+    }
+  ]
+}

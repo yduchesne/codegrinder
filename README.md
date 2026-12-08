@@ -547,6 +547,25 @@ saved authentication checks and suspension information. An unavailable
 expiry is displayed as UNKNOWN, never as an unlimited session lifetime.
 See [authentication monitoring](docs/CONFIGURATION.md#authentication-monitoring).
 
+## Few-shot examples for structured responses
+
+Codegrinder includes worked input/output demonstrations in the core prompts
+for PLAN, REPLAN, REVIEW and BLOCKER. The examples cover both normal
+continuation and genuine blocking conditions, including review PASS while
+hosted CI is pending, actionable review findings, and compatible blocker
+mitigations. They are fictional illustrations, not evidence or authorization
+for the current PR. The actual repository, requirements, guide and checks
+remain binding.
+
+The examples are shipped with Codegrinder in `prompt_examples/*.json`,
+versioned with the response schemas, and validated in CI against both the
+production JSON schemas and semantic validators. They are not supplemental
+templates: `grind init` does not copy them, project overrides cannot shadow
+them, and no additional configuration is necessary. Each structured attempt's
+prompt manifest records the exact example source fingerprint under
+`structured_examples`. Coding steps still receive the approved plan, not these
+structured-response examples.
+
 ## Supplemental prompt lookup
 
 Optional supplemental templates use three roots, searched per agent
