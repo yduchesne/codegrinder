@@ -1215,7 +1215,7 @@ Base branch: {self.config['base_branch']}."""
         if review_markdown is not None:
             if source != "codex_review" or (findings and ci_observation is None):
                 raise StopWorkflow("REPLAN_FEEDBACK_INVALID")
-            review_data = {"verdict": "CHANGES_REQUIRED", "summary": summary,
+            review_data: dict[str, object] = {"verdict": "CHANGES_REQUIRED", "summary": summary,
                            "plan_markdown": review_markdown}
             if review_findings is not None:
                 review_data["findings"] = review_findings
@@ -1291,7 +1291,7 @@ Base branch: {self.config['base_branch']}."""
                         or not isinstance(feedback["ci_observation"].get("review_attempt"), str)))):
                 raise StopWorkflow("REPLAN_REVIEW_PLAN_REFERENCE_INVALID")
             markdown = utf8(self._read_handoff(pid, name, role="review_plan", sources=sources))
-            review_data = {"verdict": "CHANGES_REQUIRED", "summary": feedback.get("summary"),
+            review_data: dict[str, object] = {"verdict": "CHANGES_REQUIRED", "summary": feedback.get("summary"),
                            "plan_markdown": markdown}
             if "review_findings" in feedback:
                 review_data["findings"] = feedback["review_findings"]
