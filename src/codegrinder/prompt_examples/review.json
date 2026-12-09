@@ -14,7 +14,7 @@
     },
     {
       "id": "review-changes-required",
-      "scenario": "Independent inspection of the frozen fictional diff finds src/batch.py line 42 rejects size >= 100, contradicting the approved inclusive range. Existing tests do not cover 100. The issue is reproducible and repairable in the approved src/batch.py and tests/test_batch.py paths. The roadmap mandates python -m unittest discover -s tests.",
+      "scenario": "Independent inspection of the frozen fictional diff finds src/batch.py line 42 rejects size >= 100, contradicting the approved inclusive range. Existing tests do not cover 100. The issue is reproducible and repairable in the approved src/batch.py and tests/test_batch.py paths. The roadmap mandates python -m unittest discover -s tests. The defect blocks acceptance, but its correction is already authorized. Blocking acceptance is not a reason for STOP.",
       "response": {
         "verdict": "CHANGES_REQUIRED",
         "summary": "One correctness issue: a valid boundary batch is rejected.",
@@ -32,8 +32,27 @@
       }
     },
     {
+      "id": "review-critical-repairable",
+      "scenario": "In the fictional Batch project, src/batch.py invokes enqueue before the existing authorize_batch guard, allowing a denied principal to enqueue work. This is a critical security defect, but the required authorization ordering is unambiguous and the affected source and tests are allowed paths. The existing guard has a documented denial contract; no new security policy or maintainer decision is needed. Passing current tests do not establish the missing denial-before-mutation case.",
+      "response": {
+        "verdict": "CHANGES_REQUIRED",
+        "summary": "A critical authorization defect blocks merge; a bounded repair is authorized.",
+        "findings": [
+          {
+            "id": "F1",
+            "severity": "critical",
+            "file": "src/batch.py",
+            "line": 37,
+            "description": "Enqueue precedes authorization and can admit a denied request.",
+            "required_fix": "Move the existing authorization guard before all queue mutations and test the denied and allowed paths."
+          }
+        ],
+        "plan_markdown": "## Scope\nAddress F1 in src/batch.py and tests/test_batch.py only. Preserve the approved authorization contract and existing denial error. This security defect requires correction, not an operator policy decision.\n\n## Steps\n1. Inspect the existing authorize_batch guard and its error contract. Move that guard ahead of enqueue and all queue mutations, preserving successful request behavior. Do not introduce alternate credentials, bypasses or policy changes.\n2. Add deterministic tests for a denied principal and a permitted principal using the existing fake queue. Require zero queue operations on denial and exactly one enqueue on success. Preserve existing validation and error assertions.\n3. Have the replanner independently verify the diagnosis and design before any coding invocation.\n\n## Tests\nF1: execute both new regression cases and all existing mandatory local checks, including the fictional roadmap check `python -m unittest discover -s tests`. Diagnose and correct ordinary in-scope failures before VERIFY.\n\n## Decision Matrix\n| Condition | Authorized action |\n|---|---|\n| Existing guard enforces the binding policy | Move it before all effects and add the denial regression |\n| Existing tests expose other ordinary in-scope failures | Correct them without weakening the checks |\n| Binding policy or authorization contract is actually contradictory | Return the exact unresolved decision to the operator |\n\n## Stop Conditions\nStop only if an indispensable unresolved policy, scope or prerequisite conflict prevents safe correction. Severity alone is not a stop condition. The reviewed proposal is input to REPLAN, not direct coding authority."
+      }
+    },
+    {
       "id": "review-stop",
-      "scenario": "A fictional PR has two incompatible binding contracts for the same input under the same configuration. An earlier document requires acceptance of size 100 and an independently inspected mandatory security policy requires rejection; no precedence or distinguishing mode exists. The reviewer has no authorization to resolve the conflict by changing either contract. This is not a pending-CI problem.",
+      "scenario": "A fictional PR has two incompatible binding contracts for the same input under the same configuration. An earlier document requires acceptance of size 100 and an independently inspected mandatory security policy requires rejection; no precedence or distinguishing mode exists. The reviewer has no authorization to resolve the conflict by changing either contract. This is not a pending-CI problem. Unlike a critical but repairable defect, no safe corrective plan can be designed until the operator resolves the contradiction.",
       "response": {
         "verdict": "STOP",
         "summary": "The same input has incompatible binding acceptance and security requirements; an operator decision is necessary.",

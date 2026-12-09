@@ -63,7 +63,8 @@ flowchart TD
   Publish -. triggers concurrently .-> Hosted["Hosted GitHub Actions<br/>same published HEAD"]
   Review -->|PASS or CHANGES_REQUIRED| CI["WAIT_CI<br/>reconcile both results"]
   Hosted -. check observations .-> CI
-  Review -->|genuine STOP| Stop
+  Review -->|STOP, eligible| Handler
+  Review -. ineligible or repeated STOP .-> Stop
   CI -->|review PASS + required checks pass| Merge["WAIT_MERGE<br/>required checks + verified merge"]
   CI -->|review PASS + pending| CI
   CI -->|actionable CI failure| Replan
@@ -77,6 +78,7 @@ flowchart TD
   Replan -->|BLOCKED, eligible| Handler
   Handler -->|mitigation; original PLAN| Plan
   Handler -->|mitigation; original REPLAN| Replan
+  Handler -->|mitigation; original REVIEW, same HEAD| Review
   Handler -->|operator required| Stop["STOPPED"]
   Plan -. invalid or no safe retry .-> Stop
   Replan -. invalid or no safe retry .-> Stop
@@ -211,13 +213,14 @@ flowchart TD
 | --- | --- | --- | --- |
 | `PLAN` or `REPLAN`, validated `READY` plan | `SUCCEEDED` | `POSITIVE / READY` | Advance to coding |
 | `PLAN` or `REPLAN`, valid `BLOCKED` response | `SUCCEEDED` | `BLOCKED / BLOCKED` | Invoke eligible BLOCKER or stop; **not** an adapter malfunction |
-| `BLOCKER`, compatible mitigation proposed | `SUCCEEDED` | `POSITIVE / MITIGATION_PROPOSED` | Preserve findings; return to the original planning stage |
+| `BLOCKER`, compatible mitigation proposed | `SUCCEEDED` | `POSITIVE / MITIGATION_PROPOSED` | Preserve findings; return to original PLAN/REPLAN or fresh REVIEW of same HEAD |
 | `BLOCKER`, operator input required | `SUCCEEDED` | `BLOCKED / OPERATOR_REQUIRED` | Preserve findings; stop for manual resume |
 | `CODE`/`CODE_FIXUP`, valid terminal result and final report | `SUCCEEDED` | `POSITIVE / COMPLETED` | Verify implementation; this does **not** certify code quality |
 | `VERIFY`, all checks pass | `SUCCEEDED` | `POSITIVE / CHECKS_PASSED` | Publish |
 | `VERIFY`, trustworthy test assertion, linter or coverage-floor failure | `SUCCEEDED` | `NEGATIVE / CHECKS_FAILED` | Persist structured feedback and replan |
 | `REVIEW`, validated `PASS` | `SUCCEEDED` | `POSITIVE / PASS` | Pin review verdict; enter WAIT_CI, not merge admission |
 | `REVIEW`, validated `CHANGES_REQUIRED` | `SUCCEEDED` | `NEGATIVE / CHANGES_REQUIRED` | Pin full review decision; enter WAIT_CI to collect available CI diagnostics |
+| `REVIEW`, validated `STOP` | `SUCCEEDED` | `BLOCKED / STOP` | Pin exact STOP response; invoke eligible shared BLOCKER, otherwise defer to operator |
 | `REVIEW`, valid `STOP` | `SUCCEEDED` | `BLOCKED / STOP` | Controlled stop |
 | `WAIT_CI`, missing or pending required checks | `SUCCEEDED` | `PENDING / CI_PENDING` | Wait/recheck without an agent attempt |
 | `WAIT_CI`, review PASS and all required checks pass | `SUCCEEDED` | `POSITIVE / CI_PASSED` | Pin exact published HEAD and check observation; enter WAIT_MERGE |
@@ -1005,10 +1008,11 @@ or gate bypass follows from operator continuation.
 
 ## Automatic blocker handling
 
-A new, valid functional BLOCKED result from PLAN or REPLAN is eligible
-for a separate read-only BLOCKER stage. The controller completes and
-journals the source planner attempt, preserves its exact blocker, and
-admits a handler only after proving the source identity, process exit,
+A new, valid functional BLOCKED result from PLAN or REPLAN or STOP from
+REVIEW is eligible for the shared read-only BLOCKER stage. The controller
+completes and journals the source attempt, preserves its exact blocker
+and (for REVIEW) the pinned complete STOP response, and admits a handler
+only after proving the source identity, process exit,
 prompt provenance, worktree and published PR identity (or confirmed
 absence), allowed paths, dependencies and remaining budgets. Ordinary
 execution failures and roadmap holds are not handler requests.
@@ -1018,40 +1022,55 @@ schedule. Omitted configuration inherits the planner's effective
 identity, budget and overrides; explicit configuration has an independent
 schedule. Compatible legacy checkpoints gain only the inherited identity
 and an unused zero handler count. The agent runs read-only and receives
-the exact submitted source planning prompt, including its prior plan,
-feedback, guide and constraints. It cannot modify the candidate or
+the exact submitted source planning or review prompt, including its
+prior plan, feedback, guide and constraints. Review sources additionally
+require exact clean published HEAD, open PR identity, pinned coding
+report and STOP response; the complete response and findings are input
+to the handler. It cannot modify the candidate or
 approve a departure from the binding roadmap.
 
 A response must conform to blocker.schema.json and runtime validation:
 MITIGATION_PROPOSED with a nonempty resolution_prompt, or
 OPERATOR_REQUIRED with an empty resolution_prompt and a nonempty
 summary. Persist the response in a new private, attempt-specific
-decision.json and pin it in the handler journal. The original planning
+decision.json and pin it in the handler journal. The original source
 journal stays unchanged. BLOCKER records a successful execution with
 POSITIVE/MITIGATION_PROPOSED or BLOCKED/OPERATOR_REQUIRED, respectively.
 
 After the completed handler's process and evidence are verified, commit
 the decision reference and transition atomically:
 
-- BLOCKER -> original PLAN/REPLAN on MITIGATION_PROPOSED.
+- BLOCKER -> original PLAN/REPLAN on MITIGATION_PROPOSED for a planning source.
+- BLOCKER -> REVIEW on MITIGATION_PROPOSED for a review source; the same
+  HEAD receives a new independent review, with the old STOP and handler
+  decision as untrusted observations. No STOP is rewritten or converted
+  into an approval. No CI cancellation or new correction cycle occurs
+  until the ordinary review/WAIT_CI path authorizes it.
 - BLOCKER -> STOPPED on OPERATOR_REQUIRED, retaining the source attempt
-  and stop reason. Explicit operator resume can supply the missing input
-  against the same PR.
+  and stop reason. A deferred planning source admits explicit planning
+  resume; a deferred review source admits the existing `resume --ci`
+  path after independently validating both source and handler records.
 
-No new Correction Cycle is allocated. Before admitting another planner
-attempt, revalidate the active handler/source and the continuation
+No new Correction Cycle is allocated by BLOCKER. Before admitting another
+planner/reviewer attempt (or an explicitly admitted review-source CI
+continuation), revalidate the active handler/source and the continuation
 transition. Clear only the active source context in the new attempt's
 atomic state write; all decision history and artifacts remain. Historical
 handler decisions are digest-verified and appended to planning/review
 prompts, labelled as automated advice rather than maintainer authority.
-The planner must still return READY. A successful handler result does
-not authorize CODE/CODE_FIXUP. Do not re-invoke for the same normalized
-blocker in the same correction cycle after mitigation without new
-operator input. Independent budgets bound other repeated investigations.
+A fresh reviewer must independently validate the original findings
+and proposed mitigation; repairable findings require CHANGES_REQUIRED
+and a complete corrective plan, even if critical. The planner must still
+return READY. A successful handler result does not authorize CODE/CODE_FIXUP
+or merge. Do not re-invoke for the same normalized planning blocker in
+the same correction cycle after mitigation without new operator input.
+Review STOP investigation occurs at most once per published HEAD; a
+repeated STOP on that HEAD defers even if its wording changes.
+Independent budgets bound other repeated investigations.
 
-A crash after the planner's blocked result is recorded but before
-handler scheduling can recover that exact result, not rerun planning
-without admission. An interrupted read-only handler can retry after the
+A crash after the planner's blocked result or reviewer's STOP is recorded
+but before handler scheduling can recover that exact result, not rerun
+the source agent without admission. An interrupted read-only handler can retry after the
 normal process, audit, prompt and unchanged-worktree checks. A recorded
 completed functional decision is finished/reconciled without another
 handler call. A crash after finalization preserves the admitted

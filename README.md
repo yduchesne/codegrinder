@@ -1,6 +1,6 @@
 # Codegrinder
 
-Codegrinder is an installable Python package for executing a **versioned pull-request roadmap** through a deterministic, resumable workflow. It uses pluggable step interfaces: Codex plans, Pi codes, Codex independently reviews and investigates blocked planning results; the controller owns PR ordering, Git operations, CI gates, review/fixup cycles, and durable state. The framework is a **pilot**, not production-validated for unsupervised use.
+Codegrinder is an installable Python package for executing a **versioned pull-request roadmap** through a deterministic, resumable workflow. It uses pluggable step interfaces: Codex plans, Pi codes, Codex independently reviews and investigates blocked planning and review results; the controller owns PR ordering, Git operations, CI gates, review/fixup cycles, and durable state. The framework is a **pilot**, not production-validated for unsupervised use.
 
 
 ## Installation from GitHub
@@ -485,8 +485,11 @@ For `CHANGES_REQUIRED`, the reviewer returns a brief summary, a nonempty
 structured `findings` array, and a detailed `plan_markdown`; Codegrinder
 validates the response and pins the plan as `review-plan-N.md`.
 Each finding has an ID, severity, file, line (or null), description, and
-required fix. PASS requires an empty findings array; STOP may include
-blocking findings and must summarize the blocker.
+required fix. PASS requires an empty findings array. CHANGES_REQUIRED
+is mandatory when an in-scope repair exists, regardless of severity.
+STOP is reserved for an indispensable operator decision or unresolved
+prerequisite that prevents safe corrective planning. A STOP must identify
+that blocker; it is not a synonym for critical findings.
 The orchestrator saves the full reviewer findings in `feedback-N.json`
 as `review_findings`, separate from the existing `findings` array for CI
 observations, along with the summary and pinned plan reference. It allocates
@@ -522,9 +525,11 @@ are identified as legacy rather than assigned an invented issue count.
 
 Deterministic verification failures also route through `REPLAN`, so their
 diagnostics are incorporated into an explicit corrective plan rather than
-being given to the coding agent as design instructions. A reviewer `STOP`,
-invalid review output, adapter failure, impossible corrective plan, or
-exhausted per-step `max_attempts` budget enters `BLOCKED` until an eligible, verified budget increase permits continuation. A legacy persisted `FIXUP`
+being given to the coding agent as design instructions. An eligible reviewer
+`STOP` invokes the shared read-only BLOCKER handler before deferring to the
+operator. Invalid review output and adapter failures are execution errors,
+not handler requests. An exhausted per-step `max_attempts` budget blocks
+new attempts until sufficient capacity is restored. A legacy persisted `FIXUP`
 stage from previous versions requires explicit state reconciliation; it
 cannot silently bypass the new planning requirement. Every corrective
 attempt preserves its own versioned feedback and plan artifacts.
@@ -622,17 +627,24 @@ rather than silently trusting their current file contents. See
 
 ### Automatic blocker handling
 
-When PLAN or REPLAN returns a valid blocked result, Codegrinder first
-attempts a bounded read-only investigation. The BLOCKER handler either
-proposes a compatible mitigation for the original planner to validate,
-or deliberately stops for your input. It cannot change files, authorize
-code or waive a test. Its independent attempt budget and immutable
-decision artifacts remain available in the local state directory.
+When PLAN or REPLAN returns a valid BLOCKED result, or REVIEW returns
+STOP, Codegrinder first attempts a bounded read-only investigation when
+the source evidence and remaining budgets allow it. The shared BLOCKER
+handler proposes a compatible mitigation or deliberately defers to the
+operator. Planning mitigation returns to the original planning stage.
+Review mitigation returns to fresh independent REVIEW of the same
+published HEAD, preserving the original STOP and all findings. A fresh
+CHANGES_REQUIRED follows the ordinary CI-diagnostic and REPLAN path.
+The handler cannot change files, authorize coding or merge, or waive a
+test. At most one automatic review investigation is allowed per published
+HEAD. Its independent attempt budget and immutable decision artifacts
+remain available in the local state directory.
 
-If `[steps.blocker]` is omitted, it inherits the effective planning
-configuration, including the model, reasoning effort, attempt limit and
-routing overrides. Configure it separately to use a stronger reasoning
-model or a smaller budget.
+If `[steps.blocker]` is omitted, the shared planning/review handler inherits
+the effective planning configuration, including the model, reasoning effort,
+attempt limit and routing overrides. No separate review-stop configuration
+is needed. Configure it separately to use a stronger model or a smaller
+budget; its per-PR counter is independent of planning and review.
 
 See [automatic blocker handling](docs/CONFIGURATION.md#automatic-blocker-handling)
 and [the workarounds guide](docs/TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker).
@@ -653,7 +665,7 @@ for options and recovery limits.
 
 ### Hosted CI and resuming a stopped review
 
-Each publication triggers GitHub Actions, and Codegrinder starts independent `REVIEW` immediately on the same published HEAD. The reviewer does not wait for hosted CI or treat pending CI as a finding. Codegrinder pins the review verdict before `WAIT_CI`. If review passes, `WAIT_CI` waits for all required checks; actionable CI failures go to `REPLAN` with failed-job diagnostics. If review requires changes, `WAIT_CI` gathers available CI errors (including failed children of pending aggregate jobs), then requests best-effort cancellation of obsolete runs that can be proven to belong exclusively to that PR and HEAD. Both review findings and observed CI failures enter a single corrective plan, even if cancellation is unavailable or fails. Incomplete diagnostic collection and unavailable logs are explicitly identified, not treated as a pass; no cancellation is requested where doing so could discard uncollected failure diagnostics. Genuine review STOP or infrastructure-only/unclassified required CI failures remain controlled stops. `WAIT_MERGE` is reached only when both gates pass and still rechecks required CI and reviewed HEAD before an automatic merge request. Do not manually merge or enable external auto-merge before both gates pass.
+Each publication triggers GitHub Actions, and Codegrinder starts independent `REVIEW` immediately on the same published HEAD. The reviewer does not wait for hosted CI or treat pending CI as a finding. Codegrinder pins the review verdict before `WAIT_CI`. If review passes, `WAIT_CI` waits for all required checks; actionable CI failures go to `REPLAN` with failed-job diagnostics. If review requires changes, `WAIT_CI` gathers available CI errors (including failed children of pending aggregate jobs), then requests best-effort cancellation of obsolete runs that can be proven to belong exclusively to that PR and HEAD. Both review findings and observed CI failures enter a single corrective plan, even if cancellation is unavailable or fails. Incomplete diagnostic collection and unavailable logs are explicitly identified, not treated as a pass; no cancellation is requested where doing so could discard uncollected failure diagnostics. An eligible review STOP invokes bounded BLOCKER handling; unresolved or repeated STOP and infrastructure-only/unclassified required CI failures remain controlled stops. `WAIT_MERGE` is reached only when both gates pass and still rechecks required CI and reviewed HEAD before an automatic merge request. Do not manually merge or enable external auto-merge before both gates pass.
 
 For an existing `REVIEW_STOP` or eligible `WAIT_CI` stop, run `grind resume --pr PR_ID --ci` from the same repository with the same roadmap and the current valid configuration (and optionally `--merge-mode manual|auto`). The command verifies the saved attempt, prompt/audit evidence as applicable, unchanged clean worktree, origin branch and open GitHub PR identity. It does not turn STOP into PASS, reset attempt counts, modify the branch, or skip CI or review. The original attempt is preserved; a fresh independent review (if none was qualified) or correction cycle uses the remaining configured budgets. A pinned PASS is reused across CI-only stops and ordinary polling restarts; a legacy pre-review WAIT_CI checkpoint completes its original safe path. Use ordinary `grind run` to continue an already admitted pending CI wait after interruption. See [Troubleshooting](docs/TROUBLESHOOTING.md#resume-a-stopped-review-or-hosted-ci-gate).
 

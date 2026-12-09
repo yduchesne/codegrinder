@@ -35,7 +35,6 @@ class TestStructuredExamples(unittest.TestCase):
                     response = case["response"]
                     validator.validate(response)
                     outcome = response["verdict"] if step == "review" else response["status"]
-                    self.assertNotIn(outcome, observed)
                     observed.add(outcome)
                     if step in {"plan", "replan"}:
                         if outcome == "BLOCKED":

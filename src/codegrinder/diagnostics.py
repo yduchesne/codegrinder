@@ -460,6 +460,10 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig, state_dir: Path |
         if isinstance(last, dict) and last.get("verdict") in ("MITIGATION_PROPOSED", "OPERATOR_REQUIRED"):
             lines.append(f"  Blocker decisions: {len(blocker_results)}; latest={last['verdict']}")
             lines.append(f"  Blocker decision attempt: {safe_text(last.get('attempt_id'))} (saved metadata)")
+            context = last.get("context")
+            if isinstance(context, dict):
+                lines.append(f"  Blocker source stage: {safe_text(context.get('source_stage'))}")
+                lines.append(f"  Blocker source attempt: {safe_text(context.get('source_attempt_id'))}")
             lines.append("  Blocker artifacts: artifacts/<worktree label>/blockers/ (private; not reverified)")
     resume_prompts = entry.get("resume_prompts")
     if isinstance(resume_prompts, list) and resume_prompts:

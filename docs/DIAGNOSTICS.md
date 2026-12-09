@@ -195,9 +195,12 @@ See [Troubleshooting](TROUBLESHOOTING.md),
 `grind explain -c config -d` shows the blocker model, reasoning effort,
 limit, routing and whether its configuration is inherited from plan.
 `grind explain -c state -d` shows its separate attempt count and latest
-saved decision/attempt identity. `BLOCKER` is an in-progress stage;
-`OPERATOR_REQUIRED` is a successful blocked result with manual continuation
-available subject to live admission. Read the private decision artifact in
+saved decision/attempt identity and source stage (PLAN, REPLAN or REVIEW).
+`BLOCKER` is an in-progress stage. A review mitigation returns to fresh
+independent REVIEW; `OPERATOR_REQUIRED` is a successful blocked result
+with manual continuation available subject to live admission. For a
+deferred review STOP, the Recovery section identifies `resume --ci`;
+a deferred planning block uses planning resume. Read the private decision artifact in
 `artifacts/<worktree-label>/blockers/<attempt-id>/decision.json` for the
 actual explanation. Explain does not read or print its contents and does
 not establish that a saved decision is safe to use.

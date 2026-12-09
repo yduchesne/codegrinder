@@ -777,7 +777,7 @@ class RecoveryCoordinator:
                     "configuration_revision", "agent_identity", "selected_adapter", "matched_from_attempt")):
                 self.block(pid, "RECOVERY_ROUTING_EVIDENCE_MISMATCH")
             if record["stage"] in ("REVIEW", "WAIT_CI") and any(
-                    record.get(key) != audited.get(key) for key in ("review_observation", "rejected_ci", "hosted_ci", "hosted_ci_findings", "structured_response", "pending_replan")):
+                    record.get(key) != audited.get(key) for key in ("review_observation", "review_stop", "rejected_ci", "hosted_ci", "hosted_ci_findings", "structured_response", "pending_replan")):
                 self.block(pid, "RECOVERY_PARALLEL_EVIDENCE_MISMATCH")
             if record["stage"] == "PUBLISH" and (
                     record.get("baseline") != audited.get("baseline")

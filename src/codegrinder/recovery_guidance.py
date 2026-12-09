@@ -200,9 +200,15 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "then explicitly continue the same PR.", pid, stage,
                             "PENDING (grind resume with supplemental prompt; live admission required)")
     if ci_resume_candidate(entry):
-        return RecoveryHint("ci", _stop_code(entry),
-                            "Inspect and resolve the reported review or CI stop, then explicitly re-enter hosted CI. "
-                            "The previous STOP is not converted into PASS.", pid, stage,
+        context = entry.get("active_blocker")
+        message = (
+            "Inspect the review blocker decision.json, resolve the indispensable operator input, then resume CI and fresh review. "
+            "The previous STOP is not converted into PASS."
+            if isinstance(context, dict) and context.get("source_stage") == "REVIEW"
+            else "Inspect and resolve the reported review or CI stop, then explicitly re-enter hosted CI. "
+                 "The previous STOP is not converted into PASS."
+        )
+        return RecoveryHint("ci", _stop_code(entry), message, pid, stage,
                             "PENDING (grind resume --ci; live admission required)")
     if preflight_retry_candidate(entry):
         return RecoveryHint("run", "PREFLIGHT_RETRY_PENDING",
@@ -236,6 +242,11 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
     if (isinstance(record, dict) and record.get("status") in ("SUCCEEDED", "RECOVERED")
             and record.get("stage") == stage and stage not in ("WAIT_CI", "WAIT_MERGE", "BLOCKER")):
         result = record.get("step_result")
+        if (stage == "REVIEW" and isinstance(result, dict) and result.get("verdict") == "STOP"
+                and isinstance(record.get("review_stop"), str) and record["review_stop"].startswith("REVIEW_STOP:")):
+            return RecoveryHint("run", "REVIEW_BLOCKER_PENDING",
+                                "Continue the completed review STOP into bounded blocker handling after the runner exits.",
+                                pid, stage, "PENDING (ordinary run; live admission required)")
         if not (stage in ("PLAN", "REPLAN") and isinstance(result, dict) and result.get("verdict") == "BLOCKED"):
             return manual("RECOVERY_BLOCKED", "A successful attempt did not advance; reconcile its outcome.", pid, stage)
     if stage in ("WAIT_CI", "WAIT_MERGE"):
