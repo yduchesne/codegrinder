@@ -367,7 +367,7 @@ class TestCli(unittest.TestCase):
                 controller.return_value.run.return_value = 0
                 self.assertEqual(0, cli.main(["run", "--conf", str(config), "-g", str(guide), "-r", str(roadmap)]))
 
-    def test_config_change_prohibits_resume(self):
+    def test_config_fingerprint_change_is_audited_not_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp, "repo")
             repo.mkdir()
@@ -375,9 +375,13 @@ class TestCli(unittest.TestCase):
             guide = Path(tmp, "guide.md")
             guide.write_text("guide")
             state = Path(tmp, "state")
-            Controller(repo, SAMPLE, state, guide, configuration_sha256="hash-v1")
-            with self.assertRaisesRegex(StopWorkflow, "CONFIG_CHANGED"):
-                Controller(repo, SAMPLE, state, guide, configuration_sha256="hash-v2")
+            first = Controller(repo, SAMPLE, state, guide, configuration_sha256="hash-v1")
+            self.addCleanup(first.logs.close)
+            second = Controller(repo, SAMPLE, state, guide, configuration_sha256="hash-v2")
+            self.addCleanup(second.logs.close)
+            self.assertEqual("hash-v2", second.state["configuration_sha256"])
+            self.assertEqual(["hash-v1", "hash-v2"],
+                             [r["raw_sha256"] for r in second.state["configuration_revisions"]])
 
     def test_guide_change_prohibits_resume(self):
         with tempfile.TemporaryDirectory() as tmp:

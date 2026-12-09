@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from . import publication
+from . import publication, config_history
 from .authentication import AuthenticationFailure
 from .config_identity import historical_budget_valid
 from .prompt_artifacts import json_bytes, read_pinned, validate_prompt_input, write_once
@@ -65,6 +65,7 @@ def _decision(orch: Any, pid: str, head: str, record: dict, *, terminal: bool) -
     matched = [a for a in admissions if isinstance(a, dict) and a.get("attempt_id") == record["id"]] if isinstance(admissions, list) else []
     if (len(matched) != 1 or matched[0].get("step") != "review" or matched[0].get("stage") != "REVIEW"
             or not historical_budget_valid(orch.state, orch.attempt_limits, budget, "review", matched[0].get("number"))
+            or not config_history.admission_identity_valid(orch.state, record, matched[0])
             or record.get("prompt_provenance_version") != 1):
         raise ValueError("REVIEW_OBSERVATION_ADMISSION_INVALID")
     validate_prompt_input(orch._input_dir(pid), attempt_id=obs["attempt_id"], pr_id=pid,

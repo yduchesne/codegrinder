@@ -198,8 +198,8 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         if "thinking" in supplied:
             raise ConfigurationError(
                 "CONFIG_DEPRECATED_THINKING: steps.code.thinking is no longer supported; "
-                "use steps.code.reasoning_effort instead. Existing pinned workflows "
-                "must be completed or explicitly reconciled before migrating."
+                "use steps.code.reasoning_effort instead. Stop the runner, edit the TOML, "
+                "and continue normally; historical attempts retain their settings."
             )
         limit = supplied.get("max_attempts", DEFAULT_MAX_ATTEMPTS[phase])
         if type(limit) is not int or not 1 <= limit <= MAX_ATTEMPTS_BOUND:

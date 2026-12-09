@@ -48,6 +48,7 @@ class TestMergePolicy(unittest.TestCase):
             attempt_routes=config.attempt_routes,
             configuration_definition_sha256=None if legacy else config.definition_sha256,
             configuration_legacy_prefix_sha256s=config.legacy_prefix_sha256s,
+            configuration_definition_data=None if legacy else config.definition_data,
             configuration_merge_mode=config.merge_mode, cli_merge_mode=cli,
         ), planner=planner, coder=coder, reviewer=reviewer, blocker=config.blocker_adapter())
         self.addCleanup(worker.logs.close)
@@ -134,19 +135,23 @@ class TestMergePolicy(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.original.encode()).hexdigest(),
                          resumed.state["configuration_input_history"][0]["from_sha256"])
 
-    def test_legacy_unproven_edit_refused_but_cli_can_migrate_unchanged_config(self):
+    def test_legacy_configuration_changes_adopted_without_original_toml(self):
         old = self.start(legacy=True)
         entry = self.checkpoint(old)
-        before = (self.state / "state.json").read_bytes()
-        self.conf.write_text('[workflow]\nmerge_mode="auto"\n' + self.original)
-        with self.assertRaisesRegex(engine.StopWorkflow, "CONFIG_CHANGED: legacy checkpoint"):
-            self.start()
-        self.assertEqual(before, (self.state / "state.json").read_bytes())
-        self.conf.write_text(self.original)
-        migrated = self.start("auto")
-        self.assertEqual(entry, migrated.entry(self.pid))
-        self.conf.write_text('[workflow]\nmerge_mode="manual"\n' + self.original)
-        self.assertEqual("manual", self.start().merge_policy.mode)
+        # Real pre-upgrade state had no configuration revisions.
+        old.state.pop("configuration_revisions")
+        old.save()
+        self.conf.write_text('[workflow]\nmerge_mode="auto"\n' + self.original
+                             + 'reasoning_effort="medium"\n')
+        resumed = self.start()
+        self.assertEqual(entry, resumed.entry(self.pid))
+        self.assertEqual("auto", resumed.merge_policy.mode)
+        history = resumed.state["configuration_revisions"]
+        self.assertEqual("legacy_checkpoint", history[0]["source"])
+        self.assertIsNone(history[0]["definition_data"])
+        self.assertEqual("high", history[0]["agents"]["code"]["reasoning_effort"])
+        self.assertEqual("medium", history[-1]["agents"]["code"]["reasoning_effort"])
+        self.assertEqual(history, self.start().state["configuration_revisions"])
 
     def test_legacy_no_config_may_add_policy_only(self):
         self.conf.unlink()
@@ -155,29 +160,67 @@ class TestMergePolicy(unittest.TestCase):
         self.conf.write_text('[workflow]\nmerge_mode="auto"\n')
         self.assertEqual(entry, self.start().entry(self.pid))
 
-    def test_nonpolicy_changes_and_bad_pins_still_refused(self):
+    def test_nonpolicy_changes_apply_and_roadmap_and_guide_still_pinned(self):
         worker = self.start()
-        self.checkpoint(worker)
+        entry = self.checkpoint(worker)
+        for configuration in (
+            self.original.replace("8", "9"),
+            self.original + 'reasoning_effort="medium"\n',
+            self.original + '\n[logging]\nlevel="DEBUG"\n',
+            self.original + '\n[prompts]\nlookup="cumulative"\n',
+            self.original + '\n[authentication]\ncheck_interval_seconds=600\n',
+            self.original + 'adapter="codex"\nmodel="gpt-6-sol"\nreasoning_effort="low"\n',
+            self.original.replace("8", "2"),
+        ):
+            with self.subTest(configuration=configuration):
+                self.conf.write_text(configuration)
+                updated = self.start()
+                self.assertEqual(entry, updated.entry(self.pid))
+        self.assertEqual(2, updated.attempt_limits["code"])
+        with self.assertRaisesRegex(engine.AttemptBudgetBlocked, "used=3 limit=2"):
+            updated._check_attempt_budget(self.pid, "code")
         before = (self.state / "state.json").read_bytes()
-        for text in (self.original.replace("8", "9"), self.original + '\n[logging]\nlevel="DEBUG"\n',
-                     self.original + '\n[prompts]\nlookup="cumulative"\n'):
-            with self.subTest(text=text):
-                self.conf.write_text(text + '\n[workflow]\nmerge_mode="auto"\n')
-                with self.assertRaisesRegex(engine.StopWorkflow, "CONFIG_CHANGED"):
-                    self.start()
-                self.assertEqual(before, (self.state / "state.json").read_bytes())
-        self.conf.write_text(self.original)
         raw = self.roadmap.read_text()
-        self.roadmap.write_text(raw.replace("merge-mode: manual", "merge-mode: auto")
-                                .replace("REPLACE_WITH_REAL_TEST_COMMAND", "different-check", 1))
+        self.roadmap.write_text(raw.replace("REPLACE_WITH_REAL_TEST_COMMAND", "different-check", 1))
         with self.assertRaisesRegex(engine.StopWorkflow, "ROADMAP_CHANGED"):
             self.start()
         self.assertEqual(before, (self.state / "state.json").read_bytes())
         self.roadmap.write_text(raw)
-        worker.state["configuration_definition_sha256"] = "invalid"
-        worker.save()
-        with self.assertRaisesRegex(engine.StopWorkflow, "CONFIG_CHANGED"):
-            self.start()
+        updated.state["configuration_definition_sha256"] = "invalid"
+        updated.save()
+        self.assertEqual(entry, self.start().entry(self.pid))
+
+    def test_routing_changes_apply_to_next_attempt_and_preserve_history(self):
+        from codegrinder.config_history import admission_identity_valid, historical_agent
+        self.conf.write_text(self.original + '\n[[steps.code.overrides]]\nfrom_attempt=1\n'
+                             'adapter="codex"\nmodel="gpt-6-sol"\nreasoning_effort="xhigh"\n')
+        first = self.start()
+        entry = first.entry(self.pid)
+        entry["stage"] = "CODE"
+        record = first._begin_attempt(self.pid, "CODE")
+        _, selected, threshold = first._selected_adapter(self.pid, "code")
+        first._admit_agent_attempt(self.pid, "code", selected=selected, matched_threshold=threshold)
+        first._finish_attempt(self.pid, "SUCCEEDED")
+        journal = first._attempt_path(self.pid, record["id"])
+        original = journal.read_bytes()
+        self.conf.write_text(self.original + 'reasoning_effort="medium"\n')
+        next_worker = self.start()
+        self.assertFalse(next_worker.routing_active)
+        old_admission = next_worker.entry(self.pid)["step_attempt_admissions"][0]
+        self.assertTrue(admission_identity_valid(next_worker.state, record, old_admission))
+        self.assertEqual("xhigh", historical_agent(next_worker.state, record, "code")["reasoning_effort"])
+        self.assertEqual("codex", historical_agent(next_worker.state, record, "code")["adapter"])
+        self.assertFalse(admission_identity_valid(next_worker.state, {**record, "agent_identity": {}}, old_admission))
+        fresh = next_worker._begin_attempt(self.pid, "CODE")
+        adapter, selected, threshold = next_worker._selected_adapter(self.pid, "code")
+        self.assertEqual("pi", adapter.identity()["adapter"])
+        next_worker._admit_agent_attempt(self.pid, "code", selected=selected, matched_threshold=threshold)
+        self.assertEqual(2, fresh["attempt_budget"]["number"])
+        self.assertEqual("medium", fresh["agent_identity"]["reasoning_effort"])
+        self.assertNotEqual(record["configuration_revision"], fresh["configuration_revision"])
+        self.assertEqual(original, journal.read_bytes())
+        self.assertTrue(admission_identity_valid(
+            next_worker.state, fresh, next_worker.entry(self.pid)["step_attempt_admissions"][-1]))
 
     def test_configuration_identity_validates_legacy_hash_candidates(self):
         self.policy("auto")

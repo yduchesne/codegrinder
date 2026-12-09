@@ -59,7 +59,7 @@ class RecoveryHint:
         command = self.command(options)
         if command is not None:
             lines.extend([f"  Recommended command: {command}",
-                          "  Use the original checkout and pinned inputs; retain any original CLI overrides."])
+                          "  Use the original checkout and roadmap/guide; retain any necessary CLI overrides. TOML may be updated."])
             if self.action == "run":
                 lines.append("  Normal run reconciles saved work and follows roadmap order; it does not force a restart.")
             elif self.action == "budget":

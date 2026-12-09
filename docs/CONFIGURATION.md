@@ -67,8 +67,9 @@ unless packaged guide or template files are missing. An interruption or I/O erro
 may leave already-completed files; rerunning is safe after correcting the
 cause. Initialization does not invoke external CLIs, require Git, acquire
 a workflow lock, or create workflow state. Run it before starting a
-workflow; normal configuration pinning still applies if initialization
-introduces a new TOML file into an already pinned workflow.
+workflow. If initialization creates a new TOML during an existing
+workflow, validate its settings before the next run; previously admitted
+attempts and roadmap/guide integrity are unchanged.
 
 ## Complete TOML structure
 
@@ -386,10 +387,9 @@ execution; Codegrinder does not silently revert to a cheaper agent.
 The selected adapter, model, reasoning effort, one-based attempt
 number, and matching threshold are durably recorded with each
 admitted attempt. Recovery uses the **recorded selection**, not a
-new evaluation of the routing rules. Editing the routing
-configuration mid-Workflow violates the pinned configuration
-contract and requires reconciliation; do not modify `state.json`
-to bypass this protection.
+new evaluation of the routing rules. You may change routing rules
+between invocations. They are evaluated for the next one-based attempt
+using the already consumed counts, not restarted at attempt 1.
 
 `grind explain -c config -d` lists configured routing thresholds with their
 adapter/model selections. It is read-only and offline: displaying
@@ -418,8 +418,7 @@ There is no cross-provider fallback or silent effort-level mapping.
 Earlier Codegrinder configurations used `thinking` in `[steps.code]`.
 That key is no longer accepted and produces
 `CONFIG_DEPRECATED_THINKING`, with the required replacement named in
-the error. Update the TOML **only after reconciling or completing any
-existing workflow pinned to the old configuration**:
+the error. Stop the runner, then update the TOML:
 
 ```toml
 # Old; rejected by the current version:
@@ -431,15 +430,47 @@ thinking = "high"
 reasoning_effort = "high"
 ```
 
-Changing non-policy TOML settings already pinned to an active Workflow is refused with `CONFIG_CHANGED`. Merge-mode-only and formatting changes are compatible once the execution-definition pin has been established.
-Even without a TOML file, earlier persisted Pi adapter identity used
-`thinking`, whereas the new identity uses `reasoning_effort`;
-resume therefore fails closed with `AGENT_CONFIG_CHANGED`.
-**Do not edit `state.json`, rewrite prior attempt journals, or suppress
-the identity check to bypass these stops.** Finish/reconcile the old
-Workflow using its original Codegrinder version and configuration, or
-perform a separately reviewed, explicit state migration before adopting
-the new contract. A fresh workflow may use the new key immediately.
+## Change configuration during a workflow
+
+Stop the runner, edit the same configuration file, then use the ordinary
+`grind run` or `grind resume` command appropriate to the saved stage.
+For example:
+
+```toml
+[steps.code]
+adapter = "pi"
+provider = "deepseek"
+model = "deepseek-flash"
+reasoning_effort = "medium"
+max_attempts = 15
+```
+
+```bash
+grind run --conf out/grind.toml --merge-mode auto
+```
+
+No configuration reconciliation command, old TOML, or extra flag is
+required. Models, supported adapters, reasoning effort, attempt routing,
+logging, authentication and prompt lookup are operational settings.
+The current valid TOML applies to subsequent attempts, including later
+attempts within the same PR. Attempt limits may increase or decrease
+within 1–100; consumed attempts never reset, and no new attempt can
+start when its count is at or above its current limit. Route thresholds
+must still satisfy the configured limits.
+
+The roadmap definition and effective authoring guide content remain
+separate execution contracts. Changing their paths or effective guide
+contents does not bypass the existing roadmap/guide rules. Changing
+the TOML's roadmap path selects that roadmap's own workflow state.
+
+Configuration fingerprints are audit information, not an admission
+gate. Codegrinder records configuration revisions and the actual agent
+identity and revision for each new agent admission. For older checkpoints
+it preserves the original saved hashes, agents, routes and limits;
+it does not invent an old TOML snapshot. Recovery continues to validate
+historical attempts against their recorded settings, not the new ones.
+Do not edit state.json or attempt journals.
+
 
 ## Automatic blocker handling
 
@@ -605,8 +636,8 @@ See [Maintain the roadmap throughout the product version](ROADMAP.md#maintain-th
 for supported status edits and input compatibility. The precise
 persistence and recovery contract is described in
 [Architecture](ARCHITECTURE.md#roadmap-parsing-identity-and-status-reconciliation).
-Changes to execution requirements, guide, configuration, adapter
-identities and attempt budgets still require reconciliation.
+Roadmap execution requirements and effective guide content remain subject
+to their separate integrity rules; TOML settings apply on the next invocation.
 
 ## Merge policy: automatic first, manual second
 
@@ -665,21 +696,14 @@ encounters an existing request. If you want to cancel it, explicitly run
 `gh pr merge PR_NUMBER --disable-auto` against the correct repository
 before it merges. A request already merged cannot be undone by this switch.
 
-The raw roadmap and TOML SHA-256 values remain as provenance. Semantic
-definition pins exclude only PR statuses and merge policy from the roadmap,
-and the validated workflow table from TOML. Formatting/comment-only
-changes are compatible; non-policy changes remain fail-closed.
+The raw roadmap and TOML SHA-256 values remain as provenance. The
+roadmap definition pin excludes PR statuses and merge policy. TOML
+fingerprints and configuration revisions are audit records only; a
+valid current TOML is loaded without requiring the original bytes.
+Earlier roadmap semantic pins including either valid merge mode can
+migrate when the rest of the definition agrees. See
+[Roadmaps](ROADMAP.md) for the separate roadmap reconciliation rules.
 
-For checkpoints created before this feature, old roadmap definition hashes
-that included either valid merge mode can migrate when the rest of the
-definition agrees. Raw-only roadmap pins still require exact original bytes.
-Legacy raw TOML pins migrate from exact original bytes, from previously
-absent TOML when only merge policy is added, or from an appended
-`[workflow]` table when the original exact byte prefix matches the saved
-hash and all non-policy settings agree. If that proof is unavailable,
-restore the original TOML and run with `--merge-mode` once to migrate,
-then edit the optional TOML setting. Never edit state.json. Explain
-reports compatibility but does not perform the migration.
 
 ## External CLI models and credentials
 
@@ -780,9 +804,9 @@ edits still require a prompt. Neither a bare resume on an unchanged
 stopped roadmap nor `--ci` authorizes a roadmap amendment. The command also accepts `--conf`, `-r/--roadmap`, `-g/--guide`,
 and `--merge-mode manual|auto`, using the normal path and merge-policy
 rules. It does not accept `--force`. It resumes only the identified PR,
-not the remaining roadmap. The existing configuration, execution
-definition (except a validated explicit amendment), guide, adapter routing
-and attempt limits remain pinned. See [Roadmaps](ROADMAP.md#amend-a-roadmap-after-a-planning-blocker)
+not the remaining roadmap. The execution definition (except a validated
+explicit amendment) and guide remain pinned; the current validated TOML
+controls future attempts without modifying historical evidence. See [Roadmaps](ROADMAP.md#amend-a-roadmap-after-a-planning-blocker)
 for the exact compatibility policy.
 
 See [Workarounds: continue after a planning blocker](TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
@@ -1111,7 +1135,7 @@ Read the authoring guide at {{PATH_AUTHORING_GUIDE}}.
 Return plan_markdown; Codegrinder will save it at {{PATH_GENERATED_PLAN}}.
 ```
 
-Existing code-generated prompts (including scope and safety requirements) are preserved, and the selected supplemental templates are appended. Unknown variables, malformed substitutions or headers, invalid file types, oversized files, or unreadable templates **fail closed** before invoking the agent. Each invocation retains the exact assembled prompt and a manifest of the actual supplemental sources and digests. Changes to TOML remain subject to existing workflow configuration pinning; prior prompt artifacts are never overwritten.
+Existing code-generated prompts (including scope and safety requirements) are preserved, and the selected supplemental templates are appended. Unknown variables, malformed substitutions or headers, invalid file types, oversized files, or unreadable templates **fail closed** before invoking the agent. Each invocation retains the exact assembled prompt and a manifest of the actual supplemental sources and digests. Changes to TOML apply to subsequent attempts; prior prompt artifacts are never overwritten.
 
 ## Execution errors versus negative verification outcomes
 
@@ -1145,7 +1169,7 @@ for the full transition matrix and durable step-result contract.
 
 Unknown top-level keys or nested configuration keys, unsupported adapters, invalid model/provider ID syntax, invalid reasoning levels, malformed TOML, and invalid logging settings are refused. Explicit `--conf` pointing to a missing file is an error, but a missing **default** `./grind.toml` is allowed. For `run`, a missing roadmap, an unresolved or invalid authoring guide, or a nonexistent explicitly selected path is an error. `explain` is more tolerant about missing optional paths because its job is diagnostics, but it still reports invalid configuration.
 
-The roadmap specifies PR dependencies, allowed paths, validation commands and required checks; per-agent attempt budgets are configured in TOML. The roadmap also provides the default merge policy, which can be overridden operationally. Refer to [Roadmaps](ROADMAP.md) for the complete format and status rules. The implementation definition, non-policy configuration and guide are pinned when a run starts; status, merge policy and equivalent-format edits are supported between invocations, while compatible monotonic `max_attempts` increases are also supported; other definition changes require explicit reconciliation.
+The roadmap specifies PR dependencies, allowed paths, validation commands and required checks; per-agent attempt budgets are configured in TOML. The roadmap also provides the default merge policy, which can be overridden operationally. Refer to [Roadmaps](ROADMAP.md) for the complete format and status rules. The roadmap implementation definition and guide are pinned; operational TOML settings may change between invocations, with historical configuration and attempt evidence retained.
 
 For a conceptual overview of the state machine and injected interfaces, read [Architecture](ARCHITECTURE.md).
 
@@ -1202,8 +1226,8 @@ or BLOCKED state. If a worker was running, the attempt journal remains
 RUNNING for normal crash reconciliation; reauthentication does not
 authorize repeating ambiguous external effects. After correcting the
 credentials, run `grind run` again. Partial coding changes may require
-the existing bounded recovery/replanning procedure. Configuration
-changes remain subject to the existing TOML pinning rules.
+the existing bounded recovery/replanning procedure. New authentication
+settings apply to the next invocation.
 
 ## Agent prompt artifacts
 
@@ -1226,4 +1250,4 @@ The existing roadmap `required-checks` names are used at `WAIT_CI` after indepen
 
 ### Increase attempt budgets for an existing workflow
 
-A `max_attempts` increase is a narrow operational configuration change permitted against the exact previous TOML execution-definition fingerprint. Existing explicit/default/inherited limits may rise without changing any other non-policy definition; the effective adapter routing schedule and identities must stay unchanged. The allowed range remains 1–100 and no effective step limit may decrease. Old attempt records retain their original limit, ordinal and journal; the workflow records the monotonic limit history separately. If the CLI is budget-blocked, its Recovery section gives all required minimum new values and an executable `grind run --pr ID` command with the current explicit options. New correction feedback is pinned before budget checking; successful locked reconciliation continues the same PR rather than consuming another review attempt. A legacy checkpoint without sufficient identity or feedback evidence fails closed.
+Change `max_attempts` in the existing TOML between invocations, including alongside other operational configuration changes. The allowed range remains 1–100; lowering a limit never removes consumed attempts or makes an already exhausted step eligible. Old attempt records retain their original limit, ordinal and journal; the workflow records the limit history separately. If the CLI is budget-blocked, its Recovery section gives all required minimum new values and an executable `grind run --pr ID` command with the current explicit options. New correction feedback is pinned before budget checking; successful locked reconciliation continues the same PR rather than consuming another review attempt. A legacy checkpoint without sufficient identity or feedback evidence fails closed.

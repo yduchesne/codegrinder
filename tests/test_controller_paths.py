@@ -40,11 +40,17 @@ class ControllerFixture(unittest.TestCase):
         self.wt = self.root / "worktree"
         self.wt.mkdir()
 
-    def test_state_pinned_to_adapter_identity(self):
+    def test_new_adapter_identity_does_not_reset_checkpoint(self):
+        entry = self.controller.entry(self.pid)
+        self.controller.transition(self.pid, "CODE", "ready")
         adapter = Mock()
         adapter.identity.return_value = {"name": "different"}
-        with self.assertRaisesRegex(engine.StopWorkflow, "AGENT_CONFIG_CHANGED"):
-            engine.Controller(self.repo, self.roadmap, self.state, self.guide, planner=adapter)
+        updated = engine.Controller(self.repo, self.roadmap, self.state, self.guide, planner=adapter)
+        self.addCleanup(updated.logs.close)
+        self.assertEqual(entry, updated.entry(self.pid))
+        self.assertEqual({"name": "different"}, updated.agents["plan"])
+        self.assertIsNone(updated.state["configuration_revisions"][0]["agents"]["plan"])
+        self.assertEqual({"name": "different"}, updated.state["configuration_revisions"][-1]["agents"]["plan"])
 
     def test_init_rejects_no_repo_nested_state_and_empty_guide(self):
         with self.assertRaisesRegex(engine.StopWorkflow, "REPO_INVALID"):

@@ -1,8 +1,6 @@
-"""Compare TOML execution definitions while allowing operational merge policy edits.
+"""TOML audit fingerprints and historical attempt-budget evidence.
 
-Old checkpoints pinned only raw TOML bytes. They can be migrated from an exact
-match, an absent prior config with no non-policy settings, or proof of an exact
-old byte prefix before an appended [workflow] table. Never guess a prior hash.
+Fingerprint comparisons are informational, never an execution admission gate.
 """
 from __future__ import annotations
 
@@ -118,17 +116,25 @@ def budget_increase_proven(state: dict, data: dict | None, new: dict | None) -> 
 
 
 def historical_limits(state: dict, current: dict) -> list[dict]:
-    """Validated monotonic chain; historical journal limits are never rewritten."""
+    """Validated limit history; historical journal limits are never rewritten."""
     events = state.get("attempt_limit_history", [])
-    if not _valid_limits(current) or not isinstance(events, list) or len(events) > 400:
+    if not _valid_limits(current) or not isinstance(events, list):
         raise ValueError("ATTEMPT_LIMIT_HISTORY_INVALID")
     values: list[dict] = []
     for event in events:
         if not isinstance(event, dict):
             raise ValueError("ATTEMPT_LIMIT_HISTORY_INVALID")
         old, new = event.get("from"), event.get("to")
-        if (not isinstance(old, dict) or not isinstance(new, dict) or not strictly_increased_limits(old, new)
-                or (values and old != values[-1])):
+        if event.get("kind") == "operator_update":
+            valid = (_valid_limits(old) and _valid_limits(new) and isinstance(old, dict)
+                     and isinstance(new, dict) and set(old) == set(new) and old != new)
+        elif event.get("kind") == "blocker_added":
+            valid = (isinstance(old, dict) and isinstance(new, dict) and _valid_limits(old)
+                     and set(old) == {"plan", "code", "review"}
+                     and new == {**old, "blocker": old["plan"]})
+        else:
+            valid = strictly_increased_limits(old, new) and "kind" not in event
+        if not valid or not isinstance(old, dict) or not isinstance(new, dict) or (values and old != values[-1]):
             raise ValueError("ATTEMPT_LIMIT_HISTORY_INVALID")
         if not values:
             values.append(old)

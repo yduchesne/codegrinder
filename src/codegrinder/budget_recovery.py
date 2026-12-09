@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from . import publication
+from . import publication, config_history
 from .config_identity import historical_limits, historical_budget_valid
 from .prompt_artifacts import validate_prompt_input
 from .recovery import process_status, worktree_snapshot
@@ -116,7 +116,8 @@ def _validate_counts(orch: Any, pid: str, entry: dict, stop: BudgetStop, record:
     if stop.kind == "correction" and stop.stage == "REVIEW":
         if (matched is None or matched.get("step") != "review"
                 or not historical_budget_valid(orch.state, orch.attempt_limits, record.get("attempt_budget"),
-                                               "review", matched.get("number"))):
+                                               "review", matched.get("number"))
+                or not config_history.admission_identity_valid(orch.state, record, matched)):
             raise ValueError("BUDGET_RECOVERY_ADMISSIONS_INVALID")
     elif matched is not None:
         raise ValueError("BUDGET_RECOVERY_ADMISSIONS_INVALID")

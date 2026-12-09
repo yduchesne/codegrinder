@@ -24,7 +24,8 @@ from typing import Callable
 
 from .roadmap import parse_roadmap, roadmap_definition_sha256, roadmap_input_status, legacy_roadmap_definitions
 from .merge_policy import resolve_merge_policy
-from .config_identity import configuration_input_status, historical_limits
+from .config_identity import historical_limits
+from . import config_history
 from .pr_identifiers import pr_identifier_key
 from .authoring_guides import resolve_authoring_guide
 from .run_logging import WorkflowEventLogger, safe_error_code
@@ -403,6 +404,7 @@ class DefaultOrchestrator:
         ]
         self.state_file = self.state_dir / "state.json"
         self.pending_roadmap_amendment: roadmap_amendment.Amendment | None = None
+        previous_configuration = None
         if self.state_file.exists():
             self.state = load_json(self.state_file)
             if (not isinstance(self.state, dict) or not isinstance(self.state.get("prs"), dict)
@@ -425,40 +427,30 @@ class DefaultOrchestrator:
                 raise StopWorkflow("ROADMAP_CHANGED: use explicit grind resume for a compatible blocked-planning amendment")
             if self.state.get("guide_sha256") != self.guide_hash:
                 raise StopWorkflow("GUIDE_CHANGED: stop and reconcile the guide before continuing")
-            config_status = configuration_input_status(
-                self.state, self.configuration_sha256, context.configuration_definition_sha256,
-                context.configuration_legacy_prefix_sha256s,
-                current_data=context.configuration_definition_data, current_limits=self.attempt_limits,
-            )
-            if config_status == "LEGACY_CHANGED":
-                raise StopWorkflow(
-                    "CONFIG_CHANGED: legacy checkpoint requires the original TOML bytes before migration; "
-                    "restore them and use --merge-mode for the first run with this version"
-                )
-            if config_status in {"DEFINITION_CHANGED", "INVALID"}:
-                raise StopWorkflow("CONFIG_CHANGED: stop and reconcile the TOML before continuing")
-            blocker_handler.migrate_inherited_configuration(self)
-            if self.state.get("agents") != self.agents:
-                raise StopWorkflow("AGENT_CONFIG_CHANGED: reconcile agent settings before resuming")
+            previous_configuration = config_history.saved_configuration(self.state)
             old_limits = self.state.get("attempt_limits")
-            if config_status == "BUDGET_INCREASE":
-                if not isinstance(old_limits, dict):
-                    raise StopWorkflow("ATTEMPT_LIMIT_HISTORY_INVALID")
-                historical_limits(self.state, old_limits)
-                if self.state.get("attempt_routes") != self.attempt_routes:
-                    raise StopWorkflow("ATTEMPT_ROUTING_CHANGED: budget increases cannot change the routing schedule")
+            if not isinstance(old_limits, dict):
+                raise StopWorkflow("ATTEMPT_LIMIT_HISTORY_INVALID")
+            historical_limits(self.state, old_limits)
+            blocker_handler.migrate_inherited_configuration(self)
+            migrated_limits = self.state["attempt_limits"]
+            if migrated_limits != old_limits:
                 self.state.setdefault("attempt_limit_history", []).append({
-                    "at": utcnow(), "from": dict(old_limits), "to": dict(self.attempt_limits),
+                    "at": utcnow(), "kind": "blocker_added",
+                    "from": dict(old_limits), "to": dict(migrated_limits),
                 })
-                self.state["attempt_limits"] = dict(self.attempt_limits)
-            elif old_limits != self.attempt_limits:
-                raise StopWorkflow(
-                    "ATTEMPT_LIMITS_CHANGED: only proven increases to TOML max_attempts are supported; "
-                    "never reset counts or reduce an existing limit"
-                )
-            if self.routing_active and self.state.get("attempt_routes") != self.attempt_routes:
-                raise StopWorkflow("ATTEMPT_ROUTING_CHANGED: reconcile old routing schedule")
+            if set(migrated_limits) != set(self.attempt_limits):
+                raise StopWorkflow("ATTEMPT_LIMIT_STEPS_CHANGED: saved phase topology requires reconciliation")
+            if migrated_limits != self.attempt_limits:
+                self.state.setdefault("attempt_limit_history", []).append({
+                    "at": utcnow(), "kind": "operator_update",
+                    "from": dict(migrated_limits), "to": dict(self.attempt_limits),
+                })
             historical_limits(self.state, self.attempt_limits)
+            # Runtime settings apply to future attempts only.
+            self.state["agents"] = self.agents
+            self.state["attempt_limits"] = self.attempt_limits
+            self.state["attempt_routes"] = self.attempt_routes
             if set(self.state["prs"]) - {pr["id"] for pr in self.config["prs"]}:
                 raise StopWorkflow("WORKFLOW_STATE_INVALID: unknown saved PR identifiers")
             if input_status == "COMPATIBLE_UPDATE":
@@ -468,13 +460,6 @@ class DefaultOrchestrator:
                 history.append({"at": utcnow(), "from_sha256": self.state["roadmap_sha256"],
                                 "to_sha256": self.hash})
                 self.state["roadmap_sha256"] = self.hash
-            if config_status in ("COMPATIBLE_UPDATE", "BUDGET_INCREASE"):
-                history = self.state.setdefault("configuration_input_history", [])
-                if not isinstance(history, list):
-                    raise StopWorkflow("WORKFLOW_STATE_INVALID: configuration_input_history")
-                history.append({"at": utcnow(), "from_sha256": self.state.get("configuration_sha256"),
-                                "to_sha256": self.configuration_sha256})
-                self.state["configuration_sha256"] = self.configuration_sha256
             # Migrate compatible legacy pins, without changing execution evidence.
             if self.pending_roadmap_amendment is None:
                 self.state["roadmap_definition_sha256"] = self.definition_hash
@@ -486,8 +471,31 @@ class DefaultOrchestrator:
                           "attempt_limits": self.attempt_limits,
                           "attempt_routes": self.attempt_routes,
                           "prs": {}, "created_at": utcnow()}
+        current_configuration = {
+            **config_history.saved_configuration(self.state),
+            "raw_sha256": self.configuration_sha256,
+            "definition_sha256": context.configuration_definition_sha256,
+            "definition_data": context.configuration_definition_data,
+        }
+        self.configuration_revision, configuration_changed = config_history.remember(
+            self.state, current_configuration, previous=previous_configuration, at=utcnow(),
+        )
+        if previous_configuration is not None and any(
+            previous_configuration[key] != current_configuration[key]
+            for key in ("raw_sha256", "definition_sha256", "agents", "attempt_routes", "attempt_limits")
+        ):
+            history = self.state.setdefault("configuration_input_history", [])
+            if not isinstance(history, list):
+                raise StopWorkflow("WORKFLOW_STATE_INVALID: configuration_input_history")
+            history.append({"at": utcnow(), "from_sha256": previous_configuration["raw_sha256"],
+                            "to_sha256": self.configuration_sha256,
+                            "from_definition_sha256": previous_configuration["definition_sha256"],
+                            "to_definition_sha256": context.configuration_definition_sha256})
+        self.state["configuration_sha256"] = self.configuration_sha256
         if context.configuration_definition_sha256 is not None:
             self.state["configuration_definition_sha256"] = context.configuration_definition_sha256
+        else:
+            self.state.pop("configuration_definition_sha256", None)
         policy = {"mode": self.merge_policy.mode, "source": self.merge_policy.source}
         previous_policy = self.state.get("merge_policy")
         if previous_policy != policy:
@@ -511,7 +519,9 @@ class DefaultOrchestrator:
         self.logs.emit("MERGE_POLICY_SELECTED", step="merge", state="INITIALIZED",
                        disposition="SUCCEEDED", merge_mode=self.merge_policy.mode,
                        merge_mode_source=self.merge_policy.source)
-        self.save()  # pin both input hashes before the first potentially interrupted stage
+        self.save()  # persist operational config and execution input pins
+        if configuration_changed:
+            self.logs.emit("CONFIGURATION_UPDATED", state="INITIALIZED", disposition="SUCCEEDED")
 
     def save(self):
         atomic_json(self.state_file, self.state)
@@ -700,6 +710,10 @@ class DefaultOrchestrator:
             entry_record["from_attempt"] = matched_threshold
             record["selected_adapter"] = dict(selected)
             record["matched_from_attempt"] = matched_threshold
+        identity = selected if selected is not None else self.agents.get(step)
+        for target in (entry_record, record):
+            target["configuration_revision"] = self.configuration_revision
+            target["agent_identity"] = dict(identity) if isinstance(identity, dict) else None
         admissions.append(entry_record)
         record["attempt_budget"] = {"step": step, "number": number, "limit": self.attempt_limits[step]}
         self._save_attempt(pid)
