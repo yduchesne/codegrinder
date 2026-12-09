@@ -72,6 +72,8 @@ def admission_identity_valid(state: dict, record: dict, admission: dict) -> bool
                 return False
             routes = revision.get("attempt_routes")
             step = admission.get("step")
+            if not isinstance(step, str):
+                return False
             if isinstance(routes, dict) and isinstance(routes.get(step), dict) and routed_attempt(state, record, admission):
                 from .attempt_routing import select
 
