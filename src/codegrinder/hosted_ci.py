@@ -314,9 +314,17 @@ def resume_candidate(entry: dict) -> bool:
     reason = entry.get("stopped_reason")
     if entry.get("stage") != "STOPPED" or not isinstance(record, dict) or not isinstance(reason, str):
         return False
+    context = entry.get("active_blocker")
+    result = record.get("step_result")
     return bool(
         (record.get("stage") == "REVIEW" and record.get("status") == "SUCCEEDED"
          and reason.startswith("REVIEW_STOP:"))
+        or (record.get("stage") == "BLOCKER" and record.get("status") == "SUCCEEDED"
+            and reason.startswith("REVIEW_STOP:") and isinstance(context, dict)
+            and context.get("source_stage") == "REVIEW" and isinstance(result, dict)
+            and result.get("execution_status") == "SUCCEEDED"
+            and result.get("functional_outcome") == "BLOCKED"
+            and result.get("verdict") == "OPERATOR_REQUIRED")
         or (record.get("stage") == "WAIT_CI" and (
             (record.get("status") == "SUCCEEDED" and reason.startswith("CI_OPERATOR_REQUIRED:"))
             or (record.get("status") == "FAILED" and reason.startswith("StepExecutionError: CI_STATUS_UNAVAILABLE:"))
@@ -356,6 +364,18 @@ def validate_resume(orch: Any, pid: str, *, pending: bool = False) -> dict:
         raise ValueError("CI_RESUME_STOP_UNPROVEN")
     if publication.read_audit(orch, pid, aid) != record:
         raise ValueError("CI_RESUME_AUDIT_MISMATCH")
+    if record["stage"] == "BLOCKER":
+        # The immutable source STOP is distinct from the handler's decision.
+        # Validate both, including the publication, before manual continuation.
+        from .blocker_handler import deferred_review_source
+
+        source, event = deferred_review_source(orch, pid)
+        if (stop.get("handler_attempt_id") != event["attempt_id"]
+                or stop.get("source_attempt_id") != source["id"]
+                or stop.get("source_stage") != "REVIEW"
+                or candidate["stopped_reason"] != source["review_stop"]):
+            raise ValueError("CI_RESUME_REVIEW_BLOCKER_INVALID")
+        return record
     result = StepResult(**record["step_result"])
     if (result.attempt_id != aid or result.stage != record["stage"]
             or entry.get("last_step_result") != record["step_result"]
@@ -403,8 +423,10 @@ def admit_resume(orch: Any, pid: str) -> None:
     entry.pop("hosted_ci", None)
     # A stopped reviewer never becomes a PASS. A CI-only stop retains an
     # already pinned review verdict for the unchanged published HEAD.
-    if record["stage"] == "REVIEW":
+    if record["stage"] in ("REVIEW", "BLOCKER"):
         entry.pop("review_observation", None)
+    # A deferred review-blocker context survives until the first WAIT_CI
+    # attempt is admitted; advance() re-proves the continuation after restart.
     orch.transition(pid, "WAIT_CI", f"OPERATOR_RESUME_CI: {record['id']}")
 
 

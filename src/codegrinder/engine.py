@@ -919,7 +919,7 @@ class DefaultOrchestrator:
             "recovery": None,
         }
         ent["attempt_counter"] = counter
-        if stage in ("PLAN", "REPLAN"):
+        if stage in ("PLAN", "REPLAN", "REVIEW", "WAIT_CI"):
             # The admitted continuation and its findings remain in history.
             # Clear only the active source context atomically with the new attempt.
             ent.pop("active_blocker", None)
@@ -1748,8 +1748,15 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
 Do not edit, commit, push, merge or modify any state. Review ALL changes in
 `git diff origin/{self.config['base_branch']}...HEAD` against the original requirements,
 actual architecture, plan, tests, and safety/security implications. Never accept a claimed test
-without inspecting observable evidence and relevant implementation. Treat genuine source,
-security, contract or evidence-integrity blockers as STOP. Hosted CI scheduling and
+without inspecting observable evidence and relevant implementation.
+CHANGES_REQUIRED is mandatory for every repairable in-scope correctness, security,
+test-coverage or evidence defect, regardless of severity or number of findings.
+Blocking findings block merging; they do not necessarily block corrective work.
+Return STOP only when no safe corrective plan can be specified within the binding
+contract and authorized scope without an indispensable operator decision or missing
+prerequisite. Identify the exact unresolved decision, evidence and alternatives;
+do not use STOP merely because a defect is severe, mandatory acceptance is unmet,
+or local tests passed despite defects. Hosted CI scheduling and
 merge authorization are orchestrator-owned. Hosted CI normally runs concurrently with
 this review; a missing, pending, or rerunning hosted result is NOT a review finding or STOP.
 Do not wait for CI, cancel runs, or attempt to perform final hosted qualification.
@@ -1763,8 +1770,9 @@ Every finding has a unique ID, severity (critical/high/medium/low), file, line
 required_fix. Use <repository> for issues without a specific file. Descriptions
 and the summary may be logged: do not include secrets, credentials, raw logs,
 or sensitive values; describe such issues without reproducing the values.
-PASS requires an empty findings array. STOP must summarize the blocker and may
-list blocking findings. PASS and STOP require an empty plan_markdown.
+PASS requires an empty findings array. STOP must summarize the indispensable
+operator decision or unresolved prerequisite and may list findings.
+PASS and STOP require an empty plan_markdown.
 CHANGES_REQUIRED requires at least one finding and a complete plan_markdown
 addressing every finding ID with precise repairs, file paths, tests,
 predetermined actions and exactly these headings:
@@ -1789,8 +1797,11 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             raise StopWorkflow("HEAD_CHANGED_DURING_REVIEW")
         try:
             verdict, markdown = validate_review(data)
-        except OutcomeBlocked:
+        except OutcomeBlocked as exc:
             self.logs.review_summary(pid, data)
+            record = self.entry(pid).get("execution")
+            if isinstance(record, dict) and record.get("status") == "RUNNING" and record.get("stage") == "REVIEW":
+                record["review_stop"] = str(exc)
             self._record_step_result(pid, stage="REVIEW", outcome="BLOCKED", verdict="STOP")
             raise
         record = self.entry(pid).get("execution")
@@ -1942,6 +1953,12 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         budget_recovery.check_pending_unlaunched(self, pid)
         if stage == "BLOCKER" and blocker_handler.prepare_step(self, pid):
             return True  # terminal handler decision was finalized without a new invocation
+        if stage == "WAIT_CI" and self.entry(pid).get("active_blocker") is not None:
+            hosted_ci.validate_resume(self, pid, pending=True)
+        if stage == "REVIEW":
+            if blocker_handler.recover_review_block(self, pid):
+                return True
+            blocker_handler.check_pending_review(self, pid)
         if stage in ("PLAN", "REPLAN"):
             if blocker_handler.recover_planning_block(self, pid):
                 return True
@@ -2371,6 +2388,8 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                 self.stop(pid, str(e), blocked=True)
                 return 2
             except OutcomeBlocked as e:
+                if str(e).startswith("REVIEW_STOP:") and blocker_handler.schedule(self, pid, str(e)):
+                    continue
                 self.stop(pid, str(e), blocked=True)
                 return 2
             except (StopWorkflow, StepExecutionError, AgentExecutionError, publication.PublicationError,

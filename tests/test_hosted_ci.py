@@ -11,7 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from codegrinder import budget_recovery, cli, engine, hosted_ci, parallel_review, recovery_guidance
+from codegrinder import blocker_handler, budget_recovery, cli, engine, hosted_ci, parallel_review, recovery_guidance
 from codegrinder.config_identity import definition_sha256
 from codegrinder.interfaces import PreflightResult, WorkflowContext
 from codegrinder.prompt_artifacts import persist_prompt
@@ -105,9 +105,9 @@ class TestHostedCI(unittest.TestCase):
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
-    def new_worker(self):
+    def new_worker(self, *, blocker=None):
         worker = engine.Controller(self.repo, self.roadmap, self.state, self.guide,
-                                   planner=self.planner, coder=self.coder, reviewer=self.reviewer)
+                                   planner=self.planner, coder=self.coder, reviewer=self.reviewer, blocker=blocker)
         self.addCleanup(worker.logs.close)
         self.enterContext(patch.object(worker, "_review_coding_report", return_value="pinned coding report"))
         return worker
@@ -529,6 +529,183 @@ class TestHostedCI(unittest.TestCase):
         self.assertIn("Last review summary: genuine unresolved blocker", details)
         task = self.reviewer.execute.call_args.args[0]
         self.assertIn(str(task.artifacts / "response.json"), details)
+
+    def enable_review_blocker(self, *, defer=False):
+        self.blocker = Mock()
+        self.blocker.identity.return_value = self.planner.identity()
+        self.blocker.preflight.return_value = PreflightResult.passed()
+        for target, value in (
+            ("codegrinder.blocker_handler.process_status", "EXITED"),
+            ("codegrinder.blocker_handler.worktree_snapshot", BASELINE),
+            ("codegrinder.recovery_runner.process_status", "EXITED"),
+            ("codegrinder.engine.process_identity", {"pid": 123, "boot_id": "test", "start_ticks": "1"}),
+        ):
+            self.enterContext(patch(target, return_value=value))
+        self.worker = self.new_worker(blocker=self.blocker)
+        self.entry = self.worker.entry(PID)
+        self.pr = self.worker.config["prs"][0]
+        self.entry["stage"] = "REVIEW"
+        self.worker.save()
+        self.review_stop = {"verdict": "STOP", "summary": "Blocking in-scope defect",
+                            "plan_markdown": "", "findings": [REVIEW_FINDING]}
+        self.mitigation = (
+            {"status": "OPERATOR_REQUIRED", "summary": "Indispensable policy decision", "resolution_prompt": ""}
+            if defer else
+            {"status": "MITIGATION_PROPOSED", "summary": "In-scope repair is authorized",
+             "resolution_prompt": "Verify F1 and design the bounded correction."}
+        )
+        self.reviewer.execute.side_effect = lambda task: self.respond(task, self.review_stop)
+        self.blocker.execute.side_effect = lambda task: self.respond(task, self.mitigation)
+
+    @staticmethod
+    def respond(task, value):
+        if task.on_process_started:
+            task.on_process_started(123)
+        return value
+
+    def reload_review_blocker(self):
+        self.worker = self.new_worker(blocker=self.blocker)
+        self.entry = self.worker.entry(PID)
+        self.pr = self.worker.config["prs"][0]
+
+    def finish_review_stop(self):
+        with self.assertRaisesRegex(engine.OutcomeBlocked, "REVIEW_STOP:"):
+            self.worker.advance(self.pr)
+        record = self.entry["execution"]
+        self.assertEqual("SUCCEEDED", record["status"])
+        self.assertEqual("STOP", record["step_result"]["verdict"])
+        return record
+
+    def test_review_blocker_mitigation_requires_fresh_review_and_normal_replan(self):
+        self.enable_review_blocker()
+        source = self.finish_review_stop()
+        original_audit = self.worker._attempt_path(PID, source["id"])
+        original_bytes = original_audit.read_bytes()
+        self.assertEqual("REVIEW_BLOCKER_PENDING", recovery_guidance.entry_hint(PID, self.entry).code)
+        # Simulate interruption after the source review finished but before dispatch.
+        self.reload_review_blocker()
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("BLOCKER", self.entry["stage"])
+        self.assertTrue(self.worker.advance(self.pr))
+        handler = self.entry["execution"]
+        self.assertEqual("MITIGATION_PROPOSED", handler["step_result"]["verdict"])
+        task = self.blocker.execute.call_args.args[0]
+        self.assertIn(REVIEW_FINDING["description"], task.prompt)
+        self.assertIn("SAME published HEAD", task.prompt)
+        self.assertTrue((task.artifacts / "decision.json").is_file())
+        self.assertEqual(1, self.entry["step_attempt_counts"]["review"])
+        self.assertEqual(1, self.entry["step_attempt_counts"]["blocker"])
+        self.assertEqual(0, self.entry["fixups"])
+        self.assertEqual(0, self.check_calls)
+        self.assertEqual([], self.cancel_calls)
+        # Finalization and the fresh review each survive a restart.
+        self.reload_review_blocker()
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("REVIEW", self.entry["stage"])
+        self.assertNotIn("accepted_head", self.entry)
+        self.reload_review_blocker()
+        changed = {"verdict": "CHANGES_REQUIRED", "summary": "Repair F1", "plan_markdown": PLAN,
+                   "findings": [REVIEW_FINDING]}
+        self.reviewer.execute.side_effect = lambda task: self.respond(task, changed)
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("WAIT_CI", self.entry["stage"])
+        self.assertNotIn("active_blocker", self.entry)
+        self.assertIn(self.mitigation["resolution_prompt"], self.reviewer.execute.call_args.args[0].prompt)
+        self.assertIn(REVIEW_FINDING["description"], self.reviewer.execute.call_args.args[0].prompt)
+        self.assertEqual(0, self.check_calls)
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("REPLAN", self.entry["stage"])
+        self.assertEqual(1, self.entry["fixups"])
+        self.assertEqual(2, self.entry["step_attempt_counts"]["review"])
+        self.assertEqual(original_bytes, original_audit.read_bytes())
+        self.assertNotIn("accepted_head", self.entry)
+        self.coder.execute.assert_not_called()
+        self.planner.execute.assert_not_called()
+
+    def test_review_blocker_deferral_retains_operator_ci_resume(self):
+        self.enable_review_blocker(defer=True)
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("STOPPED", self.entry["stage"])
+        self.assertEqual("OPERATOR_REQUIRED", self.entry["last_step_result"]["verdict"])
+        self.assertTrue(hosted_ci.resume_candidate(self.entry))
+        self.assertEqual("ci", recovery_guidance.entry_hint(PID, self.entry).action)
+        self.assertEqual(0, self.check_calls)
+        self.assertEqual([], self.cancel_calls)
+        source_id = self.entry["active_blocker"]["source_attempt_id"]
+        source_audit = self.worker._attempt_path(PID, source_id)
+        source_bytes = source_audit.read_bytes()
+        handler_audit = self.worker._attempt_path(PID, self.entry["execution"]["id"])
+        handler_bytes = handler_audit.read_bytes()
+        self.assertFalse(self.entry.get("accepted_head"))
+        hosted_ci.admit_resume(self.worker, PID)
+        self.assertEqual("WAIT_CI", self.entry["stage"])
+        self.reload_review_blocker()
+        self.bucket = "pass"
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("REVIEW", self.entry["stage"])
+        self.assertNotIn("active_blocker", self.entry)
+        self.assertNotIn("accepted_head", self.entry)
+        self.assertEqual(source_bytes, source_audit.read_bytes())
+        self.assertEqual(handler_bytes, handler_audit.read_bytes())
+        self.assertEqual(1, self.entry["step_attempt_counts"]["review"])
+        self.assertEqual(1, self.entry["step_attempt_counts"]["blocker"])
+
+    def test_review_blocker_repeated_stop_same_head_defers(self):
+        self.enable_review_blocker()
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("STOPPED", self.entry["stage"])
+        self.assertEqual("STOP", self.entry["last_step_result"]["verdict"])
+        self.assertEqual(2, self.reviewer.execute.call_count)
+        self.assertEqual(1, self.blocker.execute.call_count)
+        self.assertTrue(hosted_ci.resume_candidate(self.entry))
+        self.assertEqual(0, self.check_calls)
+        self.assertEqual([], self.cancel_calls)
+        self.coder.execute.assert_not_called()
+
+    def test_review_blocker_refuses_tampered_stop_response(self):
+        self.enable_review_blocker()
+        source = self.finish_review_stop()
+        path = self.worker.artifact(PID) / "review-attempts" / source["id"] / "response.json"
+        path.write_text("tampered response")
+        self.assertFalse(blocker_handler.schedule(self.worker, PID, source["review_stop"]))
+        self.assertEqual("REVIEW", self.entry["stage"])
+        self.blocker.execute.assert_not_called()
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("STOPPED", self.entry["stage"])
+
+    def test_review_blocker_requires_unchanged_candidate_and_budget(self):
+        self.enable_review_blocker()
+        source = self.finish_review_stop()
+        with patch("codegrinder.blocker_handler.worktree_snapshot", return_value={**BASELINE, "dirty": True}):
+            self.assertFalse(blocker_handler.schedule(self.worker, PID, source["review_stop"]))
+        self.worker.attempt_limits["review"] = 1
+        self.assertFalse(blocker_handler.schedule(self.worker, PID, source["review_stop"]))
+        self.blocker.execute.assert_not_called()
+
+    def test_review_stop_recovery_does_not_repeat_completed_reviewer(self):
+        self.enable_review_blocker()
+        with patch.object(self.worker, "_finish_attempt", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.worker.advance(self.pr)
+        self.assertEqual("RUNNING", self.entry["execution"]["status"])
+        self.reload_review_blocker()
+        self.worker.recover_interrupted()
+        self.assertEqual("SUCCEEDED", self.entry["execution"]["status"])
+        self.assertEqual("STOP", self.entry["execution"]["step_result"]["verdict"])
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("BLOCKER", self.entry["stage"])
+        self.reviewer.execute.assert_called_once()
+
+    def test_review_blocker_refuses_tampered_deferred_decision(self):
+        self.enable_review_blocker(defer=True)
+        self.assertEqual(2, self.worker.process(follow=False))
+        path = self.blocker.execute.call_args.args[0].artifacts / "decision.json"
+        path.write_text("tampered decision")
+        before = self.worker.state_file.read_bytes()
+        with self.assertRaisesRegex(ValueError, "PROMPT_ARTIFACT_DIGEST_MISMATCH"):
+            hosted_ci.admit_resume(self.worker, PID)
+        self.assertEqual(before, self.worker.state_file.read_bytes())
+        self.assertEqual("STOPPED", self.entry["stage"])
 
     def exhaust_step(self, step, stage):
         # Seed individually journaled historical admissions; no model call is

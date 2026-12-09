@@ -19,6 +19,24 @@
         "summary": "Neither retaining acceptance nor rejection satisfies both contracts, and a new mode is not authorized. The operator must choose the governing requirement or approve an explicit contract change.",
         "resolution_prompt": ""
       }
+    },
+    {
+      "id": "blocker-review-mitigation",
+      "scenario": "A fictional review returned STOP because a critical denial-before-enqueue defect and missing negative test block acceptance. The handler inspects the same published HEAD, the complete STOP response, the binding authorization contract, and the allowed source/test paths. The existing authorization guard can be moved ahead of mutation and the missing regression can be added without a policy or architecture decision.",
+      "response": {
+        "status": "MITIGATION_PROPOSED",
+        "summary": "The review findings are critical but safely repairable within the existing contract and paths; no operator policy choice is needed.",
+        "resolution_prompt": "Independently re-review the exact same published HEAD. Verify each original STOP finding and the existing authorization guard's denial contract. If the defect remains, return CHANGES_REQUIRED (not STOP or PASS) with a complete corrective plan that moves the guard before enqueue, proves denied requests perform no writes, preserves permitted behavior and includes mandatory checks. The planner must independently validate that plan. Do not treat this handler recommendation as a review verdict, change the candidate, skip CI, or approve a merge."
+      }
+    },
+    {
+      "id": "blocker-review-defer",
+      "scenario": "A fictional review STOP identified conflicting mandatory requirements for the same principal and operation. Read-only examination of the published candidate and governing requirements confirms there is no applicable precedence or authorized interpretation. Each potential correction changes the binding security policy.",
+      "response": {
+        "status": "OPERATOR_REQUIRED",
+        "summary": "The binding policies still conflict; the operator must resolve which requirement governs the same operation before the reviewer can design a correction. No corrective action is authorized by this investigation.",
+        "resolution_prompt": ""
+      }
     }
   ]
 }

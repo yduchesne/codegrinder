@@ -474,18 +474,52 @@ Do not edit state.json or attempt journals.
 
 ## Automatic blocker handling
 
-Codegrinder investigates a valid blocked PLAN or REPLAN result before
-requiring human intervention, provided that the planning, coding, review
-and blocker budgets still permit continuation. The BLOCKER step is a
-read-only reasoning agent, not a coding agent. It can either propose a
-compatible mitigation or maintain the block and defer to the operator.
-The original planner must independently return READY before any coding.
+Codegrinder investigates a valid PLAN or REPLAN BLOCKED result or REVIEW
+STOP before requiring human intervention, provided that the relevant
+source, worktree, publication and remaining attempt budgets permit
+continuation. Both use the same BLOCKER step: a read-only reasoning
+agent, not a coding agent. A compatible mitigation returns to the
+original PLAN/REPLAN or to a fresh independent REVIEW of the same
+published HEAD. Otherwise the handler maintains the block and defers to
+the operator. The handler is not coding or merge authority; a planner
+must still independently return READY before coding.
+
+### Review verdicts and automatic recovery
+
+| Verdict | Meaning | Next action |
+| --- | --- | --- |
+| PASS | No unresolved findings on the frozen candidate | Check required hosted CI |
+| CHANGES_REQUIRED | One or more defects can be corrected within the approved contract and allowed paths, regardless of severity | Collect available CI findings, cancel obsolete runs when safe, independently REPLAN, then code |
+| STOP | An indispensable operator decision or unresolved prerequisite prevents a safe corrective plan | Run eligible BLOCKER investigation; otherwise stop for operator input |
+
+A critical security/correctness defect or missing mandatory regression
+test is not itself a reason for STOP. If the existing architecture and
+scope authorize a fix, the reviewer must return CHANGES_REQUIRED with
+the complete corrective plan. Pending hosted CI is not a reason for STOP.
+
+For REVIEW STOP, BLOCKER verifies the original response and published
+candidate, investigates whether all findings admit an in-scope remedy,
+and returns MITIGATION_PROPOSED or OPERATOR_REQUIRED. A mitigation
+requires a fresh independent REVIEW of that exact HEAD, with the original
+STOP and handler findings as evidence. If defects remain, the fresh
+reviewer must return CHANGES_REQUIRED and a complete corrective plan.
+The handler never rewrites the original STOP, allocates a correction
+cycle, changes the candidate, cancels CI, or authorizes merge.
+Only one automatic review-blocker investigation is allowed per published
+HEAD, subject to remaining blocker and review budgets. A repeated STOP
+or OPERATOR_REQUIRED needs operator attention; see
+[review/CI recovery](TROUBLESHOOTING.md#resume-a-stopped-review-or-hosted-ci-gate).
+A subsequent published correction is a new HEAD and may be investigated
+if necessary.
+
+### Blocker agent configuration
 
 If `[steps.blocker]` is absent, the handler inherits the effective
 `[steps.plan]` adapter, model, reasoning_effort, max_attempts and
-one-based override schedule. The handler has its own attempt count:
-its first invocation is blocker attempt 1, regardless of how many
-planner attempts have already been consumed.
+one-based override schedule. No separate review-stop agent configuration
+is necessary. The handler has its own per-PR attempt count shared by
+planning and review blockers: its first invocation is blocker attempt 1,
+regardless of how many planning or review attempts have been consumed.
 
 To configure it separately:
 
@@ -509,16 +543,18 @@ effective planner, but uses its own override list (empty unless
 specified). Codex is the supported read-only adapter. Model availability
 is checked when the handler is selected, not as a prerequisite for a
 workflow that never needs it. Limits are integers 1..100, as for other
-steps. Both handler and retried planner calls consume their ordinary
-independent budgets. The handler is not an extra planning allowance.
+steps. Handler and retried planner/reviewer calls consume their
+respective independent budgets. The handler is not an extra planning
+or review allowance.
 
-The handler uses the original, pinned blocked planning input and its
-exact blocker. It returns `MITIGATION_PROPOSED` with concrete
+The handler uses the original pinned source prompt and exact blocker,
+including the complete pinned STOP response for review sources. It returns `MITIGATION_PROPOSED` with concrete
 supplemental instructions or `OPERATOR_REQUIRED` with a useful
 explanation and empty resolution_prompt. Automated proposals are not
-operator authorization. Repeated identical normalized blockers in the
-same correction cycle without new operator input stop rather than loop.
-Other changed blockers remain subject to both budgets. A held roadmap
+operator authorization. Repeated identical normalized planning blockers in the same correction
+cycle without new operator input stop rather than loop. Review
+investigation is limited to once per published HEAD. Other changed
+blockers remain subject to the relevant budgets. A held roadmap
 item, execution failure, exhausted budget or unverified worktree/PR
 identity is not a reason to invoke this step.
 
