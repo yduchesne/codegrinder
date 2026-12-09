@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable, TypeGuard
 
-from . import publication
+from . import publication, config_history
 from .config_identity import historical_budget_valid
 from .prompt_artifacts import (
     fingerprint, read_pinned, read_snapshot, source_entry, utf8,
@@ -214,11 +214,7 @@ def _validate_admissions(orch: Any, pid: str, entry: dict, record: dict, *, bloc
             or not historical_budget_valid(orch.state, orch.attempt_limits, record.get("attempt_budget"),
                                            source_step, matched["number"])):
         raise ResumeError("RESUME_ADMISSIONS_INVALID")
-    if orch.routing_active and (
-        matched.get("selected_adapter") != record.get("selected_adapter")
-        or matched.get("from_attempt") != record.get("matched_from_attempt")
-        or not isinstance(record.get("selected_adapter"), dict)
-    ):
+    if not config_history.admission_identity_valid(orch.state, record, matched):
         raise ResumeError("RESUME_ROUTING_EVIDENCE_INVALID")
     if require_remaining:
         for step in ("plan", "code", "review"):

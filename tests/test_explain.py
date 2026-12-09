@@ -146,6 +146,17 @@ class TestExplain(unittest.TestCase):
         output = self.run_explain("--merge-mode", "auto", "-r", str(self.roadmap))
         self.assertIn(f"Recommended command: grind run --roadmap {self.roadmap} --merge-mode auto", output)
 
+    def test_changed_toml_is_informational_not_a_recovery_blocker(self):
+        self.saved({"PR-001": {"stage": "WAIT_MERGE"}})
+        before = (self.state / "state.json").read_bytes()
+        self.conf.write_text(self.conf.read_text().replace('reasoning_effort = "high"', 'reasoning_effort = "medium"'))
+        output = self.run_explain()
+        self.assertIn("Configuration fingerprint: CHANGED", output)
+        self.assertIn("Input consistency: MATCH", output)
+        self.assertIn("Recommended command: grind run", output)
+        self.assertNotIn("Recovery: INPUTS_CHANGED", output)
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+
     def test_explain_changed_inputs_and_unknown_state_do_not_recommend_execution(self):
         self.saved({"PR-001": {"stage": "WAIT_MERGE"}}, changes={"guide_sha256": "different"})
         output = self.run_explain()

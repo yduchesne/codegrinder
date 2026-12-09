@@ -109,6 +109,34 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(rec["id"], recovered["attempt_id"])
         self.coder.execute.assert_not_called()
 
+    def test_configuration_change_does_not_reinterpret_prior_coding_result(self):
+        rec = self.begin(launched=True)
+        self.worker._admit_agent_attempt(self.pid, "code")
+        path = self.worker.artifact(self.pid) / f"code-0-{rec['id']}.result.json"
+        path.write_text(json.dumps(asdict(self.coding_result(rec["id"]))))
+        self.coder.identity.return_value = {"adapter": "codex", "model": "new-model", "reasoning_effort": "low"}
+        again = self.resumed()
+        self.assertEqual("new-model", again.agents["code"]["model"])
+        self.assertEqual("test-model", again.entry(self.pid)["execution"]["agent_identity"]["model"])
+        self.reconcile(again)
+        self.assertEqual("VERIFY", again.entry(self.pid)["stage"])
+        self.assertEqual("RECOVERED", again.entry(self.pid)["execution"]["status"])
+        self.assertEqual(1, again.entry(self.pid)["step_attempt_counts"]["code"])
+        self.coder.execute.assert_not_called()
+
+    def test_legacy_coding_result_uses_preupgrade_identity_after_config_change(self):
+        rec = self.begin(launched=True)
+        self.worker.state.pop("configuration_revisions")
+        self.worker.save()
+        path = self.worker.artifact(self.pid) / f"code-0-{rec['id']}.result.json"
+        path.write_text(json.dumps(asdict(self.coding_result(rec["id"]))))
+        self.coder.identity.return_value = {"adapter": "codex", "model": "new-model", "reasoning_effort": "high"}
+        again = self.resumed()
+        self.assertEqual("test-model", again.state["configuration_revisions"][0]["agents"]["code"]["model"])
+        self.reconcile(again)
+        self.assertEqual("VERIFY", again.entry(self.pid)["stage"])
+        self.coder.execute.assert_not_called()
+
     def test_completed_result_wrong_attempt_is_rejected(self):
         rec = self.begin(launched=True)
         path = self.worker.artifact(self.pid) / f"code-0-{rec['id']}.result.json"

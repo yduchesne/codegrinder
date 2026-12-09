@@ -282,7 +282,7 @@ new `StepResult` execution dimension.
 
 `cli.py` calls `load_config()` in `config.py`. Without `--conf`, it reads `./grind.toml` in the **current working directory** if present; otherwise built-in agent/logging defaults apply. `--conf PATH` selects a different, **required** TOML file. The loader rejects malformed TOML, unknown keys, unsupported adapters, malformed identifiers, or invalid logging settings. It computes the file's SHA-256 hash when one exists.
 
-The roadmap path comes from `[plan.roadmap].path` or `-r/--roadmap`. A guide is optional in configuration: `-g/--guide` or `[plan.guide].path` selects one exclusive document; otherwise the orchestrator resolves the guide from the configured prompt roots. Both TOML and CLI **relative** paths are relative to the process's current working directory, *not* the configuration file's directory. The CLI constructs `WorkflowContext`, the configured step adapters, and the default orchestrator. The roadmap execution definition, guide, configuration hash, and adapter identities are pinned for resumption: conflicting inputs require reconciliation, not implicit acceptance. The exact roadmap/TOML bytes are hashed separately for audit/provenance; status, merge-policy and equivalent-format edits are allowed between invocations. Details and a complete TOML example are in [Configuration](CONFIGURATION.md).
+The roadmap path comes from `[plan.roadmap].path` or `-r/--roadmap`. A guide is optional in configuration: `-g/--guide` or `[plan.guide].path` selects one exclusive document; otherwise the orchestrator resolves the guide from the configured prompt roots. Both TOML and CLI **relative** paths are relative to the process's current working directory, *not* the configuration file's directory. The CLI constructs `WorkflowContext`, the configured step adapters, and the default orchestrator. The roadmap execution definition and effective guide content are pinned for resumption. TOML is validated afresh on each invocation; operational configuration is versioned for audit and is not a workflow-wide authorization gate. The exact roadmap/TOML bytes are hashed separately for provenance. Details and a complete TOML example are in [Configuration](CONFIGURATION.md).
 
 ## Roadmap parsing, identity and status reconciliation
 
@@ -356,7 +356,34 @@ an additive active-scope correction. An interrupted, already-admitted
 resume can reuse its pinned prompt. No amendment permits bypassing
 verification or review.
 
-The optional TOML `[workflow].merge_mode` and CLI `--merge-mode` select an operational policy without changing the roadmap object or its implementation hash. CLI > TOML > roadmap. TOML stores a new canonical definition digest covering every parsed non-policy setting; raw file digests and their history remain for provenance. A legacy raw-only TOML pin must match the original bytes (including an exactly matching prefix before a conventional appended workflow table, or previously absent TOML with only policy supplied). Other changes still stop. State records the effective mode/source and transitions in merge_policy_history; prior PR journals, attempt counters and review evidence are preserved.
+The optional TOML `[workflow].merge_mode` and CLI `--merge-mode` select an operational policy without changing the roadmap object or its implementation hash. CLI > TOML > roadmap. State records the effective mode/source and transitions in merge_policy_history; prior PR journals, attempt counters and review evidence are preserved.
+
+### Operational configuration revisions
+
+On every locked invocation the controller loads the current valid TOML,
+adopts its agent defaults, routing, attempt limits, logging, authentication
+and supplemental prompt settings, and records an immutable configuration
+revision in state.json when settings change. Raw and semantic hashes are
+audit metadata only. The revision includes the parsed validated TOML
+when available and resolved agent identities, routes and limits. Preexisting
+checkpoints seed a legacy revision from saved effective settings and hashes;
+missing historical TOML is not reconstructed or required.
+
+Each new agent admission includes the configuration revision index and
+actual identity in both the admission history and attempt journal. Routed
+attempts also retain the selected adapter and matching threshold. Recovery
+validates the historical admission against the recorded revision/identity
+and existing audit and prompt evidence, never the current routing switch
+or default agent. Earlier unversioned journals use the pre-upgrade saved
+settings and recorded route selection. A new attempt uses the latest
+configuration and its existing one-based counter. Already admitted work
+must satisfy the normal process, journal, worktree and publication checks;
+changes cannot authorize repeating ambiguous effects or skipping review.
+
+A changed budget is recorded with its previous and new effective limits.
+Legacy monotonic budget history remains valid; new operator updates can
+raise or lower valid limits, without rewriting admissions. The same
+roadmap/guide integrity and runner lock remain in effect.
 
 WAIT_MERGE observes live GitHub autoMergeRequest. Manual mode does not issue a merge request or automatically cancel an existing one, and warns the operator about an active request. Auto mode requires the existing review/head/base/CI checks before requesting a merge. Neither mode changes the confirmed-merge acceptance gate. See [Configuration](CONFIGURATION.md#merge-policy-automatic-first-manual-second) for the operator contract.
 
@@ -1049,4 +1076,4 @@ The external GitHub Actions run is asynchronous; Codegrinder does not need agent
 
 ### Budget-exhaustion continuation
 
-The configuration identity comparison proves a limit-only increase by reconstructing the bounded set of possible prior explicit/default/inherited `max_attempts` values and matching the exact saved execution-definition digest; it does not exclude arbitrary settings from that digest. The new effective limits are monotone, the previous routing/agent definition stays pinned, and an append-only `attempt_limit_history` preserves historical limit validation. `budget_recovery.py` checks the exhausted stop reason and counts, matching terminal attempt journal and verdict, admission history, exited worker or unlaunched operation, unchanged worktree, allowed paths, pinned plan/feedback and exact PR publication identity. A valid new pending correction handoff is allocated once after sufficient capacity exists. A legacy rejected review may reconstruct the handoff from its immutable pinned plan; a legacy CI failure may recover exact saved job observations. A legacy local VERIFY rejection can retry the deterministic checks on the unchanged snapshot. The state transition is audited separately from the old attempt; a recovered unlaunched step revalidates its admission after interruption. `grind run --pr ID` is ordinary explicit selection, not force selection or a budget reset. Unsupported or ambiguous stops do not receive automatic admission.
+The controller adopts valid current attempt limits without a TOML fingerprint gate. Limits may increase or decrease without resetting counters. An append-only `attempt_limit_history` preserves historical limit validation, and each admitted attempt retains its actual agent identity and configuration revision independently of subsequent routing changes. `budget_recovery.py` checks the exhausted stop reason and counts, matching terminal attempt journal and verdict, admission history, exited worker or unlaunched operation, unchanged worktree, allowed paths, pinned plan/feedback and exact PR publication identity. A valid new pending correction handoff is allocated once after sufficient capacity exists. A legacy rejected review may reconstruct the handoff from its immutable pinned plan; a legacy CI failure may recover exact saved job observations. A legacy local VERIFY rejection can retry the deterministic checks on the unchanged snapshot. The state transition is audited separately from the old attempt; a recovered unlaunched step revalidates its admission after interruption. `grind run --pr ID` is ordinary explicit selection, not force selection or a budget reset. Unsupported or ambiguous stops do not receive automatic admission.

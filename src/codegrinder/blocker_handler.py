@@ -16,6 +16,7 @@ from .operator_resume import (
     ResumeError, _attempt_id, _blocked_planning, validate_blocked_source, validate_resume,
 )
 from .config_identity import historical_budget_valid
+from . import config_history
 from .prompt_artifacts import (
     fingerprint, json_bytes, read_pinned, source_entry, utf8,
     valid_fingerprint, validate_prompt_input, write_once,
@@ -38,17 +39,12 @@ def migrate_inherited_configuration(orch: Any) -> None:
     if (not isinstance(old_agents, dict) or set(old_agents) != base_steps
             or not isinstance(old_limits, dict) or set(old_limits) != base_steps):
         return  # normal identity checks refuse incompatible/corrupt state
-    if (old_agents != {k: orch.agents[k] for k in base_steps}
-            or old_limits != {k: orch.attempt_limits[k] for k in base_steps}
-            or orch.agents["blocker"] != orch.agents["plan"]
-            or orch.attempt_limits["blocker"] != orch.attempt_limits["plan"]):
+    if old_routes is not None and (not isinstance(old_routes, dict) or set(old_routes) != base_steps):
         return
-    routes = orch.attempt_routes
-    if routes is not None and (routes.get("blocker") != routes.get("plan")
-                               or old_routes != {k: routes[k] for k in base_steps}):
-        return
-    if routes is None and old_routes is not None:
-        return
+    # Migrate the saved topology using the OLD planner settings. Current
+    # settings are adopted separately as a new configuration revision.
+    routes = ({**old_routes, "blocker": old_routes["plan"]}
+              if isinstance(old_routes, dict) else None)
     for entry in state["prs"].values():
         counts = entry.get("step_attempt_counts")
         record = entry.get("execution")
@@ -59,8 +55,8 @@ def migrate_inherited_configuration(orch: Any) -> None:
                 or any(not isinstance(x, dict) or x.get("step") == "blocker" for x in admissions)
                 or counts is not None and (not isinstance(counts, dict) or set(counts) != base_steps)):
             return
-    state["agents"] = dict(orch.agents)
-    state["attempt_limits"] = dict(orch.attempt_limits)
+    state["agents"] = {**old_agents, "blocker": old_agents["plan"]}
+    state["attempt_limits"] = {**old_limits, "blocker": old_limits["plan"]}
     state["attempt_routes"] = routes
     for entry in state["prs"].values():
         if isinstance(entry.get("step_attempt_counts"), dict):
@@ -176,9 +172,7 @@ def _validated_result(orch: Any, pid: str, context: dict, record: dict, *, live:
             or len(matched) != 1 or matched[0].get("stage") != "BLOCKER" or matched[0].get("step") != "blocker"
             or not historical_budget_valid(orch.state, orch.attempt_limits, record.get("attempt_budget"),
                                            "blocker", matched[0].get("number"))
-            or (orch.routing_active and (matched[0].get("selected_adapter") != record.get("selected_adapter")
-                or matched[0].get("from_attempt") != record.get("matched_from_attempt")
-                or not isinstance(record.get("selected_adapter"), dict)))):
+            or not config_history.admission_identity_valid(orch.state, record, matched[0])):
         raise ResumeError("BLOCKER_RESULT_INVALID")
     return value
 

@@ -590,17 +590,13 @@ def _input_consistency(snapshot: DiagnosticSnapshot) -> tuple[list[str], bool]:
     )
     lines: list[str] = []
     if config_status in {"DEFINITION_CHANGED", "INVALID", "LEGACY_CHANGED"}:
-        changed.append("configuration")
-        if config_status == "LEGACY_CHANGED":
-            lines.append("  Configuration fingerprint: legacy checkpoint needs original TOML before migration")
-        elif config_status == "INVALID":
-            lines.append("  Configuration fingerprint: INVALID")
+        lines.append("  Configuration fingerprint: CHANGED (current validated settings apply to future attempts)")
     elif config_status == "BUDGET_INCREASE":
-        lines.append("  Configuration fingerprint: compatible max_attempts increase (reconcile on run)")
+        lines.append("  Configuration fingerprint: compatible max_attempts increase (apply on run)")
     elif config_status == "COMPATIBLE_UPDATE":
-        lines.append("  Configuration fingerprint: definition MATCH; merge policy/format changed (reconcile on run)")
+        lines.append("  Configuration fingerprint: definition MATCH; merge policy/format changed (record on run)")
     elif config_status == "LEGACY_MATCH":
-        lines.append("  Configuration fingerprint: legacy exact match (migrate on run)")
+        lines.append("  Configuration fingerprint: legacy exact match (record current settings on run)")
     if status in {"LEGACY_CHANGED", "DEFINITION_CHANGED", "INVALID"}:
         changed.insert(0, "roadmap")
         if status == "LEGACY_CHANGED":
@@ -777,6 +773,9 @@ def _state_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]
             for key in ("roadmap_sha256", "roadmap_definition_sha256", "guide_sha256",
                         "configuration_sha256", "configuration_definition_sha256"):
                 lines.append(f"    {key}: {safe_text(state.get(key))}")
+            revisions = state.get("configuration_revisions")
+            if isinstance(revisions, list) and revisions:
+                lines.append(f"  Recorded configuration revisions: {len(revisions)} (latest index {len(revisions) - 1})")
             policy = state.get("merge_policy")
             if isinstance(policy, dict):
                 lines.append(f"  Last applied merge mode (saved): {safe_text(policy.get('mode'))} "

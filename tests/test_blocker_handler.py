@@ -227,6 +227,10 @@ class TestBlockerWorkflow(unittest.TestCase):
             self.new_worker()
         selected = recovery_guidance.infer_resume_pr(old)
         self.assertEqual(PID, selected)
+        # A simultaneous operational configuration update must not invalidate
+        # the old blocked planner or finalized blocker decision.
+        self.planner.identity.return_value = {"adapter": "test-planner-new", "model": "new-model"}
+        self.blocker.identity.return_value = {"adapter": "test-blocker-new", "model": "new-model"}
         amended = self.new_worker(roadmap_resume_pr=selected)
         self.worker = amended
         self.entry = amended.entry(PID)
@@ -266,6 +270,7 @@ class TestBlockerWorkflow(unittest.TestCase):
         self.worker.advance(self.pr())
         self.assertEqual("CODE", self.entry["stage"])
         self.assertEqual(2, self.entry["step_attempt_counts"]["plan"])
+        self.assertEqual("new-model", self.entry["execution"]["agent_identity"]["model"])
         task = self.planner.execute.call_args.args[0]
         self.assertIn("catalog/codec.py", task.prompt)
         self.assertIn("The operator explicitly resumed after amending the roadmap", task.prompt)

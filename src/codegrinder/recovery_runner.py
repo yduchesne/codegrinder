@@ -12,7 +12,7 @@ from dataclasses import asdict
 from typing import Any, NoReturn
 
 from .interfaces import CodingResult
-from . import publication, blocker_handler, hosted_ci, parallel_review
+from . import publication, blocker_handler, hosted_ci, parallel_review, config_history
 from .coding_reports import CodingReportError, verified_report
 from .step_results import StepResult
 from .prompt_artifacts import PromptArtifactError, read_snapshot, validate_prompt_input
@@ -131,16 +131,19 @@ class RecoveryCoordinator:
             result = CodingResult(**data)
         except (TypeError, ValueError):
             self.block(pid, "RECOVERY_RESULT_INVALID")
-        code_agent = (
-            record.get("selected_adapter")
-            if self.c.routing_active else self.c.agents.get("code")
-        ) or {}
+        try:
+            if not config_history.verify_live_admission(self.c, pid, record):
+                self.block(pid, "RECOVERY_ROUTING_EVIDENCE_MISMATCH")
+            code_agent = config_history.historical_agent(self.c.state, record, "code")
+            routed = config_history.routed_attempt(self.c.state, record)
+        except ValueError:
+            self.block(pid, "RECOVERY_ROUTING_EVIDENCE_MISMATCH")
         phase = "code" if record["stage"] == "CODE" else "fixup"
         if (result.attempt_id != record["id"] or result.pr_id != pid or
                 result.phase != phase or result.status != "COMPLETED" or
                 result.exit_code != 0 or result.event_count < 1 or
                 result.model != code_agent.get("model") or
-                (self.c.routing_active and
+                ((routed or code_agent.get("adapter") in ("pi", "codex")) and
                  result.adapter != code_agent.get("adapter"))):
             self.block(pid, "RECOVERY_RESULT_MISMATCH")
         try:
@@ -756,20 +759,8 @@ class RecoveryCoordinator:
                 record = validate_attempt(record, pid)
             except RecoveryError as exc:
                 self.block(pid, str(exc))
-            if self.c.routing_active and record.get("attempt_budget") is not None:
-                budget = record["attempt_budget"]
-                selected = record.get("selected_adapter")
-                admissions = ent.get("step_attempt_admissions", [])
-                matched = [
-                    x for x in admissions if isinstance(x, dict)
-                    and x.get("attempt_id") == record["id"]
-                ] if isinstance(admissions, list) else []
-                if (not isinstance(budget, dict) or len(matched) != 1
-                        or not isinstance(selected, dict)
-                        or matched[0].get("selected_adapter") != selected
-                        or matched[0].get("number") != budget.get("number")
-                        or matched[0].get("from_attempt") != record.get("matched_from_attempt")):
-                    self.block(pid, "RECOVERY_ROUTING_EVIDENCE_MISMATCH")
+            if not config_history.verify_live_admission(self.c, pid, record):
+                self.block(pid, "RECOVERY_ROUTING_EVIDENCE_MISMATCH")
             path = self.c._attempt_path(pid, record["id"])
             try:
                 if not path.is_file():
@@ -782,6 +773,9 @@ class RecoveryCoordinator:
                     self.block(pid, "RECOVERY_AUDIT_MISMATCH")
             except (OSError, ValueError, TypeError):
                 self.block(pid, "RECOVERY_AUDIT_UNREADABLE")
+            if any(record.get(key) != audited.get(key) for key in (
+                    "configuration_revision", "agent_identity", "selected_adapter", "matched_from_attempt")):
+                self.block(pid, "RECOVERY_ROUTING_EVIDENCE_MISMATCH")
             if record["stage"] in ("REVIEW", "WAIT_CI") and any(
                     record.get(key) != audited.get(key) for key in ("review_observation", "rejected_ci", "hosted_ci", "hosted_ci_findings", "structured_response", "pending_replan")):
                 self.block(pid, "RECOVERY_PARALLEL_EVIDENCE_MISMATCH")
