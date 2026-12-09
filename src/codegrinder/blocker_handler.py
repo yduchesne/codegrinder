@@ -146,8 +146,10 @@ def validate_review_source(orch: Any, pid: str, source: dict, *, blocker_suffix:
         raise ResumeError("REVIEW_BLOCKER_OTHER_PR_ACTIVE")
     entry = orch.entry(pid)
     aid, counter = source.get("id"), entry.get("attempt_counter")
+    if not isinstance(aid, str) or not _attempt_id(pid, aid):
+        raise ResumeError("REVIEW_BLOCKER_SOURCE_INVALID")
     if (entry.get("superseded_by") or not review_stopped(source)
-            or not _attempt_id(pid, aid) or type(counter) is not int or counter < 1
+            or type(counter) is not int or counter < 1
             or int(aid.rsplit("-", 1)[1]) > counter
             or (not blocker_suffix and aid != f"{pid}-{counter:08d}")
             or source.get("pr_id") != pid or source.get("stage_after") != "REVIEW"
