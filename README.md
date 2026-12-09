@@ -51,6 +51,8 @@ your first real PR. For failures, use
 - [Troubleshooting](docs/TROUBLESHOOTING.md) — authentication, models, verification failures, recovery and concurrency
 - [Terminology](docs/TERMINOLOGY.md) — authoritative definitions of Workflow, PR Cycle, Correction Cycle, Step, Step Attempt, stages, and outcomes
 - [Architecture](docs/ARCHITECTURE.md) — step outcomes, interfaces, lifecycle, durable state and recovery
+- [Sandbox architecture](docs/SANDBOX_ARCHITECTURE.md) — planned provider contracts, security boundaries and lifecycle
+- [Sandbox v0.2.0 roadmap](docs/roadmap/sandbox-v0.2.0/ROADMAP.md) — planned implementation and qualification
 - [Releasing](docs/RELEASING.md) — maintainer versioning, CI gates, Git-tag releases and rollback
 - [Security and SBOM](docs/SECURITY_AND_SBOM.md) — development checks and supply-chain controls
 

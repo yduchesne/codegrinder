@@ -10,6 +10,8 @@ do not invent workflow behavior, state transitions, or recovery guarantees.
   terms, including Workflow, PR Cycle, Correction Cycle, and Step Attempt.
 - [Architecture](docs/ARCHITECTURE.md): state machine, interfaces, execution
   outcomes, concurrency, and recovery behavior.
+- [Sandbox architecture](docs/SANDBOX_ARCHITECTURE.md): normative design
+  contract for sandbox development; not current functionality until implemented.
 - [Roadmaps](docs/ROADMAP.md): authoritative roadmap organization, PR ID grammar, required fields, status annotations and selection semantics.
 - [Configuration](docs/CONFIGURATION.md): supported CLI/configuration contract.
 - [Diagnostics](docs/DIAGNOSTICS.md): explain CLI categories, detail levels and read-only inspection limits.

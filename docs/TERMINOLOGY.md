@@ -251,3 +251,18 @@ REPLAN within the same PR Cycle and Correction Cycle (if applicable). A
 authorization; `OPERATOR_REQUIRED` is a successful functional deferral,
 not an execution failure. Each handler invocation consumes its independent
 Step Attempt budget and preserves its pinned decision and raw artifacts.
+
+## Sandbox terms (planned v0.2.0)
+
+These are design terms, not a claim of implemented functionality. The
+[Sandbox architecture](SANDBOX_ARCHITECTURE.md) defines the normative
+contracts and boundaries.
+
+| Term | Definition | Scope and boundary |
+| --- | --- | --- |
+| **Sandbox** | Managed isolated execution environment for authorized workload commands. | Normally one Step Attempt; not equivalent to a native process or a Git worktree. |
+| **SandboxProvider** | Technology-neutral interface for provisioning, execution, inspection, recovery, artifact collection and cleanup. | Runtime infrastructure, not workflow acceptance or Git publication. |
+| **SandboxProviderFactory** | Provider-owned configuration validator and constructor. | Provider-specific settings, not per-attempt security policy. |
+| **SandboxSpec** | Immutable description of a particular sandbox's identity and required common policy. | Independent of provider-specific provisioning settings. |
+| **Sandbox lifecycle** | Managed creation, startup, execution, stop, collection and destruction, including failure reconciliation. | Independent of workflow stage and subprocess lifetime. |
+| **Native execution** | Direct host execution through the common execution interface. | Not a SandboxProvider and not a sandbox security boundary. |
