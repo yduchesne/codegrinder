@@ -210,4 +210,6 @@ not establish that a saved decision is safe to use.
 
 ### Inspect an exhausted budget
 
+Configuration fingerprint changes are informational: valid TOML changes are applied to future attempts, not treated as inconsistent execution inputs. The detailed state view reports the number of recorded configuration revisions and the latest index. The roadmap and effective guide still require their separate integrity checks.
+
 The Recovery section in plain `grind explain` identifies eligible `MAX_ATTEMPTS_REACHED` stops. It names every required exhausted step and the minimum new `max_attempts` setting, with a complete `grind run --pr ID` command preserving the supplied flags. After a compatible TOML increase the overview reports `ATTEMPT_BUDGET_RESUME_READY`; this is an offline indication, not a substitute for the locked live checks. The detailed state view also reports the saved counts and configured limits. No diagnostic command updates the budget or changes state.
