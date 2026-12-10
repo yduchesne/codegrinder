@@ -625,3 +625,29 @@ Recovery: ATTEMPT_BUDGET_EXHAUSTED
 Edit the existing `[steps.plan]` table to set `max_attempts = 9` or another supported larger integer. If the hint also identifies code or review, increase those limits as well: the next correction round needs a slot in each. Do not add duplicate TOML tables, edit state files, or use `--force`. Valid model and routing changes may be made at the same time. An inherited blocker limit may rise with the planner's limit. `grind explain` shows whether the new configuration is compatible and the budget continuation is ready. Execute the printed `grind run --pr ...` command from the original checkout; explicit options are retained.
 
 A compatible increase preserves the old limit snapshot, admissions, attempt IDs, correction counter, branch, worktree and PR. The controller verifies the saved stop, immutable journal, worktree fingerprint, scope and publication identity before restoring the denied step or allocating the pending corrective plan. New blocked correction cycles preserve both review and CI evidence before checking budgets. Older negative reviews with an intact pinned review plan and older CI failures with intact failed-job evidence can be recovered without repeating the reviewer. A legacy local-check failure may need to repeat the deterministic checks on the unchanged worktree. Missing or ambiguous historical evidence, a live/unknown worker or an exhausted maximum of 100 still require reconciliation. This is not a way to waive a semantic `PLANNING_BLOCKED` or `REVIEW_STOP` decision.
+
+### Duplicate required CI check names
+
+A push and a pull request can trigger separate jobs with the same required
+check name for the same published commit. Codegrinder retains all observations
+instead of choosing the last one. For duplicate names it verifies the linked
+GitHub Actions runs and current-attempt jobs against the repository, branch,
+HEAD and applicable PR association. Every observation must pass; pending
+checks defer qualification, and a completed failing, cancelled or skipped
+check cannot qualify a merge. Unverified or stale identity stops safely.
+
+A previously saved `CI_CHECK_NAME_AMBIGUOUS` WAIT_CI failure can be continued
+with the upgraded CLI after checking that the original publication remains
+valid:
+
+```bash
+grind resume --pr PR_ID --ci
+```
+
+Retain the original `--guide`, `--conf`, roadmap and merge-policy overrides
+where applicable. This also applies to `CI_CHECK_IDENTITY_UNVERIFIED` after
+resolving the identity problem. The locked resume validates the failed poll
+journal, unchanged worktree, publication and pinned planning/coding evidence.
+The previously pinned review verdict is preserved, not replaced by an assumed
+PASS. Do not edit state or force a new PR Cycle. After the selected PR merges,
+ordinary `grind run` can continue the roadmap.

@@ -1922,22 +1922,36 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         if info.get("state") != "OPEN":
             raise StopWorkflow("PR_NOT_OPEN_OR_MERGED")
         checks = run(["gh", "pr", "checks", str(ent["pr_number"]),
-                      "--json", "name,bucket,state"], wt, check=False)
-        if checks.returncode and not checks.stdout.strip():
+                      "--json", "name,bucket,link"], wt, check=False)
+        if checks.returncode not in (0, 1, 8) or not checks.stdout.strip():
             raise StopWorkflow("CI_STATUS_UNAVAILABLE: " + checks.stderr[-500:])
+        required = self.config["required_checks"]
+        if not required:
+            raise StopWorkflow("NO_REQUIRED_CI_CONFIGURED: specify required_checks before merging")
         try:
             reported = json.loads(checks.stdout)
         except ValueError:
-            raise StopWorkflow("CI_STATUS_INVALID")
-        required = self.config["required_checks"]
-        names = {c["name"]: c.get("bucket") for c in reported}
-        if not required:
-            raise StopWorkflow("NO_REQUIRED_CI_CONFIGURED: specify required_checks before merging")
-        if any(names.get(name) in ("fail", "cancel") for name in required):
-            # GitHub reported a negative/cancelled check outcome. It does not
-            # prove the check runner itself failed or that source is defective.
-            raise OutcomeBlocked("REQUIRED_CI_FAILED: " + repr(names))
-        checks_passed = all(names.get(name) == "pass" for name in required)
+            raise StopWorkflow("CI_STATUS_INVALID") from None
+        try:
+            rows = hosted_ci._required_rows(reported, required)
+            if hosted_ci.duplicate_rows(rows):
+                repo = publication.origin_repository(wt, git)
+                head = ent["accepted_head"]
+                if not publication.sha_valid(head) or ent.get("published_head") != head:
+                    raise ValueError("CI_CHECK_IDENTITY_UNVERIFIED")
+                hosted_ci.verify_duplicate_rows(self, pid, wt, repo, head, rows)
+                # Reprove the exact publication after reading remote check metadata.
+                publication.confirm(wt, sha=head, branch=self._branch(pid), base=self.config["base_branch"],
+                                    number=ent["pr_number"], url=ent.get("pr_url"), prior_head=None,
+                                    git_fn=git, run_fn=run)
+        except ValueError as exc:
+            raise StopWorkflow(str(exc)) from None
+        qualification = hosted_ci.qualification_status(rows)
+        if qualification == "nonqualifying":
+            # Never overwrite another required check with the same name.
+            # A nonqualifying observation is not proof of a source defect.
+            raise OutcomeBlocked("REQUIRED_CI_FAILED: " + repr([(r["name"], r["bucket"]) for r in rows]))
+        checks_passed = qualification == "pass"
         # A policy override never cancels an external merge request. Observe
         # live GitHub state, including requests made outside Codegrinder or
         # before an interrupted merge-command response.
@@ -1964,7 +1978,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         if checks_passed:
             print(f"[{pid}] CI passed. Waiting for GitHub merge (mode={mode}).")
         else:
-            print(f"[{pid}] Waiting for required CI: " + repr({k: names.get(k) for k in required}))
+            print(f"[{pid}] Waiting for required CI: " + repr([(r["name"], r["bucket"]) for r in rows]))
         return False
 
     def _advance_stage(self, pr: dict, wt: Path, branch: str, stage: str):

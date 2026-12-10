@@ -1098,6 +1098,159 @@ class TestHostedCI(unittest.TestCase):
         self.assertEqual("CI_PENDING", self.entry["last_step_result"]["verdict"])
         self.reviewer.execute.assert_not_called()
 
+    def duplicate_checks(self, first="pass", second="pass"):
+        """Model push and pull_request jobs for exactly the same publication."""
+        statuses = {
+            "pass": ("completed", "success"), "fail": ("completed", "failure"),
+            "pending": ("in_progress", None), "cancel": ("completed", "cancelled"),
+            "skipping": ("completed", "skipped"),
+        }
+        rows = []
+        for run_id, job_id, event, bucket in ((42, 10, "pull_request", first), (43, 20, "push", second)):
+            status, conclusion = statuses[bucket]
+            link = f"https://{REPO}/actions/runs/{run_id}/job/{job_id}"
+            scope = self.scoped_run(run_id, status=status)
+            scope.update(event=event, run_attempt=1, workflow_id=51, conclusion=conclusion)
+            self.api_details[run_id] = scope
+            self.jobs_by_attempt[(run_id, 1)] = [{
+                "id": job_id, "run_id": run_id, "run_attempt": 1, "head_sha": HEAD,
+                "name": self.required, "status": status, "conclusion": conclusion, "html_url": link,
+            }]
+            rows.append({"name": self.required, "bucket": bucket, "link": link})
+        return rows
+
+    def duplicate_command(self, rows, cmd, cwd, **kwargs):
+        if cmd[:3] == ["gh", "pr", "checks"]:
+            return completed(cmd, list(reversed(rows)))
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return completed(cmd, {"state": "OPEN", "headRefOid": HEAD, "baseRefName": "main",
+                                   "autoMergeRequest": None})
+        return self.run_command(cmd, cwd, **kwargs)
+
+    def test_duplicate_jobs_all_pass_qualify_and_merge_gate_rechecks_all(self):
+        self.start_review()
+        original_review = self.entry["review_observation"]["attempt_id"]
+        rows = self.duplicate_checks()
+        with patch.object(engine, "run", side_effect=lambda *a, **kw: self.duplicate_command(rows, *a, **kw)):
+            self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("WAIT_MERGE", self.entry["stage"])
+        self.assertEqual(rows, self.entry["hosted_ci"]["checks"])
+        self.assertEqual(HEAD, self.entry["accepted_head"])
+        self.assertEqual(original_review, self.entry["review_observation"]["attempt_id"])
+        parallel_review.require_merge_qualification(self.worker, PID)
+        self.worker.merge_policy = engine.resolve_merge_policy("auto")
+        for other in ("fail", "cancel", "skipping", "pending"):
+            for pair in (("pass", other), (other, "pass")):
+                with self.subTest(pair=pair):
+                    rows = self.duplicate_checks(*pair)
+                    with patch.object(engine, "run", side_effect=lambda *a, **kw: self.duplicate_command(rows, *a, **kw)) as run:
+                        if other == "pending":
+                            self.assertFalse(self.worker.wait_merge(self.pr, self.wt))
+                        else:
+                            with self.assertRaisesRegex(engine.OutcomeBlocked, "REQUIRED_CI_FAILED"):
+                                self.worker.wait_merge(self.pr, self.wt)
+                        self.assertFalse(any(call.args[0][:3] == ["gh", "pr", "merge"] for call in run.call_args_list))
+        self.assertEqual(1, self.reviewer.execute.call_count)
+        self.planner.execute.assert_not_called()
+        self.coder.execute.assert_not_called()
+
+    def test_duplicate_pending_and_nonqualifying_cannot_pass_wait_ci(self):
+        self.start_review()
+        rows = self.duplicate_checks("pass", "pending")
+        with patch.object(engine, "run", side_effect=lambda *a, **kw: self.duplicate_command(rows, *a, **kw)):
+            self.assertFalse(self.worker.advance(self.pr))
+        self.assertEqual("CI_PENDING", self.entry["last_step_result"]["verdict"])
+        self.assertNotIn("accepted_head", self.entry)
+        rows = self.duplicate_checks("pass", "cancel")
+        with patch.object(engine, "run", side_effect=lambda *a, **kw: self.duplicate_command(rows, *a, **kw)):
+            self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("CI_OPERATOR_REQUIRED", self.entry["last_step_result"]["verdict"])
+        self.assertNotIn("accepted_head", self.entry)
+        self.assertEqual([], self.rerun_calls, "a push run is never a PR-owned rerun target")
+        self.assertEqual([], self.cancel_calls)
+        self.assertEqual(1, self.reviewer.execute.call_count)
+
+    def test_duplicate_failure_preserves_actionable_diagnostics(self):
+        self.start_review()
+        rows = self.duplicate_checks("fail", "pass")
+        with patch.object(engine, "run", side_effect=lambda *a, **kw: self.duplicate_command(rows, *a, **kw)):
+            self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("REPLAN", self.entry["stage"])
+        self.assertEqual("CI_FAILED", self.entry["last_step_result"]["verdict"])
+        self.assertNotIn("accepted_head", self.entry)
+        feedback = self.worker._load_feedback(PID, 1, role="current_feedback")
+        self.assertTrue(any(f["classification"] == "NEGATIVE" for f in feedback["findings"]))
+        self.assertEqual(1, self.reviewer.execute.call_count)
+
+    def test_duplicate_identity_refuses_unverified_metadata(self):
+        for label in ("head", "repo", "branch", "name", "job_head", "attempt", "status", "missing_job",
+                      "workflow", "link", "truncated", "unavailable", "event", "pr"):
+            with self.subTest(label=label):
+                rows = self.duplicate_checks()
+                info, jobs = self.api_details[43], self.jobs_by_attempt[(43, 1)]
+                if label == "head":
+                    info["head_sha"] = "b" * 40
+                elif label == "repo":
+                    info["head_repository"] = {"id": 2, "full_name": "other/project"}
+                elif label == "branch":
+                    info["head_branch"] = "other"
+                elif label == "name":
+                    jobs[0]["name"] = "other"
+                elif label == "job_head":
+                    jobs[0]["head_sha"] = "b" * 40
+                elif label == "attempt":
+                    info["run_attempt"] = 2
+                elif label == "status":
+                    jobs[0]["conclusion"] = "failure"
+                elif label == "missing_job":
+                    jobs.clear()
+                elif label == "workflow":
+                    info["workflow_id"] = None
+                elif label == "link":
+                    rows[1]["link"] = rows[1]["link"].replace(REPO, "github.com/other/project")
+                elif label == "truncated":
+                    jobs.extend([{**jobs[0], "id": n} for n in range(100, 201)])
+                elif label == "unavailable":
+                    self.api_details.pop(43)
+                elif label == "event":
+                    info["event"] = "workflow_dispatch"
+                else:
+                    info["pull_requests"][0]["number"] = 999
+                with self.assertRaisesRegex(ValueError, "CI_CHECK_IDENTITY_UNVERIFIED"):
+                    hosted_ci.verify_duplicate_rows(self.worker, PID, self.wt, REPO, HEAD, rows)
+
+    def test_legacy_ambiguous_stop_resume_preserves_passing_review_and_attempt(self):
+        self.start_review()
+        review = self.entry["review_observation"]["attempt_id"]
+        # Reproduce the precise legacy ValueError via the old polling path.
+        with patch.object(hosted_ci, "_query", side_effect=ValueError("CI_CHECK_NAME_AMBIGUOUS")):
+            self.assertEqual(2, self.worker.process(follow=False))
+        record = self.entry["execution"]
+        self.assertEqual("ValueError: CI_CHECK_NAME_AMBIGUOUS", self.entry["stopped_reason"])
+        self.assertEqual("CI_CHECK_NAME_AMBIGUOUS", record["reason_code"])
+        self.assertEqual("PROTOCOL", record["step_result"]["failure_category"])
+        path = self.worker._attempt_path(PID, record["id"])
+        before = path.read_bytes()
+        budgets = dict(self.entry["step_attempt_counts"])
+        hint = recovery_guidance.entry_hint(PID, self.entry)
+        self.assertEqual("CI_CHECK_NAME_AMBIGUOUS", hint.code)
+        self.assertEqual("grind resume --pr PR-001 --ci", hint.command())
+        hosted_ci.admit_resume(self.worker, PID)
+        again = self.new_worker()
+        self.assertEqual("run", recovery_guidance.entry_hint(PID, again.entry(PID)).action)
+        again.recover_interrupted()
+        rows = self.duplicate_checks()
+        with patch.object(engine, "run", side_effect=lambda *a, **kw: self.duplicate_command(rows, *a, **kw)):
+            self.assertTrue(again.advance(again.config["prs"][0]))
+        self.assertEqual("WAIT_MERGE", again.entry(PID)["stage"])
+        self.assertEqual(HEAD, again.entry(PID)["accepted_head"])
+        self.assertEqual(review, again.entry(PID)["review_observation"]["attempt_id"])
+        self.assertEqual(budgets, again.entry(PID)["step_attempt_counts"])
+        self.assertEqual(before, path.read_bytes())
+        self.assertEqual(1, self.reviewer.execute.call_count)
+        self.planner.execute.assert_not_called()
+        self.coder.execute.assert_not_called()
+
     def test_check_rows_missing_duplicate_unknown_and_empty(self):
         self.assertEqual([{"name": "rust", "bucket": "pending", "link": ""}],
                          hosted_ci._required_rows([], ["rust"]))

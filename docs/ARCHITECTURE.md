@@ -1133,3 +1133,23 @@ whole authorized PR and common root causes before selecting a consolidated or
 localized repair. It may not reset attempts, bypass evidence checks or modify
 roadmap scope. Recovery continues to use the existing pinned artifacts and
 attempt counters; the threshold is evaluated for the next planning invocation.
+
+### Repeated required check names
+
+WAIT_CI and WAIT_MERGE share a conservative required-check normalization
+and qualification policy. Every distinct same-name observation is retained
+in deterministic link order, not overwritten by another observation. Missing
+required checks remain pending. Duplicate-name qualification requires distinct
+linked GitHub Actions jobs, verified repository and head repository, exact
+published HEAD/branch, applicable PR association, and current workflow attempt
+and job identity/status. Push jobs can contribute read-only evidence on the
+same branch/HEAD; this does not grant authority to cancel or rerun them.
+Missing, malformed, stale, unsupported or ambiguous identities are refused.
+Pending observations defer qualification; after all complete, all must pass.
+The independent review gate and expected-head merge guard remain mandatory.
+
+The legacy `ValueError: CI_CHECK_NAME_AMBIGUOUS` stopped WAIT_CI attempt and
+new `CI_CHECK_IDENTITY_UNVERIFIED` failure can enter existing explicit CI resume
+only through the audited failed-poll recovery path. Prior attempt records and
+review verdicts are preserved, and continuation is revalidated after interruption.
+Codegrinder's own quality workflow triggers on pull requests and pushes to main.

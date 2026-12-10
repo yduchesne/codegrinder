@@ -70,6 +70,11 @@ class TestRecoveryHint(unittest.TestCase):
             {"from": "STOPPED", "to": "WAIT_CI", "reason": "OPERATOR_RESUME_CI: " + PID + "-00000001"},
         ]
         self.assert_action(wait_failure, "run", "RECOVERY_ADMITTED")
+        for code in ("CI_CHECK_NAME_AMBIGUOUS", "CI_CHECK_IDENTITY_UNVERIFIED"):
+            legacy = failed("WAIT_CI", code)
+            legacy["stopped_reason"] = "ValueError: " + code
+            hint = self.assert_action(legacy, "ci", code)
+            self.assertEqual("grind resume --pr PR-001 --ci", hint.command())
 
     def test_infer_resume_pr_selects_unique_candidate_without_authorizing_it(self):
         plan = stopped("PLAN", "BLOCKED", "PLANNING_BLOCKED: missing scope", step="plan")

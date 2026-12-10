@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 import re
 import shlex
 
-from .hosted_ci import resume_candidate as ci_resume_candidate
+from .hosted_ci import failed_poll_code, resume_candidate as ci_resume_candidate
 from . import budget_recovery, protocol_retry
 from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
@@ -90,6 +90,9 @@ def roadmap_amendment_hint(hint: RecoveryHint) -> RecoveryHint:
 
 def _stop_code(entry: dict) -> str:
     reason = entry.get("stopped_reason")
+    code = failed_poll_code(reason)
+    if code is not None:
+        return code
     if isinstance(reason, str):
         match = re.match(r"^([A-Z][A-Z0-9_]{2,79})(?=:|$)",
                          reason.removeprefix("StopWorkflow: ").removeprefix("StepExecutionError: "))
@@ -113,15 +116,15 @@ def _valid_result(raw: object) -> bool:
 def _admitted_ci(entry: dict, record: dict) -> bool:
     history = entry.get("history")
     if (entry.get("stage") != "WAIT_CI" or record.get("stage") != "WAIT_CI"
-            or record.get("status") != "FAILED" or record.get("reason_code") != "CI_STATUS_UNAVAILABLE"
+            or record.get("status") != "FAILED"
             or not isinstance(record.get("id"), str)
             or not isinstance(history, list) or len(history) < 2
             or not all(isinstance(event, dict) for event in history[-2:])):
         return False
     stop, admission = history[-2:]
+    code = failed_poll_code(stop.get("reason"))
     return (stop.get("from") == "WAIT_CI" and stop.get("to") == "STOPPED"
-            and isinstance(stop.get("reason"), str)
-            and stop["reason"].startswith("StepExecutionError: CI_STATUS_UNAVAILABLE:")
+            and code is not None and record.get("reason_code") == code
             and admission.get("from") == "STOPPED" and admission.get("to") == "WAIT_CI"
             and admission.get("reason") == "OPERATOR_RESUME_CI: " + record["id"])
 
