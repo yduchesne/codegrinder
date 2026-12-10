@@ -3583,7 +3583,7 @@ def test_scratch_intent_crash_boundaries_recover_from_pinned_records(env, bounda
 
 
 @pytest.mark.parametrize("failed_index", [0, 1])
-def test_scratch_creation_oserror_uses_safe_preparation_cleanup(env, failed_index):
+def test_scratch_creation_oserror_quarantines_absent_selected_scratch(env, failed_index):
     with engine.single_runner(env.state):
         manager = manager_for(env)
         original = manager.store.private_directory
@@ -3605,17 +3605,17 @@ def test_scratch_creation_oserror_uses_safe_preparation_cleanup(env, failed_inde
             })
         operation = read_operation(env, "D04-F-001-CODE")
         records = read_instances(env, "D04-F-001-CODE")
-        assert caught.value.evidence["cleanup_phase"] == FixturePhase.CLEANED.value
-        assert operation["phase"] == FixturePhase.CLEANED.value
-        assert all(record["phase"] == FixturePhase.CLEANED.value for record in records)
-        assert all(not (manager.store.private / record["instance_id"]).exists() for record in records)
+        assert caught.value.evidence["cleanup_phase"] == FixturePhase.UNCERTAIN.value
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+        assert all(record["phase"] == FixturePhase.UNCERTAIN.value for record in records)
+        assert sum((manager.store.private / record["instance_id"]).is_dir() for record in records) == failed_index
         assert env.compose.calls("provision") == []
         assert env.external.calls("provision") == []
         assert env.compose.calls("destroy") == []
         assert env.external.calls("destroy") == []
-        assert len(env.compose.calls("inspect")) == 1
+        assert env.compose.calls("inspect") == []
     with engine.single_runner(env.state):
-        assert recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0].cleaned
+        assert recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0].code == "FIXTURE_RECORD_INVALID"
 
 
 def test_scratch_creation_failure_retains_uncertain_owned_resource(env):
@@ -3638,7 +3638,7 @@ def test_scratch_creation_failure_retains_uncertain_owned_resource(env):
         result = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0]
         assert result.phase == FixturePhase.UNCERTAIN.value
         assert _state_bytes(env.state) == before
-        assert len(env.compose.calls("inspect")) == 1
+        assert env.compose.calls("inspect") == []
 
 
 def test_late_scratch_collision_retains_occupant_and_uncertain_records(env):
@@ -3706,7 +3706,10 @@ def test_owned_scratch_markers_precede_first_provider_callback(env, monkeypatch)
                 "st_dev": path.stat().st_dev, "st_ino": path.stat().st_ino,
             }
             assert str(path / fixture_lifecycle._SCRATCH_MARKER_PENDING) in syncs
-        assert syncs.index(str(store.private / records[0]["instance_id"] / fixture_lifecycle._SCRATCH_MARKER_PENDING)) < syncs.index(str(store.private))
+            marker_sync = syncs.index(str(path / fixture_lifecycle._SCRATCH_MARKER_PENDING))
+            child_sync = syncs.index(str(path), marker_sync + 1)
+            parent_sync = syncs.index(str(store.private), child_sync + 1)
+            assert marker_sync < child_sync < parent_sync
 
     env.external.on_provision = check
     with engine.single_runner(env.state):
@@ -3937,7 +3940,8 @@ def test_callback_replaces_scratch_before_next_boundary(env, boundary):
             if boundary == "admit":
                 replace()
 
-        with pytest.raises(FixtureLifecycleError, match="FIXTURE_SESSION_STALE"):
+        expected = FixtureLifecycleError if boundary == "qualify" else FixtureExecutionError
+        with pytest.raises(expected, match="FIXTURE_SESSION_STALE"):
             session.run_workload(
                 qualify=qualify, admit=admit, launch=lambda: callbacks.append("launch"),
                 quiesce=lambda *_: callbacks.append("quiesce"),
@@ -4015,3 +4019,249 @@ def test_unproven_scratch_preserves_proven_cleanup_outcome(env, phase):
         assert store.read_instance(record["instance_id"])["cleanup"] == record["cleanup"]
         assert (path / "foreign").read_bytes() == b"keep"
         assert len(env.ledger) == before_calls
+
+
+@pytest.mark.parametrize("callback", ["validate", "provision", "await_ready"])
+@pytest.mark.parametrize("outcome", ["return", "error", "interrupt"])
+def test_provider_callback_quarantines_other_selected_scratch(env, monkeypatch, callback, outcome):
+    manager = manager_for(env)
+    original = getattr(env.external, callback)
+    original_write_instance = manager.store.write_instance
+    occupant = []
+
+    def operation_first(record):
+        if record["phase"] == FixturePhase.UNCERTAIN.value:
+            assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.UNCERTAIN.value
+        return original_write_instance(record)
+
+    def changed(*args):
+        result = original(*args)
+        if not occupant:
+            records = read_instances(env, "D04-F-001-CODE")
+            path = manager.store.private / records[1]["instance_id"]
+            shutil.rmtree(path)
+            path.mkdir(mode=0o700)
+            (path / "foreign").write_bytes(b"keep")
+            occupant.append((path, path.stat().st_ino))
+            if outcome == "error":
+                raise RuntimeError("provider failure")
+            if outcome == "interrupt":
+                raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(env.external, callback, changed)
+    monkeypatch.setattr(manager.store, "write_instance", operation_first)
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError) as caught:
+            prepare(manager, env, specs={
+                "alpha": external_spec("alpha", "ALPHA_URL"),
+                "beta": external_spec("beta", "BETA_URL"),
+            })
+        assert caught.value.code == "FIXTURE_RECORD_INVALID"
+        assert caught.value.cleanup_phase == FixturePhase.UNCERTAIN.value
+        assert caught.value.evidence["retained_instance_ids"] == read_operation(env, "D04-F-001-CODE")["instance_ids"]
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.UNCERTAIN.value
+        assert all(record["phase"] == FixturePhase.UNCERTAIN.value for record in read_instances(env, "D04-F-001-CODE"))
+        calls = [entry[1] for entry in env.ledger]
+        assert calls[-1] == callback
+        assert all(name not in ("inspect", "destroy") for name in calls)
+        path, inode = occupant[0]
+        before = _state_bytes(env.state)
+    monkeypatch.undo()
+    for mode in ("explicit", "scan"):
+        with engine.single_runner(env.state):
+            result = recovery_for(env).reconcile(**(
+                {"operation_id": "D04-F-001-CODE"} if mode == "explicit" else {}
+            ))[0]
+            assert result.code == "FIXTURE_RECORD_INVALID"
+            assert _state_bytes(env.state) == before
+            assert path.stat().st_ino == inode
+            assert (path / "foreign").read_bytes() == b"keep"
+            assert env.ledger[-1][1] == callback
+
+
+@pytest.mark.parametrize("boundary", ["before_operation", "between_instances"])
+@pytest.mark.parametrize("mode", ["explicit", "scan"])
+def test_callback_staleness_crash_before_uncertainty_recovery(env, boundary, mode):
+    manager = manager_for(env)
+    original_write_operation = manager.store.write_operation
+    original_write_instance = manager.store.write_instance
+    occupant = []
+
+    def mutate(_instance_id):
+        record = read_instances(env, "D04-F-001-CODE")[1]
+        path = manager.store.private / record["instance_id"]
+        shutil.rmtree(path)
+        path.mkdir(mode=0o700)
+        (path / "foreign").write_bytes(b"keep")
+        occupant.append((path, path.stat().st_ino))
+
+    def crash_operation(record):
+        if record["phase"] == FixturePhase.UNCERTAIN.value and boundary == "before_operation":
+            raise SimulatedCrash()
+        original_write_operation(record)
+
+    def crash_instance(record):
+        original_write_instance(record)
+        if record["phase"] == FixturePhase.UNCERTAIN.value and boundary == "between_instances":
+            raise SimulatedCrash()
+
+    env.external.on_provision = mutate
+    manager.store.write_operation = crash_operation
+    manager.store.write_instance = crash_instance
+    with engine.single_runner(env.state):
+        with pytest.raises(SimulatedCrash):
+            prepare(manager, env, specs={
+                "alpha": external_spec("alpha", "ALPHA_URL"),
+                "beta": external_spec("beta", "BETA_URL"),
+            })
+        path, inode = occupant[0]
+        assert [entry[1] for entry in env.ledger] == ["validate", "provision"]
+    with engine.single_runner(env.state):
+        result = recovery_for(env).reconcile(**(
+            {"operation_id": "D04-F-001-CODE"} if mode == "explicit" else {}
+        ))[0]
+        assert result.code == "FIXTURE_RECORD_INVALID"
+        assert result.phase == FixturePhase.UNCERTAIN.value
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.UNCERTAIN.value
+        assert path.stat().st_ino == inode
+        assert (path / "foreign").read_bytes() == b"keep"
+        assert [entry[1] for entry in env.ledger] == ["validate", "provision"]
+
+
+def test_pre_callback_guard_checks_other_selected_scratch(env):
+    manager = manager_for(env)
+    original = manager._provision
+    calls = 0
+    occupant = None
+
+    def mutate_before_second(operation, records, record):
+        nonlocal calls, occupant
+        calls += 1
+        if calls == 2:
+            occupant = manager.store.private / records[0]["instance_id"]
+            shutil.rmtree(occupant)
+            occupant.mkdir(mode=0o700)
+            (occupant / "foreign").write_bytes(b"keep")
+        return original(operation, records, record)
+
+    manager._provision = mutate_before_second
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError, match="FIXTURE_RECORD_INVALID"):
+            prepare(manager, env, specs={
+                "alpha": external_spec("alpha", "ALPHA_URL"),
+                "beta": external_spec("beta", "BETA_URL"),
+            })
+        assert occupant is not None and (occupant / "foreign").read_bytes() == b"keep"
+        assert [entry[1] for entry in env.ledger] == ["validate", "provision", "await_ready"]
+
+
+@pytest.mark.parametrize("boundary", ["qualify", "admit"])
+@pytest.mark.parametrize("outcome", ["return", "error", "interrupt"])
+@pytest.mark.parametrize("mutation", ["scratch", "record"])
+def test_session_callback_staleness_precedes_failure_paths(env, boundary, outcome, mutation):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env)
+        store = FixtureStore(env.state)
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        path = store.private / record["instance_id"]
+        callbacks = []
+        post_mutation = []
+
+        def change():
+            if mutation == "scratch":
+                shutil.rmtree(path)
+                path.mkdir(mode=0o700)
+                (path / "foreign").write_bytes(b"keep")
+            else:
+                fresh = store.read_instance(record["instance_id"])
+                fresh["error"] = {"code": "FIXTURE_RECORD_INVALID", "phase": FixturePhase.READY.value}
+                store.write_instance(fresh)
+
+        def callback(name):
+            callbacks.append(name)
+            if name == boundary:
+                change()
+                post_mutation.append(_state_bytes(env.state))
+                if outcome == "error":
+                    raise RuntimeError("callback failed")
+                if outcome == "interrupt":
+                    raise KeyboardInterrupt
+
+        def qualify(_):
+            callback("qualify")
+
+        def admit():
+            callback("admit")
+
+        expected = FixtureLifecycleError if boundary == "qualify" else FixtureExecutionError
+        with pytest.raises(expected) as caught:
+            session.run_workload(
+                qualify=lambda _: qualify(_), admit=admit,
+                launch=lambda: callbacks.append("launch"),
+                quiesce=lambda *_: callbacks.append("quiesce"),
+            )
+        assert caught.value.code == "FIXTURE_SESSION_STALE"
+        assert callbacks == (["qualify"] if boundary == "qualify" else ["qualify", "admit"])
+        assert _state_bytes(env.state) == post_mutation[-1]
+        assert env.external.calls("destroy") == []
+        if mutation == "scratch":
+            assert (path / "foreign").read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("failure", ["child", "parent"])
+@pytest.mark.parametrize("mode", ["explicit", "scan"])
+def test_second_marker_directory_fsync_failure_retains_unproven_scratch(
+    env, monkeypatch, failure, mode
+):
+    first, second = "a" * 32, "b" * 32
+    draws = iter((first, second))
+    monkeypatch.setattr(fixture_lifecycle.secrets, "token_hex", lambda _: next(draws))
+    store = FixtureStore(env.state)
+    original_fsync = os.fsync
+    parent_syncs = 0
+    failed = False
+
+    def fail_second(descriptor):
+        nonlocal parent_syncs, failed
+        target = os.readlink(f"/proc/self/fd/{descriptor}")
+        if target == str(store.private):
+            parent_syncs += 1
+        if not failed and (
+            (failure == "child" and target == str(store.private / second))
+            or (failure == "parent" and target == str(store.private) and parent_syncs == 2)
+        ):
+            failed = True
+            raise OSError("synthetic directory fsync failure")
+        return original_fsync(descriptor)
+
+    with engine.single_runner(env.state):
+        monkeypatch.setattr(fixture_lifecycle.os, "fsync", fail_second)
+        with pytest.raises(FixturePreparationError) as caught:
+            prepare(manager_for(env), env, specs={
+                "alpha": external_spec("alpha", "ALPHA_URL"),
+                "beta": external_spec("beta", "BETA_URL"),
+            })
+        monkeypatch.undo()
+        assert failed
+        assert caught.value.code == "FIXTURE_RECORD_INVALID"
+        assert caught.value.cleanup_phase == FixturePhase.UNCERTAIN.value
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+        assert operation["instance_ids"] == [first, second]
+        first_path, second_path = (store.private / first, store.private / second)
+        assert (first_path / fixture_lifecycle._SCRATCH_MARKER).is_file()
+        assert not (second_path / fixture_lifecycle._SCRATCH_MARKER).exists()
+        before_inode = second_path.stat().st_ino
+        before_bytes = sorted((path.name, path.read_bytes()) for path in second_path.iterdir())
+        journal = _state_bytes(env.state)
+        assert env.ledger == []
+    with engine.single_runner(env.state):
+        result = recovery_for(env).reconcile(**(
+            {"operation_id": "D04-F-001-CODE"} if mode == "explicit" else {}
+        ))[0]
+        assert result.code == "FIXTURE_RECORD_INVALID"
+        assert _state_bytes(env.state) == journal
+        assert second_path.stat().st_ino == before_inode
+        assert sorted((path.name, path.read_bytes()) for path in second_path.iterdir()) == before_bytes
+        assert env.ledger == []

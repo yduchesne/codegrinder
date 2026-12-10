@@ -1500,6 +1500,16 @@ class FixtureSession:
     def _verify_ready_after_callback(self) -> None:
         self._verify_session_ready(after_callback=True)
 
+    def _verify_after_admission(self) -> None:
+        try:
+            self._verify_ready_after_callback()
+        except FixtureLifecycleError as exc:
+            if exc.code == "FIXTURE_SESSION_STALE":
+                fields = self._error_fields()
+                fields.pop("phase", None)
+                raise FixtureExecutionError(exc.code, **fields) from None
+            raise
+
     def _quiesce_and_clean(
         self,
         *,
@@ -1586,6 +1596,7 @@ class FixtureSession:
             qualify(self._connections)
         except KeyboardInterrupt:
             if self._operation is not None:
+                self._verify_ready_after_callback()
                 _cleanup_operation(
                     store=self._store, registry=self._registry, operation=self._operation,
                     instances=self._records, workload_cleared=True,
@@ -1593,6 +1604,8 @@ class FixtureSession:
                 )
             raise
         except BaseException:
+            if self._operation is not None:
+                self._verify_ready_after_callback()
             error = self._record_error("FIXTURE_QUALIFICATION_FAILED", self._phase())
             report = None
             if self._operation is not None:
@@ -1607,6 +1620,7 @@ class FixtureSession:
             admit()
         except KeyboardInterrupt:
             if self._operation is not None:
+                self._verify_after_admission()
                 _cleanup_operation(
                     store=self._store, registry=self._registry, operation=self._operation,
                     instances=self._records, workload_cleared=True,
@@ -1614,6 +1628,8 @@ class FixtureSession:
                 )
             raise
         except BaseException:
+            if self._operation is not None:
+                self._verify_after_admission()
             error = self._record_error("FIXTURE_ADMISSION_FAILED", self._phase())
             if self._operation is not None:
                 _cleanup_operation(
@@ -1622,7 +1638,7 @@ class FixtureSession:
                 )
             raise FixtureExecutionError(error["code"], **self._error_fields()) from None
         if self._operation is not None:
-            self._verify_ready_after_callback()
+            self._verify_after_admission()
         self._set_phase(FixturePhase.LAUNCHING)
         try:
             identity = launch()
@@ -1923,6 +1939,8 @@ class FixtureManager:
                     operation_id=operation_id, fixture_id=record["fixture_id"],
                     provider=record["provider"], phase=FixturePhase.INTENT.value,
                 )
+                if not self._selected_scratch_owned(records):
+                    raise self._quarantine_preparation(operation, records, record) from None
                 try:
                     raise self._fail_preparation(operation, records, record, error) from None
                 except OSError:
@@ -1930,8 +1948,10 @@ class FixtureManager:
         connections: list[FixtureConnection] = []
         for record in records:
             try:
-                connections.append(self._provision(operation, record))
+                connections.append(self._provision(operation, records, record))
             except KeyboardInterrupt:
+                if not self._selected_scratch_owned(records):
+                    raise self._quarantine_preparation(operation, records, record) from None
                 error = FixtureLifecycleError(
                     "FIXTURE_INTERRUPTED", pr_id=pr_id, stage=stage,
                     fixture_id=record["fixture_id"], provider=record["provider"],
@@ -1940,12 +1960,16 @@ class FixtureManager:
                 self._fail_preparation(operation, records, record, error)
                 raise
             except FixtureLifecycleError as exc:
+                if not self._selected_scratch_owned(records):
+                    raise self._quarantine_preparation(operation, records, record) from None
                 error = FixtureLifecycleError(
                     exc.code, pr_id=pr_id, stage=stage,
                     fixture_id=record["fixture_id"], provider=record["provider"],
                     phase=exc.phase or record["phase"], operation_id=operation_id,
                 )
                 raise self._fail_preparation(operation, records, record, error) from None
+        if not self._selected_scratch_owned(records):
+            raise self._quarantine_preparation(operation, records, records[-1]) from None
         operation["phase"] = FixturePhase.READY.value
         self.store.write_operation(operation)
         return FixtureSession(
@@ -1990,7 +2014,49 @@ class FixtureManager:
         if any(not isinstance(value, str) or not value for value in environment.values()):
             raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
 
-    def _provision(self, operation: dict, record: dict) -> FixtureConnection:
+    def _selected_scratch_owned(self, records: Sequence[dict]) -> bool:
+        states = tuple(_scratch_state(self.store, record) for record in records)
+        return all(state is _ScratchState.OWNED for state in states)
+
+    def _quarantine_preparation(
+        self, operation: dict, records: Sequence[dict], record: dict
+    ) -> FixturePreparationError:
+        phase = record["phase"]
+        try:
+            _mark_operation_uncertain(
+                self.store, operation, records, "FIXTURE_RECORD_INVALID", phase
+            )
+        except OSError:
+            raise _record_error("lifecycle failure evidence could not be saved") from None
+        evidence = {
+            "pr_id": operation["pr_id"], "stage": operation["stage"],
+            "operation_id": operation["operation_id"],
+            "fixture_id": record["fixture_id"], "provider": record["provider"],
+            "phase": phase, "code": "FIXTURE_RECORD_INVALID",
+            "cleanup_phase": FixturePhase.UNCERTAIN.value,
+            "cleaned_instance_ids": [],
+            "retained_instance_ids": list(operation["instance_ids"]),
+        }
+        return FixturePreparationError("FIXTURE_RECORD_INVALID", evidence=evidence, **{
+            key: evidence[key] for key in (
+                "pr_id", "stage", "operation_id", "fixture_id", "provider", "phase"
+            )
+        })
+
+    def _guard_provider_call(
+        self, records: Sequence[dict], function: Callable, *args: object, code: str
+    ) -> object:
+        if not self._selected_scratch_owned(records):
+            raise FixtureLifecycleError("FIXTURE_RECORD_INVALID")
+        try:
+            return _provider_call(function, *args, code=code)
+        finally:
+            if not self._selected_scratch_owned(records):
+                raise FixtureLifecycleError("FIXTURE_RECORD_INVALID") from None
+
+    def _provision(
+        self, operation: dict, records: Sequence[dict], record: dict
+    ) -> FixtureConnection:
         fixture_id, provider_name = record["fixture_id"], record["provider"]
         try:
             pinned = _validate_instance(
@@ -2007,10 +2073,11 @@ class FixtureManager:
         record["error"] = None
         self.store.write_instance(record)
         try:
-            _provider_call(provider.validate, spec, code="FIXTURE_VALIDATION_FAILED")
+            self._guard_provider_call(records, provider.validate, spec, code="FIXTURE_VALIDATION_FAILED")
             self._check_deadline(deadline)
             context = self._context(record, self._remaining(deadline))
-            handle = _provider_call(
+            handle = self._guard_provider_call(
+                records,
                 provider.provision, spec, context, code="FIXTURE_PROVISION_FAILED"
             )
             self._check_deadline(deadline)
@@ -2020,7 +2087,8 @@ class FixtureManager:
             record["phase"] = FixturePhase.PROVISIONED.value
             self.store.write_instance(record)
             context = self._context(record, self._remaining(deadline))
-            connection = _provider_call(
+            connection = self._guard_provider_call(
+                records,
                 provider.await_ready, handle, context, code="FIXTURE_READINESS_FAILED"
             )
             self._check_deadline(deadline)

@@ -529,6 +529,12 @@ per-instance scratch directory is created or normal provisioning begins. An
 incomplete intent set remains uncertain on recovery; it does not authorize
 provider effects. Each new scratch directory carries a private, fsynced marker
 binding the operation and instance IDs to that directory's device and inode.
+For every selected instance, marker-file, child-directory and `private/`
+directory fsyncs complete in that order before the first provider callback.
+Preparation checks ownership of every selected scratch directory before and
+after each provider validation, provisioning and readiness callback, including
+when a callback fails or interrupts. A changed or absent path quarantines the
+operation before any later callback, `READY` publication or preparation cleanup.
 Recovery validates that marker with nofollow reads before any provider or
 deletion effect; an absent path still requires the existing ownership-specific
 provider checks. A markerless, replaced or otherwise unproven path quarantines
@@ -575,9 +581,11 @@ A prepared nonempty session is one-shot. Before qualification, admission or
 launch it reloads and revalidates the operation and every instance record,
 requires an unused in-memory session, freshly verified `READY` evidence and
 proven scratch ownership for every instance. Scratch and records are rechecked
-after qualification and after admission, before any later callback or launch,
-and rejects changed, cleaned, uncertain or otherwise stale records with a
-fixed safe lifecycle error and no writes. Session effects also require the
+after qualification and after admission, including callback failures and
+interrupts, before error writes, cleanup or launch. Changed, cleaned, uncertain
+or otherwise stale records are rejected with the fixed safe stale code and no
+writes. After admission has been invoked, stale rejection is an execution error;
+before admission it remains a lifecycle stale error. Session effects also require the
 read-only identity pre-scan: a duplicate or displaced operation or instance
 claim affecting the session's operation is stale before any callback,
 provider or cleanup effect. An anomaly belonging only to another operation
