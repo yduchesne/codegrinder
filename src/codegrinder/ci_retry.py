@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -21,8 +22,19 @@ MAX_JOBS = 100
 _REQUEST_STATES = {"INTENT", "REQUESTED", "UNKNOWN"}
 
 
+def _read(wt: Path, repo: str, suffix: str) -> object | None:
+    # Read-only metadata queries can be retried; a rerun mutation cannot.
+    for attempt in range(3):
+        result = parallel_review._api(wt, repo, suffix)
+        if result is not None:
+            return result
+        if attempt < 2:
+            time.sleep(2)
+    return None
+
+
 def _scope(orch: Any, pid: str, wt: Path, repo: str, head: str, run_id: int) -> dict | None:
-    info = parallel_review._api(wt, repo, f"actions/runs/{run_id}")
+    info = _read(wt, repo, f"actions/runs/{run_id}")
     if (not parallel_review._scoped_run(info, repo, head, orch._branch(pid),
                                        orch.config["base_branch"], orch.entry(pid)["pr_number"])
             or info["id"] != run_id
@@ -42,7 +54,7 @@ def _replacement(orch: Any, pid: str, wt: Path, repo: str, head: str,
     branch = orch._branch(pid)
     query = urlencode({"head_sha": head, "branch": branch, "event": "pull_request",
                        "per_page": parallel_review.MAX_RUNS})
-    data = parallel_review._api(wt, repo, "actions/runs?" + query)
+    data = _read(wt, repo, "actions/runs?" + query)
     if (not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list)
             or type(data.get("total_count")) is not int
             or data["total_count"] != len(data["workflow_runs"])
@@ -66,7 +78,7 @@ def _replacement(orch: Any, pid: str, wt: Path, repo: str, head: str,
 
 
 def _current_jobs(wt: Path, repo: str, info: dict) -> dict[int, dict] | None:
-    data = parallel_review._api(
+    data = _read(
         wt, repo, f"actions/runs/{info['id']}/attempts/{info['run_attempt']}/jobs?per_page={MAX_JOBS}")
     if (not isinstance(data, dict) or not isinstance(data.get("jobs"), list)
             or type(data.get("total_count")) is not int or data["total_count"] != len(data["jobs"])
@@ -155,11 +167,6 @@ def recover(orch: Any, pid: str, wt: Path, repo: str, head: str, rows: list[dict
             continue
         if info.get("status") != "completed":
             return False
-        if info.get("conclusion") == "success":
-            waiting = True  # required checks still show an older attempt
-            continue
-        if info.get("conclusion") != "cancelled":
-            return False
         jobs = _current_jobs(wt, repo, info)
         if jobs is None:
             return False
@@ -167,6 +174,8 @@ def recover(orch: Any, pid: str, wt: Path, repo: str, head: str, rows: list[dict
         if any(job_id not in jobs for job_id, _, _ in required):
             waiting = True
             continue
+        if info.get("conclusion") != "cancelled":
+            return False
         conclusions = {"cancel": {"cancelled"}, "fail": parallel_review.FAILED_JOB_CONCLUSIONS,
                        "skipping": {"skipped", "neutral"}}
         if any(jobs[job_id]["name"] != name or jobs[job_id]["conclusion"] not in conclusions[bucket]
@@ -175,13 +184,15 @@ def recover(orch: Any, pid: str, wt: Path, repo: str, head: str, rows: list[dict
         # Preserve genuine failures even when the only required row is cancelled.
         # A cancelled run with unknown diagnostic evidence may be rerun; a verified
         # negative diagnostic must be handled by the correction path instead.
-        for job in jobs.values():
-            if job["conclusion"] in parallel_review.FAILED_JOB_CONCLUSIONS:
-                finding = parallel_review._failed_job(
-                    wt, repo, head, run_id, {"databaseId": job["id"], "name": job["name"],
-                                            "conclusion": job["conclusion"]})
-                if finding["classification"] == "NEGATIVE":
-                    return False
+        failed = [j for j in jobs.values() if j["conclusion"] in parallel_review.FAILED_JOB_CONCLUSIONS]
+        if len(failed) > parallel_review.MAX_FINDINGS:
+            return False
+        for job in failed:
+            finding = parallel_review._failed_job(
+                wt, repo, head, run_id, {"databaseId": job["id"], "name": job["name"],
+                                        "conclusion": job["conclusion"]})
+            if finding["classification"] == "NEGATIVE":
+                return False
         if any((r["run_id"], r["run_attempt"]) == (run_id, info["run_attempt"])
                for r in journal["requests"]):
             waiting = True
@@ -197,7 +208,8 @@ def recover(orch: Any, pid: str, wt: Path, repo: str, head: str, rows: list[dict
     run_id = info["id"]
     if _identity(orch, pid, wt) != (repo, head):
         raise ValueError("CI_HEAD_CHANGED")
-    if parallel_review.current_decision(orch, pid, head)["verdict"] != "PASS":
+    current = parallel_review.current_decision(orch, pid, head)
+    if current is None or current["verdict"] != "PASS":
         return False
     fresh = _scope(orch, pid, wt, repo, head, run_id)
     if fresh is None or any(fresh.get(k) != info.get(k)
