@@ -15,6 +15,7 @@ from .attempt_routing import (
     AttemptRoutingError, make_adapter, parse_step,
 )
 from .interfaces import PlanningStep, CodingStep, ReviewStep, BlockerStep
+from .fixture_spec import FixtureSpec, FixtureSpecError, parse_fixture_specs
 from .merge_policy import MERGE_MODES
 from .config_identity import definition_sha256, legacy_prefix_hashes
 from .run_logging import LoggingSettings
@@ -56,6 +57,7 @@ class GrindConfig:
     definition_sha256: str | None = None
     legacy_prefix_sha256s: tuple[str, ...] = ()
     definition_data: dict | None = field(default=None, repr=False)
+    fixtures: dict[str, FixtureSpec] = field(default_factory=dict)
 
     def adapters(self) -> tuple[PlanningStep, CodingStep, ReviewStep]:
         """Construct phase adapters; the orchestration engine remains vendor-neutral."""
@@ -101,9 +103,13 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
             raise ConfigurationError(f"CONFIG_INVALID: cannot parse TOML {source}: {exc}") from exc
         source_path = source
-    allowed_top_level = {"steps", "plan", "logging", "authentication", "prompts", "workflow"}
+    allowed_top_level = {"steps", "plan", "logging", "authentication", "prompts", "workflow", "fixtures"}
     if set(data) - allowed_top_level:
         raise ConfigurationError(f"CONFIG_INVALID: unknown top-level keys: {sorted(set(data) - allowed_top_level)}")
+    try:
+        fixtures = parse_fixture_specs(data.get("fixtures", {}))
+    except FixtureSpecError as exc:
+        raise ConfigurationError(str(exc)) from exc
     workflow = data.get("workflow", {})
     if not isinstance(workflow, dict) or set(workflow) - {"merge_mode"}:
         raise ConfigurationError("CONFIG_INVALID: workflow must be a TOML table containing only merge_mode")
@@ -249,4 +255,5 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         prompt_directory=prompt_directory, prompt_lookup=prompt_lookup,
         merge_mode=merge_mode, definition_sha256=definition,
         legacy_prefix_sha256s=legacy_prefix_hashes(raw, definition), definition_data=data,
+        fixtures=fixtures,
     )

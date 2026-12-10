@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass
 
 from .pr_identifiers import pr_identifier_key, validate_pr_identifier
+from .fixture_spec import validate_fixture_id
 from .selection import PRSelectionError, normalize_roadmap_status
 
 
@@ -23,7 +24,7 @@ _METADATA = {
     "command-timeout-seconds", "merge-mode", "required-checks",
 }
 _REQUIRED_SECTIONS = {"Goal", "Dependencies", "Acceptance", "Allowed Paths", "Checks"}
-_SECTIONS = _REQUIRED_SECTIONS | {"Status"}
+_SECTIONS = _REQUIRED_SECTIONS | {"Status", "Fixtures"}
 _PR_HEADER = re.compile(r"(?P<id>[^:\s]+):[ \t]+(?P<title>\S.*)")
 _META_LINE = re.compile(r"^(?P<key>[a-z][a-z-]*):\s*(?P<value>.*?)\s*$")
 _HEADING = re.compile(r"^(#{1,6})(?:[ \t]+(.*)|$)")
@@ -286,6 +287,15 @@ def parse_roadmap(text: str) -> dict:
             "allowed_paths": _items(fields["Allowed Paths"], f"{pid} Allowed Paths", at=field_at["Allowed Paths"]),
             "checks": _items(fields["Checks"], f"{pid} Checks", at=field_at["Checks"]),
         }
+        if "Fixtures" in fields:
+            fixtures = _items(fields["Fixtures"], f"{pid} Fixtures", at=field_at["Fixtures"])
+            for fixture, raw in zip(fixtures, (x for x in fields["Fixtures"] if x.text.strip()), strict=True):
+                try:
+                    validate_fixture_id(fixture)
+                except ValueError as exc:
+                    raise _invalid(raw.number, f"{pid}: invalid fixture identifier: {exc}") from exc
+            # Omit the key when the section is absent to preserve legacy semantic pins.
+            item["fixtures"] = fixtures
         if status is not None:
             item["status"] = status
         prs.append(item)

@@ -10,6 +10,7 @@ from typing import Callable, Protocol, runtime_checkable
 
 from .run_logging import LoggingSettings
 from .prompt_artifacts import PromptInput
+from .fixture_spec import FixtureSpec
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class WorkflowContext:
     recovery_cli_options: tuple[str, ...] = ()  # presentation only; never part of execution identity
     configuration_definition_data: dict | None = None  # validated TOML; not persisted
     roadmap_resume_pr: str | None = None  # explicit planning resume selection, not execution identity
+    fixture_specs: dict[str, FixtureSpec] | None = None
 
 
 @runtime_checkable

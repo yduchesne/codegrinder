@@ -266,3 +266,20 @@ contracts and boundaries.
 | **SandboxSpec** | Immutable description of a particular sandbox's identity and required common policy. | Independent of provider-specific provisioning settings. |
 | **Sandbox lifecycle** | Managed creation, startup, execution, stop, collection and destruction, including failure reconciliation. | Independent of workflow stage and subprocess lifetime. |
 | **Native execution** | Direct host execution through the common execution interface. | Not a SandboxProvider and not a sandbox security boundary. |
+
+## Fixture terms
+
+See [Fixture architecture](FIXTURE_ARCHITECTURE.md) for the normative design.
+FIXTURE-01 implements declarations/contracts only; remaining lifecycle and
+CLI behavior is planned.
+
+| Term | Definition and boundary |
+| --- | --- |
+| **Fixture requirement** | Exact logical service ID declared by a PR or added by operator CLI selection; distinct from a resource instance. |
+| **FixtureSpec** | Immutable, validated non-secret named provider declaration. |
+| **FixtureProvider** | Provider-specific service provisioning, readiness, inspection and owned cleanup contract; not a SandboxProvider. |
+| **FixtureManager** | Orchestrator-owned resolver and lifecycle/recovery coordinator. |
+| **Fixture instance** | One uniquely identified service allocation or borrowed-service binding, scoped to an attempt or an explicit operator operation. |
+| **FixtureHandle** | Opaque non-secret resource and ownership identity, separate from transient FixtureConnection environment. |
+| **Owned fixture** | Workflow-attempt or explicit operator-owned disposable infrastructure; only its owner may destroy it. |
+| **External fixture** | Borrowed test service; Codegrinder checks readiness but never manages its lifecycle. |

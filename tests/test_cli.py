@@ -15,6 +15,15 @@ SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
 
 
 class TestCli(unittest.TestCase):
+    def setUp(self):
+        # The source checkout now includes a real self-hosting grind.toml.
+        # CLI tests that omit --conf must not pick up live project settings.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        previous = Path.cwd()
+        os.chdir(directory.name)
+        self.addCleanup(os.chdir, previous)
+
     def test_state_directory_id_is_stable_lowercase_hex_without_spaces(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

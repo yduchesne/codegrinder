@@ -219,7 +219,14 @@ Markdown sections. Use their exact titles.
 
 Checks must be deterministic, repeatable on the same candidate, and fail with meaningful diagnostics and nonzero status. Include the actual toolchain, features, prerequisites and required test/coverage topology (using owned fixture setup/cleanup where needed). Do not include credentials in shell commands; exact commands and output are retained in private verification artifacts. A coverage floor is a requirement, not a hint. The coding agent must add meaningful tests or correct ordinary defects within the authorized design and paths, without returning merely to report a shortfall. Only the orchestrator owns publication, hosted CI coordination, independent review and merge.
 
-The optional `### Status` section is described below. The sections may
+The optional `### Status` section is described below. The optional
+`### Fixtures` section declares a nonempty bullet list of logical test-fixture
+IDs (lowercase ASCII letter followed by up to 63 letters, digits, underscores
+or hyphens; `none` is reserved). Omit the section for no requirements.
+Fixture declarations are parsed in FIXTURE-01 but execution is deliberately
+refused until fixture integration is qualified. The [fixture architecture](FIXTURE_ARCHITECTURE.md)
+defines configuration, additive CLI selection, ownership and future recovery.
+The sections may
 appear in any order within a planned PR. Write one bullet per list
 item; use a dash followed by a space. Duplicate sections or duplicate
 list entries are invalid.
@@ -390,7 +397,7 @@ Once a workflow has started, its execution definition is pinned.
 You can edit status annotations or change formatting that leaves the
 parsed definition unchanged between invocations. Changing a PR's
 identifier, title, goal, dependencies, acceptance criteria, paths,
-checks, order, or shared execution metadata requires explicit
+checks, fixture requirements, order, or shared execution metadata requires explicit
 reconciliation; adding or removing PRs also changes the definition.
 
 ### Amend a roadmap after a planning blocker
