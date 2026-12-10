@@ -332,8 +332,14 @@ def test_real_resume_preserves_history_and_refreshes_base(tmp_path, blocker, aft
             assert worker.state["roadmap_revision"] == "r2"
             assert worker.state["roadmap_definition_sha256"] == roadmap_definition_sha256(parse_roadmap(NEW))
             if after_refresh:
+                # resume() closed its invocation logger when the stubbed
+                # process() returned. Start a fresh runner, then interrupt
+                # after the actual fast-forward and before PLAN allocation.
+                assert worker.logs.closed
+                worker = scenario.new_worker()
                 split.refresh_pending(worker, PID)
                 assert scenario.git(scenario.wt, "rev-parse", "HEAD") == scenario.target
+                worker.logs.close()
             # Simulate process loss after admission (and optionally after FF).
             worker = scenario.new_worker()
             scenario.planner.execute.side_effect = scenario.ready
