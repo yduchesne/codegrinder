@@ -523,6 +523,10 @@ validated original declaration snapshot, its canonical SHA-256, trusted-source
 provenance and non-secret provider context. `private/` is bounded provider
 scratch space. Connection environments and credential values are never
 written to these records, ordinary attempt journals, prompts or diagnostics.
+An absent `fixtures/` root or selected record directory is an empty fresh
+journal. Metadata or enumeration failure for an observed root or record
+directory is fixed invalid-record evidence and stops recovery and preparation
+before effects; symlinks, non-directories and non-private modes are invalid.
 
 The operation intent and every selected instance intent are durable before any
 per-instance scratch directory is created or normal provisioning begins. An

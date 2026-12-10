@@ -636,22 +636,28 @@ class FixtureStore:
     # -- directories and lock ------------------------------------------------
 
     @staticmethod
-    def _verify_directory(path: Path, *, create: bool) -> None:
-        if path.is_symlink():
-            raise _record_error("lifecycle storage directory is a symlink")
+    def _verify_directory(path: Path, *, create: bool) -> bool:
         if create:
             try:
                 path.mkdir(parents=True, exist_ok=True, mode=0o700)
             except OSError:
                 raise _record_error("lifecycle storage directory could not be created") from None
-        if not path.is_dir():
-            raise _record_error("lifecycle storage directory is unavailable")
         try:
-            mode = stat.S_IMODE(path.stat().st_mode)
+            metadata = path.lstat()
+        except FileNotFoundError:
+            if not create:
+                return False
+            raise _record_error("lifecycle storage directory is unavailable") from None
         except OSError:
             raise _record_error("lifecycle storage directory is unavailable") from None
+        if stat.S_ISLNK(metadata.st_mode):
+            raise _record_error("lifecycle storage directory is a symlink")
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise _record_error("lifecycle storage directory is unavailable")
+        mode = stat.S_IMODE(metadata.st_mode)
         if mode & 0o077:
             raise _record_error("lifecycle storage directory is not private")
+        return True
 
     def _ensure_root(self) -> None:
         self._verify_directory(self.root, create=True)
@@ -750,16 +756,24 @@ class FixtureStore:
         return self.instances / (self._checked_instance_id(instance_id) + ".json")
 
     def operation_paths(self) -> list[Path]:
-        if not self.operations.exists():
+        if not self._verify_directory(self.root, create=False):
             return []
-        self._verify_directory(self.operations, create=False)
-        return sorted(path for path in self.operations.iterdir() if path.suffix == ".json")
+        if not self._verify_directory(self.operations, create=False):
+            return []
+        try:
+            return sorted(path for path in self.operations.iterdir() if path.suffix == ".json")
+        except OSError:
+            raise _record_error("lifecycle journal could not be scanned") from None
 
     def instance_paths(self) -> list[Path]:
-        if not self.instances.exists():
+        if not self._verify_directory(self.root, create=False):
             return []
-        self._verify_directory(self.instances, create=False)
-        return sorted(path for path in self.instances.iterdir() if path.suffix == ".json")
+        if not self._verify_directory(self.instances, create=False):
+            return []
+        try:
+            return sorted(path for path in self.instances.iterdir() if path.suffix == ".json")
+        except OSError:
+            raise _record_error("lifecycle journal could not be scanned") from None
 
     def document_exists(self, path: Path) -> bool:
         try:
@@ -773,13 +787,10 @@ class FixtureStore:
     # -- reads ---------------------------------------------------------------
 
     def _read_document(self, path: Path) -> dict | None:
-        try:
-            path.parent.lstat()
-        except FileNotFoundError:
+        if not self._verify_directory(self.root, create=False):
             return None
-        except OSError:
-            raise _record_error("lifecycle record directory is unreadable") from None
-        self._verify_directory(path.parent, create=False)
+        if not self._verify_directory(path.parent, create=False):
+            return None
         try:
             metadata = path.lstat()
         except FileNotFoundError:

@@ -626,16 +626,60 @@ def test_export_snapshot_is_detached_before_qualification(env):
         assert len(env.compose.calls("destroy")) == 1
 
 
-def test_f03_readiness_is_bounded_by_the_monotonic_clock(env):
+def test_f03_provision_timeout_prevents_readiness(env):
     env.external.advance_seconds = 500.0
     with engine.single_runner(env.state):
         with pytest.raises(FixturePreparationError, match="FIXTURE_TIMEOUT"):
             prepare(manager_for(env), env, specs={"alpha": external_spec()})
         operation = read_operation(env, "D04-F-001-CODE")
         assert operation["error"]["code"] == "FIXTURE_TIMEOUT"
-        for _kind, _fixture, timeout in env.external.calls("await_ready"):
-            assert timeout >= 1
-        assert all(timeout <= 120 for _kind, _fixture, timeout in env.external.calls("await_ready"))
+        assert env.external.calls("await_ready") == []
+
+
+@pytest.mark.parametrize("owned", [True, False], ids=["owned", "borrowed"])
+def test_f03_readiness_crosses_pinned_deadline_and_cleans_by_ownership(env, monkeypatch, owned):
+    provider = env.compose if owned else env.external
+    spec = owned_spec(timeout=60) if owned else external_spec()
+    original_ready = provider.await_ready
+    readiness_timeouts = []
+
+    def late_ready(handle, context):
+        readiness_timeouts.append(context.timeout_seconds)
+        connection = original_ready(handle, context)
+        env.clock.advance(spec.startup_timeout_seconds + 1)
+        return connection
+
+    monkeypatch.setattr(provider, "await_ready", late_ready)
+    with engine.single_runner(env.state):
+        state_file = env.state / "state.json"
+        atomic_json(state_file, {"step_attempt_counts": {"code": 2}})
+        before = state_file.read_bytes()
+        with pytest.raises(FixturePreparationError) as caught:
+            prepare(manager_for(env), env, specs={spec.fixture_id: spec})
+        assert caught.value.code == "FIXTURE_TIMEOUT"
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["error"]["code"] == "FIXTURE_TIMEOUT"
+        assert operation["workload"]["launched"] is False
+        assert state_file.read_bytes() == before
+        record, = read_instances(env, "D04-F-001-CODE")
+        assert len(readiness_timeouts) == 1
+        assert 0 < readiness_timeouts[0] <= spec.startup_timeout_seconds
+        assert len(provider.calls("await_ready")) == 1
+        assert provider.calls("validate") and provider.calls("provision")
+        if owned:
+            assert provider.calls("inspect")
+            assert all(call == ("inspect", spec.fixture_id, record["instance_id"], spec.settings)
+                       for call in provider.calls("inspect"))
+            assert len(provider.calls("destroy")) == 1
+            assert provider.calls("destroy")[0][2] == record["instance_id"]
+            assert operation["phase"] == FixturePhase.CLEANED.value
+            assert record["cleanup"]["destroyed"] is True
+        else:
+            assert provider.calls("destroy") == []
+            assert operation["phase"] == FixturePhase.CLEANED.value
+            assert record["cleanup"] == {
+                "kind": "EXTERNAL", "destroyed": False, "disposition": "BORROWED_RELEASED",
+            }
 
 
 # ---------------------------------------------------------------------------
@@ -3887,6 +3931,174 @@ def _journal_bytes(store):
         path: path.read_bytes()
         for path in (*store.operation_paths(), *store.instance_paths())
     }
+
+
+def _fault_directory_metadata(monkeypatch, target, method):
+    original = getattr(Path, method)
+    hits = []
+
+    def fault(path, *args, **kwargs):
+        if path == target:
+            hits.append(path)
+            raise PermissionError("private directory marker must not leak")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, fault)
+    return hits
+
+
+def test_journal_discovery_distinguishes_missing_directories_and_sorts(env):
+    store = FixtureStore(env.state)
+    assert store.operation_paths() == store.instance_paths() == []
+    assert not store.root.exists()
+    with engine.single_runner(env.state):
+        store._ensure_root()
+    store.operations.rmdir()
+    assert store.operation_paths() == []
+    assert not store.operations.exists()
+    store.instances.rmdir()
+    assert store.instance_paths() == []
+    assert not store.instances.exists()
+    with engine.single_runner(env.state):
+        store._ensure_root()
+    for parent in (store.operations, store.instances):
+        for name in ("z.json", "a.json", "ignored.txt"):
+            (parent / name).write_bytes(b"journal-list-only")
+    assert [path.name for path in store.operation_paths()] == ["a.json", "z.json"]
+    assert [path.name for path in store.instance_paths()] == ["a.json", "z.json"]
+    assert store.read_operation("missing") is None
+    assert store.read_instance("a" * 32) is None
+
+
+@pytest.mark.parametrize("directory", ["root", "operations", "instances"])
+@pytest.mark.parametrize("invalid", ["file", "symlink", "wide-mode"])
+def test_journal_discovery_rejects_present_invalid_directories(env, directory, invalid):
+    store = FixtureStore(env.state)
+    with engine.single_runner(env.state):
+        store._ensure_root()
+    target = getattr(store, directory)
+    if invalid == "wide-mode":
+        target.chmod(0o755)
+    else:
+        if directory == "root":
+            shutil.rmtree(target)
+        else:
+            target.rmdir()
+        if invalid == "file":
+            target.write_bytes(b"ordinary file")
+        else:
+            alternate = env.state / "alternate"
+            alternate.mkdir(mode=0o700)
+            target.symlink_to(alternate, target_is_directory=True)
+    discovery = store.instance_paths if directory == "instances" else store.operation_paths
+    with pytest.raises(FixtureRecordError) as caught:
+        discovery()
+    assert caught.value.code == "FIXTURE_RECORD_INVALID"
+
+
+@pytest.mark.parametrize("directory", ["root", "operations", "instances"])
+def test_journal_metadata_fault_is_fixed_for_discovery_and_direct_read(env, monkeypatch, directory):
+    store = FixtureStore(env.state)
+    with engine.single_runner(env.state):
+        store._ensure_root()
+    target = getattr(store, directory)
+    before = _journal_bytes(store)
+    with monkeypatch.context() as patch:
+        hits = _fault_directory_metadata(patch, target, "lstat")
+        discovery = store.operation_paths if directory != "instances" else store.instance_paths
+        read = (lambda: store.read_operation("missing")) if directory != "instances" else (
+            lambda: store.read_instance("a" * 32)
+        )
+        for action in (discovery, read):
+            with pytest.raises(FixtureRecordError) as caught:
+                action()
+            assert caught.value.code == "FIXTURE_RECORD_INVALID"
+            assert "private directory marker" not in str(caught.value)
+        assert len(hits) >= 2
+    assert _journal_bytes(store) == before
+
+
+@pytest.mark.parametrize("failure", [PermissionError, FileNotFoundError])
+@pytest.mark.parametrize("directory", ["operations", "instances"])
+def test_journal_enumeration_failure_is_fixed_after_validation(env, monkeypatch, directory, failure):
+    store = FixtureStore(env.state)
+    with engine.single_runner(env.state):
+        store._ensure_root()
+    before = _journal_bytes(store)
+    original = Path.iterdir
+    hits = []
+
+    def fault(path):
+        if path == getattr(store, directory):
+            hits.append(path)
+            raise failure("private directory marker must not leak")
+        return original(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "iterdir", fault)
+        with pytest.raises(FixtureRecordError) as caught:
+            getattr(store, "operation_paths" if directory == "operations" else "instance_paths")()
+        assert caught.value.code == "FIXTURE_RECORD_INVALID"
+        assert "private directory marker" not in str(caught.value)
+        assert hits == [getattr(store, directory)]
+    assert _journal_bytes(store) == before
+
+
+@pytest.mark.parametrize("directory", ["root", "operations", "instances"])
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "full"])
+def test_journal_metadata_fault_stops_recovery_before_effects(env, monkeypatch, directory, explicit):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env)
+    store = FixtureStore(env.state)
+    before = _journal_bytes(store)
+    ledger = list(env.ledger)
+    observed = []
+    with engine.single_runner(env.state):
+        with monkeypatch.context() as patch:
+            hits = _fault_directory_metadata(patch, getattr(store, directory), "lstat")
+            with pytest.raises(FixtureRecordError) as caught:
+                recovery_for(env, observe=lambda identity: observed.append(identity)).reconcile(
+                    **({"operation_id": "D04-F-001-CODE"} if explicit else {})
+                )
+            assert caught.value.code == "FIXTURE_RECORD_INVALID"
+            assert hits
+    assert _journal_bytes(store) == before
+    assert env.ledger == ledger
+    assert observed == []
+
+
+def test_journal_instance_metadata_fault_stops_new_preparation_with_orphan(env, monkeypatch):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env)
+        store = FixtureStore(env.state)
+        old_id = "D04-F-001-CODE"
+        old_instance_id = store.read_operation(old_id)["instance_ids"][0]
+        result, = recovery_for(env).reconcile(operation_id=old_id)
+        assert result.cleaned
+        orphan = store.read_instance(old_instance_id)
+        orphan["operation_id"] = "D04-G-001-VERIFY"
+        orphan["pr_id"] = "D04-G"
+        orphan["stage"] = "VERIFY"
+        orphan["instance_id"] = "a" * 32
+        orphan["context"]["instance_id"] = "a" * 32
+        orphan["context"]["private_directory"] = str(store.private / ("a" * 32))
+        store.write_instance(orphan)
+    before = _journal_bytes(store)
+    ledger = list(env.ledger)
+    manager = manager_for(env)
+    allocated = []
+    monkeypatch.setattr(manager.store, "new_instance_id", lambda reserved: allocated.append(reserved))
+    with engine.single_runner(env.state):
+        with monkeypatch.context() as patch:
+            hits = _fault_directory_metadata(patch, store.instances, "lstat")
+            with pytest.raises(FixtureRecordError) as caught:
+                prepare(manager, env, operation_id="D04-H-001-CODE", pr_id="D04-H")
+            assert caught.value.code == "FIXTURE_RECORD_INVALID"
+            assert hits
+    assert allocated == []
+    assert _journal_bytes(store) == before
+    assert env.ledger == ledger
+    assert store.read_operation("D04-H-001-CODE") is None
 
 
 def _f1_launching_operation(env):
