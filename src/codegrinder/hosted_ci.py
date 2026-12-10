@@ -42,18 +42,138 @@ def _required_rows(raw: object, required: list[str]) -> list[dict]:
         raise ValueError("CI_STATUS_INVALID")
     rows = []
     for name in required:
-        matches = [row for row in raw if row.get("name") == name]
-        if len(matches) > 1:
-            raise ValueError("CI_CHECK_NAME_AMBIGUOUS")
+        matches = []
+        for item in raw:
+            if item.get("name") != name:
+                continue
+            bucket, link = item.get("bucket"), item.get("link", "")
+            if (not isinstance(bucket, str) or bucket not in BUCKETS
+                    or not isinstance(link, str) or len(link) > 2048):
+                raise ValueError("CI_STATUS_INVALID")
+            matches.append({"name": name, "bucket": bucket, "link": link})
         if not matches:
             rows.append({"name": name, "bucket": "pending", "link": ""})
             continue
-        item = matches[0]
-        bucket, link = item.get("bucket"), item.get("link", "")
-        if not isinstance(bucket, str) or bucket not in BUCKETS or not isinstance(link, str) or len(link) > 2048:
-            raise ValueError("CI_STATUS_INVALID")
-        rows.append({"name": name, "bucket": bucket, "link": link})
+        # A check name is not a job identity. Retain every observation, in
+        # canonical order, rather than selecting the latest or last result.
+        if len(matches) > 1:
+            links = {row["link"].lower() for row in matches}
+            if "" in links or len(links) != len(matches):
+                raise ValueError("CI_CHECK_NAME_AMBIGUOUS")
+        rows.extend(sorted(matches, key=lambda row: row["link"]))
     return rows
+
+
+def duplicate_rows(rows: list[dict]) -> list[dict]:
+    names = [row["name"] for row in rows]
+    repeated = {name for name in names if names.count(name) > 1}
+    return [row for row in rows if row["name"] in repeated]
+
+
+def qualification_status(rows: list[dict]) -> str:
+    """One qualification rule for both gates: no required observation may be ignored."""
+    if any(row["bucket"] == "pending" for row in rows):
+        return "pending"
+    return "pass" if rows and all(row["bucket"] == "pass" for row in rows) else "nonqualifying"
+
+
+def _observed_run(info: object, repo: str, head: str, branch: str, base: str, number: int) -> bool:
+    """Read-only scope, deliberately not permission to cancel/rerun a push run."""
+    if not isinstance(info, dict):
+        return False
+    if info.get("event") == "pull_request":
+        return parallel_review._scoped_run(info, repo, head, branch, base, number)
+    _, name = repo.split("/", 1)
+    repository, head_repository = info.get("repository"), info.get("head_repository")
+    prs = info.get("pull_requests")
+    if (info.get("event") != "push" or info.get("head_sha") != head
+            or info.get("head_branch") != branch or not isinstance(repository, dict)
+            or not isinstance(head_repository, dict) or repository.get("full_name") != name
+            or head_repository.get("full_name") != name or type(repository.get("id")) is not int
+            or head_repository.get("id") != repository["id"] or not isinstance(prs, list)):
+        return False
+    # Push jobs need not have a PR association. If GitHub supplies one,
+    # require it to agree with the selected PR instead of guessing scope.
+    if not prs:
+        return True
+    if len(prs) != 1 or not isinstance(prs[0], dict):
+        return False
+    pr = prs[0]
+    ph, pb = pr.get("head"), pr.get("base")
+    if pr.get("number") != number or not isinstance(ph, dict) or not isinstance(pb, dict):
+        return False
+    hr, br = ph.get("repo"), pb.get("repo")
+    return bool(ph.get("sha") == head and ph.get("ref") == branch and pb.get("ref") == base
+                and isinstance(hr, dict) and isinstance(br, dict)
+                and hr.get("id") == repository["id"] == br.get("id"))
+
+
+def _job_bucket(job: dict) -> str | None:
+    status, conclusion = job.get("status"), job.get("conclusion")
+    if status in parallel_review.ACTIVE_RUN_STATUSES and conclusion in (None, ""):
+        return "pending"
+    if status != "completed" or not isinstance(conclusion, str):
+        return None
+    if conclusion in parallel_review.FAILED_JOB_CONCLUSIONS:
+        return "fail"
+    return {"success": "pass", "cancelled": "cancel", "skipped": "skipping",
+            "neutral": "skipping"}.get(conclusion)
+
+
+def verify_duplicate_rows(orch: Any, pid: str, wt: Path, repo: str, head: str, rows: list[dict]) -> None:
+    """Prove each repeated-name job belongs to the exact live publication.
+
+    Use current-attempt Actions jobs, not an arbitrary old run or same-name
+    status. Reject stale/inconsistent metadata, missing links, unsupported
+    providers, or truncated evidence. This path performs read-only queries.
+    """
+    duplicate = duplicate_rows(rows)
+    if not duplicate:
+        return
+    linked: dict[int, list[tuple[int, dict]]] = {}
+    for row in duplicate:
+        match = re.fullmatch(r"https://" + re.escape(repo) + r"/actions/runs/([0-9]+)/job/([0-9]+)",
+                             row["link"], flags=re.IGNORECASE)
+        if not match or any(int(part) < 1 for part in match.groups()):
+            raise ValueError("CI_CHECK_IDENTITY_UNVERIFIED")
+        run_id, job_id = map(int, match.groups())
+        linked.setdefault(run_id, []).append((job_id, row))
+    if len(linked) > parallel_review.MAX_RUNS or len(duplicate) > parallel_review.MAX_JOBS:
+        raise ValueError("CI_CHECK_IDENTITY_UNVERIFIED")
+    branch, base, number = orch._branch(pid), orch.config["base_branch"], orch.entry(pid)["pr_number"]
+    for run_id, expected in sorted(linked.items()):
+        info = parallel_review._api(wt, repo, f"actions/runs/{run_id}")
+        if (not isinstance(info, dict) or info.get("id") != run_id
+                or not _observed_run(info, repo, head, branch, base, number)
+                or any(type(info.get(key)) is not int or info[key] < 1
+                       for key in ("workflow_id", "run_attempt"))):
+            raise ValueError("CI_CHECK_IDENTITY_UNVERIFIED")
+        payload = parallel_review._api(
+            wt, repo, f"actions/runs/{run_id}/attempts/{info['run_attempt']}/jobs?per_page={parallel_review.MAX_JOBS}",
+        )
+        if (not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list)
+                or type(payload.get("total_count")) is not int or payload["total_count"] != len(payload["jobs"])
+                or len(payload["jobs"]) > parallel_review.MAX_JOBS):
+            raise ValueError("CI_CHECK_IDENTITY_UNVERIFIED")
+        jobs = payload["jobs"]
+        if (any(not isinstance(job, dict) or type(job.get("id")) is not int or job["id"] < 1 for job in jobs)
+                or len({job["id"] for job in jobs}) != len(jobs)):
+            raise ValueError("CI_CHECK_IDENTITY_UNVERIFIED")
+        by_id = {job["id"]: job for job in jobs}
+        for job_id, row in expected:
+            job = by_id.get(job_id, {})
+            if (job.get("run_id") != run_id or job.get("run_attempt") != info["run_attempt"]
+                    or job.get("head_sha") != head or job.get("name") != row["name"]
+                    or not isinstance(job.get("html_url"), str)
+                    or job["html_url"].lower() != row["link"].lower()
+                    or _job_bucket(job) != row["bucket"]):
+                raise ValueError("CI_CHECK_IDENTITY_UNVERIFIED")
+        # Do not qualify stale jobs from an attempt replaced during inspection.
+        fresh = parallel_review._api(wt, repo, f"actions/runs/{run_id}")
+        if (not isinstance(fresh, dict) or fresh.get("id") != run_id
+                or not _observed_run(fresh, repo, head, branch, base, number)
+                or any(fresh.get(key) != info.get(key) for key in ("workflow_id", "run_attempt"))):
+            raise ValueError("CI_CHECK_IDENTITY_UNVERIFIED")
 
 
 def _query(orch: Any, pid: str, wt: Path, repo: str) -> list[dict]:
@@ -76,7 +196,9 @@ def _query(orch: Any, pid: str, wt: Path, repo: str) -> list[dict]:
                 except ValueError:
                     raw = None
                 if raw is not None:
-                    return _required_rows(raw, required)
+                    rows = _required_rows(raw, required)
+                    verify_duplicate_rows(orch, pid, wt, repo, orch.entry(pid)["published_head"], rows)
+                    return rows
         except (OSError, subprocess.TimeoutExpired):
             pass
         if attempt + 1 < QUERY_ATTEMPTS:
@@ -126,7 +248,7 @@ def _failure_findings(wt: Path, repo: str, head: str, rows: list[dict], *,
         except (OSError, subprocess.TimeoutExpired, ValueError, AuthenticationFailure):
             continue
         if (response.returncode or not isinstance(data, dict) or data.get("databaseId") != run_id
-                or data.get("headSha") != head or data.get("event") != "pull_request"
+                or data.get("headSha") != head or data.get("event") not in ("pull_request", "push")
                 or not isinstance(data.get("url"), str)
                 or data["url"].lower() != f"https://{repo}/actions/runs/{run_id}".lower()
                 or not isinstance(data.get("jobs"), list)):
@@ -181,12 +303,13 @@ def poll(orch: Any, pr: dict, wt: Path) -> bool:
         raise ValueError("CI_HEAD_CHANGED")
     evidence = {"attempt_id": record["id"], "head": head, "checks": rows}
     orch._update_attempt(pid, hosted_ci=evidence)
-    if any(row["bucket"] == "pending" for row in rows):
+    qualification = qualification_status(rows)
+    if qualification == "pending":
         orch._record_step_result(pid, stage="WAIT_CI", outcome="PENDING", verdict="CI_PENDING")
         print(f"[{pid}] " + ("Independent review passed. " if decision is not None else "")
               + "Waiting for required hosted CI.")
         return False
-    if all(row["bucket"] == "pass" for row in rows):
+    if qualification == "pass":
         orch.logs.ci_summary(pid, [], passed=True)
         orch._record_step_result(pid, stage="WAIT_CI", outcome="POSITIVE", verdict="CI_PASSED")
         entry["hosted_ci"] = evidence
@@ -319,6 +442,23 @@ def validate_transition(orch: Any, pid: str, record: dict, stage: str) -> None:
             raise ValueError("CI_FAILURE_EVIDENCE_INVALID")
 
 
+def failed_poll_code(reason: object) -> str | None:
+    """Recognize only explicitly supported read-only CI query failures.
+
+    The ValueError spelling is the historic saved stop, not a new verdict.
+    Admission still verifies the attempt audit, failure result and live HEAD.
+    """
+    if not isinstance(reason, str):
+        return None
+    if reason.startswith("StepExecutionError: CI_STATUS_UNAVAILABLE:"):
+        return "CI_STATUS_UNAVAILABLE"
+    if reason == "ValueError: CI_CHECK_NAME_AMBIGUOUS":
+        return "CI_CHECK_NAME_AMBIGUOUS"
+    if reason == "ValueError: CI_CHECK_IDENTITY_UNVERIFIED":
+        return "CI_CHECK_IDENTITY_UNVERIFIED"
+    return None
+
+
 def resume_candidate(entry: dict) -> bool:
     record = entry.get("execution")
     reason = entry.get("stopped_reason")
@@ -337,7 +477,7 @@ def resume_candidate(entry: dict) -> bool:
             and result.get("verdict") == "OPERATOR_REQUIRED")
         or (record.get("stage") == "WAIT_CI" and (
             (record.get("status") == "SUCCEEDED" and reason.startswith("CI_OPERATOR_REQUIRED:"))
-            or (record.get("status") == "FAILED" and reason.startswith("StepExecutionError: CI_STATUS_UNAVAILABLE:"))
+            or (record.get("status") == "FAILED" and failed_poll_code(reason) is not None)
         ))
     )
 
@@ -406,8 +546,10 @@ def validate_resume(orch: Any, pid: str, *, pending: bool = False) -> dict:
                 or any(a.get("attempt_id") == aid for a in entry.get("step_attempt_admissions", []))):
             raise ValueError("CI_RESUME_POLL_EVIDENCE_INVALID")
         if record["status"] == "FAILED":
-            if (result.execution_status != "FAILED" or result.error_code != "CI_STATUS_UNAVAILABLE"
-                    or record.get("reason_code") != "CI_STATUS_UNAVAILABLE"):
+            code = failed_poll_code(candidate["stopped_reason"])
+            category = "ENVIRONMENT" if code == "CI_STATUS_UNAVAILABLE" else "PROTOCOL"
+            if (code is None or result.execution_status != "FAILED" or result.error_code != code
+                    or result.failure_category != category or record.get("reason_code") != code):
                 raise ValueError("CI_RESUME_RESULT_INVALID")
         elif (result.execution_status, result.functional_outcome, result.verdict) != (
                 "SUCCEEDED", "BLOCKED", "CI_OPERATOR_REQUIRED"):

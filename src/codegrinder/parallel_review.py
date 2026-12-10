@@ -248,7 +248,7 @@ def _observe_run(wt: Path, repo: str, head: str, run_id: int, *, limit: int = MA
     except (OSError, subprocess.TimeoutExpired, ValueError, AuthenticationFailure):
         return [], "UNAVAILABLE"
     if (response.returncode or not isinstance(data, dict) or data.get("databaseId") != run_id
-            or data.get("headSha") != head or data.get("event") != "pull_request"
+            or data.get("headSha") != head or data.get("event") not in ("pull_request", "push")
             or not isinstance(data.get("url"), str)
             or data["url"].lower() != f"https://{repo}/actions/runs/{run_id}".lower()
             or not isinstance(data.get("jobs"), list)):
