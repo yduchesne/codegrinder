@@ -495,6 +495,10 @@ Codegrinder does **not** keep its operational checkpoint inside the project's Gi
 ├── logs/
 │   ├── _run/
 │   └── <PR-ID>/
+├── fixtures/
+│   ├── operations/
+│   ├── instances/
+│   └── private/
 └── ... other workflow artifacts / checkpoints
 ```
 
@@ -503,6 +507,150 @@ The `<workflow-id>` is the **first 20 lowercase hexadecimal characters** (`0`–
 `state.json` is the durable **workflow index/checkpoint**, not a substitute for GitHub or the worktree. It records frozen workflow inputs/adapter identities and per-PR progress: current stage, fixup count, plan/feedback and coding-result references, published PR number/URL/HEAD, accepted review HEAD, merge evidence, and the current execution record (attempt ID, stage, status, baseline, process identity, recovery decision, and terminal evidence where available). The per-attempt JSON files form an audit journal so an interrupted `RUNNING` checkpoint can be correlated with a **specific** invocation. They include baseline Git HEAD, fingerprint of tracked/staged/untracked worktree changes, process identity (including Linux boot and process-start identifiers when available), and sanitized terminal evidence. Raw agent transcripts and secrets are not copied into these records.
 
 State and attempt-journal writes use atomic replacement and file/directory `fsync`. The workflow has a single-runner lock; another invocation cannot concurrently mutate the same workflow. The orchestrator uses its saved state to decide **what to inspect**; it does not interpret saved stage labels or `DONE` as proof that external operations happened.
+
+### Fixture lifecycle journal (internal, FIXTURE-02)
+
+FIXTURE-02 adds an internal, provider-neutral fixture lifecycle implementation
+inside the workflow state root. It is not reachable from `grind run`,
+`grind resume`, `grind explain` or any CLI command, and fixture-enabled public
+execution still fails with `FIXTURE_EXECUTION_UNAVAILABLE`.
+
+The private `fixtures/` tree is protected by `0700` directories and `0600`
+records. `operations/` journals one fixture set for one intended
+`CODE`, `CODE_FIXUP` or `VERIFY` Step Attempt; `instances/` journals one
+unpredictable resource-allocation identity per required fixture, including the
+validated original declaration snapshot, its canonical SHA-256, trusted-source
+provenance and non-secret provider context. `private/` is bounded provider
+scratch space. Connection environments and credential values are never
+written to these records, ordinary attempt journals, prompts or diagnostics.
+An absent `fixtures/` root or selected record directory is an empty fresh
+journal. Metadata or enumeration failure for an observed root or record
+directory is fixed invalid-record evidence and stops recovery and preparation
+before effects; symlinks, non-directories and non-private modes are invalid.
+
+The operation intent and every selected instance intent are durable before any
+per-instance scratch directory is created or normal provisioning begins. An
+entire selection is checked against the one MiB per-record journal limit before
+the first intent write, including conservative later error and cleanup fields.
+Fixture writes bound the exact serialized UTF-8 bytes that are persisted, so a
+written record remains within the reader's limit. Reads also enforce the one
+MiB bound on bytes actually received after the initial file-size check, so a
+record that grows during a read is rejected before decoding or parsing.
+Returned provider handles
+must match the pinned instance and contain a tuple of nonempty string resource
+IDs before conversion; an invalid or oversized handle leaves the original
+intent readable for ownership-proven inspection and cleanup. A launched process
+identity is also checked against the future operation bound before `ACTIVE` is
+saved; an oversized identity retains uncertain launch evidence and resources.
+An incomplete intent set remains uncertain on recovery; it does not authorize
+provider effects. Each new scratch directory carries a private, fsynced marker
+binding the operation and instance IDs to that directory's device and inode.
+For every selected instance, marker-file, child-directory and `private/`
+directory fsyncs complete in that order before the first provider callback.
+Preparation checks ownership of every selected scratch directory before and
+after each provider validation, provisioning and readiness callback, including
+when a callback fails or interrupts. A changed or absent path quarantines the
+operation before any later callback, `READY` publication or preparation cleanup.
+Provider exports are checked against the pinned declaration and copied into a
+detached, immutable transient connection before `READY` is recorded. Later
+provider mutation cannot change the session's qualification inputs; export
+values remain outside durable and redacted evidence.
+Recovery validates that marker with nofollow reads before any provider or
+deletion effect; an absent path still requires the existing ownership-specific
+provider checks. A markerless, replaced or otherwise unproven path quarantines
+the whole operation and is retained, including after a crash before uncertainty
+can be journaled. Each completed phase is atomically
+replaced and fsynced. The explicit phases are `INTENT`, `PROVISIONING`,
+`PROVISIONED`, `READY`, `LAUNCHING`, `ACTIVE`, `QUIESCING`,
+`CLEANUP_PENDING`, `CLEANED` and `UNCERTAIN`; failures retain a separate safe
+error code and phase instead of a fabricated successful state. Operation and
+instance identities are bound to their canonical storage paths; a displaced,
+duplicate or otherwise malformed record is quarantined as uncertain before any
+observer, provider or journal effect, so a bad body can never direct cleanup.
+Workload launch evidence, process identity and operation phase must form a
+lifecycle-produced combination; malformed state is uncertain rather than a
+safe-to-clean assumption. Invalid instance ordering or validation is reported
+as fixed uncertain evidence without rewriting the operation or instance
+records. An instance sequence must name that instance's own position in its
+operation's ordered instance list; a swapped or foreign sequence can neither
+authorize effects nor render completion. Retained identities are canonical
+instance IDs sourced only from a fully validated operation or independently
+canonical instance identity evidence; malformed embedded text and IDs taken
+solely from an invalid operation list are never returned. Cleanup disposition is a finite,
+ownership-specific outcome, never free-form persisted text. Owned resources are
+destroyed only after the workload process is proven `EXITED`, in reverse
+acquisition order, and only after provider inspection tied to the original
+instance. Borrowed external fixtures are never destroyed. `CLEANED` means the
+applicable provider outcome is proven and the instance's private scratch path
+is absent: scratch removal is part of completed cleanup, and a local removal
+failure or crash stays durably pending. Recovery retries only local removal
+after fresh validation and, for owned instances, a proven `ABSENT` inspection;
+it never repeats a proven destroy or a completed provider outcome. Recovery
+reads the pinned private snapshot, never current TOML, and never replays an
+uncertain workload launch. Real provider connectivity remains deferred to the
+later fixture roadmap PRs; this internal lifecycle does not qualify it. The
+manager requires the existing single-runner lock; it does not nest or replace
+it. Lock authority is caller-owned and thread-bound: only the exact process
+and thread inside the live `single_runner` lease, using the same live
+`runner.lock` descriptor and file identity, may prepare, journal, run or abort
+a nonempty fixture operation. The authority check verifies the recorded
+descriptor itself still holds the exclusive lease; a conflicting probe alone
+does not establish ownership. A foreign lock holder, a copied context, a
+released or replaced lease, or an inherited/closed descriptor is rejected
+before any effect.
+Provider exports are copied during preparation into exact built-in, nonempty
+strings, detached from provider mappings and string subclasses. Later provider
+mutation cannot change qualification inputs. Export values are absent from
+durable records and redacted views. Journal readers contain metadata, read and
+close failures as fixed `FIXTURE_RECORD_INVALID` evidence, attempt closure of
+every opened record descriptor, and never parse partial bytes.
+Nonempty preparation reconciles the entire workflow fixture journal before
+allocating or provisioning a new operation. It proceeds only when every
+reconciliation result is proven cleaned; retained operations and journal
+anomalies require recovery first.
+
+A prepared nonempty session is one-shot. Before qualification, admission or
+launch it reloads and revalidates the operation and every instance record,
+requires an unused in-memory session, freshly verified `READY` evidence and
+proven scratch ownership for every instance. Scratch and records are rechecked
+after qualification and after admission, including callback failures and
+interrupts, before error writes, cleanup or launch. Changed, cleaned, uncertain
+or otherwise stale records are rejected with the fixed safe stale code and no
+writes. After admission has been invoked, stale rejection is an execution error;
+before admission it remains a lifecycle stale error. Session effects also require the
+read-only identity pre-scan: a duplicate or displaced operation or instance
+claim affecting the session's operation is stale before any callback,
+provider or cleanup effect. The scanned canonical operation must equal the
+freshly read operation, and its canonical instance claims must match exactly
+the operation's listed instances; an extra canonical claim is stale even when
+the listed records remain unchanged. An anomaly belonging only to another
+operation does not stale a canonical session. The read-only view uses the same recovery
+identity-claim scan before reporting `CLEANED`: the canonical operation and
+exactly its listed canonical instances must agree, with no claim affecting
+that operation. It also requires validated evidence and scratch absence, so it
+never presents completion
+while a referenced private path remains; it performs no repair or journal
+write. It classifies each referenced instance from the validated record phase
+and scratch presence rather than its rendered error code: any missing,
+malformed or valid non-`CLEANED` instance takes precedence and yields
+`FIXTURE_RECORD_INVALID`, and only an otherwise valid set yields
+`FIXTURE_CLEANUP_INCOMPLETE` for residual scratch. Non-string stages in persisted
+operation or instance records are malformed evidence and produce the fixed
+`FIXTURE_RECORD_INVALID` code. Selected constructed fixture specs are round-tripped
+through the
+existing declaration parser before allocation, reconciliation or any journal
+or provider effect, and an invalid selection leaves no persisted snapshot. A
+launched workload is bound only to a validated non-secret Linux process
+identity (`pid`, canonical boot ID and nonzero process-start ticks). Malformed
+launch results, exceptions and
+interrupts retain owned resources as uncertain; the return value of
+quiescence is never substituted for the saved identity. Recovery probes the
+original recorded identity, refuses owned destruction unless it is proven
+`EXITED`, and never replays a launch. Durable error codes come from the fixed
+lifecycle set; caller-supplied or unknown historical codes are malformed
+evidence. JSON writes are shared with the original `engine.atomic_json`
+contract; that import remains available. Public fixture execution remains
+unavailable.
 
 ## Read-only diagnostic collection
 

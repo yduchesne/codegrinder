@@ -270,8 +270,9 @@ contracts and boundaries.
 ## Fixture terms
 
 See [Fixture architecture](FIXTURE_ARCHITECTURE.md) for the normative design.
-FIXTURE-01 implements declarations/contracts only; remaining lifecycle and
-CLI behavior is planned.
+FIXTURE-02 implements internal declarations, provider contracts, lifecycle,
+persistence and recovery only; public fixture execution and CLI behavior
+remain unavailable.
 
 | Term | Definition and boundary |
 | --- | --- |
@@ -279,7 +280,11 @@ CLI behavior is planned.
 | **FixtureSpec** | Immutable, validated non-secret named provider declaration. |
 | **FixtureProvider** | Provider-specific service provisioning, readiness, inspection and owned cleanup contract; not a SandboxProvider. |
 | **FixtureManager** | Orchestrator-owned resolver and lifecycle/recovery coordinator. |
-| **Fixture instance** | One uniquely identified service allocation or borrowed-service binding, scoped to an attempt or an explicit operator operation. |
+| **Runner lock authority** | Caller-owned, process- and thread-bound permission derived from the live `single_runner` lease, its open `runner.lock` descriptor and that file's device/inode identity. Another process holding the lock file, an inherited or copied context, a released lease or a replaced lock path is not authority. |
+| **Fixture session** | One prepared internal fixture set and its workload-boundary seam. A nonempty session is one-shot and may qualify, admit and launch at most once, only after freshly revalidated `READY` records; later lifecycle work belongs to recovery. |
+| **Fixture instance** | One uniquely identified service allocation or borrowed-service binding, scoped to an attempt or an explicit operator operation. Its unpredictable `instance_id` is distinct from the logical fixture ID and the Step Attempt operation ID. |
+| **Fixture operation** | One internal fixture set for one intended `CODE`, `CODE_FIXUP` or `VERIFY` Step Attempt, identified by the journaled attempt ID rather than the one-based agent budget number. |
+| **Fixture lifecycle journal** | Private protected records of operation intent, pinned declaration snapshot, provenance, phases, provider handle, workload binding, validated non-secret process identity, fixed safe error evidence and a finite cleanup disposition. Operation and instance identities are bound to their canonical storage paths; displaced, duplicate or malformed records are uncertain and never authorize effects. `CLEANED` also requires the instance private scratch path to be absent. It never contains connection environments or credential values. |
 | **FixtureHandle** | Opaque non-secret resource and ownership identity, separate from transient FixtureConnection environment. |
 | **Owned fixture** | Workflow-attempt or explicit operator-owned disposable infrastructure; only its owner may destroy it. |
 | **External fixture** | Borrowed test service; Codegrinder checks readiness but never manages its lifecycle. |

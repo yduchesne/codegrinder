@@ -25,6 +25,15 @@ the commit; developers must resolve findings rather than bypass them.
 | SBOM | Production dependencies from `uv.lock` | Locked export, generation, structural and strict schema validation required |
 | pytest | Unit and mock-adapter integration tests | At least 85% statement+branch-aware coverage |
 
+The CI full-history scan reads `security/.gitleaksignore`, which contains
+**one exact historical fingerprint** for the synthetic redaction sentinel that
+was committed at `tests/test_fixture_lifecycle.py:41` in the frozen
+FIXTURE-02 candidate. That value is a test fixture, not a credential. The
+ignore entry is commit-, file-, line-, rule- and fingerprint-specific; no
+wildcard, file-wide, rule-wide or commit-wide exception is authorized. Any
+additional finding requires diagnosis and a reviewed fix, not a broader
+allowlist.
+
 ## SBOM generation and validation
 
 The `cyclonedx-bom` CLI does not directly ingest `uv.lock`. Instead, the SBOM

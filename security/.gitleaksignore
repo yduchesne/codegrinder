@@ -1,0 +1,2 @@
+# Synthetic redaction-test sentinel in the frozen FIXTURE-02 candidate; not a credential.
+2b98b0f10cd6434049d015fbb2b059ed80bcab51:tests/test_fixture_lifecycle.py:generic-api-key:41
