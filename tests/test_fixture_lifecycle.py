@@ -2124,15 +2124,15 @@ def test_t7_crash_after_operation_phase_recovers_without_replay(env, operation_p
 def test_a1_misplaced_operation_is_quarantined_without_effects(env):
     with engine.single_runner(env.state):
         prepare(
+            manager_for(env), env, specs={"alpha": external_spec()},
+            operation_id="D04-G-001-VERIFY", pr_id="D04-G", stage="VERIFY",
+        )
+        prepare(
             manager_for(env), env, specs={"container": owned_spec()},
             operation_id="D04-F-001-CODE", pr_id="D04-F", stage="CODE",
         )
         owned_operation = read_operation(env, "D04-F-001-CODE")
         owned_instance_ids = list(owned_operation["instance_ids"])
-        prepare(
-            manager_for(env), env, specs={"alpha": external_spec()},
-            operation_id="D04-G-001-VERIFY", pr_id="D04-G", stage="VERIFY",
-        )
     store = FixtureStore(env.state)
     source = store.operation_path("D04-F-001-CODE")
     target = store.operation_path("D04-F-002-CODE")
@@ -2867,11 +2867,11 @@ def test_f1_session_identity_pre_scan_rejects_duplicate_claims(env, claim):
 
 def test_f1_unrelated_operation_anomaly_does_not_stale_canonical_session(env):
     with engine.single_runner(env.state):
-        canonical = prepare(manager_for(env), env, specs={"alpha": external_spec()})
         prepare(
             manager_for(env), env, specs={"beta": external_spec("beta", "BETA_URL")},
             operation_id="D04-G-001-VERIFY", pr_id="D04-G", stage="VERIFY",
         )
+        canonical = prepare(manager_for(env), env, specs={"alpha": external_spec()})
         store = FixtureStore(env.state)
         other = store.operation_path("D04-G-001-VERIFY")
         duplicate = store.operation_path("D04-G-002-VERIFY")
@@ -2908,11 +2908,11 @@ def test_f1_session_scan_error_fails_closed_as_stale(env):
 @pytest.mark.parametrize("record_kind", ["operation", "instance"])
 @pytest.mark.parametrize("bad_stage", [["private-stage-marker"], {"private-stage-marker": True}])
 def test_f2_non_string_journal_stage_is_fixed_uncertainty(env, record_kind, bad_stage):
-    with engine.single_runner(env.state):
-        prepare(manager_for(env), env, specs={"container": owned_spec()})
     store, other_id, _ = _scratch_free_cleaned(
         env, operation_id="D04-G-001-VERIFY", pr_id="D04-G", stage="VERIFY",
     )
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
     operation_id = "D04-F-001-CODE"
     operation = store.read_operation(operation_id)
     instance_id = operation["instance_ids"][0]
@@ -3126,6 +3126,170 @@ def _journal_bytes(store):
         path: path.read_bytes()
         for path in (*store.operation_paths(), *store.instance_paths())
     }
+
+
+def _f1_launching_operation(env):
+    operation_id = "D04-F-001-CODE"
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, operation_id=operation_id)
+        store = FixtureStore(env.state)
+        operation = store.read_operation(operation_id)
+        instance_id = operation["instance_ids"][0]
+        operation["phase"] = FixturePhase.LAUNCHING.value
+        operation["workload"] = {"launched": False, "process": None}
+        store.write_operation(operation)
+    return store, operation_id, instance_id
+
+
+@pytest.mark.parametrize("operation_id, pr_id, stage", [
+    ("D04-F-002-FIXUP", "D04-F", "CODE_FIXUP"),
+    ("D04-F-002-VERIFY", "D04-F", "VERIFY"),
+    ("D04-G-001-CODE", "D04-G", "CODE"),
+])
+def test_f1n_other_stage_or_pr_launching_blocks_preparation(
+    env, monkeypatch, operation_id, pr_id, stage,
+):
+    store, old_id, instance_id = _f1_launching_operation(env)
+    old_operation = store.operation_path(old_id).read_bytes()
+    old_instance = store.instance_path(instance_id).read_bytes()
+    marker = (store.private / instance_id / ".codegrinder-owner").read_bytes()
+    before = _journal_bytes(store)
+    private_paths = set(store.private.iterdir())
+    ledger = list(env.ledger)
+    with engine.single_runner(env.state):
+        result, = recovery_for(env).reconcile()
+        assert result.operation_id == old_id
+        assert result.phase == FixturePhase.LAUNCHING.value
+        assert result.code == "FIXTURE_WORKLOAD_UNKNOWN"
+        assert not result.cleaned
+        manager = manager_for(env)
+        allocated = []
+        monkeypatch.setattr(manager.store, "new_instance_id", lambda reserved: allocated.append(reserved))
+        with pytest.raises(FixturePreparationError) as caught:
+            prepare(manager, env, operation_id=operation_id, pr_id=pr_id, stage=stage)
+    assert caught.value.code == "FIXTURE_RECOVERY_REQUIRED"
+    assert caught.value.evidence["code"] == "FIXTURE_WORKLOAD_UNKNOWN"
+    assert allocated == []
+    assert _journal_bytes(store) == before
+    assert store.operation_path(old_id).read_bytes() == old_operation
+    assert store.instance_path(instance_id).read_bytes() == old_instance
+    assert (store.private / instance_id / ".codegrinder-owner").read_bytes() == marker
+    assert set(store.private.iterdir()) == private_paths
+    assert store.read_operation(operation_id) is None
+    assert env.ledger == ledger
+
+
+@pytest.mark.parametrize("bad_stage", [["private-stage-marker"], {"private-stage-marker": True}])
+def test_f1m_malformed_other_stage_blocks_preparation_without_leaking(env, bad_stage, monkeypatch):
+    store, old_id, instance_id = _f1_launching_operation(env)
+    old = store.read_operation(old_id)
+    old["stage"] = bad_stage
+    atomic_json(store.operation_path(old_id), old)
+    before = _journal_bytes(store)
+    private_paths = set(store.private.iterdir())
+    marker = (store.private / instance_id / ".codegrinder-owner").read_bytes()
+    ledger = list(env.ledger)
+    with engine.single_runner(env.state):
+        result, = recovery_for(env).reconcile()
+        assert (result.operation_id, result.phase, result.code, result.cleaned) == (
+            old_id, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False,
+        )
+        manager = manager_for(env)
+        allocated = []
+        monkeypatch.setattr(manager.store, "new_instance_id", lambda reserved: allocated.append(reserved))
+        with pytest.raises(FixturePreparationError) as caught:
+            prepare(manager, env, operation_id="D04-F-002-VERIFY", stage="VERIFY")
+    assert caught.value.code == "FIXTURE_RECOVERY_REQUIRED"
+    assert caught.value.evidence["code"] == "FIXTURE_RECORD_INVALID"
+    assert "private-stage-marker" not in str(caught.value)
+    assert "private-stage-marker" not in repr(caught.value.evidence)
+    assert allocated == []
+    assert _journal_bytes(store) == before
+    assert set(store.private.iterdir()) == private_paths
+    assert (store.private / instance_id / ".codegrinder-owner").read_bytes() == marker
+    assert store.read_operation("D04-F-002-VERIFY") is None
+    assert env.ledger == ledger
+
+
+def test_f1a_orphan_other_pr_blocks_preparation(env, monkeypatch):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env)
+        store = FixtureStore(env.state)
+        old_id = "D04-F-001-CODE"
+        old_instance_id = store.read_operation(old_id)["instance_ids"][0]
+        result, = recovery_for(env).reconcile(operation_id=old_id)
+        assert result.cleaned
+        orphan_id = "D04-G-001-VERIFY"
+        orphan_instance_id = "a" * 32
+        orphan = store.read_instance(old_instance_id)
+        orphan["operation_id"] = orphan_id
+        orphan["pr_id"] = "D04-G"
+        orphan["stage"] = "VERIFY"
+        orphan["instance_id"] = orphan_instance_id
+        orphan["context"]["instance_id"] = orphan_instance_id
+        orphan["context"]["private_directory"] = str(store.private / orphan_instance_id)
+        store.write_instance(orphan)
+        assert store.read_operation(orphan_id) is None
+        before = _journal_bytes(store)
+        private_paths = set(store.private.iterdir())
+        ledger = list(env.ledger)
+        results = recovery_for(env).reconcile()
+        assert any(item.operation_id == orphan_id and not item.cleaned
+                   and item.code == "FIXTURE_RECORD_INVALID" for item in results)
+        assert any(item.operation_id == old_id and item.cleaned for item in results)
+        manager = manager_for(env)
+        allocated = []
+        monkeypatch.setattr(manager.store, "new_instance_id", lambda reserved: allocated.append(reserved))
+        with pytest.raises(FixturePreparationError) as caught:
+            prepare(manager, env, operation_id="D04-H-001-CODE", pr_id="D04-H")
+    assert caught.value.code == "FIXTURE_RECOVERY_REQUIRED"
+    assert allocated == []
+    assert _journal_bytes(store) == before
+    assert set(store.private.iterdir()) == private_paths
+    assert store.read_operation("D04-H-001-CODE") is None
+    assert env.ledger == ledger
+
+
+def test_f1p_cleaned_other_stage_allows_fresh_preparation(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env)
+        store = FixtureStore(env.state)
+        old_instance_id = store.read_operation("D04-F-001-CODE")["instance_ids"][0]
+        result, = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert result.cleaned
+        assert not (store.private / old_instance_id).exists()
+        ledger = list(env.ledger)
+        prepare(manager_for(env), env, operation_id="D04-F-002-FIXUP", stage="CODE_FIXUP")
+    new_operation = store.read_operation("D04-F-002-FIXUP")
+    assert new_operation["phase"] == FixturePhase.READY.value
+    assert new_operation["instance_ids"][0] != old_instance_id
+    assert [entry[1] for entry in env.ledger[len(ledger):]] == [
+        "validate", "provision", "await_ready",
+    ]
+
+
+def test_f1p_ready_other_pr_is_cleaned_before_new_provision(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env)
+        store = FixtureStore(env.state)
+        old_id = "D04-F-001-CODE"
+        old_instance_id = store.read_operation(old_id)["instance_ids"][0]
+        assertions = []
+
+        def inspect_old_before_new_provision(new_instance_id):
+            assert store.read_operation(old_id)["phase"] == FixturePhase.CLEANED.value
+            assert not (store.private / old_instance_id).exists()
+            assert new_instance_id != old_instance_id
+            assertions.append(new_instance_id)
+
+        env.external.on_provision = inspect_old_before_new_provision
+        ledger = list(env.ledger)
+        prepare(manager_for(env), env, operation_id="D04-G-001-CODE", pr_id="D04-G")
+    assert assertions == store.read_operation("D04-G-001-CODE")["instance_ids"]
+    assert [entry[1] for entry in env.ledger[len(ledger):]] == [
+        "validate", "provision", "await_ready",
+    ]
+    assert store.read_operation(old_id)["phase"] == FixturePhase.CLEANED.value
 
 
 @pytest.mark.parametrize("fixture_ids", [("alpha",), ("alpha", "beta")])
@@ -3558,11 +3722,11 @@ def test_f2_swapped_sequence_stales_session_before_callbacks(env):
 def test_f3_displaced_noncanonical_instance_id_is_not_retained(env):
     marker = "noncanonical-" + "embedded-marker"
     with engine.single_runner(env.state):
-        prepare(manager_for(env), env, specs={"alpha": external_spec()})
         prepare(
             manager_for(env), env, specs={"beta": external_spec("beta", "BETA_URL")},
             operation_id="D04-G-001-VERIFY", pr_id="D04-G", stage="VERIFY",
         )
+        prepare(manager_for(env), env, specs={"alpha": external_spec()})
         store = FixtureStore(env.state)
         operation = store.read_operation("D04-F-001-CODE")
         instance_id = operation["instance_ids"][0]
@@ -3994,10 +4158,13 @@ def test_late_scratch_collision_retains_occupant_and_uncertain_records(env):
         assert _state_bytes(env.state) == before
         assert (occupant / "marker").read_bytes() == b"unrelated occupant"
         assert env.ledger == []
-        prepare(
-            manager_for(env), env, operation_id="D04-G-001-CODE", pr_id="D04-G",
-            specs={"beta": external_spec("beta", "BETA_URL")},
-        )
+        with pytest.raises(FixturePreparationError, match="FIXTURE_RECOVERY_REQUIRED"):
+            prepare(
+                manager_for(env), env, operation_id="D04-G-001-CODE", pr_id="D04-G",
+                specs={"beta": external_spec("beta", "BETA_URL")},
+            )
+        assert _state_bytes(env.state) == before
+        assert env.ledger == []
 
 
 # Correction Cycle 6: scratch ownership survives crashes and session callbacks.

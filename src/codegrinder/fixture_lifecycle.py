@@ -1871,7 +1871,7 @@ class FixtureManager:
             )
         outstanding = FixtureRecovery(
             store=self.store, registry=self.registry, clock=self.clock
-        ).reconcile(pr_id=pr_id, stage=stage)
+        ).reconcile()
         retained = [result for result in outstanding if not result.cleaned]
         if retained:
             raise FixturePreparationError(

@@ -576,6 +576,10 @@ and thread inside the live `single_runner` lease, using the same live
 a nonempty fixture operation. A foreign lock holder, a copied context, a
 released or replaced lease, or an inherited/closed descriptor is rejected
 before any effect.
+Nonempty preparation reconciles the entire workflow fixture journal before
+allocating or provisioning a new operation. It proceeds only when every
+reconciliation result is proven cleaned; retained operations and journal
+anomalies require recovery first.
 
 A prepared nonempty session is one-shot. Before qualification, admission or
 launch it reloads and revalidates the operation and every instance record,
