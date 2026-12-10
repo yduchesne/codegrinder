@@ -536,8 +536,12 @@ Workload launch evidence, process identity and operation phase must form a
 lifecycle-produced combination; malformed state is uncertain rather than a
 safe-to-clean assumption. Invalid instance ordering or validation is reported
 as fixed uncertain evidence without rewriting the operation or instance
-records, and any retained identities come only from the already validated
-operation. Cleanup disposition is a finite,
+records. An instance sequence must name that instance's own position in its
+operation's ordered instance list; a swapped or foreign sequence can neither
+authorize effects nor render completion. Retained identities are canonical
+instance IDs sourced only from a fully validated operation or independently
+canonical instance identity evidence; malformed embedded text and IDs taken
+solely from an invalid operation list are never returned. Cleanup disposition is a finite,
 ownership-specific outcome, never free-form persisted text. Owned resources are
 destroyed only after the workload process is proven `EXITED`, in reverse
 acquisition order, and only after provider inspection tied to the original
@@ -569,7 +573,11 @@ provider or cleanup effect. An anomaly belonging only to another operation
 does not stale a canonical session. The read-only view qualifies `CLEANED` by
 both validated evidence and scratch absence, so it never presents completion
 while a referenced private path remains; it performs no repair or journal
-write. Selected constructed fixture specs are round-tripped through the
+write. It classifies each referenced instance from the validated record phase
+and scratch presence rather than its rendered error code: any missing,
+malformed or valid non-`CLEANED` instance takes precedence and yields
+`FIXTURE_RECORD_INVALID`, and only an otherwise valid set yields
+`FIXTURE_CLEANUP_INCOMPLETE` for residual scratch. Selected constructed fixture specs are round-tripped through the
 existing declaration parser before allocation, reconciliation or any journal
 or provider effect, and an invalid selection leaves no persisted snapshot. A
 launched workload is bound only to a validated non-secret Linux process

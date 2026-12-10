@@ -26,7 +26,7 @@ import secrets
 import shutil
 import stat
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -562,8 +562,15 @@ def _validate_instance(
             raise _record_error("instance workflow identity does not match its operation")
         if record.get("trusted_source") != operation.get("trusted_source"):
             raise _record_error("instance provenance does not match its operation")
-        if sequence >= len(operation.get("instance_ids", ())):
+        operation_instance_ids = operation.get("instance_ids")
+        if not isinstance(operation_instance_ids, list):
+            raise _record_error("operation instance identity list is invalid")
+        if sequence >= len(operation_instance_ids):
             raise _record_error("instance sequence is outside its operation")
+        # A sequence names this instance's own position; a swapped or foreign
+        # sequence must never authorize effects or render completion.
+        if operation_instance_ids[sequence] != instance_id:
+            raise _record_error("instance sequence does not identify its operation instance")
     handle_value = record.get("handle")
     handle = None
     if handle_value is not None:
@@ -782,20 +789,22 @@ class FixtureStore:
             raise FixtureLifecycleError("FIXTURE_OPERATION_NOT_FOUND", operation_id=operation_id)
         _validate_operation(operation)
         fixtures = []
+        views = []
         for instance_id in operation["instance_ids"]:
-            fixtures.append(self._redacted_instance(operation, instance_id))
+            fixture, view = self._redacted_instance(operation, instance_id)
+            fixtures.append(fixture)
+            views.append(view)
         error = operation.get("error") or {}
         phase, error_code = operation["phase"], error.get("code")
         if phase == FixturePhase.CLEANED.value:
             # A read-only view never claims completion while a referenced
             # instance is invalid, unclean or still owns private scratch.
-            if any(fixture.get("error_code") == "FIXTURE_CLEANUP_INCOMPLETE" for fixture in fixtures):
-                phase, error_code = FixturePhase.UNCERTAIN.value, "FIXTURE_CLEANUP_INCOMPLETE"
-            elif any(
-                "fixture_id" not in fixture or fixture.get("phase") != FixturePhase.CLEANED.value
-                for fixture in fixtures
-            ):
+            # Classification uses validated record phase, never rendered text.
+            invalid = (_InstanceView.MISSING, _InstanceView.INVALID, _InstanceView.UNCLEAN)
+            if any(view in invalid for view in views):
                 phase, error_code = FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID"
+            elif any(view is _InstanceView.CLEANED_SCRATCH for view in views):
+                phase, error_code = FixturePhase.UNCERTAIN.value, "FIXTURE_CLEANUP_INCOMPLETE"
         return {
             "operation_id": operation["operation_id"],
             "pr_id": operation["pr_id"],
@@ -807,28 +816,34 @@ class FixtureStore:
             "fixtures": fixtures,
         }
 
-    def _redacted_instance(self, operation: dict, instance_id: str) -> dict:
+    def _redacted_instance(self, operation: dict, instance_id: str) -> tuple[dict, _InstanceView]:
         try:
             record = self.read_instance(instance_id)
         except FixtureLifecycleError:
             return {"instance_id": instance_id, "phase": FixturePhase.UNCERTAIN.value,
-                    "error_code": "FIXTURE_RECORD_INVALID"}
+                    "error_code": "FIXTURE_RECORD_INVALID"}, _InstanceView.MISSING
         if record is None:
             return {"instance_id": instance_id, "phase": FixturePhase.UNCERTAIN.value,
-                    "error_code": "FIXTURE_RECORD_INVALID"}
+                    "error_code": "FIXTURE_RECORD_INVALID"}, _InstanceView.MISSING
         try:
             _validate_instance(
                 record, expected_operation_id=operation["operation_id"], store=self, operation=operation
             )
         except FixtureLifecycleError as exc:
-            return {"instance_id": instance_id, "phase": FixturePhase.UNCERTAIN.value, "error_code": exc.code}
+            return {"instance_id": instance_id, "phase": FixturePhase.UNCERTAIN.value,
+                    "error_code": exc.code}, _InstanceView.INVALID
         error = record.get("error") or {}
         validated_cleanup = _validate_cleanup(
             FixtureOwnership(record["ownership"]), record.get("cleanup")
         )
         phase, error_code = record["phase"], error.get("code")
-        if phase == FixturePhase.CLEANED.value and _private_path_present(self, record):
-            phase, error_code = FixturePhase.UNCERTAIN.value, "FIXTURE_CLEANUP_INCOMPLETE"
+        view = _InstanceView.UNCLEAN
+        if phase == FixturePhase.CLEANED.value:
+            if _private_path_present(self, record):
+                view = _InstanceView.CLEANED_SCRATCH
+                phase, error_code = FixturePhase.UNCERTAIN.value, "FIXTURE_CLEANUP_INCOMPLETE"
+            else:
+                view = _InstanceView.CLEANED
         return {
             "fixture_id": record["fixture_id"],
             "provider": record["provider"],
@@ -841,7 +856,7 @@ class FixtureStore:
                 "destroyed": validated_cleanup["destroyed"],
                 "disposition": validated_cleanup["disposition"],
             },
-        }
+        }, view
 
 
 # ---------------------------------------------------------------------------
@@ -885,6 +900,16 @@ def _provider_status(provider: FixtureProvider, spec: FixtureSpec, context: Fixt
         return FixtureStatus(status).value
     except (TypeError, ValueError):
         return FixtureStatus.UNKNOWN.value
+
+
+class _InstanceView(StrEnum):
+    """Internal classification of one referenced instance for the view."""
+
+    MISSING = "MISSING"
+    INVALID = "INVALID"
+    UNCLEAN = "UNCLEAN"
+    CLEANED_SCRATCH = "CLEANED_SCRATCH"
+    CLEANED = "CLEANED"
 
 
 def _private_path(store: FixtureStore, record: dict) -> Path | None:
@@ -1877,6 +1902,24 @@ class FixtureRecoveryResult:
     retained_instance_ids: tuple[str, ...] = ()
 
 
+def _validated_instance_ids(operation: object) -> tuple[str, ...]:
+    """Return displayable IDs only from a fully validated operation record."""
+    if not isinstance(operation, dict):
+        return ()
+    try:
+        _validate_operation(operation)
+    except FixtureLifecycleError:
+        return ()
+    return tuple(operation["instance_ids"])
+
+
+def _canonical_instance_ids(values: Iterable[object] | None) -> tuple[str, ...]:
+    """Return only canonical instance identities from the given candidates."""
+    if values is None or isinstance(values, (str, bytes)):
+        return ()
+    return tuple(item for item in values if isinstance(item, str) and _INSTANCE_ID.fullmatch(item))
+
+
 @dataclass
 class _RecoveryScan:
     """Read-only pre-scan of canonical and displaced journal records."""
@@ -1889,7 +1932,7 @@ class _RecoveryScan:
 
     def affect(self, operation_id: str, *instance_ids: str) -> None:
         retained = self.affected.setdefault(operation_id, set())
-        retained.update(item for item in instance_ids if isinstance(item, str) and item)
+        retained.update(_canonical_instance_ids(instance_ids))
 
 
 class FixtureRecovery:
@@ -1976,7 +2019,9 @@ class FixtureRecovery:
         for identifier, paths in op_claims.items():
             canonical_path = self.store.operation_path(identifier)
             if len(paths) > 1 or any(path != canonical_path for path in paths):
-                scan.affect(identifier, *operation_instance_ids.get(identifier, ()))
+                # Quarantine the association even when the operation's list is
+                # not valid enough to display any retained identity.
+                scan.affect(identifier, *_validated_instance_ids(canonical_operations.get(identifier)))
         scan.operations = canonical_operations
 
         instance_claims: dict[str, list[Path]] = {}
@@ -2009,9 +2054,7 @@ class FixtureRecovery:
                         isinstance(embedded_id, str) and embedded_id in identifiers
                     ):
                         affected_operations.add(operation_id)
-                retained_ids = tuple(
-                    item for item in (filename_id, embedded_id) if isinstance(item, str) and item
-                )
+                retained_ids = _canonical_instance_ids((filename_id, embedded_id))
                 if affected_operations:
                     for operation_id in affected_operations:
                         scan.affect(operation_id, *retained_ids)
@@ -2039,9 +2082,7 @@ class FixtureRecovery:
             if not self._valid_operation_id(instance_operation_id):
                 scan.anomalies.append(FixtureRecoveryResult(
                     None, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False,
-                    retained_instance_ids=(
-                        str(record.get("instance_id", "unavailable")),
-                    ),
+                    retained_instance_ids=_canonical_instance_ids((record.get("instance_id"),)),
                 ))
                 continue
             assert isinstance(instance_operation_id, str)
@@ -2049,14 +2090,12 @@ class FixtureRecovery:
         return scan
 
     def _affected_result(self, operation_id: str, scan: _RecoveryScan) -> FixtureRecoveryResult:
-        retained = set(scan.affected.get(operation_id, ()))
-        operation = scan.operations.get(operation_id)
-        if operation is not None and isinstance(operation.get("instance_ids"), list):
-            retained.update(item for item in operation["instance_ids"] if isinstance(item, str))
+        retained = set(_canonical_instance_ids(scan.affected.get(operation_id, ())))
+        # Association with a malformed record does not make an unvalidated
+        # operation list displayable; only independently validated evidence is.
+        retained.update(_validated_instance_ids(scan.operations.get(operation_id)))
         for record in scan.instances.get(operation_id, ()):
-            instance_id = record.get("instance_id")
-            if isinstance(instance_id, str):
-                retained.add(instance_id)
+            retained.update(_canonical_instance_ids((record.get("instance_id"),)))
         return FixtureRecoveryResult(
             operation_id, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False,
             retained_instance_ids=tuple(sorted(retained)),
@@ -2119,8 +2158,8 @@ class FixtureRecovery:
                 continue
             results.append(FixtureRecoveryResult(
                 identifier, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False,
-                retained_instance_ids=tuple(
-                    str(record.get("instance_id", "unavailable")) for record in records
+                retained_instance_ids=_canonical_instance_ids(
+                    tuple(record.get("instance_id") for record in records)
                 ),
             ))
         return tuple(results)
