@@ -53,6 +53,31 @@
           "required_fix": {
             "type": "string",
             "description": "Required resolution; refer to the detailed plan for corrective steps."
+          },
+          "defect_class": {
+            "type": "string",
+            "description": "Concise reusable label for the violated invariant or failure mechanism."
+          },
+          "relationship": {
+            "type": "string",
+            "enum": [
+              "new",
+              "same_class",
+              "incomplete_prior_fix",
+              "regression",
+              "uncertain"
+            ]
+          },
+          "related_findings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Exact earlier historical finding references; empty for new."
+          },
+          "relationship_evidence": {
+            "type": "string",
+            "description": "Concise source/evidence rationale; never include sensitive values."
           }
         },
         "required": [
@@ -61,7 +86,11 @@
           "file",
           "line",
           "description",
-          "required_fix"
+          "required_fix",
+          "defect_class",
+          "relationship",
+          "related_findings",
+          "relationship_evidence"
         ],
         "additionalProperties": false
       }

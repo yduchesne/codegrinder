@@ -215,6 +215,7 @@ def main(argv: list[str] | None = None) -> int:
                 configuration_legacy_prefix_sha256s=configuration.legacy_prefix_sha256s,
                 configuration_definition_data=configuration.definition_data,
                 fixture_specs=configuration.fixtures,
+                reassessment_after_cycles=configuration.reassessment_after_cycles,
                 configuration_merge_mode=configuration.merge_mode, cli_merge_mode=args.merge_mode,
                 recovery_cli_options=recovery_options,
                 roadmap_resume_pr=args.pr if args.command == "resume" and not args.ci else None,

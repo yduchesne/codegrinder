@@ -800,7 +800,7 @@ flowchart TD
   Publish --> Review["REVIEW: Codex receives untrusted coding report,<br/>PR requirements, frozen plan, diff and test evidence"]
   Review -->|PASS| Wait["WAIT_MERGE"]
   Review -->|CHANGES_REQUIRED| Feedback["Persist review-plan-N.md + summary/reference<br/>feedback-N.json"]
-  Feedback --> Replan["REPLAN: Codex gets all feedback history,<br/>prior plan and actual worktree"]
+  Feedback --> Replan["REPLAN: exact current feedback, compact history,<br/>prior plan and actual worktree"]
 ```
 
 Before passing the report to review, the orchestrator independently derives its
@@ -1096,3 +1096,40 @@ The external GitHub Actions run is asynchronous; Codegrinder does not need agent
 ### Budget-exhaustion continuation
 
 The controller adopts valid current attempt limits without a TOML fingerprint gate. Limits may increase or decrease without resetting counters. An append-only `attempt_limit_history` preserves historical limit validation, and each admitted attempt retains its actual agent identity and configuration revision independently of subsequent routing changes. `budget_recovery.py` checks the exhausted stop reason and counts, matching terminal attempt journal and verdict, admission history, exited worker or unlaunched operation, unchanged worktree, allowed paths, pinned plan/feedback and exact PR publication identity. A valid new pending correction handoff is allocated once after sufficient capacity exists. A legacy rejected review may reconstruct the handoff from its immutable pinned plan; a legacy CI failure may recover exact saved job observations. A legacy local VERIFY rejection can retry the deterministic checks on the unchanged snapshot. The state transition is audited separately from the old attempt; a recovered unlaunched step revalidates its admission after interruption. `grind run --pr ID` is ordinary explicit selection, not force selection or a budget reset. Unsupported or ambiguous stops do not receive automatic admission.
+
+## Correction-cycle convergence
+
+REVIEW and REPLAN independently investigate defect classes and violated
+invariants across the affected implementation, including analogous consumers,
+sibling entry points and failure paths. The corrective plan records a source-backed
+closure matrix and meaningful test oracles under its existing headings; only
+the validated REPLAN becomes coding authority. In-scope corrections of existing
+obligations are not scope expansion. Out-of-scope architecture or acceptance
+changes still require an operator decision.
+
+Every historical rejected-review finding has a PR-Cycle-local reference
+`review-N:ID`, where N is the feedback revision and ID is the review-local ID.
+The structured review schema captures a defect class, relationship (new,
+same_class, incomplete_prior_fix, regression or uncertain), prior references and
+source/evidence rationale. New correlation metadata is validated and a new review
+may not cite unknown historical references. Older six-field findings remain
+readable without fabricated relationships. Correlation is advisory and does not
+establish closure, suppress findings or authorize a PASS. STOP retains its meaning.
+
+The orchestrator verifies the existing pinned feedback and referenced review plans,
+then supplies a compact chronological index to REVIEW and REPLAN. It includes
+the exact historic structured review findings, stable references, summaries,
+candidate and artifact identities, and historic check/CI observations and
+locators, without repeating old raw log tails or full structured-review proposals.
+Legacy reviews without structured findings retain their proposal bodies. The current
+feedback remains exact and appears once in REPLAN; the active prior plan remains
+complete. All original artifacts and their provenance remain intact for inspection.
+The projection is not a certification ledger or a new durable authority.
+
+At the configured threshold (default 5 Correction Cycles; 0 disables),
+each subsequent REPLAN receives a reassessment directive and an INFO
+`CONVERGENCE_REASSESSMENT` event identifies the cycle. The planner considers the
+whole authorized PR and common root causes before selecting a consolidated or
+localized repair. It may not reset attempts, bypass evidence checks or modify
+roadmap scope. Recovery continues to use the existing pinned artifacts and
+attempt counters; the threshold is evaluated for the next planning invocation.

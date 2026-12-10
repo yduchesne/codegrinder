@@ -55,7 +55,7 @@ from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
 from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, pending_prompt, validate_resume
 from . import roadmap_amendment
-from . import blocker_handler, budget_recovery, hosted_ci, parallel_review, recovery_guidance
+from . import blocker_handler, budget_recovery, convergence, hosted_ci, parallel_review, recovery_guidance
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
 from .prompt_artifacts import (
@@ -281,10 +281,13 @@ def validate_review(data, *, allow_legacy: bool = False):
             raise StopWorkflow("REVIEW_SCHEMA_INVALID: findings must be an array")
         seen = set()
         for finding in findings:
-            if not isinstance(finding, dict) or set(finding) != {
-                "id", "severity", "file", "line", "description", "required_fix",
-            }:
+            basic = {"id", "severity", "file", "line", "description", "required_fix"}
+            if not isinstance(finding, dict) or set(finding) not in (
+                basic, basic | convergence.CORRELATION_FIELDS,
+            ):
                 raise StopWorkflow("REVIEW_SCHEMA_INVALID: invalid finding fields")
+            if "defect_class" in finding and not convergence.valid_correlation(finding):
+                raise StopWorkflow("REVIEW_SCHEMA_INVALID: invalid finding correlation")
             if any(not isinstance(finding[k], str) or not finding[k].strip()
                    for k in ("id", "file", "description", "required_fix")):
                 raise StopWorkflow("REVIEW_SCHEMA_INVALID: finding strings must be nonempty")
@@ -352,6 +355,8 @@ class DefaultOrchestrator:
             context.repo, context.roadmap, context.state_dir, context.guide
         )
         self.context = context
+        if not convergence.valid_threshold(context.reassessment_after_cycles):
+            raise StopWorkflow("CONFIG_INVALID: convergence reassessment threshold must be an integer 0..100")
         self.authentication = authentication
         self._failed_attempt_retries: dict[str, str] = {}
         self.attempt_limits = dict(context.attempt_limits or DEFAULT_MAX_ATTEMPTS)
@@ -491,6 +496,7 @@ class DefaultOrchestrator:
             "raw_sha256": self.configuration_sha256,
             "definition_sha256": context.configuration_definition_sha256,
             "definition_data": context.configuration_definition_data,
+            "reassessment_after_cycles": context.reassessment_after_cycles,
         }
         self.configuration_revision, configuration_changed = config_history.remember(
             self.state, current_configuration, previous=previous_configuration, at=utcnow(),
@@ -1199,6 +1205,11 @@ class DefaultOrchestrator:
         prompt = f"""You are the PLANNER, not the implementer. Read and obey the frozen guide
 identified as {self.guide} (sha256 {self.guide_hash}). Its authoritative text is included below.
 Read relevant repository code, architecture docs and CI contracts. Do not change files or git state.
+Assess independent reviewability first: identify distinct contracts, ownership
+and trust boundaries, persistence/recovery obligations and test prerequisites.
+If the work cannot be specified and qualified coherently in one PR, propose a
+dependency-ordered decomposition and return BLOCKED; do not change the roadmap.
+{convergence.ORACLE_CONTRACT}
 Produce a complete autonomous low-reasoning-agent implementation plan with sections EXACTLY:
 ## Scope, ## Steps, ## Tests, ## Decision Matrix, ## Stop Conditions.
 Decision matrix must have predetermined conditions, actions and stop cases. No discretionary design left to coder.
@@ -1350,6 +1361,17 @@ Base branch: {self.config['base_branch']}."""
             raise StopWorkflow("REPLAN_FEEDBACK_INVALID")
         return feedback
 
+    def _feedback_history(self, pid: str, count: int, sources: list[dict]) -> list[dict]:
+        """Verify all historical pins, then project the compact prompt index."""
+        history = []
+        for index in range(1, count + 1):
+            path = self.artifact(pid) / f"feedback-{index}.json"
+            if not path.is_file():
+                raise StopWorkflow(f"REPLAN_FEEDBACK_HISTORY_MISSING: {index}")
+            feedback = self._load_feedback(pid, index, role="feedback_history", sources=sources)
+            history.append(convergence.compact_feedback(index, feedback))
+        return history
+
     def replan(self, pr: dict, wt: Path) -> None:
         """Invoke PlanningStep on the SAME PR using review/check observations."""
         pid = pr["id"]
@@ -1371,18 +1393,23 @@ Base branch: {self.config['base_branch']}."""
             current_head = git(wt, "rev-parse", "HEAD")
             if current_head != feedback.get("reviewed_head"):
                 raise StopWorkflow("REPLAN_REVIEWED_HEAD_CHANGED")
-        history = []
-        for index in range(1, revision + 1):
-            path = self.artifact(pid) / f"feedback-{index}.json"
-            if not path.is_file():
-                raise StopWorkflow(f"REPLAN_FEEDBACK_HISTORY_MISSING: {index}")
-            # The current cycle is already represented by its exact source snapshot.
-            history.append(feedback if index == revision else self._load_feedback(
-                pid, index, role="feedback_history", sources=sources,
-            ))
+        history = self._feedback_history(pid, revision - 1, sources)
+        threshold = self.context.reassessment_after_cycles
+        reassess = convergence.reassessment_required(revision, threshold)
+        if reassess:
+            self.logs.emit("CONVERGENCE_REASSESSMENT", pr_id=pid, step="replan",
+                           state="REPLAN", disposition="REQUIRED", correction_cycle=revision)
         prompt = f"""You are the PLANNER for CORRECTION CYCLE {revision} of PR {pid}.
 You are NOT the coding agent. Examine the actual repository/worktree, the previous
-frozen plan, all prior feedback, and CURRENT REVIEW/TEST OBSERVATIONS.
+frozen plan, compact prior-feedback index and CURRENT REVIEW/TEST OBSERVATIONS.
+Historical feedback, plans and proposals are pinned under {self.artifact(pid)}.
+Inspect the originals when necessary; the index is not proof of closure.
+Use review-{revision}:<finding ID> for current reviewer findings. Earlier references
+are supplied in the index. Historical evidence is not new authorization.
+{convergence.DEFECT_CLASS_CONTRACT}
+{convergence.ORACLE_CONTRACT}
+Reassessment threshold: {threshold} (0 disables); current correction cycle: {revision}.
+{convergence.REASSESSMENT_CONTRACT if reassess else ""}
 The CURRENT REVIEW/TEST OBSERVATIONS below are mandatory input to the
 corrective plan. For a review rejection, review_findings contains the independent
 reviewer's structured issues and plan_markdown contains the complete proposed design
@@ -1419,7 +1446,7 @@ PR REQUIREMENTS:
 {json.dumps(pr, indent=2)}
 PREVIOUS PLAN ({previous_name}):
 {previous_plan}
-FEEDBACK HISTORY (including current cycle):
+FEEDBACK HISTORY (prior cycles; compact index):
 {json.dumps(history, indent=2)}
 CURRENT REVIEW/TEST OBSERVATIONS:
 {json.dumps(feedback, indent=2)}
@@ -1449,8 +1476,9 @@ AUTHORITATIVE DETAILED PLAN AUTHORING GUIDE:
     def coding_prompt(self, pr: dict, fixup: bool, *, sources: list[dict] | None = None):
         pid = pr["id"]
         plan_name, plan = self._active_plan(pid, sources)
-        directive = """Execute the FROZEN plan within its approved design and allowed paths.
+        directive = f"""Execute the FROZEN plan within its approved design and allowed paths.
 Do NOT invent alternate architecture, relax tests, edit the plan, create commits, push, merge, or operate on other PRs.
+{convergence.ORACLE_CONTRACT}
 MANDATORY LOCAL CHECK CONTRACT (applies to CODE and CODE_FIXUP):
 The exact ordered roadmap Checks below are authoritative, even if the plan or
 supplemental prompts omit them or reserve them for VERIFY. Run them in this
@@ -1758,8 +1786,17 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             if not isinstance(current, dict) or current.get("stage") != "REVIEW" or current.get("status") != "RUNNING":
                 raise StopWorkflow("REVIEW_ATTEMPT_REQUIRED")
             hosted_ci._identity(self, pid, wt)
-        review_plan_path = self.artifact(pid) / f"review-plan-{self.entry(pid)['fixups'] + 1}.md"
+        revision = self.entry(pid)["fixups"] + 1
+        history = self._feedback_history(pid, revision - 1, sources)
+        review_plan_path = self.artifact(pid) / f"review-plan-{revision}.md"
         prompt = f"""You are an INDEPENDENT READ-ONLY REVIEWER of PR {pid}, SHA {before}.
+{convergence.REVIEW_CONTRACT}
+{convergence.DEFECT_CLASS_CONTRACT}
+{convergence.ORACLE_CONTRACT}
+Current finding reference prefix: review-{revision}:
+Historical originals are pinned under {self.artifact(pid)}; inspect as needed.
+HISTORICAL FINDING INDEX (prior cycles; observations only):
+{json.dumps(history, indent=2)}
 Do not edit, commit, push, merge or modify any state. Review ALL changes in
 `git diff origin/{self.config['base_branch']}...HEAD` against the original requirements,
 actual architecture, plan, tests, and safety/security implications. Never accept a claimed test
@@ -1781,8 +1818,8 @@ finding or blocker. PASS is independent source/local-evidence review for the fro
 not permission to merge. Codegrinder separately verifies required hosted checks.
 Return structured JSON with verdict, a brief summary, findings and plan_markdown.
 Every finding has a unique ID, severity (critical/high/medium/low), file, line
-(positive integer or null if not applicable), concise single-line description, and
-required_fix. Use <repository> for issues without a specific file. Descriptions
+(positive integer or null if not applicable), concise single-line description,
+required_fix and the correlation fields specified above. Use <repository> for issues without a specific file. Descriptions
 and the summary may be logged: do not include secrets, credentials, raw logs,
 or sensitive values; describe such issues without reproducing the values.
 PASS requires an empty findings array. STOP must summarize the indispensable
@@ -1811,7 +1848,14 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         if git(wt, "rev-parse", "HEAD") != before:
             raise StopWorkflow("HEAD_CHANGED_DURING_REVIEW")
         try:
-            verdict, markdown = validate_review(data)
+            try:
+                verdict, markdown = validate_review(data)
+            except OutcomeBlocked:
+                if not convergence.references_known(data["findings"], history):
+                    raise StopWorkflow("REVIEW_SCHEMA_INVALID: unknown historical finding reference") from None
+                raise
+            if not convergence.references_known(data["findings"], history):
+                raise StopWorkflow("REVIEW_SCHEMA_INVALID: unknown historical finding reference")
         except OutcomeBlocked as exc:
             self.logs.review_summary(pid, data)
             record = self.entry(pid).get("execution")

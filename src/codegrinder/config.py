@@ -18,6 +18,7 @@ from .interfaces import PlanningStep, CodingStep, ReviewStep, BlockerStep
 from .fixture_spec import FixtureSpec, FixtureSpecError, parse_fixture_specs
 from .merge_policy import MERGE_MODES
 from .config_identity import definition_sha256, legacy_prefix_hashes
+from .convergence import DEFAULT_THRESHOLD, valid_threshold
 from .run_logging import LoggingSettings
 from .authentication import AuthenticationSettings
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, PROMPT_LOOKUP_MODES
@@ -58,6 +59,7 @@ class GrindConfig:
     legacy_prefix_sha256s: tuple[str, ...] = ()
     definition_data: dict | None = field(default=None, repr=False)
     fixtures: dict[str, FixtureSpec] = field(default_factory=dict)
+    reassessment_after_cycles: int = DEFAULT_THRESHOLD
 
     def adapters(self) -> tuple[PlanningStep, CodingStep, ReviewStep]:
         """Construct phase adapters; the orchestration engine remains vendor-neutral."""
@@ -111,8 +113,14 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
     except FixtureSpecError as exc:
         raise ConfigurationError(str(exc)) from exc
     workflow = data.get("workflow", {})
-    if not isinstance(workflow, dict) or set(workflow) - {"merge_mode"}:
-        raise ConfigurationError("CONFIG_INVALID: workflow must be a TOML table containing only merge_mode")
+    if not isinstance(workflow, dict) or set(workflow) - {"merge_mode", "convergence"}:
+        raise ConfigurationError("CONFIG_INVALID: workflow must contain only merge_mode and convergence")
+    convergence = workflow.get("convergence", {})
+    if not isinstance(convergence, dict) or set(convergence) - {"reassessment_after_cycles"}:
+        raise ConfigurationError("CONFIG_INVALID: workflow.convergence must contain only reassessment_after_cycles")
+    reassessment_after_cycles = convergence.get("reassessment_after_cycles", DEFAULT_THRESHOLD)
+    if not valid_threshold(reassessment_after_cycles):
+        raise ConfigurationError("CONFIG_INVALID: workflow.convergence.reassessment_after_cycles must be an integer 0..100")
     merge_mode = workflow.get("merge_mode")
     if "merge_mode" in workflow and merge_mode not in MERGE_MODES:
         raise ConfigurationError("CONFIG_INVALID: workflow.merge_mode must be 'manual' or 'auto'")
@@ -255,5 +263,5 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         prompt_directory=prompt_directory, prompt_lookup=prompt_lookup,
         merge_mode=merge_mode, definition_sha256=definition,
         legacy_prefix_sha256s=legacy_prefix_hashes(raw, definition), definition_data=data,
-        fixtures=fixtures,
+        fixtures=fixtures, reassessment_after_cycles=reassessment_after_cycles,
     )

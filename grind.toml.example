@@ -13,6 +13,8 @@
 # CLI --merge-mode takes precedence over this setting.
 # [workflow]
 # merge_mode = "manual" # manual | auto
+# [workflow.convergence]
+# reassessment_after_cycles = 5 # 0 disables; 1..100 triggers at and above this cycle
 
 # Supplemental templates: CWD/configured root, workflow state/prompts, package.
 # first stops at the first matching directory; cumulative combines unique filenames.

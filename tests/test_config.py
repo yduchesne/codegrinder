@@ -272,3 +272,35 @@ class TestBudgetConfigurationIdentity(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_convergence_configuration(tmp_path):
+    path = tmp_path / "grind.toml"
+    default = load_config(cwd=tmp_path)
+    assert default.reassessment_after_cycles == 5
+    path.write_text('[workflow]\nmerge_mode="auto"\n')
+    merge_only = load_config(cwd=tmp_path)
+    assert merge_only.definition_sha256 == default.definition_sha256
+    for value in (0, 1, 5, 100):
+        path.write_text(f'[workflow]\nmerge_mode="auto"\n[workflow.convergence]\nreassessment_after_cycles={value}\n')
+        config = load_config(cwd=tmp_path)
+        assert config.reassessment_after_cycles == value
+        assert config.merge_mode == "auto"
+        assert config.definition_sha256 != merge_only.definition_sha256
+
+
+def test_convergence_invalid_configuration(tmp_path):
+    import pytest
+
+    path = tmp_path / "grind.toml"
+    for suffix in (
+        "reassessment_after_cycles=-1", "reassessment_after_cycles=101",
+        "reassessment_after_cycles=true", "reassessment_after_cycles=1.5",
+        'reassessment_after_cycles="5"', "unknown=5",
+    ):
+        path.write_text("[workflow.convergence]\n" + suffix + "\n")
+        with pytest.raises(ConfigurationError, match="CONFIG_INVALID: workflow.convergence"):
+            load_config(cwd=tmp_path)
+    path.write_text("[workflow]\nconvergence=true\n")
+    with pytest.raises(ConfigurationError, match="CONFIG_INVALID: workflow.convergence"):
+        load_config(cwd=tmp_path)

@@ -154,12 +154,15 @@ class WorkflowEventLogger:
         verdict: str | None = None, failure_category: str | None = None,
         prompt_bytes: int | None = None, exit_code: int | None = None,
         merge_mode: str | None = None, merge_mode_source: str | None = None,
+        correction_cycle: int | None = None,
     ) -> None:
         fields = (
             f"event={_token(event)} pr={_token(pr_id) if pr_id else '_run'} "
             f"step={_token(step)} state={_token(state)} "
             f"disposition={_token(disposition)}"
         )
+        if type(correction_cycle) is int and correction_cycle >= 0:
+            fields += f" correction_cycle={correction_cycle}"
         if duration_ms is not None:
             fields += f" duration_ms={max(0, int(duration_ms))}"
         if prompt_bytes is not None:

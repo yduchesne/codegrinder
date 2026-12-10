@@ -671,6 +671,9 @@ class TestSimulatedRoadmap(unittest.TestCase):
 
     def test_two_review_rejections_force_two_replans_before_next_pr(self):
         self.reviewer.failures_for_first_pr = 2
+        from dataclasses import replace
+
+        self.controller.context = replace(self.controller.context, reassessment_after_cycles=2)
         with (
             patch.object(self.controller, "prepare", side_effect=self.prepare),
             patch.object(engine, "git", side_effect=self.mock_git),
@@ -707,12 +710,25 @@ class TestSimulatedRoadmap(unittest.TestCase):
             prompt = self.planner.calls[number].prompt
             self.assertIn("Simulated defect", prompt)
             history, _ = json.JSONDecoder().raw_decode(
-                prompt.split("FEEDBACK HISTORY (including current cycle):\n", 1)[1],
+                prompt.split("FEEDBACK HISTORY (prior cycles; compact index):\n", 1)[1],
             )
-            self.assertEqual(list(range(1, number + 1)), [item["revision"] for item in history])
-            self.assertEqual([REVIEW_PLAN + "\n"] * number,
-                             [item["plan_markdown"] for item in history])
+            self.assertEqual(list(range(1, number)), [item["revision"] for item in history])
+            self.assertTrue(all("plan_markdown" not in item for item in history))
+            current, _ = json.JSONDecoder().raw_decode(
+                prompt.split("CURRENT REVIEW/TEST OBSERVATIONS:\n", 1)[1],
+            )
+            self.assertEqual(REVIEW_PLAN + "\n", current["plan_markdown"])
+            self.assertEqual(number >= 2, "CONVERGENCE REASSESSMENT REQUIRED:" in prompt)
+            self.assertIn("DEFECT-CLASS CLOSURE", prompt)
+            self.assertIn("TEST ORACLE CONTRACT", self.coder.calls[number].prompt)
+            if history:
+                self.assertEqual("review-1:F1", history[0]["review_findings"][0]["reference"])
+                self.assertIn("review-1:F1", self.reviewer.calls[number].prompt)
+                self.assertEqual("Fix the simulated defect", history[0]["review_findings"][0]["required_fix"])
         self.assertEqual("DONE", self.controller.entry("PR-002")["stage"])
+        logs = "\n".join(p.read_text() for p in (self.state / "logs" / "PR-001").glob("*.log"))
+        self.assertIn("event=CONVERGENCE_REASSESSMENT", logs)
+        self.assertIn("correction_cycle=2", logs)
         stages = [item["to"] for item in entry["history"]]
         self.assertEqual(2, stages.count("REPLAN"))
         self.assertEqual(2, stages.count("CODE_FIXUP"))
