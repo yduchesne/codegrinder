@@ -1,0 +1,4 @@
+# Reviewed historical false positive: the synthetic fixture-lifecycle
+# sentinel tests redaction and non-persistence, not real authentication.
+# Restrict the exception to the reported commit, file, rule and line.
+2b98b0f10cd6434049d015fbb2b059ed80bcab51:tests/test_fixture_lifecycle.py:generic-api-key:41
