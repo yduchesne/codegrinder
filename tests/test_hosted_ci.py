@@ -11,7 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from codegrinder import blocker_handler, budget_recovery, cli, engine, hosted_ci, parallel_review, recovery_guidance
+from codegrinder import blocker_handler, budget_recovery, ci_retry, cli, engine, hosted_ci, parallel_review, recovery_guidance
 from codegrinder.config_identity import definition_sha256
 from codegrinder.interfaces import PreflightResult, WorkflowContext
 from codegrinder.prompt_artifacts import persist_prompt
@@ -85,6 +85,10 @@ class TestHostedCI(unittest.TestCase):
         self.api_details = {}
         self.cancel_calls = []
         self.cancel_returncode = 0
+        self.rerun_calls = []
+        self.rerun_returncode = 0
+        self.check_job_id = 10
+        self.jobs_by_attempt = {}
         for name, target, value in (
             ("process_status", "codegrinder.hosted_ci.process_status", "EXITED"),
             ("resume_snapshot", "codegrinder.hosted_ci.worktree_snapshot", BASELINE),
@@ -124,16 +128,27 @@ class TestHostedCI(unittest.TestCase):
             self.check_calls += 1
             return completed(cmd, [{
                 "name": self.required, "bucket": self.bucket,
-                "link": f"https://{REPO}/actions/runs/42/job/10",
+                "link": f"https://{REPO}/actions/runs/42/job/{self.check_job_id}",
             }], 8 if self.bucket == "pending" else 1 if self.bucket == "fail" else 0)
         if cmd[:2] == ["gh", "api"]:
             endpoint = cmd[-1]
             if "/actions/runs?" in endpoint:
                 return completed(cmd, {"workflow_runs": self.api_runs, "total_count": len(self.api_runs)})
+            if "/attempts/" in endpoint:
+                parts = endpoint.split("/")
+                run_id, attempt = int(parts[-4]), int(parts[-2])
+                jobs = self.jobs_by_attempt.get((run_id, attempt), [])
+                return completed(cmd, {"jobs": jobs, "total_count": len(jobs)})
             if "/actions/runs/" in endpoint:
                 return completed(cmd, self.api_details.get(int(endpoint.rsplit("/", 1)[1]), {}))
             if "/actions/jobs/" in endpoint:
                 return subprocess.CompletedProcess(cmd, 1, "", "logs unavailable")
+        if cmd[:3] == ["gh", "run", "rerun"]:
+            run_id = int(cmd[3])
+            saved = json.loads(self.worker.state_file.read_text())["prs"][PID]["ci_retry"]
+            self.assertEqual("INTENT", saved["requests"][-1]["state"])
+            self.rerun_calls.append(run_id)
+            return subprocess.CompletedProcess(cmd, self.rerun_returncode, "", "")
         if cmd[:3] == ["gh", "run", "cancel"]:
             run_id = int(cmd[3])
             record = self.worker.entry(PID)["execution"]
@@ -361,6 +376,130 @@ class TestHostedCI(unittest.TestCase):
         self.assertEqual(aid, again.entry(PID)["review_observation"]["attempt_id"])
         self.assertEqual(1, self.reviewer.execute.call_count)
         parallel_review.require_merge_qualification(again, PID)
+
+    def prepare_cancelled_ci(self, attempt=1, *, bucket="fail"):
+        self.bucket = bucket
+        self.check_job_id = 10 + (attempt - 1) * 10
+        other = self.check_job_id + 1
+        first = "failure" if bucket == "fail" else "cancelled"
+        self.run_data.update(status="completed", conclusion="cancelled", jobs=[
+            {"databaseId": self.check_job_id, "name": self.required,
+             "status": "completed", "conclusion": first},
+            {"databaseId": other, "name": "compile",
+             "status": "completed", "conclusion": "cancelled"},
+        ])
+        self.logs[self.check_job_id] = "QA_GATE_FAIL JOB_RESULT_MISMATCH workspace expected=success actual=cancelled"
+        scope = self.scoped_run(status="completed")
+        scope.update(run_attempt=attempt, workflow_id=51, run_number=7, conclusion="cancelled")
+        self.api_runs = [scope]
+        self.api_details[42] = scope
+        self.jobs_by_attempt[(42, attempt)] = [
+            {"id": j["databaseId"], "run_id": 42, "head_sha": HEAD, "name": j["name"],
+             "status": j["status"], "conclusion": j["conclusion"]}
+            for j in self.run_data["jobs"]
+        ]
+
+    def test_cancelled_aggregate_retry_and_restart_preserve_passing_review(self):
+        self.start_review()
+        self.prepare_cancelled_ci()
+        aid = self.entry["review_observation"]["attempt_id"]
+        self.assertFalse(self.worker.advance(self.pr))
+        self.assertEqual([42], self.rerun_calls)
+        self.assertEqual("CI_PENDING", self.entry["last_step_result"]["verdict"])
+        self.assertEqual("REQUESTED", self.entry["ci_retry"]["requests"][0]["state"])
+        self.assertNotIn("accepted_head", self.entry)
+        self.assertEqual({"plan": 0, "code": 0, "review": 1}, self.entry["step_attempt_counts"])
+        again = self.new_worker()
+        self.assertFalse(again.advance(again.config["prs"][0]))
+        self.assertEqual([42], self.rerun_calls, "stale cancelled checks must not repeat a request")
+        self.bucket = "pending"
+        self.assertFalse(again.advance(again.config["prs"][0]))
+        self.bucket = "pass"
+        self.assertTrue(again.advance(again.config["prs"][0]))
+        self.assertEqual("WAIT_MERGE", again.entry(PID)["stage"])
+        self.assertEqual(aid, again.entry(PID)["review_observation"]["attempt_id"])
+        self.assertEqual(1, self.reviewer.execute.call_count)
+        parallel_review.require_merge_qualification(again, PID)
+        self.planner.execute.assert_not_called()
+        self.coder.execute.assert_not_called()
+
+    def test_cancel_retry_budget_is_per_head_and_survives_explicit_resume(self):
+        self.start_review()
+        for attempt in range(1, ci_retry.MAX_RERUN_REQUESTS + 1):
+            self.prepare_cancelled_ci(attempt, bucket="cancel")
+            self.assertFalse(self.worker.advance(self.pr))
+        self.prepare_cancelled_ci(ci_retry.MAX_RERUN_REQUESTS + 1, bucket="cancel")
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("CI_OPERATOR_REQUIRED", self.entry["last_step_result"]["verdict"])
+        self.assertEqual(ci_retry.MAX_RERUN_REQUESTS, len(self.rerun_calls))
+        hosted_ci.admit_resume(self.worker, PID)
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual(ci_retry.MAX_RERUN_REQUESTS, len(self.rerun_calls))
+        self.assertEqual(0, self.entry["fixups"])
+
+    def test_newer_exact_workflow_run_prevents_rerun(self):
+        self.start_review()
+        self.prepare_cancelled_ci()
+        replacement = self.scoped_run(43)
+        replacement.update(run_attempt=1, workflow_id=51, run_number=8, conclusion=None)
+        self.api_runs.append(replacement)
+        self.assertFalse(self.worker.advance(self.pr))
+        self.assertEqual([], self.rerun_calls)
+        self.assertEqual(1, self.entry["ci_retry"]["stale_polls"])
+        self.bucket = "pass"
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("WAIT_MERGE", self.entry["stage"])
+
+    def test_cancelled_check_with_real_failed_child_replans(self):
+        self.start_review()
+        self.prepare_cancelled_ci(bucket="cancel")
+        self.run_data["jobs"][1]["conclusion"] = "failure"
+        self.jobs_by_attempt[(42, 1)][1]["conclusion"] = "failure"
+        self.logs[11] = "error[E0432]: unresolved import"
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("REPLAN", self.entry["stage"])
+        self.assertEqual([], self.rerun_calls)
+        self.assertIn("unresolved import", str(self.worker._load_feedback(PID, 1, role="current_feedback")))
+
+    def test_cancel_retry_refuses_unverified_or_shared_pr(self):
+        self.start_review()
+        self.prepare_cancelled_ci()
+        self.api_details[42]["pull_requests"].append({"number": 998})
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("CI_OPERATOR_REQUIRED", self.entry["last_step_result"]["verdict"])
+        self.assertEqual([], self.rerun_calls)
+
+    def test_uncertain_request_never_repeats_and_stale_wait_is_bounded(self):
+        self.start_review()
+        self.prepare_cancelled_ci()
+        self.rerun_returncode = 1
+        self.assertFalse(self.worker.advance(self.pr))
+        self.assertEqual("UNKNOWN", self.entry["ci_retry"]["requests"][0]["state"])
+        for _ in range(ci_retry.MAX_STALE_POLLS):
+            self.assertFalse(self.worker.advance(self.pr))
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("CI_OPERATOR_REQUIRED", self.entry["last_step_result"]["verdict"])
+        self.assertEqual([42], self.rerun_calls)
+
+    def test_interrupted_rerun_intent_is_not_reissued(self):
+        self.start_review()
+        self.prepare_cancelled_ci()
+        original = self.run_command
+
+        def interrupt(cmd, cwd, **kwargs):
+            if cmd[:3] == ["gh", "run", "rerun"]:
+                raise KeyboardInterrupt
+            return original(cmd, cwd, **kwargs)
+
+        with patch.object(engine, "run", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.worker.advance(self.pr)
+        self.assertEqual("INTENT", self.entry["ci_retry"]["requests"][0]["state"])
+        again = self.new_worker()
+        again.recover_interrupted()
+        self.assertFalse(again.advance(again.config["prs"][0]))
+        self.assertEqual([], self.rerun_calls)
+        self.assertEqual("INTENT", again.entry(PID)["ci_retry"]["requests"][0]["state"])
 
     def test_pass_then_failed_ci_supplies_planner_diagnostics_without_re_review(self):
         self.start_review()
