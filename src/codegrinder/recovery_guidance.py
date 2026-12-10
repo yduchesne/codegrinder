@@ -10,7 +10,7 @@ import re
 import shlex
 
 from .hosted_ci import resume_candidate as ci_resume_candidate
-from . import budget_recovery
+from . import budget_recovery, protocol_retry
 from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
 from .recovery import (
@@ -210,6 +210,12 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
         )
         return RecoveryHint("ci", _stop_code(entry), message, pid, stage,
                             "PENDING (grind resume --ci; live admission required)")
+    if protocol_retry.candidate(entry):
+        return RecoveryHint("run", "PROTOCOL_RETRY_PENDING",
+                            "Retry normal execution; the rejected structured response is preserved and the same stage is revalidated.",
+                            pid, stage, "PENDING (run must prove the failed read-only attempt and unchanged worktree)")
+    if protocol_retry.is_failure(record) and protocol_retry.failure_count(entry) > protocol_retry.MAX_PROTOCOL_RETRIES:
+        return manual("PROTOCOL_RETRY_EXHAUSTED", "Automatic structured-output retries exhausted; inspect the retained responses and reconcile the failure.", pid, stage)
     if preflight_retry_candidate(entry):
         return RecoveryHint("run", "PREFLIGHT_RETRY_PENDING",
                             "Correct the reported preflight failure, then retry normal execution.", pid, stage,
@@ -296,7 +302,7 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
     # A live or unreconciled worker anywhere in the workflow takes precedence.
     attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci", "budget")
                  or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING",
-                               "PUBLISH_RECONCILIATION_PENDING", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
+                               "PUBLISH_RECONCILIATION_PENDING", "PROTOCOL_RETRY_PENDING", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
                                "WAIT_CI", "WAIT_MERGE")]
     if len(attention) > 1:
         hint = manual("MULTIPLE_CHECKPOINTS",
