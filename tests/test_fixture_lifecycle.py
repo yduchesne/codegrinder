@@ -1573,7 +1573,7 @@ def test_t1_foreign_process_lock_is_not_authority(env):
         with pytest.raises(FixtureLifecycleError, match="FIXTURE_LOCK_REQUIRED"):
             store.new_instance_id()
         with pytest.raises(FixtureLifecycleError, match="FIXTURE_LOCK_REQUIRED"):
-            store.private_directory("0" * 32)
+            store.private_directory("D04-F-001-CODE", "0" * 32)
         with pytest.raises(FixtureLifecycleError, match="FIXTURE_LOCK_REQUIRED"):
             store.write_operation({})
         with pytest.raises(FixtureLifecycleError, match="FIXTURE_LOCK_REQUIRED"):
@@ -2670,7 +2670,7 @@ def test_a4_old_cleaned_scratch_repair_requires_original_process_exit(env, statu
     assert env.compose.calls("destroy") == []
 
 
-def test_a4_symlinked_scratch_is_unlinked_without_following_its_target(env):
+def test_a4_symlinked_scratch_is_retained_without_following_its_target(env):
     with engine.single_runner(env.state):
         session = prepare(manager_for(env), env, specs={"alpha": external_spec()})
         instance_id = read_operation(env, "D04-F-001-CODE")["instance_ids"][0]
@@ -2681,12 +2681,14 @@ def test_a4_symlinked_scratch_is_unlinked_without_following_its_target(env):
         kept = target / "keep.txt"
         kept.write_text("keep")
         private.symlink_to(target, target_is_directory=True)
-        session.abort()
-    assert not private.is_symlink()
-    assert not private.exists()
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_SESSION_STALE"):
+            session.abort()
+        result = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0]
+        assert result.code == "FIXTURE_RECORD_INVALID"
+    assert private.is_symlink()
     assert target.is_dir()
     assert kept.read_text() == "keep"
-    assert read_instances(env, "D04-F-001-CODE")[0]["phase"] == FixturePhase.CLEANED.value
+    assert read_instances(env, "D04-F-001-CODE")[0]["phase"] == FixturePhase.UNCERTAIN.value
 
 
 def test_a4_unexpected_file_at_scratch_path_is_not_reported_cleaned(env):
@@ -2696,18 +2698,15 @@ def test_a4_unexpected_file_at_scratch_path_is_not_reported_cleaned(env):
         private = FixtureStore(env.state).private / instance_id
         shutil.rmtree(private)
         private.write_text("not a directory")
-        with pytest.raises(FixtureCleanupError):
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_SESSION_STALE"):
             session.abort()
     record = read_instances(env, "D04-F-001-CODE")[0]
-    assert record["phase"] == FixturePhase.CLEANUP_PENDING.value
-    assert record["error"]["code"] == "FIXTURE_CLEANUP_FAILED"
+    assert record["phase"] == FixturePhase.READY.value
     assert private.is_file()
-    private.unlink()
     with engine.single_runner(env.state):
         results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
-    assert results[0].cleaned
-    assert read_instances(env, "D04-F-001-CODE")[0]["phase"] == FixturePhase.CLEANED.value
-    assert not private.exists()
+    assert results[0].code == "FIXTURE_RECORD_INVALID"
+    assert private.read_text() == "not a directory"
 
 
 @pytest.mark.parametrize("provider_status, code", [
@@ -2980,11 +2979,12 @@ def test_f3_view_reports_incomplete_when_cleaned_instance_has_residual_scratch(e
     calls_before = len(env.ledger)
     view = store.redacted_operation(operation_id)
     assert view["phase"] == FixturePhase.UNCERTAIN.value
-    assert view["error_code"] == "FIXTURE_CLEANUP_INCOMPLETE"
+    assert view["error_code"] == ("FIXTURE_CLEANUP_INCOMPLETE" if scratch_kind == "directory" else "FIXTURE_RECORD_INVALID")
     fixture = view["fixtures"][0]
     assert fixture["phase"] == FixturePhase.UNCERTAIN.value
-    assert fixture["error_code"] == "FIXTURE_CLEANUP_INCOMPLETE"
-    assert fixture["cleanup"] == {"destroyed": False, "disposition": "BORROWED_RELEASED"}
+    assert fixture["error_code"] == ("FIXTURE_CLEANUP_INCOMPLETE" if scratch_kind == "directory" else "FIXTURE_RECORD_INVALID")
+    if scratch_kind == "directory":
+        assert fixture["cleanup"] == {"destroyed": False, "disposition": "BORROWED_RELEASED"}
     assert operation_path.read_bytes() == operation_bytes
     assert instance_path.read_bytes() == instance_bytes
     assert len(env.ledger) == calls_before
@@ -2997,9 +2997,10 @@ def test_f3_view_reports_incomplete_when_cleaned_instance_has_residual_scratch(e
         assert private.exists()
     with engine.single_runner(env.state):
         results = recovery_for(env).reconcile(operation_id=operation_id)
-    if scratch_kind == "file":
+    if scratch_kind != "directory":
         assert not results[0].cleaned
-        assert private.is_file()
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert private.is_file() or private.is_symlink()
     else:
         assert results[0].cleaned
         assert not private.exists()
@@ -3139,11 +3140,11 @@ def test_f1_scratch_presence_decides_completion_for_valid_set(env):
     _scratch_file(env, instance_ids[1])
     view = store.redacted_operation(operation_id)
     assert view["phase"] == FixturePhase.UNCERTAIN.value
-    assert view["error_code"] == "FIXTURE_CLEANUP_INCOMPLETE"
+    assert view["error_code"] == "FIXTURE_RECORD_INVALID"
     by_id = {fixture["instance_id"]: fixture for fixture in view["fixtures"]}
     assert by_id[instance_ids[0]]["phase"] == FixturePhase.CLEANED.value
     assert by_id[instance_ids[1]]["phase"] == FixturePhase.UNCERTAIN.value
-    assert by_id[instance_ids[1]]["error_code"] == "FIXTURE_CLEANUP_INCOMPLETE"
+    assert by_id[instance_ids[1]]["error_code"] == "FIXTURE_RECORD_INVALID"
     shutil.rmtree(store.private / instance_ids[1])
     view = store.redacted_operation(operation_id)
     assert view["phase"] == FixturePhase.CLEANED.value
@@ -3539,12 +3540,12 @@ def test_scratch_intent_crash_boundaries_recover_from_pinned_records(env, bounda
             original = store.private_directory
             count = 0
 
-            def crash_directory(instance_id):
+            def crash_directory(operation_id, instance_id):
                 nonlocal count
                 if boundary == "before_mkdir" or count == 1:
                     raise SimulatedCrash()
                 count += 1
-                return original(instance_id)
+                return original(operation_id, instance_id)
 
             store.private_directory = crash_directory
         with pytest.raises(SimulatedCrash):
@@ -3588,13 +3589,13 @@ def test_scratch_creation_oserror_uses_safe_preparation_cleanup(env, failed_inde
         original = manager.store.private_directory
         calls = 0
 
-        def fail_directory(instance_id):
+        def fail_directory(operation_id, instance_id):
             nonlocal calls
             index = calls
             calls += 1
             if index == failed_index:
                 raise OSError("synthetic directory failure")
-            return original(instance_id)
+            return original(operation_id, instance_id)
 
         manager.store.private_directory = fail_directory
         with pytest.raises(FixturePreparationError, match="FIXTURE_RECORD_INVALID") as caught:
@@ -3621,7 +3622,7 @@ def test_scratch_creation_failure_retains_uncertain_owned_resource(env):
     with engine.single_runner(env.state):
         manager = manager_for(env)
 
-        def fail_directory(instance_id):
+        def fail_directory(operation_id, instance_id):
             env.compose.status_override[instance_id] = FixtureStatus.UNKNOWN
             raise OSError("synthetic directory failure")
 
@@ -3646,12 +3647,12 @@ def test_late_scratch_collision_retains_occupant_and_uncertain_records(env):
         original = manager.store.private_directory
         occupant = None
 
-        def collide(instance_id):
+        def collide(operation_id, instance_id):
             nonlocal occupant
             occupant = manager.store.private / instance_id
             occupant.mkdir(mode=0o700)
             (occupant / "marker").write_bytes(b"unrelated occupant")
-            return original(instance_id)
+            return original(operation_id, instance_id)
 
         manager.store.private_directory = collide
         with pytest.raises(FixturePreparationError, match="FIXTURE_RECORD_INVALID") as caught:
@@ -3674,3 +3675,343 @@ def test_late_scratch_collision_retains_occupant_and_uncertain_records(env):
             manager_for(env), env, operation_id="D04-G-001-CODE", pr_id="D04-G",
             specs={"beta": external_spec("beta", "BETA_URL")},
         )
+
+
+# Correction Cycle 6: scratch ownership survives crashes and session callbacks.
+
+
+def test_owned_scratch_markers_precede_first_provider_callback(env, monkeypatch):
+    store = FixtureStore(env.state)
+    original_fsync = os.fsync
+    syncs = []
+
+    def recording_fsync(descriptor):
+        syncs.append(os.readlink(f"/proc/self/fd/{descriptor}"))
+        return original_fsync(descriptor)
+
+    monkeypatch.setattr(fixture_lifecycle.os, "fsync", recording_fsync)
+
+    def check(_instance_id):
+        operation = read_operation(env, "D04-F-001-CODE")
+        records = read_instances(env, "D04-F-001-CODE")
+        assert len(records) == 2
+        for record in records:
+            path = store.private / record["instance_id"]
+            marker = path / fixture_lifecycle._SCRATCH_MARKER
+            assert path.stat().st_mode & 0o777 == 0o700
+            assert marker.stat().st_mode & 0o777 == 0o600
+            assert json.loads(marker.read_text()) == {
+                "version": 1, "operation_id": operation["operation_id"],
+                "instance_id": record["instance_id"],
+                "st_dev": path.stat().st_dev, "st_ino": path.stat().st_ino,
+            }
+            assert str(path / fixture_lifecycle._SCRATCH_MARKER_PENDING) in syncs
+        assert syncs.index(str(store.private / records[0]["instance_id"] / fixture_lifecycle._SCRATCH_MARKER_PENDING)) < syncs.index(str(store.private))
+
+    env.external.on_provision = check
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={
+            "alpha": external_spec("alpha", "ALPHA_URL"),
+            "beta": external_spec("beta", "BETA_URL"),
+        })
+        session.abort()
+    assert len(env.external.calls("provision")) == 2
+    assert env.external.calls("destroy") == []
+
+
+@pytest.mark.parametrize("boundary", ["before_operation", "after_operation"])
+@pytest.mark.parametrize("mode", ["explicit", "scan"])
+def test_collision_uncertainty_crash_quarantines_without_effects(env, boundary, mode):
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        original_directory = manager.store.private_directory
+        original_write = manager.store.write_operation
+        occupant = None
+
+        def collide(operation_id, instance_id):
+            nonlocal occupant
+            occupant = manager.store.private / instance_id
+            occupant.mkdir(mode=0o700)
+            (occupant / "foreign").write_bytes(b"keep")
+            return original_directory(operation_id, instance_id)
+
+        def crash_uncertainty(record):
+            if record["phase"] == FixturePhase.UNCERTAIN.value and boundary == "before_operation":
+                raise SimulatedCrash()
+            original_write(record)
+            if record["phase"] == FixturePhase.UNCERTAIN.value:
+                raise SimulatedCrash()
+
+        manager.store.private_directory = collide
+        manager.store.write_operation = crash_uncertainty
+        with pytest.raises(SimulatedCrash):
+            prepare(manager, env)
+        assert occupant is not None
+        before = occupant.stat().st_ino
+        del manager.store.write_operation
+    with engine.single_runner(env.state):
+        result = recovery_for(env).reconcile(**(
+            {"operation_id": "D04-F-001-CODE"} if mode == "explicit" else {}
+        ))[0]
+    assert result.code == "FIXTURE_RECORD_INVALID"
+    assert result.phase == FixturePhase.UNCERTAIN.value
+    assert occupant.stat().st_ino == before
+    assert (occupant / "foreign").read_bytes() == b"keep"
+    assert env.ledger == []
+
+
+@pytest.mark.parametrize("failure", ["crash_before_marker", "fsync_error"])
+def test_marker_publication_failure_retains_unproven_directory(env, monkeypatch, failure):
+    original_open = os.open
+    original_fsync = os.fsync
+
+    def fail_open(path, *args, **kwargs):
+        if path == fixture_lifecycle._SCRATCH_MARKER_PENDING and failure == "crash_before_marker":
+            raise SimulatedCrash()
+        return original_open(path, *args, **kwargs)
+
+    def fail_fsync(descriptor):
+        if (failure == "fsync_error" and
+            os.readlink(f"/proc/self/fd/{descriptor}").endswith(fixture_lifecycle._SCRATCH_MARKER_PENDING)):
+            raise OSError("synthetic marker fsync failure")
+        return original_fsync(descriptor)
+
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        monkeypatch.setattr(fixture_lifecycle.os, "open", fail_open)
+        monkeypatch.setattr(fixture_lifecycle.os, "fsync", fail_fsync)
+        if failure == "crash_before_marker":
+            with pytest.raises(SimulatedCrash):
+                prepare(manager, env)
+        else:
+            with pytest.raises(FixturePreparationError) as caught:
+                prepare(manager, env)
+            assert caught.value.code == "FIXTURE_RECORD_INVALID"
+            assert caught.value.cleanup_phase == FixturePhase.UNCERTAIN.value
+        monkeypatch.undo()
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        path = manager.store.private / record["instance_id"]
+        inode = path.stat().st_ino
+        assert env.external.calls("provision") == []
+    with engine.single_runner(env.state):
+        result = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0]
+    assert result.code == "FIXTURE_RECORD_INVALID"
+    assert path.stat().st_ino == inode
+    assert env.ledger == []
+
+
+def test_marker_publication_never_replaces_late_foreign_marker(env, monkeypatch):
+    original_link = os.link
+    occupant = None
+
+    def collide(source, destination, *args, **kwargs):
+        nonlocal occupant
+        if source == fixture_lifecycle._SCRATCH_MARKER_PENDING:
+            child = kwargs["dst_dir_fd"]
+            descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=child)
+            try:
+                os.write(descriptor, b"foreign marker")
+            finally:
+                os.close(descriptor)
+            occupant = os.stat(destination, dir_fd=child).st_ino
+        return original_link(source, destination, *args, **kwargs)
+
+    with engine.single_runner(env.state):
+        monkeypatch.setattr(fixture_lifecycle.os, "link", collide)
+        with pytest.raises(FixturePreparationError, match="FIXTURE_RECORD_INVALID"):
+            prepare(manager_for(env), env)
+        monkeypatch.undo()
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        marker = FixtureStore(env.state).private / record["instance_id"] / fixture_lifecycle._SCRATCH_MARKER
+        assert marker.stat().st_ino == occupant
+        assert marker.read_bytes() == b"foreign marker"
+        assert env.ledger == []
+        result = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0]
+        assert result.code == "FIXTURE_RECORD_INVALID"
+        assert marker.read_bytes() == b"foreign marker"
+
+
+def test_failed_creation_never_adopts_matching_preexisting_marker(env):
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        original = manager.store.private_directory
+        occupant = None
+
+        def collide_with_matching_marker(operation_id, instance_id):
+            nonlocal occupant
+            occupant = manager.store.private / instance_id
+            occupant.mkdir(mode=0o700)
+            metadata = occupant.stat()
+            marker = occupant / fixture_lifecycle._SCRATCH_MARKER
+            marker.write_bytes(json.dumps({
+                "version": 1, "operation_id": operation_id, "instance_id": instance_id,
+                "st_dev": metadata.st_dev, "st_ino": metadata.st_ino,
+            }, sort_keys=True, separators=(",", ":")).encode())
+            marker.chmod(0o600)
+            return original(operation_id, instance_id)
+
+        manager.store.private_directory = collide_with_matching_marker
+        with pytest.raises(FixturePreparationError, match="FIXTURE_RECORD_INVALID"):
+            prepare(manager, env)
+        assert occupant is not None
+        inode = occupant.stat().st_ino
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.UNCERTAIN.value
+        assert env.ledger == []
+        result = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0]
+        assert result.phase == FixturePhase.UNCERTAIN.value
+        assert occupant.stat().st_ino == inode
+
+
+@pytest.mark.parametrize("kind", ["missing", "symlink", "file", "markerless", "altered", "copied", "unreadable"])
+@pytest.mark.parametrize("action", ["run", "abort"])
+def test_stale_scratch_rejects_session_before_effects(env, kind, action):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env)
+        store = FixtureStore(env.state)
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        path = store.private / record["instance_id"]
+        marker = path / fixture_lifecycle._SCRATCH_MARKER
+        if kind in ("missing", "symlink", "file", "markerless", "copied"):
+            saved = marker.read_bytes()
+            # Keep the old inode allocated while building a different object.
+            held_directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY) if kind == "copied" else None
+            shutil.rmtree(path)
+            if kind == "symlink":
+                target = env.tmp_path / "foreign"
+                target.mkdir()
+                path.symlink_to(target, target_is_directory=True)
+            elif kind == "file":
+                path.write_bytes(b"foreign")
+            elif kind in ("markerless", "copied"):
+                path.mkdir(mode=0o700)
+                if kind == "copied":
+                    marker.write_bytes(saved)
+                    marker.chmod(0o600)
+            if held_directory is not None:
+                os.close(held_directory)
+        elif kind == "altered":
+            marker.write_bytes(b"{}")
+        else:
+            marker.chmod(0)
+        before = None if kind == "unreadable" else _state_bytes(env.state)
+        callbacks = []
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_SESSION_STALE"):
+            if action == "abort":
+                session.abort()
+            else:
+                session.run_workload(
+                    qualify=lambda _: callbacks.append("qualify"),
+                    admit=lambda: callbacks.append("admit"),
+                    launch=lambda: callbacks.append("launch"),
+                    quiesce=lambda *_: callbacks.append("quiesce"),
+                )
+        assert callbacks == []
+        if kind == "unreadable":
+            assert marker.stat().st_mode & 0o777 == 0
+        else:
+            assert _state_bytes(env.state) == before
+        assert env.external.calls("destroy") == []
+
+
+@pytest.mark.parametrize("boundary", ["qualify", "admit"])
+def test_callback_replaces_scratch_before_next_boundary(env, boundary):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env)
+        store = FixtureStore(env.state)
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        path = store.private / record["instance_id"]
+        callbacks = []
+
+        def replace():
+            shutil.rmtree(path)
+            path.mkdir(mode=0o700)
+            (path / "foreign").write_bytes(b"keep")
+
+        def qualify(_):
+            callbacks.append("qualify")
+            if boundary == "qualify":
+                replace()
+
+        def admit():
+            callbacks.append("admit")
+            if boundary == "admit":
+                replace()
+
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_SESSION_STALE"):
+            session.run_workload(
+                qualify=qualify, admit=admit, launch=lambda: callbacks.append("launch"),
+                quiesce=lambda *_: callbacks.append("quiesce"),
+            )
+        assert callbacks == (["qualify"] if boundary == "qualify" else ["qualify", "admit"])
+        assert (path / "foreign").read_bytes() == b"keep"
+        assert env.external.calls("destroy") == []
+
+
+@pytest.mark.parametrize("mode", ["explicit", "scan"])
+def test_collision_crash_between_instance_uncertainty_writes_retains_all(env, mode):
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        original_directory = manager.store.private_directory
+        original_write = manager.store.write_instance
+        calls = 0
+        occupant = None
+
+        def second_collides(operation_id, instance_id):
+            nonlocal calls, occupant
+            calls += 1
+            if calls == 2:
+                occupant = manager.store.private / instance_id
+                occupant.mkdir(mode=0o700)
+                (occupant / "foreign").write_bytes(b"keep")
+            return original_directory(operation_id, instance_id)
+
+        def crash_after_first_instance(record):
+            original_write(record)
+            if record["phase"] == FixturePhase.UNCERTAIN.value:
+                raise SimulatedCrash()
+
+        manager.store.private_directory = second_collides
+        manager.store.write_instance = crash_after_first_instance
+        with pytest.raises(SimulatedCrash):
+            prepare(manager, env, specs={
+                "alpha": external_spec("alpha", "ALPHA_URL"),
+                "container": owned_spec(),
+            })
+        assert occupant is not None
+        other = manager.store.private / read_operation(env, "D04-F-001-CODE")["instance_ids"][0]
+        assert other.is_dir()
+        del manager.store.write_instance
+    with engine.single_runner(env.state):
+        result = recovery_for(env).reconcile(**(
+            {"operation_id": "D04-F-001-CODE"} if mode == "explicit" else {}
+        ))[0]
+    assert result.code == "FIXTURE_RECORD_INVALID"
+    assert (occupant / "foreign").read_bytes() == b"keep"
+    assert other.is_dir()
+    assert env.ledger == []
+
+
+@pytest.mark.parametrize("phase", [FixturePhase.CLEANUP_PENDING.value, FixturePhase.CLEANED.value])
+def test_unproven_scratch_preserves_proven_cleanup_outcome(env, phase):
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        prepare(manager, env, specs={"container": owned_spec()})
+        store = manager.store
+        operation = store.read_operation("D04-F-001-CODE")
+        record = store.read_instance(operation["instance_ids"][0])
+        record["phase"] = phase
+        record["cleanup"] = {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}
+        store.write_instance(record)
+        operation["phase"] = phase
+        store.write_operation(operation)
+        path = store.private / record["instance_id"]
+        shutil.rmtree(path)
+        path.mkdir(mode=0o700)
+        (path / "foreign").write_bytes(b"keep")
+        before_calls = len(env.ledger)
+        result = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0]
+        assert result.code == "FIXTURE_RECORD_INVALID"
+        assert result.phase == FixturePhase.UNCERTAIN.value
+        assert store.read_instance(record["instance_id"])["cleanup"] == record["cleanup"]
+        assert (path / "foreign").read_bytes() == b"keep"
+        assert len(env.ledger) == before_calls

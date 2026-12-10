@@ -527,7 +527,13 @@ written to these records, ordinary attempt journals, prompts or diagnostics.
 The operation intent and every selected instance intent are durable before any
 per-instance scratch directory is created or normal provisioning begins. An
 incomplete intent set remains uncertain on recovery; it does not authorize
-provider effects. Each completed phase is atomically
+provider effects. Each new scratch directory carries a private, fsynced marker
+binding the operation and instance IDs to that directory's device and inode.
+Recovery validates that marker with nofollow reads before any provider or
+deletion effect; an absent path still requires the existing ownership-specific
+provider checks. A markerless, replaced or otherwise unproven path quarantines
+the whole operation and is retained, including after a crash before uncertainty
+can be journaled. Each completed phase is atomically
 replaced and fsynced. The explicit phases are `INTENT`, `PROVISIONING`,
 `PROVISIONED`, `READY`, `LAUNCHING`, `ACTIVE`, `QUIESCING`,
 `CLEANUP_PENDING`, `CLEANED` and `UNCERTAIN`; failures retain a separate safe
@@ -567,7 +573,9 @@ before any effect.
 
 A prepared nonempty session is one-shot. Before qualification, admission or
 launch it reloads and revalidates the operation and every instance record,
-requires an unused in-memory session and freshly verified `READY` evidence,
+requires an unused in-memory session, freshly verified `READY` evidence and
+proven scratch ownership for every instance. Scratch and records are rechecked
+after qualification and after admission, before any later callback or launch,
 and rejects changed, cleaned, uncertain or otherwise stale records with a
 fixed safe lifecycle error and no writes. Session effects also require the
 read-only identity pre-scan: a duplicate or displaced operation or instance

@@ -56,6 +56,9 @@ _SAFE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _START_TICKS = re.compile(r"[0-9]{1,20}")
 _MAX_RECORD_BYTES = 1 << 20
+_SCRATCH_MARKER = ".codegrinder-owner"
+_SCRATCH_MARKER_PENDING = ".codegrinder-owner.pending"
+_MAX_MARKER_BYTES = 512
 _DEFAULT_TIMEOUT_SECONDS = 120
 
 # Only these lifecycle-owned codes may appear in durable error evidence. Caller
@@ -673,12 +676,54 @@ class FixtureStore:
                 return candidate
         raise FixtureLifecycleError("FIXTURE_IDENTITY_MISMATCH")
 
-    def private_directory(self, instance_id: str) -> Path:
+    def private_directory(self, operation_id: str, instance_id: str) -> Path:
         self.require_runner_lock()
         self._ensure_root()
+        self.operation_path(operation_id)
         path = self.private / self._checked_instance_id(instance_id)
-        path.mkdir(mode=0o700)
-        self._verify_directory(path, create=False)
+        parent = os.open(self.private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.mkdir(instance_id, mode=0o700, dir_fd=parent)
+            child = os.open(instance_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                metadata = os.fstat(child)
+                marker = {"version": 1, "operation_id": operation_id,
+                          "instance_id": instance_id, "st_dev": metadata.st_dev,
+                          "st_ino": metadata.st_ino}
+                data = _canonical_bytes(marker)
+                if len(data) > _MAX_MARKER_BYTES:
+                    raise _record_error("scratch marker exceeds its size bound")
+                descriptor = os.open(
+                    _SCRATCH_MARKER_PENDING, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600, dir_fd=child,
+                )
+                try:
+                    with os.fdopen(descriptor, "wb", closefd=False) as stream:
+                        stream.write(data)
+                        stream.flush()
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                published = False
+                try:
+                    # link is exclusive: even a marker placed after mkdir is
+                    # never replaced or adopted.
+                    os.link(_SCRATCH_MARKER_PENDING, _SCRATCH_MARKER,
+                            src_dir_fd=child, dst_dir_fd=child, follow_symlinks=False)
+                    published = True
+                    os.unlink(_SCRATCH_MARKER_PENDING, dir_fd=child)
+                    os.fsync(child)
+                    os.fsync(parent)
+                except OSError:
+                    # A reported publication failure cannot leave proof of a
+                    # successfully published marker in this live process.
+                    if published:
+                        os.unlink(_SCRATCH_MARKER, dir_fd=child)
+                    raise
+            finally:
+                os.close(child)
+        finally:
+            os.close(parent)
         return path
 
     # -- paths ---------------------------------------------------------------
@@ -803,6 +848,8 @@ class FixtureStore:
             views.append(view)
         error = operation.get("error") or {}
         phase, error_code = operation["phase"], error.get("code")
+        if any(view is _InstanceView.INVALID for view in views):
+            phase, error_code = FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID"
         if phase == FixturePhase.CLEANED.value:
             # A read-only view never claims completion while a referenced
             # instance is invalid, unclean or still owns private scratch.
@@ -839,6 +886,9 @@ class FixtureStore:
         except FixtureLifecycleError as exc:
             return {"instance_id": instance_id, "phase": FixturePhase.UNCERTAIN.value,
                     "error_code": exc.code}, _InstanceView.INVALID
+        if _scratch_state(self, record) is _ScratchState.UNPROVEN:
+            return {"instance_id": instance_id, "phase": FixturePhase.UNCERTAIN.value,
+                    "error_code": "FIXTURE_RECORD_INVALID"}, _InstanceView.INVALID
         error = record.get("error") or {}
         validated_cleanup = _validate_cleanup(
             FixtureOwnership(record["ownership"]), record.get("cleanup")
@@ -926,62 +976,112 @@ def _private_path(store: FixtureStore, record: dict) -> Path | None:
     return store.private / instance_id
 
 
-def _private_path_present(store: FixtureStore, record: dict) -> bool:
+class _ScratchState(StrEnum):
+    ABSENT = "ABSENT"
+    OWNED = "OWNED"
+    UNPROVEN = "UNPROVEN"
+
+
+def _scratch_state(store: FixtureStore, record: dict) -> _ScratchState:
+    """Classify pinned scratch without following either path or marker links."""
     path = _private_path(store, record)
     if path is None:
-        return True
+        return _ScratchState.UNPROVEN
     try:
-        path.lstat()
-    except FileNotFoundError:
-        return False
+        parent = os.open(store.private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
-        return True
-    return True
+        return _ScratchState.UNPROVEN
+    try:
+        try:
+            child = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        except FileNotFoundError:
+            return _ScratchState.ABSENT
+        except OSError:
+            return _ScratchState.UNPROVEN
+        try:
+            directory = os.fstat(child)
+            if stat.S_IMODE(directory.st_mode) != 0o700:
+                return _ScratchState.UNPROVEN
+            try:
+                descriptor = os.open(_SCRATCH_MARKER, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=child)
+            except OSError:
+                return _ScratchState.UNPROVEN
+            try:
+                marker_stat = os.fstat(descriptor)
+                if (not stat.S_ISREG(marker_stat.st_mode)
+                    or stat.S_IMODE(marker_stat.st_mode) != 0o600
+                    or marker_stat.st_size > _MAX_MARKER_BYTES):
+                    return _ScratchState.UNPROVEN
+                data = os.read(descriptor, _MAX_MARKER_BYTES + 1)
+            finally:
+                os.close(descriptor)
+            try:
+                marker = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return _ScratchState.UNPROVEN
+            if (type(marker) is not dict
+                or set(marker) != {"version", "operation_id", "instance_id", "st_dev", "st_ino"}
+                or type(marker["version"]) is not int or marker["version"] != 1
+                or marker["operation_id"] != record.get("operation_id")
+                or marker["instance_id"] != record.get("instance_id")
+                or type(marker["st_dev"]) is not int or type(marker["st_ino"]) is not int
+                or marker["st_dev"] != directory.st_dev or marker["st_ino"] != directory.st_ino
+                or _canonical_bytes(marker) != data):
+                return _ScratchState.UNPROVEN
+            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (directory.st_dev, directory.st_ino):
+                return _ScratchState.UNPROVEN
+            return _ScratchState.OWNED
+        finally:
+            os.close(child)
+    except (OSError, FixtureLifecycleError):
+        return _ScratchState.UNPROVEN
+    finally:
+        os.close(parent)
+
+
+def _private_path_present(store: FixtureStore, record: dict) -> bool:
+    return _scratch_state(store, record) is not _ScratchState.ABSENT
 
 
 def _remove_private_directory(store: FixtureStore, record: dict) -> None:
-    """Remove exactly this instance's scratch path or fail closed.
-
-    A missing path is already complete. A symlink is unlinked without ever
-    following its target. A directory is removed recursively. Any other file
-    at the canonical private path, or any filesystem error, is an incomplete
-    local cleanup and must never be reported as ``CLEANED``.
-    """
+    """Remove only a currently proven scratch directory under the runner lock."""
+    store.require_runner_lock()
     path = _private_path(store, record)
     if path is None:
         raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED")
-    try:
-        metadata = path.lstat()
-    except FileNotFoundError:
+    state = _scratch_state(store, record)
+    if state is _ScratchState.ABSENT:
         return
-    except OSError:
-        raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED") from None
+    if state is not _ScratchState.OWNED:
+        raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED")
     try:
-        if stat.S_ISLNK(metadata.st_mode):
-            path.unlink()
-        elif stat.S_ISDIR(metadata.st_mode):
-            shutil.rmtree(path)
-        else:
-            raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED")
+        parent = os.open(store.private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if _scratch_state(store, record) is not _ScratchState.OWNED:
+                raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED")
+            # fd-relative rmtree uses the platform's symlink-safe traversal.
+            shutil.rmtree(path.name, dir_fd=parent)
+        finally:
+            os.close(parent)
     except FixtureLifecycleError:
         raise
     except OSError:
         raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED") from None
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        return
-    except OSError:
-        raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED") from None
-    raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED")
+    if _scratch_state(store, record) is not _ScratchState.ABSENT:
+            raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED")
 
 
 def _mark_operation_uncertain(
     store: FixtureStore, operation: dict, instances: Sequence[dict], code: str, phase: str
 ) -> None:
     error = _recorded_error(code, phase)
+    operation["phase"] = FixturePhase.UNCERTAIN.value
+    operation["error"] = error
+    store.write_operation(operation)
     for record in instances:
-        if record.get("phase") == FixturePhase.CLEANED.value:
+        if (record.get("phase") == FixturePhase.CLEANED.value
+            or record.get("cleanup") is not None):
             continue
         record["phase"] = FixturePhase.UNCERTAIN.value
         # UNCERTAIN records may not carry a cleanup disposition; a provider
@@ -989,10 +1089,10 @@ def _mark_operation_uncertain(
         record["cleanup"] = None
         record["error"] = _recorded_error(code, phase)
         store.write_instance(record)
-    operation["phase"] = FixturePhase.UNCERTAIN.value
-    if operation.get("error") is None:
-        operation["error"] = error
-    store.write_operation(operation)
+
+
+def _unproven_scratch(store: FixtureStore, records: Sequence[dict]) -> bool:
+    return any(_scratch_state(store, record) is _ScratchState.UNPROVEN for record in records)
 
 
 def _retain_pending(store: FixtureStore, record: dict, code: str) -> None:
@@ -1031,6 +1131,21 @@ def _cleanup_operation(
     workload_cleared: bool,
     error: dict | None,
 ) -> _CleanupReport:
+    def quarantine_if_unproven() -> _CleanupReport | None:
+        if not _unproven_scratch(store, instances):
+            return None
+        _mark_operation_uncertain(store, operation, instances, "FIXTURE_RECORD_INVALID", operation["phase"])
+        return _CleanupReport(
+            FixturePhase.UNCERTAIN.value, cleaned_instance_ids=list(cleaned),
+            retained_instance_ids=[record["instance_id"] for record in instances
+                                   if record["instance_id"] not in cleaned],
+            code="FIXTURE_RECORD_INVALID",
+        )
+
+    cleaned: list[str] = []
+    quarantine = quarantine_if_unproven()
+    if quarantine is not None:
+        return quarantine
     if not workload_cleared:
         code = "FIXTURE_WORKLOAD_ACTIVE"
         _mark_operation_uncertain(store, operation, instances, code, FixturePhase.QUIESCING.value)
@@ -1043,10 +1158,12 @@ def _cleanup_operation(
     if operation.get("error") is None and error is not None:
         operation["error"] = dict(error)
     store.write_operation(operation)
-    cleaned: list[str] = []
     retained: list[str] = []
     failure_code: str | None = None
     for record in sorted(instances, key=lambda item: item.get("sequence", 0), reverse=True):
+        quarantine = quarantine_if_unproven()
+        if quarantine is not None:
+            return quarantine
         instance_id = record.get("instance_id")
         if not isinstance(instance_id, str):
             retained.append("unavailable")
@@ -1107,6 +1224,9 @@ def _cleanup_operation(
         status = _provider_call(
             _provider_status, provider, pinned.spec, pinned.context, code="FIXTURE_CLEANUP_UNCERTAIN"
         )
+        quarantine = quarantine_if_unproven()
+        if quarantine is not None:
+            return quarantine
         if record.get("cleanup") is not None:
             # A completed provider outcome is retried only for local removal.
             # A conflicting present/unknown resource is a hard stop, never a
@@ -1153,6 +1273,9 @@ def _cleanup_operation(
             retained.append(instance_id)
             failure_code = failure_code or "FIXTURE_CLEANUP_FAILED"
             continue
+        quarantine = quarantine_if_unproven()
+        if quarantine is not None:
+            return quarantine
         final_status = _provider_call(
             _provider_status, provider, pinned.spec, pinned.context, code="FIXTURE_CLEANUP_UNCERTAIN"
         )
@@ -1300,7 +1423,7 @@ class FixtureSession:
             "FIXTURE_SESSION_STALE: prepared READY evidence is no longer admissible", **fields
         )
 
-    def _verify_session_ready(self) -> None:
+    def _verify_session_ready(self, *, after_callback: bool = False) -> None:
         """Reject a used or stale session before any callback or provider effect."""
         try:
             runner_lock.require(self._store.state_dir)
@@ -1308,7 +1431,7 @@ class FixtureSession:
             raise FixtureLifecycleError("FIXTURE_LOCK_REQUIRED: " + str(exc)) from None
         if self._operation is None:
             return
-        if self._used:
+        if self._used and not after_callback:
             raise self._stale()
         try:
             try:
@@ -1357,6 +1480,11 @@ class FixtureSession:
                 raise self._stale()
             if tuple(_canonical_bytes(record) for record in fresh_records) != record_bytes:
                 raise self._stale()
+            if _unproven_scratch(self._store, fresh_records) or any(
+                _scratch_state(self._store, record) is not _ScratchState.OWNED
+                for record in fresh_records
+            ):
+                raise self._stale()
         except FixtureLifecycleError as exc:
             if exc.code == "FIXTURE_SESSION_STALE":
                 raise
@@ -1368,6 +1496,9 @@ class FixtureSession:
         except BaseException:
             return PROCESS_UNKNOWN
         return status if status in (PROCESS_ACTIVE, PROCESS_EXITED, PROCESS_UNKNOWN) else PROCESS_UNKNOWN
+
+    def _verify_ready_after_callback(self) -> None:
+        self._verify_session_ready(after_callback=True)
 
     def _quiesce_and_clean(
         self,
@@ -1470,6 +1601,8 @@ class FixtureSession:
                     instances=self._records, workload_cleared=True, error=error,
                 )
             raise self._preparation_failure(error, report) from None
+        if self._operation is not None:
+            self._verify_ready_after_callback()
         try:
             admit()
         except KeyboardInterrupt:
@@ -1488,6 +1621,8 @@ class FixtureSession:
                     instances=self._records, workload_cleared=True, error=error,
                 )
             raise FixtureExecutionError(error["code"], **self._error_fields()) from None
+        if self._operation is not None:
+            self._verify_ready_after_callback()
         self._set_phase(FixturePhase.LAUNCHING)
         try:
             identity = launch()
@@ -1758,27 +1893,31 @@ class FixtureManager:
             self.store.write_instance(record)
         for record in records:
             try:
-                self.store.private_directory(record["instance_id"])
-            except FileExistsError:
-                try:
-                    _mark_operation_uncertain(
-                        self.store, operation, records, "FIXTURE_RECORD_INVALID", FixturePhase.INTENT.value
-                    )
-                except OSError:
-                    raise _record_error("lifecycle failure evidence could not be saved") from None
-                raise FixturePreparationError(
-                    "FIXTURE_RECORD_INVALID", pr_id=pr_id, stage=stage,
-                    operation_id=operation_id, fixture_id=record["fixture_id"],
-                    provider=record["provider"], phase=FixturePhase.INTENT.value,
-                    evidence={
-                        "pr_id": pr_id, "stage": stage, "operation_id": operation_id,
-                        "fixture_id": record["fixture_id"], "provider": record["provider"],
-                        "phase": FixturePhase.INTENT.value, "code": "FIXTURE_RECORD_INVALID",
-                        "cleanup_phase": FixturePhase.UNCERTAIN.value,
-                        "cleaned_instance_ids": [], "retained_instance_ids": list(operation["instance_ids"]),
-                    },
-                ) from None
-            except (OSError, FixtureLifecycleError):
+                self.store.private_directory(operation_id, record["instance_id"])
+            except (OSError, FixtureLifecycleError) as exc:
+                # A failed creation never adopts a present path, even if its
+                # bytes happen to resemble a valid marker.
+                if (isinstance(exc, FileExistsError)
+                    or _scratch_state(self.store, record) is not _ScratchState.ABSENT
+                    or _unproven_scratch(self.store, records)):
+                    try:
+                        _mark_operation_uncertain(
+                            self.store, operation, records, "FIXTURE_RECORD_INVALID", FixturePhase.INTENT.value
+                        )
+                    except OSError:
+                        raise _record_error("lifecycle failure evidence could not be saved") from None
+                    raise FixturePreparationError(
+                        "FIXTURE_RECORD_INVALID", pr_id=pr_id, stage=stage,
+                        operation_id=operation_id, fixture_id=record["fixture_id"],
+                        provider=record["provider"], phase=FixturePhase.INTENT.value,
+                        evidence={
+                            "pr_id": pr_id, "stage": stage, "operation_id": operation_id,
+                            "fixture_id": record["fixture_id"], "provider": record["provider"],
+                            "phase": FixturePhase.INTENT.value, "code": "FIXTURE_RECORD_INVALID",
+                            "cleanup_phase": FixturePhase.UNCERTAIN.value,
+                            "cleaned_instance_ids": [], "retained_instance_ids": list(operation["instance_ids"]),
+                        },
+                    ) from None
                 error = FixtureLifecycleError(
                     "FIXTURE_RECORD_INVALID", pr_id=pr_id, stage=stage,
                     operation_id=operation_id, fixture_id=record["fixture_id"],
@@ -2268,6 +2407,18 @@ class FixtureRecovery:
             return FixtureRecoveryResult(
                 identifier, FixturePhase.UNCERTAIN.value, exc.code, False,
                 retained_instance_ids=tuple(operation["instance_ids"]),
+            )
+        if _unproven_scratch(self.store, ordered):
+            if (phase != FixturePhase.UNCERTAIN.value
+                or (operation.get("error") or {}).get("code") != "FIXTURE_RECORD_INVALID"
+                or any(record["phase"] not in (FixturePhase.UNCERTAIN.value, FixturePhase.CLEANED.value)
+                       and record.get("cleanup") is None for record in ordered)):
+                _mark_operation_uncertain(
+                    self.store, operation, ordered, "FIXTURE_RECORD_INVALID", phase
+                )
+            return FixtureRecoveryResult(
+                identifier, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False,
+                retained_instance_ids=tuple(record["instance_id"] for record in ordered),
             )
         launched = operation["workload"]["launched"]
         if phase == FixturePhase.UNCERTAIN.value:
