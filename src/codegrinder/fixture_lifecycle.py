@@ -179,8 +179,16 @@ class FixtureRecordError(FixtureLifecycleError):
     """A durable record is missing, malformed, widened, or symlinked."""
 
 
+class _FixtureDirectoryError(FixtureRecordError):
+    """Journal directory evidence that must stop a complete scan."""
+
+
 def _record_error(reason: str = "record does not match the lifecycle schema") -> FixtureRecordError:
     return FixtureRecordError("FIXTURE_RECORD_INVALID: " + reason)
+
+
+def _directory_error(reason: str) -> _FixtureDirectoryError:
+    return _FixtureDirectoryError("FIXTURE_RECORD_INVALID: " + reason)
 
 
 def _process_identity(value: object) -> dict:
@@ -641,22 +649,22 @@ class FixtureStore:
             try:
                 path.mkdir(parents=True, exist_ok=True, mode=0o700)
             except OSError:
-                raise _record_error("lifecycle storage directory could not be created") from None
+                raise _directory_error("lifecycle storage directory could not be created") from None
         try:
             metadata = path.lstat()
         except FileNotFoundError:
             if not create:
                 return False
-            raise _record_error("lifecycle storage directory is unavailable") from None
+            raise _directory_error("lifecycle storage directory is unavailable") from None
         except OSError:
-            raise _record_error("lifecycle storage directory is unavailable") from None
+            raise _directory_error("lifecycle storage directory is unavailable") from None
         if stat.S_ISLNK(metadata.st_mode):
-            raise _record_error("lifecycle storage directory is a symlink")
+            raise _directory_error("lifecycle storage directory is a symlink")
         if not stat.S_ISDIR(metadata.st_mode):
-            raise _record_error("lifecycle storage directory is unavailable")
+            raise _directory_error("lifecycle storage directory is unavailable")
         mode = stat.S_IMODE(metadata.st_mode)
         if mode & 0o077:
-            raise _record_error("lifecycle storage directory is not private")
+            raise _directory_error("lifecycle storage directory is not private")
         return True
 
     def _ensure_root(self) -> None:
@@ -763,7 +771,7 @@ class FixtureStore:
         try:
             return sorted(path for path in self.operations.iterdir() if path.suffix == ".json")
         except OSError:
-            raise _record_error("lifecycle journal could not be scanned") from None
+            raise _directory_error("lifecycle journal could not be scanned") from None
 
     def instance_paths(self) -> list[Path]:
         if not self._verify_directory(self.root, create=False):
@@ -773,7 +781,7 @@ class FixtureStore:
         try:
             return sorted(path for path in self.instances.iterdir() if path.suffix == ".json")
         except OSError:
-            raise _record_error("lifecycle journal could not be scanned") from None
+            raise _directory_error("lifecycle journal could not be scanned") from None
 
     def document_exists(self, path: Path) -> bool:
         try:
@@ -786,10 +794,14 @@ class FixtureStore:
 
     # -- reads ---------------------------------------------------------------
 
-    def _read_document(self, path: Path) -> dict | None:
+    def _read_document(self, path: Path, *, require_directories: bool = False) -> dict | None:
         if not self._verify_directory(self.root, create=False):
+            if require_directories:
+                raise _directory_error("lifecycle storage directory is unavailable")
             return None
         if not self._verify_directory(path.parent, create=False):
+            if require_directories:
+                raise _directory_error("lifecycle storage directory is unavailable")
             return None
         try:
             metadata = path.lstat()
@@ -844,6 +856,22 @@ class FixtureStore:
         if not isinstance(value, dict) or value.get("schema") != SCHEMA:
             raise _record_error("lifecycle record does not match the lifecycle schema")
         return value
+
+    def _scan_document(self, path: Path) -> dict | None:
+        """Read a listed record while retaining required directory evidence."""
+        def require_directories() -> None:
+            for directory in (self.root, path.parent):
+                if not self._verify_directory(directory, create=False):
+                    raise _directory_error("lifecycle storage directory is unavailable")
+
+        require_directories()
+        try:
+            record = self._read_document(path, require_directories=True)
+        except FixtureRecordError:
+            require_directories()
+            raise
+        require_directories()
+        return record
 
     def read_operation(self, operation_id: object) -> dict | None:
         path = self.operation_path(operation_id)
@@ -2373,14 +2401,18 @@ class FixtureRecovery:
         try:
             for path in store.operation_paths():
                 try:
-                    record = store._read_document(path)
+                    record = store._scan_document(path)
+                except _FixtureDirectoryError:
+                    raise
                 except FixtureLifecycleError as exc:
                     operation_docs.append((path, None, exc.code))
                 else:
                     operation_docs.append((path, record, None))
             for path in store.instance_paths():
                 try:
-                    record = store._read_document(path)
+                    record = store._scan_document(path)
+                except _FixtureDirectoryError:
+                    raise
                 except FixtureLifecycleError as exc:
                     instance_docs.append((path, None, exc.code))
                 else:

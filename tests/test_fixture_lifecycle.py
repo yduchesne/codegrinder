@@ -3947,17 +3947,309 @@ def _fault_directory_metadata(monkeypatch, target, method):
     return hits
 
 
+@pytest.mark.parametrize("kind", ["operations", "instances"])
+def test_late_journal_directory_fault_stops_eligible_recovery(env, monkeypatch, kind):
+    _cleaned_external_records(env)
+    with engine.single_runner(env.state):
+        prepare(
+            manager_for(env), env, operation_id="D04-G-001-VERIFY",
+            pr_id="D04-G", stage="VERIFY",
+        )
+    store = FixtureStore(env.state)
+    before = _journal_bytes(store)
+    ledger = list(env.ledger)
+    target = getattr(store, kind)
+    original_listing = getattr(FixtureStore, "operation_paths" if kind == "operations" else "instance_paths")
+    original_lstat = Path.lstat
+    listed = []
+    hits = []
+
+    def listing(current):
+        paths = original_listing(current)
+        listed.append(tuple(paths))
+        return paths
+
+    def lstat(path, *args, **kwargs):
+        if path == target and listed and not hits:
+            hits.append(path)
+            raise PermissionError("private directory marker must not leak")
+        return original_lstat(path, *args, **kwargs)
+
+    with engine.single_runner(env.state):
+        with monkeypatch.context() as patch:
+            patch.setattr(FixtureStore, "operation_paths" if kind == "operations" else "instance_paths", listing)
+            patch.setattr(Path, "lstat", lstat)
+            try:
+                recovery_for(env).reconcile()
+            except FixtureRecordError as error:
+                assert error.code == "FIXTURE_RECORD_INVALID"
+                assert "private directory marker" not in str(error)
+            else:
+                assert hits == [target]
+                assert _journal_bytes(store) != before or env.ledger != ledger
+                pytest.fail("late directory fault allowed unrelated recovery effects")
+    assert listed and listed[0]
+    assert hits == [target]
+    assert _journal_bytes(store) == before
+    assert env.ledger == ledger
+
+
+def _late_scan_directory_fault(patch, store, *, kind, directory, failure, check=1):
+    """Arm a one-shot metadata failure only after the selected listing returns."""
+    target = getattr(store, directory)
+    listing_name = "operation_paths" if kind == "operations" else "instance_paths"
+    original_listing = getattr(FixtureStore, listing_name)
+    original_lstat = Path.lstat
+    observed = {"listed": 0, "checked": 0, "hit": 0}
+
+    def listing(current):
+        paths = original_listing(current)
+        assert paths
+        observed["listed"] += 1
+        return paths
+
+    def lstat(path, *args, **kwargs):
+        if path == target and observed["listed"]:
+            observed["checked"] += 1
+            if observed["checked"] == check:
+                observed["hit"] += 1
+                raise failure("private directory marker must not leak")
+        return original_lstat(path, *args, **kwargs)
+
+    patch.setattr(FixtureStore, listing_name, listing)
+    patch.setattr(Path, "lstat", lstat)
+    return observed
+
+
+@pytest.mark.parametrize("kind,directory", [
+    ("operations", "root"), ("operations", "operations"),
+    ("instances", "root"), ("instances", "instances"),
+])
+@pytest.mark.parametrize("failure", [PermissionError, FileNotFoundError])
+@pytest.mark.parametrize("check", [1, 2, 3], ids=["scan-check", "read-check", "post-read-check"])
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "full"])
+def test_late_directory_fault_propagates_before_recovery_effects(
+    env, monkeypatch, kind, directory, failure, check, explicit,
+):
+    _cleaned_external_records(env)
+    with engine.single_runner(env.state):
+        prepare(
+            manager_for(env), env, operation_id="D04-G-001-VERIFY",
+            pr_id="D04-G", stage="VERIFY",
+        )
+    store = FixtureStore(env.state)
+    before = _journal_bytes(store)
+    ledger = list(env.ledger)
+    observed = []
+    with engine.single_runner(env.state):
+        with monkeypatch.context() as patch:
+            hits = _late_scan_directory_fault(
+                patch, store, kind=kind, directory=directory, failure=failure, check=check,
+            )
+            with pytest.raises(FixtureRecordError) as caught:
+                recovery_for(env, observe=lambda identity: observed.append(identity)).reconcile(
+                    **({"operation_id": "D04-G-001-VERIFY"} if explicit else {})
+                )
+            assert caught.value.code == "FIXTURE_RECORD_INVALID"
+            assert "private directory marker" not in str(caught.value)
+            assert hits["listed"] == hits["hit"] == 1
+    assert _journal_bytes(store) == before
+    assert env.ledger == ledger
+    assert observed == []
+
+
+@pytest.mark.parametrize("kind", ["operations", "instances"])
+def test_directory_disappearing_between_record_metadata_and_open_stops_scan(env, monkeypatch, kind):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env)
+    store = FixtureStore(env.state)
+    before = _journal_bytes(store)
+    ledger = list(env.ledger)
+    listing_name = "operation_paths" if kind == "operations" else "instance_paths"
+    original_listing = getattr(FixtureStore, listing_name)
+    original_open = fixture_lifecycle.os.open
+    original_lstat = Path.lstat
+    target = getattr(store, kind)
+    hits = {"listed": 0, "open": 0, "directory": 0}
+
+    def listing(current):
+        paths = original_listing(current)
+        hits["listed"] += 1
+        return paths
+
+    def open_record(path, *args, **kwargs):
+        if isinstance(path, Path) and path.parent == target and not hits["open"]:
+            hits["open"] += 1
+            raise FileNotFoundError("private record marker must not leak")
+        return original_open(path, *args, **kwargs)
+
+    def lstat(path, *args, **kwargs):
+        if path == target and hits["open"] and not hits["directory"]:
+            hits["directory"] += 1
+            raise FileNotFoundError("private directory marker must not leak")
+        return original_lstat(path, *args, **kwargs)
+
+    with engine.single_runner(env.state):
+        with monkeypatch.context() as patch:
+            patch.setattr(FixtureStore, listing_name, listing)
+            patch.setattr(fixture_lifecycle.os, "open", open_record)
+            patch.setattr(Path, "lstat", lstat)
+            with pytest.raises(FixtureRecordError) as caught:
+                recovery_for(env).reconcile()
+            assert caught.value.code == "FIXTURE_RECORD_INVALID"
+            assert "private" not in str(caught.value)
+            assert hits == {"listed": 1, "open": 1, "directory": 1}
+    assert _journal_bytes(store) == before
+    assert env.ledger == ledger
+
+
+@pytest.mark.parametrize("entry", ["view", "prepare", "run", "abort"])
+@pytest.mark.parametrize("kind,directory", [
+    ("operations", "operations"), ("instances", "instances"),
+])
+def test_late_directory_fault_stops_view_preparation_and_session(
+    env, monkeypatch, entry, kind, directory,
+):
+    _cleaned_external_records(env)
+    with engine.single_runner(env.state):
+        session = prepare(
+            manager_for(env), env, operation_id="D04-G-001-VERIFY",
+            pr_id="D04-G", stage="VERIFY",
+        )
+    store = FixtureStore(env.state)
+    manager = manager_for(env)
+    allocated = []
+    monkeypatch.setattr(manager.store, "new_instance_id", lambda reserved: allocated.append(reserved))
+    before = _journal_bytes(store)
+    ledger = list(env.ledger)
+    callbacks = []
+
+    def action():
+        if entry == "view":
+            return store.redacted_operation("D04-F-001-CODE")
+        if entry == "prepare":
+            return prepare(
+                manager, env, operation_id="D04-H-001-CODE", pr_id="D04-H",
+            )
+        if entry == "abort":
+            return session.abort()
+        return session.run_workload(
+            qualify=lambda _: callbacks.append("qualify"),
+            admit=lambda: callbacks.append("admit"),
+            launch=lambda: callbacks.append("launch"),
+            quiesce=lambda *_: callbacks.append("quiesce"),
+            observe=lambda _: callbacks.append("observe"),
+        )
+
+    with engine.single_runner(env.state):
+        with monkeypatch.context() as patch:
+            hits = _late_scan_directory_fault(
+                patch, store, kind=kind, directory=directory, failure=PermissionError,
+            )
+            with pytest.raises(FixtureLifecycleError) as caught:
+                action()
+            assert caught.value.code == (
+                "FIXTURE_SESSION_STALE" if entry in ("run", "abort") else "FIXTURE_RECORD_INVALID"
+            )
+            assert "private directory marker" not in str(caught.value)
+            assert hits["listed"] == hits["hit"] == 1
+    assert _journal_bytes(store) == before
+    assert allocated == callbacks == []
+    assert [call for call in env.ledger[len(ledger):] if call[1] != "validate"] == []
+    assert store.read_operation("D04-H-001-CODE") is None
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+def test_record_only_late_fault_keeps_unrelated_recovery_eligible(env, monkeypatch, kind):
+    _cleaned_external_records(env)
+    with engine.single_runner(env.state):
+        prepare(
+            manager_for(env), env, operation_id="D04-G-001-VERIFY",
+            pr_id="D04-G", stage="VERIFY",
+        )
+    store = FixtureStore(env.state)
+    first_id = "D04-F-001-CODE"
+    first = store.read_operation(first_id)
+    target = (
+        store.operation_path(first_id) if kind == "operation"
+        else store.instance_path(first["instance_ids"][0])
+    )
+    original_lstat = Path.lstat
+    hits = []
+
+    def lstat(path, *args, **kwargs):
+        if path == target and not hits:
+            hits.append(path)
+            raise PermissionError("private record marker must not leak")
+        return original_lstat(path, *args, **kwargs)
+
+    with engine.single_runner(env.state):
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "lstat", lstat)
+            results = recovery_for(env).reconcile()
+    assert hits == [target]
+    assert any(result.code == "FIXTURE_RECORD_INVALID" and not result.cleaned for result in results)
+    assert any(result.operation_id == "D04-G-001-VERIFY" and result.cleaned for result in results)
+    assert store.read_operation("D04-G-001-VERIFY")["phase"] == FixturePhase.CLEANED.value
+
+
+@pytest.mark.parametrize("kind,directory", [
+    ("operations", "operations"), ("instances", "instances"),
+])
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "full"])
+def test_late_directory_fault_prevents_eligible_owned_cleanup(
+    env, monkeypatch, kind, directory, explicit,
+):
+    _cleaned_external_records(env)
+    owned_id = "D04-G-001-VERIFY"
+    with engine.single_runner(env.state):
+        prepare(
+            manager_for(env), env, operation_id=owned_id, pr_id="D04-G", stage="VERIFY",
+            specs={"container": owned_spec()},
+        )
+    store = FixtureStore(env.state)
+    instance_id = store.read_operation(owned_id)["instance_ids"][0]
+    scratch = store.private / instance_id
+    before = _state_bytes(env.state)
+    ledger = list(env.ledger)
+    observed = []
+    with engine.single_runner(env.state):
+        with monkeypatch.context() as patch:
+            hits = _late_scan_directory_fault(
+                patch, store, kind=kind, directory=directory, failure=PermissionError,
+            )
+            with pytest.raises(FixtureRecordError) as caught:
+                recovery_for(
+                    env, observe=lambda identity: observed.append(identity)
+                ).reconcile(**({"operation_id": owned_id} if explicit else {}))
+            assert caught.value.code == "FIXTURE_RECORD_INVALID"
+            assert hits["listed"] == hits["hit"] == 1
+    assert _state_bytes(env.state) == before
+    assert env.ledger == ledger
+    assert observed == []
+    assert scratch.is_dir()
+    assert env.compose.calls("destroy") == []
+    with engine.single_runner(env.state):
+        result, = recovery_for(env).reconcile(operation_id=owned_id)
+    assert result.cleaned
+    assert len(env.compose.calls("destroy")) == 1
+
+
 def test_journal_discovery_distinguishes_missing_directories_and_sorts(env):
     store = FixtureStore(env.state)
     assert store.operation_paths() == store.instance_paths() == []
+    assert store.read_operation("missing") is None
+    assert store.read_instance("a" * 32) is None
     assert not store.root.exists()
     with engine.single_runner(env.state):
         store._ensure_root()
     store.operations.rmdir()
     assert store.operation_paths() == []
+    assert store.read_operation("missing") is None
     assert not store.operations.exists()
     store.instances.rmdir()
     assert store.instance_paths() == []
+    assert store.read_instance("a" * 32) is None
     assert not store.instances.exists()
     with engine.single_runner(env.state):
         store._ensure_root()
