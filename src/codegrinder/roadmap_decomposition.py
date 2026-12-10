@@ -316,6 +316,8 @@ def snapshot_matches(orch: Any, pid: str, record: dict, current: dict) -> bool:
     baseline = record.get("baseline")
     if receipt is None:
         return current == baseline
+    if not isinstance(baseline, dict):
+        raise _error("BASELINE_INVALID")
     return current == baseline or current == dict(baseline, head=receipt["target_head"])
 
 
