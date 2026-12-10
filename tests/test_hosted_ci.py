@@ -361,6 +361,106 @@ class TestHostedCI(unittest.TestCase):
         self.api_runs = [scope]
         self.api_details[42] = scope
 
+    def _protocol_review(self, outputs):
+        from codegrinder import protocol_retry
+
+        self.entry["stage"] = "REVIEW"
+        self.worker.save()
+        self.enterContext(patch.object(engine, "process_identity", return_value={
+            "pid": 123, "boot_id": "test", "start_ticks": "1",
+        }))
+        self.enterContext(patch.object(protocol_retry, "process_status", return_value="EXITED"))
+        self.enterContext(patch.object(protocol_retry, "worktree_snapshot", return_value=BASELINE))
+        responses = iter(outputs)
+
+        def execute(task):
+            task.on_process_started(123)
+            return next(responses)
+
+        self.reviewer.execute.side_effect = execute
+
+    def test_invalid_review_is_retried_without_correction_cycle(self):
+        from codegrinder import protocol_retry
+
+        malformed = {"verdict": "CHANGES_REQUIRED", "summary": "invalid fields",
+                     "plan_markdown": PLAN, "findings": [{**REVIEW_FINDING, "unknown": "untrusted"}]}
+        valid = {"verdict": "PASS", "summary": "reviewed", "plan_markdown": "", "findings": []}
+        self._protocol_review([malformed, valid])
+        self.assertEqual(3, self.worker.process(follow=False))
+        self.assertEqual("WAIT_CI", self.entry["stage"])
+        self.assertEqual(0, self.entry["fixups"])
+        self.assertEqual(2, self.entry["step_attempt_counts"]["review"])
+        self.assertEqual(2, self.reviewer.execute.call_count)
+        results = [r for r in self.entry["step_results"] if r["stage"] == "REVIEW"]
+        self.assertEqual(["FAILED", "SUCCEEDED"], [r["execution_status"] for r in results])
+        failed = results[0]
+        self.assertIsNone(failed["verdict"])
+        self.assertEqual("REVIEW_SCHEMA_INVALID", failed["error_code"])
+        record = json.loads(self.worker._attempt_path(PID, results[1]["attempt_id"]).read_text())
+        self.assertEqual(failed["attempt_id"], record["protocol_retry_from"])
+        prompt = self.reviewer.execute.call_args_list[1].args[0].prompt
+        self.assertIn("STRUCTURED OUTPUT RETRY", prompt)
+        self.assertIn("unexpected field count 1", prompt)
+        self.assertNotIn("unknown\u0022: \u0022untrusted", prompt)
+        self.assertEqual(malformed, json.loads((self.worker.artifact(PID) / "review-attempts"
+                                              / failed["attempt_id"] / "response.json").read_text()))
+        self.assertFalse(protocol_retry.candidate(self.entry))
+        self.coder.execute.assert_not_called()
+
+    def test_existing_stopped_review_protocol_failure_recovers_after_restart(self):
+        malformed = {"verdict": "CHANGES_REQUIRED", "summary": "invalid fields",
+                     "plan_markdown": PLAN, "findings": [{**REVIEW_FINDING, "unknown": 1}]}
+        valid = {"verdict": "PASS", "summary": "reviewed", "plan_markdown": "", "findings": []}
+        self._protocol_review([malformed, valid])
+        with self.assertRaisesRegex(engine.StopWorkflow, "REVIEW_SCHEMA_INVALID") as failed:
+            self.worker.advance(self.pr)
+        record = self.entry["execution"]
+        audit = self.worker._attempt_path(PID, record["id"])
+        before = audit.read_bytes()
+        self.worker.stop(PID, f"StopWorkflow: {failed.exception}")
+        self.assertEqual("PROTOCOL_RETRY_PENDING", recovery_guidance.entry_hint(PID, self.entry).code)
+        again = self.new_worker()
+        self.assertEqual(3, again.process(follow=False))
+        self.assertEqual("WAIT_CI", again.entry(PID)["stage"])
+        self.assertEqual(0, again.entry(PID)["fixups"])
+        self.assertEqual(2, self.reviewer.execute.call_count)
+        self.assertEqual(before, audit.read_bytes())
+        self.assertEqual(HEAD, again.entry(PID)["published_head"])
+
+    def test_protocol_retry_refuses_changed_worktree_and_tampered_response(self):
+        from codegrinder import protocol_retry
+
+        malformed = {"verdict": "CHANGES_REQUIRED", "summary": "invalid fields",
+                     "plan_markdown": PLAN, "findings": [{**REVIEW_FINDING, "unknown": 1}]}
+        self._protocol_review([malformed])
+        with self.assertRaisesRegex(engine.StopWorkflow, "REVIEW_SCHEMA_INVALID") as failed:
+            self.worker.advance(self.pr)
+        self.worker.stop(PID, f"StopWorkflow: {failed.exception}")
+        with patch.object(protocol_retry, "worktree_snapshot", return_value={**BASELINE, "dirty": True}):
+            with self.assertRaisesRegex(ValueError, "PROTOCOL_RETRY_WORKTREE_CHANGED"):
+                protocol_retry.admit(self.worker, self.pr)
+        path = self.worker.artifact(PID) / "review-attempts" / self.entry["execution"]["id"] / "response.json"
+        path.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "PROMPT_ARTIFACT|PIN|DIGEST|HASH"):
+            protocol_retry.admit(self.worker, self.pr)
+        self.assertEqual("STOPPED", self.entry["stage"])
+        self.assertEqual(1, self.reviewer.execute.call_count)
+
+    def test_protocol_retries_are_bounded_across_restart(self):
+        from codegrinder import protocol_retry
+
+        malformed = {"verdict": "CHANGES_REQUIRED", "summary": "invalid fields",
+                     "plan_markdown": PLAN, "findings": [{**REVIEW_FINDING, "unknown": 1}]}
+        self._protocol_review([malformed] * 3)
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("STOPPED", self.entry["stage"])
+        self.assertEqual(3, protocol_retry.failure_count(self.entry))
+        self.assertEqual("PROTOCOL_RETRY_EXHAUSTED", recovery_guidance.entry_hint(PID, self.entry).code)
+        again = self.new_worker()
+        self.assertEqual(2, again.process(follow=False))
+        self.assertEqual(3, self.reviewer.execute.call_count)
+        self.assertEqual(0, again.entry(PID)["fixups"])
+
     def test_review_starts_immediately_and_ci_wait_survives_restart(self):
         self.start_review()
         aid = self.entry["review_observation"]["attempt_id"]

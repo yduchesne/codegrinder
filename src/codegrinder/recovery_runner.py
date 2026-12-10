@@ -12,7 +12,7 @@ from dataclasses import asdict
 from typing import Any, NoReturn
 
 from .interfaces import CodingResult
-from . import publication, blocker_handler, hosted_ci, parallel_review, config_history
+from . import publication, blocker_handler, hosted_ci, parallel_review, config_history, protocol_retry
 from .coding_reports import CodingReportError, verified_report
 from .step_results import StepResult
 from .prompt_artifacts import PromptArtifactError, read_snapshot, validate_prompt_input
@@ -746,6 +746,14 @@ class RecoveryCoordinator:
             if preflight_retry_candidate(ent) or verification_retry_candidate(ent):
                 if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
                     self.retry_failed_stage(pr, record)
+                continue
+            if protocol_retry.candidate(ent):
+                if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
+                    try:
+                        protocol_retry.admit(self.c, pr)
+                    except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
+                        from .engine import StopWorkflow
+                        raise StopWorkflow(f"RECOVERY_PROTOCOL_RETRY_REFUSED: {pid}: {exc}") from exc
                 continue
             if hosted_ci.retry_authorized_poll(self.c, pr, record):
                 continue

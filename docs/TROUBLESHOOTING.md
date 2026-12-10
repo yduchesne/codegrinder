@@ -93,7 +93,7 @@ package never authenticates them.
 | `AUTHENTICATION_CHECK_TIMEOUT` | Authentication subprocess timed out before model probing | Inspect the CLI authentication command separately |
 | `HARNESS_EXECUTION_FAILED` | Agent subprocess could not execute | Check executable permissions, working environment, and OS diagnostics |
 | `PI_INVALID_JSONL`, `PI_INCOMPLETE`, `CODING_REPORT_...` | Agent returned malformed/incomplete terminal evidence | Inspect private attempt artifacts securely, check Pi distribution/version compatibility, and reconcile before retrying |
-| `CODEX_INVALID_JSON`, `CODEX_MISSING_OUTPUT`, `PLAN_SCHEMA_INVALID`, `REVIEW_SCHEMA_INVALID` | Structured agent response invalid or absent | Inspect the schema-contract mismatch; do not fabricate a plan or verdict |
+| `CODEX_INVALID_JSON`, `CODEX_MISSING_OUTPUT`, `PLAN_SCHEMA_INVALID`, `REVIEW_SCHEMA_INVALID`, `REVIEW_INCONSISTENT`, `BLOCKER_RESPONSE_INVALID` | Structured agent response invalid or absent | For a proven read-only attempt, Codegrinder retries the same stage at most twice. See structured-output recovery below; do not fabricate a plan or verdict. |
 
 ### Retry a failed, unlaunched adapter preflight
 
@@ -158,6 +158,39 @@ controlled blocking verdict or an execution error. Inspect
 the two; exit code alone is not the step-outcome taxonomy.
 
 ## Verification and GitHub PR issues
+
+### Recover a rejected structured agent response
+
+A schema/protocol failure in PLAN, REPLAN, REVIEW or BLOCKER is not a
+negative review or a planning blocker. Codegrinder retains the failed
+attempt and its output, verifies the original admission and exact candidate,
+and tries the same read-only stage again. The next prompt receives bounded
+schema diagnostics, not untrusted response content as instructions.
+
+The automatic limit is two retries (three failed responses in the same
+consecutive stage exhaust the retry allowance). It persists across
+restarts. Each retry consumes a normal agent-attempt slot, but does not
+consume another correction cycle. The existing configured agent limit
+still applies.
+
+To recover a compatible checkpoint stopped by an older version, upgrade
+Codegrinder and use your original normal run command. For example:
+
+```bash
+grind explain -c state -d --conf out/grind.toml --merge-mode auto
+grind run --conf out/grind.toml --merge-mode auto
+```
+
+Do not use `--force`, `resume --ci`, or edit the journal. A retry is
+admitted only if the worker is confirmed exited, the attempt audit and
+prompt/response evidence agree, the baseline and branch are unchanged, and
+any publication still matches the recorded PR. `PROTOCOL_RETRY_PENDING`
+is an advisory indication of a possible retry; `PROTOCOL_RETRY_EXHAUSTED`
+requires investigation. If live admission refuses, preserve the state and
+inspect the diagnostic; do not bypass evidence or silently accept malformed
+output. For review responses, inspect the private
+`artifacts/<PR>/review-attempts/<attempt>/response.json` under the state
+directory.
 
 ### Resume after a completed verification-command failure
 

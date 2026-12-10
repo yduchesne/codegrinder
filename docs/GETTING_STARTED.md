@@ -492,6 +492,31 @@ continues the same PR and retains all verification and review gates. Follow the 
 for examples and the difference from ordinary recovery and force.
 
 
+## Recover a rejected structured agent response
+
+Planning, corrective planning, review and blocker handling use structured
+responses. An invalid response is an execution failure, not a functional
+verdict: it cannot authorize coding, publication or merge. Codegrinder can
+retry the same read-only stage up to two times after the initial protocol
+failure, preserving each attempt's artifacts and passing safe diagnostic
+feedback to the next invocation. Each fresh invocation consumes its normal
+agent-attempt budget; no additional correction cycle is allocated.
+
+If an earlier release stopped at a recoverable structured-output error,
+upgrade Codegrinder and run the normal command again using the same checkout,
+roadmap, authoring guide and options. For example:
+
+```bash
+grind run --conf out/grind.toml --merge-mode auto
+```
+
+The original failed result, prompt and response remain unchanged. Recovery
+requires the runner lock, exited worker, intact attempt and prompt evidence,
+unchanged worktree and (when published) matching remote PR identity. A
+changed candidate, unproven response, exhausted retry or agent budget, or
+different failure class is not permission to retry. Inspect
+`grind explain -c state -d` with your original options for the next action.
+
 ## Resume a stopped review or hosted CI gate
 
 After publication, hosted CI runs on GitHub while Codegrinder independently reviews the same commit. `REVIEW` does not wait for hosted checks. Once review returns, Codegrinder enters `WAIT_CI` to reconcile the two results: a passing review waits for pending checks, and a rejected review collects available failed-job diagnostics before best-effort cancellation of obsolete runs and a single `REPLAN`. CI-only actionable errors also enter corrective planning. A pending CI check is not a request for you to merge; wait until `WAIT_MERGE`, where both gates have passed and the effective merge policy applies. Do not manually merge or enable external auto-merge earlier. If diagnostics cannot be gathered or cancellation cannot be verified, the rejection still leads to planning with the available evidence and explicit limitations. A review STOP means an indispensable operator decision or unresolved prerequisite prevents a safe corrective plan. Repairable defects, even critical ones, must yield CHANGES_REQUIRED. For an eligible STOP, the shared read-only BLOCKER agent automatically investigates the exact published HEAD and review findings. It inherits the planning agent configuration unless `[steps.blocker]` is explicitly configured. MITIGATION_PROPOSED starts a fresh independent review of the same HEAD; OPERATOR_REQUIRED or a repeated STOP on that HEAD preserves the stop. No coding or merge is authorized by the handler. An unclassified required CI failure with no actionable evidence still requires investigation.

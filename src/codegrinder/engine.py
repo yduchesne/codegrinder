@@ -55,7 +55,7 @@ from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
 from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, pending_prompt, validate_resume
 from . import roadmap_amendment
-from . import blocker_handler, budget_recovery, convergence, hosted_ci, parallel_review, recovery_guidance
+from . import blocker_handler, budget_recovery, convergence, hosted_ci, parallel_review, protocol_retry, recovery_guidance
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
 from .prompt_artifacts import (
@@ -939,6 +939,12 @@ class DefaultOrchestrator:
             "launch_state": "NOT_STARTED", "process": None, "result": None,
             "recovery": None,
         }
+        if isinstance(old, dict) and old.get("stage") == stage:
+            if protocol_retry.is_failure(old):
+                # FAILED replacement already required live retry authorization.
+                record["protocol_retry_from"] = old["id"]
+            elif old.get("status") == "INTERRUPTED" and old.get("protocol_retry_from") is not None:
+                record["protocol_retry_from"] = old["protocol_retry_from"]
         ent["attempt_counter"] = counter
         if stage in ("PLAN", "REPLAN", "REVIEW", "WAIT_CI"):
             # The admitted continuation and its findings remain in history.
@@ -1025,6 +1031,7 @@ class DefaultOrchestrator:
             # Core demonstrations cannot be shadowed by supplemental templates.
             # Freeze the rendered examples and source digest with this attempt.
             prompt = append_examples(prompt, example_step, sources)
+            prompt = protocol_retry.append_feedback(self, pid, kind, prompt, sources)
         selected = None
         matched = None
         if step is not None and (self.routing_active or step == "blocker"):
@@ -1054,6 +1061,7 @@ class DefaultOrchestrator:
                 artifacts = artifacts / "blockers" / attempt_id
             elif step in ("plan", "review") and attempt_id:
                 artifacts = artifacts / (step + "-attempts") / attempt_id
+            if step is not None and attempt_id:
                 if artifacts.resolve() != artifacts:
                     raise StopWorkflow("STRUCTURED_RESPONSE_PATH_INVALID")
                 artifacts.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -1067,7 +1075,7 @@ class DefaultOrchestrator:
                 attempt_id=attempt_id, on_process_started=on_process_started,
                 prompt_input=item, **self._health_options(pid, adapter),
             ))
-            if step in ("plan", "review") and attempt_id:
+            if step is not None and attempt_id:
                 # Preserve the returned structured dictionary independently of
                 # the adapter's raw CLI output. Functional validation follows.
                 if not isinstance(result, dict):
@@ -2453,6 +2461,19 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                 return 2
             except (StopWorkflow, StepExecutionError, AgentExecutionError, publication.PublicationError,
                     RecoveryError, subprocess.TimeoutExpired, OSError, ValueError) as e:
+                # A failed read-only protocol invocation is not a rejected
+                # implementation. Retry only after the same locked admission
+                # checks used for an already STOPPED checkpoint.
+                if protocol_retry.candidate(self.entry(pid)):
+                    try:
+                        if protocol_retry.admit(self, pr):
+                            continue
+                    except (StopWorkflow, publication.PublicationError, RecoveryError,
+                            OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as retry_error:
+                        self.logs.emit("STRUCTURED_PROTOCOL_RETRY_REFUSED", pr_id=pid,
+                                       state=stage_before, disposition="FAILED",
+                                       level="ERROR", error_code=safe_error_code(retry_error))
+                        print(f"Protocol retry refused: {safe_error_code(retry_error)}", file=sys.stderr)
                 self.stop(pid, f"{type(e).__name__}: {e}")
                 return 2
             if stage_before in ("WAIT_CI", "WAIT_MERGE") and not moved:
