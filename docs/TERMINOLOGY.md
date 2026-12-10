@@ -283,3 +283,14 @@ CLI behavior is planned.
 | **FixtureHandle** | Opaque non-secret resource and ownership identity, separate from transient FixtureConnection environment. |
 | **Owned fixture** | Workflow-attempt or explicit operator-owned disposable infrastructure; only its owner may destroy it. |
 | **External fixture** | Borrowed test service; Codegrinder checks readiness but never manages its lifecycle. |
+
+## Corrective-design terminology
+
+**Defect class**: A shared failure mechanism or violated invariant that may have
+several independently identifiable manifestations. A **historical finding
+reference** (`review-N:ID`) identifies an original review finding within one PR
+Cycle using its feedback revision, not a reused review-local ID. A correlation
+is a review judgment supported by source evidence, not automatic closure or a
+merge disposition. **Convergence reassessment** is an instruction within an
+existing REPLAN at/above the configured Correction Cycle threshold; it does not
+allocate a new Step Attempt or change an acceptance gate.

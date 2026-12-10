@@ -309,6 +309,7 @@ def _configuration_summary(snapshot: DiagnosticSnapshot, *, details: bool, overv
         lines.extend([
             f"  Roadmap: {_path_label(snapshot.roadmap)}",
             f"  TOML merge mode override: {config.merge_mode or 'N/A (inherit roadmap)'}",
+            f"  Convergence reassessment after cycles: {config.reassessment_after_cycles or 'disabled'}",
             f"  Explicit authoring guide: {_path_label(snapshot.guide)}",
             f"  Prompt directory: {safe_text(config.prompt_directory)}",
             f"  Prompt lookup: {config.prompt_lookup}",
@@ -445,6 +446,10 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig, state_dir: Path |
                        ("merged_at", "Merged at (saved)"), ("merge_commit", "Merge commit (saved)")):
         if key in entry:
             lines.append(f"  {label}: {safe_text(entry[key])}")
+    cycles = entry.get("fixups")
+    if (type(cycles) is int and config.reassessment_after_cycles > 0
+            and cycles >= config.reassessment_after_cycles and entry.get("stage") != "DONE"):
+        lines.append("  Convergence reassessment: threshold reached (required at next REPLAN)")
     for key, label in (("blocked_reason", "Blocked reason"), ("stopped_reason", "Stopped reason")):
         if key in entry:
             lines.append(f"  {label}: {_error_code(entry[key])}")

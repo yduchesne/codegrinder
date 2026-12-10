@@ -752,6 +752,30 @@ migrate when the rest of the definition agrees. See
 [Roadmaps](ROADMAP.md) for the separate roadmap reconciliation rules.
 
 
+## Correction-cycle convergence
+
+```toml
+[workflow.convergence]
+reassessment_after_cycles = 5
+```
+
+The default is **5**; use an integer from 1 through 100, or 0 to disable
+the additional reassessment. It applies to the next REPLAN at or above
+that PR Cycle's saved Correction Cycle number, including after restart.
+It is not a separate attempt, retry budget or merge policy. Changes
+apply to future invocations and are recorded with operational configuration;
+the exact submitted prompt remains attempt-pinned.
+
+REPLAN still receives all current review and CI/check observations and must
+address them. At the threshold it must also reassess recurring defect classes,
+prior corrective designs, shared invariants and whether an in-scope consolidated
+repair is preferable. It may return BLOCKED only under the existing operator
+decision/prerequisite contract. No acceptance, attempt-budget, local VERIFY,
+independent REVIEW, hosted CI or merge gate is waived.
+
+See [Architecture](ARCHITECTURE.md) for the historical finding index and
+[Diagnostics](DIAGNOSTICS.md) for inspection.
+
 ## External CLI models and credentials
 
 The default `codex` (planning/review) and `pi` (coding) adapter names

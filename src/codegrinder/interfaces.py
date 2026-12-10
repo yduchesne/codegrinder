@@ -11,6 +11,7 @@ from typing import Callable, Protocol, runtime_checkable
 from .run_logging import LoggingSettings
 from .prompt_artifacts import PromptInput
 from .fixture_spec import FixtureSpec
+from .convergence import DEFAULT_THRESHOLD
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class WorkflowContext:
     configuration_definition_data: dict | None = None  # validated TOML; not persisted
     roadmap_resume_pr: str | None = None  # explicit planning resume selection, not execution identity
     fixture_specs: dict[str, FixtureSpec] | None = None
+    reassessment_after_cycles: int = DEFAULT_THRESHOLD
 
 
 @runtime_checkable

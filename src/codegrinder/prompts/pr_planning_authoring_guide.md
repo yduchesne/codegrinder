@@ -950,3 +950,32 @@ rather than:
 > "What architecture did the coding agent decide to build?"
 
 That is the standard.
+
+## Corrective design and defect-class closure
+
+Independently validate the diagnosis and proposed design for each correction.
+Identify the violated binding invariant and underlying defect class, not just
+the reported line. Enumerate affected in-scope producers, consumers, alternate
+entry points, success/failure transitions, and test oracles. Include an explicit
+closure matrix under Scope or Steps: current and related historical finding
+references, invariant and source, inspected path, disposition (repair, verified
+unchanged, or outside scope with reason), and acceptance tests. Do not delegate
+this design inventory to the coding agent or copy the reviewer's proposal
+without challenging it. Consolidate duplicated validation where justified;
+preserve the approved scope, contracts and inherited regressions.
+
+For consequential fixes, prove that the negative test reaches the intended
+behavior and distinguishes the defect, preferably by reproduction on the
+pre-fix candidate or a safe targeted negative control. If infeasible, specify
+an independent observable oracle and rationale. Require positive controls and
+report executed evidence; a passing unrelated assertion is not acceptance.
+No additional certification ledger is required. Do not modify protected
+workflow artifacts or the published candidate for a negative control.
+
+When repeated Correction Cycles trigger reassessment, reconsider the whole
+authorized PR, historical findings and common invariants before prescribing
+another localized correction. Justify the design against a consolidated
+in-scope alternative; escalate a necessary architecture/scope decision rather
+than broadening the roadmap or relaxing acceptance. Initial PLAN should
+likewise propose a dependency-ordered decomposition when independent concerns
+cannot be coherently reviewed and qualified in one PR.

@@ -16,6 +16,10 @@ _WORKFLOW_HEADER = re.compile(rb"(?m)^[ \t]*\[workflow\][ \t]*(?:#[^\r\n]*)?\r?$
 
 def definition_sha256(data: dict) -> str:
     body = {key: value for key, value in data.items() if key != "workflow"}
+    # Preserve old fingerprints for absent/merge-only workflow settings.
+    workflow = data.get("workflow", {})
+    if isinstance(workflow, dict) and workflow.get("convergence"):
+        body["workflow"] = {"convergence": workflow["convergence"]}
     return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=True,
                                     separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
 
