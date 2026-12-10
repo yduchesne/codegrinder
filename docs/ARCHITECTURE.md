@@ -526,7 +526,16 @@ written to these records, ordinary attempt journals, prompts or diagnostics.
 
 The operation intent and every selected instance intent are durable before any
 per-instance scratch directory is created or normal provisioning begins. An
-incomplete intent set remains uncertain on recovery; it does not authorize
+entire selection is checked against the one MiB per-record journal limit before
+the first intent write, including conservative later error and cleanup fields.
+Fixture writes bound the exact serialized UTF-8 bytes that are persisted, so a
+written record remains within the reader's limit. Returned provider handles
+must match the pinned instance and contain a tuple of nonempty string resource
+IDs before conversion; an invalid or oversized handle leaves the original
+intent readable for ownership-proven inspection and cleanup. A launched process
+identity is also checked against the future operation bound before `ACTIVE` is
+saved; an oversized identity retains uncertain launch evidence and resources.
+An incomplete intent set remains uncertain on recovery; it does not authorize
 provider effects. Each new scratch directory carries a private, fsynced marker
 binding the operation and instance IDs to that directory's device and inode.
 For every selected instance, marker-file, child-directory and `private/`

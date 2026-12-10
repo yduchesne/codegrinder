@@ -19,7 +19,7 @@ import types
 import pytest
 
 from codegrinder import engine, fixture_lifecycle, runner_lock
-from codegrinder.atomic_store import atomic_json
+from codegrinder.atomic_store import _json_bytes, atomic_json
 from codegrinder.fixture_lifecycle import (
     SCHEMA,
     FixtureCleanupError,
@@ -960,6 +960,254 @@ def test_f12_engine_atomic_json_alias_is_preserved(tmp_path):
     assert path.read_text() == json.dumps({"value": 1}, indent=2, sort_keys=True) + "\n"
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.parent.stat().st_mode & 0o077 == 0
+
+
+def test_b1_atomic_json_preserves_exact_utf8_bytes(tmp_path):
+    value = {"z": "é\n\\", "a": "\u2603"}
+    path = tmp_path / "bytes.json"
+    engine.atomic_json(path, value)
+    assert engine.atomic_json is atomic_json
+    assert path.read_bytes() == _json_bytes(value)
+    assert path.read_bytes() == (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+def test_b1_fixture_writer_exact_limit_and_rejection_preserve_bytes(env, kind):
+    store = FixtureStore(env.state)
+    limit = fixture_lifecycle._MAX_RECORD_BYTES
+    record = {"schema": SCHEMA, "padding": ""}
+    if kind == "operation":
+        record["operation_id"] = "D04-F-001-CODE"
+        write, read, path = store.write_operation, store.read_operation, store.operation_path
+        other = "D04-F-002-CODE"
+    else:
+        record["instance_id"] = "a" * 32
+        write, read, path = store.write_instance, store.read_instance, store.instance_path
+        other = "b" * 32
+    record["padding"] = "a" * (limit - len(_json_bytes(record)))
+    assert len(_json_bytes(record)) == limit
+    with engine.single_runner(env.state):
+        write(record)
+        saved = path(record["operation_id" if kind == "operation" else "instance_id"]).read_bytes()
+        assert len(saved) == limit
+        assert read(record["operation_id" if kind == "operation" else "instance_id"]) == record
+        record["padding"] += "x"
+        with pytest.raises(FixtureRecordError, match="FIXTURE_RECORD_INVALID"):
+            write(record)
+        assert path(record["operation_id" if kind == "operation" else "instance_id"]).read_bytes() == saved
+        record["operation_id" if kind == "operation" else "instance_id"] = other
+        with pytest.raises(FixtureRecordError, match="FIXTURE_RECORD_INVALID"):
+            write(record)
+        assert not path(other).exists()
+        record["padding"] = {1, 2}
+        with pytest.raises(FixtureRecordError, match="FIXTURE_RECORD_INVALID"):
+            write(record)
+        assert not path(other).exists()
+
+
+def test_b1_invalid_direct_write_does_not_create_fixture_tree(env):
+    store = FixtureStore(env.state)
+    with engine.single_runner(env.state):
+        with pytest.raises(FixtureRecordError, match="FIXTURE_RECORD_INVALID"):
+            store.write_operation({"operation_id": "D04-F-001-CODE", "bad": {1}})
+        with pytest.raises(FixtureRecordError, match="FIXTURE_RECORD_INVALID"):
+            store.write_instance({"instance_id": "a" * 32, "bad": "x" * fixture_lifecycle._MAX_RECORD_BYTES})
+        assert not store.root.exists()
+
+
+@pytest.mark.parametrize("resource_ids", [
+    None, ["resource"], (7,), ("",),
+], ids=["none", "list", "non-string", "empty-string"])
+def test_h1_malformed_owned_handle_is_cleaned_only_after_inspection(env, resource_ids):
+    def returned(instance_id):
+        env.compose.handle_override = FixtureHandle(
+            "container", "podman-compose", instance_id, FixtureOwnership.ATTEMPT, resource_ids
+        )
+
+    env.compose.on_provision = returned
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError) as captured:
+            prepare(manager_for(env), env, specs={"container": owned_spec()})
+        assert captured.value.code == "FIXTURE_IDENTITY_MISMATCH"
+        assert captured.value.cleanup_phase == FixturePhase.CLEANED.value
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        assert record["handle"] is None
+        assert record["phase"] == FixturePhase.CLEANED.value
+        assert len(env.compose.calls("inspect")) >= 1
+        assert len(env.compose.calls("destroy")) == 1
+        assert env.compose.calls("await_ready") == []
+        assert FixtureStore(env.state).read_operation("D04-F-001-CODE") is not None
+        assert recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0].cleaned
+        assert len(env.compose.calls("destroy")) == 1
+    assert "resource" not in str(captured.value)
+
+
+def test_h1_malformed_handle_unknown_status_is_retained(env):
+    def returned(instance_id):
+        env.compose.handle_override = FixtureHandle(
+            "container", "podman-compose", instance_id, FixtureOwnership.ATTEMPT, None
+        )
+        env.compose.status_override[instance_id] = FixtureStatus.UNKNOWN
+
+    env.compose.on_provision = returned
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError) as captured:
+            prepare(manager_for(env), env, specs={"container": owned_spec()})
+        assert captured.value.code == "FIXTURE_IDENTITY_MISMATCH"
+        assert captured.value.cleanup_phase != FixturePhase.CLEANED.value
+        assert env.compose.calls("destroy") == []
+        assert read_instances(env, "D04-F-001-CODE")[0]["handle"] is None
+        assert not recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0].cleaned
+
+
+@pytest.mark.parametrize("resource_ids", [(), ("resource",)])
+def test_h1_valid_owned_handle_tuples_remain_admissible(env, resource_ids):
+    def returned(instance_id):
+        env.compose.handle_override = FixtureHandle(
+            "container", "podman-compose", instance_id, FixtureOwnership.ATTEMPT, resource_ids
+        )
+
+    env.compose.on_provision = returned
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        assert tuple(read_instances(env, "D04-F-001-CODE")[0]["handle"]["resource_ids"]) == resource_ids
+        session.abort()
+        assert len(env.compose.calls("destroy")) == 1
+        assert recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0].cleaned
+
+
+@pytest.mark.parametrize("second", [False, True])
+def test_b2_oversized_declaration_rejected_before_any_intent(env, second):
+    huge = parse_fixture_specs({"large": {
+        "provider": "external", "settings": {"environment": ["LARGE_URL"]},
+        "readiness": {"type": "http", "endpoint": "${env.LARGE_URL}",
+                      "health_path": "/" + "s" * fixture_lifecycle._MAX_RECORD_BYTES},
+    }})["large"]
+    specs = {"alpha": external_spec(), "large": huge} if second else {"large": huge}
+    with engine.single_runner(env.state):
+        with pytest.raises(FixtureLifecycleError) as captured:
+            prepare(manager_for(env), env, specs=specs)
+        assert captured.value.code == "FIXTURE_CONFIG_INVALID"
+        store = FixtureStore(env.state)
+        assert store.operation_paths() == []
+        assert store.instance_paths() == []
+        assert list(store.private.iterdir()) == []
+        assert env.ledger == []
+    assert "ssssssss" not in str(captured.value)
+
+
+def test_b2_oversized_returned_handle_uses_readable_original_intent(env):
+    def returned(instance_id):
+        env.compose.handle_override = FixtureHandle(
+            "container", "podman-compose", instance_id, FixtureOwnership.ATTEMPT,
+            ("r" * fixture_lifecycle._MAX_RECORD_BYTES,),
+        )
+
+    env.compose.on_provision = returned
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError) as captured:
+            prepare(manager_for(env), env, specs={"container": owned_spec()})
+        assert captured.value.code == "FIXTURE_RECORD_INVALID"
+        assert captured.value.cleanup_phase == FixturePhase.CLEANED.value
+        store = FixtureStore(env.state)
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        assert record["handle"] is None
+        assert record["phase"] == FixturePhase.CLEANED.value
+        assert len(env.compose.calls("destroy")) == 1
+        assert recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0].cleaned
+        assert len(env.compose.calls("destroy")) == 1
+        for path in store.operation_paths() + store.instance_paths():
+            assert path.stat().st_size <= fixture_lifecycle._MAX_RECORD_BYTES
+            assert store._read_document(path) is not None
+    assert "rrrrrrrr" not in str(captured.value)
+
+
+def test_b1_large_validated_process_identity_retains_readable_launching(env, monkeypatch):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        # The lowered bound keeps this boundary test fast while exercising a
+        # real positive integer accepted by the process identity validator.
+        monkeypatch.setattr(fixture_lifecycle, "_MAX_RECORD_BYTES", 3000)
+        callbacks = []
+        with pytest.raises(FixtureExecutionError) as captured:
+            session.run_workload(
+                qualify=lambda connections: None,
+                admit=lambda: callbacks.append("admit"),
+                launch=lambda: (callbacks.append("launch"), valid_identity(pid=10**3500))[1],
+                quiesce=lambda identity, timeout: callbacks.append("quiesce"),
+            )
+        assert captured.value.code == "FIXTURE_PROCESS_IDENTITY_INVALID"
+        assert callbacks == ["admit", "launch"]
+        assert env.compose.calls("destroy") == []
+        store = FixtureStore(env.state)
+        operation = store.read_operation("D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+        assert operation["workload"] == {"launched": False, "process": None}
+        assert all(path.stat().st_size <= 3000 for path in store.operation_paths() + store.instance_paths())
+
+
+def test_b1_multi_instance_cleanup_envelope_admits_limit_and_rejects_one_under(env, monkeypatch):
+    specs = {f"fixture{i}": external_spec(f"fixture{i}", f"ENV{i}") for i in range(20)}
+    store = FixtureStore(env.state)
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs=specs).abort()
+        sample = store.read_operation("D04-F-001-CODE")
+        assert sample is not None
+        envelope = fixture_lifecycle._future_envelope(sample, instance_ids=sample["instance_ids"])
+        limit = len(_json_bytes(envelope))
+        assert limit > max(path.stat().st_size for path in store.instance_paths())
+        monkeypatch.setattr(fixture_lifecycle, "_MAX_RECORD_BYTES", limit)
+        prepare(manager_for(env), env, operation_id="D04-F-002-CODE", specs=specs).abort()
+        for path in store.operation_paths() + store.instance_paths():
+            assert path.stat().st_size <= limit
+            assert store._read_document(path) is not None
+        prior_paths = {path: path.read_bytes() for path in store.operation_paths() + store.instance_paths()}
+        monkeypatch.setattr(fixture_lifecycle, "_MAX_RECORD_BYTES", limit - 1)
+        calls_before = len(env.ledger)
+        with pytest.raises(FixtureLifecycleError) as captured:
+            prepare(manager_for(env), env, operation_id="D04-F-003-CODE", specs=specs)
+        assert captured.value.code == "FIXTURE_CONFIG_INVALID"
+        assert len(env.ledger) == calls_before
+        assert {path: path.read_bytes() for path in store.operation_paths() + store.instance_paths()} == prior_paths
+        assert not store.operation_path("D04-F-003-CODE").exists()
+
+
+def test_b2_near_limit_declaration_stays_readable_through_lifecycle(env):
+    store = FixtureStore(env.state)
+    base = owned_spec()
+
+    def with_health(length):
+        return parse_fixture_specs({"container": {
+            "provider": base.provider,
+            "startup_timeout_seconds": base.startup_timeout_seconds,
+            "settings": _spec_snapshot(base)["settings"],
+            "readiness": {**base.readiness, "health_path": "/" + "h" * length},
+            "exports": dict(base.exports),
+        }})["container"]
+
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": base}).abort()
+        baseline = read_instances(env, "D04-F-001-CODE")[0]
+        baseline_size = len(_json_bytes(baseline))
+        length = fixture_lifecycle._MAX_RECORD_BYTES - baseline_size - 1024
+        assert length > 0
+        near = with_health(length)
+        prepare(manager_for(env), env, operation_id="D04-F-002-CODE", specs={"container": near}).abort()
+        near_record = read_instances(env, "D04-F-002-CODE")[0]
+        near_path = store.instance_path(near_record["instance_id"])
+        assert fixture_lifecycle._MAX_RECORD_BYTES - 2048 < near_path.stat().st_size <= fixture_lifecycle._MAX_RECORD_BYTES
+        env.compose.ready_error = RuntimeError("private provider text")
+        with pytest.raises(FixturePreparationError) as captured:
+            prepare(manager_for(env), env, operation_id="D04-F-003-CODE", specs={"container": near})
+        assert captured.value.code == "FIXTURE_READINESS_FAILED"
+        for path in store.operation_paths() + store.instance_paths():
+            assert path.stat().st_size <= fixture_lifecycle._MAX_RECORD_BYTES
+            assert store._read_document(path) is not None
+        results = recovery_for(env).reconcile()
+        assert results and all(result.cleaned for result in results)
+        for path in store.operation_paths() + store.instance_paths():
+            assert path.stat().st_size <= fixture_lifecycle._MAX_RECORD_BYTES
+            assert store._read_document(path) is not None
 
 
 # ---------------------------------------------------------------------------

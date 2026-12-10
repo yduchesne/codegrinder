@@ -30,8 +30,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import TypeGuard
 
-from .atomic_store import atomic_json
+from .atomic_store import _atomic_bytes, _json_bytes
 from . import runner_lock
 from .fixture_provider import (
     FixtureConnection,
@@ -830,13 +831,17 @@ class FixtureStore:
 
     def write_operation(self, record: dict) -> None:
         self.require_runner_lock()
+        payload = _fixture_record_bytes(record)
+        path = self.operation_path(record.get("operation_id"))
         self._ensure_root()
-        atomic_json(self.operation_path(record["operation_id"]), record)
+        _atomic_bytes(path, payload)
 
     def write_instance(self, record: dict) -> None:
         self.require_runner_lock()
+        payload = _fixture_record_bytes(record)
+        path = self.instance_path(record.get("instance_id"))
         self._ensure_root()
-        atomic_json(self.instance_path(record["instance_id"]), record)
+        _atomic_bytes(path, payload)
 
     # -- redacted view -------------------------------------------------------
 
@@ -954,6 +959,43 @@ class _CleanupReport:
 
 def _recorded_error(code: str, phase: str) -> dict:
     return {"code": code, "phase": phase}
+
+
+_LARGEST_ERROR = _recorded_error(
+    max(_SAFE_ERROR_CODES, key=len), max(FixturePhase, key=lambda phase: len(phase.value)).value
+)
+
+
+def _fixture_record_bytes(record: object) -> bytes:
+    """Bound the exact bytes that the private journal will persist."""
+    if type(record) is not dict:
+        raise _record_error("lifecycle record is not serializable")
+    try:
+        payload = _json_bytes(record)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        raise _record_error("lifecycle record is not serializable") from None
+    if len(payload) > _MAX_RECORD_BYTES:
+        raise _record_error("lifecycle record exceeds its size bound")
+    return payload
+
+
+def _future_envelope(record: dict, *, instance_ids: Sequence[str] | None = None,
+                     ownership: FixtureOwnership | None = None) -> dict:
+    """Conservatively size every finite later phase, error and cleanup field."""
+    future = dict(record)
+    future["phase"] = max(FixturePhase, key=lambda phase: len(phase.value)).value
+    future["error"] = dict(_LARGEST_ERROR)
+    if instance_ids is not None:
+        future["cleanup"] = {
+            "cleaned_instance_ids": list(instance_ids),
+            "retained_instance_ids": list(instance_ids),
+        }
+    else:
+        outcomes = (_EXTERNAL_RELEASED,) if ownership is FixtureOwnership.EXTERNAL else (
+            _OWNED_ABSENT, _OWNED_DESTROYED
+        )
+        future["cleanup"] = max(outcomes, key=lambda item: len(_json_bytes(item)))
+    return future
 
 
 def _provider_call(function: Callable, *args: object, code: str) -> object:
@@ -1677,7 +1719,13 @@ class FixtureSession:
         if self._operation is not None:
             try:
                 identity = _process_identity(identity)
-            except FixtureLifecycleError:
+                prospective = dict(
+                    self._operation, workload={"launched": True, "process": identity}
+                )
+                _fixture_record_bytes(_future_envelope(
+                    prospective, instance_ids=self._operation["instance_ids"]
+                ))
+            except (FixtureLifecycleError, FixtureRecordError):
                 error = self._retain_launch_failure("FIXTURE_PROCESS_IDENTITY_INVALID")
                 raise FixtureExecutionError(error["code"], **self._error_fields()) from None
             self._operation["workload"] = {"launched": True, "process": identity}
@@ -1929,6 +1977,23 @@ class FixtureManager:
                 "cleanup": None,
             })
             operation["instance_ids"].append(instance_id)
+        # Admit the complete selection before the first intent. Later fixed
+        # fields fit even when every ID appears in both cleanup lists.
+        try:
+            _fixture_record_bytes(operation)
+            _fixture_record_bytes(_future_envelope(
+                operation, instance_ids=operation["instance_ids"]
+            ))
+            for record in records:
+                _fixture_record_bytes(record)
+                _fixture_record_bytes(_future_envelope(
+                    record, ownership=FixtureOwnership(record["ownership"])
+                ))
+        except FixtureRecordError:
+            raise FixtureLifecycleError(
+                "FIXTURE_CONFIG_INVALID", pr_id=pr_id, stage=stage,
+                operation_id=operation_id,
+            ) from None
         # All intents are durable before scratch creation or provider effects.
         self.store.write_operation(operation)
         for record in records:
@@ -2022,13 +2087,18 @@ class FixtureManager:
             timeout_seconds=timeout_seconds,
         )
 
-    def _matches_handle(self, handle: object, record: dict) -> bool:
+    def _matches_handle(self, handle: object, record: dict) -> TypeGuard[FixtureHandle]:
         return (
-            isinstance(handle, FixtureHandle)
+            type(handle) is FixtureHandle
+            and type(handle.fixture_id) is str
+            and type(handle.provider) is str
+            and type(handle.instance_id) is str
             and handle.fixture_id == record["fixture_id"]
             and handle.provider == record["provider"]
             and handle.instance_id == record["instance_id"]
             and handle.ownership is FixtureOwnership(record["ownership"])
+            and type(handle.resource_ids) is tuple
+            and all(type(item) is str and bool(item) for item in handle.resource_ids)
         )
 
     def _check_exports(self, connection: object, spec: FixtureSpec) -> None:
@@ -2107,9 +2177,14 @@ class FixtureManager:
                 provider.provision, spec, context, code="FIXTURE_PROVISION_FAILED"
             )
             self._check_deadline(deadline)
-            if not isinstance(handle, FixtureHandle) or not self._matches_handle(handle, record):
+            if not self._matches_handle(handle, record):
                 raise FixtureLifecycleError("FIXTURE_IDENTITY_MISMATCH")
-            record["handle"] = _handle_record(handle)
+            handle_record = _handle_record(handle)
+            prospective = dict(record, handle=handle_record)
+            _fixture_record_bytes(_future_envelope(
+                prospective, ownership=FixtureOwnership(record["ownership"])
+            ))
+            record["handle"] = handle_record
             record["phase"] = FixturePhase.PROVISIONED.value
             self.store.write_instance(record)
             context = self._context(record, self._remaining(deadline))
