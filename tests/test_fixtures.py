@@ -41,6 +41,8 @@ def test_documented_definitions_are_strict_and_immutable(tmp_path):
                 spec.settings["ports"]["RUSTFS_PORT"] = 42
         else:
             assert spec.exports["QUERVANT_RUSTFS_SECRET_KEY"] == "${env.QUERVANT_RUSTFS_SECRET_KEY}"
+            assert spec.exports["QUERVANT_RUSTFS_BUCKET"] == "${env.QUERVANT_RUSTFS_BUCKET}"
+            assert "isolation" not in spec.settings
     doc = ARCHITECTURE.read_text().split("```toml\n")[1].split("\n```", 1)[0]
     path = tmp_path / "grind.toml"
     path.write_text(doc)
@@ -176,7 +178,13 @@ def test_repository_self_hosting_configuration():
     validate_roadmap(roadmap)
     assert roadmap["merge_mode"] == "auto"
     assert roadmap["required_checks"] == ["quality"]
-    assert [pr["id"] for pr in roadmap["prs"]] == [f"FIXTURE-{n:02}" for n in range(1, 7)]
-    assert [pr["status"] for pr in roadmap["prs"]] == ["DONE"] + ["PENDING"] * 5
+    assert [pr["id"] for pr in roadmap["prs"]] == [
+        "FIXTURE-01", "FIXTURE-02", "FIXTURE-03", "FIXTURE-03-B", "FIXTURE-03-C",
+        "FIXTURE-03-D", "FIXTURE-03-E", "FIXTURE-04", "FIXTURE-04-B", "FIXTURE-04-C",
+        "FIXTURE-05", "FIXTURE-05-B", "FIXTURE-06", "FIXTURE-06-B",
+    ]
+    assert [pr["status"] for pr in roadmap["prs"][:2]] == ["DONE", "DONE"]
+    assert all(pr["status"] in ("PENDING", "IN_PROGRESS", "DONE", "BLOCKED", "FAILED", "STOPPED")
+               for pr in roadmap["prs"][2:])
     assert all(pr["depends_on"] == [roadmap["prs"][i - 1]["id"]]
                for i, pr in enumerate(roadmap["prs"]) if i)

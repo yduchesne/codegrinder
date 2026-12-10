@@ -414,7 +414,7 @@ until reuse is proven safe.
 
 The [fixture architecture](FIXTURE_ARCHITECTURE.md) defines a separate
 FixtureManager, FixtureProvider and native fixture roadmap. Complete that
-roadmap before S07; use the same declaration, ownership, readiness and
+roadmap through FIXTURE-06-B before S07; use the same declaration, ownership, readiness and
 recovery contracts. The sandbox manager/provider integrates the existing
 fixture manager with isolated networking and workload connectivity; it does
 not implement a second fixture lifecycle subsystem. Provision from trusted

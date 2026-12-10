@@ -1,0 +1,31 @@
+# Target schema for FIXTURE-03 / FIXTURE-03-B.
+# This is a future contract example, not a supported configuration
+# until the corresponding implementation and qualification land.
+# No public fixture admission is enabled before FIXTURE-06-B.
+
+[fixtures.rustfs]
+provider = "external"
+
+[fixtures.rustfs.settings]
+environment = [
+    "QUERVANT_RUSTFS_ENDPOINT",
+    "QUERVANT_RUSTFS_REGION",
+    "QUERVANT_RUSTFS_ACCESS_KEY",
+    "QUERVANT_RUSTFS_SECRET_KEY",
+]
+isolation = { mode = "s3-bucket", namespace_export = "QUERVANT_RUSTFS_BUCKET" }
+
+[fixtures.rustfs.readiness]
+type = "s3"
+health_path = "/health"
+endpoint = "${env.QUERVANT_RUSTFS_ENDPOINT}"
+region = "${env.QUERVANT_RUSTFS_REGION}"
+access_key = "${env.QUERVANT_RUSTFS_ACCESS_KEY}"
+secret_key = "${env.QUERVANT_RUSTFS_SECRET_KEY}"
+
+[fixtures.rustfs.exports]
+QUERVANT_RUSTFS_ENDPOINT = "${env.QUERVANT_RUSTFS_ENDPOINT}"
+QUERVANT_RUSTFS_REGION = "${env.QUERVANT_RUSTFS_REGION}"
+QUERVANT_RUSTFS_BUCKET = "${namespace}"
+QUERVANT_RUSTFS_ACCESS_KEY = "${env.QUERVANT_RUSTFS_ACCESS_KEY}"
+QUERVANT_RUSTFS_SECRET_KEY = "${env.QUERVANT_RUSTFS_SECRET_KEY}"

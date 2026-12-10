@@ -1,10 +1,11 @@
 # Fixture architecture
 
-**Normative design** for FIXTURE-01 through FIXTURE-06. See the
+**Normative design** for FIXTURE-01 through FIXTURE-06-B (roadmap revision fixtures-r2). See the
 [fixture implementation roadmap](roadmap/fixtures/ROADMAP.md).
-FIXTURE-01 implements static declarations and provider contracts only.
-Fixture-enabled execution fails closed until lifecycle, provider and workload
-integration are qualified. Examples of future CLI behavior are not claims of
+FIXTURE-01 and FIXTURE-02 establish static declarations, provider-neutral
+contracts and durable lifecycle management. Subsequent increments implement
+and qualify concrete providers, integration and public admission separately.
+Fixture-enabled execution fails closed until FIXTURE-06-B qualifies it. Examples of future CLI behavior are not claims of
 currently available commands.
 
 ## 1. Purpose and authority
@@ -74,17 +75,21 @@ allowed-path amendments atomically with resume and preserve old snapshots,
 provenance and a supplemental instruction explaining the additions.
 Future-only edits still require a prompt. No removal of required fixtures,
 historic evidence rewriting, or bypass of normal resume admission.
-FIXTURE-05 implements this extension; FIXTURE-01 does not admit it.
+FIXTURE-05 implements this extension; FIXTURE-01 does not admit it. The
+separate operator-approved initial PLAN decomposition policy in Codegrinder
+is not a way to remove fixture requirements, change an implemented PR or
+bypass ordinary additive amendment checks.
 
 ## 3. Declarative configuration
 
 A named `[fixtures.<id>]` table specifies provider, optional
 `startup_timeout_seconds` (default 120, integer 1..3600), provider-specific
 `settings`, readiness and exports. Unknown fields/types/generators/references
-and incomplete definitions fail closed. In FIXTURE-01 the loader validates
-declarations only; run/resume reject nonempty fixture configuration or
-roadmap fixture requirements before execution. No changes for fixture-free
-inputs.
+and incomplete definitions fail closed. The loader validates declarations without starting services. Until
+FIXTURE-06-B, public run/resume with effective fixture requirements or
+nonempty fixture configuration must refuse before execution; intermediate
+implementation is exercised through bounded internal tests. No changes for
+fixture-free inputs.
 
 ### Compose definition
 
@@ -128,13 +133,11 @@ QUERVANT_RUSTFS_SECRET_KEY = "${generated.RUSTFS_SECRET_KEY}"
 
 Compose paths are repository-root-relative, not relative to the TOML or
 candidate worktree. Resolve from an explicitly trusted, reviewed source
-revision. Validate containment and the effective Compose topology. Reject
-unsafe symlinks, unreviewed includes/builds, unpinned images, host mounts,
-privileged mode, host namespaces, runtime sockets and unapproved service
-or environment overrides. FIXTURE-03 qualifies the permitted Compose subset
-and actual pinned runtime behavior; the static declaration is not proof
-that a Compose file is safe. Never run arbitrary candidate-authored host
-provisioning commands.
+commit. Static declaration validation is not permission to read mutable
+candidate infrastructure or start a service. FIXTURE-03 establishes the
+source/pin contract, FIXTURE-03-C compiles the restricted subset and
+FIXTURE-03-D/E implement and qualify runtime behavior. Never run arbitrary
+candidate-authored host provisioning commands.
 
 References are whole values, not general expressions: `${endpoint.<VAR>}`
 (consumer-reachable service URL), `${generated.<VAR>}` (transient generated
@@ -153,13 +156,130 @@ secret material may be retained only in separately protected lifecycle
 storage with bounded cleanup; never serialize connection environments
 into ordinary attempt metadata.
 
+#### 3.1 Reviewed input and effective topology
+
+**Source authority (FIXTURE-03).** An orchestrator-selected, reviewed base
+commit in the trusted repository is the only source for concrete owned
+fixture definitions. For ordinary native workflow execution use the exact
+already fetched, remotely confirmed base commit selected before admitting
+the operation; a branch label, arbitrary caller revision, working-tree
+path, modified TOML or candidate file is not proof of source identity.
+Standalone operations use the same reviewed base selection. Internal tests
+may use isolated local Git repositories with explicit trusted commits;
+they must not make that test route a public bypass.
+
+Resolve the configured relative path component by component in that commit's
+Git tree. Require ordinary regular blob/tree modes, not symbolic links,
+gitlinks/submodules or working-tree traversal. Read bounded exact blob bytes
+(maximum 1 MiB for a Compose file), verify object identity and record the
+repository identity, full commit, path, blob ID, byte count and SHA-256 of
+the bytes. Preserve the bytes in a private immutable content-addressed
+snapshot before any runtime effect. On use, revalidate size and digest.
+Recover using the original pin and snapshot; do not reread a current
+Compose file to reinterpret an old operation. Reject missing or mismatched
+identity, untrusted roots, malformed inputs and unavailable snapshots.
+Keep ordinary journal records secret-free. A Compose file containing
+plaintext credentials is invalid; the reviewed Quervant example's
+placeholder defaults are allowed only as never-used interpolation syntax
+for explicitly generated values.
+
+**Effective topology contract (FIXTURE-03, compiler in FIXTURE-03-C).**
+A versioned, immutable normalized representation identifies the selected
+service, digest-pinned image, exact loopback TCP host/container port
+bindings, unique owned volume/network/container allocations, allowed
+environment keys and non-secret constants, typed generated-secret slots,
+healthcheck, security options and restart policy. Record the compiler
+contract version and a SHA-256 over canonical UTF-8 JSON (sorted keys,
+compact separators, deterministic ordered lists). Pin the compiled
+symbolic topology and the per-instance effective non-secret topology
+including resolved port/name bindings before provisioning. Represent
+secret values solely by typed slot identifiers; do not hash or serialize
+actual credentials into ordinary metadata. The provider may consume only
+validated pins and allocations; it must compare the actual created
+resources/configuration against the same effective topology, including
+credential-slot binding verified in memory and without logging values.
+Any unsupported topology, substitution, ambiguity or mismatch refuses
+admission. Changes to source, compiler version or topology must not
+reinterpret old ownership. A provider cannot declare an arbitrary
+caller-supplied digest sufficient.
+
+**Restricted Compose subset (FIXTURE-03-C).** Implement a strict,
+single-document bounded YAML parser using a reviewed safe parser with
+duplicate-key rejection. Reject custom tags, merge keys, aliases/anchors,
+extension fields, multiple documents, unknown keys, unsupported scalar
+types and unapproved features. If a parsing dependency is introduced,
+lock it and qualify packaging and SBOM/security gates. The initial
+provider accepts one selected service, one explicit owned named data
+volume and a dedicated owned bridge network (the latter is implicit in
+the accepted source and explicit in the effective topology). Support only
+the following fields and types from the reviewed Compose subset:
+
+- Top level: `services`, `volumes`. Exactly one service matching the
+  configured name; named volume declarations must be empty/null or empty
+  mappings and must not be external or bind-backed.
+- Service: fully qualified or unambiguous registry-resolved image with
+  mandatory SHA-256 digest; use an explicit reviewed registry mapping
+  for the Quervant `rustfs/rustfs` image (Docker Hub). No mutable tag-only
+  pulls, builds, additional services, includes, extends, profiles or
+  runtime-selected image substitutions.
+- Ports: exact loopback IPv4 short-form TCP mappings
+  `127.0.0.1:${VAR:-default}:container-port`, optionally omitting the
+  default. Every VAR must be declared in the fixture ports table and used
+  once with the corresponding declared target. Allocation is authoritative;
+  never use the source default or ambient value. No wildcard or public
+  host listeners, duplicate or undeclared bindings.
+- Environment: explicit list of unique KEY=VALUE strings or equivalent
+  mapping of string values. Allow reviewed non-secret literals; a
+  generated credential must occupy an explicit declared generated slot
+  (`${VAR}` or `${VAR:-default}` for the same key). No ambient substitution,
+  env files, shell evaluation, mixed expressions, secret literals,
+  credential fallback or unapproved overrides.
+- Volumes: declared owned named data volume mounted at a reviewed absolute
+  container path, no arbitrary host paths, devices, external volumes,
+  mount propagation, host secrets or runtime sockets.
+- Healthcheck: approved exec-form `CMD` with bounded argv, only the reviewed
+  in-container HTTP health probe for the initial service; bounded positive
+  durations and retry count. Reject CMD-SHELL, arbitrary command/entrypoint
+  overrides and external health targets. Use the host-side authenticated
+  probe independently; container health is not admission evidence.
+- Security and restart: require no-new-privileges and restart disabled.
+  Reject privilege, capability escalation, host namespaces, host networking,
+  devices, security disabling and all unlisted keys.
+
+Pin the Quervant-compatible test input from
+[Quervant's reviewed Compose file](https://github.com/yduchesne/quervant/blob/296014d77e4fdd1d03ca5124cce7d8ee3556090f/tests/rustfs/compose.yaml)
+(blob `0f1cc59d582ccbf837e65d52d3b0ce5300949e43`), including its RustFS
+`1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`
+image, two declared loopback port bindings, data volume, environment,
+no-new-privileges, exec healthcheck and no restart. Do not fetch this file
+dynamically from Quervant in qualification tests: add a reviewed test copy
+as part of the provider work, and verify it locally from the selected
+trusted commit. The supported subset is deliberately not general Compose
+compatibility. New YAML constructs/services require a separate reviewed
+extension and qualification.
+
+Compile to a restricted provider-owned topology/structured Podman argv,
+not arbitrary `podman-compose` execution. Never hand the original mutable
+path, arbitrary Compose commands, shell text or ambient process environment
+to a host runtime. This avoids provider-dependent interpretation and broad
+Compose teardown semantics while retaining a Compose declaration interface.
+Resolve digest/index/platform identity and use the verified image selected
+for the executing platform; fail if the actual image cannot be proved to
+match the pin. Actual runtime capability/inspection and rootless
+qualification belong to FIXTURE-03-D/E, not the read-only compiler.
+
 ### External definition
 
 Use this alternative instead of the Compose definition. The operator
-supplies a dedicated disposable service. All listed environment variables
-must be present and nonempty at execution; no fallback to an owned
-container. If exports is omitted, use the inherited variable names
-unchanged; explicit exports may map names with declared references.
+supplies a dedicated disposable test-only service. All declared ambient
+variables must be present and nonempty at execution; no fallback to an
+owned container.
+
+The following legacy example remains valid for the static declaration
+parser introduced in FIXTURE-01 and is retained for backward-compatibility
+testing. It does **not** qualify a borrowed service for concrete runtime
+admission. In particular, the inherited fixed bucket is not proof of
+freshness for independent VERIFY.
 
 ```toml
 [fixtures.rustfs]
@@ -183,12 +303,84 @@ access_key = "${env.QUERVANT_RUSTFS_ACCESS_KEY}"
 secret_key = "${env.QUERVANT_RUSTFS_SECRET_KEY}"
 ```
 
-External services are borrowed, never started/stopped/deleted by
-Codegrinder. Mandatory S3 readiness includes a successful authenticated
-request and any declared health probe; HTTP readiness requires a successful
-bounded request to the endpoint or health path. A TCP connect is not
-authenticated readiness. Readiness validators are extensible independently
-of providers. FIXTURE-01 supports static S3 and HTTP declarations only.
+Legacy declarations continue to parse with their original static meaning
+and fingerprints, including implicit inherited exports, but concrete
+external admission refuses missing isolation policy. The separate
+[isolation-qualified target configuration](roadmap/fixtures/EXTERNAL_ISOLATION_TARGET.toml)
+is the normative example for FIXTURE-03/03-B, not an input accepted by
+the pre-FIXTURE-03 static parser. FIXTURE-03 must implement and test the
+target schema while preserving the legacy example and its semantics.
+FIXTURE-03-B implements and qualifies the corresponding provider behavior.
+
+#### 3.2 External isolation and readiness
+
+**Isolation modes (FIXTURE-03 contract, FIXTURE-03-B implementation).**
+`settings.isolation` is a strict table, with `mode = "s3-bucket"` and
+`namespace_export` (one uppercase environment name), or `mode = "probe-only"`
+with no additional fields. Missing policy may be parsed for backward
+compatibility but is not admitted by the concrete provider.
+
+- S3-bucket mode is the only initial workload-capable borrowed mode.
+  Require S3 readiness and explicit exports mapping exactly five distinct
+  environment names: one each for the exact readiness endpoint, region,
+  access-key and secret-key reference/value, plus the designated namespace
+  export mapped to the whole-value `${namespace}` reference. Credential
+  references must be declared ambient inputs; forbid implicit export,
+  inherited bucket name, duplicate/alternate namespace exports or other
+  ambient inputs leaking to the consumer. The operator must provide a
+  disposable test-only endpoint/account and authorize the workload to
+  create and clean up its own test bucket.
+- Allocate a fresh DNS-compatible bucket name per operation/instance using
+  collision-resistant manager allocation identity, pinned before probes.
+  Never adopt an ambient fixed bucket or reuse a prior coding/VERIFY
+  namespace. Verify signed authenticated service readiness and authoritative
+  bucket absence before exposing the connection. A valid signed HeadBucket
+  response with HTTP 404 for the fresh name, after independently successful
+  authenticated readiness, is the initial freshness oracle; success,
+  permission errors, redirect, transport error, unsupported semantics or
+  uncertain absence refuse admission. A name collision stops or requires
+  a new separately journaled allocation; never silently reuse it. The
+  application/test harness must actually use this namespace; consumer
+  integration must prove that binding. Bucket creation/removal belongs
+  to the harness, not the provider. Provider never administers, creates,
+  starts, stops or deletes a borrowed service or its resources.
+- Probe-only permits bounded HTTP or S3 readiness for a disposable borrowed
+  service without asserting mutable-state freshness. It is eligible only
+  for explicit standalone check/read-only observation, never CODE,
+  CODE_FIXUP, VERIFY or standalone start/stop. No fixture exports are
+  admitted to a workload in this mode. Generic HTTP readiness is not
+  evidence of application-specific isolation. Other writable external
+  service types require a future explicit isolation contract.
+
+Unique bucket freshness on a dedicated service is **test-state isolation**,
+not a security boundary between mutually hostile workloads. Do not infer
+tenant isolation from generated names or use production/shared mutable
+state. Independent VERIFY must establish a new namespace and authenticated
+readiness, not merely check that the coding service is reachable. Missing
+or changed credentials never silently fall back to a container. Capture
+declared ambient values once per admitted operation and keep them transient;
+on restart, retain the original non-secret allocation evidence, never
+recreate or double-run an interrupted workload from current ambient inputs.
+
+**Readiness (FIXTURE-03-B).** HTTP readiness is a bounded GET to the exact
+approved endpoint/health path, with successful 2xx status. S3 readiness
+requires both any configured HTTP health request and an independently
+successful, signed S3 ListBuckets request (SigV4, exact configured region
+and credential pair, successful S3 response with well-formed expected
+XML); the initial S3 namespace oracle additionally uses signed HeadBucket.
+A healthy endpoint with incorrect S3 credentials is a mandatory negative
+control. No TCP-only success, redirects, cross-origin credential forwarding,
+proxy inheritance, TLS verification disablement or arbitrary credential
+destinations. Restrict to explicit HTTP/HTTPS service endpoints without
+embedded credentials, fragment or query and to declared bounded absolute
+health paths; verify TLS for HTTPS. Bound connection, read, response size,
+retry/backoff and total monotonic deadline. Deterministic protocol tests
+must check valid signatures/credential identity rather than just a header
+being present, and exercise malformed and oversized replies, non-success,
+timeouts and wrong credentials. Real RustFS tests from FIXTURE-03-D must
+prove that the selected probe and freshness oracle actually discriminate
+health, authentication and occupied namespaces on the pinned provider.
+If the runtime cannot prove the contract, stop; do not weaken the oracle.
 
 ## 4. Provider abstraction
 
@@ -198,8 +390,14 @@ supplies workload environments, supervises and cleans up. Adapters do not
 implement provider-specific operations.
 
 `FixtureProvider` receives immutable `FixtureSpec` and `FixtureContext`.
-Its operations are validate, provision, await_ready, inspect and destroy.
-Provider-specific validators own their settings. The provider returns an
+Its lifecycle operations are validate, provision, await_ready, inspect and destroy.
+Provider-specific validators own their settings. FIXTURE-03 extends the
+immutable context and manager admission contract with original source and
+input pins, topology/binding identity, purpose and allocated namespace;
+provider-specific validation can prepare an attestation before runtime
+mutation. Preserve the existing fake-provider contract where applicable.
+The manager verifies and persists exact input/operation associations rather
+than letting a provider invent provenance or allocate unrecorded resources. The provider returns an
 opaque `FixtureHandle` containing resource/ownership identity, not secrets,
 and a separate transient `FixtureConnection`. Inspect/destroy use the
 original spec/context, so partial creation is reconcilable even before a
@@ -229,10 +427,34 @@ wait for authenticated readiness, qualify workload connectivity, then
 admit and launch the workload. Infrastructure preparation failure must
 not consume an agent attempt. Keep services available during the agent's
 internal test/fix loop. Quiesce workload/process group before teardown on
-success, failure, interrupt or timeout. Remove only owned resources
-(including volumes/networks); do not destroy a fixture still in use by
-a surviving process. Bound every lifecycle operation and preserve evidence
-of cleanup failure.
+success, failure, interrupt or timeout. Remove only owned resources (including volumes/networks); do not destroy
+a fixture still in use by a surviving process. Bound every lifecycle
+operation and preserve evidence of cleanup failure.
+
+**Owned runtime and cleanup (FIXTURE-03-D/E).** Require a verified rootless
+Podman runtime and exact reviewed topology. Allocate collision-resistant
+resource names and ownership identity before side effects; use instance and
+operation labels on each resource plus inspected exact IDs, expected names,
+resource kind, topology association and original allocation evidence.
+Persist intent before creating each resource and reconcile exact identities
+if creation succeeded before the handle was saved. Label or name matching
+alone is not proof; preexisting/conflicting resources, missing or ambiguous
+inspect evidence, changed ownership, runtime errors and surviving workloads
+must refuse destructive action. Use an isolated owned network and volume;
+bind only allocated loopback ports. Do not rely on a check-then-bind race:
+use runtime-enforced allocation and inspect, or handle bind collision as a
+bounded provisioning failure with only proven owned cleanup and a new
+journaled allocation. Validate before exposing the connection.
+
+After quiescence, stop/remove only the exact proven owned container, then
+remove the exact proven network and named volume when no foreign attachment
+or owner exists. Reinspect at each destructive boundary; no global deletion,
+Compose down -v, broad prune, system reset, forced unrelated removal or
+runtime socket exposure. Absence must be proven, not inferred from a failed
+inspection. Preserve unknown/partial cleanup as a recoverable refusal;
+never fabricate CLEANED. FIXTURE-03-D implements safe lifecycle and normal
+failure controls; FIXTURE-03-E adds the full real-runtime crash/foreign-owner
+matrix without deferring these safety invariants.
 
 | Stage | Default fixture access |
 | --- | --- |
@@ -245,9 +467,10 @@ of cleanup failure.
 Explicit read-only investigative access is deferred. A read-only agent
 must not demand a live probe in an intentionally network-restricted
 sandbox. For owned fixtures VERIFY never reuses coding service state.
-For borrowed external services, establish fresh, isolated test namespaces
-and independent verification conditions or refuse; shared mutable state
-is not equivalent to fresh owned service state. Harness-owned test
+For borrowed external services, enforce the S3-bucket policy in section
+3.2 and establish fresh isolated test namespaces and independent
+verification conditions or refuse; shared mutable state is not equivalent
+to fresh owned service state. Probe-only does not qualify VERIFY. Harness-owned test
 resources remain the harness's cleanup responsibility.
 
 ## 6. Workload and sandbox integration
@@ -259,7 +482,22 @@ probes; successful host readiness is insufficient. With native execution,
 host-owned Podman services may use localhost; Codex workspace-write
 networking may need explicit operator configuration. Do not automatically
 enable unrestricted networking, change approval policy or grant full
-filesystem access. Prove permissions before spending a coding attempt.
+filesystem access. Prove permissions before spending a coding attempt. FIXTURE-04 qualifies
+the actual native coding launch boundaries; FIXTURE-04-B qualifies actual
+ordered independent VERIFY commands; FIXTURE-04-C closes interruption,
+correction and cleanup integration. Deterministic subprocess/adapter tests
+must exercise the real environment construction and launch path, not just
+mock a successful provider. Actual native Codex workspace-write and Pi
+boundary probes are mandatory local qualification using non-secret inputs
+and the installed supported CLIs. Use a supported noninteractive probe path
+with the same relevant execution policy; do not invent a CLI option or
+claim a test double proves native connectivity. Hosted tests use controlled
+non-secret process/service harnesses without live model credentials; they
+must not assert an unperformed actual CLI qualification. Document the exact
+locally executed CLI/version, policy, successful/missing-env/network-denial
+observations and limitations in the plan/verification evidence. If no
+supported actual boundary can be qualified, return BLOCKED rather than
+relaxing the sandbox or spending a coding attempt on a guess.
 
 `SandboxProvider` owns the workload execution boundary and policy;
 `FixtureProvider` owns external service lifecycle; `FixtureManager`
@@ -274,9 +512,25 @@ remain uniform across native and sandbox execution.
 
 Journal fixture definitions/provenance, ownership class, instance IDs,
 provisioning intent, provider identities, redacted readiness results,
-workload binding and cleanup disposition. Pin effective non-secret
-configuration to the admitted operation; future TOML edits apply to
-future operations, not recorded ownership. Reconcile crash windows
+workload binding and cleanup disposition. Pin effective non-secret configuration to the admitted operation; future
+TOML edits apply to future operations, not recorded ownership.
+FIXTURE-03 introduces an explicit versioned extension to the FIXTURE-02
+operation/instance journal schema for reviewed source/input pins and
+isolation/allocation/attestation evidence. Retain the old decoder and
+identity/ownership invariants for v1 records; no wholesale in-place rewrite,
+fabricated source digest or migration based on current Compose files.
+Use schema-specific decoding and strict consistency of operation/instance
+pins. A legacy record with no concrete-provider source or topology proof
+must not be reinterpreted as a new owned-provider operation or grant new
+cleanup authority. Existing fake-provider history and safe legacy recovery
+remain valid; unknown provenance requires explicit reconciliation before
+new effects. Keep source/topology and per-instance allocation receipts
+immutable across recovery, including failures before a handle is recorded.
+No secret values in ordinary journals, fingerprints, error text or
+state diagnostics. Necessary ephemeral credential material is restricted
+to private lifecycle storage, not source or process argv, and removed
+only when safe after quiescence/recovery. A missing secret cannot justify
+adopting a live instance or re-admitting a lost workload. Reconcile crash windows
 before new side effects, retry safely and never infer ownership from a
 name alone. Use the original provider/spec/context for cleanup; missing
 runtime, uncertain ownership or surviving workloads fail closed. Preserve
@@ -307,8 +561,10 @@ an unavailable fixture or exhaust the coding budget.
 
 ## 8. Standalone CLI and diagnostics
 
-FIXTURE-05 introduces the following commands, also accepting the
-usual `--conf` configuration selection:
+FIXTURE-05-B introduces the following commands, also accepting the
+usual `--conf` configuration selection. Only static list/diagnostic
+operations are exposed before final qualification; runtime commands are
+tested internally until FIXTURE-06-B enables them:
 
 | Command | Contract |
 | --- | --- |
@@ -336,14 +592,43 @@ from live availability. Never print credential values.
 
 The separate [fixture roadmap](roadmap/fixtures/ROADMAP.md) is implemented
 using native Codegrinder, without requiring fixture-enabled self-hosting.
-FIXTURE-01 establishes declarations and contracts; 02 adds lifecycle
-and recovery; 03 real providers; 04 execution integration; 05 CLI selection,
-persistence and standalone commands; 06 final diagnostics and actual
-runtime qualification. Keep execution unavailable until the complete
-integration and recovery gates pass. Real tests must fail on missing
-required infrastructure rather than skip-success. Exercise native Codex
-and Pi, independent VERIFY, actual rootless Podman and authenticated
-RustFS, external service borrowing, cancellation/crash windows, collisions,
-redaction and fail-closed recovery. Maintain coverage, security scans,
-packaging and hosted quality checks. Sandbox roadmap S07/S08 consume
-the qualified subsystem and add isolation-specific wiring and tests.
+FIXTURE-01 establishes declarations and contracts; FIXTURE-02 adds
+lifecycle and recovery. The operator-approved fixtures-r2 sequence is:
+
+| PR | Independently reviewable contract |
+| --- | --- |
+| FIXTURE-03 | Trusted input, isolation and journal contracts; no runtime effects |
+| FIXTURE-03-B | Bounded authenticated readiness and external borrowing |
+| FIXTURE-03-C | Restricted Compose compiler and pre-effect topology validation |
+| FIXTURE-03-D | Rootless owned runtime and mandatory real-service gate |
+| FIXTURE-03-E | Real crash recovery and foreign-resource safety |
+| FIXTURE-04 | Native coding adapters and connectivity |
+| FIXTURE-04-B | Fresh independent VERIFY |
+| FIXTURE-04-C | Native workflow interruption/correction recovery |
+| FIXTURE-05 | Additive workflow selection and compatible amendments |
+| FIXTURE-05-B | Standalone lifecycle commands |
+| FIXTURE-06 | Redacted diagnostics and operator documentation |
+| FIXTURE-06-B | Final end-to-end qualification and public admission |
+
+The original acceptance obligations and check transfer are documented in
+[the decomposition record](roadmap/fixtures/DECOMPOSITION.md). Standard
+local/hosted quality, coverage, security, packaging and diff checks remain
+required at every increment. The new `bash scripts/test-fixtures.sh` check
+is first implemented and made a required local and hosted quality step in
+FIXTURE-03-D, and retained in every subsequent PR. FIXTURE-03 through
+03-C qualify their independent contracts with deterministic tests; they
+must not claim the real-runtime gate has run or make a placeholder pass.
+Real tests from 03-D must fail on missing rootless runtime, unavailable
+pinned image, missing/zero mandatory registrations or mandatory skips.
+The script and hosted workflow must provision disposable test resources
+without production credentials, elevated privileges or a weaker check.
+Use only a verified supported runtime version and document exact
+prerequisites; never silently skip the real gate.
+
+Exercise native Codex and Pi, independent VERIFY, real rootless Podman and
+authenticated RustFS, external borrowing, cancellation/crash windows,
+collisions, redaction and fail-closed recovery across the specified
+increments. The final PR must qualify the entire integrated path and
+preserve all earlier acceptance gates before enabling public execution.
+Sandbox roadmap S07/S08 consume the qualified subsystem only after
+FIXTURE-06-B merges, and add isolation-specific wiring and tests.
