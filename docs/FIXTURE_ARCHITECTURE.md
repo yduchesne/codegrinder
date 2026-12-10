@@ -273,11 +273,13 @@ qualification belong to FIXTURE-03-D/E, not the read-only compiler.
 Use this alternative instead of the Compose definition. The operator
 supplies a dedicated disposable test-only service. All declared ambient
 variables must be present and nonempty at execution; no fallback to an
-owned container. Legacy declarations without an isolation policy continue
-to parse with their original static meaning and fingerprints, including
-implicit inherited exports, but concrete external admission refuses them.
-New isolation-qualified declarations use the policy below. This example
-is the target configuration implemented in FIXTURE-03/03-B.
+owned container.
+
+The following legacy example remains valid for the static declaration
+parser introduced in FIXTURE-01 and is retained for backward-compatibility
+testing. It does **not** qualify a borrowed service for concrete runtime
+admission. In particular, the inherited fixed bucket is not proof of
+freshness for independent VERIFY.
 
 ```toml
 [fixtures.rustfs]
@@ -287,10 +289,10 @@ provider = "external"
 environment = [
     "QUERVANT_RUSTFS_ENDPOINT",
     "QUERVANT_RUSTFS_REGION",
+    "QUERVANT_RUSTFS_BUCKET",
     "QUERVANT_RUSTFS_ACCESS_KEY",
     "QUERVANT_RUSTFS_SECRET_KEY",
 ]
-isolation = { mode = "s3-bucket", namespace_export = "QUERVANT_RUSTFS_BUCKET" }
 
 [fixtures.rustfs.readiness]
 type = "s3"
@@ -299,14 +301,16 @@ endpoint = "${env.QUERVANT_RUSTFS_ENDPOINT}"
 region = "${env.QUERVANT_RUSTFS_REGION}"
 access_key = "${env.QUERVANT_RUSTFS_ACCESS_KEY}"
 secret_key = "${env.QUERVANT_RUSTFS_SECRET_KEY}"
-
-[fixtures.rustfs.exports]
-QUERVANT_RUSTFS_ENDPOINT = "${env.QUERVANT_RUSTFS_ENDPOINT}"
-QUERVANT_RUSTFS_REGION = "${env.QUERVANT_RUSTFS_REGION}"
-QUERVANT_RUSTFS_BUCKET = "${namespace}"
-QUERVANT_RUSTFS_ACCESS_KEY = "${env.QUERVANT_RUSTFS_ACCESS_KEY}"
-QUERVANT_RUSTFS_SECRET_KEY = "${env.QUERVANT_RUSTFS_SECRET_KEY}"
 ```
+
+Legacy declarations continue to parse with their original static meaning
+and fingerprints, including implicit inherited exports, but concrete
+external admission refuses missing isolation policy. The separate
+[isolation-qualified target configuration](roadmap/fixtures/EXTERNAL_ISOLATION_TARGET.toml)
+is the normative example for FIXTURE-03/03-B, not an input accepted by
+the pre-FIXTURE-03 static parser. FIXTURE-03 must implement and test the
+target schema while preserving the legacy example and its semantics.
+FIXTURE-03-B implements and qualifies the corresponding provider behavior.
 
 #### 3.2 External isolation and readiness
 
