@@ -411,14 +411,17 @@ adds allowed paths to the stopped PR. Optional supplemental instructions
 may still be supplied.
 
 Only explicit PLAN/REPLAN resume, including a finalized BLOCKER deferral,
-can admit a changed definition. Existing allowed paths must be retained in
+can admit a changed definition. Under the ordinary additive amendment policy,
+existing allowed paths must be retained in
 their original order; the stopped PR's goal, title, dependencies, acceptance
 and checks cannot change. Existing later PRs with no saved cycle and no
 completion declaration may be edited, provided the full roadmap still
 validates. Future-only edits still require a supplemental prompt for the
 blocked PR. Changes to earlier or started PRs, shared execution metadata,
 PR order, identifiers, additions/removals of PRs and scope removals are
-refused. Status and merge-policy changes keep their ordinary rules.
+refused under this policy. Status and merge-policy changes keep their ordinary rules.
+The separate initial PLAN decomposition policy below admits an explicitly
+approved transfer to dependent PRs without weakening the additive policy.
 
 The checkpoint retains two fingerprints: the exact roadmap file
 hash for provenance, and a hash of the parsed execution definition
@@ -446,6 +449,114 @@ When planning the next product version, keep the completed roadmap
 in source control and prepare the next roadmap file. Reconcile any
 unfinished work before changing the workflow's definition or moving
 to a new roadmap. Never delete state or journals to bypass recovery.
+
+### Decompose a blocked initial PLAN
+
+Use this when the initial planner (or its finalized BLOCKER handler) asks
+to divide an oversized PR before implementation. This is a separate explicit
+operator authorization, not an additive allowed-path edit or a free-form
+prompt authorizing a changed contract.
+
+1. Stop the runner. Review and merge a separate PR containing the amended
+   roadmap, associated architecture decisions and the approval manifest below.
+   Keep the original roadmap path and base branch.
+2. Keep all earlier completed PR definitions and the blocked PR's original
+   identifier. Divide the blocked PR and any later untouched PRs into ordered,
+   contiguous groups. Each group begins with its original identifier, followed
+   by new PR IDs; each added part depends on its predecessor. Dependencies on
+   an original group now require its final part. No saved later PR may exist.
+3. Bind the exact old and new parsed definitions to a JSON approval manifest.
+   Explicitly map every old acceptance item (one-based index) to one or more
+   acceptance items in the corresponding group. Explain how the old goal and
+   each acceptance obligation are preserved. Codegrinder checks structural
+   coverage, not the semantic sufficiency of the operator's mapping.
+4. Keep each part's Allowed Paths within the original group's exact list
+   of allowed patterns. Keep fixture requirements unchanged. Retain each
+   original local check in its original relative order in every part, except
+   for an explicitly deferred new check that was not required by any earlier
+   original PR. Such a check must start at its specified part and remain in
+   every subsequent part of that group. Shared required hosted checks,
+   format version, base branch and timeout cannot change. The roadmap revision
+   identifier may change. Keep public execution disabled where intermediate
+   implementation has not yet been qualified.
+
+Example manifest for splitting PR-003 into a contract and a provider PR
+when its original acceptance items 1 and 2 are transferred respectively and
+its third check introduces the runtime qualification gate. The example assumes
+PR-003 is the last original PR; include a group for **every** original PR from
+the blocked PR to the end, even an unchanged later PR. Replace the illustrative
+digest strings with the actual 64-character SHA-256 definition digests.
+
+```json
+{
+  "version": 1,
+  "pr_id": "PR-003",
+  "from_definition_sha256": "OLD_DEFINITION_DIGEST",
+  "to_definition_sha256": "NEW_DEFINITION_DIGEST",
+  "groups": [
+    {
+      "original": "PR-003",
+      "parts": ["PR-003", "PR-003-B"],
+      "goal_rationale": "Separate contracts from provider runtime qualification.",
+      "acceptance_map": [
+        {
+          "old": 1,
+          "targets": [{"pr": "PR-003", "acceptance": 1}],
+          "rationale": "Retain the provider contract."
+        },
+        {
+          "old": 2,
+          "targets": [{"pr": "PR-003-B", "acceptance": 1}],
+          "rationale": "Qualify actual runtime behavior with the implementation."
+        }
+      ],
+      "deferred_checks": [
+        {"old": 3, "first_pr": "PR-003-B", "reason": "The runtime gate is first introduced there."}
+      ]
+    }
+  ]
+}
+```
+
+The saved old definition digest is available in
+`grind explain -c state -d`; the new definition digest is in
+`grind explain -c roadmap -d`. A status-only or operational merge-mode edit
+does not change these definition digests. Use a nonempty rationale and the
+actual one-based item numbers, not guessed identifiers. An unchanged later
+PR has one part (its original ID), a mapping for every acceptance item, and
+an empty deferred-check list.
+
+From the original checkout after the reviewed amendment merges:
+
+```bash
+git pull --ff-only origin main
+grind resume --pr PR-003 --decomposition-file decomposition.json &&
+  grind run
+```
+
+Retain the original guide and any required CLI overrides on **both** commands.
+The manifest itself is explicit operator approval; an additional
+`--prompt-file correction.md` is optional. The first command continues the
+retained PR; the second continues the remaining roadmap after its merge.
+
+Eligibility is deliberately narrow: a clean, unpublished initial PLAN
+with no approved plan, no implementation/review admissions and no correction
+cycles. All earlier PRs must be confirmed merged; no later PR has started.
+The existing blocked attempt, exited worker, immutable prompt, blocker
+decision, remaining budgets and absence of a remote branch/PR must still
+be proved. No decomposition of published work, CODE, REPLAN, REVIEW or CI
+stops is supported.
+
+The amended roadmap must be present byte-for-byte in the current fetched
+origin base commit, with that commit verified against the remote base.
+The original planning HEAD must be its ancestor. Admission pins the
+manifest, both roadmap snapshots and a clean-worktree fast-forward receipt.
+Only after that state save may the runner fast-forward the original planning
+branch to the pinned base; it never resets or rebases it. A crash between
+admission and the next PLAN can be reconciled with ordinary `grind run`
+using the same roadmap and guide. A changed/dirty worktree, unverified
+publication, missing evidence or incompatible base refuses recovery.
+Historical attempt records and consumed budgets are not rewritten.
 
 ## Existing version-1 roadmap files
 

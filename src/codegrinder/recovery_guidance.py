@@ -84,7 +84,8 @@ def roadmap_amendment_hint(hint: RecoveryHint) -> RecoveryHint:
     return replace(hint, action="amend", code="ROADMAP_AMENDMENT_PENDING",
                    message="If the roadmap now contains an authorized additive scope correction, explicitly resume "
                            "the stopped PR. Codegrinder must prove the prior definition and accept only compatible edits; "
-                           "add --prompt-file correction.md if additional instructions are needed.",
+                           "add --prompt-file correction.md if additional instructions are needed. "
+                           "For a blocked initial PLAN split, supply an approved --decomposition-file JSON manifest.",
                    eligibility="PENDING (roadmap amendment and live admission not verified)")
 
 
@@ -197,6 +198,11 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
             return manual("MERGE_UNVERIFIED", "Saved completion lacks merge evidence.", pid, stage)
         return RecoveryHint("none", "COMPLETED", "This PR is saved as merged; no PR recovery is required.", pid, stage,
                             "N/A (completed)")
+    if stage == "PLAN" and entry.get("decomposition_refresh") is not None:
+        return RecoveryHint("run", "ROADMAP_DECOMPOSITION_REFRESH_PENDING",
+                            "The operator-approved decomposition is admitted. Reconcile the pinned planning base "
+                            "and continue the same roadmap; preserve the original worktree and attempt journals.",
+                            pid, stage, "PENDING (live base and original resume evidence required)")
     if planning_resume_candidate(entry):
         return RecoveryHint("plan", "PLANNING_BLOCKED",
                             "Resolve the planning blocker, create correction.md with supplemental instructions, "
@@ -312,7 +318,7 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
                  or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING",
                                "PUBLISH_RECONCILIATION_PENDING", "MERGE_RECONCILIATION_PENDING",
                                "PROTOCOL_RETRY_PENDING", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
-                               "WAIT_CI", "WAIT_MERGE")]
+                               "WAIT_CI", "WAIT_MERGE", "ROADMAP_DECOMPOSITION_REFRESH_PENDING")]
     if len(attention) > 1:
         hint = manual("MULTIPLE_CHECKPOINTS",
                       "Multiple unfinished checkpoints need attention; inspect the detailed state before selecting a PR.")

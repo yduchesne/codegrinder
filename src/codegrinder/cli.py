@@ -81,6 +81,8 @@ def parser() -> argparse.ArgumentParser:
     supplemental.add_argument("--prompt-file", type=Path, metavar="PATH", help="UTF-8 file with supplemental instructions")
     supplemental.add_argument("--ci", action="store_true",
                               help="Reconcile an eligible REVIEW_STOP or CI stop and wait for hosted CI again")
+    resume.add_argument("--decomposition-file", type=Path, metavar="PATH",
+                        help="Approve a blocked initial PLAN roadmap decomposition using a JSON transfer manifest")
     resume.add_argument("--merge-mode", choices=MERGE_MODES, help="Override merge policy for this invocation")
     resume.add_argument("--conf", dest="resume_conf", type=Path, metavar="PATH", help="Optional TOML configuration")
     resume.add_argument("-g", "--guide", type=Path, metavar="PATH", help="Use the original authoring guide")
@@ -197,6 +199,11 @@ def main(argv: list[str] | None = None) -> int:
         state_dir = state_directory(repo, roadmap)
         supplemental_input = (prompt_bytes(prompt=args.prompt, prompt_file=args.prompt_file)
                               if args.command == "resume" and (args.prompt is not None or args.prompt_file is not None) else None)
+        decomposition = None
+        if args.command == "resume" and args.decomposition_file is not None:
+            if args.ci:
+                raise ConfigurationError("ROADMAP_DECOMPOSITION_CI_UNSUPPORTED: use planning resume")
+            decomposition = prompt_bytes(prompt_file=args.decomposition_file)
         planner, coder, reviewer = configuration.adapters()
         with single_runner(state_dir):
             if args.command == "resume" and args.pr is None:
@@ -219,6 +226,7 @@ def main(argv: list[str] | None = None) -> int:
                 configuration_merge_mode=configuration.merge_mode, cli_merge_mode=args.merge_mode,
                 recovery_cli_options=recovery_options,
                 roadmap_resume_pr=args.pr if args.command == "resume" and not args.ci else None,
+                roadmap_decomposition=decomposition,
             )
             orchestrator: Orchestrator = DefaultOrchestrator(
                 context=context, planner=planner, coder=coder, reviewer=reviewer,

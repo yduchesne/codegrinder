@@ -667,7 +667,11 @@ insufficient allowed paths, merge a separate roadmap amendment, pull it
 into the original checkout, and run `grind resume` without supplemental
 instructions. The unique eligible stopped PR is selected automatically;
 use `--pr PR_ID` if multiple candidates exist. Only a compatible amendment is admitted;
-existing execution evidence and budgets remain intact. See the [workarounds guide](docs/TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
+existing execution evidence and budgets remain intact. An oversized, unpublished
+initial PLAN may instead be decomposed with an explicitly approved
+`grind resume --pr PR_ID --decomposition-file decomposition.json` after the
+amended roadmap is merged and pulled. See [roadmap decomposition](docs/ROADMAP.md#decompose-a-blocked-initial-plan).
+See the [workarounds guide](docs/TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
 for options and recovery limits.
 
 

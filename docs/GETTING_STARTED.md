@@ -489,8 +489,12 @@ short instructions). If the blocker requires expanding the allowed paths,
 merge a separate roadmap correction, pull it into the original checkout
 and run `grind resume` without a correction file. Codegrinder selects the
 unique eligible stopped PR; specify `--pr PR_ID` if selection is ambiguous.
-It validates the amendment against the previous definition. The command
-continues the same PR and retains all verification and review gates. Follow the [workaround guide](TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
+It validates the amendment against the previous definition. If the initial
+planner asks to split an oversized, unpublished PR instead, review and merge
+the new roadmap and use `grind resume --pr PR_ID --decomposition-file decomposition.json`.
+The [decomposition policy](ROADMAP.md#decompose-a-blocked-initial-plan)
+explains the approval format and safe worktree refresh.
+The command continues the same PR and retains all verification and review gates. Follow the [workaround guide](TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
 for examples and the difference from ordinary recovery and force.
 
 

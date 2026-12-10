@@ -335,7 +335,7 @@ attempt's recorded HEAD, but only if it proves the old semantic pin (or
 the exact raw-only legacy pin). No Git history search or guessed hash is
 used. A corrupt saved snapshot cannot fall back to a Git object.
 
-The amendment policy retains shared execution metadata and PR order/IDs,
+The ordinary additive amendment policy retains shared execution metadata and PR order/IDs,
 permits ordered additive scope changes only on the stopped PR, and allows
 edits to later untouched PR definitions without completion declarations.
 The full parser still validates dependencies. All earlier/started and
@@ -354,10 +354,36 @@ future changed fields and blocked attempt ID are recorded in
 `roadmap_amendment_history`. The new fingerprints and transition back
 to planning are committed in the same atomic state save as normal
 resume admission. No previous journal or attempt count is rewritten.
-A missing prompt is replaced with deterministic instructions only for
-an additive active-scope correction. An interrupted, already-admitted
-resume can reuse its pinned prompt. No amendment permits bypassing
-verification or review.
+A missing prompt is replaced with deterministic instructions for
+an additive active-scope correction or an explicitly approved decomposition.
+An interrupted, already-admitted resume can reuse its pinned prompt.
+No amendment permits bypassing verification or review.
+
+#### Initial PLAN decomposition
+
+`roadmap_decomposition.py` extends only explicit initial-PLAN resume using
+`--decomposition-file`. A bounded, strict JSON manifest binds the old/new
+definition digests and covers all original suffix PRs with ordered groups.
+The earlier completed prefix is immutable; every retained original ID
+precedes its newly inserted parts. Acceptance transfers and goal rationales
+are operator decisions, while the validator checks complete mappings,
+original check order/deferrals, scope, fixtures, dependency transfer,
+shared contracts and untouched later state. Established checks cannot be
+deferred. Published or implementation-admitted work is ineligible.
+
+After ordinary live resume admission and completed-prefix reconciliation,
+commit both roadmap snapshots, the approval and a pinned base-refresh
+receipt under `roadmap-decompositions/` with the resume state transition.
+The old planning and handler records remain byte-identical. A new PLAN
+may begin only after a verified fast-forward of the existing unpublished
+clean planning branch to the pinned origin-base commit containing the
+amended roadmap. The old source must be an ancestor and the current
+remote/base evidence must agree. No Git mutation precedes durable approval.
+The pending receipt admits only the original baseline or the exact clean
+target baseline, including across an interruption. The next attempt
+consumes the pending pointer while retaining its receipt and all historical
+evidence. No reset, rebase, overwrite of ignored files or automatic
+publication is authorized by the amendment.
 
 The optional TOML `[workflow].merge_mode` and CLI `--merge-mode` select an operational policy without changing the roadmap object or its implementation hash. CLI > TOML > roadmap. State records the effective mode/source and transitions in merge_policy_history; prior PR journals, attempt counters and review evidence are preserved.
 
