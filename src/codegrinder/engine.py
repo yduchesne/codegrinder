@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from .atomic_store import atomic_json
+from . import runner_lock
 from .roadmap import parse_roadmap, roadmap_definition_sha256, roadmap_input_status, legacy_roadmap_definitions
 from .merge_policy import resolve_merge_policy
 from .config_identity import historical_limits
@@ -308,13 +309,17 @@ def check_pi_events(path: Path):
 def single_runner(folder: Path):
     folder.mkdir(parents=True, exist_ok=True)
     fd = os.open(folder / "runner.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    authority = None
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise StopWorkflow("ANOTHER_RUNNER_ACTIVE")
+        authority = runner_lock.acquire(folder, fd)
         yield
     finally:
+        if authority is not None:
+            runner_lock.release(authority)
         os.close(fd)
 
 

@@ -17,7 +17,6 @@ context. Connection environments are transient and never written here.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import math
@@ -33,6 +32,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from .atomic_store import atomic_json
+from . import runner_lock
 from .fixture_provider import (
     FixtureConnection,
     FixtureContext,
@@ -53,8 +53,45 @@ PROCESS_UNKNOWN = "UNKNOWN"
 
 _INSTANCE_ID = re.compile(r"[0-9a-f]{32}")
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}")
+_BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_START_TICKS = re.compile(r"[0-9]{1,20}")
 _MAX_RECORD_BYTES = 1 << 20
 _DEFAULT_TIMEOUT_SECONDS = 120
+
+# Only these lifecycle-owned codes may appear in durable error evidence. Caller
+# text, provider exception text and unknown historical codes are malformed.
+_SAFE_ERROR_CODES = frozenset({
+    "FIXTURE_ADMISSION_FAILED",
+    "FIXTURE_CLEANUP_FAILED",
+    "FIXTURE_CLEANUP_INCOMPLETE",
+    "FIXTURE_CLEANUP_UNCERTAIN",
+    "FIXTURE_CONFIG_INVALID",
+    "FIXTURE_EXPORT_MISMATCH",
+    "FIXTURE_IDENTITY_MISMATCH",
+    "FIXTURE_INTERRUPTED",
+    "FIXTURE_LOCK_REQUIRED",
+    "FIXTURE_OPERATION_ABORTED",
+    "FIXTURE_OPERATION_EXISTS",
+    "FIXTURE_OPERATION_NOT_FOUND",
+    "FIXTURE_OWNERSHIP_INVALID",
+    "FIXTURE_PROCESS_IDENTITY_INVALID",
+    "FIXTURE_PROVIDER_UNAVAILABLE",
+    "FIXTURE_PROVISION_FAILED",
+    "FIXTURE_QUALIFICATION_FAILED",
+    "FIXTURE_QUIESCE_FAILED",
+    "FIXTURE_READINESS_FAILED",
+    "FIXTURE_RECORD_INVALID",
+    "FIXTURE_RECOVERY_REQUIRED",
+    "FIXTURE_SESSION_STALE",
+    "FIXTURE_SOURCE_INVALID",
+    "FIXTURE_SOURCE_UNAVAILABLE",
+    "FIXTURE_SPEC_INVALID",
+    "FIXTURE_TIMEOUT",
+    "FIXTURE_VALIDATION_FAILED",
+    "FIXTURE_WORKLOAD_ACTIVE",
+    "FIXTURE_WORKLOAD_LAUNCH_FAILED",
+    "FIXTURE_WORKLOAD_UNKNOWN",
+})
 
 
 class FixturePhase(StrEnum):
@@ -139,6 +176,24 @@ class FixtureRecordError(FixtureLifecycleError):
 
 def _record_error(reason: str = "record does not match the lifecycle schema") -> FixtureRecordError:
     return FixtureRecordError("FIXTURE_RECORD_INVALID: " + reason)
+
+
+def _process_identity(value: object) -> dict:
+    """Return only the validated non-secret Linux process identity primitives."""
+    if type(value) is not dict or set(value) != {"pid", "boot_id", "start_ticks"}:
+        raise FixtureLifecycleError("FIXTURE_PROCESS_IDENTITY_INVALID")
+    pid = value["pid"]
+    boot_id = value["boot_id"]
+    start_ticks = value["start_ticks"]
+    if type(pid) is not int or pid <= 0:
+        raise FixtureLifecycleError("FIXTURE_PROCESS_IDENTITY_INVALID")
+    if not isinstance(boot_id, str) or not _BOOT_ID.fullmatch(boot_id):
+        raise FixtureLifecycleError("FIXTURE_PROCESS_IDENTITY_INVALID")
+    if not isinstance(start_ticks, str) or not _START_TICKS.fullmatch(start_ticks):
+        raise FixtureLifecycleError("FIXTURE_PROCESS_IDENTITY_INVALID")
+    if int(start_ticks) == 0:
+        raise FixtureLifecycleError("FIXTURE_PROCESS_IDENTITY_INVALID")
+    return {"pid": pid, "boot_id": boot_id, "start_ticks": start_ticks}
 
 
 # ---------------------------------------------------------------------------
@@ -335,8 +390,14 @@ def _validate_operation(record: object) -> dict:
         raise _record_error("operation workload evidence is malformed")
     if type(workload["launched"]) is not bool:
         raise _record_error("operation workload launch evidence is malformed")
-    if workload["process"] is not None and not isinstance(workload["process"], dict):
-        raise _record_error("operation process identity is malformed")
+    process = workload["process"]
+    if process is not None:
+        try:
+            _process_identity(process)
+        except FixtureLifecycleError:
+            raise _record_error("operation process identity is malformed") from None
+    if workload["launched"] and process is None:
+        raise _record_error("launched workload is missing its process identity")
     error = record.get("error")
     if error is not None:
         _validate_error(error)
@@ -348,10 +409,14 @@ def _validate_error(error: object) -> dict:
         not isinstance(error, dict)
         or set(error) != {"code", "phase"}
         or not isinstance(error["code"], str)
-        or not _SAFE_TOKEN.fullmatch(error["code"])
+        or error["code"] not in _SAFE_ERROR_CODES
         or not isinstance(error["phase"], str)
     ):
         raise _record_error("recorded error evidence is malformed")
+    try:
+        FixturePhase(error["phase"])
+    except ValueError:
+        raise _record_error("recorded error phase is malformed") from None
     return error
 
 
@@ -477,7 +542,7 @@ class FixtureStore:
     """Private, fsynced lifecycle journal under one workflow state directory."""
 
     def __init__(self, state_dir: Path):
-        self.state_dir = Path(os.path.abspath(state_dir))
+        self.state_dir = Path(os.path.realpath(os.path.abspath(state_dir)))
         self.root = self.state_dir / "fixtures"
         self.operations = self.root / "operations"
         self.instances = self.root / "instances"
@@ -510,28 +575,19 @@ class FixtureStore:
         self._verify_directory(self.private, create=True)
 
     def require_runner_lock(self) -> None:
-        """Require that the existing single-runner lock is already held.
+        """Require caller-owned authority for the live single-runner lock.
 
-        The check never creates, replaces or nests the lock. A free lock means
-        the caller is not inside the workflow's ``single_runner`` section.
+        The check never creates, replaces or nests the lock. Another process
+        holding the file, an inherited descriptor, a copied context, a stale
+        lease or a replaced lock path is not authority.
         """
-        lock = self.state_dir / "runner.lock"
-        if lock.is_symlink():
-            raise FixtureLifecycleError("FIXTURE_LOCK_REQUIRED: runner lock is not a regular file")
         try:
-            descriptor = os.open(lock, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-        except OSError:
-            raise FixtureLifecycleError("FIXTURE_LOCK_REQUIRED: workflow runner lock is missing") from None
-        try:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-            raise FixtureLifecycleError("FIXTURE_LOCK_REQUIRED: caller must hold the workflow runner lock") from None
-        finally:
-            os.close(descriptor)
+            runner_lock.require(self.state_dir)
+        except runner_lock.RunnerLockError as exc:
+            raise FixtureLifecycleError("FIXTURE_LOCK_REQUIRED: " + str(exc)) from None
 
     def new_instance_id(self) -> str:
+        self.require_runner_lock()
         self._ensure_root()
         while True:
             candidate = secrets.token_hex(16)
@@ -539,6 +595,7 @@ class FixtureStore:
                 return candidate
 
     def private_directory(self, instance_id: str) -> Path:
+        self.require_runner_lock()
         self._ensure_root()
         path = self.private / self._checked_instance_id(instance_id)
         self._verify_directory(path, create=True)
@@ -628,10 +685,12 @@ class FixtureStore:
     # -- writes --------------------------------------------------------------
 
     def write_operation(self, record: dict) -> None:
+        self.require_runner_lock()
         self._ensure_root()
         atomic_json(self.operation_path(record["operation_id"]), record)
 
     def write_instance(self, record: dict) -> None:
+        self.require_runner_lock()
         self._ensure_root()
         atomic_json(self.instance_path(record["instance_id"]), record)
 
@@ -938,6 +997,13 @@ class FixtureSession:
         self._records = list(records)
         self._connections = tuple(connections)
         self._last_join: list[str] = []
+        self._used = False
+        self._snapshot: tuple[bytes, tuple[bytes, ...]] | None = None
+        if operation is not None:
+            self._snapshot = (
+                _canonical_bytes(operation),
+                tuple(_canonical_bytes(record) for record in self._records),
+            )
 
     @property
     def operation_id(self) -> str | None:
@@ -987,6 +1053,65 @@ class FixtureSession:
         values = [value for value in timeouts if type(value) is int and 1 <= value <= 3600]
         return max(values) if values else _DEFAULT_TIMEOUT_SECONDS
 
+    def _stale(self) -> FixtureLifecycleError:
+        fields = self._error_fields()
+        fields.pop("phase", None)
+        return FixtureLifecycleError(
+            "FIXTURE_SESSION_STALE: prepared READY evidence is no longer admissible", **fields
+        )
+
+    def _verify_session_ready(self) -> None:
+        """Reject a used or stale session before any callback or provider effect."""
+        try:
+            runner_lock.require(self._store.state_dir)
+        except runner_lock.RunnerLockError as exc:
+            raise FixtureLifecycleError("FIXTURE_LOCK_REQUIRED: " + str(exc)) from None
+        if self._operation is None:
+            return
+        if self._used:
+            raise self._stale()
+        try:
+            fresh = self._store.read_operation(self._operation["operation_id"])
+            if fresh is None:
+                raise self._stale()
+            _validate_operation(fresh)
+            expected_ids = self._operation["instance_ids"]
+            if (
+                fresh.get("phase") != FixturePhase.READY.value
+                or fresh.get("workload") != {"launched": False, "process": None}
+                or fresh.get("instance_ids") != expected_ids
+            ):
+                raise self._stale()
+            fresh_records: list[dict] = []
+            for sequence, instance_id in enumerate(expected_ids):
+                record = self._store.read_instance(instance_id)
+                if record is None:
+                    raise self._stale()
+                pinned = _validate_instance(
+                    record,
+                    expected_operation_id=fresh["operation_id"],
+                    store=self._store,
+                    operation=fresh,
+                )
+                if (
+                    record.get("sequence") != sequence
+                    or record.get("phase") != FixturePhase.READY.value
+                    or pinned.handle is None
+                ):
+                    raise self._stale()
+                fresh_records.append(record)
+            if self._snapshot is None:
+                raise self._stale()
+            operation_bytes, record_bytes = self._snapshot
+            if _canonical_bytes(fresh) != operation_bytes:
+                raise self._stale()
+            if tuple(_canonical_bytes(record) for record in fresh_records) != record_bytes:
+                raise self._stale()
+        except FixtureLifecycleError as exc:
+            if exc.code == "FIXTURE_SESSION_STALE":
+                raise
+            raise self._stale() from None
+
     def _probe(self, observe: Callable[[object], object], identity: object) -> str:
         try:
             status = observe(identity)
@@ -1004,7 +1129,9 @@ class FixtureSession:
     ) -> str:
         self._set_phase(FixturePhase.QUIESCING)
         try:
-            quiesced = quiesce(identity, self._workload_timeout())
+            # The callback may terminate the workload, but its return value is
+            # never process evidence. Only the original saved identity counts.
+            quiesce(identity, self._workload_timeout())
         except KeyboardInterrupt:
             if self._operation is not None:
                 _mark_operation_uncertain(
@@ -1013,9 +1140,7 @@ class FixtureSession:
                 )
             raise
         except BaseException:
-            quiesced = None
-        if quiesced is not None:
-            identity = quiesced
+            pass
         status = self._probe(observe, identity)
         if status != PROCESS_EXITED:
             code = "FIXTURE_WORKLOAD_ACTIVE" if status == PROCESS_ACTIVE else "FIXTURE_WORKLOAD_UNKNOWN"
@@ -1036,6 +1161,33 @@ class FixtureSession:
             self._last_join = report.retained_instance_ids
         return PROCESS_EXITED
 
+    def _retain_launch_failure(self, code: str) -> dict:
+        error = _recorded_error(code, FixturePhase.QUIESCING.value)
+        if self._operation is not None:
+            _mark_operation_uncertain(
+                self._store, self._operation, self._records, code, FixturePhase.QUIESCING.value
+            )
+        return error
+
+    def _preparation_failure(
+        self, error: dict, report: _CleanupReport | None
+    ) -> FixturePreparationError:
+        evidence = {
+            "pr_id": self.pr_id,
+            "stage": self.stage,
+            "operation_id": self.operation_id,
+            "fixture_id": None,
+            "provider": None,
+            "phase": FixturePhase.READY.value,
+            "code": error["code"],
+            "cleanup_phase": None if report is None else report.phase,
+            "cleaned_instance_ids": [] if report is None else list(report.cleaned_instance_ids),
+            "retained_instance_ids": [] if report is None else list(report.retained_instance_ids),
+        }
+        fields = self._error_fields()
+        fields.pop("phase", None)
+        return FixturePreparationError(error["code"], evidence=evidence, **fields)
+
     def run_workload(
         self,
         *,
@@ -1046,6 +1198,9 @@ class FixtureSession:
         observe: Callable[[object], object] = process_status,
     ) -> FixtureWorkloadOutcome:
         """Qualify, admit once and run one workload boundary, then clean up."""
+        if self._operation is not None:
+            self._verify_session_ready()
+            self._used = True
         try:
             qualify(self._connections)
         except KeyboardInterrupt:
@@ -1058,12 +1213,13 @@ class FixtureSession:
             raise
         except BaseException:
             error = self._record_error("FIXTURE_QUALIFICATION_FAILED", self._phase())
+            report = None
             if self._operation is not None:
-                _cleanup_operation(
+                report = _cleanup_operation(
                     store=self._store, registry=self._registry, operation=self._operation,
                     instances=self._records, workload_cleared=True, error=error,
                 )
-            raise FixtureExecutionError(error["code"], **self._error_fields()) from None
+            raise self._preparation_failure(error, report) from None
         try:
             admit()
         except KeyboardInterrupt:
@@ -1086,16 +1242,17 @@ class FixtureSession:
         try:
             identity = launch()
         except KeyboardInterrupt:
-            self._quiesce_and_clean(
-                identity=None, quiesce=quiesce, observe=observe,
-                error=self._record_error("FIXTURE_INTERRUPTED", FixturePhase.QUIESCING.value),
-            )
+            self._retain_launch_failure("FIXTURE_INTERRUPTED")
             raise
         except BaseException:
-            error = self._record_error("FIXTURE_WORKLOAD_LAUNCH_FAILED", FixturePhase.QUIESCING.value)
-            self._quiesce_and_clean(identity=None, quiesce=quiesce, observe=observe, error=error)
+            error = self._retain_launch_failure("FIXTURE_WORKLOAD_LAUNCH_FAILED")
             raise FixtureExecutionError(error["code"], **self._error_fields()) from None
         if self._operation is not None:
+            try:
+                identity = _process_identity(identity)
+            except FixtureLifecycleError:
+                error = self._retain_launch_failure("FIXTURE_PROCESS_IDENTITY_INVALID")
+                raise FixtureExecutionError(error["code"], **self._error_fields()) from None
             self._operation["workload"] = {"launched": True, "process": identity}
             self._set_phase(FixturePhase.ACTIVE)
         status = self._quiesce_and_clean(
@@ -1111,11 +1268,13 @@ class FixtureSession:
             raise FixtureCleanupError("FIXTURE_CLEANUP_INCOMPLETE", **self._error_fields()) from None
         return FixtureWorkloadOutcome(process=identity, redacted=self.redacted())
 
-    def abort(self, *, code: str = "FIXTURE_OPERATION_ABORTED") -> None:
+    def abort(self) -> None:
         """Close a prepared session without launching a workload."""
         if self._operation is None:
             return
-        error = self._record_error(code, self._phase())
+        self._verify_session_ready()
+        self._used = True
+        error = self._record_error("FIXTURE_OPERATION_ABORTED", self._phase())
         report = _cleanup_operation(
             store=self._store, registry=self._registry, operation=self._operation,
             instances=self._records, workload_cleared=True, error=error,
@@ -1639,7 +1798,20 @@ class FixtureRecovery:
         ):
             identity = operation["workload"]["process"]
             needs_probe = phase != FixturePhase.CLEANUP_PENDING.value or launched or identity is not None
-            status = self._probe(identity) if needs_probe else PROCESS_EXITED
+            if not needs_probe:
+                status = PROCESS_EXITED
+            else:
+                if quiesce is not None and phase != FixturePhase.CLEANUP_PENDING.value and identity is not None:
+                    try:
+                        # Never substitute the callback return for the identity
+                        # that was durably recorded before the workload ran.
+                        quiesce(identity, self._timeout(ordered))
+                    except BaseException:
+                        return FixtureRecoveryResult(
+                            identifier, phase, "FIXTURE_QUIESCE_FAILED", False,
+                            retained_instance_ids=tuple(record["instance_id"] for record in ordered),
+                        )
+                status = self._probe(identity)
             if status != PROCESS_EXITED:
                 code = "FIXTURE_WORKLOAD_ACTIVE" if status == PROCESS_ACTIVE else "FIXTURE_WORKLOAD_UNKNOWN"
                 return FixtureRecoveryResult(
@@ -1647,21 +1819,6 @@ class FixtureRecovery:
                     retained_instance_ids=tuple(record["instance_id"] for record in ordered),
                 )
             if phase != FixturePhase.CLEANUP_PENDING.value:
-                if quiesce is not None:
-                    try:
-                        quiesced = quiesce(identity, self._timeout(ordered))
-                    except BaseException:
-                        return FixtureRecoveryResult(
-                            identifier, phase, "FIXTURE_QUIESCE_FAILED", False,
-                            retained_instance_ids=tuple(record["instance_id"] for record in ordered),
-                        )
-                    if quiesced is not None:
-                        identity = quiesced
-                    if self._probe(identity) != PROCESS_EXITED:
-                        return FixtureRecoveryResult(
-                            identifier, phase, "FIXTURE_WORKLOAD_UNKNOWN", False,
-                            retained_instance_ids=tuple(record["instance_id"] for record in ordered),
-                        )
                 operation["phase"] = FixturePhase.QUIESCING.value
                 self.store.write_operation(operation)
         report = _cleanup_operation(

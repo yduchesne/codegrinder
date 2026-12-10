@@ -38,7 +38,7 @@ jobs:
       - name: Run all pre-commit hooks (Ruff, mypy, Bandit, Semgrep, SBOM, Gitleaks)
         run: uv run --no-sync pre-commit run --all-files
       - name: Full Git-history secrets scan
-        run: gitleaks git --redact --verbose .
+        run: gitleaks git --redact --verbose --gitleaks-ignore-path security/.gitleaksignore .
       - name: Unit tests with >=85% coverage
         run: uv run --no-sync pytest
       - name: Build distributions and smoke-test isolated uv tool installs

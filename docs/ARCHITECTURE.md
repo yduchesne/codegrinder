@@ -534,8 +534,28 @@ acquisition order, and only after provider inspection tied to the original
 instance. Borrowed external fixtures are never destroyed. Recovery reads the
 pinned private snapshot, never current TOML, and never replays an uncertain
 workload launch. The manager requires the existing single-runner lock; it does
-not nest or replace it. JSON writes are shared with the original
-`engine.atomic_json` contract; that import remains available.
+not nest or replace it. Lock authority is caller-owned and thread-bound: only
+the exact process and thread inside the live `single_runner` lease, using the
+same live `runner.lock` descriptor and file identity, may prepare, journal,
+run or abort a nonempty fixture operation. A foreign lock holder, a copied
+context, a released or replaced lease, or an inherited/closed descriptor is
+rejected before any effect.
+
+A prepared nonempty session is one-shot. Before qualification, admission or
+launch it reloads and revalidates the operation and every instance record,
+requires an unused in-memory session and freshly verified `READY` evidence,
+and rejects changed, cleaned, uncertain or otherwise stale records with a
+fixed safe lifecycle error and no writes. A launched workload is bound only to
+a validated non-secret Linux process identity (`pid`, canonical boot ID and
+nonzero process-start ticks). Malformed launch results, exceptions and
+interrupts retain owned resources as uncertain; the return value of
+quiescence is never substituted for the saved identity. Recovery probes the
+original recorded identity, refuses owned destruction unless it is proven
+`EXITED`, and never replays a launch. Durable error codes come from the fixed
+lifecycle set; caller-supplied or unknown historical codes are malformed
+evidence. JSON writes are shared with the original `engine.atomic_json`
+contract; that import remains available. Public fixture execution remains
+unavailable.
 
 ## Read-only diagnostic collection
 
