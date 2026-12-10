@@ -129,7 +129,8 @@ def admit(orch: Any, pr: dict) -> bool:
         reason = entry.get("stopped_reason")
         if (last.get("from") != stage or last.get("to") != "STOPPED"
                 or last.get("reason") != reason or not isinstance(reason, str)
-                or reason.split(": ", 1)[-1].split(":", 1)[0] != code):
+                or reason.split(": ", 1)[0] != code
+                and reason.split(": ", 1)[-1].split(":", 1)[0] != code):
             raise ValueError("PROTOCOL_RETRY_STOP_UNPROVEN")
     elif entry.get("stopped_reason") is not None:
         raise ValueError("PROTOCOL_RETRY_STOP_UNPROVEN")
@@ -238,7 +239,7 @@ def _diagnostics(data: object, stage: str) -> str:
         required = {"status", "summary", "resolution_prompt"}
         lines = ["Check status, nonempty summary and status-specific resolution_prompt."]
     else:
-        required = {"status", "plan_markdown"}
+        required = {"status", "blocker", "plan_markdown"}
         lines = ["Check READY plan length and required headings, or the nonempty BLOCKED reason."]
     missing_top = sorted(required - set(data))
     if missing_top:
@@ -255,7 +256,8 @@ def append_feedback(orch: Any, pid: str, kind: str, prompt: str, sources: list[d
     previous = publication.read_audit(orch, pid, aid)
     if (not is_failure(previous) or previous["stage"] != record["stage"]
             or int(aid.rsplit("-", 1)[1]) >= int(record["id"].rsplit("-", 1)[1])
-            or previous.get("baseline") != record.get("baseline")):
+            or previous.get("baseline") != record.get("baseline")
+            or previous.get("step_result") not in entry.get("step_results", [])):
         raise ValueError("PROTOCOL_RETRY_SOURCE_INVALID")
     response = _response(orch, pid, previous, kind)
     diagnostic = "Return exactly one JSON object matching the supplied schema."
