@@ -537,10 +537,41 @@ If the handler returns OPERATOR_REQUIRED, inspect the printed path `artifacts/<w
 grind resume --pr PR_ID --ci
 ```
 
-Do not use `--force`, remove `state.json`, reset attempt counts, or manually mark the previous review PASS. Valid operational configuration changes may take effect on future attempts. The original audit, attempt admissions, plan and worktree must be intact; the old review process must have exited. Codegrinder checks that the same open PR, base, local HEAD and remote branch agree. It then re-enters `WAIT_CI`; the old review remains STOP. Missing/pending checks wait without agent admissions. With a pinned review PASS, all required passing checks lead directly to WAIT_MERGE, without spending another review attempt. A legacy pre-review checkpoint or resumed REVIEW_STOP still requires fresh review. SHA-bound actionable failed-job evidence leads to REPLAN within the remaining budgets. For `CI_OPERATOR_REQUIRED` (e.g. cancelled, skipped, unknown or infrastructure-only failure), resolve the external issue or rerun the required GitHub job, then use the same command. `CI_STATUS_UNAVAILABLE` stops after bounded read retries; restore connectivity and use `--ci`. A failed identity or evidence check requires manual reconciliation rather than an override.
+Do not use `--force`, remove `state.json`, reset attempt counts, or manually mark the previous review PASS. Valid operational configuration changes may take effect on future attempts. The original audit, attempt admissions, plan and worktree must be intact; the old review process must have exited. Codegrinder checks that the same open PR, base, local HEAD and remote branch agree. It then re-enters `WAIT_CI`; the old review remains STOP. Missing/pending checks wait without agent admissions. With a pinned review PASS, all required passing checks lead directly to WAIT_MERGE, without spending another review attempt. A legacy pre-review checkpoint or resumed REVIEW_STOP still requires fresh review. SHA-bound actionable failed-job evidence leads to REPLAN within the remaining budgets. For `CI_OPERATOR_REQUIRED` (e.g. exhausted automatic cancellation retries, skipped, unknown or infrastructure-only failure), resolve the external issue or rerun the required GitHub workflow, then use the same command. `CI_STATUS_UNAVAILABLE` stops after bounded read retries; restore connectivity and use `--ci`. A failed identity or evidence check requires manual reconciliation rather than an override.
 
 If interrupted after recovery admission, continue with ordinary `grind run` using the original inputs. The original failed/stopped journal and raw reviewer response remain unchanged. Any subsequent reviewer receives its own attempt-specific raw output directory.
 
+
+### Recover from an unexpected hosted CI cancellation
+
+With a pinned review PASS, Codegrinder automatically requests at most two full
+reruns per published HEAD, only for completed cancelled GitHub Actions runs
+verified to belong exclusively to the same PR, repository, branch and SHA.
+An aggregation gate that fails because a child was cancelled is eligible when
+the workflow itself is cancelled and no actionable source failure is found.
+A new or active replacement run is observed instead. Required skipped checks
+alone do not establish cancellation; an ordinary failed test still goes to
+REPLAN. A rejected review never triggers this retry path.
+
+If a request cannot be confirmed, the private attempt journal and
+`state.json` retain its run ID, run attempt and INTENT/REQUESTED/UNKNOWN state.
+Codegrinder will not repeat that uncertain request. It waits for refreshed
+checks, with at most twelve stale terminal-check polls per HEAD. Normal
+pending checks use the ordinary CI wait. If the budget is exhausted or the
+run cannot be positively identified, Codegrinder stops with
+`CI_OPERATOR_REQUIRED`. Inspect the PR's checks and rerun the affected
+workflow explicitly if appropriate. For example, replace RUN_ID and
+OWNER/REPO with the observed GitHub Actions run and repository:
+
+```bash
+gh run rerun RUN_ID --repo OWNER/REPO
+grind resume --pr PR_ID --ci
+```
+
+Retain any original `--conf` and other workflow overrides. Explicit resume
+does not reset the automatic retry budget; it re-enters the CI gate to
+observe live evidence. A new published HEAD has a separate retry budget.
+Neither automatic nor manual reruns consume agent attempts or waive CI.
 
 ### Concurrent review and hosted CI
 
