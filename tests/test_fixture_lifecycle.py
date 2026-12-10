@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from pathlib import Path
 import re
 import shutil
@@ -466,6 +467,161 @@ def test_f03_exports_must_match_declared_names(env):
         with pytest.raises(FixturePreparationError, match="FIXTURE_EXPORT_MISMATCH"):
             prepare(manager_for(env), env, specs={"container": owned_spec()})
         assert env.compose.calls("destroy")
+
+
+@pytest.mark.parametrize(("keys", "value"), [
+    ([], "valid"),
+    (["UNDECLARED"], "valid"),
+    (["SERVICE_URL", "SERVICE_URL"], "valid"),
+    ([7], "valid"),
+    (["SERVICE_URL"], 7),
+    (["SERVICE_URL"], ""),
+])
+def test_export_mapping_rejects_missing_extra_duplicate_and_bad_values(env, keys, value):
+    class Exports(Mapping):
+        def __iter__(self):
+            return iter(keys)
+
+        def __len__(self):
+            return len(keys)
+
+        def __getitem__(self, key):
+            return value
+
+    env.compose.connection_factory = lambda _handle, _context: FixtureConnection(Exports())
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError, match="FIXTURE_EXPORT_MISMATCH"):
+            prepare(manager_for(env), env, specs={"container": owned_spec()})
+        assert len(env.compose.calls("destroy")) == 1
+
+
+@pytest.mark.parametrize("failure", ["iterate", "lookup"])
+@pytest.mark.parametrize("inspection", [FixtureStatus.READY, FixtureStatus.UNKNOWN])
+def test_export_mapping_failure_has_fixed_evidence_and_owned_cleanup(env, failure, inspection):
+    class BrokenExports(Mapping):
+        def __iter__(self):
+            if failure == "iterate":
+                raise RuntimeError(SECRET)
+            return iter(("SERVICE_URL",))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            raise RuntimeError(SECRET)
+
+    env.compose.connection_factory = lambda _handle, _context: FixtureConnection(BrokenExports())
+    manager = manager_for(env)
+    if inspection is FixtureStatus.UNKNOWN:
+        env.compose.inspect = lambda spec, context: (
+            env.compose._log("inspect", spec.fixture_id, context.instance_id, spec.settings),
+            FixtureStatus.UNKNOWN,
+        )[1]
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError) as caught:
+            prepare(manager, env, specs={"container": owned_spec()})
+        assert caught.value.code == "FIXTURE_EXPORT_MISMATCH"
+        assert caught.value.evidence["code"] == "FIXTURE_EXPORT_MISMATCH"
+        assert SECRET not in str(caught.value)
+        assert SECRET not in repr(caught.value.evidence)
+        assert env.compose.calls("inspect")
+        assert len(env.compose.calls("destroy")) == (1 if inspection is FixtureStatus.READY else 0)
+        if inspection is FixtureStatus.READY:
+            effect_calls = [entry for entry in env.ledger if entry[1] in ("inspect", "destroy")]
+            destroy_index = next(index for index, entry in enumerate(effect_calls) if entry[1] == "destroy")
+            assert any(entry[1] == "inspect" and entry[3] == effect_calls[destroy_index][3]
+                       for entry in effect_calls[:destroy_index])
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["error"]["code"] == "FIXTURE_EXPORT_MISMATCH"
+        assert SECRET not in repr(operation)
+        assert SECRET not in repr(read_instances(env, "D04-F-001-CODE"))
+        assert SECRET not in repr(manager.store.redacted_operation("D04-F-001-CODE"))
+        if inspection is FixtureStatus.UNKNOWN:
+            assert operation["phase"] != FixturePhase.CLEANED.value
+            assert (manager.store.private / operation["instance_ids"][0]).exists()
+        before = len(env.compose.calls("destroy"))
+        recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert len(env.compose.calls("destroy")) == before
+
+
+def test_export_mapping_interrupt_propagates_with_owned_cleanup(env):
+    class InterruptedExports(Mapping):
+        def __iter__(self):
+            raise KeyboardInterrupt(SECRET)
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            raise AssertionError("unreachable")
+
+    env.compose.connection_factory = lambda _handle, _context: FixtureConnection(InterruptedExports())
+    with engine.single_runner(env.state):
+        with pytest.raises(KeyboardInterrupt):
+            prepare(manager_for(env), env, specs={"container": owned_spec()})
+        assert env.compose.calls("inspect")
+        assert len(env.compose.calls("destroy")) == 1
+        assert read_operation(env, "D04-F-001-CODE")["error"]["code"] == "FIXTURE_INTERRUPTED"
+        assert SECRET not in repr(read_instances(env, "D04-F-001-CODE"))
+
+
+def test_export_mapping_scratch_replacement_quarantines_before_ready(env):
+    manager = manager_for(env)
+    replaced = []
+
+    class ReplacingExports(Mapping):
+        def __iter__(self):
+            return iter(("SERVICE_URL",))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            path = manager.store.private / read_operation(env, "D04-F-001-CODE")["instance_ids"][0]
+            shutil.rmtree(path)
+            path.mkdir(mode=0o700)
+            (path / "foreign").write_bytes(b"keep")
+            replaced.append(path)
+            return "valid"
+
+    env.compose.connection_factory = lambda _handle, _context: FixtureConnection(ReplacingExports())
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError) as caught:
+            prepare(manager, env, specs={"container": owned_spec()})
+        assert caught.value.code == "FIXTURE_RECORD_INVALID"
+        assert caught.value.cleanup_phase == FixturePhase.UNCERTAIN.value
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.UNCERTAIN.value
+        assert read_instances(env, "D04-F-001-CODE")[0]["phase"] != FixturePhase.READY.value
+        assert env.compose.calls("inspect") == []
+        assert env.compose.calls("destroy") == []
+        assert (replaced[0] / "foreign").read_bytes() == b"keep"
+
+
+def test_export_snapshot_is_detached_before_qualification(env):
+    live = {"SERVICE_URL": SECRET}
+    env.compose.connection_factory = lambda _handle, _context: FixtureConnection(live)
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        live["SERVICE_URL"] = "changed"
+        del live["SERVICE_URL"]
+        live["EXTRA"] = "added"
+        assert dict(session.connections[0].environment) == {"SERVICE_URL": SECRET}
+        with pytest.raises(TypeError):
+            session.connections[0].environment["SERVICE_URL"] = "changed"
+        seen = []
+        outcome = session.run_workload(
+            qualify=lambda connections: seen.append(dict(connections[0].environment)),
+            admit=lambda: seen.append("admit"),
+            launch=lambda: (seen.append("launch"), valid_identity())[1],
+            quiesce=lambda _identity, _timeout: None,
+            observe=lambda _identity: "EXITED",
+        )
+        assert outcome.process == valid_identity()
+        assert seen == [{"SERVICE_URL": SECRET}, "admit", "launch"]
+        assert SECRET not in repr(read_operation(env, "D04-F-001-CODE"))
+        assert SECRET not in repr(read_instances(env, "D04-F-001-CODE"))
+        assert SECRET not in repr(session.redacted())
+        assert len(env.compose.calls("destroy")) == 1
 
 
 def test_f03_readiness_is_bounded_by_the_monotonic_clock(env):
@@ -1003,6 +1159,66 @@ def test_b1_fixture_writer_exact_limit_and_rejection_preserve_bytes(env, kind):
         with pytest.raises(FixtureRecordError, match="FIXTURE_RECORD_INVALID"):
             write(record)
         assert not path(other).exists()
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+def test_record_growth_after_fstat_is_bounded_before_parse(env, monkeypatch, kind):
+    store = FixtureStore(env.state)
+    limit = fixture_lifecycle._MAX_RECORD_BYTES
+    if kind == "operation":
+        identifier = "D04-F-001-CODE"
+        record = {"schema": SCHEMA, "operation_id": identifier, "padding": ""}
+        write, read, path = store.write_operation, store.read_operation, store.operation_path(identifier)
+    else:
+        identifier = "a" * 32
+        record = {"schema": SCHEMA, "instance_id": identifier, "padding": ""}
+        write, read, path = store.write_instance, store.read_instance, store.instance_path(identifier)
+    record["padding"] = "x" * (limit - len(_json_bytes(record)) - 1)
+    with engine.single_runner(env.state):
+        write(record)
+        saved = path.read_bytes()
+        assert len(saved) == limit - 1
+        assert read(identifier) == record
+        original_read = os.read
+        original_loads = json.loads
+        requests = []
+        opened = []
+        parsed = []
+        total = 0
+
+        def growing_read(descriptor, size):
+            nonlocal total
+            if not opened:
+                opened.append(descriptor)
+                with path.open("ab") as stream:
+                    stream.write(b"  ")
+            requests.append((total, size))
+            block = original_read(descriptor, min(size, 17000))
+            total += len(block)
+            return block
+
+        monkeypatch.setattr(fixture_lifecycle.os, "read", growing_read)
+        monkeypatch.setattr(fixture_lifecycle.json, "loads", lambda value: (
+            parsed.append(value), original_loads(value)
+        )[1])
+        with pytest.raises(FixtureRecordError, match="FIXTURE_RECORD_INVALID"):
+            read(identifier)
+        monkeypatch.undo()
+        assert parsed == []
+        assert path.read_bytes() == saved + b"  "
+        assert json.loads(path.read_bytes()) == record
+        assert total == limit + 1
+        assert all(0 < size <= min(65536, limit + 1 - before) for before, size in requests)
+        with pytest.raises(OSError):
+            os.fstat(opened[0])
+        with pytest.raises(FixtureRecordError, match="FIXTURE_RECORD_INVALID"):
+            read(identifier)
+        before_effects = list(env.ledger)
+        results = recovery_for(env).reconcile()
+        assert results and all(result.code == "FIXTURE_RECORD_INVALID" for result in results)
+        assert all(result.phase == FixturePhase.UNCERTAIN.value for result in results)
+        assert env.ledger == before_effects
+        assert path.read_bytes() == saved + b"  "
 
 
 def test_b1_invalid_direct_write_does_not_create_fixture_tree(env):

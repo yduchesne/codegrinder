@@ -529,7 +529,10 @@ per-instance scratch directory is created or normal provisioning begins. An
 entire selection is checked against the one MiB per-record journal limit before
 the first intent write, including conservative later error and cleanup fields.
 Fixture writes bound the exact serialized UTF-8 bytes that are persisted, so a
-written record remains within the reader's limit. Returned provider handles
+written record remains within the reader's limit. Reads also enforce the one
+MiB bound on bytes actually received after the initial file-size check, so a
+record that grows during a read is rejected before decoding or parsing.
+Returned provider handles
 must match the pinned instance and contain a tuple of nonempty string resource
 IDs before conversion; an invalid or oversized handle leaves the original
 intent readable for ownership-proven inspection and cleanup. A launched process
@@ -544,6 +547,10 @@ Preparation checks ownership of every selected scratch directory before and
 after each provider validation, provisioning and readiness callback, including
 when a callback fails or interrupts. A changed or absent path quarantines the
 operation before any later callback, `READY` publication or preparation cleanup.
+Provider exports are checked against the pinned declaration and copied into a
+detached, immutable transient connection before `READY` is recorded. Later
+provider mutation cannot change the session's qualification inputs; export
+values remain outside durable and redacted evidence.
 Recovery validates that marker with nofollow reads before any provider or
 deletion effect; an absent path still requires the existing ownership-specific
 provider checks. A markerless, replaced or otherwise unproven path quarantines

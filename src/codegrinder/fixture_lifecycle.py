@@ -30,6 +30,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import TypeGuard
 
 from .atomic_store import _atomic_bytes, _json_bytes
@@ -794,10 +795,14 @@ class FixtureStore:
             if opened.st_size > _MAX_RECORD_BYTES:
                 raise _record_error("lifecycle record exceeds its size bound")
             blocks = []
+            bytes_read = 0
             while True:
-                block = os.read(descriptor, 65536)
+                block = os.read(descriptor, min(65536, _MAX_RECORD_BYTES + 1 - bytes_read))
                 if not block:
                     break
+                bytes_read += len(block)
+                if bytes_read > _MAX_RECORD_BYTES:
+                    raise _record_error("lifecycle record exceeds its size bound")
                 blocks.append(block)
         finally:
             os.close(descriptor)
@@ -2101,14 +2106,29 @@ class FixtureManager:
             and all(type(item) is str and bool(item) for item in handle.resource_ids)
         )
 
-    def _check_exports(self, connection: object, spec: FixtureSpec) -> None:
-        if not isinstance(connection, FixtureConnection):
-            raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
-        environment = connection.environment
-        if not isinstance(environment, Mapping) or set(environment) != set(spec.exports):
-            raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
-        if any(not isinstance(value, str) or not value for value in environment.values()):
-            raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
+    def _check_exports(self, connection: object, spec: FixtureSpec) -> FixtureConnection:
+        try:
+            if not isinstance(connection, FixtureConnection):
+                raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
+            environment = connection.environment
+            if not isinstance(environment, Mapping):
+                raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
+            copied: dict[str, str] = {}
+            for key in environment:
+                if (type(key) is not str or key not in spec.exports
+                    or key in copied or len(copied) >= len(spec.exports)):
+                    raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
+                value = environment[key]
+                if not isinstance(value, str) or not value:
+                    raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
+                copied[key] = value
+            if copied.keys() != spec.exports.keys():
+                raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
+            return FixtureConnection(MappingProxyType(copied))
+        except KeyboardInterrupt:
+            raise
+        except BaseException:
+            raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH") from None
 
     def _selected_scratch_owned(self, records: Sequence[dict]) -> bool:
         states = tuple(_scratch_state(self.store, record) for record in records)
@@ -2193,13 +2213,13 @@ class FixtureManager:
                 provider.await_ready, handle, context, code="FIXTURE_READINESS_FAILED"
             )
             self._check_deadline(deadline)
-            if not isinstance(connection, FixtureConnection):
-                raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
-            self._check_exports(connection, spec)
+            connection = self._check_exports(connection, spec)
         except FixtureLifecycleError as exc:
             raise FixtureLifecycleError(
                 exc.code, fixture_id=fixture_id, provider=provider_name, phase=record["phase"]
             ) from None
+        if not self._selected_scratch_owned(records):
+            raise FixtureLifecycleError("FIXTURE_RECORD_INVALID")
         record["phase"] = FixturePhase.READY.value
         self.store.write_instance(record)
         return connection
