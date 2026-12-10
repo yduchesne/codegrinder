@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import os
+import fcntl
+import select
 from collections.abc import Mapping
 from pathlib import Path
 import re
@@ -2024,6 +2026,7 @@ def _foreign_lock_holder(lock_path: Path) -> subprocess.Popen:
         text=True,
     )
     assert process.stdout is not None
+    assert select.select([process.stdout], [], [], 10)[0], "foreign holder did not acquire lock"
     assert process.stdout.readline().strip() == "ready"
     return process
 
@@ -2109,6 +2112,300 @@ def test_t1_closed_authority_descriptor_is_rejected(tmp_path):
             runner_lock.require(state)
     finally:
         runner_lock.release(authority)
+
+
+def test_t1_recorded_descriptor_must_hold_lease(env):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        authority = runner_lock._authorities[runner_lock.canonical_state_dir(env.state)]
+        fcntl.flock(authority.descriptor, fcntl.LOCK_UN)
+        before = _state_bytes(env.state)
+        calls = list(env.ledger)
+        callbacks = []
+        process = _foreign_lock_holder(env.state / "runner.lock")
+        try:
+            with pytest.raises(runner_lock.RunnerLockError):
+                runner_lock.require(env.state)
+            with pytest.raises(FixtureLifecycleError, match="FIXTURE_LOCK_REQUIRED"):
+                prepare(manager_for(env), env, operation_id="D04-F-002-CODE",
+                        specs={"alpha": external_spec()})
+            with pytest.raises(FixtureLifecycleError, match="FIXTURE_LOCK_REQUIRED"):
+                session.run_workload(
+                    qualify=lambda _: callbacks.append("qualify"),
+                    admit=lambda: callbacks.append("admit"),
+                    launch=lambda: callbacks.append("launch"),
+                    quiesce=lambda *_: callbacks.append("quiesce"),
+                )
+            assert _state_bytes(env.state) == before
+            assert env.ledger == calls
+            assert callbacks == []
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+        with pytest.raises(runner_lock.RunnerLockError):
+            runner_lock.require(env.state)
+
+
+def test_t1_probe_inode_and_close_faults_are_fixed(env, monkeypatch):
+    with engine.single_runner(env.state):
+        original_close = os.close
+        closed = []
+
+        def tracked(descriptor):
+            closed.append(descriptor)
+            return original_close(descriptor)
+
+        monkeypatch.setattr(runner_lock.os, "close", tracked)
+        runner_lock.require(env.state)
+        assert len(closed) == 1
+        monkeypatch.undo()
+        decoy = env.state / "decoy"
+        decoy.write_bytes(b"")
+        original_open, original_close = os.open, os.close
+        closed = []
+
+        def swapped(path, flags, *args, **kwargs):
+            if str(path) == str(env.state / "runner.lock") and not flags & os.O_CREAT:
+                return original_open(decoy, flags, *args, **kwargs)
+            return original_open(path, flags, *args, **kwargs)
+
+        def tracked(descriptor):
+            closed.append(descriptor)
+            return original_close(descriptor)
+
+        monkeypatch.setattr(runner_lock.os, "open", swapped)
+        monkeypatch.setattr(runner_lock.os, "close", tracked)
+        with pytest.raises(runner_lock.RunnerLockError):
+            runner_lock.require(env.state)
+        assert len(closed) == 1
+        monkeypatch.undo()
+        original_flock = fcntl.flock
+
+        def broken_lock(descriptor, flags):
+            if descriptor != runner_lock._authorities[
+                runner_lock.canonical_state_dir(env.state)
+            ].descriptor:
+                raise OSError("synthetic probe failure")
+            return original_flock(descriptor, flags)
+
+        monkeypatch.setattr(runner_lock.fcntl, "flock", broken_lock)
+        with pytest.raises(runner_lock.RunnerLockError) as caught:
+            runner_lock.require(env.state)
+        assert "synthetic" not in str(caught.value)
+        monkeypatch.undo()
+
+        def fail_close(descriptor):
+            if os.readlink(f"/proc/self/fd/{descriptor}") == str(env.state / "runner.lock"):
+                original_close(descriptor)
+                raise OSError("synthetic probe close failure")
+            return original_close(descriptor)
+
+        monkeypatch.setattr(runner_lock.os, "close", fail_close)
+        with pytest.raises(runner_lock.RunnerLockError) as caught:
+            runner_lock.require(env.state)
+        assert "synthetic" not in str(caught.value)
+        monkeypatch.undo()
+
+
+def test_export_subclass_snapshots_base_content(env):
+    class MutableString(str):
+        def __str__(self):
+            return self.changed
+
+        def __bool__(self):
+            return False
+
+    value = MutableString(SECRET)
+    value.changed = "initial override"
+    env.compose.connection_factory = lambda *_: FixtureConnection({"SERVICE_URL": value})
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        exported = session.connections[0].environment["SERVICE_URL"]
+        assert type(exported) is str and exported == SECRET
+        value.changed = "later override"
+        assert session.connections[0].environment["SERVICE_URL"] == SECRET
+        with pytest.raises(TypeError):
+            session.connections[0].environment["SERVICE_URL"] = "replacement"
+        seen = []
+        session.run_workload(
+            qualify=lambda connections: seen.append(connections[0].environment["SERVICE_URL"]),
+            admit=lambda: None,
+            launch=valid_identity,
+            quiesce=lambda *_: None,
+            observe=lambda *_: "EXITED",
+        )
+        assert len(seen) == 1 and type(seen[0]) is str and seen[0] == SECRET
+        assert SECRET not in repr(read_operation(env, "D04-F-001-CODE"))
+        assert SECRET not in repr(read_instances(env, "D04-F-001-CODE"))
+        assert SECRET not in repr(session.redacted())
+
+
+def test_export_subclass_empty_base_is_rejected(env):
+    class MisleadingString(str):
+        def __str__(self):
+            return "nonempty override"
+
+        def __bool__(self):
+            return True
+
+    env.compose.connection_factory = lambda *_: FixtureConnection({
+        "SERVICE_URL": MisleadingString("")
+    })
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError, match="FIXTURE_EXPORT_MISMATCH"):
+            prepare(manager_for(env), env, specs={"container": owned_spec()})
+
+
+def _fault_record_io(monkeypatch, path, fault):
+    """Fault only the selected journal file, leaving lock and other I/O intact."""
+    original_lstat = Path.lstat
+    original_fstat, original_read, original_close = os.fstat, os.read, os.close
+    calls = {"close": 0, "read": 0}
+
+    def target(descriptor):
+        try:
+            return os.readlink(f"/proc/self/fd/{descriptor}") == str(path)
+        except OSError:
+            return False
+
+    def lstat(self, *args, **kwargs):
+        if self == path and fault == "lstat":
+            raise OSError("synthetic record metadata failure")
+        return original_lstat(self, *args, **kwargs)
+
+    def fstat(descriptor):
+        if target(descriptor) and fault == "fstat":
+            raise OSError("synthetic record descriptor failure")
+        return original_fstat(descriptor)
+
+    def read(descriptor, count):
+        if target(descriptor) and fault == "read":
+            calls["read"] += 1
+            if calls["read"] == 2:
+                raise OSError("synthetic record read failure")
+            return original_read(descriptor, min(count, 5))
+        return original_read(descriptor, count)
+
+    def close(descriptor):
+        if target(descriptor):
+            calls["close"] += 1
+            original_close(descriptor)
+            if fault == "close":
+                raise OSError("synthetic record close failure")
+            return None
+        return original_close(descriptor)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(fixture_lifecycle.os, "fstat", fstat)
+    monkeypatch.setattr(fixture_lifecycle.os, "read", read)
+    monkeypatch.setattr(fixture_lifecycle.os, "close", close)
+    return calls
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+@pytest.mark.parametrize("fault", ["lstat", "fstat", "read", "close"])
+def test_record_io_fault_is_fixed_for_direct_reader(env, monkeypatch, kind, fault):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env)
+        store = FixtureStore(env.state)
+        operation = store.read_operation("D04-F-001-CODE")
+        identifier = operation["operation_id"] if kind == "operation" else operation["instance_ids"][0]
+        path = store.operation_path(identifier) if kind == "operation" else store.instance_path(identifier)
+        read = store.read_operation if kind == "operation" else store.read_instance
+        before = path.read_bytes()
+        original_loads = fixture_lifecycle.json.loads
+        parsed = []
+        monkeypatch.setattr(fixture_lifecycle.json, "loads", lambda *args, **kwargs: (
+            parsed.append(True), original_loads(*args, **kwargs)
+        )[1])
+        calls = _fault_record_io(monkeypatch, path, fault)
+        with pytest.raises(FixtureRecordError) as caught:
+            read(identifier)
+        assert caught.value.code == "FIXTURE_RECORD_INVALID"
+        assert "synthetic" not in str(caught.value)
+        assert parsed == []
+        assert calls["close"] == (0 if fault == "lstat" else 1)
+        assert calls["read"] == (2 if fault == "read" else 0)
+        monkeypatch.undo()
+        assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("mode", ["explicit", "scan"])
+@pytest.mark.parametrize("fault", ["lstat", "fstat", "read", "close"])
+def test_record_io_fault_quarantines_recovery(env, monkeypatch, mode, fault):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        prepare(manager_for(env), env, operation_id="D04-F-002-CODE",
+                specs={"beta": external_spec("beta", "BETA_URL")}).abort()
+        store = FixtureStore(env.state)
+        target_path = store.instance_path(store.read_operation("D04-F-001-CODE")["instance_ids"][0])
+        before = _state_bytes(env.state)
+        ledger = list(env.ledger)
+        calls = _fault_record_io(monkeypatch, target_path, fault)
+        results = recovery_for(env).reconcile(**(
+            {"operation_id": "D04-F-001-CODE"} if mode == "explicit" else {}
+        ))
+        assert any(result.code == "FIXTURE_RECORD_INVALID"
+                   and result.phase == FixturePhase.UNCERTAIN.value for result in results)
+        assert calls["close"] == (0 if fault == "lstat" else 1)
+        assert env.ledger == ledger
+        assert _state_bytes(env.state) == before
+        unrelated = recovery_for(env).reconcile(operation_id="D04-F-002-CODE")[0]
+        assert unrelated.cleaned
+        assert env.ledger == ledger
+        assert _state_bytes(env.state) == before
+        monkeypatch.undo()
+
+
+def test_record_validation_error_wins_over_close_failure(env, monkeypatch):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env)
+        store = FixtureStore(env.state)
+        path = store.operation_path("D04-F-001-CODE")
+        path.write_bytes(b"x" * (fixture_lifecycle._MAX_RECORD_BYTES + 1))
+        original_close = os.close
+        original_loads = fixture_lifecycle.json.loads
+        parsed = []
+        closes = []
+
+        def fail_close(descriptor):
+            if os.readlink(f"/proc/self/fd/{descriptor}") == str(path):
+                closes.append(descriptor)
+                original_close(descriptor)
+                raise OSError("synthetic close failure")
+            return original_close(descriptor)
+
+        monkeypatch.setattr(fixture_lifecycle.os, "close", fail_close)
+        monkeypatch.setattr(fixture_lifecycle.json, "loads", lambda *args, **kwargs: (
+            parsed.append(True), original_loads(*args, **kwargs)
+        )[1])
+        with pytest.raises(FixtureRecordError) as caught:
+            store.read_operation("D04-F-001-CODE")
+        assert caught.value.code == "FIXTURE_RECORD_INVALID"
+        assert caught.value.detail == "lifecycle record exceeds its size bound"
+        assert len(closes) == 1 and parsed == []
+
+
+def test_record_parent_metadata_fault_is_fixed(env, monkeypatch):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env)
+        store = FixtureStore(env.state)
+        path = store.operation_path("D04-F-001-CODE")
+        before = path.read_bytes()
+        original_lstat = Path.lstat
+
+        def fail_parent(self, *args, **kwargs):
+            if self == path.parent:
+                raise OSError("synthetic parent metadata failure")
+            return original_lstat(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "lstat", fail_parent)
+        with pytest.raises(FixtureRecordError) as caught:
+            store.read_operation("D04-F-001-CODE")
+        assert caught.value.code == "FIXTURE_RECORD_INVALID"
+        assert "synthetic" not in str(caught.value)
+        monkeypatch.undo()
+        assert path.read_bytes() == before
 
 
 # ---------------------------------------------------------------------------

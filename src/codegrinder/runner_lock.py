@@ -92,11 +92,35 @@ def require(folder: Path) -> None:
     except OSError:
         raise RunnerLockError("workflow runner lock is unavailable") from None
     try:
+        probe_metadata = os.fstat(probe)
+        if (not stat.S_ISREG(probe_metadata.st_mode)
+            or (probe_metadata.st_dev, probe_metadata.st_ino) != observed):
+            raise RunnerLockError("workflow runner lock probe does not match the live lock path")
         try:
             fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return
-        fcntl.flock(probe, fcntl.LOCK_UN)
-        raise RunnerLockError("workflow runner lock is not held")
-    finally:
+            # A conflict proves only that *some* descriptor holds the lease.
+            # The recorded descriptor must independently retain it.
+            try:
+                fcntl.flock(authority.descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RunnerLockError("workflow runner lock is held by another descriptor") from None
+        else:
+            fcntl.flock(probe, fcntl.LOCK_UN)
+            raise RunnerLockError("workflow runner lock is not held")
+    except OSError:
+        try:
+            os.close(probe)
+        except OSError:
+            pass
+        raise RunnerLockError("workflow runner lock could not be verified") from None
+    except BaseException:
+        try:
+            os.close(probe)
+        except OSError:
+            pass
+        raise
+    try:
         os.close(probe)
+    except OSError:
+        raise RunnerLockError("workflow runner lock probe could not be closed") from None

@@ -589,9 +589,17 @@ manager requires the existing single-runner lock; it does not nest or replace
 it. Lock authority is caller-owned and thread-bound: only the exact process
 and thread inside the live `single_runner` lease, using the same live
 `runner.lock` descriptor and file identity, may prepare, journal, run or abort
-a nonempty fixture operation. A foreign lock holder, a copied context, a
+a nonempty fixture operation. The authority check verifies the recorded
+descriptor itself still holds the exclusive lease; a conflicting probe alone
+does not establish ownership. A foreign lock holder, a copied context, a
 released or replaced lease, or an inherited/closed descriptor is rejected
 before any effect.
+Provider exports are copied during preparation into exact built-in, nonempty
+strings, detached from provider mappings and string subclasses. Later provider
+mutation cannot change qualification inputs. Export values are absent from
+durable records and redacted views. Journal readers contain metadata, read and
+close failures as fixed `FIXTURE_RECORD_INVALID` evidence, attempt closure of
+every opened record descriptor, and never parse partial bytes.
 Nonempty preparation reconciles the entire workflow fixture journal before
 allocating or provisioning a new operation. It proceeds only when every
 reconciliation result is proven cleaned; retained operations and journal

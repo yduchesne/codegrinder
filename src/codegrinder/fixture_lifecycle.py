@@ -773,13 +773,19 @@ class FixtureStore:
     # -- reads ---------------------------------------------------------------
 
     def _read_document(self, path: Path) -> dict | None:
-        if not path.parent.exists():
+        try:
+            path.parent.lstat()
+        except FileNotFoundError:
             return None
+        except OSError:
+            raise _record_error("lifecycle record directory is unreadable") from None
         self._verify_directory(path.parent, create=False)
         try:
             metadata = path.lstat()
         except FileNotFoundError:
             return None
+        except OSError:
+            raise _record_error("lifecycle record is unreadable") from None
         if stat.S_ISLNK(metadata.st_mode):
             raise _record_error("lifecycle record is a symlink")
         try:
@@ -804,8 +810,22 @@ class FixtureStore:
                 if bytes_read > _MAX_RECORD_BYTES:
                     raise _record_error("lifecycle record exceeds its size bound")
                 blocks.append(block)
-        finally:
+        except OSError:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            raise _record_error("lifecycle record is unreadable") from None
+        except BaseException:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            raise
+        try:
             os.close(descriptor)
+        except OSError:
+            raise _record_error("lifecycle record is unreadable") from None
         try:
             value = json.loads(b"".join(blocks).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -2119,9 +2139,12 @@ class FixtureManager:
                     or key in copied or len(copied) >= len(spec.exports)):
                     raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
                 value = environment[key]
-                if not isinstance(value, str) or not value:
+                if not isinstance(value, str):
                     raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
-                copied[key] = value
+                copied_value = str.__str__(value)
+                if type(copied_value) is not str or not copied_value:
+                    raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
+                copied[key] = copied_value
             if copied.keys() != spec.exports.keys():
                 raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
             return FixtureConnection(MappingProxyType(copied))
