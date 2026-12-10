@@ -34,11 +34,14 @@ by silently weakening the design.
   review, hosted CI and confirmed GitHub merge remain mandatory. A merge
   does not upgrade the installed orchestrator.
 - Real container tests of the candidate are mandatory despite native
-  execution of the outer development workflow. The first live project pilot
-  is Quervant, after the native roadmap is complete and the merged candidate
-  has been installed separately. Do not require live model credentials or
+  execution of the outer development workflow. Implementation, qualification
+  and release preparation are self-contained in Codegrinder; no external
+  product repository is a deliverable, acceptance dependency or release
+  prerequisite. Real authenticated harness compatibility requires separate
+  controlled qualification. Do not require live model credentials or
   another repository's mutation in public CI. Do not claim production
-  readiness from simulated or fixture-only results.
+  readiness or live harness compatibility from simulated or fixture-only
+  results.
 
 ## 2. Threat model and trust boundary
 
@@ -261,7 +264,7 @@ default = "deny"
 
 [sandbox.providers.podman]
 executable = "/usr/bin/podman"
-image = "quervant-dev:v1"
+image = "example-project-dev:v1"
 runtime = "crun"
 pull_policy = "missing"
 user_namespace = "auto"
@@ -418,12 +421,15 @@ not implement a second fixture lifecycle subsystem. Provision from trusted
 definitions/images with owned identities, readiness, ephemeral credentials
 and bounded cleanup. Candidate code must not
 request arbitrary host Podman operations. Pods or private networks are
-implementation choices subject to the same policy. For Quervant, use
-its existing all-or-none QUERVANT_RUSTFS_* supplied-fixture contract for
-an owned RustFS service; do not mount the host Podman socket to run a
-test runner. Accommodate real etcd subprocesses and isolated loopback
-integration traffic. Preserve pinned provider behavior, native Rust tests,
-coverage and fixture failure semantics. Never use production services.
+implementation choices subject to the same policy. Support workload access
+to owned test services through declared endpoints and disposable
+credentials, as well as isolated subprocess and loopback integration
+traffic. Do not mount the host Podman socket to accommodate test runners.
+Exercise representative real services through Codegrinder-owned test
+fixtures, without dependencies on any external product's source tree,
+test suite or environment-variable conventions. Preserve pinned service
+behavior, actual test execution, coverage and fixture failure semantics.
+Never use production services.
 Arbitrary nested Podman and VM-local container engines are deferred.
 
 ## 12. Persistence, recovery and diagnostics
@@ -469,10 +475,38 @@ outside implementation PR Allowed Paths. Use a deliberately selected
 authoring guide or the executing version's normal guide lookup.
 
 Candidate checks run in the locked project environment (uv run --no-sync),
-not the outer grind executable. Use temporary repositories, independent
-state, lock and tool directories, mocked GitHub/agents and synthetic
-credentials. Audit test isolation before refactoring. Real provider tests
-use owned disposable rootless resources and no live workflow secrets.
+not the outer grind executable. Audit test isolation before refactoring.
+Real provider tests use owned disposable rootless resources and no live
+workflow secrets.
+
+### Self-contained integration test repositories
+
+A disposable test repository is a temporary, real Git repository created
+programmatically by Codegrinder's own test suite, not a separately maintained
+product or a hosted GitHub repository. Each test constructs the minimal
+source tree, Git history, configuration, roadmap, authoring inputs and
+executable build/test checks that its scenario needs. A small project with
+two dependent planned PRs is sufficient to exercise roadmap progression
+and corrective cycles; no particular product or programming language is
+required.
+
+Execute the candidate orchestrator against these repositories, with real
+Git/worktrees, rootless Podman, isolated processes, filesystem and network
+policies, resource limits, actual build/test commands and owned real
+service fixtures. Use deterministic Codex/Pi fixture harnesses through
+the actual adapter execution/result contracts, mocked GitHub interactions
+by default, and synthetic credentials. A simulated provider must not stand
+in for required real runtime or service-boundary tests. No live inference
+or hosted GitHub test repository is required for these tests.
+
+Use independent temporary state, lock, tool and repository directories;
+never target the outer orchestrator's state, installed package or active
+checkout. Assert outcomes and denied access using synthetic host-side
+canaries and actual workload observations. Test creation, termination,
+artifact handling, recovery and cleanup, preserving bounded diagnostics
+on failure. Remove only proven-owned test resources; an unresolved cleanup
+is a test failure. Keep fixtures, test code and test runners within
+Codegrinder's own repository.
 
 Preserve the existing quality job, including lint, typing, supply-chain
 scans, package/install smoke tests and >=85% coverage. Introduce a
@@ -486,17 +520,31 @@ termination, resource enforcement, egress, safe import, state and
 credential isolation, and crash-window recovery. Mock tests alone are
 insufficient; a broken fixture is a failure, not a pass.
 
+### Activation and release
+
 Before enabling the public sandbox execution mode, qualify both supported
-coding adapters and all agent/verification paths with non-secret fixture
-harnesses and complete disposable-repository lifecycle tests. Preserve the
-native regression suite. The final release-candidate PR prepares a
-documented live Quervant pilot and version/package consistency under
-[Releasing](RELEASING.md). Only after completion of the native roadmap
-may the operator install the candidate and execute the live pilot; require
-real Codex/Pi auth, representative Quervant Rust checks, coverage and
-actual etcd/RustFS fixtures, with no security downgrade. Publish v0.2.0
-only after successful qualification and maintainer release checks; no
-agent or automatic PR merge creates a release tag.
+coding adapters and all agent/verification paths using the self-contained
+integration tests above. Preserve the native regression suite. Verify
+complete roadmap execution and adversarial isolation, including owned
+service readiness and failure, correction, recovery and cleanup. Do not
+substitute mocked isolation or skipped checks for actual runtime evidence.
+
+The final release-candidate PR establishes v0.2.0 version/package consistency,
+release notes, installation and configuration documentation, upgrade and
+recovery guidance, package builds and independent wheel/sdist installation
+qualification under [Releasing](RELEASING.md). Document the supported
+runtime combinations, required local prerequisites and remaining qualification
+limits. Publish v0.2.0 only after the self-contained qualification and
+maintainer release checks pass; no agent or automatic PR merge creates
+a release tag. The operator installs the merged candidate independently
+of the pinned native orchestrator after the development workflow completes.
+
+Actual authenticated Codex/Pi compatibility must be qualified separately
+before claiming it. Such a controlled operator-run qualification can use
+a disposable project and dedicated credentials. It is not a public CI
+requirement or a deliverable tied to another product. Adoption by any
+external project is an independent activity, not a prerequisite for
+Codegrinder's roadmap or release.
 
 ## 14. Decisions left to detailed plans
 
