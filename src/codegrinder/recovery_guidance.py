@@ -10,7 +10,7 @@ import re
 import shlex
 
 from .hosted_ci import failed_poll_code, resume_candidate as ci_resume_candidate
-from . import budget_recovery, protocol_retry
+from . import budget_recovery, merge_execution, protocol_retry
 from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
 from .recovery import (
@@ -227,6 +227,11 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
         return RecoveryHint("run", "VERIFY_RETRY_PENDING",
                             "Correct the verification environment or diagnose the failed check, then retry normal execution.",
                             pid, stage, "PENDING (run must verify completed-check recovery evidence)")
+    if merge_execution.recovery_candidate(entry):
+        return RecoveryHint("run", "MERGE_RECONCILIATION_PENDING",
+                            "Reconcile the failed merge request against the original qualified HEAD and live GitHub PR. "
+                            "Correct repository merge settings or permissions if needed; continue the same roadmap.",
+                            pid, stage, "PENDING (run must verify merge qualification and failed attempt evidence)")
     if publication_recovery_candidate(entry):
         return RecoveryHint("run", "PUBLISH_RECONCILIATION_PENDING",
                             "Resolve the publication confirmation issue; normal run verifies the existing publication.",
@@ -305,7 +310,8 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
     # A live or unreconciled worker anywhere in the workflow takes precedence.
     attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci", "budget")
                  or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING",
-                               "PUBLISH_RECONCILIATION_PENDING", "PROTOCOL_RETRY_PENDING", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
+                               "PUBLISH_RECONCILIATION_PENDING", "MERGE_RECONCILIATION_PENDING",
+                               "PROTOCOL_RETRY_PENDING", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
                                "WAIT_CI", "WAIT_MERGE")]
     if len(attention) > 1:
         hint = manual("MULTIPLE_CHECKPOINTS",

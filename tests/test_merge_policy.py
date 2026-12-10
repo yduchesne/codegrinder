@@ -254,16 +254,18 @@ class TestMergePolicy(unittest.TestCase):
             elif args[:3] == ["gh", "pr", "checks"]:
                 result = [{"name": "REPLACE_WITH_REAL_GITHUB_CHECK_NAME", "bucket": bucket}]
             else:
-                self.assertEqual(["gh", "pr", "merge", "155", "--auto", "--squash",
-                                  "--match-head-commit", "reviewed"], args)
-                result = {}
+                raise AssertionError(f"Unexpected command: {args!r}")
             return subprocess.CompletedProcess(args, 0, json.dumps(result), "")
 
         def wait(worker):
             commands.clear()
             with (patch.object(engine, "run", side_effect=fake_run),
+                  patch.object(engine.merge_execution, "request", return_value=False) as request,
                   contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err):
                 self.assertFalse(worker.wait_merge(pr, worker.wt(self.pid)))
+                requested = (worker.merge_policy.mode == "auto" and bucket == "pass"
+                             and info["autoMergeRequest"] is None)
+                self.assertEqual(int(requested), request.call_count)
             return err.getvalue()
 
         self.assertEqual("", wait(initial))
@@ -275,8 +277,8 @@ class TestMergePolicy(unittest.TestCase):
         self.assertEqual(2, len(commands))
         bucket = "pass"
         wait(auto)
-        self.assertEqual(3, len(commands))
-        self.assertTrue(auto.entry(self.pid)["merge_requested"])
+        self.assertEqual(2, len(commands))
+        self.assertFalse(auto.entry(self.pid)["merge_requested"])
         info["autoMergeRequest"] = {"enabledAt": "now"}
         wait(auto)
         self.assertEqual(2, len(commands))
@@ -287,7 +289,7 @@ class TestMergePolicy(unittest.TestCase):
         wait(manual)
         self.assertFalse(manual.entry(self.pid)["merge_requested"])
         wait(self.start())
-        self.assertEqual(3, len(commands))
+        self.assertEqual(2, len(commands))
         info.pop("autoMergeRequest")
         with (patch.object(engine, "run", side_effect=fake_run),
               self.assertRaisesRegex(engine.StopWorkflow, "PR_AUTO_MERGE_STATUS_INVALID")):

@@ -185,7 +185,9 @@ class TestSimulatedRoadmap(unittest.TestCase):
                 "mergedAt": "2026-11-16T20:00:00Z" if self.merged[pid] else None,
                 "headRefOid": self.sha(pid),
                 "baseRefName": "main", "mergeCommit": {"oid": f"merged-{pid}"},
-                "autoMergeRequest": None,
+                "autoMergeRequest": None, "number": int(command[3]),
+                "url": f"https://example.invalid/owner/repo/pull/{command[3]}",
+                "headRefName": f"prflow/{pid}", "isCrossRepository": False,
             }))
         if command[:2] == ["gh", "api"] and "/actions/runs?" in command[-1]:
             return completed(command, json.dumps({"workflow_runs": [], "total_count": 0}))

@@ -651,3 +651,29 @@ journal, unchanged worktree, publication and pinned planning/coding evidence.
 The previously pinned review verdict is preserved, not replaced by an assumed
 PASS. Do not edit state or force a new PR Cycle. After the selected PR merges,
 ordinary `grind run` can continue the roadmap.
+
+### Recover a failed merge request
+
+If an earlier CLI reports `COMMAND_FAILED(1): gh pr; stderr=GraphQL:
+Auto merge is not allowed for this repository (enablePullRequestAutoMerge)`,
+upgrade to the merge-reconciliation implementation. Codegrinder no longer
+requires GitHub auto-merge for a directly mergeable PR. Verify squash merging
+and runner permissions, then continue using the original checkout and guide:
+
+```bash
+grind run
+```
+
+Retain any original `--guide`, `--conf` and other necessary options. The same
+command recovers an eligible `MERGE_REQUEST_FAILED`,
+`MERGE_REQUEST_UNCONFIRMED`, `MERGE_STATUS_UNAVAILABLE`,
+`MERGE_CAPABILITY_UNAVAILABLE` or `MERGE_SQUASH_DISABLED` checkpoint after
+correcting the cause. It preserves the failed attempt audit, requires the
+pinned independent review and hosted CI receipts, verifies the unchanged
+worktree and exact live PR, and re-enters WAIT_MERGE. If GitHub already
+merged the accepted HEAD, the next poll confirms it without another request.
+Normal run continues the whole roadmap after that PR merges.
+
+An old checkpoint without the pinned review/CI pair is not authorized for
+automatic merge recovery. A changed HEAD, conflicting publication, invalid
+audit or unresolved worker is a safety stop, not permission to edit state.
