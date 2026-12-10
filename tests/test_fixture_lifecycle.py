@@ -2931,7 +2931,10 @@ def test_f2_malformed_evidence_does_not_block_unrelated_operation(env):
 # ---------------------------------------------------------------------------
 
 
-def _cleaned_external_records(env, *, fixture_ids=("alpha",)):
+def _cleaned_external_records(
+    env, *, fixture_ids=("alpha",), operation_id="D04-F-001-CODE",
+    pr_id="D04-F", stage="CODE",
+):
     specs = {
         fixture_id: external_spec(fixture_id, fixture_id.upper() + "_URL")
         for fixture_id in fixture_ids
@@ -2939,9 +2942,10 @@ def _cleaned_external_records(env, *, fixture_ids=("alpha",)):
     with engine.single_runner(env.state):
         prepare(
             manager_for(env), env, fixture_ids=fixture_ids, specs=specs,
+            operation_id=operation_id, pr_id=pr_id, stage=stage,
         )
         store = FixtureStore(env.state)
-        operation = store.read_operation("D04-F-001-CODE")
+        operation = store.read_operation(operation_id)
         instance_ids = list(operation["instance_ids"])
         for instance_id in instance_ids:
             instance = store.read_instance(instance_id)
@@ -2953,7 +2957,172 @@ def _cleaned_external_records(env, *, fixture_ids=("alpha",)):
         operation["phase"] = FixturePhase.CLEANED.value
         operation["workload"] = {"launched": False, "process": None}
         store.write_operation(operation)
-    return store, "D04-F-001-CODE", instance_ids
+    return store, operation_id, instance_ids
+
+
+def _scratch_free_cleaned(env, **kwargs):
+    store, operation_id, instance_ids = _cleaned_external_records(env, **kwargs)
+    for instance_id in instance_ids:
+        shutil.rmtree(store.private / instance_id)
+    return store, operation_id, instance_ids
+
+
+def _journal_bytes(store):
+    return {
+        path: path.read_bytes()
+        for path in (*store.operation_paths(), *store.instance_paths())
+    }
+
+
+@pytest.mark.parametrize("fixture_ids", [("alpha",), ("alpha", "beta")])
+def test_view_identity_valid_cleaned_claims_match_recovery(env, fixture_ids):
+    store, operation_id, instance_ids = _scratch_free_cleaned(env, fixture_ids=fixture_ids)
+    before = _journal_bytes(store)
+    calls_before = list(env.ledger)
+    view = store.redacted_operation(operation_id)
+    assert view["phase"] == "CLEANED"
+    assert view["error_code"] is None
+    assert [fixture["instance_id"] for fixture in view["fixtures"]] == instance_ids
+    assert all(
+        fixture["phase"] == "CLEANED"
+        and fixture["error_code"] is None
+        and fixture["cleanup"] == {"destroyed": False, "disposition": "BORROWED_RELEASED"}
+        and fixture["provider"] == "external"
+        for fixture in view["fixtures"]
+    )
+    assert _journal_bytes(store) == before
+    assert env.ledger == calls_before
+    with engine.single_runner(env.state):
+        result, = recovery_for(env).reconcile(operation_id=operation_id)
+    assert result.cleaned and result.phase == "CLEANED"
+    assert _journal_bytes(store) == before
+    assert env.ledger == calls_before
+
+
+@pytest.mark.parametrize("claim", ["operation", "instance"])
+def test_view_duplicate_identity_claim_is_uncertain_without_effects(env, claim):
+    store, operation_id, instance_ids = _scratch_free_cleaned(
+        env, fixture_ids=("alpha", "beta")
+    )
+    if claim == "operation":
+        source = store.operation_path(operation_id)
+        duplicate = store.operation_path("D04-F-002-CODE")
+    else:
+        source = store.instance_path(instance_ids[0])
+        duplicate = store.instance_path("e" * 32)
+    duplicate.write_bytes(source.read_bytes())
+    duplicate.chmod(0o600)
+    before = _journal_bytes(store)
+    calls_before = list(env.ledger)
+    view = store.redacted_operation(operation_id)
+    assert view["phase"] == "UNCERTAIN"
+    assert view["error_code"] == "FIXTURE_RECORD_INVALID"
+    assert [fixture["instance_id"] for fixture in view["fixtures"]] == instance_ids
+    assert all(
+        fixture["phase"] == "UNCERTAIN"
+        and fixture["error_code"] == "FIXTURE_RECORD_INVALID"
+        for fixture in view["fixtures"]
+    )
+    assert _journal_bytes(store) == before
+    assert env.ledger == calls_before
+    with engine.single_runner(env.state):
+        explicit, = recovery_for(env).reconcile(operation_id=operation_id)
+        full = recovery_for(env).reconcile()
+    assert not explicit.cleaned and explicit.code == "FIXTURE_RECORD_INVALID"
+    assert any(
+        result.operation_id == operation_id and not result.cleaned
+        and result.code == "FIXTURE_RECORD_INVALID" for result in full
+    )
+    assert _journal_bytes(store) == before
+    assert env.ledger == calls_before
+    assert all(not (store.private / instance_id).exists() for instance_id in instance_ids)
+
+
+def test_view_extra_canonical_instance_claim_is_uncertain_without_effects(env):
+    store, operation_id, instance_ids = _scratch_free_cleaned(env)
+    extra_id = "e" * 32
+    extra = store.read_instance(instance_ids[0]).copy()
+    extra["instance_id"] = extra_id
+    extra["context"] = {
+        **extra["context"],
+        "instance_id": extra_id,
+        "private_directory": str(store.private / extra_id),
+    }
+    atomic_json(store.instance_path(extra_id), extra)
+    before = _journal_bytes(store)
+    calls_before = list(env.ledger)
+    view = store.redacted_operation(operation_id)
+    assert view["phase"] == "UNCERTAIN"
+    assert view["error_code"] == "FIXTURE_RECORD_INVALID"
+    assert len(view["fixtures"]) == 1
+    assert view["fixtures"][0]["instance_id"] == instance_ids[0]
+    assert view["fixtures"][0]["phase"] == "UNCERTAIN"
+    assert view["fixtures"][0]["error_code"] == "FIXTURE_RECORD_INVALID"
+    assert _journal_bytes(store) == before
+    assert env.ledger == calls_before
+    with engine.single_runner(env.state):
+        explicit, = recovery_for(env).reconcile(operation_id=operation_id)
+        full = recovery_for(env).reconcile()
+    assert not explicit.cleaned and explicit.code == "FIXTURE_RECORD_INVALID"
+    assert any(
+        result.operation_id == operation_id and not result.cleaned
+        and result.code == "FIXTURE_RECORD_INVALID" for result in full
+    )
+    assert _journal_bytes(store) == before
+    assert env.ledger == calls_before
+    assert not (store.private / instance_ids[0]).exists()
+    assert not (store.private / extra_id).exists()
+
+
+def test_view_unrelated_duplicate_claim_does_not_quarantine_cleaned_operation(env):
+    store, operation_id, instance_ids = _scratch_free_cleaned(env)
+    other_id = "D04-G-001-VERIFY"
+    _scratch_free_cleaned(
+        env, fixture_ids=("beta",), operation_id=other_id, pr_id="D04-G", stage="VERIFY",
+    )
+    duplicate = store.operation_path("D04-G-002-VERIFY")
+    duplicate.write_bytes(store.operation_path(other_id).read_bytes())
+    duplicate.chmod(0o600)
+    before = _journal_bytes(store)
+    calls_before = list(env.ledger)
+    view = store.redacted_operation(operation_id)
+    assert view["phase"] == "CLEANED"
+    assert [fixture["instance_id"] for fixture in view["fixtures"]] == instance_ids
+    assert all(fixture["phase"] == "CLEANED" for fixture in view["fixtures"])
+    assert _journal_bytes(store) == before
+    assert env.ledger == calls_before
+    with engine.single_runner(env.state):
+        result, = recovery_for(env).reconcile(operation_id=operation_id)
+    assert result.cleaned and result.phase == "CLEANED"
+    assert _journal_bytes(store) == before
+    assert env.ledger == calls_before
+
+
+def test_view_scan_enumeration_failure_raises_fixed_record_error(env, monkeypatch):
+    store, operation_id, instance_ids = _scratch_free_cleaned(env)
+    before = _journal_bytes(store)
+    calls_before = list(env.ledger)
+    seen = []
+    original_read = store.read_operation
+
+    def read_then_note(identifier):
+        result = original_read(identifier)
+        seen.append(identifier)
+        return result
+
+    def fail_enumeration():
+        assert seen == [operation_id]
+        raise OSError("sensitive scan failure")
+
+    monkeypatch.setattr(store, "read_operation", read_then_note)
+    monkeypatch.setattr(store, "operation_paths", fail_enumeration)
+    with pytest.raises(FixtureLifecycleError) as error:
+        store.redacted_operation(operation_id)
+    assert error.value.code == "FIXTURE_RECORD_INVALID"
+    assert "sensitive scan failure" not in str(error.value)
+    assert _journal_bytes(FixtureStore(env.state)) == before
+    assert env.ledger == calls_before
+    assert all(not (store.private / instance_id).exists() for instance_id in instance_ids)
 
 
 @pytest.mark.parametrize("scratch_kind", ["directory", "symlink", "file"])

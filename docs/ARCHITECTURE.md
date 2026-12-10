@@ -589,8 +589,11 @@ before admission it remains a lifecycle stale error. Session effects also requir
 read-only identity pre-scan: a duplicate or displaced operation or instance
 claim affecting the session's operation is stale before any callback,
 provider or cleanup effect. An anomaly belonging only to another operation
-does not stale a canonical session. The read-only view qualifies `CLEANED` by
-both validated evidence and scratch absence, so it never presents completion
+does not stale a canonical session. The read-only view uses the same recovery
+identity-claim scan before reporting `CLEANED`: the canonical operation and
+exactly its listed canonical instances must agree, with no claim affecting
+that operation. It also requires validated evidence and scratch absence, so it
+never presents completion
 while a referenced private path remains; it performs no repair or journal
 write. It classifies each referenced instance from the validated record phase
 and scratch presence rather than its rendered error code: any missing,

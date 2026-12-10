@@ -840,6 +840,13 @@ class FixtureStore:
         if operation is None:
             raise FixtureLifecycleError("FIXTURE_OPERATION_NOT_FOUND", operation_id=operation_id)
         _validate_operation(operation)
+        scan = FixtureRecovery._scan_journal(self)
+        identity_invalid = scan.operations.get(operation_id) != operation or operation_id in scan.affected
+        if not identity_invalid:
+            try:
+                FixtureRecovery._ordered_instances(operation, scan.instances.get(operation_id, []))
+            except FixtureRecordError:
+                identity_invalid = True
         fixtures = []
         views = []
         for instance_id in operation["instance_ids"]:
@@ -848,6 +855,13 @@ class FixtureStore:
             views.append(view)
         error = operation.get("error") or {}
         phase, error_code = operation["phase"], error.get("code")
+        if identity_invalid:
+            phase, error_code = FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID"
+            fixtures = [
+                {**fixture, "phase": FixturePhase.UNCERTAIN.value,
+                 "error_code": "FIXTURE_RECORD_INVALID"}
+                for fixture in fixtures
+            ]
         if any(view is _InstanceView.INVALID for view in views):
             phase, error_code = FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID"
         if phase == FixturePhase.CLEANED.value:
@@ -1435,9 +1449,7 @@ class FixtureSession:
             raise self._stale()
         try:
             try:
-                scan = FixtureRecovery(
-                    store=self._store, registry=self._registry, clock=self._clock
-                )._scan_journal()
+                scan = FixtureRecovery._scan_journal(self._store)
             except KeyboardInterrupt:
                 raise
             except BaseException:
@@ -2202,7 +2214,8 @@ class FixtureRecovery:
     def _valid_operation_id(value: object) -> bool:
         return isinstance(value, str) and bool(value) and bool(_SAFE_TOKEN.fullmatch(value))
 
-    def _scan_journal(self) -> _RecoveryScan:
+    @staticmethod
+    def _scan_journal(store: FixtureStore) -> _RecoveryScan:
         """Read every record before deciding any effect.
 
         Embedded identities are bound to their canonical paths here. A
@@ -2213,21 +2226,24 @@ class FixtureRecovery:
         """
         scan = _RecoveryScan()
         operation_docs: list[tuple[Path, dict | None, str | None]] = []
-        for path in self.store.operation_paths():
-            try:
-                record = self.store._read_document(path)
-            except FixtureLifecycleError as exc:
-                operation_docs.append((path, None, exc.code))
-            else:
-                operation_docs.append((path, record, None))
         instance_docs: list[tuple[Path, dict | None, str | None]] = []
-        for path in self.store.instance_paths():
-            try:
-                record = self.store._read_document(path)
-            except FixtureLifecycleError as exc:
-                instance_docs.append((path, None, exc.code))
-            else:
-                instance_docs.append((path, record, None))
+        try:
+            for path in store.operation_paths():
+                try:
+                    record = store._read_document(path)
+                except FixtureLifecycleError as exc:
+                    operation_docs.append((path, None, exc.code))
+                else:
+                    operation_docs.append((path, record, None))
+            for path in store.instance_paths():
+                try:
+                    record = store._read_document(path)
+                except FixtureLifecycleError as exc:
+                    instance_docs.append((path, None, exc.code))
+                else:
+                    instance_docs.append((path, record, None))
+        except OSError:
+            raise _record_error("lifecycle journal could not be scanned") from None
 
         op_claims: dict[str, list[Path]] = {}
         canonical_operations: dict[str, dict] = {}
@@ -2240,7 +2256,7 @@ class FixtureRecovery:
                 ))
                 continue
             embedded = record.get("operation_id")
-            if not self._valid_operation_id(embedded):
+            if not FixtureRecovery._valid_operation_id(embedded):
                 scan.path_embedded[path] = None
                 scan.anomalies.append(FixtureRecoveryResult(
                     None, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False
@@ -2249,7 +2265,7 @@ class FixtureRecovery:
             assert isinstance(embedded, str)
             scan.path_embedded[path] = embedded
             try:
-                canonical_path = self.store.operation_path(embedded)
+                canonical_path = store.operation_path(embedded)
             except FixtureLifecycleError:
                 scan.anomalies.append(FixtureRecoveryResult(
                     None, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False
@@ -2264,7 +2280,7 @@ class FixtureRecovery:
                         item for item in identifiers if isinstance(item, str) and _INSTANCE_ID.fullmatch(item)
                     }
         for identifier, paths in op_claims.items():
-            canonical_path = self.store.operation_path(identifier)
+            canonical_path = store.operation_path(identifier)
             if len(paths) > 1 or any(path != canonical_path for path in paths):
                 # Quarantine the association even when the operation's list is
                 # not valid enough to display any retained identity.
@@ -2288,12 +2304,12 @@ class FixtureRecovery:
             embedded_operation = record.get("operation_id")
             instance_canonical_path: Path | None = None
             if isinstance(embedded_id, str) and _INSTANCE_ID.fullmatch(embedded_id):
-                instance_canonical_path = self.store.instance_path(embedded_id)
+                instance_canonical_path = store.instance_path(embedded_id)
                 instance_claims.setdefault(embedded_id, []).append(path)
             displaced = instance_canonical_path != path or filename_id != embedded_id
             if displaced:
                 affected_operations: set[str] = set()
-                if self._valid_operation_id(embedded_operation):
+                if FixtureRecovery._valid_operation_id(embedded_operation):
                     assert isinstance(embedded_operation, str)
                     affected_operations.add(embedded_operation)
                 for operation_id, identifiers in operation_instance_ids.items():
@@ -2319,14 +2335,14 @@ class FixtureRecovery:
                 if identifier in identifiers:
                     scan.affect(operation_id, identifier)
             for record in canonical_instances.values():
-                if record.get("instance_id") == identifier and self._valid_operation_id(
+                if record.get("instance_id") == identifier and FixtureRecovery._valid_operation_id(
                     record.get("operation_id")
                 ):
                     scan.affect(record["operation_id"], identifier)
             canonical_instances.pop(identifier, None)
         for record in canonical_instances.values():
             instance_operation_id = record.get("operation_id")
-            if not self._valid_operation_id(instance_operation_id):
+            if not FixtureRecovery._valid_operation_id(instance_operation_id):
                 scan.anomalies.append(FixtureRecoveryResult(
                     None, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False,
                     retained_instance_ids=_canonical_instance_ids((record.get("instance_id"),)),
@@ -2357,7 +2373,7 @@ class FixtureRecovery:
         quiesce: Callable[[object | None, int], object | None] | None = None,
     ) -> tuple[FixtureRecoveryResult, ...]:
         self.store.require_runner_lock()
-        scan = self._scan_journal()
+        scan = self._scan_journal(self.store)
         if operation_id is not None:
             if not self._valid_operation_id(operation_id):
                 raise FixtureLifecycleError(
