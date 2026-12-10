@@ -100,7 +100,7 @@ def _phase(entry: dict, stage: str) -> str:
 
 def admit(orch: Any, pr: dict) -> bool:
     """Authorize a fresh invocation without modifying the immutable failed audit."""
-    from .engine import git, modified_paths, validate_paths, validate_plan, StopWorkflow
+    from .engine import git, modified_paths, validate_paths, validate_plan
 
     pid = pr["id"]
     entry = orch.entry(pid)
