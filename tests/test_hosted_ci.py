@@ -1396,6 +1396,20 @@ class TestHostedCI(unittest.TestCase):
             again.recover_interrupted()
         self.assertEqual(1, len(self.merge_calls))
 
+    def test_merge_recovery_metadata_outage_preserves_failed_checkpoint(self):
+        self.prepare_merge()
+        self.merge_effect = None
+        self.assertEqual(2, self.worker.process(follow=False))
+        before = self.worker._attempt_path(PID, self.entry["execution"]["id"]).read_bytes()
+        again = self.new_worker()
+        with patch.object(engine.merge_execution, "_read_json", side_effect=engine.StepExecutionError(
+                "MERGE_STATUS_UNAVAILABLE", "ENVIRONMENT", "GitHub unavailable")):
+            with self.assertRaisesRegex(engine.StopWorkflow, "MERGE_STATUS_UNAVAILABLE"):
+                again.recover_interrupted()
+        self.assertEqual("STOPPED", again.entry(PID)["stage"])
+        self.assertEqual(before, again._attempt_path(PID, self.entry["execution"]["id"]).read_bytes())
+        self.assertEqual(1, len(self.merge_calls))
+
     def test_squash_disabled_recovery_and_unknown_mergeability(self):
         self.prepare_merge()
         self.merge_info.update(mergeable="UNKNOWN", mergeStateStatus="UNKNOWN")

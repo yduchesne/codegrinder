@@ -72,7 +72,8 @@ def read_pr(orch: Any, pid: str, wt: Path, repo: str | None) -> dict:
     if repo is not None:
         command.extend(["--repo", repo])
     info = _read_json(command, wt, "MERGE_STATUS_UNAVAILABLE")
-    if info.get("headRefOid") != entry.get("accepted_head"):
+    head = entry.get("accepted_head")
+    if not isinstance(head, str) or not head or info.get("headRefOid") != head:
         raise StopWorkflow("PR_HEAD_CHANGED_AFTER_REVIEW: do not merge unreviewed code")
     if info.get("baseRefName") != orch.config["base_branch"]:
         raise StopWorkflow("PR_BASE_CHANGED_AFTER_REVIEW")
@@ -227,7 +228,7 @@ def recovery_candidate(entry: dict) -> bool:
 
 def validate_candidate(orch: Any, pr: dict, record: dict) -> None:
     """Prove the qualified candidate, clean original worktree and live PR."""
-    from .engine import git, modified_paths, validate_paths
+    from .engine import git, modified_paths, validate_paths, StopWorkflow
 
     pid = pr["id"]
     entry = orch.entry(pid)
@@ -254,7 +255,12 @@ def validate_candidate(orch: Any, pr: dict, record: dict) -> None:
         or intent["head"] != head or intent["method"] not in ("direct", "auto")
     ):
         raise ValueError("RECOVERY_MERGE_INTENT_INVALID")
-    info = read_pr(orch, pid, wt, repo)
+    try:
+        info = read_pr(orch, pid, wt, repo)
+    except StepExecutionError as exc:
+        # Unavailable remote metadata is not evidence of corrupt recovery state.
+        # Preserve the original attempt and permit a later live reconciliation.
+        raise StopWorkflow(str(exc)) from exc
     # A successfully merged PR may have lost its source branch.
     if info["state"] == "OPEN" and publication.remote_head(wt, orch._branch(pid), git) != head:
         raise ValueError("RECOVERY_MERGE_REMOTE_HEAD_CHANGED")

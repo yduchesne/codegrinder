@@ -1962,7 +1962,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             self.logs.emit("AUTO_MERGE_ALREADY_ENABLED", pr_id=pid, step="wait_merge",
                            state="WAIT_MERGE", disposition="PENDING", level="WARNING")
         if mode == "auto" and checks_passed and not auto_pending:
-            return merge_execution.request(self, pid, wt, repo, info)
+            return merge_execution.request(self, pid, wt, repo)
         if checks_passed:
             print(f"[{pid}] CI passed. Waiting for GitHub merge (mode={mode}).")
         else:
