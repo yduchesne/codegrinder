@@ -17,6 +17,30 @@ class TestMarkdownRoadmap(unittest.TestCase):
         self.assertEqual(["PR-001"], config["prs"][1]["depends_on"])
         validate_roadmap(config)
 
+    def test_assessment_roadmap_contract(self):
+        path = SAMPLE.parents[1] / "docs" / "roadmap" / "assessment" / "ROADMAP.md"
+        config = parse_roadmap(path.read_text(encoding="utf-8"))
+        validate_roadmap(config)
+        self.assertEqual("assessment-r1", config["revision"])
+        self.assertEqual("main", config["base_branch"])
+        self.assertEqual("auto", config["merge_mode"])
+        self.assertEqual(["quality"], config["required_checks"])
+        ids = ["ASSESS-01", "ASSESS-02", "ASSESS-02-B", "ASSESS-03",
+               "ASSESS-04", "ASSESS-05", "ASSESS-05-B"]
+        self.assertEqual(ids, [pr["id"] for pr in config["prs"]])
+        for index, pr in enumerate(config["prs"]):
+            self.assertEqual([] if index == 0 else [ids[index - 1]], pr["depends_on"])
+            self.assertEqual([
+                "uv sync --locked --group dev",
+                "uv run --no-sync pre-commit run --all-files",
+                "uv run --no-sync pytest",
+                "git diff --check",
+            ], pr["checks"])
+            self.assertNotIn("docs/roadmap/assessment/ROADMAP.md", pr["allowed_paths"])
+            self.assertNotIn("docs/ASSESSMENT_ARCHITECTURE.md", pr["allowed_paths"])
+            self.assertNotIn("docs/**", pr["allowed_paths"])
+            self.assertNotIn("fixtures", pr)
+
     def test_unknown_metadata_is_rejected(self):
         with self.assertRaisesRegex(RoadmapFormatError, "unknown or duplicate metadata"):
             parse_roadmap(SAMPLE.read_text().replace("version: 2", "version: 2\nfoo: bar"))
