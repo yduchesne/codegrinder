@@ -15,13 +15,13 @@ import os
 import re
 import subprocess
 import sys
-import uuid
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from .atomic_store import atomic_json
 from .roadmap import parse_roadmap, roadmap_definition_sha256, roadmap_input_status, legacy_roadmap_definitions
 from .merge_policy import resolve_merge_policy
 from .config_identity import historical_limits
@@ -99,26 +99,6 @@ class AttemptBudgetBlocked(OutcomeBlocked):
 
 def utcnow():
     return datetime.now(timezone.utc).isoformat()
-
-
-def atomic_json(path: Path, value: dict):
-    """Crash-durable atomic JSON: private file, fsync, replace, parent fsync."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    try:
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(tmp, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 def load_json(path: Path):

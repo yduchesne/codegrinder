@@ -1,0 +1,1507 @@
+"""Focused FIXTURE-02 lifecycle, persistence and recovery tests.
+
+The manager, registry, private journal and recovery code are real. Only the
+provider operations and workload-boundary callbacks are deterministic fakes.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import types
+
+import pytest
+
+from codegrinder import engine, fixture_lifecycle
+from codegrinder.atomic_store import atomic_json
+from codegrinder.fixture_lifecycle import (
+    SCHEMA,
+    FixtureCleanupError,
+    FixtureExecutionError,
+    FixtureLifecycleError,
+    FixtureManager,
+    FixturePhase,
+    FixturePreparationError,
+    FixtureRecovery,
+    FixtureRegistry,
+    FixtureStore,
+    _spec_snapshot,
+    _validate_instance,
+    _validate_operation,
+)
+from codegrinder.fixture_provider import (
+    FixtureConnection,
+    FixtureContext,
+    FixtureHandle,
+    FixtureOwnership,
+    FixtureStatus,
+)
+from codegrinder.fixture_spec import FixtureSpec, parse_fixture_specs
+
+SECRET = "fixture-sentinel-9f3a7c"
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class SimulatedCrash(BaseException):
+    """A process-death stand-in that must never be classified as provider failure."""
+
+
+class FakeProvider:
+    """Deterministic provider whose call ledger is the test oracle."""
+
+    def __init__(self, ledger: list, name: str):
+        self.ledger = ledger
+        self.name = name
+        self.statuses: dict[str, FixtureStatus] = {}
+        self.status_override: dict[str, FixtureStatus] = {}
+        self.exports: dict[str, tuple[str, ...]] = {}
+        self.validate_error: BaseException | None = None
+        self.provision_error: BaseException | None = None
+        self.ready_error: BaseException | None = None
+        self.inspect_error: BaseException | None = None
+        self.destroy_error: BaseException | None = None
+        self.connection_value = "fixture-value"
+        self.connection_override: dict[str, str] | None = None
+        self.clock: Clock | None = None
+        self.advance_seconds = 0.0
+        self.on_provision = None
+        self.handle_override = None
+        self.connection_factory = None
+
+    def _raise(self, error: BaseException | None) -> None:
+        if error is not None:
+            raise error
+
+    def _advance(self) -> None:
+        if self.clock is not None:
+            self.clock.advance(self.advance_seconds)
+
+    def _log(self, *entry) -> None:
+        self.ledger.append((self.name,) + entry)
+
+    def calls(self, kind: str) -> list[tuple]:
+        return [entry[1:] for entry in self.ledger if entry[0] == self.name and entry[1] == kind]
+
+    def validate(self, spec):
+        self._log("validate", spec.fixture_id)
+        self._raise(self.validate_error)
+
+    def provision(self, spec, context: FixtureContext) -> FixtureHandle:
+        self._log("provision", spec.fixture_id, context.instance_id, spec.settings)
+        self._advance()
+        self._raise(self.provision_error)
+        self.exports[context.instance_id] = tuple(spec.exports)
+        self.statuses[context.instance_id] = FixtureStatus.PROVISIONING
+        if self.on_provision is not None:
+            self.on_provision(context.instance_id)
+        if self.handle_override is not None:
+            return self.handle_override
+        return FixtureHandle(
+            spec.fixture_id,
+            spec.provider,
+            context.instance_id,
+            context.ownership,
+            ("resource-" + context.instance_id,),
+        )
+
+    def await_ready(self, handle, context):
+        self._log("await_ready", handle.fixture_id, context.timeout_seconds)
+        self._advance()
+        self._raise(self.ready_error)
+        self.statuses[context.instance_id] = FixtureStatus.READY
+        environment = {name: self.connection_value for name in self.exports[context.instance_id]}
+        if self.connection_override is not None:
+            environment = dict(self.connection_override)
+        if self.connection_factory is not None:
+            return self.connection_factory(handle, context)
+        return FixtureConnection(environment)
+
+    def inspect(self, spec, context):
+        self._log("inspect", spec.fixture_id, context.instance_id, spec.settings)
+        self._raise(self.inspect_error)
+        return self.status_override.get(
+            context.instance_id, self.statuses.get(context.instance_id, FixtureStatus.ABSENT)
+        )
+
+    def destroy(self, spec, context):
+        self._log("destroy", spec.fixture_id, context.instance_id)
+        self._raise(self.destroy_error)
+        self.statuses[context.instance_id] = FixtureStatus.ABSENT
+
+
+def external_spec(fixture_id: str = "alpha", env: str = "ALPHA_URL", exports: dict | None = None):
+    definition = {
+        "provider": "external",
+        "settings": {"environment": [env]},
+        "readiness": {"type": "http", "endpoint": "${env." + env + "}"},
+    }
+    if exports is not None:
+        definition["exports"] = exports
+    return parse_fixture_specs({fixture_id: definition})[fixture_id]
+
+
+def owned_spec(fixture_id: str = "container", compose_file: str = "tests/old-compose.yaml",
+               export: str = "SERVICE_URL", timeout: int = 60):
+    definition = {
+        "provider": "podman-compose",
+        "startup_timeout_seconds": timeout,
+        "settings": {
+            "compose_file": compose_file,
+            "service": "service",
+            "ports": {"PORT": 9000},
+        },
+        "readiness": {"type": "http", "endpoint": "${endpoint.PORT}"},
+        "exports": {export: "${endpoint.PORT}"},
+    }
+    return parse_fixture_specs({fixture_id: definition})[fixture_id]
+
+
+@pytest.fixture
+def env(tmp_path):
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    state = tmp_path / "state"
+    ledger: list = []
+    clock = Clock()
+    compose = FakeProvider(ledger, "podman-compose")
+    external = FakeProvider(ledger, "external")
+    compose.clock = clock
+    external.clock = clock
+    registry = FixtureRegistry({"podman-compose": compose, "external": external})
+    return types.SimpleNamespace(
+        tmp_path=tmp_path, trusted=trusted, state=state, ledger=ledger, clock=clock,
+        compose=compose, external=external, registry=registry,
+    )
+
+
+def manager_for(env) -> FixtureManager:
+    return FixtureManager(state_dir=env.state, registry=env.registry, clock=env.clock)
+
+
+def recovery_for(env, *, observe=None) -> FixtureRecovery:
+    kwargs = {"store": FixtureStore(env.state), "registry": env.registry, "clock": env.clock}
+    if observe is not None:
+        kwargs["observe"] = observe
+    return FixtureRecovery(**kwargs)
+
+
+def prepare(manager, env, *, operation_id="D04-F-001-CODE", fixture_ids=None,
+            specs=None, pr_id="D04-F", stage="CODE", revision="candidate-revision"):
+    specs = {"alpha": external_spec()} if specs is None else specs
+    return manager.prepare(
+        operation_id=operation_id,
+        pr_id=pr_id,
+        stage=stage,
+        fixture_ids=list(specs) if fixture_ids is None else list(fixture_ids),
+        specs=specs,
+        trusted_root=env.trusted,
+        source_revision=revision,
+    )
+
+
+def read_operation(env, operation_id):
+    return FixtureStore(env.state).read_operation(operation_id)
+
+
+def read_instances(env, operation_id):
+    store = FixtureStore(env.state)
+    operation = store.read_operation(operation_id)
+    assert operation is not None
+    return [store.read_instance(instance_id) for instance_id in operation["instance_ids"]]
+
+
+def crash_writes(store: FixtureStore, *, operation_after=None, instance_after=None,
+                 operation_phase=None, instance_phase=None) -> None:
+    counts = {"operation": 0, "instance": 0}
+    original_operation = store.write_operation
+    original_instance = store.write_instance
+
+    def write_operation(record):
+        counts["operation"] += 1
+        if operation_after is not None and counts["operation"] > operation_after:
+            raise SimulatedCrash()
+        if operation_phase is not None and record.get("phase") == operation_phase:
+            raise SimulatedCrash()
+        original_operation(record)
+
+    def write_instance(record):
+        counts["instance"] += 1
+        if instance_after is not None and counts["instance"] > instance_after:
+            raise SimulatedCrash()
+        if instance_phase is not None and record.get("phase") == instance_phase:
+            raise SimulatedCrash()
+        original_instance(record)
+
+    store.write_operation = write_operation
+    store.write_instance = write_instance
+
+
+# ---------------------------------------------------------------------------
+# F01: durable intent before any provider effect
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("requirements", [("alpha",), ("alpha", "beta")])
+def test_f01_every_intent_is_durable_before_any_provider_effect(env, requirements):
+    specs = {"alpha": external_spec("alpha", "ALPHA_URL"), "beta": external_spec("beta", "BETA_URL")}
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        crash_writes(manager.store, instance_after=len(requirements))
+        with pytest.raises(SimulatedCrash):
+            prepare(manager, env, fixture_ids=requirements, specs=specs)
+        assert env.ledger == []
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.INTENT.value
+        instance_ids = operation["instance_ids"]
+        assert len(instance_ids) == len(requirements)
+        assert len(set(instance_ids)) == len(instance_ids)
+        assert all(len(instance_id) == 32 for instance_id in instance_ids)
+        records = read_instances(env, "D04-F-001-CODE")
+        assert [record["fixture_id"] for record in records] == list(requirements)
+        assert [record["sequence"] for record in records] == list(range(len(requirements)))
+        assert all(record["phase"] == FixturePhase.INTENT.value for record in records)
+        assert all(record["handle"] is None for record in records)
+        # Recovery closes intents that provably preceded any provider effect.
+        outcome = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert outcome[0].cleaned
+        assert env.ledger == []  # borrowed fixtures are released, never inspected or destroyed
+        cleanup = read_instances(env, "D04-F-001-CODE")
+        assert all(record["phase"] == FixturePhase.CLEANED.value for record in cleanup)
+        assert all(record["cleanup"]["disposition"] == "BORROWED_RELEASED" for record in cleanup)
+
+
+@pytest.mark.parametrize("crash", [{"instance_after": value} for value in range(4)] + [
+    {"operation_after": 1},
+])
+def test_f01_crash_between_every_durable_transition(env, crash):
+    specs = {"alpha": external_spec()}
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        crash_writes(manager.store, **crash)
+        with pytest.raises(SimulatedCrash):
+            prepare(manager, env, specs=specs)
+        del manager.store.write_instance, manager.store.write_operation
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile()
+        for result in results:
+            assert not result.cleaned or result.phase == FixturePhase.CLEANED.value
+        assert len(env.external.calls("provision")) <= 1
+        if results and not results[0].cleaned:
+            with pytest.raises(FixturePreparationError, match="FIXTURE_RECOVERY_REQUIRED"):
+                prepare(manager_for(env), env, specs=specs, operation_id="D04-F-002-CODE")
+            assert len(env.external.calls("provision")) <= 1
+        else:
+            prepare(manager_for(env), env, specs=specs, operation_id="D04-F-002-CODE")
+
+
+# ---------------------------------------------------------------------------
+# F02: validation precedes every intent and provider call
+# ---------------------------------------------------------------------------
+
+
+def test_f02_empty_requirement_set_is_a_no_op(env):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, fixture_ids=(), specs={})
+        assert session.connections == ()
+        assert session.redacted() == {"operation_id": None, "fixtures": []}
+        assert not (env.state / "fixtures").exists()
+        assert env.ledger == []
+
+
+def test_f02_invalid_requirement_sets_make_zero_provider_calls(env):
+    alpha = external_spec("alpha", "ALPHA_URL")
+    collision_a = external_spec("alpha", "ALPHA_URL", {"SHARED": "${env.ALPHA_URL}"})
+    collision_b = external_spec("beta", "BETA_URL", {"SHARED": "${env.BETA_URL}"})
+    owned = owned_spec()
+    cases = [
+        (("alpha", "alpha"), {"alpha": alpha}, "FIXTURE_CONFIG_INVALID"),
+        (("missing",), {"alpha": alpha}, "FIXTURE_CONFIG_INVALID"),
+        (("alpha",), {}, "FIXTURE_CONFIG_INVALID"),
+        (("container",), {"container": owned}, "FIXTURE_PROVIDER_UNAVAILABLE"),
+        (("alpha", "beta"), {"alpha": collision_a, "beta": collision_b}, "FIXTURE_CONFIG_INVALID"),
+        (("alpha",), {"alpha": external_spec("different")}, "FIXTURE_CONFIG_INVALID"),
+    ]
+    registry = FixtureRegistry({"external": env.external})
+    with engine.single_runner(env.state):
+        for fixture_ids, specs, code in cases:
+            manager = FixtureManager(state_dir=env.state, registry=registry, clock=env.clock)
+            with pytest.raises(FixtureLifecycleError, match=code):
+                prepare(manager, env, fixture_ids=fixture_ids, specs=specs)
+            assert env.ledger == []
+            store = FixtureStore(env.state)
+            assert store.operation_paths() == []
+            assert store.instance_paths() == []
+
+
+def test_f02_requires_the_existing_runner_lock(env):
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_LOCK_REQUIRED"):
+        prepare(manager_for(env), env, specs={"alpha": external_spec()})
+    assert env.ledger == []
+
+
+# ---------------------------------------------------------------------------
+# F03: readiness, qualification and ownership classification
+# ---------------------------------------------------------------------------
+
+
+def test_f03_ready_owned_and_borrowed_fixtures(env):
+    specs = {"container": owned_spec(), "alpha": external_spec()}
+    callbacks: list[str] = []
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, fixture_ids=("container", "alpha"), specs=specs)
+        assert session.connections
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.READY.value
+        records = read_instances(env, "D04-F-001-CODE")
+        assert [record["ownership"] for record in records] == ["ATTEMPT", "EXTERNAL"]
+        assert all(record["phase"] == FixturePhase.READY.value for record in records)
+        outcome = session.run_workload(
+            qualify=lambda connections: callbacks.append("qualify"),
+            admit=lambda: callbacks.append("admit"),
+            launch=lambda: callbacks.append("launch"),
+            quiesce=lambda identity, timeout: callbacks.append("quiesce"),
+            observe=lambda identity: "EXITED",
+        )
+        assert callbacks == ["qualify", "admit", "launch", "quiesce"]
+        assert outcome.process is None
+        assert len(env.compose.calls("destroy")) == 1
+        assert env.external.calls("destroy") == []
+        cleaned = read_instances(env, "D04-F-001-CODE")
+        assert [record["phase"] for record in cleaned] == ["CLEANED", "CLEANED"]
+        assert cleaned[1]["cleanup"] == {
+            "kind": "EXTERNAL", "destroyed": False, "disposition": "BORROWED_RELEASED",
+        }
+
+
+def test_f03_readiness_failure_consumes_no_admission_or_budget(env):
+    env.compose.ready_error = RuntimeError("authenticated readiness failed")
+    budget = {"count": 0}
+    with engine.single_runner(env.state):
+        state_file = env.state / "state.json"
+        atomic_json(state_file, {"step_attempt_counts": {"code": budget["count"]}})
+        before = state_file.read_bytes()
+        with pytest.raises(FixturePreparationError, match="FIXTURE_READINESS_FAILED") as captured:
+            prepare(manager_for(env), env, specs={"container": owned_spec()})
+        assert captured.value.evidence["pr_id"] == "D04-F"
+        assert captured.value.evidence["stage"] == "CODE"
+        assert captured.value.evidence["fixture_id"] == "container"
+        assert captured.value.evidence["provider"] == "podman-compose"
+        assert captured.value.evidence["phase"] == FixturePhase.PROVISIONED.value
+        assert budget["count"] == 0
+        assert state_file.read_bytes() == before
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["error"]["code"] == "FIXTURE_READINESS_FAILED"
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert env.compose.calls("destroy")
+
+
+def test_f03_qualification_failure_prevents_admission_and_cleans_owned_only(env):
+    specs = {"container": owned_spec(), "alpha": external_spec()}
+    callbacks: list[str] = []
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, fixture_ids=("container", "alpha"), specs=specs)
+
+        def fail(_connections):
+            raise RuntimeError("workload boundary cannot reach fixture")
+
+        with pytest.raises(FixtureExecutionError, match="FIXTURE_QUALIFICATION_FAILED"):
+            session.run_workload(
+                qualify=fail,
+                admit=lambda: callbacks.append("admit"),
+                launch=lambda: callbacks.append("launch"),
+                quiesce=lambda identity, timeout: None,
+                observe=lambda identity: "EXITED",
+            )
+        assert callbacks == []
+        assert len(env.compose.calls("destroy")) == 1
+        assert env.external.calls("destroy") == []
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["error"]["code"] == "FIXTURE_QUALIFICATION_FAILED"
+        assert operation["phase"] == FixturePhase.CLEANED.value
+
+
+def test_f03_exports_must_match_declared_names(env):
+    env.compose.connection_override = {"UNDECLARED": "value"}
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError, match="FIXTURE_EXPORT_MISMATCH"):
+            prepare(manager_for(env), env, specs={"container": owned_spec()})
+        assert env.compose.calls("destroy")
+
+
+def test_f03_readiness_is_bounded_by_the_monotonic_clock(env):
+    env.external.advance_seconds = 500.0
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError, match="FIXTURE_TIMEOUT"):
+            prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["error"]["code"] == "FIXTURE_TIMEOUT"
+        for _kind, _fixture, timeout in env.external.calls("await_ready"):
+            assert timeout >= 1
+        assert all(timeout <= 120 for _kind, _fixture, timeout in env.external.calls("await_ready"))
+
+
+# ---------------------------------------------------------------------------
+# F04: workload boundary, quiescence and cleanup order
+# ---------------------------------------------------------------------------
+
+
+def _owned_two(env):
+    specs = {"container": owned_spec("container", export="FIRST_URL"),
+             "second": owned_spec("second", export="SECOND_URL")}
+    return specs
+
+
+def test_f04_cleanup_is_reverse_order_after_quiescence(env):
+    specs = _owned_two(env)
+    sequence: list[str] = []
+    identity = {"pid": 4242, "boot_id": "boot", "start_ticks": "77"}
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, fixture_ids=("container", "second"), specs=specs)
+        outcome = session.run_workload(
+            qualify=lambda connections: sequence.append("qualify"),
+            admit=lambda: sequence.append("admit"),
+            launch=lambda: (sequence.append("launch"), identity)[1],
+            quiesce=lambda observed, timeout: (sequence.append("quiesce"), None)[1],
+            observe=lambda observed: "EXITED",
+        )
+        assert outcome.process == identity
+        assert sequence == ["qualify", "admit", "launch", "quiesce"]
+        destroyed = [call[1] for call in env.compose.calls("destroy")]
+        assert destroyed == ["second", "container"]
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert operation["workload"] == {"launched": True, "process": identity}
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("launch failed"), TimeoutError("timed out")])
+def test_f04_launch_failure_still_quiesces_then_cleans(env, failure):
+    specs = _owned_two(env)
+    identity = {"pid": 4242}
+    sequence: list[str] = []
+    seen: list = []
+
+    def launch():
+        seen.append(identity)
+        raise failure
+
+    def quiesce(observed, timeout):
+        sequence.append(("quiesce", observed))
+        return seen[0]
+
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, fixture_ids=("container", "second"), specs=specs)
+        with pytest.raises(FixtureExecutionError) as captured:
+            session.run_workload(
+                qualify=lambda connections: sequence.append("qualify"),
+                admit=lambda: sequence.append("admit"),
+                launch=launch,
+                quiesce=quiesce,
+                observe=lambda observed: "EXITED",
+            )
+        assert captured.value.code == "FIXTURE_WORKLOAD_LAUNCH_FAILED"
+        assert sequence[-1][0] == "quiesce"
+        assert sequence[-1][1] is None
+        assert len(env.compose.calls("destroy")) == 2
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["error"]["code"] == "FIXTURE_WORKLOAD_LAUNCH_FAILED"
+        assert operation["phase"] == FixturePhase.CLEANED.value
+
+
+def test_f04_keyboard_interrupt_cleans_up_and_propagates(env):
+    specs = _owned_two(env)
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, fixture_ids=("container", "second"), specs=specs)
+
+        def launch():
+            raise KeyboardInterrupt()
+
+        with pytest.raises(KeyboardInterrupt):
+            session.run_workload(
+                qualify=lambda connections: None,
+                admit=lambda: None,
+                launch=launch,
+                quiesce=lambda identity, timeout: None,
+                observe=lambda identity: "EXITED",
+            )
+        assert len(env.compose.calls("destroy")) == 2
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["error"]["code"] == "FIXTURE_INTERRUPTED"
+        assert operation["phase"] == FixturePhase.CLEANED.value
+
+
+@pytest.mark.parametrize("status, code", [
+    ("ACTIVE", "FIXTURE_WORKLOAD_ACTIVE"),
+    ("UNKNOWN", "FIXTURE_WORKLOAD_UNKNOWN"),
+])
+def test_f04_surviving_or_unknown_process_forbids_destroy(env, status, code):
+    specs = _owned_two(env)
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, fixture_ids=("container", "second"), specs=specs)
+        with pytest.raises(FixtureExecutionError, match=code):
+            session.run_workload(
+                qualify=lambda connections: None,
+                admit=lambda: None,
+                launch=lambda: {"pid": 11},
+                quiesce=lambda identity, timeout: None,
+                observe=lambda identity: status,
+            )
+        assert env.compose.calls("destroy") == []
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+        assert operation["error"]["code"] == code
+
+
+def test_f04_abort_closes_a_prepared_session(env):
+    specs = {"alpha": external_spec()}
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs=specs)
+        session.abort()
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.CLEANED.value
+        assert env.external.calls("destroy") == []
+
+
+# ---------------------------------------------------------------------------
+# F05: partial provisioning, absent and exact owned instances
+# ---------------------------------------------------------------------------
+
+
+def test_f05_crash_before_handle_persist_cleans_exact_instance(env):
+    specs = {"container": owned_spec()}
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        crash_writes(manager.store, instance_phase=FixturePhase.PROVISIONED.value)
+        with pytest.raises(SimulatedCrash):
+            prepare(manager, env, specs=specs)
+        del manager.store.write_instance, manager.store.write_operation
+        instance = read_instances(env, "D04-F-001-CODE")[0]
+        assert instance["phase"] == FixturePhase.PROVISIONING.value
+        assert instance["handle"] is None
+        assert instance["instance_id"] in env.compose.statuses
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].cleaned
+        instance = read_instances(env, "D04-F-001-CODE")[0]
+        assert instance["instance_id"] == results[0].cleaned_instance_ids[0]
+        assert instance["cleanup"] == {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}
+        assert len(env.compose.calls("provision")) == 1
+        assert env.compose.calls("destroy")[0][2] == instance["instance_id"]
+
+
+def test_f05_absent_instance_closes_without_destroy(env):
+    specs = {"container": owned_spec()}
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        crash_writes(manager.store, instance_after=1)
+        with pytest.raises(SimulatedCrash):
+            prepare(manager, env, specs=specs)
+        del manager.store.write_instance, manager.store.write_operation
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].cleaned
+        assert env.compose.calls("destroy") == []
+        assert read_instances(env, "D04-F-001-CODE")[0]["cleanup"]["disposition"] == "ABSENT"
+
+
+# ---------------------------------------------------------------------------
+# F06: pinned original definition versus changed current definition
+# ---------------------------------------------------------------------------
+
+
+def test_f06_recovery_uses_pinned_spec_and_future_operation_uses_new_spec(env):
+    old = {"container": owned_spec(compose_file="tests/old-compose.yaml")}
+    new = {"container": owned_spec(compose_file="tests/new-compose.yaml")}
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        crash_writes(manager.store, instance_after=2)
+        with pytest.raises(SimulatedCrash):
+            prepare(manager, env, specs=old, operation_id="D04-F-001-CODE")
+        del manager.store.write_instance, manager.store.write_operation
+        old_record = read_instances(env, "D04-F-001-CODE")[0]
+        assert old_record["spec"]["settings"]["compose_file"] == "tests/old-compose.yaml"
+    with engine.single_runner(env.state):
+        # A new operation automatically reconciles the pinned old one first.
+        session = prepare(manager_for(env), env, specs=new, operation_id="D04-F-002-CODE")
+        old_operation = read_operation(env, "D04-F-001-CODE")
+        new_operation = read_operation(env, "D04-F-002-CODE")
+        assert old_operation["phase"] == FixturePhase.CLEANED.value
+        assert old_operation["trusted_source"]["revision"] == "candidate-revision"
+        assert new_operation["phase"] == FixturePhase.READY.value
+        assert new_operation["instance_ids"] != old_operation["instance_ids"]
+        provisions = env.compose.calls("provision")
+        assert provisions[0][3]["compose_file"] == "tests/old-compose.yaml"
+        assert provisions[-1][3]["compose_file"] == "tests/new-compose.yaml"
+        assert session.connections
+
+
+# ---------------------------------------------------------------------------
+# F07: fail closed on uncertain ownership, missing evidence and missing provider
+# ---------------------------------------------------------------------------
+
+
+def _crashed_intent(env, specs=None, operation_id="D04-F-001-CODE"):
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        crash_writes(manager.store, instance_after=2)
+        with pytest.raises(SimulatedCrash):
+            prepare(manager, env, specs=specs or {"container": owned_spec()}, operation_id=operation_id)
+        del manager.store.write_instance, manager.store.write_operation
+
+
+def test_f07_unknown_ownership_stops_without_destroy(env):
+    _crashed_intent(env)
+    instance = read_instances(env, "D04-F-001-CODE")[0]
+    env.compose.status_override[instance["instance_id"]] = FixtureStatus.UNKNOWN
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert not results[0].cleaned
+        assert results[0].code == "FIXTURE_CLEANUP_UNCERTAIN"
+        assert env.compose.calls("destroy") == []
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+        assert read_instances(env, "D04-F-001-CODE")[0]["phase"] == FixturePhase.UNCERTAIN.value
+
+
+def test_f07_missing_instance_record_stops_without_effects(env):
+    _crashed_intent(env)
+    store = FixtureStore(env.state)
+    instance = read_instances(env, "D04-F-001-CODE")[0]
+    store.instance_path(instance["instance_id"]).unlink()
+    calls_before = len(env.ledger)
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert not results[0].cleaned
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert len(env.ledger) == calls_before
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.UNCERTAIN.value
+
+
+def test_f07_malformed_snapshot_stops_without_provider_calls(env):
+    _crashed_intent(env)
+    store = FixtureStore(env.state)
+    instance = read_instances(env, "D04-F-001-CODE")[0]
+    instance["spec"] = None
+    atomic_json(store.instance_path(instance["instance_id"]), instance)
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].code == "FIXTURE_SPEC_INVALID"
+        assert env.compose.calls("inspect") == []
+        assert env.compose.calls("destroy") == []
+
+
+def test_f07_missing_registered_provider_stops_without_destroy(env):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    with engine.single_runner(env.state):
+        registry = FixtureRegistry({"external": env.external})
+        recovery = FixtureRecovery(store=FixtureStore(env.state), registry=registry, clock=env.clock)
+        results = recovery.reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].code == "FIXTURE_PROVIDER_UNAVAILABLE"
+        assert env.compose.calls("destroy") == []
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.UNCERTAIN.value
+
+
+def test_f07_missing_trusted_root_stops_without_provider_calls(env):
+    _crashed_intent(env)
+    env.trusted.rmdir()
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].code == "FIXTURE_SOURCE_UNAVAILABLE"
+        assert env.compose.calls("inspect") == []
+        assert read_instances(env, "D04-F-001-CODE")[0]["phase"] == FixturePhase.UNCERTAIN.value
+
+
+def test_f07_symlinked_record_is_uncertain(env):
+    _crashed_intent(env)
+    store = FixtureStore(env.state)
+    instance = read_instances(env, "D04-F-001-CODE")[0]
+    target = env.tmp_path / "outside.json"
+    target.write_text(json.dumps(instance))
+    path = store.instance_path(instance["instance_id"])
+    path.unlink()
+    path.symlink_to(target)
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert env.compose.calls("inspect") == []
+        assert path.is_symlink()
+
+
+# ---------------------------------------------------------------------------
+# F08: interrupted cleanup survives and retries the same identity
+# ---------------------------------------------------------------------------
+
+
+def test_f08_cleanup_pending_retries_the_original_instance(env):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    instance = read_instances(env, "D04-F-001-CODE")[0]
+    env.compose.destroy_error = RuntimeError("podman cleanup failed")
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert not results[0].cleaned
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.CLEANUP_PENDING.value
+        pending = read_instances(env, "D04-F-001-CODE")[0]
+        assert pending["phase"] == FixturePhase.CLEANUP_PENDING.value
+        assert pending["error"]["code"] == "FIXTURE_CLEANUP_FAILED"
+        assert pending["instance_id"] == instance["instance_id"]
+    env.compose.destroy_error = None
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].cleaned
+        cleaned = read_instances(env, "D04-F-001-CODE")[0]
+        assert cleaned["instance_id"] == instance["instance_id"]
+        assert cleaned["cleanup"]["disposition"] == "DESTROYED"
+        assert [call[2] for call in env.compose.calls("destroy")] == [instance["instance_id"]] * 2
+
+
+# ---------------------------------------------------------------------------
+# F09: preparation failure is distinct from an admitted agent failure
+# ---------------------------------------------------------------------------
+
+
+def test_f09_fixture_preparation_never_writes_agent_budgets(env):
+    source = (Path(__file__).resolve().parents[1] / "src" / "codegrinder" / "fixture_lifecycle.py").read_text()
+    assert "step_attempt_counts" not in source
+    env.external.provision_error = RuntimeError("runtime unavailable")
+    with engine.single_runner(env.state):
+        state_file = env.state / "state.json"
+        atomic_json(state_file, {"prs": {"D04-F": {"step_attempt_counts": {"code": 2}}}})
+        before = state_file.read_bytes()
+        with pytest.raises(FixturePreparationError, match="FIXTURE_PROVISION_FAILED"):
+            prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        assert state_file.read_bytes() == before
+
+
+# ---------------------------------------------------------------------------
+# F10: launch recovery never replays and never invents a coding result
+# ---------------------------------------------------------------------------
+
+
+def test_f10_restart_from_launching_probes_and_stops_on_unknown(env):
+    specs = {"container": owned_spec()}
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        crash_writes(manager.store, operation_phase=FixturePhase.ACTIVE.value)
+        session = prepare(manager, env, specs=specs)
+        with pytest.raises(SimulatedCrash):
+            session.run_workload(
+                qualify=lambda connections: None,
+                admit=lambda: None,
+                launch=lambda: {"pid": 99},
+                quiesce=lambda identity, timeout: None,
+                observe=lambda identity: "EXITED",
+            )
+        del manager.store.write_instance, manager.store.write_operation
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.LAUNCHING.value
+        assert operation["workload"]["process"] is None
+    with engine.single_runner(env.state):
+        results = recovery_for(env, observe=lambda identity: "UNKNOWN").reconcile(
+            operation_id="D04-F-001-CODE"
+        )
+        assert not results[0].cleaned
+        assert results[0].code == "FIXTURE_WORKLOAD_UNKNOWN"
+        assert env.compose.calls("destroy") == []
+        assert len(env.compose.calls("provision")) == 1
+
+
+@pytest.mark.parametrize("status", ["ACTIVE", "UNKNOWN"])
+def test_f10_active_or_unknown_process_blocks_recovery_cleanup(env, status):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = store.read_operation("D04-F-001-CODE")
+    operation["phase"] = FixturePhase.ACTIVE.value
+    operation["workload"] = {"launched": True, "process": {"pid": 1234, "boot_id": "b", "start_ticks": "7"}}
+    store.write_operation(operation)
+    with engine.single_runner(env.state):
+        results = recovery_for(env, observe=lambda identity: status).reconcile(
+            operation_id="D04-F-001-CODE"
+        )
+        assert not results[0].cleaned
+        assert env.compose.calls("destroy") == []
+        assert len(env.compose.calls("provision")) == 1
+    with engine.single_runner(env.state):
+        results = recovery_for(env, observe=lambda identity: "EXITED").reconcile(
+            operation_id="D04-F-001-CODE"
+        )
+        assert results[0].cleaned
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.CLEANED.value
+
+
+# ---------------------------------------------------------------------------
+# F11: redaction of transient connection and provider material
+# ---------------------------------------------------------------------------
+
+
+def _state_bytes(state: Path) -> bytes:
+    chunks = []
+    for path in sorted(state.rglob("*")):
+        if path.is_file():
+            chunks.append(path.read_bytes())
+    return b"\n".join(chunks)
+
+
+def test_f11_connection_environment_is_never_persisted_or_rendered(env):
+    env.external.connection_override = {"ALPHA_URL": SECRET}
+    os.environ["FIXTURE_AMBIENT_SENTINEL"] = SECRET
+    try:
+        with engine.single_runner(env.state):
+            session = prepare(manager_for(env), env, specs={"alpha": external_spec()})
+            assert session.connections
+            redacted = session.redacted()
+            assert SECRET not in json.dumps(redacted)
+            assert "environment" not in json.dumps(redacted)
+            assert SECRET.encode() not in _state_bytes(env.state)
+            session.run_workload(
+                qualify=lambda connections: None, admit=lambda: None, launch=lambda: None,
+                quiesce=lambda identity, timeout: None, observe=lambda identity: "EXITED",
+            )
+        assert SECRET.encode() not in _state_bytes(env.state)
+    finally:
+        os.environ.pop("FIXTURE_AMBIENT_SENTINEL", None)
+
+
+def test_f11_provider_exception_text_never_escapes(env):
+    env.external.advance_seconds = 0
+    env.external.ready_error = RuntimeError("provider failed with " + SECRET)
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError) as captured:
+            prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        assert SECRET not in str(captured.value)
+        assert SECRET not in repr(captured.value)
+        assert SECRET not in json.dumps(captured.value.evidence)
+        assert SECRET.encode() not in _state_bytes(env.state)
+
+
+def test_f11_redacted_view_contains_only_safe_identities(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        view = FixtureStore(env.state).redacted_operation("D04-F-001-CODE")
+        assert view["operation_id"] == "D04-F-001-CODE"
+        assert view["pr_id"] == "D04-F"
+        assert view["stage"] == "CODE"
+        assert view["provenance_sha256"]
+        assert view["source_revision"] == "candidate-revision"
+        assert "trusted_root" not in json.dumps(view)
+        assert "private_directory" not in json.dumps(view)
+        assert view["fixtures"][0]["instance_id"]
+
+
+# ---------------------------------------------------------------------------
+# F12: existing fail-closed public behavior and module isolation
+# ---------------------------------------------------------------------------
+
+
+def test_f12_public_fixture_execution_remains_refused(tmp_path):
+    roadmap = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    guide = tmp_path / "guide.md"
+    guide.write_text("# Guide\n")
+    state = tmp_path / "state"
+    roadmap_file = tmp_path / "roadmap.md"
+    roadmap_file.write_text(roadmap.read_text().replace("### Checks", "### Fixtures\n- alpha\n\n### Checks", 1))
+    context = engine.WorkflowContext(repo, roadmap_file, state, guide=guide)
+    with pytest.raises(engine.StopWorkflow, match="FIXTURE_EXECUTION_UNAVAILABLE"):
+        engine.DefaultOrchestrator(context)
+    assert not state.exists()
+
+
+def test_f12_lifecycle_module_does_not_wire_public_execution():
+    source = (Path(__file__).resolve().parents[1] / "src" / "codegrinder" / "fixture_lifecycle.py").read_text()
+    for forbidden in ("from .engine", "import engine", "step_attempt_counts",
+                      "os.environ", "subprocess."):
+        assert forbidden not in source
+
+
+def test_f12_engine_atomic_json_alias_is_preserved(tmp_path):
+    path = tmp_path / "record.json"
+    engine.atomic_json(path, {"value": 1})
+    assert path.read_text() == json.dumps({"value": 1}, indent=2, sort_keys=True) + "\n"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o077 == 0
+
+
+# ---------------------------------------------------------------------------
+# Record-store hardening and lock/error surface
+# ---------------------------------------------------------------------------
+
+
+def test_record_store_rejects_wide_permissions_and_missing_directories(env):
+    _crashed_intent(env)
+    store = FixtureStore(env.state)
+    instance = read_instances(env, "D04-F-001-CODE")[0]
+    path = store.instance_path(instance["instance_id"])
+    path.chmod(0o644)
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert env.compose.calls("inspect") == []
+
+
+def test_operation_identity_reuse_is_rejected(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_OPERATION_EXISTS"):
+            prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        assert len(env.external.calls("provision")) == 1
+
+
+def test_registry_rejects_unsupported_provider_names():
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_PROVIDER_UNAVAILABLE"):
+        FixtureRegistry({"process": FakeProvider([], "process")})
+    assert FixtureRegistry({"external": FakeProvider([], "external")}).names() == ("external",)
+
+
+def test_operator_ownership_is_unavailable_for_workflow_attempts(env):
+    spec = external_spec()
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        session = prepare(manager, env, specs={"alpha": spec})
+        assert session.connections
+        operation = read_operation(env, "D04-F-001-CODE")
+        operation["workload"] = {"launched": True, "process": None}
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_OPERATION_NOT_FOUND"):
+            FixtureStore(env.state).redacted_operation("unknown-operation")
+
+
+# ---------------------------------------------------------------------------
+# Additional boundary, negative and recovery-state coverage
+# ---------------------------------------------------------------------------
+
+
+import copy  # noqa: E402
+
+
+def valid_records(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = store.read_operation("D04-F-001-CODE")
+    records = read_instances(env, "D04-F-001-CODE")
+    return copy.deepcopy(operation), copy.deepcopy(records[0])
+
+
+def _mutate_operation(mutation):
+    def apply(operation):
+        mutation(operation)
+    return apply
+
+
+OPERATION_MUTATIONS = [
+    lambda value: value.update(schema="wrong"),
+    lambda value: value.update(operation_id=""),
+    lambda value: value.update(pr_id=""),
+    lambda value: value.update(stage="PLAN"),
+    lambda value: value.update(trusted_source=None),
+    lambda value: value["trusted_source"].update(root="relative/path"),
+    lambda value: value["trusted_source"].update(revision=""),
+    lambda value: value["trusted_source"].update(digest="0" * 64),
+    lambda value: value.update(instance_ids=[]),
+    lambda value: value.update(instance_ids=["short"]),
+    lambda value: value.update(instance_ids=["0" * 32, "0" * 32]),
+    lambda value: value.update(phase="BROKEN"),
+    lambda value: value.update(workload=None),
+    lambda value: value["workload"].update(launched="yes"),
+    lambda value: value["workload"].update(process=7),
+    lambda value: value.update(error={"code": "X"}),
+]
+
+
+@pytest.mark.parametrize("mutation", OPERATION_MUTATIONS)
+def test_operation_record_validation_rejects_malformed_evidence(env, mutation):
+    operation, _record = valid_records(env)
+    mutation(operation)
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_RECORD_INVALID"):
+        _validate_operation(operation)
+
+
+INSTANCE_MUTATIONS = [
+    lambda value: value.update(schema="wrong"),
+    lambda value: value.update(operation_id=""),
+    lambda value: value.update(pr_id=""),
+    lambda value: value.update(stage="PLAN"),
+    lambda value: value.update(fixture_id="Bad"),
+    lambda value: value.update(provider="process"),
+    lambda value: value.update(instance_id="bad"),
+    lambda value: value.update(sequence=-1),
+    lambda value: value.update(ownership="BROKEN"),
+    lambda value: value.update(ownership="OPERATOR"),
+    lambda value: value.update(ownership="EXTERNAL"),
+    lambda value: value["trusted_source"].update(root="/elsewhere"),
+    lambda value: value.update(spec_sha256="0" * 64),
+    lambda value: value.update(spec=None),
+    lambda value: value.update(context=None),
+    lambda value: value["context"].update(instance_id="0" * 32),
+    lambda value: value["context"].update(private_directory="/tmp/escape"),
+    lambda value: value["context"].update(timeout_seconds=0),
+    lambda value: value.update(handle={"fixture_id": "alpha"}),
+    lambda value: value["handle"].update(instance_id="0" * 32),
+    lambda value: value.update(phase="BROKEN"),
+    lambda value: value.update(error={"code": "X"}),
+    lambda value: value.update(cleanup={"kind": "OWNED"}),
+]
+
+
+@pytest.mark.parametrize("mutation", INSTANCE_MUTATIONS)
+def test_instance_record_validation_rejects_malformed_evidence(env, mutation):
+    operation, record = valid_records(env)
+    mutation(record)
+    with pytest.raises(FixtureLifecycleError):
+        _validate_instance(
+            record, expected_operation_id=operation["operation_id"],
+            store=FixtureStore(env.state), operation=operation,
+        )
+
+
+def test_spec_snapshot_rejects_non_primitive_values():
+    spec = FixtureSpec(
+        "alpha", "external", 60,
+        {"environment": ["ALPHA_URL"], "unsupported": object()},
+        {"type": "http", "endpoint": "${env.ALPHA_URL}"},
+        {"ALPHA_URL": "${env.ALPHA_URL}"},
+    )
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_SPEC_INVALID"):
+        _spec_snapshot(spec)
+
+
+def test_resolve_rejects_invalid_preparation_inputs(env):
+    manager = manager_for(env)
+    spec = external_spec()
+    not_a_directory = env.tmp_path / "file"
+    not_a_directory.write_text("x")
+    cases = [
+        ({"operation_id": "bad id"}, "FIXTURE_CONFIG_INVALID"),
+        ({"pr_id": ""}, "FIXTURE_CONFIG_INVALID"),
+        ({"stage": "PLAN"}, "FIXTURE_CONFIG_INVALID"),
+        ({"trusted_root": Path("relative")}, "FIXTURE_SOURCE_INVALID"),
+        ({"trusted_root": not_a_directory}, "FIXTURE_SOURCE_INVALID"),
+        ({"source_revision": ""}, "FIXTURE_SOURCE_INVALID"),
+        ({"fixture_ids": "alpha"}, "FIXTURE_CONFIG_INVALID"),
+        ({"specs": []}, "FIXTURE_CONFIG_INVALID"),
+        ({"fixture_ids": ["Bad"]}, "FIXTURE_CONFIG_INVALID"),
+    ]
+    base = {
+        "operation_id": "D04-F-001-CODE", "pr_id": "D04-F", "stage": "CODE",
+        "fixture_ids": ["alpha"], "specs": {"alpha": spec},
+        "trusted_root": env.trusted, "source_revision": "rev",
+    }
+    for override, code in cases:
+        with pytest.raises(FixtureLifecycleError, match=code):
+            manager.prepare(**{**base, **override})
+        assert env.ledger == []
+
+
+def test_resolve_rejects_operator_ownership_for_workflow_attempts(env, monkeypatch):
+    monkeypatch.setattr(fixture_lifecycle, "_ownership_for", lambda spec: FixtureOwnership.OPERATOR)
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_OWNERSHIP_INVALID"):
+        manager_for(env).prepare(
+            operation_id="D04-F-001-CODE", pr_id="D04-F", stage="CODE",
+            fixture_ids=["alpha"], specs={"alpha": external_spec()},
+            trusted_root=env.trusted, source_revision="rev",
+        )
+
+
+def test_manager_provider_validation_and_identity_failures(env):
+    with engine.single_runner(env.state):
+        env.external.validate_error = RuntimeError("bad provider settings")
+        with pytest.raises(FixturePreparationError, match="FIXTURE_VALIDATION_FAILED"):
+            prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        assert env.external.calls("provision") == []
+    with engine.single_runner(env.state):
+        env.external.validate_error = None
+        env.external.handle_override = FixtureHandle(
+            "alpha", "external", "0" * 32, FixtureOwnership.EXTERNAL, ()
+        )
+        with pytest.raises(FixturePreparationError, match="FIXTURE_IDENTITY_MISMATCH"):
+            prepare(manager_for(env), env, specs={"alpha": external_spec()}, operation_id="D04-F-002-CODE")
+    with engine.single_runner(env.state):
+        env.external.handle_override = None
+        env.external.connection_factory = lambda handle, context: {}
+        with pytest.raises(FixturePreparationError, match="FIXTURE_EXPORT_MISMATCH"):
+            prepare(manager_for(env), env, specs={"alpha": external_spec()}, operation_id="D04-F-003-CODE")
+
+
+def test_manager_provision_timeout_is_bounded(env):
+    env.external.advance_seconds = 500.0
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError, match="FIXTURE_TIMEOUT"):
+            prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        assert read_operation(env, "D04-F-001-CODE")["error"]["code"] == "FIXTURE_TIMEOUT"
+
+
+def test_preparation_failure_cleanup_uncertainty_is_retained(env):
+    env.compose.ready_error = RuntimeError("readiness failed")
+    env.compose.destroy_error = RuntimeError("destroy failed")
+    with engine.single_runner(env.state):
+        with pytest.raises(FixturePreparationError, match="FIXTURE_READINESS_FAILED") as captured:
+            prepare(manager_for(env), env, specs={"container": owned_spec()})
+        assert captured.value.cleanup_phase == FixturePhase.CLEANUP_PENDING.value
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.CLEANUP_PENDING.value
+    env.compose.destroy_error = None
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].cleaned
+        assert read_operation(env, "D04-F-001-CODE")["error"]["code"] == "FIXTURE_READINESS_FAILED"
+
+
+def test_empty_session_runs_the_boundary_without_records(env):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, fixture_ids=(), specs={})
+        sequence = []
+        outcome = session.run_workload(
+            qualify=lambda connections: sequence.append(("qualify", connections)),
+            admit=lambda: sequence.append("admit"),
+            launch=lambda: sequence.append("launch"),
+            quiesce=lambda identity, timeout: sequence.append("quiesce"),
+            observe=lambda identity: "EXITED",
+        )
+        assert outcome.process is None
+        assert sequence == [("qualify", ()), "admit", "launch", "quiesce"]
+        session.abort()
+        assert session.operation_id is None
+        assert not (env.state / "fixtures").exists()
+
+
+@pytest.mark.parametrize("callback, code", [
+    ("qualification", "FIXTURE_QUALIFICATION_FAILED"),
+    ("admission", "FIXTURE_ADMISSION_FAILED"),
+])
+def test_session_callback_failures_clean_without_launch(env, callback, code):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        launched = []
+
+        def qualify(connections):
+            if callback == "qualification":
+                raise RuntimeError("boundary failed")
+
+        def admit():
+            if callback == "admission":
+                raise RuntimeError("admission failed")
+
+        with pytest.raises(FixtureExecutionError, match=code):
+            session.run_workload(
+                qualify=qualify, admit=admit, launch=lambda: launched.append(True),
+                quiesce=lambda identity, timeout: None, observe=lambda identity: "EXITED",
+            )
+        assert launched == []
+        assert env.compose.calls("destroy")
+
+
+@pytest.mark.parametrize("callback", ["qualification", "admission"])
+def test_session_interrupts_clean_and_propagate(env, callback):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+
+        def qualify(connections):
+            if callback == "qualification":
+                raise KeyboardInterrupt()
+
+        def admit():
+            if callback == "admission":
+                raise KeyboardInterrupt()
+
+        with pytest.raises(KeyboardInterrupt):
+            session.run_workload(
+                qualify=qualify, admit=admit, launch=lambda: None,
+                quiesce=lambda identity, timeout: None, observe=lambda identity: "EXITED",
+            )
+        assert env.compose.calls("destroy")
+
+
+def test_session_quiesce_failure_retains_evidence_and_blocks_destroy(env):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+
+        def quiesce(identity, timeout):
+            raise RuntimeError("quiesce failed")
+
+        with pytest.raises(FixtureExecutionError, match="FIXTURE_WORKLOAD_UNKNOWN"):
+            session.run_workload(
+                qualify=lambda connections: None, admit=lambda: None,
+                launch=lambda: {"pid": 1}, quiesce=quiesce,
+                observe=lambda identity: "UNKNOWN",
+            )
+        assert env.compose.calls("destroy") == []
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+
+
+def test_session_quiesce_interrupt_retains_evidence(env):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+
+        def quiesce(identity, timeout):
+            raise KeyboardInterrupt()
+
+        with pytest.raises(KeyboardInterrupt):
+            session.run_workload(
+                qualify=lambda connections: None, admit=lambda: None,
+                launch=lambda: {"pid": 1}, quiesce=quiesce,
+                observe=lambda identity: "EXITED",
+            )
+        assert env.compose.calls("destroy") == []
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.UNCERTAIN.value
+
+
+def test_session_observation_failure_is_unknown_and_blocks_destroy(env):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+
+        def observe(identity):
+            raise RuntimeError("probe failed")
+
+        with pytest.raises(FixtureExecutionError, match="FIXTURE_WORKLOAD_UNKNOWN"):
+            session.run_workload(
+                qualify=lambda connections: None, admit=lambda: None,
+                launch=lambda: {"pid": 1}, quiesce=lambda identity, timeout: None,
+                observe=observe,
+            )
+        assert env.compose.calls("destroy") == []
+
+
+def test_session_cleanup_failure_surfaces_as_cleanup_error(env):
+    env.compose.destroy_error = RuntimeError("destroy failed")
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        with pytest.raises(FixtureCleanupError, match="FIXTURE_CLEANUP_INCOMPLETE"):
+            session.run_workload(
+                qualify=lambda connections: None, admit=lambda: None, launch=lambda: None,
+                quiesce=lambda identity, timeout: None, observe=lambda identity: "EXITED",
+            )
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.CLEANUP_PENDING.value
+
+
+def test_session_abort_cleanup_failure_surfaces(env):
+    env.compose.destroy_error = RuntimeError("destroy failed")
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        with pytest.raises(FixtureCleanupError):
+            session.abort()
+        assert env.compose.calls("destroy")
+
+
+def test_recovery_quiesces_exited_launch_evidence_without_replaying(env):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = store.read_operation("D04-F-001-CODE")
+    operation["phase"] = FixturePhase.QUIESCING.value
+    operation["workload"] = {"launched": True, "process": {"pid": 55}}
+    store.write_operation(operation)
+    quiesced = []
+    with engine.single_runner(env.state):
+        results = recovery_for(env, observe=lambda identity: "EXITED").reconcile(
+            operation_id="D04-F-001-CODE",
+            quiesce=lambda identity, timeout: quiesced.append(identity),
+        )
+        assert results[0].cleaned
+        assert quiesced == [{"pid": 55}]
+        assert len(env.compose.calls("provision")) == 1
+        assert env.compose.calls("destroy")
+
+
+def test_recovery_quiesce_failure_stops(env):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = store.read_operation("D04-F-001-CODE")
+    operation["phase"] = FixturePhase.ACTIVE.value
+    operation["workload"] = {"launched": True, "process": {"pid": 55}}
+    store.write_operation(operation)
+
+    def quiesce(identity, timeout):
+        raise RuntimeError("failed")
+
+    with engine.single_runner(env.state):
+        results = recovery_for(env, observe=lambda identity: "EXITED").reconcile(
+            operation_id="D04-F-001-CODE", quiesce=quiesce,
+        )
+        assert results[0].code == "FIXTURE_QUIESCE_FAILED"
+        assert env.compose.calls("destroy") == []
+
+
+def test_recovery_cleanup_pending_with_live_process_stops(env):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = store.read_operation("D04-F-001-CODE")
+    operation["phase"] = FixturePhase.CLEANUP_PENDING.value
+    operation["workload"] = {"launched": True, "process": {"pid": 55}}
+    store.write_operation(operation)
+    with engine.single_runner(env.state):
+        results = recovery_for(env, observe=lambda identity: "ACTIVE").reconcile(
+            operation_id="D04-F-001-CODE"
+        )
+        assert results[0].code == "FIXTURE_WORKLOAD_ACTIVE"
+        assert env.compose.calls("destroy") == []
+
+
+@pytest.mark.parametrize("phase, launched", [
+    (FixturePhase.INTENT.value, True),
+    (FixturePhase.READY.value, True),
+    (FixturePhase.ACTIVE.value, False),
+])
+def test_recovery_rejects_inconsistent_launch_evidence(env, phase, launched):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = store.read_operation("D04-F-001-CODE")
+    operation["phase"] = phase
+    operation["workload"] = {"launched": launched, "process": None}
+    store.write_operation(operation)
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert env.compose.calls("destroy") == []
+
+
+def test_recovery_cleaned_operation_with_unclean_instance_is_uncertain(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+        store = FixtureStore(env.state)
+        operation = store.read_operation("D04-F-001-CODE")
+        operation["phase"] = FixturePhase.CLEANED.value
+        store.write_operation(operation)
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.UNCERTAIN.value
+
+
+def test_recovery_uncertain_operation_has_no_effects(env):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = store.read_operation("D04-F-001-CODE")
+    operation["phase"] = FixturePhase.UNCERTAIN.value
+    operation["error"] = {"code": "FIXTURE_CLEANUP_UNCERTAIN", "phase": FixturePhase.CLEANUP_PENDING.value}
+    store.write_operation(operation)
+    calls_before = len(env.ledger)
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].code == "FIXTURE_CLEANUP_UNCERTAIN"
+        assert len(env.ledger) == calls_before
+
+
+def test_recovery_filters_operations_by_pr_and_stage(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+        assert recovery_for(env).reconcile(pr_id="OTHER", stage="CODE") == ()
+        assert recovery_for(env).reconcile(pr_id="D04-F", stage="VERIFY") == ()
+
+
+def test_recovery_explicit_unknown_operation_is_an_error(env):
+    with engine.single_runner(env.state):
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_OPERATION_NOT_FOUND"):
+            recovery_for(env).reconcile(operation_id="missing-operation")
+
+
+def test_recovery_reports_malformed_operation_and_orphan_instance_records(env):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    instance = read_instances(env, "D04-F-001-CODE")[0]
+    operation_path = store.operation_path("D04-F-001-CODE")
+    operation_path.unlink()
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile()
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert results[0].operation_id == "D04-F-001-CODE"
+        assert env.compose.calls("destroy") == []
+        assert store.read_instance(instance["instance_id"])["instance_id"] == instance["instance_id"]
+    atomic_json(operation_path, {"schema": SCHEMA})
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile()
+        assert any(result.code == "FIXTURE_RECORD_INVALID" for result in results)
+
+
+def test_store_rejects_malformed_oversized_and_non_file_records(env):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    instance = read_instances(env, "D04-F-001-CODE")[0]
+    path = store.instance_path(instance["instance_id"])
+    path.write_text("{not json")
+    path.chmod(0o600)
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert any(result.code == "FIXTURE_RECORD_INVALID" for result in results)
+    path.unlink()
+    path.write_text("x" * ((1 << 20) + 1))
+    path.chmod(0o600)
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert any(result.code == "FIXTURE_RECORD_INVALID" for result in results)
+    path.unlink()
+    path.mkdir(mode=0o700)
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert any(result.code == "FIXTURE_RECORD_INVALID" for result in results)
+
+
+def test_store_rejects_wide_or_symlinked_storage_directories(env):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    store.operations.chmod(0o755)
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_RECORD_INVALID"):
+        with engine.single_runner(env.state):
+            recovery_for(env).reconcile()
+    store.operations.chmod(0o700)
+    moved = env.tmp_path / "operations-moved"
+    store.operations.rename(moved)
+    store.operations.symlink_to(moved)
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_RECORD_INVALID"):
+        with engine.single_runner(env.state):
+            recovery_for(env).reconcile()
+
+
+def test_redacted_view_reports_missing_or_invalid_instance_evidence(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    instance = read_instances(env, "D04-F-001-CODE")[0]
+    path = store.instance_path(instance["instance_id"])
+    path.unlink()
+    view = store.redacted_operation("D04-F-001-CODE")
+    assert view["fixtures"][0]["error_code"] == "FIXTURE_RECORD_INVALID"
+    instance["spec"] = None
+    atomic_json(path, instance)
+    view = store.redacted_operation("D04-F-001-CODE")
+    assert view["fixtures"][0]["error_code"] == "FIXTURE_SPEC_INVALID"
+
+
+def test_registry_missing_and_invalid_provider_lookups(env):
+    registry = FixtureRegistry({"external": env.external})
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_PROVIDER_UNAVAILABLE"):
+        registry.provider_for("podman-compose")
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_PROVIDER_UNAVAILABLE"):
+        registry.provider_for(None)
+    empty = FixtureRegistry({})
+    assert empty.names() == ()
+    with pytest.raises(FixtureLifecycleError):
+        FixtureRegistry([])
+
+
+def test_f06_provider_selection_is_pinned_per_operation(env):
+    old = {"container": owned_spec()}
+    replacement = {"alpha": external_spec("alpha", "ALPHA_URL")}
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        crash_writes(manager.store, instance_after=2)
+        with pytest.raises(SimulatedCrash):
+            prepare(manager, env, specs=old, operation_id="D04-F-001-CODE")
+        del manager.store.write_instance, manager.store.write_operation
+    with engine.single_runner(env.state):
+        prepare(
+            manager_for(env), env, specs=replacement,
+            fixture_ids=("alpha",), operation_id="D04-F-002-CODE",
+        )
+        old_operation = read_operation(env, "D04-F-001-CODE")
+        new_operation = read_operation(env, "D04-F-002-CODE")
+        assert old_operation["phase"] == FixturePhase.CLEANED.value
+        assert new_operation["phase"] == FixturePhase.READY.value
+        assert env.compose.calls("destroy")[0][1] == "container"
+        assert env.external.calls("provision")[0][1] == "alpha"
+        assert read_instances(env, "D04-F-002-CODE")[0]["provider"] == "external"

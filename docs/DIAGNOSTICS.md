@@ -157,6 +157,13 @@ the saved PR checkpoint or execution journals. All categories share lazy
 local inputs where appropriate; there is no recursive state inventory in
 the default overview.
 
+FIXTURE-02's private lifecycle journal under `fixtures/` is implemented but
+not yet included in `grind explain`, and there is no public fixture CLI
+command. Fixture-enabled run/resume still fail closed with
+`FIXTURE_EXECUTION_UNAVAILABLE`. Diagnostics must never render a transient
+fixture connection environment or credential value when fixture inspection
+is added by a later PR.
+
 ## Troubleshooting
 
 | Question | Command |

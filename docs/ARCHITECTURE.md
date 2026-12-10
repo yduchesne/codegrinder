@@ -495,6 +495,10 @@ Codegrinder does **not** keep its operational checkpoint inside the project's Gi
 ├── logs/
 │   ├── _run/
 │   └── <PR-ID>/
+├── fixtures/
+│   ├── operations/
+│   ├── instances/
+│   └── private/
 └── ... other workflow artifacts / checkpoints
 ```
 
@@ -503,6 +507,35 @@ The `<workflow-id>` is the **first 20 lowercase hexadecimal characters** (`0`–
 `state.json` is the durable **workflow index/checkpoint**, not a substitute for GitHub or the worktree. It records frozen workflow inputs/adapter identities and per-PR progress: current stage, fixup count, plan/feedback and coding-result references, published PR number/URL/HEAD, accepted review HEAD, merge evidence, and the current execution record (attempt ID, stage, status, baseline, process identity, recovery decision, and terminal evidence where available). The per-attempt JSON files form an audit journal so an interrupted `RUNNING` checkpoint can be correlated with a **specific** invocation. They include baseline Git HEAD, fingerprint of tracked/staged/untracked worktree changes, process identity (including Linux boot and process-start identifiers when available), and sanitized terminal evidence. Raw agent transcripts and secrets are not copied into these records.
 
 State and attempt-journal writes use atomic replacement and file/directory `fsync`. The workflow has a single-runner lock; another invocation cannot concurrently mutate the same workflow. The orchestrator uses its saved state to decide **what to inspect**; it does not interpret saved stage labels or `DONE` as proof that external operations happened.
+
+### Fixture lifecycle journal (internal, FIXTURE-02)
+
+FIXTURE-02 adds an internal, provider-neutral fixture lifecycle implementation
+inside the workflow state root. It is not reachable from `grind run`,
+`grind resume`, `grind explain` or any CLI command, and fixture-enabled public
+execution still fails with `FIXTURE_EXECUTION_UNAVAILABLE`.
+
+The private `fixtures/` tree is protected by `0700` directories and `0600`
+records. `operations/` journals one fixture set for one intended
+`CODE`, `CODE_FIXUP` or `VERIFY` Step Attempt; `instances/` journals one
+unpredictable resource-allocation identity per required fixture, including the
+validated original declaration snapshot, its canonical SHA-256, trusted-source
+provenance and non-secret provider context. `private/` is bounded provider
+scratch space. Connection environments and credential values are never
+written to these records, ordinary attempt journals, prompts or diagnostics.
+
+Intent is durable before any provider effect. Each completed phase is atomically
+replaced and fsynced. The explicit phases are `INTENT`, `PROVISIONING`,
+`PROVISIONED`, `READY`, `LAUNCHING`, `ACTIVE`, `QUIESCING`,
+`CLEANUP_PENDING`, `CLEANED` and `UNCERTAIN`; failures retain a separate safe
+error code and phase instead of a fabricated successful state. Owned resources
+are destroyed only after the workload process is proven `EXITED`, in reverse
+acquisition order, and only after provider inspection tied to the original
+instance. Borrowed external fixtures are never destroyed. Recovery reads the
+pinned private snapshot, never current TOML, and never replays an uncertain
+workload launch. The manager requires the existing single-runner lock; it does
+not nest or replace it. JSON writes are shared with the original
+`engine.atomic_json` contract; that import remains available.
 
 ## Read-only diagnostic collection
 

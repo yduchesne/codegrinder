@@ -270,8 +270,9 @@ contracts and boundaries.
 ## Fixture terms
 
 See [Fixture architecture](FIXTURE_ARCHITECTURE.md) for the normative design.
-FIXTURE-01 implements declarations/contracts only; remaining lifecycle and
-CLI behavior is planned.
+FIXTURE-02 implements internal declarations, provider contracts, lifecycle,
+persistence and recovery only; public fixture execution and CLI behavior
+remain unavailable.
 
 | Term | Definition and boundary |
 | --- | --- |
@@ -279,7 +280,9 @@ CLI behavior is planned.
 | **FixtureSpec** | Immutable, validated non-secret named provider declaration. |
 | **FixtureProvider** | Provider-specific service provisioning, readiness, inspection and owned cleanup contract; not a SandboxProvider. |
 | **FixtureManager** | Orchestrator-owned resolver and lifecycle/recovery coordinator. |
-| **Fixture instance** | One uniquely identified service allocation or borrowed-service binding, scoped to an attempt or an explicit operator operation. |
+| **Fixture instance** | One uniquely identified service allocation or borrowed-service binding, scoped to an attempt or an explicit operator operation. Its unpredictable `instance_id` is distinct from the logical fixture ID and the Step Attempt operation ID. |
+| **Fixture operation** | One internal fixture set for one intended `CODE`, `CODE_FIXUP` or `VERIFY` Step Attempt, identified by the journaled attempt ID rather than the one-based agent budget number. |
+| **Fixture lifecycle journal** | Private protected records of operation intent, pinned declaration snapshot, provenance, phases, provider handle, workload binding, safe error evidence and cleanup disposition. It never contains connection environments or credential values. |
 | **FixtureHandle** | Opaque non-secret resource and ownership identity, separate from transient FixtureConnection environment. |
 | **Owned fixture** | Workflow-attempt or explicit operator-owned disposable infrastructure; only its owner may destroy it. |
 | **External fixture** | Borrowed test service; Codegrinder checks readiness but never manages its lifecycle. |
