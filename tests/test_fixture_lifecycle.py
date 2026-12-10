@@ -28,6 +28,7 @@ from codegrinder.fixture_lifecycle import (
     FixtureManager,
     FixturePhase,
     FixturePreparationError,
+    FixtureRecordError,
     FixtureRecovery,
     FixtureRegistry,
     FixtureStore,
@@ -2752,6 +2753,84 @@ def test_a4_proven_destroy_conflict_is_pending_without_second_destroy(env, provi
 # ---------------------------------------------------------------------------
 
 
+def _add_extra_canonical_claim(store: FixtureStore, operation_id: str) -> Path:
+    listed_id = store.read_operation(operation_id)["instance_ids"][0]
+    extra_id = "e" * 32
+    extra = store.read_instance(listed_id)
+    extra["instance_id"] = extra_id
+    extra["context"] = {
+        **extra["context"], "instance_id": extra_id,
+        "private_directory": str(store.private / extra_id),
+    }
+    path = store.instance_path(extra_id)
+    atomic_json(path, extra)
+    return path
+
+
+@pytest.mark.parametrize("action", ["run", "abort"])
+def test_f1_extra_canonical_claim_before_session_action_is_stale(env, action):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        store = FixtureStore(env.state)
+        extra_path = _add_extra_canonical_claim(store, "D04-F-001-CODE")
+        before = _journal_bytes(store)
+        ledger = list(env.ledger)
+        callbacks = []
+        with pytest.raises(FixtureLifecycleError) as error:
+            if action == "abort":
+                session.abort()
+            else:
+                session.run_workload(
+                    qualify=lambda _: callbacks.append("qualify"),
+                    admit=lambda: callbacks.append("admit"),
+                    launch=lambda: callbacks.append("launch"),
+                    quiesce=lambda *_: callbacks.append("quiesce"),
+                    observe=lambda _: callbacks.append("observe"),
+                )
+        assert error.value.code == "FIXTURE_SESSION_STALE"
+        assert callbacks == []
+        assert _journal_bytes(store) == before
+        assert extra_path.read_bytes() == before[extra_path]
+        assert env.ledger == ledger
+        assert (store.private / store.read_operation("D04-F-001-CODE")["instance_ids"][0]).is_dir()
+
+
+@pytest.mark.parametrize("callback,raises", [
+    ("qualify", False), ("qualify", True), ("admit", False), ("admit", True),
+])
+def test_f1_extra_canonical_claim_during_callback_is_stale(env, callback, raises):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        store = FixtureStore(env.state)
+        before = _journal_bytes(store)
+        ledger = list(env.ledger)
+        callbacks = []
+
+        def inject(name):
+            callbacks.append(name)
+            if name == callback:
+                _add_extra_canonical_claim(store, "D04-F-001-CODE")
+                if raises:
+                    raise RuntimeError("callback failed")
+
+        expected = FixtureLifecycleError if callback == "qualify" else FixtureExecutionError
+        with pytest.raises(expected) as error:
+            session.run_workload(
+                qualify=lambda _: inject("qualify"),
+                admit=lambda: inject("admit"),
+                launch=lambda: inject("launch"),
+                quiesce=lambda *_: inject("quiesce"),
+                observe=lambda _: inject("observe"),
+            )
+        assert error.value.code == "FIXTURE_SESSION_STALE"
+        assert callbacks == (["qualify"] if callback == "qualify" else ["qualify", "admit"])
+        after = _journal_bytes(store)
+        assert all(after[path] == contents for path, contents in before.items())
+        assert set(after) == {*before, store.instance_path("e" * 32)}
+        assert env.ledger == ledger
+        assert (store.private / store.read_operation("D04-F-001-CODE")["instance_ids"][0]).is_dir()
+
+
 @pytest.mark.parametrize("claim", ["operation", "instance"])
 def test_f1_session_identity_pre_scan_rejects_duplicate_claims(env, claim):
     with engine.single_runner(env.state):
@@ -2824,6 +2903,81 @@ def test_f1_session_scan_error_fails_closed_as_stale(env):
 # ---------------------------------------------------------------------------
 # F2: malformed instance evidence is reported without rewriting records
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("record_kind", ["operation", "instance"])
+@pytest.mark.parametrize("bad_stage", [["private-stage-marker"], {"private-stage-marker": True}])
+def test_f2_non_string_journal_stage_is_fixed_uncertainty(env, record_kind, bad_stage):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    store, other_id, _ = _scratch_free_cleaned(
+        env, operation_id="D04-G-001-VERIFY", pr_id="D04-G", stage="VERIFY",
+    )
+    operation_id = "D04-F-001-CODE"
+    operation = store.read_operation(operation_id)
+    instance_id = operation["instance_ids"][0]
+    if record_kind == "operation":
+        record = operation
+        path = store.operation_path(operation_id)
+    else:
+        record = store.read_instance(instance_id)
+        path = store.instance_path(instance_id)
+    record["stage"] = bad_stage
+    atomic_json(path, record)
+    with pytest.raises(FixtureRecordError) as direct:
+        if record_kind == "operation":
+            _validate_operation(record)
+        else:
+            _validate_instance(record, expected_operation_id=operation_id, store=store, operation=operation)
+    assert direct.value.code == "FIXTURE_RECORD_INVALID"
+    assert "private-stage-marker" not in str(direct.value)
+
+    before = _journal_bytes(store)
+    ledger = list(env.ledger)
+    scratch = store.private / instance_id
+    assert scratch.is_dir()
+    if record_kind == "operation":
+        with pytest.raises(FixtureRecordError) as view_error:
+            store.redacted_operation(operation_id)
+        assert view_error.value.code == "FIXTURE_RECORD_INVALID"
+    else:
+        view = store.redacted_operation(operation_id)
+        assert view["phase"] == "UNCERTAIN"
+        assert view["error_code"] == "FIXTURE_RECORD_INVALID"
+        assert view["fixtures"][0]["error_code"] == "FIXTURE_RECORD_INVALID"
+
+    observed = []
+    with engine.single_runner(env.state):
+        explicit = recovery_for(
+            env, observe=lambda identity: observed.append(identity) or "EXITED",
+        ).reconcile(operation_id=operation_id)
+        full = recovery_for(
+            env, observe=lambda identity: observed.append(identity) or "EXITED",
+        ).reconcile()
+    affected = [result for result in full if result.operation_id == operation_id]
+    assert len(explicit) == len(affected) == 1
+    for result in (*explicit, *affected):
+        assert result.phase == "UNCERTAIN"
+        assert result.code == "FIXTURE_RECORD_INVALID"
+        assert not result.cleaned
+        assert "private-stage-marker" not in repr(result)
+        assert "TypeError" not in repr(result)
+    assert any(result.operation_id == other_id and result.cleaned for result in full)
+    assert _journal_bytes(store) == before
+    assert env.ledger == ledger
+    assert observed == []
+    assert scratch.is_dir()
+
+
+@pytest.mark.parametrize("bad_stage", [["private-stage-marker"], {"private-stage-marker": True}])
+def test_f2_non_string_preparation_stage_rejected_before_allocation(env, bad_stage):
+    manager = manager_for(env)
+    with pytest.raises(FixtureLifecycleError) as error:
+        prepare(manager, env, stage=bad_stage)
+    assert error.value.code == "FIXTURE_CONFIG_INVALID"
+    assert "private-stage-marker" not in str(error.value)
+    assert not (env.state / "fixtures").exists()
+    assert env.ledger == []
 
 
 F2_MALFORMED_CASES = [

@@ -588,8 +588,11 @@ writes. After admission has been invoked, stale rejection is an execution error;
 before admission it remains a lifecycle stale error. Session effects also require the
 read-only identity pre-scan: a duplicate or displaced operation or instance
 claim affecting the session's operation is stale before any callback,
-provider or cleanup effect. An anomaly belonging only to another operation
-does not stale a canonical session. The read-only view uses the same recovery
+provider or cleanup effect. The scanned canonical operation must equal the
+freshly read operation, and its canonical instance claims must match exactly
+the operation's listed instances; an extra canonical claim is stale even when
+the listed records remain unchanged. An anomaly belonging only to another
+operation does not stale a canonical session. The read-only view uses the same recovery
 identity-claim scan before reporting `CLEANED`: the canonical operation and
 exactly its listed canonical instances must agree, with no claim affecting
 that operation. It also requires validated evidence and scratch absence, so it
@@ -599,7 +602,10 @@ write. It classifies each referenced instance from the validated record phase
 and scratch presence rather than its rendered error code: any missing,
 malformed or valid non-`CLEANED` instance takes precedence and yields
 `FIXTURE_RECORD_INVALID`, and only an otherwise valid set yields
-`FIXTURE_CLEANUP_INCOMPLETE` for residual scratch. Selected constructed fixture specs are round-tripped through the
+`FIXTURE_CLEANUP_INCOMPLETE` for residual scratch. Non-string stages in persisted
+operation or instance records are malformed evidence and produce the fixed
+`FIXTURE_RECORD_INVALID` code. Selected constructed fixture specs are round-tripped
+through the
 existing declaration parser before allocation, reconciliation or any journal
 or provider effect, and an invalid selection leaves no persisted snapshot. A
 launched workload is bound only to a validated non-secret Linux process

@@ -397,7 +397,7 @@ def _validate_operation(record: object) -> dict:
         raise _record_error("operation identity is invalid")
     if not isinstance(pr_id, str) or not pr_id or not _SAFE_TOKEN.fullmatch(pr_id):
         raise _record_error("operation PR identity is invalid")
-    if stage not in WORKFLOW_STAGES:
+    if not isinstance(stage, str) or stage not in WORKFLOW_STAGES:
         raise _record_error("operation stage is invalid")
     _validate_source(record.get("trusted_source"))
     instance_ids = record.get("instance_ids")
@@ -510,7 +510,12 @@ def _validate_instance(
     if expected_operation_id is not None and operation_id != expected_operation_id:
         raise _record_error("instance operation identity does not match")
     pr_id, stage = record.get("pr_id"), record.get("stage")
-    if not isinstance(pr_id, str) or not pr_id or stage not in WORKFLOW_STAGES:
+    if (
+        not isinstance(pr_id, str)
+        or not pr_id
+        or not isinstance(stage, str)
+        or stage not in WORKFLOW_STAGES
+    ):
         raise _record_error("instance workflow identity is invalid")
     fixture_id = record.get("fixture_id")
     try:
@@ -1454,12 +1459,21 @@ class FixtureSession:
                 raise
             except BaseException:
                 raise self._stale() from None
-            if self._operation["operation_id"] in scan.affected:
-                raise self._stale()
             fresh = self._store.read_operation(self._operation["operation_id"])
             if fresh is None:
                 raise self._stale()
             _validate_operation(fresh)
+            if (
+                scan.operations.get(self._operation["operation_id"]) != fresh
+                or self._operation["operation_id"] in scan.affected
+            ):
+                raise self._stale()
+            try:
+                FixtureRecovery._ordered_instances(
+                    fresh, scan.instances.get(fresh["operation_id"], [])
+                )
+            except FixtureRecordError:
+                raise self._stale() from None
             expected_ids = self._operation["instance_ids"]
             if (
                 fresh.get("phase") != FixturePhase.READY.value
@@ -1737,7 +1751,7 @@ class FixtureManager:
             raise FixtureLifecycleError("FIXTURE_CONFIG_INVALID: operation identity is invalid")
         if not isinstance(pr_id, str) or not _SAFE_TOKEN.fullmatch(pr_id):
             raise FixtureLifecycleError("FIXTURE_CONFIG_INVALID: PR identity is invalid", operation_id=operation_id)
-        if stage not in WORKFLOW_STAGES:
+        if not isinstance(stage, str) or stage not in WORKFLOW_STAGES:
             raise FixtureLifecycleError("FIXTURE_CONFIG_INVALID: stage is not executable", operation_id=operation_id)
         if not isinstance(trusted_root, Path) or not trusted_root.is_absolute() or not trusted_root.is_dir():
             raise FixtureLifecycleError(
