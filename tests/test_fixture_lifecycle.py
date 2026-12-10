@@ -701,13 +701,17 @@ def test_f07_missing_instance_record_stops_without_effects(env):
     store = FixtureStore(env.state)
     instance = read_instances(env, "D04-F-001-CODE")[0]
     store.instance_path(instance["instance_id"]).unlink()
+    operation_path = store.operation_path("D04-F-001-CODE")
+    operation_bytes = operation_path.read_bytes()
     calls_before = len(env.ledger)
     with engine.single_runner(env.state):
         results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
         assert not results[0].cleaned
         assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert instance["instance_id"] in results[0].retained_instance_ids
         assert len(env.ledger) == calls_before
-        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.UNCERTAIN.value
+        assert operation_path.read_bytes() == operation_bytes
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.INTENT.value
 
 
 def test_f07_malformed_snapshot_stops_without_provider_calls(env):
@@ -2741,3 +2745,370 @@ def test_a4_proven_destroy_conflict_is_pending_without_second_destroy(env, provi
     assert repaired[0].cleaned
     assert not scratch.exists()
     assert env.compose.calls("destroy") == []
+
+
+# ---------------------------------------------------------------------------
+# F1: session identity pre-scan rejects duplicate claims before effects
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("claim", ["operation", "instance"])
+def test_f1_session_identity_pre_scan_rejects_duplicate_claims(env, claim):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        store = FixtureStore(env.state)
+        operation = read_operation(env, "D04-F-001-CODE")
+        if claim == "operation":
+            canonical = store.operation_path("D04-F-001-CODE")
+            duplicate = store.operation_path("D04-F-002-CODE")
+        else:
+            canonical = store.instance_path(operation["instance_ids"][0])
+            duplicate = store.instance_path("e" * 32)
+        duplicate.write_bytes(canonical.read_bytes())
+        duplicate.chmod(0o600)
+        before = _state_bytes(env.state)
+        calls_before = len(env.ledger)
+        callbacks: list[str] = []
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_SESSION_STALE"):
+            session.run_workload(
+                qualify=lambda connections: callbacks.append("qualify"),
+                admit=lambda: callbacks.append("admit"),
+                launch=lambda: (callbacks.append("launch"), valid_identity())[1],
+                quiesce=lambda identity, timeout: callbacks.append("quiesce"),
+                observe=lambda identity: callbacks.append("observe") or "EXITED",
+            )
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_SESSION_STALE"):
+            session.abort()
+        assert callbacks == []
+        assert _state_bytes(env.state) == before
+        assert len(env.ledger) == calls_before
+        assert env.compose.calls("inspect") == []
+        assert env.compose.calls("destroy") == []
+
+
+def test_f1_unrelated_operation_anomaly_does_not_stale_canonical_session(env):
+    with engine.single_runner(env.state):
+        canonical = prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        prepare(
+            manager_for(env), env, specs={"beta": external_spec("beta", "BETA_URL")},
+            operation_id="D04-G-001-VERIFY", pr_id="D04-G", stage="VERIFY",
+        )
+        store = FixtureStore(env.state)
+        other = store.operation_path("D04-G-001-VERIFY")
+        duplicate = store.operation_path("D04-G-002-VERIFY")
+        duplicate.write_bytes(other.read_bytes())
+        duplicate.chmod(0o600)
+        _run_once(canonical)
+        assert canonical.redacted()["phase"] == FixturePhase.CLEANED.value
+
+
+def test_f1_session_scan_error_fails_closed_as_stale(env):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        store = FixtureStore(env.state)
+        moved = env.tmp_path / "operations-moved"
+        store.operations.rename(moved)
+        store.operations.symlink_to(moved)
+        callbacks: list[str] = []
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_SESSION_STALE"):
+            session.run_workload(
+                qualify=lambda connections: callbacks.append("qualify"),
+                admit=lambda: callbacks.append("admit"),
+                launch=lambda: (callbacks.append("launch"), valid_identity())[1],
+                quiesce=lambda identity, timeout: callbacks.append("quiesce"),
+                observe=lambda identity: callbacks.append("observe") or "EXITED",
+            )
+        assert callbacks == []
+
+
+# ---------------------------------------------------------------------------
+# F2: malformed instance evidence is reported without rewriting records
+# ---------------------------------------------------------------------------
+
+
+F2_MALFORMED_CASES = [
+    ("cleanup", "FIXTURE_RECORD_INVALID"),
+    ("spec", "FIXTURE_SPEC_INVALID"),
+    ("context", "FIXTURE_RECORD_INVALID"),
+    ("missing", "FIXTURE_RECORD_INVALID"),
+    ("claimed-instance-id", "FIXTURE_RECORD_INVALID"),
+    ("claimed-fixture-id", "FIXTURE_RECORD_INVALID"),
+]
+
+
+@pytest.mark.parametrize("mutation, code", F2_MALFORMED_CASES)
+def test_f2_malformed_instance_evidence_is_not_rewritten(env, mutation, code):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = read_operation(env, "D04-F-001-CODE")
+    instance_id = operation["instance_ids"][0]
+    instance_path = store.instance_path(instance_id)
+    operation_path = store.operation_path("D04-F-001-CODE")
+    private = store.private / instance_id
+    if mutation == "missing":
+        instance_path.unlink()
+    else:
+        instance = store.read_instance(instance_id)
+        if mutation == "cleanup":
+            instance["phase"] = FixturePhase.CLEANUP_PENDING.value
+            instance["cleanup"] = {"kind": "OWNED", "destroyed": True, "disposition": "FORGED"}
+        elif mutation == "spec":
+            instance["spec"] = None
+        elif mutation == "context":
+            instance["context"] = None
+        elif mutation == "claimed-instance-id":
+            instance["instance_id"] = "0" * 32
+        else:
+            instance["fixture_id"] = "Bad"
+        atomic_json(instance_path, instance)
+    operation_bytes = operation_path.read_bytes()
+    instance_bytes = instance_path.read_bytes() if instance_path.exists() else None
+    calls_before = len(env.ledger)
+    observed: list[object] = []
+    with engine.single_runner(env.state):
+        explicit = recovery_for(env, observe=lambda identity: observed.append(identity) or "EXITED").reconcile(
+            operation_id="D04-F-001-CODE"
+        )
+    assert explicit[0].code == code
+    assert explicit[0].phase == FixturePhase.UNCERTAIN.value
+    assert not explicit[0].cleaned
+    assert operation_bytes == operation_path.read_bytes()
+    if instance_bytes is None:
+        assert not instance_path.exists()
+    else:
+        assert instance_bytes == instance_path.read_bytes()
+    assert private.is_dir()
+    assert observed == []
+    assert len(env.ledger) == calls_before
+    assert env.compose.calls("inspect") == []
+    assert env.compose.calls("destroy") == []
+    with engine.single_runner(env.state):
+        full = recovery_for(env, observe=lambda identity: observed.append(identity) or "EXITED").reconcile()
+    result = next(item for item in full if item.operation_id == "D04-F-001-CODE")
+    assert result.code == code
+    assert result.phase == FixturePhase.UNCERTAIN.value
+    assert not result.cleaned
+    assert operation_bytes == operation_path.read_bytes()
+    if instance_bytes is not None:
+        assert instance_bytes == instance_path.read_bytes()
+    assert observed == []
+    assert len(env.ledger) == calls_before
+    assert env.compose.calls("inspect") == []
+    assert env.compose.calls("destroy") == []
+
+
+def test_f2_malformed_evidence_does_not_block_unrelated_operation(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+        prepare(
+            manager_for(env), env, specs={"alpha": external_spec()},
+            operation_id="D04-G-001-VERIFY", pr_id="D04-G", stage="VERIFY",
+        )
+        store = FixtureStore(env.state)
+        broken_operation = store.read_operation("D04-F-001-CODE")
+        instance_id = broken_operation["instance_ids"][0]
+        broken_operation_path = store.operation_path("D04-F-001-CODE")
+        broken_instance_path = store.instance_path(instance_id)
+        broken_instance = store.read_instance(instance_id)
+        broken_instance["spec"] = None
+        atomic_json(broken_instance_path, broken_instance)
+        operation_bytes = broken_operation_path.read_bytes()
+        instance_bytes = broken_instance_path.read_bytes()
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile()
+    by_id = {result.operation_id: result for result in results if result.operation_id}
+    assert by_id["D04-F-001-CODE"].code == "FIXTURE_SPEC_INVALID"
+    assert not by_id["D04-F-001-CODE"].cleaned
+    assert by_id["D04-G-001-VERIFY"].cleaned
+    assert broken_operation_path.read_bytes() == operation_bytes
+    assert broken_instance_path.read_bytes() == instance_bytes
+    assert read_operation(env, "D04-G-001-VERIFY")["phase"] == FixturePhase.CLEANED.value
+
+
+# ---------------------------------------------------------------------------
+# F3: the read-only view never claims completion while scratch or evidence is bad
+# ---------------------------------------------------------------------------
+
+
+def _cleaned_external_records(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        store = FixtureStore(env.state)
+        operation = store.read_operation("D04-F-001-CODE")
+        instance_id = operation["instance_ids"][0]
+        instance = store.read_instance(instance_id)
+        instance["phase"] = FixturePhase.CLEANED.value
+        instance["cleanup"] = {"kind": "EXTERNAL", "destroyed": False, "disposition": "BORROWED_RELEASED"}
+        store.write_instance(instance)
+        operation["phase"] = FixturePhase.CLEANED.value
+        operation["workload"] = {"launched": False, "process": None}
+        store.write_operation(operation)
+    return store, "D04-F-001-CODE", instance_id
+
+
+@pytest.mark.parametrize("scratch_kind", ["directory", "symlink", "file"])
+def test_f3_view_reports_incomplete_when_cleaned_instance_has_residual_scratch(env, scratch_kind):
+    store, operation_id, instance_id = _cleaned_external_records(env)
+    private = store.private / instance_id
+    target = env.tmp_path / "view-target"
+    if scratch_kind == "directory":
+        _scratch_file(env, instance_id)
+    elif scratch_kind == "symlink":
+        shutil.rmtree(private)
+        target.mkdir()
+        (target / "keep.txt").write_text("keep")
+        private.symlink_to(target, target_is_directory=True)
+    else:
+        shutil.rmtree(private)
+        private.write_text("not a directory")
+    operation_path = store.operation_path(operation_id)
+    instance_path = store.instance_path(instance_id)
+    operation_bytes = operation_path.read_bytes()
+    instance_bytes = instance_path.read_bytes()
+    calls_before = len(env.ledger)
+    view = store.redacted_operation(operation_id)
+    assert view["phase"] == FixturePhase.UNCERTAIN.value
+    assert view["error_code"] == "FIXTURE_CLEANUP_INCOMPLETE"
+    fixture = view["fixtures"][0]
+    assert fixture["phase"] == FixturePhase.UNCERTAIN.value
+    assert fixture["error_code"] == "FIXTURE_CLEANUP_INCOMPLETE"
+    assert fixture["cleanup"] == {"destroyed": False, "disposition": "BORROWED_RELEASED"}
+    assert operation_path.read_bytes() == operation_bytes
+    assert instance_path.read_bytes() == instance_bytes
+    assert len(env.ledger) == calls_before
+    assert env.external.calls("destroy") == []
+    assert env.external.calls("inspect") == []
+    if scratch_kind == "symlink":
+        assert private.is_symlink()
+        assert (target / "keep.txt").read_text() == "keep"
+    else:
+        assert private.exists()
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id=operation_id)
+    if scratch_kind == "file":
+        assert not results[0].cleaned
+        assert private.is_file()
+    else:
+        assert results[0].cleaned
+        assert not private.exists()
+        assert not private.is_symlink()
+    assert env.external.calls("destroy") == []
+    assert env.external.calls("inspect") == []
+
+
+@pytest.mark.parametrize("reference", ["missing", "malformed", "unclean"])
+def test_f3_cleaned_operation_with_invalid_referenced_instance_is_uncertain(env, reference):
+    store, operation_id, instance_id = _cleaned_external_records(env)
+    operation_path = store.operation_path(operation_id)
+    instance_path = store.instance_path(instance_id)
+    private = store.private / instance_id
+    if reference == "missing":
+        instance_path.unlink()
+    else:
+        instance = store.read_instance(instance_id)
+        if reference == "malformed":
+            instance["spec"] = None
+        else:
+            instance["phase"] = FixturePhase.READY.value
+            instance["cleanup"] = None
+        atomic_json(instance_path, instance)
+    operation_bytes = operation_path.read_bytes()
+    instance_bytes = instance_path.read_bytes() if instance_path.exists() else None
+    calls_before = len(env.ledger)
+    view = store.redacted_operation(operation_id)
+    assert view["phase"] == FixturePhase.UNCERTAIN.value
+    assert view["error_code"] == "FIXTURE_RECORD_INVALID"
+    assert operation_path.read_bytes() == operation_bytes
+    if instance_bytes is None:
+        assert not instance_path.exists()
+    else:
+        assert instance_path.read_bytes() == instance_bytes
+    assert private.is_dir()
+    assert len(env.ledger) == calls_before
+    assert env.external.calls("destroy") == []
+    assert env.external.calls("inspect") == []
+
+
+def test_f3_scratch_free_cleaned_set_still_renders_cleaned(env):
+    store, operation_id, instance_id = _cleaned_external_records(env)
+    shutil.rmtree(store.private / instance_id)
+    operation_path = store.operation_path(operation_id)
+    instance_path = store.instance_path(instance_id)
+    operation_bytes = operation_path.read_bytes()
+    instance_bytes = instance_path.read_bytes()
+    view = store.redacted_operation(operation_id)
+    assert view["phase"] == FixturePhase.CLEANED.value
+    assert view["error_code"] is None
+    fixture = view["fixtures"][0]
+    assert fixture["phase"] == FixturePhase.CLEANED.value
+    assert fixture["error_code"] is None
+    assert fixture["cleanup"] == {"destroyed": False, "disposition": "BORROWED_RELEASED"}
+    assert operation_path.read_bytes() == operation_bytes
+    assert instance_path.read_bytes() == instance_bytes
+    assert env.external.calls("destroy") == []
+    assert env.external.calls("inspect") == []
+
+
+# ---------------------------------------------------------------------------
+# F4: every selected constructed spec is parsed before allocation or effects
+# ---------------------------------------------------------------------------
+
+
+def _constructed_spec(
+    fixture_id: str, *, settings=None, readiness=None, exports=None, timeout: int = 60
+) -> FixtureSpec:
+    return FixtureSpec(
+        fixture_id,
+        "external",
+        timeout,
+        {"environment": ["ALPHA_URL"]} if settings is None else settings,
+        {"type": "http", "endpoint": "${env.ALPHA_URL}"} if readiness is None else readiness,
+        {"ALPHA_URL": "${env.ALPHA_URL}"} if exports is None else exports,
+    )
+
+
+INVALID_SPEC_CASES = [
+    ("settings", lambda fixture_id: _constructed_spec(fixture_id, settings={})),
+    ("readiness", lambda fixture_id: _constructed_spec(fixture_id, readiness={"type": "bogus"})),
+    ("exports", lambda fixture_id: _constructed_spec(fixture_id, exports={"lowercase": "${env.ALPHA_URL}"})),
+    ("timeout", lambda fixture_id: _constructed_spec(fixture_id, timeout=0)),
+    ("non-string-key", lambda fixture_id: _constructed_spec(
+        fixture_id, settings={"environment": ["ALPHA_URL"], 7: "value"}
+    )),
+    ("non-primitive", lambda fixture_id: _constructed_spec(
+        fixture_id, settings={"environment": ["ALPHA_URL"], "unsupported": object()}
+    )),
+]
+
+
+@pytest.mark.parametrize("name, factory", INVALID_SPEC_CASES, ids=[case[0] for case in INVALID_SPEC_CASES])
+@pytest.mark.parametrize("position", ["first", "last"])
+def test_f4_constructed_specs_are_validated_before_effects(env, name, factory, position):
+    invalid_id = "broken"
+    invalid = factory(invalid_id)
+    valid = external_spec("alpha", "ALPHA_URL")
+    if position == "first":
+        fixture_ids = [invalid_id, "alpha"]
+        specs = {invalid_id: invalid, "alpha": valid}
+    else:
+        fixture_ids = ["alpha", invalid_id]
+        specs = {"alpha": valid, invalid_id: invalid}
+    with engine.single_runner(env.state):
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_CONFIG_INVALID"):
+            prepare(manager_for(env), env, fixture_ids=fixture_ids, specs=specs)
+    assert env.ledger == []
+    store = FixtureStore(env.state)
+    assert store.operation_paths() == []
+    assert store.instance_paths() == []
+    assert not (env.state / "fixtures").exists()
+
+
+def test_f4_valid_parsed_external_and_owned_specs_still_prepare(env):
+    with engine.single_runner(env.state):
+        session = prepare(
+            manager_for(env), env, fixture_ids=("container", "alpha"),
+            specs={"container": owned_spec(), "alpha": external_spec()},
+        )
+        assert [connection.environment for connection in session.connections]
+        assert len(session.connections) == 2

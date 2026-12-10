@@ -534,7 +534,10 @@ duplicate or otherwise malformed record is quarantined as uncertain before any
 observer, provider or journal effect, so a bad body can never direct cleanup.
 Workload launch evidence, process identity and operation phase must form a
 lifecycle-produced combination; malformed state is uncertain rather than a
-safe-to-clean assumption. Cleanup disposition is a finite,
+safe-to-clean assumption. Invalid instance ordering or validation is reported
+as fixed uncertain evidence without rewriting the operation or instance
+records, and any retained identities come only from the already validated
+operation. Cleanup disposition is a finite,
 ownership-specific outcome, never free-form persisted text. Owned resources are
 destroyed only after the workload process is proven `EXITED`, in reverse
 acquisition order, and only after provider inspection tied to the original
@@ -545,21 +548,33 @@ failure or crash stays durably pending. Recovery retries only local removal
 after fresh validation and, for owned instances, a proven `ABSENT` inspection;
 it never repeats a proven destroy or a completed provider outcome. Recovery
 reads the pinned private snapshot, never current TOML, and never replays an
-uncertain workload launch. The manager requires the existing single-runner
-lock; it does not nest or replace it. Lock authority is caller-owned and thread-bound: only
-the exact process and thread inside the live `single_runner` lease, using the
-same live `runner.lock` descriptor and file identity, may prepare, journal,
-run or abort a nonempty fixture operation. A foreign lock holder, a copied
-context, a released or replaced lease, or an inherited/closed descriptor is
-rejected before any effect.
+uncertain workload launch. Real provider connectivity remains deferred to the
+later fixture roadmap PRs; this internal lifecycle does not qualify it. The
+manager requires the existing single-runner lock; it does not nest or replace
+it. Lock authority is caller-owned and thread-bound: only the exact process
+and thread inside the live `single_runner` lease, using the same live
+`runner.lock` descriptor and file identity, may prepare, journal, run or abort
+a nonempty fixture operation. A foreign lock holder, a copied context, a
+released or replaced lease, or an inherited/closed descriptor is rejected
+before any effect.
 
 A prepared nonempty session is one-shot. Before qualification, admission or
 launch it reloads and revalidates the operation and every instance record,
 requires an unused in-memory session and freshly verified `READY` evidence,
 and rejects changed, cleaned, uncertain or otherwise stale records with a
-fixed safe lifecycle error and no writes. A launched workload is bound only to
-a validated non-secret Linux process identity (`pid`, canonical boot ID and
-nonzero process-start ticks). Malformed launch results, exceptions and
+fixed safe lifecycle error and no writes. Session effects also require the
+read-only identity pre-scan: a duplicate or displaced operation or instance
+claim affecting the session's operation is stale before any callback,
+provider or cleanup effect. An anomaly belonging only to another operation
+does not stale a canonical session. The read-only view qualifies `CLEANED` by
+both validated evidence and scratch absence, so it never presents completion
+while a referenced private path remains; it performs no repair or journal
+write. Selected constructed fixture specs are round-tripped through the
+existing declaration parser before allocation, reconciliation or any journal
+or provider effect, and an invalid selection leaves no persisted snapshot. A
+launched workload is bound only to a validated non-secret Linux process
+identity (`pid`, canonical boot ID and nonzero process-start ticks). Malformed
+launch results, exceptions and
 interrupts retain owned resources as uncertain; the return value of
 quiescence is never substituted for the saved identity. Recovery probes the
 original recorded identity, refuses owned destruction unless it is proven

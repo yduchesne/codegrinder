@@ -217,6 +217,18 @@ def _canonical_bytes(value: object) -> bytes:
     ).encode("utf-8")
 
 
+def _has_only_string_keys(value: object) -> bool:
+    """Reject mapping keys that ``_primitives`` would silently stringify."""
+    if isinstance(value, Mapping):
+        return all(
+            isinstance(key, str) and _has_only_string_keys(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return all(_has_only_string_keys(item) for item in value)
+    return True
+
+
 def _sha256(value: object) -> str:
     return hashlib.sha256(_canonical_bytes(value)).hexdigest()
 
@@ -773,14 +785,25 @@ class FixtureStore:
         for instance_id in operation["instance_ids"]:
             fixtures.append(self._redacted_instance(operation, instance_id))
         error = operation.get("error") or {}
+        phase, error_code = operation["phase"], error.get("code")
+        if phase == FixturePhase.CLEANED.value:
+            # A read-only view never claims completion while a referenced
+            # instance is invalid, unclean or still owns private scratch.
+            if any(fixture.get("error_code") == "FIXTURE_CLEANUP_INCOMPLETE" for fixture in fixtures):
+                phase, error_code = FixturePhase.UNCERTAIN.value, "FIXTURE_CLEANUP_INCOMPLETE"
+            elif any(
+                "fixture_id" not in fixture or fixture.get("phase") != FixturePhase.CLEANED.value
+                for fixture in fixtures
+            ):
+                phase, error_code = FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID"
         return {
             "operation_id": operation["operation_id"],
             "pr_id": operation["pr_id"],
             "stage": operation["stage"],
-            "phase": operation["phase"],
+            "phase": phase,
             "provenance_sha256": operation["trusted_source"]["digest"],
             "source_revision": operation["trusted_source"]["revision"],
-            "error_code": error.get("code"),
+            "error_code": error_code,
             "fixtures": fixtures,
         }
 
@@ -803,14 +826,17 @@ class FixtureStore:
         validated_cleanup = _validate_cleanup(
             FixtureOwnership(record["ownership"]), record.get("cleanup")
         )
+        phase, error_code = record["phase"], error.get("code")
+        if phase == FixturePhase.CLEANED.value and _private_path_present(self, record):
+            phase, error_code = FixturePhase.UNCERTAIN.value, "FIXTURE_CLEANUP_INCOMPLETE"
         return {
             "fixture_id": record["fixture_id"],
             "provider": record["provider"],
             "instance_id": record["instance_id"],
             "ownership": record["ownership"],
-            "phase": record["phase"],
+            "phase": phase,
             "spec_sha256": record["spec_sha256"],
-            "error_code": error.get("code"),
+            "error_code": error_code,
             "cleanup": None if validated_cleanup is None else {
                 "destroyed": validated_cleanup["destroyed"],
                 "disposition": validated_cleanup["disposition"],
@@ -1253,6 +1279,16 @@ class FixtureSession:
         if self._used:
             raise self._stale()
         try:
+            try:
+                scan = FixtureRecovery(
+                    store=self._store, registry=self._registry, clock=self._clock
+                )._scan_journal()
+            except KeyboardInterrupt:
+                raise
+            except BaseException:
+                raise self._stale() from None
+            if self._operation["operation_id"] in scan.affected:
+                raise self._stale()
             fresh = self._store.read_operation(self._operation["operation_id"])
             if fresh is None:
                 raise self._stale()
@@ -1530,7 +1566,7 @@ class FixtureManager:
             )
         selected: list[tuple[str, FixtureSpec, FixtureOwnership]] = []
         seen: set[str] = set()
-        export_owner: dict[str, str] = {}
+        declared: list[tuple[str, FixtureSpec]] = []
         for raw_id in fixture_ids:
             try:
                 fixture_id = validate_fixture_id(raw_id)
@@ -1551,6 +1587,28 @@ class FixtureManager:
                     "FIXTURE_CONFIG_INVALID: fixture definition is missing",
                     pr_id=pr_id, stage=stage, fixture_id=fixture_id, operation_id=operation_id,
                 )
+            declared.append((fixture_id, spec))
+        # Every selected constructed spec is round-tripped through the existing
+        # declaration parser before allocation, reconciliation or journal writes.
+        validated: list[tuple[str, FixtureSpec]] = []
+        for fixture_id, spec in declared:
+            invalid = FixtureLifecycleError(
+                "FIXTURE_CONFIG_INVALID: fixture definition is invalid",
+                pr_id=pr_id, stage=stage, fixture_id=fixture_id, operation_id=operation_id,
+            )
+            if not all(
+                _has_only_string_keys(part) for part in (spec.settings, spec.readiness, spec.exports)
+            ):
+                raise invalid
+            try:
+                restored = _restore_spec(_spec_snapshot(spec))
+            except FixtureLifecycleError:
+                raise invalid from None
+            if restored.fixture_id != fixture_id or restored.provider != spec.provider:
+                raise invalid
+            validated.append((fixture_id, restored))
+        export_owner: dict[str, str] = {}
+        for fixture_id, spec in validated:
             try:
                 self.registry.provider_for(spec.provider)
             except FixtureLifecycleError:
@@ -2125,11 +2183,12 @@ class FixtureRecovery:
                 if pinned.ownership is FixtureOwnership.OPERATOR:
                     raise FixtureLifecycleError("FIXTURE_OWNERSHIP_INVALID")
         except FixtureLifecycleError as exc:
-            if phase != FixturePhase.UNCERTAIN.value:
-                self._mark_uncertain(operation, exc.code)
+            # Invalid ordering/evidence is not rewritable. Retain the exact
+            # operation and instance bytes and report fixed uncertain evidence;
+            # only identities already validated in the operation are safe.
             return FixtureRecoveryResult(
                 identifier, FixturePhase.UNCERTAIN.value, exc.code, False,
-                retained_instance_ids=tuple(str(record.get("instance_id", "unavailable")) for record in records),
+                retained_instance_ids=tuple(operation["instance_ids"]),
             )
         launched = operation["workload"]["launched"]
         if phase == FixturePhase.UNCERTAIN.value:
