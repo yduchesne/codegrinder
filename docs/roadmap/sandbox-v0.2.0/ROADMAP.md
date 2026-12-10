@@ -16,8 +16,9 @@ operator-owned documents. All implementation PRs refer to the architecture;
 no agent may change either document to satisfy an acceptance criterion.
 Product target v0.2.0; version: 2 is the roadmap file format.
 The pinned existing CLI orchestrates natively; the candidate is tested in
-its locked development environment. Live Quervant pilot and release tag
-are separate operator actions after the implementation roadmap completes.
+its locked development environment. Implementation and qualification are
+self-contained within Codegrinder. Release tagging is a separate operator
+action; external project adoption is not part of the roadmap.
 -->
 
 ## S01: Extract execution abstraction and audit native self-hosting
@@ -253,7 +254,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 ### Acceptance
 - Actual rootless runtime tests prove allowed synthetic model/registry/research endpoints and denial of unauthorized destinations, direct and bypass routes, host services and metadata endpoints.
 - Only explicit dedicated credentials/environment are admitted; real tests with synthetic secrets demonstrate host credential/home/state/socket exclusion and secret-free diagnostics.
-- Codex/Pi approved auth integration and contained preflight/health behavior are validated with non-secret fixture harnesses, including unavailable/expired authentication and unsupported methods. Actual credentialed harness compatibility is a mandatory live pilot gate.
+- Codex/Pi approved auth integration and contained preflight/health behavior are validated with non-secret fixture harnesses, including unavailable/expired authentication and unsupported methods. Actual credentialed harness compatibility requires separate controlled qualification; do not claim it from fixture tests.
 - An unsupported policy or failed enforcement never launches a native agent or relaxes the boundary.
 
 ### Allowed Paths
@@ -421,7 +422,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 PENDING
 
 ### Goal
-Complete independent disposable-repository qualification and enable the optional public sandbox mode only when all mandatory contracts are satisfied.
+Complete independent end-to-end qualification using programmatically generated temporary Git test repositories and representative owned integration services, entirely within Codegrinder's test infrastructure. Enable the optional public sandbox mode only when all mandatory contracts are satisfied.
 
 Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especially sections 1–13. Treat the complete architecture as binding; do not amend it or this roadmap. Follow AGENTS.md and the current authoring guide. The detailed plan must specify focused tests, exact prerequisites and decision/stop conditions; the existing orchestrator owns publication, independent verification, review and merge.
 
@@ -429,10 +430,12 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - S09
 
 ### Acceptance
-- End-to-end candidate tests cover both coding adapters and all agent stages, verification, publication/merge simulation, corrective cycles, blocked decisions, cancellation and resume under the selected sandbox policy.
+- Codegrinder's own tests create temporary real Git repositories, source and test files, configuration and a conforming roadmap with at least two dependent planned PRs; execute the candidate orchestrator with separate state/tool/lock directories and clean up only owned resources.
+- End-to-end tests exercise real Git/worktrees, rootless Podman, actual mandatory build/test commands, isolation and representative real owned integration services; use deterministic Codex/Pi fixture harnesses, synthetic credentials and mocked GitHub by default, with no dependency on an external product or hosted test repository.
+- Cover both coding adapters and all agent stages, verification, publication/merge simulation, dependency-ordered progression, corrective cycles, blocked decisions, cancellation, recovery and cleanup under the selected sandbox policy.
 - Real adversarial tests exercise filesystem/credential/state isolation, denied egress, scope/import abuse, resource bounds, surviving subprocesses, failure cleanup and runtime identity reconciliation; mandatory cases cannot skip or claim success on unavailable enforcement.
 - Native and sandbox mode regressions, conformance and hosted quality gates pass without weakened coverage/security checks; sandbox failure never falls back to native.
-- Public configuration admission is enabled only after the complete candidate integration is qualified. Documentation states the remaining live-project qualification limitation.
+- Public configuration admission is enabled only after the complete candidate integration is qualified. Documentation distinguishes demonstrated runtime isolation and fixture-harness coverage from separately required live authenticated harness qualification.
 
 ### Allowed Paths
 - src/**
@@ -462,13 +465,13 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - bash scripts/test-sandbox.sh
 - git diff --check
 
-## S11: Prepare Quervant qualification and v0.2.0 release candidate
+## S11: Prepare v0.2.0 release candidate
 
 ### Status
 PENDING
 
 ### Goal
-Prepare reproducible live-project pilot instructions and release-candidate packaging; leave live Quervant qualification and release tagging to the operator after the native roadmap completes.
+Prepare the self-contained Codegrinder v0.2.0 release candidate: version metadata, packaging, release notes, operator documentation and independent installation qualification. Release tagging remains an explicit maintainer action after the roadmap completes.
 
 Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especially sections 1, 7, 10–13. Treat the complete architecture as binding; do not amend it or this roadmap. Follow AGENTS.md and the current authoring guide. The detailed plan must specify focused tests, exact prerequisites and decision/stop conditions; the existing orchestrator owns publication, independent verification, review and merge.
 
@@ -476,9 +479,9 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - S10
 
 ### Acceptance
-- Provide a reviewed Quervant pilot specification/configuration example and executable non-secret environment checks covering actual Codex/Pi auth, rootless Podman capabilities, Rust toolchain, coverage and real owned etcd/RustFS fixtures; no production credentials or host Podman socket.
-- Document installation of the merged candidate independently of the pinned native orchestrator, the live pilot's success/failure gates, recovery, and explicit maintainer release actions; no pilot pass is claimed by simulated tests.
-- Prepare v0.2.0 package metadata, runtime version, release notes and refreshed lockfile if necessary; quality, real sandbox gate, package build and independent install smoke gates pass. Do not create or move a Git release tag.
+- Prepare matching v0.2.0 package metadata and runtime version, release notes and refreshed lockfile if necessary; preserve the native and real sandbox qualification gates.
+- Document supported sandbox prerequisites and configuration, installation and explicit upgrade independently of the pinned native orchestrator, recovery/rollback, remaining live-authentication qualification limits and maintainer release actions.
+- Build the wheel and source distribution and qualify independent installation of each, including CLI entry points, packaged resources and version consistency, through the existing quality job and release procedure; do not create or move a Git release tag.
 
 ### Allowed Paths
 - src/**
@@ -498,7 +501,6 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - grind.toml.example
 - examples/**
 - docs/RELEASING.md
-- docs/SANDBOX_PILOT.md
 - CHANGELOG.md
 - sandbox/**
 - security/**
