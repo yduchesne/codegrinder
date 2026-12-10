@@ -1124,7 +1124,8 @@ class TestHostedCI(unittest.TestCase):
             return completed(cmd, list(reversed(rows)))
         if cmd[:3] == ["gh", "pr", "view"]:
             return completed(cmd, {"state": "OPEN", "headRefOid": HEAD, "baseRefName": "main",
-                                   "autoMergeRequest": None})
+                                   "autoMergeRequest": None, "number": 157, "url": URL,
+                                   "headRefName": self.branch, "isCrossRepository": False})
         return self.run_command(cmd, cwd, **kwargs)
 
     def test_duplicate_jobs_all_pass_qualify_and_merge_gate_rechecks_all(self):
@@ -1250,6 +1251,181 @@ class TestHostedCI(unittest.TestCase):
         self.assertEqual(1, self.reviewer.execute.call_count)
         self.planner.execute.assert_not_called()
         self.coder.execute.assert_not_called()
+
+    def prepare_merge(self):
+        from codegrinder import merge_execution
+
+        self.start_review()
+        self.bucket = "pass"
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("WAIT_MERGE", self.entry["stage"])
+        self.worker.merge_policy = engine.resolve_merge_policy("auto")
+        self.merge_info = {
+            "state": "OPEN", "headRefOid": HEAD, "baseRefName": "main",
+            "number": 157, "url": URL, "headRefName": self.branch, "isCrossRepository": False,
+            "autoMergeRequest": None, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "isDraft": False,
+        }
+        self.merge_settings = {
+            "full_name": REPO.split("/", 1)[1], "allow_squash_merge": True, "allow_auto_merge": False,
+        }
+        self.merge_calls = []
+        self.merge_effect = "merged"
+        self.merge_rc = 0
+        self.enterContext(patch.object(merge_execution, "worktree_snapshot", return_value=BASELINE))
+        self.enterContext(patch.object(merge_execution.time, "sleep"))
+        self.enterContext(patch.object(engine, "run", side_effect=self.merge_command))
+
+    def merge_command(self, cmd, cwd, **kwargs):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            self.assertIn(REPO, cmd)
+            return completed(cmd, self.merge_info)
+        if cmd[:2] == ["gh", "api"] and cmd[-1] == "repos/" + REPO.split("/", 1)[1]:
+            return completed(cmd, self.merge_settings)
+        if cmd[:3] == ["gh", "pr", "merge"]:
+            self.assertIn(REPO, cmd)
+            self.assertEqual(HEAD, cmd[cmd.index("--match-head-commit") + 1])
+            self.assertIn("--squash", cmd)
+            self.assertNotIn("--admin", cmd)
+            record = json.loads(self.worker.state_file.read_text())["prs"][PID]["execution"]
+            self.assertEqual({
+                "repository": REPO, "number": 157, "head": HEAD,
+                "method": "auto" if "--auto" in cmd else "direct",
+            }, record["merge_intent"])
+            self.merge_calls.append(cmd)
+            if self.merge_effect == "merged":
+                self.merge_info.update(state="MERGED", mergedAt="2026-12-10T11:30:00Z",
+                                       mergeCommit={"oid": "b" * 40})
+            elif self.merge_effect == "auto":
+                self.merge_info["autoMergeRequest"] = {"enabledAt": "2026-12-10T11:30:00Z"}
+            return completed(cmd, {}, self.merge_rc)
+        return self.run_command(cmd, cwd, **kwargs)
+
+    def test_direct_merge_does_not_require_github_auto_merge(self):
+        self.prepare_merge()
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("DONE", self.entry["stage"])
+        self.assertEqual("b" * 40, self.entry["merge_commit"])
+        self.assertEqual(1, len(self.merge_calls))
+        self.assertNotIn("--auto", self.merge_calls[0])
+        self.assertEqual(1, self.entry["step_attempt_counts"]["review"])
+        self.assertEqual(0, self.entry["step_attempt_counts"]["code"])
+
+    def test_wait_for_repository_requirements_and_optional_auto_merge(self):
+        self.prepare_merge()
+        self.merge_info["mergeStateStatus"] = "BLOCKED"
+        self.assertFalse(self.worker.advance(self.pr))
+        self.assertEqual("WAIT_MERGE", self.entry["stage"])
+        self.assertEqual([], self.merge_calls)
+        self.merge_settings["allow_auto_merge"] = True
+        self.merge_effect = "auto"
+        self.assertFalse(self.worker.advance(self.pr))
+        self.assertIn("--auto", self.merge_calls[0])
+        self.assertTrue(self.entry["merge_requested"])
+        self.assertFalse(self.worker.advance(self.pr))
+        self.assertEqual(1, len(self.merge_calls))
+        self.worker.merge_policy = engine.resolve_merge_policy("manual")
+        self.assertFalse(self.worker.advance(self.pr))
+        self.assertEqual(1, len(self.merge_calls))
+
+    def test_legacy_auto_merge_stop_recovers_same_qualified_head(self):
+        self.prepare_merge()
+        aid = self.entry["review_observation"]["attempt_id"]
+        counts = dict(self.entry["step_attempt_counts"])
+        with patch.object(self.worker, "wait_merge", side_effect=engine.StopWorkflow(
+                "COMMAND_FAILED(1): gh pr; stderr=GraphQL: "
+                "Auto merge is not allowed for this repository (enablePullRequestAutoMerge)")):
+            self.assertEqual(2, self.worker.process(follow=False))
+        old = self.worker._attempt_path(PID, self.entry["execution"]["id"])
+        before = old.read_bytes()
+        self.assertEqual("MERGE_RECONCILIATION_PENDING", recovery_guidance.entry_hint(PID, self.entry).code)
+        again = self.new_worker()
+        again.merge_policy = engine.resolve_merge_policy("auto")
+        again.recover_interrupted()
+        self.assertEqual("WAIT_MERGE", again.entry(PID)["stage"])
+        # Crash after admission but before allocating the next attempt.
+        again = self.new_worker()
+        again.merge_policy = engine.resolve_merge_policy("auto")
+        again.recover_interrupted()
+        self.assertTrue(again.advance(again.config["prs"][0]))
+        self.assertEqual("DONE", again.entry(PID)["stage"])
+        self.assertEqual(counts, again.entry(PID)["step_attempt_counts"])
+        self.assertEqual(aid, again.entry(PID)["review_observation"]["attempt_id"])
+        self.assertEqual(before, old.read_bytes())
+        self.assertEqual(1, len(self.merge_calls))
+        self.reviewer.execute.assert_called_once()
+        self.planner.execute.assert_not_called()
+        self.coder.execute.assert_not_called()
+
+    def test_failed_merge_that_took_effect_is_not_retried(self):
+        self.prepare_merge()
+        self.merge_rc = 1
+        self.assertTrue(self.worker.advance(self.pr))
+        self.assertEqual("DONE", self.entry["stage"])
+        self.assertEqual(1, len(self.merge_calls))
+
+    def test_unconfirmed_merge_response_recovers_without_repeating_observed_merge(self):
+        self.prepare_merge()
+        self.merge_effect = None
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("STOPPED", self.entry["stage"])
+        self.assertEqual("MERGE_REQUEST_UNCONFIRMED", self.entry["execution"]["reason_code"])
+        self.assertEqual(1, len(self.merge_calls))
+        self.merge_info.update(state="MERGED", mergedAt="2026-12-10T11:30:00Z",
+                               mergeCommit={"oid": "b" * 40})
+        again = self.new_worker()
+        again.merge_policy = engine.resolve_merge_policy("auto")
+        again.recover_interrupted()
+        self.assertTrue(again.advance(again.config["prs"][0]))
+        self.assertEqual("DONE", again.entry(PID)["stage"])
+        self.assertEqual(1, len(self.merge_calls))
+
+    def test_unconfirmed_merge_refuses_changed_head_and_invalid_receipt(self):
+        self.prepare_merge()
+        self.merge_effect = None
+        self.merge_rc = 1
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("MERGE_REQUEST_FAILED", self.entry["execution"]["reason_code"])
+        self.merge_info["headRefOid"] = "c" * 40
+        again = self.new_worker()
+        with self.assertRaisesRegex(engine.StopWorkflow, "PR_HEAD_CHANGED_AFTER_REVIEW"):
+            again.recover_interrupted()
+        self.merge_info["headRefOid"] = HEAD
+        again.entry(PID)["hosted_ci"]["head"] = "c" * 40
+        again.save()
+        with self.assertRaisesRegex(ValueError, "CI_PASS_EVIDENCE_INVALID"):
+            again.recover_interrupted()
+        self.assertEqual(1, len(self.merge_calls))
+
+    def test_merge_recovery_metadata_outage_preserves_failed_checkpoint(self):
+        self.prepare_merge()
+        self.merge_effect = None
+        self.assertEqual(2, self.worker.process(follow=False))
+        before = self.worker._attempt_path(PID, self.entry["execution"]["id"]).read_bytes()
+        again = self.new_worker()
+        with patch.object(engine.merge_execution, "_read_json", side_effect=engine.StepExecutionError(
+                "MERGE_STATUS_UNAVAILABLE", "ENVIRONMENT", "GitHub unavailable")):
+            with self.assertRaisesRegex(engine.StopWorkflow, "MERGE_STATUS_UNAVAILABLE"):
+                again.recover_interrupted()
+        self.assertEqual("STOPPED", again.entry(PID)["stage"])
+        self.assertEqual(before, again._attempt_path(PID, self.entry["execution"]["id"]).read_bytes())
+        self.assertEqual(1, len(self.merge_calls))
+
+    def test_squash_disabled_recovery_and_unknown_mergeability(self):
+        self.prepare_merge()
+        self.merge_info.update(mergeable="UNKNOWN", mergeStateStatus="UNKNOWN")
+        self.assertFalse(self.worker.advance(self.pr))
+        self.assertEqual([], self.merge_calls)
+        self.merge_info.update(mergeable="MERGEABLE", mergeStateStatus="CLEAN")
+        self.merge_settings["allow_squash_merge"] = False
+        self.assertEqual(2, self.worker.process(follow=False))
+        self.assertEqual("MERGE_SQUASH_DISABLED", self.entry["execution"]["reason_code"])
+        self.assertEqual([], self.merge_calls)
+        self.merge_settings["allow_squash_merge"] = True
+        again = self.new_worker()
+        again.merge_policy = engine.resolve_merge_policy("auto")
+        again.recover_interrupted()
+        self.assertTrue(again.advance(again.config["prs"][0]))
+        self.assertEqual("DONE", again.entry(PID)["stage"])
 
     def test_check_rows_missing_duplicate_unknown_and_empty(self):
         self.assertEqual([{"name": "rust", "bucket": "pending", "link": ""}],

@@ -321,11 +321,10 @@ class ControllerFixture(unittest.TestCase):
                 self.controller.wait_merge(self.pr, self.wt)
         self.controller.merge_policy = engine.resolve_merge_policy("auto")
         checks = [{"name": "REPLACE_WITH_REAL_GITHUB_CHECK_NAME", "bucket": "pass"}]
-        responses = iter([completed(json.dumps(base)), completed(json.dumps(checks)), completed()])
-        with patch.object(engine, "run", side_effect=lambda *a, **kw: next(responses)) as runner:
-            self.assertFalse(self.controller.wait_merge(self.pr, self.wt))
-        self.assertTrue(ent["merge_requested"])
-        self.assertEqual(3, runner.call_count)
+        # An old checkpoint with no pinned review/CI pair must not gain
+        # automatic mutation authority from a merge policy change.
+        with self.assertRaisesRegex(engine.StopWorkflow, "MERGE_QUALIFICATION_REQUIRED"):
+            wait(base, checks)
         self.assertTrue(wait(dict(base, state="MERGED", mergedAt="today", mergeCommit={"oid": "merged-sha"}))[0])
         self.assertEqual("DONE", ent["stage"])
 

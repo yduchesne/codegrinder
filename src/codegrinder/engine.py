@@ -55,7 +55,7 @@ from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
 from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, pending_prompt, validate_resume
 from . import roadmap_amendment
-from . import blocker_handler, budget_recovery, convergence, hosted_ci, parallel_review, protocol_retry, recovery_guidance
+from . import blocker_handler, budget_recovery, convergence, hosted_ci, merge_execution, parallel_review, protocol_retry, recovery_guidance
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
 from .prompt_artifacts import (
@@ -1907,22 +1907,15 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         ent = self.entry(pid)
         if ent.get("review_observation") is not None:
             parallel_review.require_merge_qualification(self, pid)
-        info = json.loads(run(["gh", "pr", "view", str(ent["pr_number"]),
-                               "--json", "state,mergedAt,headRefOid,baseRefName,mergeCommit,autoMergeRequest"], wt).stdout)
-        if info.get("headRefOid") != ent.get("accepted_head"):
-            raise StopWorkflow("PR_HEAD_CHANGED_AFTER_REVIEW: do not merge unreviewed code")
-        if info.get("baseRefName") != self.config["base_branch"]:
-            raise StopWorkflow("PR_BASE_CHANGED_AFTER_REVIEW")
-        if info.get("state") == "MERGED" and info.get("mergedAt"):
-            ent["merged_at"] = info["mergedAt"]
-            ent["merge_commit"] = (info.get("mergeCommit") or {}).get("oid")
-            self.save()
-            self.transition(pid, "DONE", "GitHub confirms PR merged")
-            return True
-        if info.get("state") != "OPEN":
-            raise StopWorkflow("PR_NOT_OPEN_OR_MERGED")
-        checks = run(["gh", "pr", "checks", str(ent["pr_number"]),
-                      "--json", "name,bucket,link"], wt, check=False)
+        repo = merge_execution.repository_for(self, pid, wt)
+        info = merge_execution.read_pr(self, pid, wt, repo)
+        if info["state"] == "MERGED":
+            return merge_execution.complete(self, pid, info)
+        checks_command = ["gh", "pr", "checks", str(ent["pr_number"]),
+                          "--json", "name,bucket,link"]
+        if repo is not None:
+            checks_command.extend(["--repo", repo])
+        checks = run(checks_command, wt, check=False)
         if checks.returncode not in (0, 1, 8) or not checks.stdout.strip():
             raise StopWorkflow("CI_STATUS_UNAVAILABLE: " + checks.stderr[-500:])
         required = self.config["required_checks"]
@@ -1935,7 +1928,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         try:
             rows = hosted_ci._required_rows(reported, required)
             if hosted_ci.duplicate_rows(rows):
-                repo = publication.origin_repository(wt, git)
+                repo = repo or publication.origin_repository(wt, git)
                 head = ent["accepted_head"]
                 if not publication.sha_valid(head) or ent.get("published_head") != head:
                     raise ValueError("CI_CHECK_IDENTITY_UNVERIFIED")
@@ -1969,12 +1962,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
             self.logs.emit("AUTO_MERGE_ALREADY_ENABLED", pr_id=pid, step="wait_merge",
                            state="WAIT_MERGE", disposition="PENDING", level="WARNING")
         if mode == "auto" and checks_passed and not auto_pending:
-            # GitHub enforces branch protection/required approvals. Do not bypass them.
-            self._check_authentication((GITHUB,), refresh=True, force=True, pid=pid)
-            run(["gh", "pr", "merge", str(ent["pr_number"]), "--auto", "--squash",
-                 "--match-head-commit", ent["accepted_head"]], wt, timeout=120)
-            ent["merge_requested"] = True
-            self.save()
+            return merge_execution.request(self, pid, wt, repo)
         if checks_passed:
             print(f"[{pid}] CI passed. Waiting for GitHub merge (mode={mode}).")
         else:

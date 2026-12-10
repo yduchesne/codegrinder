@@ -12,7 +12,7 @@ from dataclasses import asdict
 from typing import Any, NoReturn
 
 from .interfaces import CodingResult
-from . import publication, blocker_handler, hosted_ci, parallel_review, config_history, protocol_retry
+from . import publication, blocker_handler, hosted_ci, merge_execution, parallel_review, config_history, protocol_retry
 from .coding_reports import CodingReportError, verified_report
 from .step_results import StepResult
 from .prompt_artifacts import PromptArtifactError, read_snapshot, validate_prompt_input
@@ -492,6 +492,11 @@ class RecoveryCoordinator:
             self.resolved(pid, "CI_QUERY_RETRY", retry=True)
             return
         if original == "WAIT_MERGE":
+            if record.get("merge_intent") is not None:
+                try:
+                    merge_execution.validate_candidate(self.c, pr, record)
+                except (ValueError, OSError, RuntimeError, KeyError, TypeError):
+                    self.block(pid, "RECOVERY_MERGE_EVIDENCE_INVALID")
             self.resolved(pid, "MERGE_QUERY_RETRY", retry=True)
             return
         self.block(pid, "RECOVERY_UNSUPPORTED_STAGE")
@@ -755,6 +760,10 @@ class RecoveryCoordinator:
                         from .engine import StopWorkflow
                         raise StopWorkflow(f"RECOVERY_PROTOCOL_RETRY_REFUSED: {pid}: {exc}") from exc
                 continue
+            if merge_execution.recovery_candidate(ent):
+                if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
+                    merge_execution.recover_failed(self.c, pr, record)
+                continue
             if hosted_ci.retry_authorized_poll(self.c, pr, record):
                 continue
             if isinstance(record, dict) and record.get("status") == "FAILED":
@@ -792,6 +801,9 @@ class RecoveryCoordinator:
                     or record.get("worktree") != audited.get("worktree")
                     or record.get("publication") != audited.get("publication")):
                 self.block(pid, "RECOVERY_PUBLISH_AUDIT_MISMATCH")
+            if record["stage"] == "WAIT_MERGE" and any(
+                    record.get(key) != audited.get(key) for key in ("baseline", "worktree", "merge_intent", "merge_returncode")):
+                self.block(pid, "RECOVERY_MERGE_AUDIT_MISMATCH")
             process = record.get("process")
             if process is not None:
                 status = process_status(process)

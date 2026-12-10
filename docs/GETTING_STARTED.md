@@ -336,11 +336,11 @@ grind run
 ```
 
 In automatic mode, after the independent review accepts the PR and
-all roadmap-required GitHub CI checks pass, Codegrinder requests
-**GitHub auto-merge with squash merging** for the reviewed commit.
-GitHub still enforces branch protection, required approvals and
-repository auto-merge settings. The merge request is **not proof**
-that GitHub merged the PR.
+all roadmap-required GitHub CI checks pass, Codegrinder prefers a
+**direct squash merge** guarded by the reviewed HEAD. When additional GitHub
+requirements remain pending, it can request GitHub auto-merge if enabled;
+otherwise it waits. GitHub still enforces branch protection and required
+approvals. The merge request is **not proof** that GitHub merged the PR.
 
 Codegrinder remains in `WAIT_MERGE` until GitHub confirms the
 expected PR is actually `MERGED` on the expected base branch. Only
@@ -348,11 +348,13 @@ then does the PR become `DONE` and Codegrinder advance to the
 **next unfinished PR**, repeating until the roadmap completes
 or a safety condition stops execution.
 
-**Prerequisites:** GitHub auto-merge must be available and enabled
-for the repository, and the runner must have permission to request
-it. If auto-merge cannot be requested or the required checks fail,
-Codegrinder stops or blocks according to its existing safety rules.
-It does not bypass approvals or force an immediate merge.
+**Prerequisites:** Squash merging must be enabled, and the runner must have
+permission to merge. GitHub auto-merge is optional. Codegrinder checks live
+merge settings before issuing a request. It does not bypass approvals,
+resolve conflicts or force an immediate merge. For a recoverable merge
+request failure, correct the reported problem and run the same
+`grind run` command again; the existing review, checks and HEAD are
+reconciled before further work.
 
 ### Manual merging: `merge-mode: manual`
 

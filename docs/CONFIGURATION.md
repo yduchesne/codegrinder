@@ -714,12 +714,17 @@ grind run --merge-mode manual
 ### Automatic merging
 
 Select effective mode `auto`. After accepted independent review and passing
-all required GitHub CI checks, Codegrinder requests GitHub auto-merge using
-squash and the reviewed HEAD. GitHub branch protection, mandatory approvals,
-repository auto-merge availability and permissions still apply. An existing
-live auto-merge request is not duplicated. Only GitHub-confirmed merge
-advances the roadmap. A failed request or failed required check never
-authorizes bypassing the safety rules.
+all required GitHub CI checks, Codegrinder verifies the repository, reviewed
+HEAD, mergeability and repository merge settings. It requests a direct squash
+merge when GitHub reports the PR ready. If additional GitHub requirements are
+pending, it requests GitHub auto-merge only when that feature is enabled;
+otherwise it waits for the remaining requirements. GitHub auto-merge is not
+a prerequisite for a direct merge. Squash merging and appropriate permissions
+are required. No administrative bypass or automatic branch update is used.
+An existing live auto-merge request is not duplicated. A command response
+alone never advances the roadmap; only GitHub-confirmed merge does.
+A failed request can be reconciled by ordinary `grind run` if the pinned
+review/CI evidence, worktree, attempt journal and live PR still agree.
 
 ### Manual merging
 
