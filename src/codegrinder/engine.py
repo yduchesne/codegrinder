@@ -168,6 +168,17 @@ def validate_roadmap(config: dict):
             xs = pr.get(key)
             if not isinstance(xs, list) or any(not isinstance(x, str) or not x.strip() for x in xs):
                 raise StopWorkflow(f"ROADMAP_INVALID: {key} must be a string list for {pid}")
+        if "fixtures" in pr:
+            from .fixture_spec import validate_fixture_id
+            fixtures = pr["fixtures"]
+            if not isinstance(fixtures, list) or not fixtures:
+                raise StopWorkflow(f"ROADMAP_INVALID: fixtures must be a nonempty identifier list for {pid}")
+            try:
+                names = [validate_fixture_id(name) for name in fixtures]
+            except ValueError as exc:
+                raise StopWorkflow(f"ROADMAP_INVALID: invalid fixture identifier for {pid}") from exc
+            if len(set(names)) != len(names):
+                raise StopWorkflow(f"ROADMAP_INVALID: duplicate fixture identifiers for {pid}")
         if not pr["acceptance"] or not pr["allowed_paths"] or not pr["checks"]:
             raise StopWorkflow(f"ROADMAP_INVALID: acceptance, allowed_paths, checks required for {pid}")
         if any(dep not in ids for dep in pr["depends_on"]):
@@ -392,6 +403,10 @@ class DefaultOrchestrator:
         roadmap_bytes = self.roadmap.read_bytes()
         self.config = parse_roadmap(utf8(roadmap_bytes).replace("\r\n", "\n").replace("\r", "\n"))
         validate_roadmap(self.config)
+        # FIXTURE-01 parses declarations but cannot run them. Never silently
+        # execute a roadmap with fixture requirements before integration.
+        if context.fixture_specs or any("fixtures" in pr for pr in self.config["prs"]):
+            raise StopWorkflow("FIXTURE_EXECUTION_UNAVAILABLE: fixture declarations are not executable until fixture lifecycle integration is complete")
         self.hash = hashlib.sha256(roadmap_bytes).hexdigest()
         self.definition_hash = roadmap_definition_sha256(self.config)
         # Resolve operational policy without mutating the roadmap contract.

@@ -3,6 +3,14 @@
 Codegrinder is an installable Python package for executing a **versioned pull-request roadmap** through a deterministic, resumable workflow. It uses pluggable step interfaces: Codex plans, Pi codes, Codex independently reviews and investigates blocked planning and review results; the controller owns PR ordering, Git operations, CI gates, review/fixup cycles, and durable state. The framework is a **pilot**, not production-validated for unsupervised use.
 
 
+The [fixture architecture](docs/FIXTURE_ARCHITECTURE.md) and [fixture roadmap](docs/roadmap/fixtures/ROADMAP.md)
+define orchestrator-managed test services. FIXTURE-01 adds declarations and
+provider contracts; actual fixture-enabled execution remains disabled until
+qualified. The checked-in `grind.toml` selects this roadmap for native
+self-hosting with automatic merge and automatic authoring-guide discovery.
+The separate [sandbox roadmap](docs/roadmap/sandbox-v0.2.0/ROADMAP.md) will
+integrate the qualified fixture subsystem.
+
 ## Installation from GitHub
 
 Codegrinder is distributed directly from GitHub through `uv`. **No PyPI publication or registry credentials are needed.** Install Python first:

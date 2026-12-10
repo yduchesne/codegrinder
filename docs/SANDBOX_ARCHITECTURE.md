@@ -409,9 +409,14 @@ poison independent verification, other workflows or the host. Prefer
 reviewed read-only seed caches and per-attempt writable build caches
 until reuse is proven safe.
 
-The manager/provider provisions declared test services from trusted
-definitions/images with owned identities, isolated networking, readiness,
-ephemeral credentials and bounded cleanup. Candidate code must not
+The [fixture architecture](FIXTURE_ARCHITECTURE.md) defines a separate
+FixtureManager, FixtureProvider and native fixture roadmap. Complete that
+roadmap before S07; use the same declaration, ownership, readiness and
+recovery contracts. The sandbox manager/provider integrates the existing
+fixture manager with isolated networking and workload connectivity; it does
+not implement a second fixture lifecycle subsystem. Provision from trusted
+definitions/images with owned identities, readiness, ephemeral credentials
+and bounded cleanup. Candidate code must not
 request arbitrary host Podman operations. Pods or private networks are
 implementation choices subject to the same policy. For Quervant, use
 its existing all-or-none QUERVANT_RUSTFS_* supplied-fixture contract for

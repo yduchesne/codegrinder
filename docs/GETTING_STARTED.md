@@ -1,5 +1,11 @@
 # Getting started: from a fresh machine to your first PR
 
+For contributors self-hosting Codegrinder, the repository's checked-in
+`grind.toml` selects the [fixture roadmap](roadmap/fixtures/ROADMAP.md)
+with auto merge and default guide discovery. The preparatory FIXTURE-01
+PR must be merged before running the remaining roadmap. Fixture execution
+itself is not yet enabled; see the [fixture architecture](FIXTURE_ARCHITECTURE.md).
+
 This is the operator walkthrough for Codegrinder, a **pilot** that plans with
 Codex, implements with Pi, validates, publishes a GitHub pull request, and
 independently reviews it with Codex. It is **not yet validated for unattended

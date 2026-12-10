@@ -26,7 +26,7 @@ are separate operator actions after the implementation roadmap completes.
 PENDING
 
 ### Goal
-Introduce the common execution abstraction and native backend, and establish test isolation for Codegrinder's own development.
+Introduce the common execution abstraction and native backend, and establish test isolation for Codegrinder's own development. The separate [fixture roadmap](../fixtures/ROADMAP.md) delivers the native fixture subsystem; complete and qualify it before S07.
 
 Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especially sections 1, 3–4, 12–13. Treat the complete architecture as binding; do not amend it or this roadmap. Follow AGENTS.md and the current authoring guide. The detailed plan must specify focused tests, exact prerequisites and decision/stop conditions; the existing orchestrator owns publication, independent verification, review and merge.
 
@@ -289,7 +289,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 PENDING
 
 ### Goal
-Integrate isolated execution for all agent/verification paths and project fixture provisioning.
+Integrate isolated execution for all agent/verification paths and the qualified fixture subsystem. FIXTURE-06 from the separate [fixture roadmap](../fixtures/ROADMAP.md) must already have merged; follow [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Extend the existing FixtureManager with sandbox-bound connectivity, not a competing service lifecycle.
 
 Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especially sections 3–5, 8, 10–11. Treat the complete architecture as binding; do not amend it or this roadmap. Follow AGENTS.md and the current authoring guide. The detailed plan must specify focused tests, exact prerequisites and decision/stop conditions; the existing orchestrator owns publication, independent verification, review and merge.
 
@@ -335,7 +335,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 PENDING
 
 ### Goal
-Bind sandbox lifecycle, import and cleanup to durable Step Attempt recovery.
+Bind sandbox lifecycle, import and cleanup to durable Step Attempt recovery. Reuse the existing fixture ownership and durable recovery contracts; qualify combined crash windows and cleanup ordering without duplicating fixture journals.
 
 Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especially sections 5, 8, 12. Treat the complete architecture as binding; do not amend it or this roadmap. Follow AGENTS.md and the current authoring guide. The detailed plan must specify focused tests, exact prerequisites and decision/stop conditions; the existing orchestrator owns publication, independent verification, review and merge.
 

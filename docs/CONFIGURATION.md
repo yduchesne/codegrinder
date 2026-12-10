@@ -32,6 +32,17 @@ See [Diagnostics](DIAGNOSTICS.md) for category selection and detail options.
 CLI flag. The authoring guide is discovered automatically unless an explicit
 path is selected. Execution initiates real agent and GitHub actions.
 
+## Fixture declarations (FIXTURE-01; execution not yet available)
+
+Named `[fixtures.<id>]` definitions and optional roadmap `### Fixtures`
+requirements now have strict static validation. Fixture-enabled run/resume
+fail with `FIXTURE_EXECUTION_UNAVAILABLE` until the remaining fixture
+implementation and qualification are complete. Existing fixture-free
+configurations are unaffected. The [fixture architecture](FIXTURE_ARCHITECTURE.md)
+contains validated Compose and external RustFS examples, the provider
+contracts, future `--fixtures` selection, and standalone lifecycle commands.
+Never store credential values in TOML or pass them on command lines.
+
 ## Project initialization
 
 ```bash

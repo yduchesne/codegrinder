@@ -12,6 +12,9 @@ do not invent workflow behavior, state transitions, or recovery guarantees.
   outcomes, concurrency, and recovery behavior.
 - [Sandbox architecture](docs/SANDBOX_ARCHITECTURE.md): normative design
   contract for sandbox development; not current functionality until implemented.
+- [Fixture architecture](docs/FIXTURE_ARCHITECTURE.md): normative design and
+  implementation boundaries for test-service requirements, providers, ownership,
+  lifecycle and recovery. Do not enable fixture execution until qualification.
 - [Roadmaps](docs/ROADMAP.md): authoritative roadmap organization, PR ID grammar, required fields, status annotations and selection semantics.
 - [Configuration](docs/CONFIGURATION.md): supported CLI/configuration contract.
 - [Diagnostics](docs/DIAGNOSTICS.md): explain CLI categories, detail levels and read-only inspection limits.
