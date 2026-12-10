@@ -835,6 +835,7 @@ The CLI offers **path overrides**, not CLI switches for models, provider, reason
 | `grind run --pr BM-15` | Select exactly one PR | Respects dependencies; refuses conflicting unfinished state |
 | `grind run --pr BM-15 -f` | Start isolated fresh planning for selected PR | Audited supersession only if all force safety checks pass |
 | `grind resume [--pr BM-15]` | Continue after a compatible additive roadmap amendment | Selects the unique stopped PR when omitted; old definition and live evidence verified |
+| `grind resume --pr BM-15 --decomposition-file decomposition.json` | Explicitly approve a blocked initial PLAN split | Preserves the completed prefix, original attempts and budgets; verifies a pinned clean-base fast-forward |
 | `grind resume --pr BM-15 --prompt-file correction.md` | Continue a blocked planning stage | Same PR, branch, worktree and budgets; verified operator prompt |
 | `grind resume --pr BM-15 --ci` | Re-enter hosted CI from an eligible review/CI stop | Same PR, HEAD, worktree and budgets; live reconciliation; never marks review PASS |
 | `grind explain` | Recovery recommendation first, then effective inputs and saved workflow progress | Offline/read-only; use it to discover `run` versus `resume` |
@@ -879,7 +880,11 @@ If the blocker required additional allowed paths, amend the roadmap in
 a separate operator-approved change, pull it into the original checkout,
 and use `grind resume --pr PR_ID` without a prompt. Codegrinder verifies
 the amendment and supplies deterministic supplemental context; future-only
-edits still require a prompt. Neither a bare resume on an unchanged
+edits still require a prompt. A blocked, unpublished initial PLAN can instead
+admit a structured operator-approved split using `--decomposition-file PATH`,
+with optional supplemental instructions. See the [decomposition manifest
+and compatibility rules](ROADMAP.md#decompose-a-blocked-initial-plan).
+This option is not compatible with `--ci`. Neither a bare resume on an unchanged
 stopped roadmap nor `--ci` authorizes a roadmap amendment. The command also accepts `--conf`, `-r/--roadmap`, `-g/--guide`,
 and `--merge-mode manual|auto`, using the normal path and merge-policy
 rules. It does not accept `--force`. It resumes only the identified PR,

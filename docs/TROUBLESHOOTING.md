@@ -326,6 +326,29 @@ authorized amended roadmap and resume. Do not change state hashes.
 Unsupported changes stop without accepting the new roadmap pins. See
 [roadmap amendment policy](ROADMAP.md#amend-a-roadmap-after-a-planning-blocker).
 
+### The planner asks to divide an oversized PR
+
+Use the [decomposition approval policy](ROADMAP.md#decompose-a-blocked-initial-plan)
+when the PR is stopped at initial PLAN or its finalized BLOCKER deferral
+before any approved implementation plan, coding, review or publication.
+Approve the revised roadmap and acceptance/check transfer manifest, merge
+that documentation change, then pull the original checkout:
+
+```bash
+git pull --ff-only origin main
+grind resume --pr PR_ID --decomposition-file decomposition.json &&
+  grind run
+```
+
+Keep the original guide and configuration overrides on both commands.
+If the CLI has already admitted the amendment and reports
+`ROADMAP_DECOMPOSITION_REFRESH_PENDING`, use ordinary `grind run`
+with those same options. Codegrinder checks the clean original worktree or
+the exact already-refreshed base against immutable evidence. Do not manually
+fast-forward, rebase, reset or edit the saved state. If the remote base has
+changed, pull the original checkout and inspect the pinned amendment;
+a non-fast-forward or conflicting roadmap still requires operator resolution.
+
 ### Which command should I use?
 
 Start with the CLI's recovery recommendation rather than memorizing the table below. For example, a stopped review can show:

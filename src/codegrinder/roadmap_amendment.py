@@ -151,8 +151,18 @@ class Amendment:
     proof: str
     additions: list[str]
     future: dict[str, list[str]]
+    decomposition: bytes | None = None
 
     def supplemental_prompt(self) -> bytes:
+        if self.decomposition is not None:
+            return (
+                b"The operator explicitly approved decomposition of this blocked initial PLAN. "
+                b"The amended roadmap and source revision are binding. Implement only the retained "
+                b"PR's new goal, acceptance and allowed paths. Do not implement transferred work early. "
+                b"The following approved mapping preserves obligations in subsequent dependent PRs. "
+                b"Preserve all unchanged safety contracts and mandatory checks; return BLOCKED for "
+                b"any unresolved decision.\n" + self.decomposition
+            )
         if not self.additions:
             raise RoadmapAmendmentError(
                 "RESUME_PROMPT_REQUIRED: future roadmap edits alone do not resolve the stopped PR; supply --prompt or --prompt-file"
@@ -166,18 +176,24 @@ class Amendment:
         ).encode("utf-8")
 
 
-def prepare(orch: Any, pid: str, raw: bytes) -> Amendment:
+def prepare(orch: Any, pid: str, raw: bytes, *, decomposition: bytes | None = None) -> Amendment:
     entry = orch.state["prs"].get(pid)
     if not isinstance(entry, dict) or not planning_resume_candidate(entry) or entry.get("superseded_by"):
         raise RoadmapAmendmentError("ROADMAP_AMENDMENT_NOT_BLOCKED_PLANNING")
     prior, old, proof = _prior_snapshot(orch, pid)
-    additions, future = compatible_changes(old, orch.config, orch.state, pid)
+    if decomposition is None:
+        additions, future = compatible_changes(old, orch.config, orch.state, pid)
+    else:
+        from . import roadmap_decomposition
+
+        roadmap_decomposition.validate(old, orch.config, orch.state, pid, decomposition)
+        additions, future = [], {}
     history = orch.state.get("roadmap_amendment_history", [])
     if not isinstance(history, list) or any(not isinstance(event, dict) for event in history):
         raise RoadmapAmendmentError("ROADMAP_AMENDMENT_HISTORY_INVALID")
     if not isinstance(orch.state.get("roadmap_input_history", []), list):
         raise RoadmapAmendmentError("ROADMAP_AMENDMENT_HISTORY_INVALID")
-    return Amendment(pid, prior, raw, old, proof, additions, future)
+    return Amendment(pid, prior, raw, old, proof, additions, future, decomposition)
 
 
 def commit(orch: Any, amendment: Amendment, record: dict) -> None:
@@ -186,6 +202,15 @@ def commit(orch: Any, amendment: Amendment, record: dict) -> None:
 
     if read_snapshot(orch.roadmap) != amendment.current_raw:
         raise RoadmapAmendmentError("ROADMAP_AMENDMENT_CHANGED_DURING_RESUME")
+    refresh = None
+    if amendment.decomposition is not None:
+        from . import roadmap_decomposition
+
+        roadmap_decomposition.validate(amendment.old_config, orch.config, orch.state,
+                                       amendment.pr_id, amendment.decomposition)
+        refresh = roadmap_decomposition.prepare_refresh(
+            orch, amendment.pr_id, record, amendment.current_raw, amendment.decomposition,
+        )
     old_snapshot = preserve_snapshot(orch.state_dir, amendment.prior_raw)
     new_snapshot = preserve_snapshot(orch.state_dir, amendment.current_raw)
     old_raw = orch.state["roadmap_sha256"]
@@ -198,6 +223,13 @@ def commit(orch: Any, amendment: Amendment, record: dict) -> None:
         "prior_snapshot_sha256": old_snapshot, "prior_source": amendment.proof,
         "added_allowed_paths": amendment.additions, "future_pr_fields": amendment.future,
     }
+    if refresh is not None:
+        event["decomposition_refresh"] = refresh
+        event["kind"] = "decomposition"
+        event["from_revision"] = amendment.old_config["revision"]
+        event["to_revision"] = orch.config["revision"]
+        orch.entry(amendment.pr_id)["decomposition_refresh"] = refresh
+        orch.state["roadmap_revision"] = orch.config["revision"]
     orch.state.setdefault("roadmap_amendment_history", []).append(event)
     orch.state.setdefault("roadmap_input_history", []).append({
         "at": now, "from_sha256": old_raw, "to_sha256": new_snapshot,

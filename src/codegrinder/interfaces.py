@@ -37,6 +37,7 @@ class WorkflowContext:
     roadmap_resume_pr: str | None = None  # explicit planning resume selection, not execution identity
     fixture_specs: dict[str, FixtureSpec] | None = None
     reassessment_after_cycles: int = DEFAULT_THRESHOLD
+    roadmap_decomposition: bytes | None = None  # explicit, immutable operator approval input
 
 
 @runtime_checkable

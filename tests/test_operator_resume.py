@@ -36,6 +36,9 @@ class TestResumeCLI(unittest.TestCase):
         self.assertIsNone(inferred.pr)
         self.assertIsNone(inferred.prompt)
         self.assertFalse(inferred.ci)
+        self.assertIsNone(bare.decomposition_file)
+        split = cli.parser().parse_args(["resume", "--pr", PID, "--decomposition-file", "approval.json"])
+        self.assertEqual(Path("approval.json"), split.decomposition_file)
         self.assertIsNone(cli.parser().parse_args(["resume", "--ci"]).pr)
         self.assertEqual("x", cli.parser().parse_args(["resume", "--prompt", "x"]).prompt)
         for args in (

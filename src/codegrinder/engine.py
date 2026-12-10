@@ -55,7 +55,7 @@ from .selection_override import (
 from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
 from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, pending_prompt, validate_resume
-from . import roadmap_amendment
+from . import roadmap_amendment, roadmap_decomposition
 from . import blocker_handler, budget_recovery, convergence, hosted_ci, merge_execution, parallel_review, protocol_retry, recovery_guidance
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
@@ -422,6 +422,7 @@ class DefaultOrchestrator:
                 # the atomic resume admission own acceptance of new pins.
                 self.pending_roadmap_amendment = roadmap_amendment.prepare(
                     self, context.roadmap_resume_pr, roadmap_bytes,
+                    decomposition=context.roadmap_decomposition,
                 )
             elif input_status == "LEGACY_CHANGED":
                 raise StopWorkflow(
@@ -430,6 +431,8 @@ class DefaultOrchestrator:
                 )
             elif input_status in {"DEFINITION_CHANGED", "INVALID"}:
                 raise StopWorkflow("ROADMAP_CHANGED: use explicit grind resume for a compatible blocked-planning amendment")
+            if context.roadmap_decomposition is not None and self.pending_roadmap_amendment is None:
+                raise StopWorkflow("ROADMAP_DECOMPOSITION_NO_CHANGE: if already admitted, use grind run")
             if self.state.get("guide_sha256") != self.guide_hash:
                 raise StopWorkflow("GUIDE_CHANGED: stop and reconcile the guide before continuing")
             previous_configuration = config_history.saved_configuration(self.state)
@@ -469,6 +472,8 @@ class DefaultOrchestrator:
             if self.pending_roadmap_amendment is None:
                 self.state["roadmap_definition_sha256"] = self.definition_hash
         else:
+            if context.roadmap_decomposition is not None:
+                raise StopWorkflow("ROADMAP_DECOMPOSITION_INITIAL_PLAN_REQUIRED: no prior checkpoint")
             self.state = {"roadmap_sha256": self.hash, "roadmap_definition_sha256": self.definition_hash,
                           "roadmap_input_history": [], "guide_sha256": self.guide_hash,
                           "roadmap_revision": self.config["revision"], "agents": self.agents,
@@ -906,6 +911,11 @@ class DefaultOrchestrator:
     def _begin_attempt(self, pid: str, stage: str) -> dict:
         ent = self.entry(pid)
         old = ent.get("execution")
+        refresh = ent.get("decomposition_refresh")
+        if refresh is not None:
+            if stage != "PLAN":
+                raise StopWorkflow("ROADMAP_DECOMPOSITION_REFRESH_INVALID")
+            roadmap_decomposition.refresh_pending(self, pid)
         if isinstance(old, dict):
             if old.get("status") == "RUNNING":
                 raise StopWorkflow(f"UNRECONCILED_ATTEMPT: {pid}")
@@ -930,6 +940,9 @@ class DefaultOrchestrator:
                 record["protocol_retry_from"] = old["id"]
             elif old.get("status") == "INTERRUPTED" and old.get("protocol_retry_from") is not None:
                 record["protocol_retry_from"] = old["protocol_retry_from"]
+        if refresh is not None:
+            record["decomposition_refresh"] = refresh
+            ent.pop("decomposition_refresh")
         ent["attempt_counter"] = counter
         if stage in ("PLAN", "REPLAN", "REVIEW", "WAIT_CI"):
             # The admitted continuation and its findings remain in history.
@@ -2301,7 +2314,11 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                     # stopped attempt and existing publication are proven.
                     selected_pr(self.config, self.state, pr_id, check_dependencies=False)
                     self._check_authentication((GITHUB,), refresh=False, force=True)
-                    if resume_prompt is None:
+                    if amendment is not None and amendment.decomposition is not None:
+                        approval = amendment.supplemental_prompt()
+                        resume_prompt = (approval if resume_prompt is None else
+                                         approval + b"\n\nAdditional operator instructions:\n" + resume_prompt)
+                    elif resume_prompt is None:
                         resume_prompt = (amendment.supplemental_prompt() if amendment is not None
                                          else pending_prompt(self, pr_id))
                     validate_resume(self, pr_id, resume_prompt)
@@ -2320,9 +2337,12 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                         # Recheck admissibility immediately before the shared
                         # atomic state save; no agent sees uncommitted pins.
                         def accept_amendment(record: dict) -> None:
-                            roadmap_amendment.compatible_changes(
-                                amendment.old_config, self.config, self.state, pr_id,
-                            )
+                            if amendment.decomposition is None:
+                                roadmap_amendment.compatible_changes(
+                                    amendment.old_config, self.config, self.state, pr_id,
+                                )
+                            # commit() revalidates decomposition and pins the
+                            # approved base refresh in the same admission save.
                             validate_paths(modified_paths(self.wt(pr_id), self.config["base_branch"]),
                                            old_pr["allowed_paths"])
                             roadmap_amendment.commit(self, amendment, record)
@@ -2448,6 +2468,13 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                 return 2
             except (StopWorkflow, StepExecutionError, AgentExecutionError, publication.PublicationError,
                     RecoveryError, subprocess.TimeoutExpired, OSError, ValueError) as e:
+                if self.entry(pid).get("decomposition_refresh") is not None:
+                    # Before a new PLAN attempt is allocated, the admitted
+                    # refresh is still pending. Never convert it into an
+                    # unrelated STOPPED checkpoint with a stale source record.
+                    print(f"STOP: {e}", file=sys.stderr)
+                    self._print_recovery(pid)
+                    return 2
                 # A failed read-only protocol invocation is not a rejected
                 # implementation. Retry only after the same locked admission
                 # checks used for an already STOPPED checkpoint.

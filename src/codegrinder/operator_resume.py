@@ -288,13 +288,15 @@ def validate_blocked_source(orch: Any, pid: str, record: dict, *, blocker_suffix
         raise ResumeError("RESUME_PROMPT_EVIDENCE_MISSING")
     validate_prompt_input(orch._input_dir(pid), attempt_id=aid, pr_id=pid,
                           stage=stage, raw=record.get("prompt_input"))
+    from .roadmap_decomposition import snapshot_matches
+
     wt = orch.wt(pid)
     baseline = record.get("baseline")
     if (not isinstance(baseline, dict) or record.get("worktree") != str(wt)
             or wt.resolve() != wt or not (wt / ".git").exists()
             or git(wt, "branch", "--show-current") != orch._branch(pid)
             or not publication.sha_valid(baseline.get("head"))
-            or worktree_snapshot(wt, git) != baseline
+            or not snapshot_matches(orch, pid, record, worktree_snapshot(wt, git))
             or (stage == "PLAN" and baseline.get("dirty") is not False)):
         raise ResumeError("RESUME_WORKTREE_CHANGED")
     validate_paths(modified_paths(wt, orch.config["base_branch"]), pr["allowed_paths"])
