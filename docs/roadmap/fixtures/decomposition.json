@@ -1,0 +1,414 @@
+{
+  "version": 1,
+  "pr_id": "FIXTURE-03",
+  "from_definition_sha256": "9a205c982b6af894b7ad609dd9a4d86543b93d3afeb6b0604df4148ea9e5dfa7",
+  "to_definition_sha256": "3577cbbdd98075513071d92ae211ebfd56651c1f47e553149ab49ad45a5f58b3",
+  "groups": [
+    {
+      "original": "FIXTURE-03",
+      "parts": [
+        "FIXTURE-03",
+        "FIXTURE-03-B",
+        "FIXTURE-03-C",
+        "FIXTURE-03-D",
+        "FIXTURE-03-E"
+      ],
+      "goal_rationale": "Resolve the blocked trusted-input, journal, borrowed-isolation and effective-topology contracts first; implement and independently qualify readiness/borrowing, compiler, owned provisioning and recovery in dependency order. Preserve the original real-provider qualification and no public execution until final admission.",
+      "acceptance_map": [
+        {
+          "old": 1,
+          "targets": [
+            {
+              "pr": "FIXTURE-03",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-03",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-03",
+              "acceptance": 4
+            },
+            {
+              "pr": "FIXTURE-03-B",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-03-C",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-03-C",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-03-C",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-03-D",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-03-D",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-03-D",
+              "acceptance": 4
+            },
+            {
+              "pr": "FIXTURE-03-E",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-03-E",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-03-E",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Preserves reviewed image/topology, unsafe-input rejection, collision-safe ports, owned namespace/volume, disposable credentials, authenticated HTTP/S3 probes, cleanup and failure propagation, culminating in actual rootless runtime and recovery evidence."
+        },
+        {
+          "old": 2,
+          "targets": [
+            {
+              "pr": "FIXTURE-03",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-03",
+              "acceptance": 4
+            },
+            {
+              "pr": "FIXTURE-03-B",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-03-B",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-03-B",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-03-D",
+              "acceptance": 4
+            },
+            {
+              "pr": "FIXTURE-03-E",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Preserves complete inherited configuration, readiness and explicit borrowed isolation. Require fresh S3 bucket evidence, no destructive operations, and real borrowed-provider qualification."
+        },
+        {
+          "old": 3,
+          "targets": [
+            {
+              "pr": "FIXTURE-03-C",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-03-D",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-03-D",
+              "acceptance": 4
+            },
+            {
+              "pr": "FIXTURE-03-E",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Introduces the mandatory real-runtime local and hosted quality gate with the concrete provider; retains standard checks, real rootless execution, no mandatory skips, no production service or permission downgrade."
+        }
+      ],
+      "deferred_checks": [
+        {
+          "old": 4,
+          "first_pr": "FIXTURE-03-D",
+          "reason": "scripts/test-fixtures.sh does not exist at the completed FIXTURE-02 baseline. Contracts, deterministic protocol tests and read-only compiler are independently qualified by all established gates. FIXTURE-03-D implements and first requires the actual real-runtime script in both local checks and hosted quality; retain it in every subsequent PR."
+        }
+      ]
+    },
+    {
+      "original": "FIXTURE-04",
+      "parts": [
+        "FIXTURE-04",
+        "FIXTURE-04-B",
+        "FIXTURE-04-C"
+      ],
+      "goal_rationale": "Separate native coding launch/admission, independent VERIFY, and integrated correction/interruption recovery. Preserve actual adapter qualification and all service/check guarantees.",
+      "acceptance_map": [
+        {
+          "old": 1,
+          "targets": [
+            {
+              "pr": "FIXTURE-04",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-04",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-04",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-04-B",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-04-B",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-04-B",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-04-C",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-04-C",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Provision before admission, scope exports to actual adapter/test processes, reject collisions and preserve unrelated-stage isolation, including restart paths."
+        },
+        {
+          "old": 2,
+          "targets": [
+            {
+              "pr": "FIXTURE-04",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-04",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-04-C",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Qualify actual supported Pi and Codex workspace-write connectivity/environment boundaries and negative controls without changing approval or sandbox policy."
+        },
+        {
+          "old": 3,
+          "targets": [
+            {
+              "pr": "FIXTURE-04",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-04-B",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-04-B",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-04-B",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-04-C",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-04-C",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Independent fresh VERIFY, actual ordered required checks, no shared mutable namespace or other-stage fixture access; preserve coverage, review and hosted CI."
+        },
+        {
+          "old": 4,
+          "targets": [
+            {
+              "pr": "FIXTURE-04",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-04-B",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-04-C",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-04-C",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-04-C",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Retains full lifecycle normal/corrective/failure/interruption behavior and fixture-free regression coverage."
+        }
+      ],
+      "deferred_checks": []
+    },
+    {
+      "original": "FIXTURE-05",
+      "parts": [
+        "FIXTURE-05",
+        "FIXTURE-05-B"
+      ],
+      "goal_rationale": "Separate workflow-scoped selection/persistence and additive amendment policy from operator-owned standalone lifecycle; retain all gates and final public admission boundary.",
+      "acceptance_map": [
+        {
+          "old": 1,
+          "targets": [
+            {
+              "pr": "FIXTURE-05",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-05",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Preserve exact additive IDs, stable deduplication, persistence and PR Cycle boundaries."
+        },
+        {
+          "old": 2,
+          "targets": [
+            {
+              "pr": "FIXTURE-05",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-05",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Preserve stopped-planning additive fixture amendment, ordered IDs, scope, snapshots, prior evidence and recovery."
+        },
+        {
+          "old": 3,
+          "targets": [
+            {
+              "pr": "FIXTURE-05-B",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-05-B",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-05-B",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Retain standalone commands, real probes, ownership/locking, recovery, noninterference and no implicit VERIFY reuse."
+        },
+        {
+          "old": 4,
+          "targets": [
+            {
+              "pr": "FIXTURE-05",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-05",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-05",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-05-B",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Keep CLI help, runnable hints and restart/failure controls including resume --ci; no fallback or gate waiver."
+        }
+      ],
+      "deferred_checks": []
+    },
+    {
+      "original": "FIXTURE-06",
+      "parts": [
+        "FIXTURE-06",
+        "FIXTURE-06-B"
+      ],
+      "goal_rationale": "Separate redacted diagnostics and user documentation from integrated native end-to-end qualification and explicit enabling of public execution.",
+      "acceptance_map": [
+        {
+          "old": 1,
+          "targets": [
+            {
+              "pr": "FIXTURE-06",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-06",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-06",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Preserve redacted, read-only explain and explicit live status distinction with actionable recovery evidence."
+        },
+        {
+          "old": 2,
+          "targets": [
+            {
+              "pr": "FIXTURE-06",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-06-B",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-06-B",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-06-B",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Retain end-to-end both adapter paths, independent VERIFY, real owned/borrowed RustFS, multiple fixtures, cancellation, recovery, noninterference, secret and scope/CI/review regression tests."
+        },
+        {
+          "old": 3,
+          "targets": [
+            {
+              "pr": "FIXTURE-06",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-06-B",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-06-B",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Preserve mandatory real-runtime/hosted/local/coverage/security/packaging gates, truthful limitations and no unperformed pilot claim; enable public execution only after qualification."
+        }
+      ],
+      "deferred_checks": []
+    }
+  ]
+}

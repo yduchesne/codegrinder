@@ -290,7 +290,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 PENDING
 
 ### Goal
-Integrate isolated execution for all agent/verification paths and the qualified fixture subsystem. FIXTURE-06 from the separate [fixture roadmap](../fixtures/ROADMAP.md) must already have merged; follow [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Extend the existing FixtureManager with sandbox-bound connectivity, not a competing service lifecycle.
+Integrate isolated execution for all agent/verification paths and the qualified fixture subsystem. FIXTURE-06-B from the separate [fixture roadmap](../fixtures/ROADMAP.md) must already have merged; follow [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Extend the existing FixtureManager with sandbox-bound connectivity, not a competing service lifecycle.
 
 Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especially sections 3–5, 8, 10–11. Treat the complete architecture as binding; do not amend it or this roadmap. Follow AGENTS.md and the current authoring guide. The detailed plan must specify focused tests, exact prerequisites and decision/stop conditions; the existing orchestrator owns publication, independent verification, review and merge.
 
