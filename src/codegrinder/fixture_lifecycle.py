@@ -359,6 +359,21 @@ class _PinnedFixture:
     handle: FixtureHandle | None
 
 
+_PRELAUNCH_OPERATION_PHASES = frozenset({
+    FixturePhase.INTENT,
+    FixturePhase.READY,
+    FixturePhase.LAUNCHING,
+})
+_BOUND_OPERATION_PHASES = frozenset({
+    FixturePhase.ACTIVE,
+    FixturePhase.QUIESCING,
+})
+_INSTANCE_ONLY_PHASES = frozenset({
+    FixturePhase.PROVISIONING,
+    FixturePhase.PROVISIONED,
+})
+
+
 def _validate_operation(record: object) -> dict:
     if not isinstance(record, dict) or record.get("schema") != SCHEMA:
         raise _record_error("operation record does not match the lifecycle schema")
@@ -382,13 +397,16 @@ def _validate_operation(record: object) -> dict:
     if not isinstance(phase_value, str):
         raise _record_error("operation phase is not defined")
     try:
-        FixturePhase(phase_value)
+        phase = FixturePhase(phase_value)
     except ValueError:
         raise _record_error("operation phase is not defined") from None
+    if phase in _INSTANCE_ONLY_PHASES:
+        raise _record_error("operation phase is not valid for an operation")
     workload = record.get("workload")
     if not isinstance(workload, dict) or set(workload) != {"launched", "process"}:
         raise _record_error("operation workload evidence is malformed")
-    if type(workload["launched"]) is not bool:
+    launched = workload["launched"]
+    if type(launched) is not bool:
         raise _record_error("operation workload launch evidence is malformed")
     process = workload["process"]
     if process is not None:
@@ -396,8 +414,14 @@ def _validate_operation(record: object) -> dict:
             _process_identity(process)
         except FixtureLifecycleError:
             raise _record_error("operation process identity is malformed") from None
-    if workload["launched"] and process is None:
-        raise _record_error("launched workload is missing its process identity")
+    if launched != (process is not None):
+        raise _record_error("operation workload launch evidence conflicts with its process identity")
+    if phase in _PRELAUNCH_OPERATION_PHASES and (launched or process is not None):
+        raise _record_error("operation phase cannot carry a launched workload")
+    if phase in _BOUND_OPERATION_PHASES and (not launched or process is None):
+        raise _record_error("operation phase requires a bound workload")
+    # The remaining phases (CLEANUP_PENDING, CLEANED, UNCERTAIN) accept either
+    # the consistent prelaunch false/null pair or a bound launched/process pair.
     error = record.get("error")
     if error is not None:
         _validate_error(error)
@@ -418,6 +442,42 @@ def _validate_error(error: object) -> dict:
     except ValueError:
         raise _record_error("recorded error phase is malformed") from None
     return error
+
+
+_OWNED_ABSENT = {"kind": "OWNED", "destroyed": False, "disposition": "ABSENT"}
+_OWNED_DESTROYED = {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}
+_EXTERNAL_RELEASED = {
+    "kind": "EXTERNAL", "destroyed": False, "disposition": "BORROWED_RELEASED",
+}
+
+
+def _validate_cleanup(ownership: FixtureOwnership, cleanup: object) -> dict | None:
+    """Return one finite ownership-specific cleanup outcome or ``None``.
+
+    Persisted cleanup text is never free-form: only these exact combinations
+    have any meaning, and a disposition can never be reused with another
+    ownership, kind or destroyed flag.
+    """
+    if cleanup is None:
+        return None
+    if not isinstance(cleanup, dict) or set(cleanup) != {"kind", "destroyed", "disposition"}:
+        raise _record_error("instance cleanup evidence is malformed")
+    kind, destroyed, disposition = cleanup["kind"], cleanup["destroyed"], cleanup["disposition"]
+    if type(destroyed) is not bool or not isinstance(kind, str) or not isinstance(disposition, str):
+        raise _record_error("instance cleanup evidence is malformed")
+    if ownership is FixtureOwnership.ATTEMPT:
+        allowed = {
+            ("OWNED", False, "ABSENT"): _OWNED_ABSENT,
+            ("OWNED", True, "DESTROYED"): _OWNED_DESTROYED,
+        }
+    elif ownership is FixtureOwnership.EXTERNAL:
+        allowed = {("EXTERNAL", False, "BORROWED_RELEASED"): _EXTERNAL_RELEASED}
+    else:
+        raise _record_error("instance cleanup ownership is invalid")
+    outcome = allowed.get((kind, destroyed, disposition))
+    if outcome is None:
+        raise _record_error("instance cleanup evidence is not a permitted outcome")
+    return dict(outcome)
 
 
 def _validate_instance(
@@ -507,22 +567,18 @@ def _validate_instance(
     if not isinstance(phase_value, str):
         raise _record_error("instance phase is not defined")
     try:
-        FixturePhase(phase_value)
+        phase = FixturePhase(phase_value)
     except ValueError:
         raise _record_error("instance phase is not defined") from None
     error = record.get("error")
     if error is not None:
         _validate_error(error)
-    cleanup = record.get("cleanup")
-    if cleanup is not None:
-        if (
-            not isinstance(cleanup, dict)
-            or set(cleanup) != {"kind", "destroyed", "disposition"}
-            or type(cleanup["destroyed"]) is not bool
-            or not isinstance(cleanup["kind"], str)
-            or not isinstance(cleanup["disposition"], str)
-        ):
-            raise _record_error("instance cleanup evidence is malformed")
+    cleanup = _validate_cleanup(ownership, record.get("cleanup"))
+    if phase is FixturePhase.CLEANED:
+        if cleanup is None:
+            raise _record_error("cleaned instance is missing its cleanup evidence")
+    elif phase is not FixturePhase.CLEANUP_PENDING and cleanup is not None:
+        raise _record_error("instance cleanup evidence is not valid in this phase")
     pinned_context = FixtureContext(
         instance_id=instance_id,
         ownership=ownership,
@@ -677,10 +733,22 @@ class FixtureStore:
         return value
 
     def read_operation(self, operation_id: object) -> dict | None:
-        return self._read_document(self.operation_path(operation_id))
+        path = self.operation_path(operation_id)
+        record = self._read_document(path)
+        if record is None:
+            return None
+        if record.get("operation_id") != operation_id:
+            raise _record_error("operation identity does not match its canonical storage path")
+        return record
 
     def read_instance(self, instance_id: object) -> dict | None:
-        return self._read_document(self.instance_path(instance_id))
+        path = self.instance_path(instance_id)
+        record = self._read_document(path)
+        if record is None:
+            return None
+        if record.get("instance_id") != instance_id:
+            raise _record_error("instance identity does not match its canonical storage path")
+        return record
 
     # -- writes --------------------------------------------------------------
 
@@ -732,7 +800,9 @@ class FixtureStore:
         except FixtureLifecycleError as exc:
             return {"instance_id": instance_id, "phase": FixturePhase.UNCERTAIN.value, "error_code": exc.code}
         error = record.get("error") or {}
-        cleanup = record.get("cleanup")
+        validated_cleanup = _validate_cleanup(
+            FixtureOwnership(record["ownership"]), record.get("cleanup")
+        )
         return {
             "fixture_id": record["fixture_id"],
             "provider": record["provider"],
@@ -741,9 +811,9 @@ class FixtureStore:
             "phase": record["phase"],
             "spec_sha256": record["spec_sha256"],
             "error_code": error.get("code"),
-            "cleanup": None if not isinstance(cleanup, dict) else {
-                "destroyed": cleanup["destroyed"],
-                "disposition": cleanup["disposition"],
+            "cleanup": None if validated_cleanup is None else {
+                "destroyed": validated_cleanup["destroyed"],
+                "disposition": validated_cleanup["disposition"],
             },
         }
 
@@ -791,19 +861,61 @@ def _provider_status(provider: FixtureProvider, spec: FixtureSpec, context: Fixt
         return FixtureStatus.UNKNOWN.value
 
 
-def _drop_private_directory(store: FixtureStore, record: dict) -> None:
+def _private_path(store: FixtureStore, record: dict) -> Path | None:
     instance_id = record.get("instance_id")
     if not isinstance(instance_id, str) or not _INSTANCE_ID.fullmatch(instance_id):
+        return None
+    return store.private / instance_id
+
+
+def _private_path_present(store: FixtureStore, record: dict) -> bool:
+    path = _private_path(store, record)
+    if path is None:
+        return True
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _remove_private_directory(store: FixtureStore, record: dict) -> None:
+    """Remove exactly this instance's scratch path or fail closed.
+
+    A missing path is already complete. A symlink is unlinked without ever
+    following its target. A directory is removed recursively. Any other file
+    at the canonical private path, or any filesystem error, is an incomplete
+    local cleanup and must never be reported as ``CLEANED``.
+    """
+    path = _private_path(store, record)
+    if path is None:
+        raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED")
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
         return
-    path = store.private / instance_id
-    if path.is_symlink():
-        path.unlink(missing_ok=True)
-        return
-    if path.is_dir():
-        try:
+    except OSError:
+        raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED") from None
+    try:
+        if stat.S_ISLNK(metadata.st_mode):
+            path.unlink()
+        elif stat.S_ISDIR(metadata.st_mode):
             shutil.rmtree(path)
-        except OSError:
-            pass
+        else:
+            raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED")
+    except FixtureLifecycleError:
+        raise
+    except OSError:
+        raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED") from None
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED") from None
+    raise FixtureLifecycleError("FIXTURE_CLEANUP_FAILED")
 
 
 def _mark_operation_uncertain(
@@ -814,12 +926,42 @@ def _mark_operation_uncertain(
         if record.get("phase") == FixturePhase.CLEANED.value:
             continue
         record["phase"] = FixturePhase.UNCERTAIN.value
+        # UNCERTAIN records may not carry a cleanup disposition; a provider
+        # outcome is only meaningful while local cleanup is still pending.
+        record["cleanup"] = None
         record["error"] = _recorded_error(code, phase)
         store.write_instance(record)
     operation["phase"] = FixturePhase.UNCERTAIN.value
     if operation.get("error") is None:
         operation["error"] = error
     store.write_operation(operation)
+
+
+def _retain_pending(store: FixtureStore, record: dict, code: str) -> None:
+    """Keep durable pending intent and any proven provider outcome."""
+    record["phase"] = FixturePhase.CLEANUP_PENDING.value
+    record["error"] = _recorded_error(code, FixturePhase.CLEANUP_PENDING.value)
+    store.write_instance(record)
+
+
+def _uncertain_pending(store: FixtureStore, record: dict, code: str) -> None:
+    """Stop with no provider outcome; only valid when no disposition exists."""
+    record["phase"] = FixturePhase.UNCERTAIN.value
+    record["cleanup"] = None
+    record["error"] = _recorded_error(code, FixturePhase.CLEANUP_PENDING.value)
+    store.write_instance(record)
+
+
+def _finalize_cleanup(store: FixtureStore, record: dict) -> bool:
+    """Remove scratch, then durably record CLEANED only after absence."""
+    try:
+        _remove_private_directory(store, record)
+    except FixtureLifecycleError:
+        _retain_pending(store, record, "FIXTURE_CLEANUP_FAILED")
+        return False
+    record["phase"] = FixturePhase.CLEANED.value
+    store.write_instance(record)
+    return True
 
 
 def _cleanup_operation(
@@ -851,66 +993,105 @@ def _cleanup_operation(
         if not isinstance(instance_id, str):
             retained.append("unavailable")
             continue
-        if record.get("phase") == FixturePhase.CLEANED.value:
-            cleaned.append(instance_id)
-            continue
-        if record.get("phase") == FixturePhase.UNCERTAIN.value:
+        phase = record.get("phase")
+        if phase == FixturePhase.CLEANED.value:
+            if not _private_path_present(store, record):
+                cleaned.append(instance_id)
+                continue
+            # A historical CLEANED record still owns scratch. Reopen only the
+            # local-removal step; the validated provider outcome is preserved.
+            record["phase"] = FixturePhase.CLEANUP_PENDING.value
+            store.write_instance(record)
+        elif phase == FixturePhase.UNCERTAIN.value:
             retained.append(instance_id)
             continue
-        record["phase"] = FixturePhase.CLEANUP_PENDING.value
-        store.write_instance(record)
-        if record.get("ownership") == FixtureOwnership.EXTERNAL.value:
-            record["cleanup"] = {"kind": "EXTERNAL", "destroyed": False, "disposition": "BORROWED_RELEASED"}
-            record["phase"] = FixturePhase.CLEANED.value
+        else:
+            record["phase"] = FixturePhase.CLEANUP_PENDING.value
             store.write_instance(record)
-            _drop_private_directory(store, record)
-            cleaned.append(instance_id)
-            continue
         try:
             pinned = _validate_instance(
                 record, expected_operation_id=operation["operation_id"], store=store, operation=operation
             )
-            provider = registry.provider_for(pinned.record["provider"])
         except FixtureLifecycleError as exc:
-            record["phase"] = FixturePhase.UNCERTAIN.value
-            record["error"] = _recorded_error(exc.code, FixturePhase.CLEANUP_PENDING.value)
-            store.write_instance(record)
+            _uncertain_pending(store, record, exc.code)
             retained.append(instance_id)
             failure_code = failure_code or exc.code
             continue
-        trusted_root = pinned.context.trusted_root
-        if not trusted_root.is_dir():
-            record["phase"] = FixturePhase.UNCERTAIN.value
-            record["error"] = _recorded_error("FIXTURE_SOURCE_UNAVAILABLE", FixturePhase.CLEANUP_PENDING.value)
-            store.write_instance(record)
+        if pinned.ownership is FixtureOwnership.EXTERNAL:
+            if record.get("cleanup") is None:
+                record["cleanup"] = dict(_EXTERNAL_RELEASED)
+                record["phase"] = FixturePhase.CLEANUP_PENDING.value
+                store.write_instance(record)
+            if _finalize_cleanup(store, record):
+                cleaned.append(instance_id)
+            else:
+                retained.append(instance_id)
+                failure_code = failure_code or "FIXTURE_CLEANUP_FAILED"
+            continue
+        try:
+            provider = registry.provider_for(pinned.record["provider"])
+        except FixtureLifecycleError as exc:
+            if record.get("cleanup") is None:
+                _uncertain_pending(store, record, exc.code)
+            else:
+                _retain_pending(store, record, exc.code)
+            retained.append(instance_id)
+            failure_code = failure_code or exc.code
+            continue
+        if not pinned.context.trusted_root.is_dir():
+            if record.get("cleanup") is None:
+                _uncertain_pending(store, record, "FIXTURE_SOURCE_UNAVAILABLE")
+            else:
+                _retain_pending(store, record, "FIXTURE_SOURCE_UNAVAILABLE")
             retained.append(instance_id)
             failure_code = failure_code or "FIXTURE_SOURCE_UNAVAILABLE"
             continue
         status = _provider_call(
             _provider_status, provider, pinned.spec, pinned.context, code="FIXTURE_CLEANUP_UNCERTAIN"
         )
+        if record.get("cleanup") is not None:
+            # A completed provider outcome is retried only for local removal.
+            # A conflicting present/unknown resource is a hard stop, never a
+            # second destroy and never a false completion.
+            if status != FixtureStatus.ABSENT.value:
+                _retain_pending(
+                    store, record,
+                    "FIXTURE_CLEANUP_UNCERTAIN" if status == FixtureStatus.UNKNOWN.value
+                    else "FIXTURE_CLEANUP_INCOMPLETE",
+                )
+                retained.append(instance_id)
+                failure_code = failure_code or (
+                    "FIXTURE_CLEANUP_UNCERTAIN" if status == FixtureStatus.UNKNOWN.value
+                    else "FIXTURE_CLEANUP_INCOMPLETE"
+                )
+                continue
+            if _finalize_cleanup(store, record):
+                cleaned.append(instance_id)
+            else:
+                retained.append(instance_id)
+                failure_code = failure_code or "FIXTURE_CLEANUP_FAILED"
+            continue
         if status == FixtureStatus.UNKNOWN.value:
-            record["phase"] = FixturePhase.UNCERTAIN.value
-            record["error"] = _recorded_error("FIXTURE_CLEANUP_UNCERTAIN", FixturePhase.CLEANUP_PENDING.value)
-            store.write_instance(record)
+            _uncertain_pending(store, record, "FIXTURE_CLEANUP_UNCERTAIN")
             retained.append(instance_id)
             failure_code = failure_code or "FIXTURE_CLEANUP_UNCERTAIN"
             continue
         if status == FixtureStatus.ABSENT.value:
-            record["cleanup"] = {"kind": "OWNED", "destroyed": False, "disposition": "ABSENT"}
-            record["phase"] = FixturePhase.CLEANED.value
+            record["cleanup"] = dict(_OWNED_ABSENT)
+            record["phase"] = FixturePhase.CLEANUP_PENDING.value
             store.write_instance(record)
-            _drop_private_directory(store, record)
-            cleaned.append(instance_id)
+            if _finalize_cleanup(store, record):
+                cleaned.append(instance_id)
+            else:
+                retained.append(instance_id)
+                failure_code = failure_code or "FIXTURE_CLEANUP_FAILED"
             continue
         try:
             _provider_call(
                 provider.destroy, pinned.spec, pinned.context, code="FIXTURE_CLEANUP_FAILED"
             )
         except FixtureLifecycleError:
-            record["phase"] = FixturePhase.CLEANUP_PENDING.value
-            record["error"] = _recorded_error("FIXTURE_CLEANUP_FAILED", FixturePhase.CLEANUP_PENDING.value)
-            store.write_instance(record)
+            _retain_pending(store, record, "FIXTURE_CLEANUP_FAILED")
             retained.append(instance_id)
             failure_code = failure_code or "FIXTURE_CLEANUP_FAILED"
             continue
@@ -918,26 +1099,27 @@ def _cleanup_operation(
             _provider_status, provider, pinned.spec, pinned.context, code="FIXTURE_CLEANUP_UNCERTAIN"
         )
         if final_status == FixtureStatus.ABSENT.value:
-            record["cleanup"] = {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}
-            record["phase"] = FixturePhase.CLEANED.value
+            record["cleanup"] = dict(_OWNED_DESTROYED)
+            record["phase"] = FixturePhase.CLEANUP_PENDING.value
             store.write_instance(record)
-            _drop_private_directory(store, record)
-            cleaned.append(instance_id)
+            if _finalize_cleanup(store, record):
+                cleaned.append(instance_id)
+            else:
+                retained.append(instance_id)
+                failure_code = failure_code or "FIXTURE_CLEANUP_FAILED"
         elif final_status == FixtureStatus.UNKNOWN.value:
-            record["phase"] = FixturePhase.UNCERTAIN.value
-            record["error"] = _recorded_error("FIXTURE_CLEANUP_UNCERTAIN", FixturePhase.CLEANUP_PENDING.value)
-            store.write_instance(record)
+            _uncertain_pending(store, record, "FIXTURE_CLEANUP_UNCERTAIN")
             retained.append(instance_id)
             failure_code = failure_code or "FIXTURE_CLEANUP_UNCERTAIN"
         else:
-            record["phase"] = FixturePhase.CLEANUP_PENDING.value
-            record["error"] = _recorded_error("FIXTURE_CLEANUP_INCOMPLETE", FixturePhase.CLEANUP_PENDING.value)
-            store.write_instance(record)
+            _retain_pending(store, record, "FIXTURE_CLEANUP_INCOMPLETE")
             retained.append(instance_id)
             failure_code = failure_code or "FIXTURE_CLEANUP_INCOMPLETE"
+    all_cleaned = all(record.get("phase") == FixturePhase.CLEANED.value for record in instances)
+    scratch_absent = all(not _private_path_present(store, record) for record in instances)
     if any(record.get("phase") == FixturePhase.UNCERTAIN.value for record in instances):
         final_phase = FixturePhase.UNCERTAIN.value
-    elif any(record.get("phase") == FixturePhase.CLEANUP_PENDING.value for record in instances):
+    elif not all_cleaned or not scratch_absent:
         final_phase = FixturePhase.CLEANUP_PENDING.value
     else:
         final_phase = FixturePhase.CLEANED.value
@@ -1637,6 +1819,21 @@ class FixtureRecoveryResult:
     retained_instance_ids: tuple[str, ...] = ()
 
 
+@dataclass
+class _RecoveryScan:
+    """Read-only pre-scan of canonical and displaced journal records."""
+
+    operations: dict[str, dict] = field(default_factory=dict)
+    instances: dict[str, list[dict]] = field(default_factory=dict)
+    affected: dict[str, set[str]] = field(default_factory=dict)
+    path_embedded: dict[Path, str | None] = field(default_factory=dict)
+    anomalies: list[FixtureRecoveryResult] = field(default_factory=list)
+
+    def affect(self, operation_id: str, *instance_ids: str) -> None:
+        retained = self.affected.setdefault(operation_id, set())
+        retained.update(item for item in instance_ids if isinstance(item, str) and item)
+
+
 class FixtureRecovery:
     """Reconcile the private journal under the existing runner lock."""
 
@@ -1653,6 +1850,160 @@ class FixtureRecovery:
         self.clock = clock
         self.observe = observe
 
+    @staticmethod
+    def _valid_operation_id(value: object) -> bool:
+        return isinstance(value, str) and bool(value) and bool(_SAFE_TOKEN.fullmatch(value))
+
+    def _scan_journal(self) -> _RecoveryScan:
+        """Read every record before deciding any effect.
+
+        Embedded identities are bound to their canonical paths here. A
+        displaced or duplicate claim quarantines every operation it can be
+        associated with, including the operation that would have occupied the
+        record's expected filename. No observer or provider is reachable from
+        this method.
+        """
+        scan = _RecoveryScan()
+        operation_docs: list[tuple[Path, dict | None, str | None]] = []
+        for path in self.store.operation_paths():
+            try:
+                record = self.store._read_document(path)
+            except FixtureLifecycleError as exc:
+                operation_docs.append((path, None, exc.code))
+            else:
+                operation_docs.append((path, record, None))
+        instance_docs: list[tuple[Path, dict | None, str | None]] = []
+        for path in self.store.instance_paths():
+            try:
+                record = self.store._read_document(path)
+            except FixtureLifecycleError as exc:
+                instance_docs.append((path, None, exc.code))
+            else:
+                instance_docs.append((path, record, None))
+
+        op_claims: dict[str, list[Path]] = {}
+        canonical_operations: dict[str, dict] = {}
+        operation_instance_ids: dict[str, set[str]] = {}
+        for path, record, read_error in operation_docs:
+            if record is None:
+                scan.path_embedded[path] = None
+                scan.anomalies.append(FixtureRecoveryResult(
+                    None, FixturePhase.UNCERTAIN.value, read_error or "FIXTURE_RECORD_INVALID", False
+                ))
+                continue
+            embedded = record.get("operation_id")
+            if not self._valid_operation_id(embedded):
+                scan.path_embedded[path] = None
+                scan.anomalies.append(FixtureRecoveryResult(
+                    None, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False
+                ))
+                continue
+            assert isinstance(embedded, str)
+            scan.path_embedded[path] = embedded
+            try:
+                canonical_path = self.store.operation_path(embedded)
+            except FixtureLifecycleError:
+                scan.anomalies.append(FixtureRecoveryResult(
+                    None, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False
+                ))
+                continue
+            op_claims.setdefault(embedded, []).append(path)
+            if canonical_path == path:
+                canonical_operations[embedded] = record
+                identifiers = record.get("instance_ids")
+                if isinstance(identifiers, list):
+                    operation_instance_ids[embedded] = {
+                        item for item in identifiers if isinstance(item, str) and _INSTANCE_ID.fullmatch(item)
+                    }
+        for identifier, paths in op_claims.items():
+            canonical_path = self.store.operation_path(identifier)
+            if len(paths) > 1 or any(path != canonical_path for path in paths):
+                scan.affect(identifier, *operation_instance_ids.get(identifier, ()))
+        scan.operations = canonical_operations
+
+        instance_claims: dict[str, list[Path]] = {}
+        canonical_instances: dict[str, dict] = {}
+        for path, record, read_error in instance_docs:
+            filename_id = path.stem if _INSTANCE_ID.fullmatch(path.stem) else None
+            if record is None:
+                scan.anomalies.append(FixtureRecoveryResult(
+                    None, FixturePhase.UNCERTAIN.value, read_error or "FIXTURE_RECORD_INVALID", False
+                ))
+                if filename_id is not None:
+                    for operation_id, identifiers in operation_instance_ids.items():
+                        if filename_id in identifiers:
+                            scan.affect(operation_id, filename_id)
+                continue
+            embedded_id = record.get("instance_id")
+            embedded_operation = record.get("operation_id")
+            instance_canonical_path: Path | None = None
+            if isinstance(embedded_id, str) and _INSTANCE_ID.fullmatch(embedded_id):
+                instance_canonical_path = self.store.instance_path(embedded_id)
+                instance_claims.setdefault(embedded_id, []).append(path)
+            displaced = instance_canonical_path != path or filename_id != embedded_id
+            if displaced:
+                affected_operations: set[str] = set()
+                if self._valid_operation_id(embedded_operation):
+                    assert isinstance(embedded_operation, str)
+                    affected_operations.add(embedded_operation)
+                for operation_id, identifiers in operation_instance_ids.items():
+                    if (filename_id is not None and filename_id in identifiers) or (
+                        isinstance(embedded_id, str) and embedded_id in identifiers
+                    ):
+                        affected_operations.add(operation_id)
+                retained_ids = tuple(
+                    item for item in (filename_id, embedded_id) if isinstance(item, str) and item
+                )
+                if affected_operations:
+                    for operation_id in affected_operations:
+                        scan.affect(operation_id, *retained_ids)
+                else:
+                    scan.anomalies.append(FixtureRecoveryResult(
+                        None, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False,
+                        retained_instance_ids=retained_ids,
+                    ))
+                continue
+            canonical_instances[str(embedded_id)] = record
+        for identifier, paths in instance_claims.items():
+            if len(paths) <= 1:
+                continue
+            for operation_id, identifiers in operation_instance_ids.items():
+                if identifier in identifiers:
+                    scan.affect(operation_id, identifier)
+            for record in canonical_instances.values():
+                if record.get("instance_id") == identifier and self._valid_operation_id(
+                    record.get("operation_id")
+                ):
+                    scan.affect(record["operation_id"], identifier)
+            canonical_instances.pop(identifier, None)
+        for record in canonical_instances.values():
+            instance_operation_id = record.get("operation_id")
+            if not self._valid_operation_id(instance_operation_id):
+                scan.anomalies.append(FixtureRecoveryResult(
+                    None, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False,
+                    retained_instance_ids=(
+                        str(record.get("instance_id", "unavailable")),
+                    ),
+                ))
+                continue
+            assert isinstance(instance_operation_id, str)
+            scan.instances.setdefault(instance_operation_id, []).append(record)
+        return scan
+
+    def _affected_result(self, operation_id: str, scan: _RecoveryScan) -> FixtureRecoveryResult:
+        retained = set(scan.affected.get(operation_id, ()))
+        operation = scan.operations.get(operation_id)
+        if operation is not None and isinstance(operation.get("instance_ids"), list):
+            retained.update(item for item in operation["instance_ids"] if isinstance(item, str))
+        for record in scan.instances.get(operation_id, ()):
+            instance_id = record.get("instance_id")
+            if isinstance(instance_id, str):
+                retained.add(instance_id)
+        return FixtureRecoveryResult(
+            operation_id, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False,
+            retained_instance_ids=tuple(sorted(retained)),
+        )
+
     def reconcile(
         self,
         *,
@@ -1662,56 +2013,48 @@ class FixtureRecovery:
         quiesce: Callable[[object | None, int], object | None] | None = None,
     ) -> tuple[FixtureRecoveryResult, ...]:
         self.store.require_runner_lock()
-        results: list[FixtureRecoveryResult] = []
-        operations: dict[str, dict] = {}
+        scan = self._scan_journal()
         if operation_id is not None:
-            operation = self.store.read_operation(operation_id)
+            if not self._valid_operation_id(operation_id):
+                raise FixtureLifecycleError(
+                    "FIXTURE_OPERATION_NOT_FOUND", operation_id=operation_id
+                )
+            target_path = self.store.operation_path(operation_id)
+            if target_path in scan.path_embedded:
+                embedded = scan.path_embedded[target_path]
+                if embedded != operation_id:
+                    scan.affect(operation_id)
+                    if embedded is not None:
+                        scan.affect(embedded)
+            if operation_id in scan.affected:
+                return (self._affected_result(operation_id, scan),)
+            operation = scan.operations.get(operation_id)
             if operation is None:
                 raise FixtureLifecycleError(
                     "FIXTURE_OPERATION_NOT_FOUND", operation_id=operation_id
                 )
-            operations[operation_id] = operation
-        else:
-            for path in self.store.operation_paths():
-                try:
-                    operation = self.store._read_document(path)
-                except FixtureLifecycleError as exc:
-                    results.append(FixtureRecoveryResult(None, FixturePhase.UNCERTAIN.value, exc.code, False))
-                    continue
-                if operation is None:
-                    continue
-                identifier = operation.get("operation_id")
-                if not isinstance(identifier, str):
-                    results.append(FixtureRecoveryResult(
-                        None, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False
-                    ))
-                    continue
-                operations[identifier] = operation
-        instances: dict[str, list[dict]] = {}
-        for path in self.store.instance_paths():
-            try:
-                record = self.store._read_document(path)
-            except FixtureLifecycleError as exc:
-                results.append(FixtureRecoveryResult(None, FixturePhase.UNCERTAIN.value, exc.code, False))
+            return (self._reconcile_operation(
+                operation, scan.instances.get(operation_id, []), quiesce
+            ),)
+
+        results: list[FixtureRecoveryResult] = list(scan.anomalies)
+        for identifier in sorted(scan.affected):
+            # Identity anomalies are global safety evidence; PR/stage filters
+            # must not make a displaced record disappear.
+            results.append(self._affected_result(identifier, scan))
+        for identifier in sorted(scan.operations):
+            if identifier in scan.affected:
                 continue
-            if record is None:
-                continue
-            identifier = record.get("operation_id")
-            if not isinstance(identifier, str):
-                results.append(FixtureRecoveryResult(
-                    None, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False
-                ))
-                continue
-            instances.setdefault(identifier, []).append(record)
-        for identifier in sorted(operations):
-            operation = operations[identifier]
+            operation = scan.operations[identifier]
             if pr_id is not None and operation.get("pr_id") != pr_id:
                 continue
             if stage is not None and operation.get("stage") != stage:
                 continue
-            results.append(self._reconcile_operation(operation, instances.get(identifier, []), quiesce))
-        for identifier in sorted(set(instances) - set(operations)):
-            records = instances[identifier]
+            results.append(self._reconcile_operation(
+                operation, scan.instances.get(identifier, []), quiesce
+            ))
+        for identifier in sorted(set(scan.instances) - set(scan.operations) - set(scan.affected)):
+            records = scan.instances[identifier]
             if pr_id is not None and any(record.get("pr_id") != pr_id for record in records):
                 continue
             if stage is not None and any(record.get("stage") != stage for record in records):
@@ -1736,6 +2079,27 @@ class FixtureRecovery:
         operation["phase"] = FixturePhase.UNCERTAIN.value
         operation["error"] = _recorded_error(code, phase)
         self.store.write_operation(operation)
+
+    def _retain_cleaned_repair(
+        self, operation: dict, records: Sequence[dict], code: str
+    ) -> None:
+        """Downgrade historical CLEANED records without reporting completion.
+
+        The provider outcome and scratch path stay intact so a later safe retry
+        can finish local removal, but the operation is visibly pending rather
+        than falsely completed.
+        """
+        error = _recorded_error(code, FixturePhase.CLEANED.value)
+        operation["phase"] = FixturePhase.CLEANUP_PENDING.value
+        if operation.get("error") is None:
+            operation["error"] = error
+        self.store.write_operation(operation)
+        for record in records:
+            if record.get("phase") != FixturePhase.CLEANED.value:
+                continue
+            record["phase"] = FixturePhase.CLEANUP_PENDING.value
+            record["error"] = dict(error)
+            self.store.write_instance(record)
 
     def _reconcile_operation(
         self,
@@ -1768,16 +2132,18 @@ class FixtureRecovery:
                 retained_instance_ids=tuple(str(record.get("instance_id", "unavailable")) for record in records),
             )
         launched = operation["workload"]["launched"]
-        if phase in (FixturePhase.INTENT.value, FixturePhase.READY.value) and launched:
-            self._mark_uncertain(operation, "FIXTURE_RECORD_INVALID")
-            return FixtureRecoveryResult(identifier, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False)
-        if phase == FixturePhase.ACTIVE.value and not launched:
-            self._mark_uncertain(operation, "FIXTURE_RECORD_INVALID")
-            return FixtureRecoveryResult(identifier, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False)
         if phase == FixturePhase.UNCERTAIN.value:
             existing = (operation.get("error") or {}).get("code")
             return FixtureRecoveryResult(
                 identifier, phase, existing, False,
+                retained_instance_ids=tuple(record["instance_id"] for record in ordered),
+            )
+        if phase == FixturePhase.LAUNCHING.value:
+            # The launch callback may already have started a process before a
+            # binding could be persisted. Never infer safe cleanup and never
+            # replay the launch; retain the durable pre-binding evidence.
+            return FixtureRecoveryResult(
+                identifier, phase, "FIXTURE_WORKLOAD_UNKNOWN", False,
                 retained_instance_ids=tuple(record["instance_id"] for record in ordered),
             )
         if phase == FixturePhase.CLEANED.value:
@@ -1788,14 +2154,61 @@ class FixtureRecovery:
                     identifier, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False,
                     retained_instance_ids=tuple(record["instance_id"] for record in retained),
                 )
-            return FixtureRecoveryResult(
-                identifier, phase, None, True,
-                cleaned_instance_ids=tuple(record["instance_id"] for record in ordered),
-            )
-        if phase in (
-            FixturePhase.LAUNCHING.value, FixturePhase.ACTIVE.value, FixturePhase.QUIESCING.value,
-            FixturePhase.CLEANUP_PENDING.value,
-        ):
+            scratch = [record for record in ordered if _private_path_present(self.store, record)]
+            if not scratch:
+                return FixtureRecoveryResult(
+                    identifier, phase, None, True,
+                    cleaned_instance_ids=tuple(record["instance_id"] for record in ordered),
+                )
+            # Historical CLEANED evidence with residual scratch: never report
+            # completion. Establish the original workload/provider outcome,
+            # then retry only local removal without a second destroy.
+            retained_scratch = tuple(record["instance_id"] for record in scratch)
+            if launched:
+                status = self._probe(operation["workload"]["process"])
+                if status != PROCESS_EXITED:
+                    code = "FIXTURE_WORKLOAD_ACTIVE" if status == PROCESS_ACTIVE else "FIXTURE_WORKLOAD_UNKNOWN"
+                    self._retain_cleaned_repair(operation, scratch, code)
+                    return FixtureRecoveryResult(
+                        identifier, FixturePhase.CLEANUP_PENDING.value, code, False,
+                        retained_instance_ids=retained_scratch,
+                    )
+            for record in scratch:
+                if record.get("ownership") == FixtureOwnership.EXTERNAL.value:
+                    continue
+                try:
+                    pinned = _validate_instance(
+                        record, expected_operation_id=operation["operation_id"],
+                        store=self.store, operation=operation,
+                    )
+                    provider = self.registry.provider_for(pinned.record["provider"])
+                except FixtureLifecycleError as exc:
+                    self._retain_cleaned_repair(operation, scratch, exc.code)
+                    return FixtureRecoveryResult(
+                        identifier, FixturePhase.CLEANUP_PENDING.value, exc.code, False,
+                        retained_instance_ids=retained_scratch,
+                    )
+                if not pinned.context.trusted_root.is_dir():
+                    self._retain_cleaned_repair(operation, scratch, "FIXTURE_SOURCE_UNAVAILABLE")
+                    return FixtureRecoveryResult(
+                        identifier, FixturePhase.CLEANUP_PENDING.value, "FIXTURE_SOURCE_UNAVAILABLE", False,
+                        retained_instance_ids=retained_scratch,
+                    )
+                scratch_status = _provider_call(
+                    _provider_status, provider, pinned.spec, pinned.context,
+                    code="FIXTURE_CLEANUP_UNCERTAIN",
+                )
+                if scratch_status != FixtureStatus.ABSENT.value:
+                    code = (
+                        "FIXTURE_CLEANUP_UNCERTAIN" if scratch_status == FixtureStatus.UNKNOWN.value
+                        else "FIXTURE_CLEANUP_INCOMPLETE"
+                    )
+                    self._retain_cleaned_repair(operation, scratch, code)
+                    return FixtureRecoveryResult(
+                        identifier, FixturePhase.CLEANUP_PENDING.value, code, False,
+                        retained_instance_ids=retained_scratch,
+                    )
+        if phase in (FixturePhase.ACTIVE.value, FixturePhase.QUIESCING.value, FixturePhase.CLEANUP_PENDING.value):
             identity = operation["workload"]["process"]
             needs_probe = phase != FixturePhase.CLEANUP_PENDING.value or launched or identity is not None
             if not needs_probe:

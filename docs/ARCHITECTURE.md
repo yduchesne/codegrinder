@@ -528,13 +528,25 @@ Intent is durable before any provider effect. Each completed phase is atomically
 replaced and fsynced. The explicit phases are `INTENT`, `PROVISIONING`,
 `PROVISIONED`, `READY`, `LAUNCHING`, `ACTIVE`, `QUIESCING`,
 `CLEANUP_PENDING`, `CLEANED` and `UNCERTAIN`; failures retain a separate safe
-error code and phase instead of a fabricated successful state. Owned resources
-are destroyed only after the workload process is proven `EXITED`, in reverse
+error code and phase instead of a fabricated successful state. Operation and
+instance identities are bound to their canonical storage paths; a displaced,
+duplicate or otherwise malformed record is quarantined as uncertain before any
+observer, provider or journal effect, so a bad body can never direct cleanup.
+Workload launch evidence, process identity and operation phase must form a
+lifecycle-produced combination; malformed state is uncertain rather than a
+safe-to-clean assumption. Cleanup disposition is a finite,
+ownership-specific outcome, never free-form persisted text. Owned resources are
+destroyed only after the workload process is proven `EXITED`, in reverse
 acquisition order, and only after provider inspection tied to the original
-instance. Borrowed external fixtures are never destroyed. Recovery reads the
-pinned private snapshot, never current TOML, and never replays an uncertain
-workload launch. The manager requires the existing single-runner lock; it does
-not nest or replace it. Lock authority is caller-owned and thread-bound: only
+instance. Borrowed external fixtures are never destroyed. `CLEANED` means the
+applicable provider outcome is proven and the instance's private scratch path
+is absent: scratch removal is part of completed cleanup, and a local removal
+failure or crash stays durably pending. Recovery retries only local removal
+after fresh validation and, for owned instances, a proven `ABSENT` inspection;
+it never repeats a proven destroy or a completed provider outcome. Recovery
+reads the pinned private snapshot, never current TOML, and never replays an
+uncertain workload launch. The manager requires the existing single-runner
+lock; it does not nest or replace it. Lock authority is caller-owned and thread-bound: only
 the exact process and thread inside the live `single_runner` lease, using the
 same live `runner.lock` descriptor and file identity, may prepare, journal,
 run or abort a nonempty fixture operation. A foreign lock holder, a copied

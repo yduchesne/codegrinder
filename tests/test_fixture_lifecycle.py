@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -2107,3 +2108,636 @@ def test_t7_crash_after_operation_phase_recovers_without_replay(env, operation_p
         assert len(env.compose.calls("provision")) == 1
         assert len(env.compose.calls("destroy")) == 1
         assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.CLEANED.value
+
+
+# ---------------------------------------------------------------------------
+# A1: canonical record identity and displacement quarantine
+# ---------------------------------------------------------------------------
+
+
+def test_a1_misplaced_operation_is_quarantined_without_effects(env):
+    with engine.single_runner(env.state):
+        prepare(
+            manager_for(env), env, specs={"container": owned_spec()},
+            operation_id="D04-F-001-CODE", pr_id="D04-F", stage="CODE",
+        )
+        owned_operation = read_operation(env, "D04-F-001-CODE")
+        owned_instance_ids = list(owned_operation["instance_ids"])
+        prepare(
+            manager_for(env), env, specs={"alpha": external_spec()},
+            operation_id="D04-G-001-VERIFY", pr_id="D04-G", stage="VERIFY",
+        )
+    store = FixtureStore(env.state)
+    source = store.operation_path("D04-F-001-CODE")
+    target = store.operation_path("D04-F-002-CODE")
+    source.rename(target)
+    target_bytes = target.read_bytes()
+    assert store.read_operation("D04-F-001-CODE") is None
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_RECORD_INVALID"):
+        store.read_operation("D04-F-002-CODE")
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_RECORD_INVALID"):
+        store.redacted_operation("D04-F-002-CODE")
+    calls_before = len(env.ledger)
+    with engine.single_runner(env.state):
+        explicit = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert explicit[0].code == "FIXTURE_RECORD_INVALID"
+        assert not explicit[0].cleaned
+        explicit_target = recovery_for(env).reconcile(operation_id="D04-F-002-CODE")
+        assert explicit_target[0].code == "FIXTURE_RECORD_INVALID"
+        assert target.read_bytes() == target_bytes
+        assert env.ledger[calls_before:] == []
+        results = recovery_for(env).reconcile()
+    by_id = {result.operation_id: result for result in results}
+    assert by_id["D04-F-001-CODE"].code == "FIXTURE_RECORD_INVALID"
+    assert not by_id["D04-F-001-CODE"].cleaned
+    assert set(by_id["D04-F-001-CODE"].retained_instance_ids) == set(owned_instance_ids)
+    assert by_id["D04-G-001-VERIFY"].cleaned
+    assert target.read_bytes() == target_bytes
+    assert env.compose.calls("inspect") == []
+    assert env.compose.calls("destroy") == []
+    assert all((store.private / instance_id).is_dir() for instance_id in owned_instance_ids)
+    assert read_operation(env, "D04-G-001-VERIFY")["phase"] == FixturePhase.CLEANED.value
+
+
+def test_a1_duplicate_operation_claim_is_quarantined_without_effects(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+        operation = read_operation(env, "D04-F-001-CODE")
+        instance_ids = list(operation["instance_ids"])
+    store = FixtureStore(env.state)
+    canonical = store.operation_path("D04-F-001-CODE")
+    duplicate = store.operation_path("D04-F-002-CODE")
+    duplicate.write_bytes(canonical.read_bytes())
+    duplicate.chmod(0o600)
+    canonical_bytes = canonical.read_bytes()
+    duplicate_bytes = duplicate.read_bytes()
+    calls_before = len(env.ledger)
+    with engine.single_runner(env.state):
+        explicit = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert explicit[0].code == "FIXTURE_RECORD_INVALID"
+        assert not explicit[0].cleaned
+        results = recovery_for(env).reconcile()
+    affected = [result for result in results if result.operation_id == "D04-F-001-CODE"]
+    assert len(affected) == 1
+    assert affected[0].code == "FIXTURE_RECORD_INVALID"
+    assert not affected[0].cleaned
+    assert set(affected[0].retained_instance_ids) == set(instance_ids)
+    assert canonical.read_bytes() == canonical_bytes
+    assert duplicate.read_bytes() == duplicate_bytes
+    assert len(env.ledger) == calls_before
+    assert env.compose.calls("inspect") == []
+    assert env.compose.calls("destroy") == []
+
+
+def test_a1_misplaced_instance_quarantines_its_operation_without_effects(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+        operation = read_operation(env, "D04-F-001-CODE")
+        instance_id = operation["instance_ids"][0]
+    store = FixtureStore(env.state)
+    original = store.instance_path(instance_id)
+    displaced_id = "f" * 32
+    displaced = store.instance_path(displaced_id)
+    original.rename(displaced)
+    displaced_bytes = displaced.read_bytes()
+    assert store.read_instance(instance_id) is None
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_RECORD_INVALID"):
+        store.read_instance(displaced_id)
+    view = store.redacted_operation("D04-F-001-CODE")
+    assert view["fixtures"][0]["error_code"] == "FIXTURE_RECORD_INVALID"
+    calls_before = len(env.ledger)
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        full_scan = recovery_for(env).reconcile()
+    assert results[0].code == "FIXTURE_RECORD_INVALID"
+    assert not results[0].cleaned
+    assert instance_id in results[0].retained_instance_ids
+    assert any(result.operation_id == "D04-F-001-CODE" for result in full_scan)
+    assert displaced.read_bytes() == displaced_bytes
+    assert len(env.ledger) == calls_before
+    assert env.compose.calls("inspect") == []
+    assert env.compose.calls("destroy") == []
+
+
+def test_a1_duplicate_instance_claim_is_quarantined_without_effects(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+        operation = read_operation(env, "D04-F-001-CODE")
+        instance_id = operation["instance_ids"][0]
+    store = FixtureStore(env.state)
+    canonical = store.instance_path(instance_id)
+    duplicate = store.instance_path("e" * 32)
+    duplicate.write_bytes(canonical.read_bytes())
+    duplicate.chmod(0o600)
+    canonical_bytes = canonical.read_bytes()
+    duplicate_bytes = duplicate.read_bytes()
+    calls_before = len(env.ledger)
+    with engine.single_runner(env.state):
+        explicit = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert explicit[0].code == "FIXTURE_RECORD_INVALID"
+        results = recovery_for(env).reconcile()
+    affected = [result for result in results if result.operation_id == "D04-F-001-CODE"]
+    assert len(affected) == 1
+    assert affected[0].code == "FIXTURE_RECORD_INVALID"
+    assert instance_id in affected[0].retained_instance_ids
+    assert canonical.read_bytes() == canonical_bytes
+    assert duplicate.read_bytes() == duplicate_bytes
+    assert len(env.ledger) == calls_before
+    assert env.compose.calls("inspect") == []
+    assert env.compose.calls("destroy") == []
+
+
+def test_a1_overwritten_operation_leaves_instances_orphaned_without_effects(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+        operation = read_operation(env, "D04-F-001-CODE")
+        instance_id = operation["instance_ids"][0]
+    store = FixtureStore(env.state)
+    operation_path = store.operation_path("D04-F-001-CODE")
+    atomic_json(operation_path, {"schema": SCHEMA})
+    operation_bytes = operation_path.read_bytes()
+    instance_path = store.instance_path(instance_id)
+    instance_bytes = instance_path.read_bytes()
+    calls_before = len(env.ledger)
+    with engine.single_runner(env.state):
+        explicit = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert explicit[0].code == "FIXTURE_RECORD_INVALID"
+        results = recovery_for(env).reconcile()
+    orphan = [result for result in results if result.operation_id == "D04-F-001-CODE"]
+    assert any(result.code == "FIXTURE_RECORD_INVALID" for result in orphan)
+    assert any(instance_id in result.retained_instance_ids for result in orphan)
+    assert operation_path.read_bytes() == operation_bytes
+    assert instance_path.read_bytes() == instance_bytes
+    assert len(env.ledger) == calls_before
+    assert env.compose.calls("inspect") == []
+    assert env.compose.calls("destroy") == []
+
+
+# ---------------------------------------------------------------------------
+# A2: workload flag, process identity and operation phase consistency
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("phase, workload", [
+    (FixturePhase.READY.value, {"launched": False, "process": valid_identity()}),
+    (FixturePhase.CLEANUP_PENDING.value, {"launched": False, "process": valid_identity()}),
+    (FixturePhase.LAUNCHING.value, {"launched": True, "process": valid_identity()}),
+    (FixturePhase.ACTIVE.value, {"launched": False, "process": None}),
+    (FixturePhase.QUIESCING.value, {"launched": False, "process": None}),
+    (FixturePhase.PROVISIONING.value, {"launched": False, "process": None}),
+    (FixturePhase.PROVISIONED.value, {"launched": False, "process": None}),
+])
+def test_a2_inconsistent_workload_evidence_is_uncertain_without_effects(env, phase, workload):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = store.read_operation("D04-F-001-CODE")
+    operation["phase"] = phase
+    operation["workload"] = workload
+    path = store.operation_path("D04-F-001-CODE")
+    atomic_json(path, operation)
+    before = path.read_bytes()
+    observed: list[object] = []
+    calls_before = len(env.ledger)
+    with engine.single_runner(env.state):
+        results = recovery_for(env, observe=lambda identity: observed.append(identity) or "EXITED").reconcile(
+            operation_id="D04-F-001-CODE"
+        )
+    assert results[0].code == "FIXTURE_RECORD_INVALID"
+    assert not results[0].cleaned
+    assert path.read_bytes() == before
+    assert observed == []
+    assert len(env.ledger) == calls_before
+    assert env.compose.calls("inspect") == []
+    assert env.compose.calls("destroy") == []
+
+
+def test_a2_valid_launching_prebinding_is_retained_without_replay(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = store.read_operation("D04-F-001-CODE")
+    operation["phase"] = FixturePhase.LAUNCHING.value
+    operation["workload"] = {"launched": False, "process": None}
+    path = store.operation_path("D04-F-001-CODE")
+    atomic_json(path, operation)
+    before = path.read_bytes()
+    observed: list[object] = []
+    calls_before = len(env.ledger)
+    with engine.single_runner(env.state):
+        results = recovery_for(env, observe=lambda identity: observed.append(identity) or "EXITED").reconcile(
+            operation_id="D04-F-001-CODE"
+        )
+    assert results[0].code == "FIXTURE_WORKLOAD_UNKNOWN"
+    assert results[0].phase == FixturePhase.LAUNCHING.value
+    assert not results[0].cleaned
+    assert path.read_bytes() == before
+    assert observed == []
+    assert len(env.ledger) == calls_before
+    assert env.compose.calls("inspect") == []
+    assert env.compose.calls("destroy") == []
+
+
+# ---------------------------------------------------------------------------
+# A3: finite cleanup evidence and redacted safety
+# ---------------------------------------------------------------------------
+
+
+def test_a3_owned_cleanup_combinations_round_trip_in_allowed_phases(env):
+    operation, record = valid_records(env)
+    store = FixtureStore(env.state)
+    combinations = [
+        (FixturePhase.CLEANUP_PENDING.value, None),
+        (FixturePhase.CLEANUP_PENDING.value, {"kind": "OWNED", "destroyed": False, "disposition": "ABSENT"}),
+        (FixturePhase.CLEANUP_PENDING.value, {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}),
+        (FixturePhase.CLEANED.value, {"kind": "OWNED", "destroyed": False, "disposition": "ABSENT"}),
+        (FixturePhase.CLEANED.value, {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}),
+    ]
+    for phase, cleanup in combinations:
+        candidate = copy.deepcopy(record)
+        candidate["phase"] = phase
+        candidate["cleanup"] = copy.deepcopy(cleanup)
+        pinned = _validate_instance(
+            candidate, expected_operation_id=operation["operation_id"],
+            store=store, operation=operation,
+        )
+        assert pinned.record["phase"] == phase
+
+
+def test_a3_external_cleanup_combinations_round_trip_in_allowed_phases(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"alpha": external_spec()})
+    store = FixtureStore(env.state)
+    operation = store.read_operation("D04-F-001-CODE")
+    record = read_instances(env, "D04-F-001-CODE")[0]
+    combinations = [
+        (FixturePhase.CLEANUP_PENDING.value, None),
+        (FixturePhase.CLEANUP_PENDING.value, {
+            "kind": "EXTERNAL", "destroyed": False, "disposition": "BORROWED_RELEASED",
+        }),
+        (FixturePhase.CLEANED.value, {
+            "kind": "EXTERNAL", "destroyed": False, "disposition": "BORROWED_RELEASED",
+        }),
+    ]
+    for phase, cleanup in combinations:
+        candidate = copy.deepcopy(record)
+        candidate["phase"] = phase
+        candidate["cleanup"] = copy.deepcopy(cleanup)
+        _validate_instance(
+            candidate, expected_operation_id=operation["operation_id"],
+            store=store, operation=operation,
+        )
+
+
+@pytest.mark.parametrize("phase, cleanup", [
+    (FixturePhase.CLEANUP_PENDING.value, {
+        "kind": "OWNED", "destroyed": True, "disposition": "FORGED-CLEANUP-TEXT",
+    }),
+    (FixturePhase.CLEANED.value, {
+        "kind": "EXTERNAL", "destroyed": False, "disposition": "BORROWED_RELEASED",
+    }),
+    (FixturePhase.CLEANED.value, {
+        "kind": "OWNED", "destroyed": False, "disposition": "DESTROYED",
+    }),
+    (FixturePhase.READY.value, {
+        "kind": "OWNED", "destroyed": False, "disposition": "ABSENT",
+    }),
+    (FixturePhase.CLEANED.value, None),
+])
+def test_a3_malformed_cleanup_evidence_is_rejected(env, phase, cleanup):
+    operation, record = valid_records(env)
+    candidate = copy.deepcopy(record)
+    candidate["phase"] = phase
+    candidate["cleanup"] = copy.deepcopy(cleanup)
+    with pytest.raises(FixtureLifecycleError, match="FIXTURE_RECORD_INVALID"):
+        _validate_instance(
+            candidate, expected_operation_id=operation["operation_id"],
+            store=FixtureStore(env.state), operation=operation,
+        )
+
+
+def test_a3_forged_cleanup_text_never_reaches_redacted_output_or_recovery(env):
+    sentinel = "forged-" + "cleanup-" + "text"
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = store.read_operation("D04-F-001-CODE")
+    instance_id = operation["instance_ids"][0]
+    record = store.read_instance(instance_id)
+    record["phase"] = FixturePhase.CLEANUP_PENDING.value
+    record["cleanup"] = {"kind": "OWNED", "destroyed": True, "disposition": sentinel}
+    path = store.instance_path(instance_id)
+    atomic_json(path, record)
+    before = path.read_bytes()
+    view = store.redacted_operation("D04-F-001-CODE")
+    assert sentinel not in json.dumps(view)
+    assert view["fixtures"][0]["error_code"] == "FIXTURE_RECORD_INVALID"
+    assert view["fixtures"][0].get("cleanup") is None
+    calls_before = len(env.ledger)
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+    assert results[0].code == "FIXTURE_RECORD_INVALID"
+    assert not results[0].cleaned
+    assert path.read_bytes() == before
+    assert len(env.ledger) == calls_before
+    assert env.compose.calls("inspect") == []
+    assert env.compose.calls("destroy") == []
+
+
+# ---------------------------------------------------------------------------
+# A4: scratch removal is part of durable cleanup
+# ---------------------------------------------------------------------------
+
+
+def _scratch_file(env, instance_id: str) -> Path:
+    path = FixtureStore(env.state).private / instance_id / "leftover.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("scratch")
+    return path
+
+
+def test_a4_absent_owned_scratch_failure_is_pending_and_retries_without_destroy(env, monkeypatch):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        instance_id = read_operation(env, "D04-F-001-CODE")["instance_ids"][0]
+        scratch = _scratch_file(env, instance_id)
+        env.compose.statuses[instance_id] = FixtureStatus.ABSENT
+        monkeypatch.setattr(
+            fixture_lifecycle.shutil, "rmtree",
+            lambda *args, **kwargs: (_ for _ in ()).throw(OSError("busy")),
+        )
+        with pytest.raises(FixtureCleanupError):
+            session.abort()
+    record = read_instances(env, "D04-F-001-CODE")[0]
+    assert record["phase"] == FixturePhase.CLEANUP_PENDING.value
+    assert record["cleanup"] == {"kind": "OWNED", "destroyed": False, "disposition": "ABSENT"}
+    assert record["error"]["code"] == "FIXTURE_CLEANUP_FAILED"
+    assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.CLEANUP_PENDING.value
+    assert scratch.exists()
+    assert env.compose.calls("destroy") == []
+    monkeypatch.undo()
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+    assert results[0].cleaned
+    record = read_instances(env, "D04-F-001-CODE")[0]
+    assert record["phase"] == FixturePhase.CLEANED.value
+    assert record["cleanup"]["disposition"] == "ABSENT"
+    assert not scratch.exists()
+    assert env.compose.calls("destroy") == []
+
+
+def test_a4_proven_destroy_scratch_failure_retries_local_removal_only(env, monkeypatch):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        instance_id = read_operation(env, "D04-F-001-CODE")["instance_ids"][0]
+        scratch = _scratch_file(env, instance_id)
+        monkeypatch.setattr(
+            fixture_lifecycle.shutil, "rmtree",
+            lambda *args, **kwargs: (_ for _ in ()).throw(OSError("busy")),
+        )
+        with pytest.raises(FixtureCleanupError):
+            session.abort()
+    record = read_instances(env, "D04-F-001-CODE")[0]
+    assert record["phase"] == FixturePhase.CLEANUP_PENDING.value
+    assert record["cleanup"] == {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}
+    assert record["error"]["code"] == "FIXTURE_CLEANUP_FAILED"
+    assert scratch.exists()
+    assert len(env.compose.calls("destroy")) == 1
+    monkeypatch.undo()
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+    assert results[0].cleaned
+    assert not scratch.exists()
+    assert len(env.compose.calls("destroy")) == 1
+
+
+def test_a4_borrowed_scratch_failure_retains_release_without_destroy(env, monkeypatch):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        instance_id = read_operation(env, "D04-F-001-CODE")["instance_ids"][0]
+        scratch = _scratch_file(env, instance_id)
+        monkeypatch.setattr(
+            fixture_lifecycle.shutil, "rmtree",
+            lambda *args, **kwargs: (_ for _ in ()).throw(OSError("busy")),
+        )
+        with pytest.raises(FixtureCleanupError):
+            session.abort()
+    record = read_instances(env, "D04-F-001-CODE")[0]
+    assert record["phase"] == FixturePhase.CLEANUP_PENDING.value
+    assert record["cleanup"] == {
+        "kind": "EXTERNAL", "destroyed": False, "disposition": "BORROWED_RELEASED",
+    }
+    assert record["error"]["code"] == "FIXTURE_CLEANUP_FAILED"
+    assert scratch.exists()
+    assert env.external.calls("destroy") == []
+    monkeypatch.undo()
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+    assert results[0].cleaned
+    assert not scratch.exists()
+    assert env.external.calls("destroy") == []
+
+
+def test_a4_crash_after_pending_disposition_recovers_local_removal_without_destroy(env):
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        session = prepare(manager, env, specs={"container": owned_spec()})
+        instance_id = read_operation(env, "D04-F-001-CODE")["instance_ids"][0]
+        scratch = _scratch_file(env, instance_id)
+        env.compose.statuses[instance_id] = FixtureStatus.ABSENT
+        original_write = manager.store.write_instance
+
+        def write_instance(record):
+            original_write(record)
+            if record.get("phase") == FixturePhase.CLEANUP_PENDING.value and record.get("cleanup") is not None:
+                raise SimulatedCrash()
+
+        manager.store.write_instance = write_instance
+        with pytest.raises(SimulatedCrash):
+            session.abort()
+        del manager.store.write_instance
+    record = read_instances(env, "D04-F-001-CODE")[0]
+    assert record["phase"] == FixturePhase.CLEANUP_PENDING.value
+    assert record["cleanup"] == {"kind": "OWNED", "destroyed": False, "disposition": "ABSENT"}
+    assert scratch.exists()
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+    assert results[0].cleaned
+    assert not scratch.exists()
+    assert env.compose.calls("destroy") == []
+
+
+def test_a4_crash_after_scratch_removal_before_cleaned_finalizes_without_destroy(env):
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        crash_writes(manager.store, instance_phase=FixturePhase.CLEANED.value)
+        session = prepare(manager, env, specs={"container": owned_spec()})
+        instance_id = read_operation(env, "D04-F-001-CODE")["instance_ids"][0]
+        scratch = _scratch_file(env, instance_id)
+        env.compose.statuses[instance_id] = FixtureStatus.ABSENT
+        with pytest.raises(SimulatedCrash):
+            session.abort()
+        del manager.store.write_instance, manager.store.write_operation
+    record = read_instances(env, "D04-F-001-CODE")[0]
+    assert record["phase"] == FixturePhase.CLEANUP_PENDING.value
+    assert record["cleanup"] == {"kind": "OWNED", "destroyed": False, "disposition": "ABSENT"}
+    assert not scratch.exists()
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+    assert results[0].cleaned
+    assert read_instances(env, "D04-F-001-CODE")[0]["phase"] == FixturePhase.CLEANED.value
+    assert env.compose.calls("destroy") == []
+
+
+def test_a4_old_cleaned_record_with_residual_scratch_is_repaired_without_destroy(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+        store = FixtureStore(env.state)
+        operation = store.read_operation("D04-F-001-CODE")
+        instance_id = operation["instance_ids"][0]
+        scratch = _scratch_file(env, instance_id)
+        instance = store.read_instance(instance_id)
+        instance["phase"] = FixturePhase.CLEANED.value
+        instance["cleanup"] = {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}
+        store.write_instance(instance)
+        operation["phase"] = FixturePhase.CLEANED.value
+        operation["workload"] = {"launched": False, "process": None}
+        store.write_operation(operation)
+        env.compose.statuses[instance_id] = FixtureStatus.ABSENT
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+    assert results[0].cleaned
+    assert not scratch.exists()
+    assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.CLEANED.value
+    assert read_instances(env, "D04-F-001-CODE")[0]["phase"] == FixturePhase.CLEANED.value
+    assert env.compose.calls("destroy") == []
+
+
+@pytest.mark.parametrize("status, code", [
+    ("ACTIVE", "FIXTURE_WORKLOAD_ACTIVE"),
+    ("UNKNOWN", "FIXTURE_WORKLOAD_UNKNOWN"),
+])
+def test_a4_old_cleaned_scratch_repair_requires_original_process_exit(env, status, code):
+    identity = valid_identity(818, "818")
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+        store = FixtureStore(env.state)
+        operation = store.read_operation("D04-F-001-CODE")
+        instance_id = operation["instance_ids"][0]
+        scratch = _scratch_file(env, instance_id)
+        instance = store.read_instance(instance_id)
+        instance["phase"] = FixturePhase.CLEANED.value
+        instance["cleanup"] = {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}
+        store.write_instance(instance)
+        operation["phase"] = FixturePhase.CLEANED.value
+        operation["workload"] = {"launched": True, "process": identity}
+        store.write_operation(operation)
+        path = store.operation_path("D04-F-001-CODE")
+        before = path.read_bytes()
+        calls_before = len(env.ledger)
+    observed: list[object] = []
+    with engine.single_runner(env.state):
+        results = recovery_for(env, observe=lambda value: observed.append(value) or status).reconcile(
+            operation_id="D04-F-001-CODE"
+        )
+    assert results[0].code == code
+    assert results[0].phase == FixturePhase.CLEANUP_PENDING.value
+    assert not results[0].cleaned
+    assert observed == [identity]
+    assert path.read_bytes() != before
+    operation = read_operation(env, "D04-F-001-CODE")
+    assert operation["phase"] == FixturePhase.CLEANUP_PENDING.value
+    assert operation["error"]["code"] == code
+    instance = read_instances(env, "D04-F-001-CODE")[0]
+    assert instance["phase"] == FixturePhase.CLEANUP_PENDING.value
+    assert instance["cleanup"] == {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}
+    assert scratch.exists()
+    assert len(env.ledger) == calls_before
+    assert env.compose.calls("inspect") == []
+    assert env.compose.calls("destroy") == []
+    env.compose.statuses[instance_id] = FixtureStatus.ABSENT
+    with engine.single_runner(env.state):
+        repaired = recovery_for(env, observe=lambda value: "EXITED").reconcile(
+            operation_id="D04-F-001-CODE"
+        )
+    assert repaired[0].cleaned
+    assert not scratch.exists()
+    assert env.compose.calls("destroy") == []
+
+
+def test_a4_symlinked_scratch_is_unlinked_without_following_its_target(env):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        instance_id = read_operation(env, "D04-F-001-CODE")["instance_ids"][0]
+        private = FixtureStore(env.state).private / instance_id
+        shutil.rmtree(private)
+        target = env.tmp_path / "untouched-target"
+        target.mkdir()
+        kept = target / "keep.txt"
+        kept.write_text("keep")
+        private.symlink_to(target, target_is_directory=True)
+        session.abort()
+    assert not private.is_symlink()
+    assert not private.exists()
+    assert target.is_dir()
+    assert kept.read_text() == "keep"
+    assert read_instances(env, "D04-F-001-CODE")[0]["phase"] == FixturePhase.CLEANED.value
+
+
+def test_a4_unexpected_file_at_scratch_path_is_not_reported_cleaned(env):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        instance_id = read_operation(env, "D04-F-001-CODE")["instance_ids"][0]
+        private = FixtureStore(env.state).private / instance_id
+        shutil.rmtree(private)
+        private.write_text("not a directory")
+        with pytest.raises(FixtureCleanupError):
+            session.abort()
+    record = read_instances(env, "D04-F-001-CODE")[0]
+    assert record["phase"] == FixturePhase.CLEANUP_PENDING.value
+    assert record["error"]["code"] == "FIXTURE_CLEANUP_FAILED"
+    assert private.is_file()
+    private.unlink()
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+    assert results[0].cleaned
+    assert read_instances(env, "D04-F-001-CODE")[0]["phase"] == FixturePhase.CLEANED.value
+    assert not private.exists()
+
+
+@pytest.mark.parametrize("provider_status, code", [
+    (FixtureStatus.READY, "FIXTURE_CLEANUP_INCOMPLETE"),
+    (FixtureStatus.UNKNOWN, "FIXTURE_CLEANUP_UNCERTAIN"),
+])
+def test_a4_proven_destroy_conflict_is_pending_without_second_destroy(env, provider_status, code):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+        store = FixtureStore(env.state)
+        operation = store.read_operation("D04-F-001-CODE")
+        instance_id = operation["instance_ids"][0]
+        scratch = _scratch_file(env, instance_id)
+        instance = store.read_instance(instance_id)
+        instance["phase"] = FixturePhase.CLEANUP_PENDING.value
+        instance["cleanup"] = {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}
+        store.write_instance(instance)
+        operation["phase"] = FixturePhase.CLEANUP_PENDING.value
+        operation["workload"] = {"launched": False, "process": None}
+        store.write_operation(operation)
+        env.compose.statuses[instance_id] = provider_status
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+    assert results[0].code == code
+    assert results[0].phase == FixturePhase.CLEANUP_PENDING.value
+    assert not results[0].cleaned
+    record = read_instances(env, "D04-F-001-CODE")[0]
+    assert record["phase"] == FixturePhase.CLEANUP_PENDING.value
+    assert record["cleanup"] == {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}
+    assert record["error"]["code"] == code
+    assert scratch.exists()
+    assert env.compose.calls("destroy") == []
+    env.compose.statuses[instance_id] = FixtureStatus.ABSENT
+    with engine.single_runner(env.state):
+        repaired = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+    assert repaired[0].cleaned
+    assert not scratch.exists()
+    assert env.compose.calls("destroy") == []
