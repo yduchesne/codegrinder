@@ -1,4 +1,4 @@
-"""Read-only, SHA-bound hosted qualification and explicit CI/review continuation."""
+"""SHA-bound hosted qualification, bounded CI recovery and explicit continuation."""
 from __future__ import annotations
 
 import json
@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import publication, parallel_review
+from . import publication, parallel_review, ci_retry
 from .operator_resume import _validate_admissions
 from .prompt_artifacts import read_snapshot, source_entry, validate_prompt_input
 from .recovery import process_status, worktree_snapshot
@@ -84,7 +84,8 @@ def _query(orch: Any, pid: str, wt: Path, repo: str) -> list[dict]:
     raise StepExecutionError("CI_STATUS_UNAVAILABLE", "ENVIRONMENT", "bounded hosted CI query retries exhausted")
 
 
-def _failure_findings(wt: Path, repo: str, head: str, rows: list[dict]) -> tuple[list[dict], bool]:
+def _failure_findings(wt: Path, repo: str, head: str, rows: list[dict], *,
+                      include_nonqualifying: bool = False) -> tuple[list[dict], bool]:
     """Collect all bounded observations from exact-HEAD failed required runs.
 
     A missing job log or infrastructure error must not erase independently
@@ -93,9 +94,10 @@ def _failure_findings(wt: Path, repo: str, head: str, rows: list[dict]) -> tuple
     """
     from .engine import run
     from .authentication import AuthenticationFailure
-    runs: dict[int, list[tuple[int, str]]] = {}
+    runs: dict[int, list[tuple[int, str, str]]] = {}
     findings: list[dict] = []
-    required_failures = [row for row in rows if row["bucket"] == "fail"]
+    required_failures = [row for row in rows if row["bucket"] == "fail"
+                         or (include_nonqualifying and row["bucket"] in {"cancel", "skipping"})]
 
     def unavailable(name: str, index: int, reason: str) -> dict:
         return {"id": f"CI-REQUIRED-{index}", "severity": "high", "file": "<hosted-ci>",
@@ -108,10 +110,11 @@ def _failure_findings(wt: Path, repo: str, head: str, rows: list[dict]) -> tuple
         match = re.fullmatch(r"https://" + re.escape(repo) + r"/actions/runs/([0-9]+)/job/([0-9]+)",
                              row["link"], flags=re.IGNORECASE)
         if match is None:
-            findings.append(unavailable(row["name"], index, "RUN_ID_UNAVAILABLE"))
+            if row["bucket"] == "fail":
+                findings.append(unavailable(row["name"], index, "RUN_ID_UNAVAILABLE"))
             continue
         run_id, job_id = map(int, match.groups())
-        runs.setdefault(run_id, []).append((job_id, row["name"]))
+        runs.setdefault(run_id, []).append((job_id, row["name"], row["bucket"]))
     observed: set[tuple[int, int]] = set()
     job_count = 0
     for run_id, expected in sorted(runs.items())[:parallel_review.MAX_RUNS]:
@@ -136,8 +139,11 @@ def _failure_findings(wt: Path, repo: str, head: str, rows: list[dict]) -> tuple
             continue
         failed = [j for j in jobs if j["status"] == "completed"
                   and j.get("conclusion") in parallel_review.FAILED_JOB_CONCLUSIONS]
-        matches = {(j["databaseId"], j["name"]) for j in failed}
-        if not all(pair in matches for pair in expected):
+        conclusions = {"fail": parallel_review.FAILED_JOB_CONCLUSIONS,
+                       "cancel": {"cancelled"}, "skipping": {"skipped", "neutral"}}
+        if not all(any(j["databaseId"] == jid and j["name"] == name and j["status"] == "completed"
+                       and j.get("conclusion") in conclusions[bucket] for j in jobs)
+                   for jid, name, bucket in expected):
             continue
         # Diagnose completed children even when another job keeps the run
         # active. No need to wait for non-required jobs after the gate fails.
@@ -156,7 +162,7 @@ def _failure_findings(wt: Path, repo: str, head: str, rows: list[dict]) -> tuple
     for index, row in enumerate(required_failures):
         match = re.fullmatch(r"https://" + re.escape(repo) + r"/actions/runs/([0-9]+)/job/([0-9]+)",
                              row["link"], flags=re.IGNORECASE)
-        if match and (int(match[1]), int(match[2])) not in observed:
+        if row["bucket"] == "fail" and match and (int(match[1]), int(match[2])) not in observed:
             findings.append(unavailable(row["name"], index, "JOB_DIAGNOSTICS_UNAVAILABLE"))
     return findings, any(f["classification"] == "NEGATIVE" for f in findings)
 
@@ -194,8 +200,9 @@ def poll(orch: Any, pr: dict, wt: Path) -> bool:
         return True
     findings: list[dict] = []
     actionable = False
-    if any(row["bucket"] == "fail" for row in rows):
-        findings, actionable = _failure_findings(wt, repo, head, rows)
+    review_passed = decision is not None and decision["verdict"] == "PASS"
+    if any(row["bucket"] == "fail" for row in rows) or review_passed:
+        findings, actionable = _failure_findings(wt, repo, head, rows, include_nonqualifying=review_passed)
     for index, row in enumerate(rows):
         if row["bucket"] in ("cancel", "skipping"):
             findings.append({"id": f"CI-NONQUALIFYING-{index}", "severity": "high", "file": "<hosted-ci>",
@@ -206,6 +213,9 @@ def poll(orch: Any, pr: dict, wt: Path) -> bool:
     if _identity(orch, pid, wt) != (repo, head):
         raise ValueError("CI_HEAD_CHANGED")
     orch._update_attempt(pid, hosted_ci_findings=findings)
+    if not actionable and review_passed and ci_retry.recover(orch, pid, wt, repo, head, rows):
+        orch._record_step_result(pid, stage="WAIT_CI", outcome="PENDING", verdict="CI_PENDING")
+        return False
     orch.logs.ci_summary(pid, findings)
     if not actionable:
         orch._record_step_result(pid, stage="WAIT_CI", outcome="BLOCKED", verdict="CI_OPERATOR_REQUIRED")
@@ -233,7 +243,7 @@ def recover_failed_poll(orch: Any, pr: dict, wt: Path, record: dict) -> bool:
             or [r for r in orch.entry(pid).get("step_results", []) if r.get("attempt_id") == record["id"]] != [result]):
         raise ValueError("CI_FAILURE_EVIDENCE_INVALID")
     rows = _required_rows(evidence.get("checks"), orch.config["required_checks"])
-    if (rows != evidence["checks"] or not any(row["bucket"] == "fail" for row in rows)
+    if (rows != evidence["checks"] or not any(row["bucket"] in {"fail", "cancel", "skipping"} for row in rows)
             or not any(f.get("classification") == "NEGATIVE" for f in findings)):
         raise ValueError("CI_FAILURE_EVIDENCE_INVALID")
     decision = parallel_review.current_decision(orch, pid, head)
