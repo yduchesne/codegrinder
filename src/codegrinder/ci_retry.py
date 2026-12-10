@@ -35,7 +35,8 @@ def _read(wt: Path, repo: str, suffix: str) -> object | None:
 
 def _scope(orch: Any, pid: str, wt: Path, repo: str, head: str, run_id: int) -> dict | None:
     info = _read(wt, repo, f"actions/runs/{run_id}")
-    if (not parallel_review._scoped_run(info, repo, head, orch._branch(pid),
+    if (not isinstance(info, dict)
+            or not parallel_review._scoped_run(info, repo, head, orch._branch(pid),
                                        orch.config["base_branch"], orch.entry(pid)["pr_number"])
             or info["id"] != run_id
             or any(type(info.get(key)) is not int or info[key] < 1
