@@ -3404,3 +3404,273 @@ def test_f4_valid_parsed_external_and_owned_specs_still_prepare(env):
         )
         assert [connection.environment for connection in session.connections]
         assert len(session.connections) == 2
+
+
+# Correction Cycle 5: allocation identity and scratch ordering.
+
+
+def test_allocation_reserves_ids_and_providers_see_all_intents_and_scratch(env, monkeypatch):
+    first, second = "a" * 32, "b" * 32
+    draws = iter((first, first, second))
+    monkeypatch.setattr(fixture_lifecycle.secrets, "token_hex", lambda size: next(draws))
+    store = FixtureStore(env.state)
+    seen = []
+
+    def check(_instance_id):
+        operation = read_operation(env, "D04-F-001-CODE")
+        records = read_instances(env, "D04-F-001-CODE")
+        assert operation["instance_ids"] == [first, second]
+        assert all(record is not None for record in records)
+        assert records[1]["phase"] in (FixturePhase.INTENT.value, FixturePhase.PROVISIONING.value)
+        assert all((store.private / identity).is_dir() for identity in (first, second))
+        assert [record["context"]["private_directory"] for record in records] == [
+            str(store.private / identity) for identity in (first, second)
+        ]
+        seen.append(_instance_id)
+
+    env.external.on_provision = check
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={
+            "alpha": external_spec("alpha", "ALPHA_URL"),
+            "beta": external_spec("beta", "BETA_URL"),
+        })
+    assert seen == [first, second]
+    assert [path.stem for path in store.instance_paths()] == [first, second]
+
+
+@pytest.mark.parametrize("occupied_kind", ["record", "directory", "symlink"])
+def test_allocation_skips_occupied_record_or_private_path(env, monkeypatch, occupied_kind):
+    occupied, free = "c" * 32, "d" * 32
+    store = FixtureStore(env.state)
+    with engine.single_runner(env.state):
+        store._ensure_root()
+        if occupied_kind == "record":
+            path = store.instance_path(occupied)
+            path.write_bytes(b"occupied record")
+        elif occupied_kind == "directory":
+            path = store.private / occupied
+            path.mkdir(mode=0o700)
+            (path / "marker").write_bytes(b"occupied directory")
+        else:
+            path = store.private / occupied
+            path.symlink_to(env.tmp_path / "missing-target")
+        before = path.lstat()
+        contents = (path / "marker").read_bytes() if occupied_kind == "directory" else (
+            path.read_bytes() if occupied_kind == "record" else os.readlink(path)
+        )
+        draws = iter((occupied, free))
+        monkeypatch.setattr(fixture_lifecycle.secrets, "token_hex", lambda size: next(draws))
+        if occupied_kind == "record":
+            assert store.new_instance_id() == free
+            assert store.operation_paths() == []
+        else:
+            prepare(manager_for(env), env)
+            assert read_operation(env, "D04-F-001-CODE")["instance_ids"] == [free]
+        assert path.lstat().st_ino == before.st_ino
+        if occupied_kind == "directory":
+            assert (path / "marker").read_bytes() == contents
+        elif occupied_kind == "record":
+            assert path.read_bytes() == contents
+        else:
+            assert os.readlink(path) == contents
+
+
+def test_allocation_exhaustion_fails_before_intent(env, monkeypatch):
+    occupied = "e" * 32
+    store = FixtureStore(env.state)
+    with engine.single_runner(env.state):
+        store._ensure_root()
+        (store.private / occupied).mkdir(mode=0o700)
+        monkeypatch.setattr(fixture_lifecycle.secrets, "token_hex", lambda size: occupied)
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_IDENTITY_MISMATCH"):
+            prepare(manager_for(env), env)
+        assert store.operation_paths() == []
+        assert store.instance_paths() == []
+        assert sorted(path.name for path in store.private.iterdir()) == [occupied]
+        assert env.ledger == []
+
+
+@pytest.mark.parametrize("bad_value", ["A" * 32, "short", None])
+def test_allocation_rejects_malformed_generated_id_before_intent(env, monkeypatch, bad_value):
+    monkeypatch.setattr(fixture_lifecycle.secrets, "token_hex", lambda size: bad_value)
+    with engine.single_runner(env.state):
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_RECORD_INVALID"):
+            prepare(manager_for(env), env)
+        store = FixtureStore(env.state)
+        assert store.operation_paths() == store.instance_paths() == []
+        assert list(store.private.iterdir()) == []
+        assert env.ledger == []
+
+
+def test_allocation_unreadable_candidate_path_fails_closed(env, monkeypatch):
+    candidate = "f" * 32
+    monkeypatch.setattr(fixture_lifecycle.secrets, "token_hex", lambda size: candidate)
+    store = FixtureStore(env.state)
+    original = Path.lstat
+
+    def unreadable(path):
+        if path == store.instance_path(candidate):
+            raise PermissionError("synthetic unreadable candidate")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", unreadable)
+    with engine.single_runner(env.state):
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_RECORD_INVALID"):
+            prepare(manager_for(env), env)
+        assert store.operation_paths() == store.instance_paths() == []
+        assert list(store.private.iterdir()) == []
+        assert env.ledger == []
+
+
+@pytest.mark.parametrize("recovery_mode", ["explicit", "scan"])
+@pytest.mark.parametrize("boundary", ["before_operation", "after_operation", "first_instance",
+                                      "before_mkdir", "after_first_mkdir"])
+def test_scratch_intent_crash_boundaries_recover_from_pinned_records(env, boundary, recovery_mode):
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        store = manager.store
+        if boundary == "before_operation":
+            crash_writes(store, operation_after=0)
+        elif boundary == "after_operation":
+            crash_writes(store, operation_after_phase=FixturePhase.INTENT.value)
+        elif boundary == "first_instance":
+            crash_writes(store, instance_after_phase=FixturePhase.INTENT.value)
+        else:
+            original = store.private_directory
+            count = 0
+
+            def crash_directory(instance_id):
+                nonlocal count
+                if boundary == "before_mkdir" or count == 1:
+                    raise SimulatedCrash()
+                count += 1
+                return original(instance_id)
+
+            store.private_directory = crash_directory
+        with pytest.raises(SimulatedCrash):
+            prepare(manager, env, specs={
+                "alpha": external_spec("alpha", "ALPHA_URL"),
+                "container": owned_spec(),
+            })
+        operation = read_operation(env, "D04-F-001-CODE")
+        paths = [] if operation is None else [store.private / identity for identity in operation["instance_ids"]]
+        assert sum(path.is_dir() for path in paths) == (1 if boundary == "after_first_mkdir" else 0)
+        assert env.ledger == []
+        if operation is None:
+            assert store.instance_paths() == []
+        else:
+            before = _state_bytes(env.state)
+    if operation is None:
+        return
+    with engine.single_runner(env.state):
+        recovery = recovery_for(env)
+        results = recovery.reconcile(**({"operation_id": "D04-F-001-CODE"} if recovery_mode == "explicit" else {}))
+        assert len(results) == 1
+        if boundary in ("after_operation", "first_instance"):
+            assert results[0].phase == FixturePhase.UNCERTAIN.value
+            assert results[0].code == "FIXTURE_RECORD_INVALID"
+            assert _state_bytes(env.state) == before
+            assert env.ledger == []
+        else:
+            assert results[0].cleaned
+            assert read_operation(env, "D04-F-001-CODE")["instance_ids"] == operation["instance_ids"]
+            assert all(not path.exists() for path in paths)
+            assert len(env.compose.calls("inspect")) >= 1
+            assert env.compose.calls("provision") == []
+            assert env.compose.calls("destroy") == []
+            assert env.external.calls("inspect") == []
+
+
+@pytest.mark.parametrize("failed_index", [0, 1])
+def test_scratch_creation_oserror_uses_safe_preparation_cleanup(env, failed_index):
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        original = manager.store.private_directory
+        calls = 0
+
+        def fail_directory(instance_id):
+            nonlocal calls
+            index = calls
+            calls += 1
+            if index == failed_index:
+                raise OSError("synthetic directory failure")
+            return original(instance_id)
+
+        manager.store.private_directory = fail_directory
+        with pytest.raises(FixturePreparationError, match="FIXTURE_RECORD_INVALID") as caught:
+            prepare(manager, env, specs={
+                "alpha": external_spec("alpha", "ALPHA_URL"),
+                "container": owned_spec(),
+            })
+        operation = read_operation(env, "D04-F-001-CODE")
+        records = read_instances(env, "D04-F-001-CODE")
+        assert caught.value.evidence["cleanup_phase"] == FixturePhase.CLEANED.value
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert all(record["phase"] == FixturePhase.CLEANED.value for record in records)
+        assert all(not (manager.store.private / record["instance_id"]).exists() for record in records)
+        assert env.compose.calls("provision") == []
+        assert env.external.calls("provision") == []
+        assert env.compose.calls("destroy") == []
+        assert env.external.calls("destroy") == []
+        assert len(env.compose.calls("inspect")) == 1
+    with engine.single_runner(env.state):
+        assert recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0].cleaned
+
+
+def test_scratch_creation_failure_retains_uncertain_owned_resource(env):
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+
+        def fail_directory(instance_id):
+            env.compose.status_override[instance_id] = FixtureStatus.UNKNOWN
+            raise OSError("synthetic directory failure")
+
+        manager.store.private_directory = fail_directory
+        with pytest.raises(FixturePreparationError, match="FIXTURE_RECORD_INVALID") as caught:
+            prepare(manager, env, specs={"container": owned_spec()})
+        assert caught.value.evidence["cleanup_phase"] == FixturePhase.UNCERTAIN.value
+        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.UNCERTAIN.value
+        assert read_instances(env, "D04-F-001-CODE")[0]["phase"] == FixturePhase.UNCERTAIN.value
+        assert env.compose.calls("provision") == env.compose.calls("destroy") == []
+        before = _state_bytes(env.state)
+    with engine.single_runner(env.state):
+        result = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0]
+        assert result.phase == FixturePhase.UNCERTAIN.value
+        assert _state_bytes(env.state) == before
+        assert len(env.compose.calls("inspect")) == 1
+
+
+def test_late_scratch_collision_retains_occupant_and_uncertain_records(env):
+    with engine.single_runner(env.state):
+        manager = manager_for(env)
+        original = manager.store.private_directory
+        occupant = None
+
+        def collide(instance_id):
+            nonlocal occupant
+            occupant = manager.store.private / instance_id
+            occupant.mkdir(mode=0o700)
+            (occupant / "marker").write_bytes(b"unrelated occupant")
+            return original(instance_id)
+
+        manager.store.private_directory = collide
+        with pytest.raises(FixturePreparationError, match="FIXTURE_RECORD_INVALID") as caught:
+            prepare(manager, env, specs={"alpha": external_spec()})
+        assert occupant is not None
+        assert (occupant / "marker").read_bytes() == b"unrelated occupant"
+        assert caught.value.evidence["cleanup_phase"] == FixturePhase.UNCERTAIN.value
+        operation = read_operation(env, "D04-F-001-CODE")
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        assert operation["phase"] == record["phase"] == FixturePhase.UNCERTAIN.value
+        before = _state_bytes(env.state)
+        assert env.ledger == []
+    with engine.single_runner(env.state):
+        result = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0]
+        assert result.phase == FixturePhase.UNCERTAIN.value
+        assert _state_bytes(env.state) == before
+        assert (occupant / "marker").read_bytes() == b"unrelated occupant"
+        assert env.ledger == []
+        prepare(
+            manager_for(env), env, operation_id="D04-G-001-CODE", pr_id="D04-G",
+            specs={"beta": external_spec("beta", "BETA_URL")},
+        )

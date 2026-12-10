@@ -661,19 +661,24 @@ class FixtureStore:
         except runner_lock.RunnerLockError as exc:
             raise FixtureLifecycleError("FIXTURE_LOCK_REQUIRED: " + str(exc)) from None
 
-    def new_instance_id(self) -> str:
+    def new_instance_id(self, reserved: set[str] | None = None) -> str:
         self.require_runner_lock()
         self._ensure_root()
-        while True:
+        for _ in range(64):
             candidate = secrets.token_hex(16)
-            if not self.instance_path(candidate).exists():
+            self._checked_instance_id(candidate)
+            if (candidate not in (reserved if reserved is not None else ())
+                and not self.document_exists(self.instance_path(candidate))
+                and not self.document_exists(self.private / candidate)):
                 return candidate
+        raise FixtureLifecycleError("FIXTURE_IDENTITY_MISMATCH")
 
     def private_directory(self, instance_id: str) -> Path:
         self.require_runner_lock()
         self._ensure_root()
         path = self.private / self._checked_instance_id(instance_id)
-        self._verify_directory(path, create=True)
+        path.mkdir(mode=0o700)
+        self._verify_directory(path, create=False)
         return path
 
     # -- paths ---------------------------------------------------------------
@@ -709,6 +714,8 @@ class FixtureStore:
             path.lstat()
         except FileNotFoundError:
             return False
+        except OSError:
+            raise _record_error("lifecycle path could not be checked") from None
         return True
 
     # -- reads ---------------------------------------------------------------
@@ -1702,6 +1709,7 @@ class FixtureManager:
             )
         source = _source_record(trusted_root, source_revision)
         records: list[dict] = []
+        reserved: set[str] = set()
         operation: dict = {
             "schema": SCHEMA,
             "operation_id": operation_id,
@@ -1714,8 +1722,9 @@ class FixtureManager:
             "error": None,
         }
         for sequence, (fixture_id, spec, ownership) in enumerate(selected):
-            instance_id = self.store.new_instance_id()
-            private_directory = self.store.private_directory(instance_id)
+            instance_id = self.store.new_instance_id(reserved)
+            reserved.add(instance_id)
+            private_directory = self.store.private / instance_id
             snapshot = _spec_snapshot(spec)
             records.append({
                 "schema": SCHEMA,
@@ -1743,11 +1752,42 @@ class FixtureManager:
                 "cleanup": None,
             })
             operation["instance_ids"].append(instance_id)
-        # The operation intent is durable before any instance intent, and all
-        # intents are durable before the first provider call.
+        # All intents are durable before scratch creation or provider effects.
         self.store.write_operation(operation)
         for record in records:
             self.store.write_instance(record)
+        for record in records:
+            try:
+                self.store.private_directory(record["instance_id"])
+            except FileExistsError:
+                try:
+                    _mark_operation_uncertain(
+                        self.store, operation, records, "FIXTURE_RECORD_INVALID", FixturePhase.INTENT.value
+                    )
+                except OSError:
+                    raise _record_error("lifecycle failure evidence could not be saved") from None
+                raise FixturePreparationError(
+                    "FIXTURE_RECORD_INVALID", pr_id=pr_id, stage=stage,
+                    operation_id=operation_id, fixture_id=record["fixture_id"],
+                    provider=record["provider"], phase=FixturePhase.INTENT.value,
+                    evidence={
+                        "pr_id": pr_id, "stage": stage, "operation_id": operation_id,
+                        "fixture_id": record["fixture_id"], "provider": record["provider"],
+                        "phase": FixturePhase.INTENT.value, "code": "FIXTURE_RECORD_INVALID",
+                        "cleanup_phase": FixturePhase.UNCERTAIN.value,
+                        "cleaned_instance_ids": [], "retained_instance_ids": list(operation["instance_ids"]),
+                    },
+                ) from None
+            except (OSError, FixtureLifecycleError):
+                error = FixtureLifecycleError(
+                    "FIXTURE_RECORD_INVALID", pr_id=pr_id, stage=stage,
+                    operation_id=operation_id, fixture_id=record["fixture_id"],
+                    provider=record["provider"], phase=FixturePhase.INTENT.value,
+                )
+                try:
+                    raise self._fail_preparation(operation, records, record, error) from None
+                except OSError:
+                    raise _record_error("lifecycle failure evidence could not be saved") from None
         connections: list[FixtureConnection] = []
         for record in records:
             try:

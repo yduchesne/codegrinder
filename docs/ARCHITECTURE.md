@@ -524,7 +524,10 @@ provenance and non-secret provider context. `private/` is bounded provider
 scratch space. Connection environments and credential values are never
 written to these records, ordinary attempt journals, prompts or diagnostics.
 
-Intent is durable before any provider effect. Each completed phase is atomically
+The operation intent and every selected instance intent are durable before any
+per-instance scratch directory is created or normal provisioning begins. An
+incomplete intent set remains uncertain on recovery; it does not authorize
+provider effects. Each completed phase is atomically
 replaced and fsynced. The explicit phases are `INTENT`, `PROVISIONING`,
 `PROVISIONED`, `READY`, `LAUNCHING`, `ACTIVE`, `QUIESCING`,
 `CLEANUP_PENDING`, `CLEANED` and `UNCERTAIN`; failures retain a separate safe
