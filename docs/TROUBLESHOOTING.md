@@ -902,6 +902,26 @@ the local report remains available and no alternate provider is tried.
 Use `--local-only` to avoid this remote call. Ordinary failures remain
 local-only automatically.
 
+All diagnostic identity overrides are optional. For a historical Codex
+failure, for example:
+
+```bash
+grind diagnose --pr PR_ID --provider codex --reasoning_effort xhigh
+```
+
+`--adapter` selects the CLI, `--provider` selects the upstream provider
+for Pi, and `--provider codex` is shorthand for `--adapter codex`.
+`--model` and `--reasoning-effort` (also `--reasoning_effort`) override
+the advisory model and effort. Compatible unspecified fields retain
+their historical values. Changing adapter or upstream provider requires
+an explicit model; Pi requires a provider. Invalid combinations and
+overrides combined with `--local-only` are rejected. The JSON report
+retains `historical_agent` and separately records the advisory
+`requested_identity` and `identity_source`. Overrides do not modify the
+original evidence, TOML, or coding/resume settings and cannot authorize
+continuation. Only the same bounded advisory notice and non-operational
+metadata are sent, regardless of the selected diagnostic identity.
+
 Diagnosis spends no workflow attempt budget, does not run GitHub checks,
 modify the worktree or state, retry the request, probe restrictions,
 choose a fallback provider, or grant permission to continue. The command exits successfully when it produces a

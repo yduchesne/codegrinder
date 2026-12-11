@@ -20,6 +20,7 @@ from .pr_identifiers import validate_pr_identifier
 from .prompt_artifacts import MAX_INPUT_BYTES, fingerprint, valid_fingerprint
 from .provider_diagnostics import (
     CYBER_NOTICE as CYBER_NOTICE, CYBER_NOTICE_FULL, POLICY_NOTICES, assess_security_notice,
+    diagnostic_identity,
 )
 
 MAX_TRANSCRIPT_BYTES = 128 * 1024 * 1024
@@ -205,8 +206,11 @@ def _terminal_notice(adapter: str, raw: bytes) -> dict:
 
 
 def diagnose(directory: Path, pid: str, *, attempt: str | None = None,
-             provider_assessment: bool = False) -> dict[str, Any]:
+             provider_assessment: bool = False,
+             assessment_overrides: dict[str, str] | None = None) -> dict[str, Any]:
     """Inspect the original failed coding evidence, even after REPLAN/BLOCKER."""
+    if assessment_overrides and not provider_assessment:
+        raise ValueError("DIAGNOSTIC_OVERRIDE_WITH_LOCAL_ONLY")
     validate_pr_identifier(pid)
     directory = directory.absolute()
     state, status = _read_state(directory)
@@ -258,7 +262,12 @@ def diagnose(directory: Path, pid: str, *, attempt: str | None = None,
     notice = report.get("provider_notice")
     if report["evidence_status"] == "LOCAL_TRANSCRIPT_OBSERVED" and isinstance(notice, str):
         if provider_assessment:
-            report["provider_assessment"] = assess_security_notice(identity, notice, report)
+            selected_identity = diagnostic_identity(identity, assessment_overrides)
+            report["provider_assessment"] = assess_security_notice(selected_identity, notice, report)
+            report["provider_assessment"]["identity_source"] = (
+                "EXPLICIT_OVERRIDE" if assessment_overrides else "HISTORICAL"
+            )
+            report["provider_assessment"]["requested_identity"] = selected_identity
         else:
             report["provider_assessment"] = {"status": "SKIPPED_LOCAL_ONLY"}
     return report

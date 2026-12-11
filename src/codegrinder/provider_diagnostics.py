@@ -12,9 +12,9 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
-from .attempt_routing import make_adapter
+from .attempt_routing import make_adapter, validate_spec
 from .diagnostic_state import safe_text
 from .interfaces import ProviderDiagnosticAssessment, ProviderDiagnosticError, ProviderDiagnosticTask
 
@@ -68,7 +68,7 @@ def _bounded_text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and len(value) <= MAX_FIELD_CHARS
 
 
-def _valid_response(response: object) -> bool:
+def _valid_response(response: object) -> TypeGuard[dict[str, Any]]:
     """Validate the provider result locally; remote schema enforcement is insufficient."""
     if not isinstance(response, dict) or set(response) != set(_SCHEMA["required"]):
         return False
@@ -159,8 +159,45 @@ def _assessment_prompt(notice: str, report: dict) -> str:
     )
 
 
+def diagnostic_identity(historical: dict[str, str],
+                        overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """Resolve explicit advisory-only settings without changing historical evidence.
+
+    Unspecified fields inherit the historical identity when compatible.
+    Cross-adapter or provider changes require an explicit model, except
+    that selecting the original adapter/provider retains its historical model.
+    No current coding-route defaults or automatic fallback are consulted.
+    """
+    if not overrides:
+        return dict(historical)
+    if set(overrides) - {"adapter", "provider", "model", "reasoning_effort"}:
+        raise ValueError("DIAGNOSTIC_OVERRIDE_INVALID: unknown identity field")
+    selected = dict(historical)
+    requested = dict(overrides)
+    # The convenient --provider codex spelling denotes the native Codex CLI.
+    # Pi's provider is a distinct field, not the name of its adapter.
+    if requested.get("provider") == "codex":
+        if requested.get("adapter", "codex") != "codex":
+            raise ValueError("DIAGNOSTIC_OVERRIDE_INVALID: conflicting adapter and provider")
+        requested.pop("provider")
+        requested["adapter"] = "codex"
+    elif "provider" in requested:
+        if requested.get("adapter", "pi") != "pi":
+            raise ValueError("DIAGNOSTIC_OVERRIDE_INVALID: provider requires the Pi adapter")
+        requested["adapter"] = "pi"
+    adapter = requested.get("adapter", selected.get("adapter"))
+    changed_adapter = adapter != selected.get("adapter")
+    changed_provider = "provider" in requested and requested["provider"] != selected.get("provider")
+    if (changed_adapter or changed_provider) and "model" not in requested:
+        raise ValueError("DIAGNOSTIC_OVERRIDE_MODEL_REQUIRED: specify --model when changing adapter or provider")
+    if changed_adapter:
+        selected.pop("provider", None)
+    selected.update(requested)
+    return validate_spec("code", selected, path="diagnostic override")
+
+
 def assess_security_notice(identity: dict, notice: str, evidence: dict) -> dict[str, Any]:
-    """Ask the original supported adapter once; never fall back on failure."""
+    """Ask the selected supported adapter once; never fall back on failure."""
     adapter = identity.get("adapter")
     report: dict[str, Any] = {
         "status": "UNAVAILABLE",

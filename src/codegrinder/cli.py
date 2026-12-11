@@ -124,6 +124,14 @@ def parser() -> argparse.ArgumentParser:
                            help="Exact failed coding attempt (default: latest failed coding attempt for this PR)")
     diagnosis.add_argument("--local-only", action="store_true",
                            help="Do not contact a provider; inspect local evidence only")
+    diagnosis.add_argument("--adapter", metavar="ADAPTER",
+                           help="Optional advisory diagnostic adapter override (default: historical adapter)")
+    diagnosis.add_argument("--provider", metavar="PROVIDER",
+                           help="Optional diagnostic provider; codex selects the Codex adapter")
+    diagnosis.add_argument("--model", metavar="MODEL",
+                           help="Optional advisory diagnostic model override")
+    diagnosis.add_argument("--reasoning-effort", "--reasoning_effort", dest="reasoning_effort",
+                           metavar="EFFORT", help="Optional advisory diagnostic reasoning effort override")
     diagnosis.add_argument("--conf", dest="diagnose_conf", type=Path, metavar="PATH",
                            help="Original workflow's TOML configuration")
     diagnosis.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
@@ -197,8 +205,13 @@ def main(argv: list[str] | None = None) -> int:
             if diagnostic_roadmap is None:
                 raise ConfigurationError("ROADMAP_UNSPECIFIED: supply --roadmap/-r or [plan.roadmap] path in TOML")
             diagnostic_location = state_directory(_repo_root(), diagnostic_roadmap)
+            diagnostic_overrides = {
+                key: value for key in ("adapter", "provider", "model", "reasoning_effort")
+                if (value := getattr(args, key)) is not None
+            }
             report = diagnose(diagnostic_location, args.pr, attempt=args.attempt,
-                              provider_assessment=not args.local_only)
+                              provider_assessment=not args.local_only,
+                              assessment_overrides=diagnostic_overrides or None)
             print(json.dumps(report, indent=2, ensure_ascii=True))
             return 0
         guide = args.guide.expanduser().resolve() if args.guide is not None else configuration.guide_path

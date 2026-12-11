@@ -577,6 +577,17 @@ def test_diagnose_historical_coding_failure_after_replan(scenario, monkeypatch, 
     assert notice == CYBER_NOTICE
     assert evidence["failed_stage"] == "CODE_FIXUP"
     assert evidence["inputs"]["provenance"] == "VERIFIED_LOCAL_PINS"
+    assert assessed["provider_assessment"]["identity_source"] == "HISTORICAL"
+    assert cli.main(["diagnose", "--pr", PID, "--attempt", aid, "--conf", str(conf),
+                     "--roadmap", str(scenario.context.roadmap), "--provider", "codex",
+                     "--reasoning_effort", "xhigh"]) == 0
+    overridden = json.loads(capsys.readouterr().out)
+    assert overridden["historical_agent"] == report["historical_agent"]
+    assert overridden["provider_assessment"]["identity_source"] == "EXPLICIT_OVERRIDE"
+    requested = overridden["provider_assessment"]["requested_identity"]
+    assert requested == {**identity, "reasoning_effort": "xhigh"}
+    assert assessor.call_args.args[0] == requested
+    assert overridden["admission"] == "NO_AUTHORIZATION"
     assert again.state_file.read_bytes() == before_bytes
     assert scenario.audit.read_bytes() == saved_audit
     assert original.entry(PID)["execution"]["id"] == aid

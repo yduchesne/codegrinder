@@ -618,6 +618,9 @@ the historical supported adapter (including Codex and Pi), with
 its original provider, model and reasoning effort and non-operational
 evidence metadata. The provider assessment includes a structured summary and
 findings array with evidence references and explicit uncertainty.
-Use `--local-only` to skip that call. It does not retry coding or
+Use `--local-only` to skip that call. Optional diagnostic-only overrides
+are `--adapter`, `--provider`, `--model` and `--reasoning-effort`
+(alias `--reasoning_effort`). Unspecified compatible fields inherit
+the failed attempt's identity. See the troubleshooting guide for examples. It does not retry coding or
 authorize recovery. See
 [diagnose a failed coding invocation](TROUBLESHOOTING.md#diagnose-a-failed-coding-invocation).

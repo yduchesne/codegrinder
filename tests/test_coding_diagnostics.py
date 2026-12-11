@@ -326,3 +326,50 @@ def test_pi_assessment_uses_historical_provider_model_and_effort(monkeypatch, mo
     assert report["authorization"] == "NONE"
     assert len(calls) == 1
     assert bool(report["findings"]) == (mode == "ok")
+
+
+@pytest.mark.parametrize("historical,overrides,expected", [
+    (
+        {"adapter": "codex", "model": "historical-model", "reasoning_effort": "high"},
+        {"provider": "codex", "reasoning_effort": "xhigh"},
+        {"adapter": "codex", "model": "historical-model", "reasoning_effort": "xhigh"},
+    ),
+    (
+        {"adapter": "pi", "provider": "deepseek", "model": "historical-model", "reasoning_effort": "high"},
+        {"model": "advisory-model"},
+        {"adapter": "pi", "provider": "deepseek", "model": "advisory-model", "reasoning_effort": "high"},
+    ),
+    (
+        {"adapter": "codex", "model": "historical-model", "reasoning_effort": "high"},
+        {"adapter": "pi", "provider": "deepseek", "model": "advisory-model"},
+        {"adapter": "pi", "provider": "deepseek", "model": "advisory-model", "reasoning_effort": "high"},
+    ),
+    (
+        {"adapter": "pi", "provider": "deepseek", "model": "historical-model", "reasoning_effort": "high"},
+        {"provider": "codex", "model": "advisory-model", "reasoning_effort": "xhigh"},
+        {"adapter": "codex", "model": "advisory-model", "reasoning_effort": "xhigh"},
+    ),
+])
+def test_optional_diagnostic_identity_overrides(historical, overrides, expected):
+    from codegrinder.provider_diagnostics import diagnostic_identity
+
+    snapshot = dict(historical)
+    assert diagnostic_identity(historical) == snapshot
+    assert diagnostic_identity(historical, overrides) == expected
+    assert historical == snapshot
+
+
+@pytest.mark.parametrize("overrides", [
+    {"adapter": "pi"},
+    {"provider": "deepseek"},
+    {"adapter": "pi", "provider": "codex", "model": "advisory-model"},
+    {"reasoning_effort": "invalid"},
+    {"adapter": "pi", "model": "advisory-model"},
+    {"unexpected": "value"},
+])
+def test_diagnostic_identity_refuses_invalid_overrides(overrides):
+    from codegrinder.provider_diagnostics import diagnostic_identity
+
+    identity = {"adapter": "codex", "model": "historical-model", "reasoning_effort": "high"}
+    with pytest.raises(ValueError):
+        diagnostic_identity(identity, overrides)
