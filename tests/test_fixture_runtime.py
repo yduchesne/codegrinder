@@ -172,6 +172,11 @@ def test_r2_two_instances_and_port_collision(tmp_path):
             assert inspected["HostConfig"]["RestartPolicy"] == {
                 "Name": "no", "MaximumRetryCount": 0
             }
+            for field in (
+                "CapAdd", "Devices", "DeviceRequests", "DeviceCgroupRules",
+            ):
+                effective = inspected["HostConfig"].get(field)
+                assert effective is None or effective == [], (field, effective)
             assert set(inspected["HostConfig"]["PortBindings"]) == {
                 "9000/tcp", "9001/tcp"
             }

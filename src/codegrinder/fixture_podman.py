@@ -1500,6 +1500,12 @@ def _verify_container(
     security = host.get("SecurityOpt")
     if not isinstance(security, list) or set(security) != {"no-new-privileges"}:
         raise _VerificationError("container security options do not match")
+    for extension in ("CapAdd", "Devices", "DeviceRequests", "DeviceCgroupRules"):
+        value = host.get(extension)
+        if value is not None and (not isinstance(value, list) or value):
+            raise _VerificationError(
+                f"container {extension} extensions are not admitted"
+            )
     if host.get("RestartPolicy") != {"Name": "no", "MaximumRetryCount": 0}:
         raise _VerificationError("container restart policy does not match")
     mounts = observed.get("Mounts")
@@ -1536,11 +1542,22 @@ def _verify_container(
     network_id = membership.get("NetworkID")
     if network_id != authority.network_name:
         raise _VerificationError("container network identity does not match")
-    if state.get("Running") is True:
-        if state.get("Paused") is True or state.get("Restarting") is True:
-            raise _VerificationError("container process state is not admitted")
-    elif state.get("Running") is not False:
+    running = state.get("Running")
+    paused = state.get("Paused")
+    restarting = state.get("Restarting")
+    status = state.get("Status")
+    if type(running) is not bool:
         raise _VerificationError("container running state is malformed")
+    if paused is not None and type(paused) is not bool:
+        raise _VerificationError("container paused state is malformed")
+    if restarting is not None and type(restarting) is not bool:
+        raise _VerificationError("container restarting state is malformed")
+    if status is not None and type(status) is not str:
+        raise _VerificationError("container status is malformed")
+    if paused is True or restarting is True:
+        raise _VerificationError("container process state is not admitted")
+    if not running and status == "running":
+        raise _VerificationError("container running state is contradictory")
     health_state = state.get("Health")
     health_status = health_state.get("Status") if isinstance(health_state, Mapping) else None
     if health_status is not None and type(health_status) is not str:
@@ -1755,10 +1772,10 @@ class PodmanComposeFixtureProvider:
         try:
             receipt = _read_receipt(context, authority)
         except _EvidenceError:
-            receipt = None
-            receipt_valid = False
-        else:
-            receipt_valid = receipt is not None
+            # Invalid receipt evidence is not the same as a receipt that was
+            # never written. Absence of every resource must not launder a
+            # failed ownership check into ABSENT or authorize CLEANED.
+            return FixtureStatus.UNKNOWN
         try:
             presence = {
                 kind: self._exists(
@@ -1779,9 +1796,8 @@ class PodmanComposeFixtureProvider:
             return FixtureStatus.UNKNOWN
         if not any(code == 0 for code in presence.values()):
             return FixtureStatus.ABSENT
-        if not receipt_valid:
+        if receipt is None:
             return FixtureStatus.UNKNOWN
-        assert receipt is not None
         credentials = self._credentials_for_inspection(context)
         present = {kind: code == 0 for kind, code in presence.items()}
         if present["container"] and not (present["network"] and present["volume"]):
@@ -1865,9 +1881,13 @@ class PodmanComposeFixtureProvider:
                 )
                 if running:
                     self._stop_container(container.id, context, deadline)
-                    self._prove_complete_topology(
+                    _identifier, running = self._prove_complete_topology(
                         authority, receipt, credentials, deadline
                     )
+                    if running:
+                        raise _VerificationError(
+                            "container is still running after the checked stop"
+                        )
                 self._call_expect(
                     ["container", "rm", container.id],
                     deadline, "FIXTURE_CLEANUP_FAILED",

@@ -578,6 +578,10 @@ class FakePodman:
                 "Privileged": False,
                 "PublishAllPorts": False,
                 "NetworkMode": "bridge",
+                "CapAdd": [],
+                "Devices": [],
+                "DeviceRequests": [],
+                "DeviceCgroupRules": [],
             },
             "Mounts": [{
                 "Type": "volume", "Name": volume_name, "Destination": target,
