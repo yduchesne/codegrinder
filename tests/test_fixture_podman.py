@@ -2712,6 +2712,64 @@ def test_f1_no_container_partial_state_cleans_present_proven_dependencies(tmp_pa
             _abort_if_ready(prepared)
 
 
+def test_f1_saved_container_cleanup_without_credentials_requires_exact_topology(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake, state_dir=state)
+        context = prepared.manager._context(prepared.record, 60)
+        container, network, volume = _owned_names(prepared.record)
+        saved_id = fake.containers[container].record["Id"]
+        (prepared.scratch / "fixture-env").unlink()
+        start = len(fake.calls)
+
+        prepared.provider.destroy(prepared.spec, context)
+
+        later = fake.calls[start:]
+        assert ("container", "rm", saved_id) in later
+        assert not any(command[:2] == ("container", "rm") and command[-1] != saved_id
+                       for command in later)
+        assert container not in fake.containers
+        assert network not in fake.networks
+        assert volume not in fake.volumes
+        assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.ABSENT
+        _abort_if_ready(prepared)
+
+
+def test_f1_pending_live_container_without_credentials_refuses_before_stop(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake, state_dir=state)
+        context = prepared.manager._context(prepared.record, 60)
+        container, network, volume = _owned_names(prepared.record)
+        receipt_path = prepared.scratch / "fixture-receipt.json"
+        receipt = json.loads(receipt_path.read_text())
+        saved_container = next(resource for resource in receipt["resources"]
+                               if resource["kind"] == "container")
+        receipt["resources"] = [resource for resource in receipt["resources"]
+                                if resource["kind"] != "container"]
+        receipt["pending"] = {
+            "kind": "container", "name": container,
+            "token": saved_container["token"],
+        }
+        receipt_path.write_text(json.dumps(receipt))
+        (prepared.scratch / "fixture-env").unlink()
+        start = len(fake.calls)
+
+        assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        with pytest.raises(FixtureLifecycleError) as exc:
+            prepared.provider.destroy(prepared.spec, context)
+        assert exc.value.code == "FIXTURE_CLEANUP_UNCERTAIN"
+        _assert_no_destructive_effect(fake, start)
+        assert container in fake.containers
+        assert network in fake.networks
+        assert volume in fake.volumes
+        assert receipt_path.is_file()
+
+
 def test_f1_container_absent_unsupported_volume_retains_dependencies(tmp_path):
     repo = make_repo(tmp_path)
     fake = FakePodman()

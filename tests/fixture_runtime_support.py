@@ -806,10 +806,24 @@ class HarnessRustFS:
         return exists("container", self.container) == 0
 
     def cleanup(self) -> None:
+        captured = {(proof.kind, proof.name) for proof in self.proofs}
+        for kind, name in (
+            ("container", self.container),
+            ("network", self.network),
+            ("volume", self.volume),
+        ):
+            if (kind, name) not in captured and _presence(kind, name) != 1:
+                raise TeardownError(f"{kind}: unproved allocated resource is present")
+        cleanup_proved(self.proofs)
         try:
-            cleanup_proved(self.proofs)
-        finally:
-            shutil.rmtree(self.tempdir, ignore_errors=True)
+            shutil.rmtree(self.tempdir)
+        except FileNotFoundError:
+            if os.path.lexists(self.tempdir):
+                raise TeardownError("private directory removal is ambiguous") from None
+        except OSError:
+            raise TeardownError("private directory removal failed") from None
+        if os.path.lexists(self.tempdir):
+            raise TeardownError("private directory remains after removal")
 
 
 class PodmanRunnerLike(Protocol):

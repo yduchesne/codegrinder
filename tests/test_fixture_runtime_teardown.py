@@ -7,6 +7,8 @@ fresh, exact identity rather than an allocated name.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 
 import pytest
@@ -492,6 +494,135 @@ def test_harness_partial_creation_cleans_only_proved_resources(
             assert command[-1] == volume.name
         else:  # pragma: no cover - guarded by the command filter
             raise AssertionError(command)
+
+
+def test_harness_failed_stop_retains_credentials_until_exact_retry(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    harness = support.HarnessRustFS()
+    proof = _direct_proof(runtime, "container", harness.container, "1" * 64,
+                          marker=harness.marker)
+    harness.proofs.append(proof)
+    runtime.fail.add(("stop",))
+
+    with pytest.raises(support.TeardownError, match="stop: command failed"):
+        harness.cleanup()
+    assert ("stop", "--time", "10", proof.identity) in runtime.commands
+    assert _destructive(runtime) == [("stop", "--time", "10", proof.identity)]
+    assert harness.container in runtime.objects["container"]
+    assert harness.proofs == [proof]
+    assert harness.tempdir.is_dir() and harness.env_file.is_file()
+
+    runtime.fail.clear()
+    harness.cleanup()
+    assert harness.container not in runtime.objects["container"]
+    assert not os.path.lexists(harness.tempdir)
+    destructive = _destructive(runtime)
+    assert destructive[-2:] == [
+        ("stop", "--time", "10", proof.identity),
+        ("container", "rm", proof.identity),
+    ]
+    harness.cleanup()
+    assert _destructive(runtime) == destructive
+
+
+@pytest.mark.parametrize("kind", ["network", "volume", "container"])
+def test_harness_uncaptured_created_resource_refuses_before_deletion(monkeypatch, kind):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    harness = support.HarnessRustFS()
+    original_capture = support.capture_direct_proof
+    hits = []
+
+    def fail_selected(observed_kind, name, marker):
+        if observed_kind == kind:
+            assert name == getattr(harness, kind)
+            assert name in runtime.objects[kind]
+            hits.append((observed_kind, name))
+            raise support.TeardownError("injected proof capture failure")
+        return original_capture(observed_kind, name, marker)
+
+    monkeypatch.setattr(support, "capture_direct_proof", fail_selected)
+    with pytest.raises(support.TeardownError, match="injected proof capture failure"):
+        harness.start()
+    assert hits == [(kind, getattr(harness, kind))]
+    assert kind not in {proof.kind for proof in harness.proofs}
+    assert getattr(harness, kind) in runtime.objects[kind]
+
+    with pytest.raises(support.TeardownError, match="unproved allocated resource is present"):
+        harness.cleanup()
+    assert _destructive(runtime) == []
+    assert harness.tempdir.is_dir() and harness.env_file.is_file()
+    assert getattr(harness, kind) in runtime.objects[kind]
+
+    del runtime.objects[kind][getattr(harness, kind)]
+    harness.cleanup()
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+    assert not os.path.lexists(harness.tempdir)
+
+
+def test_harness_unproved_foreign_exact_name_is_never_deleted(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    harness = support.HarnessRustFS()
+    runtime.objects["network"][harness.network] = _observed(
+        "network", harness.network, "f" * 64, marker="foreign"
+    )
+
+    with pytest.raises(support.TeardownError, match="unproved allocated resource is present"):
+        harness.cleanup()
+    assert _destructive(runtime) == []
+    assert runtime.objects["network"][harness.network]["id"] == "f" * 64
+    assert harness.tempdir.is_dir() and harness.env_file.is_file()
+    del runtime.objects["network"][harness.network]
+    harness.cleanup()
+
+
+@pytest.mark.parametrize("status", [2, 125, -1])
+def test_harness_unknown_unproved_name_presence_retains_credentials(monkeypatch, status):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    harness = support.HarnessRustFS()
+    runtime.exists_overrides[("container", harness.container)] = status
+
+    with pytest.raises(support.TeardownError, match="presence query"):
+        harness.cleanup()
+    assert _destructive(runtime) == []
+    assert harness.tempdir.is_dir() and harness.env_file.is_file()
+    del runtime.exists_overrides[("container", harness.container)]
+    harness.cleanup()
+    assert not os.path.lexists(harness.tempdir)
+
+
+@pytest.mark.parametrize("failure", ["raise", "noop"])
+def test_harness_local_removal_failure_is_visible_and_retryable(monkeypatch, failure):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    harness = support.HarnessRustFS()
+    proof = _direct_proof(runtime, "volume", harness.volume, harness.volume,
+                          marker=harness.marker)
+    harness.proofs.append(proof)
+    real_rmtree = shutil.rmtree
+    calls = []
+
+    def faulty_rmtree(path, *, ignore_errors=False):
+        calls.append((path, ignore_errors))
+        if failure == "raise" and not ignore_errors:
+            raise OSError("injected local removal fault")
+
+    monkeypatch.setattr(support.shutil, "rmtree", faulty_rmtree)
+    with pytest.raises(support.TeardownError, match="private directory"):
+        harness.cleanup()
+    assert calls == [(harness.tempdir, False)]
+    assert runtime.objects["volume"] == {}
+    assert harness.tempdir.is_dir()
+    destructive = _destructive(runtime)
+    assert destructive == [("volume", "rm", proof.name)]
+
+    monkeypatch.setattr(support.shutil, "rmtree", real_rmtree)
+    harness.cleanup()
+    assert not os.path.lexists(harness.tempdir)
+    assert _destructive(runtime) == destructive
 
 
 class _TraceRunner:

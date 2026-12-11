@@ -529,9 +529,14 @@ names, pending creation intent, correlation token and any proven IDs. Inspect
 those exact resources and preserve the `CLEANUP_PENDING` or `UNCERTAIN`
 evidence; reconciliation belongs to the operator. A missing or malformed
 pending intent, token, label, image, mount, topology, attachment or consumer,
-a missing credential file, an unavailable runtime and an active or unknown
-workload are all removal refusals, not permission to delete by name. Broad
-deletion can remove unrelated services and is not authorized.
+a missing credential file for pending live-container adoption, an unavailable
+runtime and an active or unknown workload refuse the affected operation.
+Missing private credentials also prevent authenticated readiness. Cleanup of
+receipt-saved resources may proceed without that file only when the original
+pinned source, topology and allocation, exact saved IDs, ownership labels,
+attachments and consumers, runtime and workload state provide the remaining
+required proof. Missing or ambiguous proof still refuses deletion. Broad or
+name-only deletion can remove unrelated services and is not authorized.
 
 The crash-window and foreign-resource cases are included in the same gate; to
 rerun them directly after the script's runtime preflight:
