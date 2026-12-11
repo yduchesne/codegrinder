@@ -21,6 +21,46 @@ from ..authentication import AuthTarget, auth_code, pi_event_auth_code, runtime_
 from ..prompt_artifacts import verified_prompt
 
 
+def classify_provider_error(value: object) -> str | None:
+    """Only explicit provider error metadata, never assistant prose/tool output.
+
+    Pi exposes the upstream HTTP status and JSON error envelope in its root
+    terminal error. A generic timeout, quota or unknown error is not evidence
+    of a temporary provider outage.
+    """
+    if not isinstance(value, str) or len(value) > 32768:
+        return None
+    match = re.match(r"^([45][0-9]{2}):\\s*(.*)$", value.strip(), re.DOTALL)
+    if match is None:
+        return None
+    status = int(match.group(1))
+    try:
+        payload = json.loads(match.group(2))
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error", payload)
+    if not isinstance(error, dict):
+        return None
+    identifiers = {error[k].lower() for k in ("type", "code") if isinstance(error.get(k), str)}
+    message = error.get("message")
+    if (any(any(term in item for term in ("quota", "balance", "billing", "credit", "payment", "auth"))
+            for item in identifiers)
+            or isinstance(message, str) and any(term in message.lower() for term in
+                ("insufficient quota", "insufficient balance", "insufficient credit", "billing", "payment required",
+                 "exhausted quota", "quota exceeded"))):
+        return None
+    if status == 429 and identifiers & {"rate_limit_error", "rate_limit_exceeded", "rate_limited",
+                                       "too_many_requests", "rate_limit"}:
+        return "PROVIDER_RATE_LIMITED"
+    if status in (500, 502, 503, 504):
+        return "PROVIDER_UNAVAILABLE"
+    if status == 408 and identifiers & {"timeout", "request_timeout", "timeout_error"}:
+        return "PROVIDER_TIMEOUT"
+    return None
+
+
 class PiAdapterError(AgentExecutionError):
     pass
 
@@ -28,8 +68,9 @@ class PiAdapterError(AgentExecutionError):
 class PiCompletionError(PiAdapterError):
     """An allowlisted terminal-event failure, never raw provider text."""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, provider_failure: str | None = None):
         self.code = code
+        self.provider_failure = provider_failure
         prefix = "PI_MESSAGE_AFTER_SETTLED" if code == "AFTER_SETTLED" else "PI_INCOMPLETE"
         super().__init__(f"{prefix}: {code}")
 
@@ -51,6 +92,7 @@ class PiCompletion:
     retry_pending: bool = False
     retry_failed: bool = False
     agent_running: bool = False
+    retry_failure_code: str | None = None
 
     def observe(self, event: dict) -> None:
         # Subagent events are not evidence for the root invocation.
@@ -70,6 +112,7 @@ class PiCompletion:
             self.agent_running = True
             self.ended_without_retry = False
             self.retry_failed = False
+            self.retry_failure_code = None
             self.assistant = None
         elif assistant_end:
             self.assistant = message
@@ -93,6 +136,7 @@ class PiCompletion:
             # aborts and keep finalError confined to the private transcript.
             self.retry_pending = False
             self.retry_failed = not event["success"]
+            self.retry_failure_code = classify_provider_error(event.get("finalError")) if self.retry_failed else None
         elif kind == "compaction_end" and "willRetry" in event:
             if type(event["willRetry"]) is not bool:
                 raise PiCompletionError("INVALID_RETRY_FLAG")
@@ -116,10 +160,18 @@ class PiCompletion:
             raise PiCompletionError("MISSING_TERMINAL_EVIDENCE")
         if self.assistant is None:
             raise PiCompletionError("MISSING_ASSISTANT")
+        provider_failure = None
+        if self.assistant.get("stopReason") == "error":
+            assistant_code = classify_provider_error(self.assistant.get("errorMessage"))
+            if self.retry_failed:
+                if assistant_code is not None and assistant_code == self.retry_failure_code:
+                    provider_failure = assistant_code
+            else:
+                provider_failure = assistant_code
         if self.retry_failed:
-            raise PiCompletionError("RETRY_FAILED")
+            raise PiCompletionError("RETRY_FAILED", provider_failure=provider_failure)
         if self.assistant.get("stopReason") != "stop":
-            raise PiCompletionError("ASSISTANT_NOT_SUCCESSFUL")
+            raise PiCompletionError("ASSISTANT_NOT_SUCCESSFUL", provider_failure=provider_failure)
         return self.assistant
 
 
@@ -144,6 +196,8 @@ def validate_pi_events(text: str) -> dict:
 
 @dataclass(frozen=True)
 class PiAdapter:
+    supports_provider_backoff = True
+
     provider: str = "deepseek"
     model: str = "deepseek-flash"
     reasoning_effort: str = "high"
@@ -175,6 +229,7 @@ class PiAdapter:
     def preflight(self, task: PreflightTask) -> PreflightResult:
         """Check auth and run a no-tools, no-session probe on the selected model."""
         timeout = max(1, min(task.timeout_seconds, 90))
+        deadline = time.monotonic() + timeout
         probe_started = False
         try:
             auth = subprocess.run(
@@ -190,6 +245,9 @@ class PiAdapter:
             if auth.returncode:
                 return PreflightResult.failed(auth_code(auth.stderr) or "AUTH_NOT_READY")
             probe_started = True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return PreflightResult.failed("MODEL_PROBE_TIMEOUT")
             probe = subprocess.run(
                 [
                     self.executable, "--mode", "json", "--no-session", "--no-tools",
@@ -199,7 +257,7 @@ class PiAdapter:
                 ],
                 cwd=task.repo, capture_output=True, text=True, encoding="utf-8",
                 input="Reply with exactly CODEGRINDER_PREFLIGHT_OK. Do not use tools.",
-                timeout=timeout, check=False,
+                timeout=remaining, check=False,
             )
         except FileNotFoundError:
             return PreflightResult.failed("HARNESS_NOT_INSTALLED")
@@ -232,7 +290,7 @@ class PiAdapter:
                     and assistant["thinkingLevel"] != self.reasoning_effort):
                 return PreflightResult.failed("MODEL_THINKING_MISMATCH")
         except PiCompletionError as exc:
-            return PreflightResult.failed("PI_PROBE_" + exc.code)
+            return PreflightResult.failed(exc.provider_failure or "PI_PROBE_" + exc.code)
         except (PiAdapterError, ValueError, TypeError, AttributeError):
             return PreflightResult.failed("MODEL_PROBE_INVALID_OUTPUT")
         return PreflightResult.passed()
