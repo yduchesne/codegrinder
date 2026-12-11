@@ -738,3 +738,45 @@ Normal run continues the whole roadmap after that PR merges.
 An old checkpoint without the pinned review/CI pair is not authorized for
 automatic merge recovery. A changed HEAD, conflicting publication, invalid
 audit or unresolved worker is a safety stop, not permission to edit state.
+
+
+### Recover from a coding provider outage
+
+When a supported coding adapter positively identifies a transient provider
+failure, Codegrinder saves the failed attempt and waits for availability.
+For Pi, its own completed internal retries are evaluated first. The
+orchestrator then logs PROVIDER_BACKOFF_START, PROVIDER_BACKOFF_WAIT and
+PROVIDER_RECOVERED; it does not repeatedly run the full coding agent to
+test service availability. A coding-stage availability probe before launch
+can also enter this recovery path. A failed probe is not a failed coding
+invocation and spends no coding-attempt slot.
+
+After the provider is available, normal locked recovery checks establish
+the prior process exit, journal, worktree and publication identity. If the
+worktree matches its original baseline, retry the same coding step with
+the approved plan. Otherwise, preserve in-scope partial changes and
+replan. A fresh coding report and all normal gates remain required.
+
+If you interrupt a wait with Ctrl-C, keep the checkout and workflow state
+intact. Restart with the same configuration and roadmap:
+
+```bash
+grind explain -c state -d
+grind run
+```
+
+An interrupted active window retains its saved deadline and next scheduled
+probe. Time elapsed while Codegrinder was stopped counts against that
+window. When the saved window is exhausted, Codegrinder stops with
+PROVIDER_BACKOFF_EXHAUSTED and retains the exact original failed checkpoint.
+Run again after exhaustion to begin a fresh bounded window; no state
+reset, force, branch replacement, or repeated guide override is necessary.
+If the outage recurs after a successful probe but before a valid coding
+report, the same provider's window is not reset. Existing attempt
+limits still apply. If exhausted, increase the applicable max_attempts
+before retrying.
+
+A non-transient or unclassified failure is not a reason to keep probing.
+Follow the error's normal recovery instructions; preserve evidence if
+admission is refused. This policy does not fix a broken provider, grant
+credits, retry authentication failures, or select another provider.
