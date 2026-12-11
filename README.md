@@ -730,6 +730,9 @@ validated operational TOML only to future attempts. See the
 
 `grind diagnose --pr PR_ID [--attempt ATTEMPT_ID]` inspects retained local
 failure evidence even after later planning/blocker attempts. It returns
-JSON without running agents, changing state or authorizing recovery. A
-provider notice is not proof of the precise trigger or affected scope.
+JSON without changing state or authorizing recovery. Only a recognized
+security notice triggers one bounded advisory assessment from the historical
+supported adapter (currently Codex); use `--local-only` to avoid the remote
+call. A provider notice or model assessment is not proof of the precise
+trigger or affected scope.
 See [diagnostic recovery](docs/TROUBLESHOOTING.md#diagnose-a-failed-coding-invocation).

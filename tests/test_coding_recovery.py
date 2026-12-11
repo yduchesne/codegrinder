@@ -560,9 +560,23 @@ def test_diagnose_historical_coding_failure_after_replan(scenario, monkeypatch, 
     conf = scenario.context.repo / "diagnostic.toml"
     conf.write_text("")
     capsys.readouterr()
-    assert cli.main(["diagnose", "--pr", PID, "--attempt", aid, "--conf", str(conf),
+    assert cli.main(["diagnose", "--pr", PID, "--attempt", aid, "--local-only", "--conf", str(conf),
                      "--roadmap", str(scenario.context.roadmap)]) == 0
     assert json.loads(capsys.readouterr().out) == report
+    assessor = Mock(return_value={"status": "AVAILABLE", "authority": "MODEL_ADVISORY_ONLY"})
+    monkeypatch.setattr("codegrinder.coding_diagnostics.assess_security_notice", assessor)
+    assert cli.main(["diagnose", "--pr", PID, "--attempt", aid, "--conf", str(conf),
+                     "--roadmap", str(scenario.context.roadmap)]) == 0
+    assessed = json.loads(capsys.readouterr().out)
+    assert assessed["provider_assessment"]["status"] == "AVAILABLE"
+    assert assessed["admission"] == "NO_AUTHORIZATION"
+    assert assessed["trigger"] == "UNKNOWN"
+    assessor.assert_called_once()
+    identity, notice, evidence = assessor.call_args.args
+    assert identity == original.coder.identity()
+    assert notice == CYBER_NOTICE
+    assert evidence["failed_stage"] == "CODE_FIXUP"
+    assert evidence["inputs"]["provenance"] == "VERIFIED_LOCAL_PINS"
     assert again.state_file.read_bytes() == before_bytes
     assert scenario.audit.read_bytes() == saved_audit
     assert original.entry(PID)["execution"]["id"] == aid

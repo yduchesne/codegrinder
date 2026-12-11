@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -113,13 +114,16 @@ def parser() -> argparse.ArgumentParser:
     detail.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
                         help="Roadmap path for diagnostics (overrides TOML)")
     diagnosis = commands.add_parser(
-        "diagnose", help="Inspect a historical failed coding attempt without running agents",
-        description="Read saved coding failure evidence and emit a JSON report. Does not execute the "
-                    "rejected request, modify state, or authorize resumption.",
+        "diagnose", help="Inspect a historical coding failure and assess disclosed safety notices",
+        description="Read saved coding failure evidence and emit JSON. For a recognized safety notice, "
+                    "request one advisory explanation from the historical supported adapter. Does not execute "
+                    "the rejected request, modify state, or authorize resumption.",
     )
     diagnosis.add_argument("--pr", required=True, metavar="PR_ID", help="Exact saved roadmap PR identifier")
     diagnosis.add_argument("--attempt", metavar="ATTEMPT_ID",
                            help="Exact failed coding attempt (default: latest failed coding attempt for this PR)")
+    diagnosis.add_argument("--local-only", action="store_true",
+                           help="Do not contact a provider; inspect local evidence only")
     diagnosis.add_argument("--conf", dest="diagnose_conf", type=Path, metavar="PATH",
                            help="Original workflow's TOML configuration")
     diagnosis.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
@@ -189,12 +193,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(format_report(result))
             return 0 if results and all(result.code == "READY" for result in results) else 2
         if args.command == "diagnose":
-            roadmap = args.roadmap.expanduser().resolve() if args.roadmap is not None else configuration.roadmap_path
-            if roadmap is None:
+            diagnostic_roadmap = args.roadmap.expanduser().resolve() if args.roadmap is not None else configuration.roadmap_path
+            if diagnostic_roadmap is None:
                 raise ConfigurationError("ROADMAP_UNSPECIFIED: supply --roadmap/-r or [plan.roadmap] path in TOML")
-            location = state_directory(_repo_root(), roadmap)
-            report = diagnose(location, args.pr, attempt=args.attempt)
-            import json
+            diagnostic_location = state_directory(_repo_root(), diagnostic_roadmap)
+            report = diagnose(diagnostic_location, args.pr, attempt=args.attempt,
+                              provider_assessment=not args.local_only)
             print(json.dumps(report, indent=2, ensure_ascii=True))
             return 0
         guide = args.guide.expanduser().resolve() if args.guide is not None else configuration.guide_path

@@ -875,10 +875,26 @@ retained. A generic notice does not disclose which operation triggered
 a provider's internal decision: trigger and affected scope remain UNKNOWN.
 Missing, malformed or unsafe evidence is reported without assuming a cause.
 
-This is deterministic local inspection, not an agent invocation. It spends
-no attempt budget, does not run GitHub checks, modify the worktree or state,
-retry the request, probe restrictions, choose a fallback provider, or grant
-permission to continue. The command exits successfully when it produces a
+The local inspection is deterministic. For a recognized security notice
+only, the CLI additionally requests one bounded advisory explanation from
+the historical supported adapter (currently Codex), using its recorded
+model and reasoning effort and the operator's current provider account
+configuration. The separate ephemeral, read-only diagnostic session receives
+the recognized provider notice, failed stage, verified plan/prompt provenance
+and aggregate trace metadata. The original frozen plan, prompt and full
+traces remain available at their verified/local artifact paths for authorized
+provider review; they are not automatically resubmitted to the model.
+The assessment explains what the notice and available evidence establish,
+what remains unknown, and official resolution options. Its response is a
+model assessment, not privileged access to the provider's classifier,
+account status or authorization decisions. If unavailable or refused,
+the local report remains available and no alternate provider is tried.
+Use `--local-only` to avoid this remote call. Ordinary failures remain
+local-only automatically.
+
+Diagnosis spends no workflow attempt budget, does not run GitHub checks,
+modify the worktree or state, retry the request, probe restrictions,
+choose a fallback provider, or grant permission to continue. The command exits successfully when it produces a
 report, not when the failed implementation is qualified. Resolve provider
 restrictions through the provider's approved process. Existing recovery
 admission and mandatory qualification remain unchanged.

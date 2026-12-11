@@ -612,6 +612,9 @@ TOML settings apply to future attempts only. See
 Run `grind diagnose --pr PR_ID` with the original configuration and roadmap.
 It emits a local JSON report for the latest failed coding attempt (or use
 `--attempt ATTEMPT_ID`), including historical adapter identity, retained
-artifact locations and any recognized explicit provider notice. It runs no
-agent and does not authorize recovery. See
+artifact locations and any recognized explicit provider notice. For a
+recognized notice only, it requests a bounded advisory explanation through
+the historical supported adapter (Codex), with non-operational evidence
+metadata. Use `--local-only` to skip that call. It does not retry coding or
+authorize recovery. See
 [diagnose a failed coding invocation](TROUBLESHOOTING.md#diagnose-a-failed-coding-invocation).

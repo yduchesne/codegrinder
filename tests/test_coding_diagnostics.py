@@ -64,3 +64,98 @@ def test_diagnose_does_not_create_state(tmp_path):
     with pytest.raises(ValueError, match="DIAGNOSTIC_STATE_UNAVAILABLE"):
         diagnose(state, "PR-001")
     assert not state.exists()
+
+
+def test_provider_assessment_uses_only_disclosed_notice_and_safe_context(monkeypatch):
+    import subprocess
+    from pathlib import Path
+    from codegrinder.provider_diagnostics import CYBER_NOTICE_FULL, assess_security_notice
+
+    identity = {"adapter": "codex", "model": "historical-model", "reasoning_effort": "high"}
+    evidence = {
+        "failed_stage": "CODE_FIXUP", "root_terminal_event": "error",
+        "inputs": {"provenance": "VERIFIED_LOCAL_PINS", "plan": "PRIVATE-PLAN"},
+        "observed_activity": {"file_changes_completed": 2, "commands_completed": 3},
+        "prompt": "PRIVATE-PROMPT", "stdout": "PRIVATE-TRANSCRIPT",
+    }
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        assert args[:2] == ["codex", "exec"]
+        assert "--ephemeral" in args and "--skip-git-repo-check" in args
+        assert args[args.index("--sandbox") + 1] == "read-only"
+        assert args[args.index("--model") + 1] == "historical-model"
+        prompt = kwargs["input"]
+        assert CYBER_NOTICE_FULL in prompt
+        assert "CODE_FIXUP" in prompt and "VERIFIED_LOCAL_PINS" in prompt
+        assert '"commands_completed": 3' in prompt
+        assert "PRIVATE-" not in prompt
+        assert "Do not speculate" in prompt
+        assert kwargs["timeout"] == 120
+        assert kwargs["check"] is False
+        assert kwargs["cwd"].name.startswith("grind-provider-diagnostic-")
+        Path(args[args.index("-o") + 1]).write_text(json.dumps({
+            "interpretation": "A generic safety notice.",
+            "limitations": "No specific operation can be identified.",
+            "recommended_resolution": "Use official feedback or authorized access channels.",
+        }))
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr("codegrinder.provider_diagnostics.subprocess.run", fake_run)
+    report = assess_security_notice(identity, CYBER_NOTICE_FULL, evidence)
+    assert len(calls) == 1
+    assert report["status"] == "AVAILABLE"
+    assert report["authority"] == "MODEL_ADVISORY_ONLY"
+    assert report["trigger"] == report["scope"] == "UNKNOWN"
+    assert report["authorization"] == "NONE"
+    assert not calls[0][1]["cwd"].exists()
+
+
+def test_complete_known_provider_notice_is_retained():
+    from codegrinder.provider_diagnostics import CYBER_NOTICE_FULL
+
+    report = _terminal_notice("codex", stream({"type": "error", "message": CYBER_NOTICE_FULL + " PRIVATE"}))
+    assert report["provider_notice"] == CYBER_NOTICE_FULL
+    assert report["classification"] == "POSSIBLE_CYBERSECURITY_RISK"
+
+
+def test_provider_assessment_never_falls_back_or_calls_unsupported_adapter(monkeypatch):
+    from unittest.mock import Mock
+    from codegrinder.provider_diagnostics import assess_security_notice
+
+    invoke = Mock(side_effect=AssertionError("no provider invocation"))
+    monkeypatch.setattr("codegrinder.provider_diagnostics.subprocess.run", invoke)
+    assert assess_security_notice({"adapter": "pi"}, CYBER_NOTICE, {})["status"] == "ADAPTER_ASSESSMENT_UNSUPPORTED"
+    assert assess_security_notice({"adapter": "codex"}, "unknown", {})["status"] == "UNRECOGNIZED_NOTICE"
+    assert assess_security_notice({"adapter": "codex"}, CYBER_NOTICE, {})["status"] == "HISTORICAL_IDENTITY_INVALID"
+    invoke.assert_not_called()
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("exit", "PROVIDER_ASSESSMENT_FAILED"),
+    ("timeout", "PROVIDER_ASSESSMENT_TIMEOUT"),
+    ("missing", "PROVIDER_ASSESSMENT_UNAVAILABLE"),
+    ("invalid", "PROVIDER_ASSESSMENT_INVALID"),
+])
+def test_provider_assessment_fails_closed(monkeypatch, mode, expected):
+    import subprocess
+    from pathlib import Path
+    from codegrinder.provider_diagnostics import assess_security_notice
+
+    identity = {"adapter": "codex", "model": "historical-model", "reasoning_effort": "high"}
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        if mode == "timeout":
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        if mode == "invalid":
+            Path(args[args.index("-o") + 1]).write_text('{"authorization":"granted"}')
+        return subprocess.CompletedProcess(args, 1 if mode == "exit" else 0)
+
+    monkeypatch.setattr("codegrinder.provider_diagnostics.subprocess.run", fake_run)
+    report = assess_security_notice(identity, CYBER_NOTICE, {})
+    assert report["status"] == expected
+    assert report["authorization"] == "NONE"
+    assert len(calls) == 1

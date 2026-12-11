@@ -1,8 +1,8 @@
 """Local, advisory diagnostics for a historical failed coding invocation.
 
-No model, runner, authentication refresh, worktree command or recovery
-admission is used. The provider's internal classification/trigger cannot be
-inferred from a terminal error or nearby tool activity.
+Local inspection uses no model, runner, authentication refresh, worktree
+command or recovery admission. An optional original-adapter advisory
+assessment receives only the disclosed notice and non-operational metadata.
 """
 from __future__ import annotations
 
@@ -18,6 +18,9 @@ from .diagnostic_state import (
 )
 from .pr_identifiers import validate_pr_identifier
 from .prompt_artifacts import MAX_INPUT_BYTES, fingerprint, valid_fingerprint
+from .provider_diagnostics import (
+    CYBER_NOTICE as CYBER_NOTICE, CYBER_NOTICE_FULL, POLICY_NOTICES, assess_security_notice,
+)
 
 MAX_TRANSCRIPT_BYTES = 128 * 1024 * 1024
 MAX_EVENT_BYTES = 4 * 1024 * 1024
@@ -27,11 +30,7 @@ CODING_STAGES = {"CODE", "CODE_FIXUP"}
 # Recognize the explicitly disclosed provider message, not arbitrary tool
 # output, assistant prose, or inferred policy criteria. Never echo a raw
 # provider message containing potentially sensitive payloads.
-CYBER_NOTICE = "This content was flagged for possible cybersecurity risk."
-_POLICY_NOTICES = (
-    (CYBER_NOTICE, "POSSIBLE_CYBERSECURITY_RISK"),
-    ("Your request was rejected as a result of our safety system.", "SAFETY_REJECTION"),
-)
+
 
 
 def _attempt_id(pid: str, value: object) -> bool:
@@ -191,10 +190,10 @@ def _terminal_notice(adapter: str, raw: bytes) -> dict:
     notice = None
     classification = "RESTRICTION_UNDETERMINED"
     if malformed == 0 and terminal_kind is not None and isinstance(terminal_message, str):
-        for message, code in _POLICY_NOTICES:
+        for message, code in POLICY_NOTICES:
             if terminal_message.startswith(message):
                 classification = code
-                notice = message
+                notice = CYBER_NOTICE_FULL if terminal_message.startswith(CYBER_NOTICE_FULL) else message
                 break
     return {
         "classification": classification, "provider_notice": notice,
@@ -205,7 +204,8 @@ def _terminal_notice(adapter: str, raw: bytes) -> dict:
     }
 
 
-def diagnose(directory: Path, pid: str, *, attempt: str | None = None) -> dict[str, Any]:
+def diagnose(directory: Path, pid: str, *, attempt: str | None = None,
+             provider_assessment: bool = False) -> dict[str, Any]:
     """Inspect the original failed coding evidence, even after REPLAN/BLOCKER."""
     validate_pr_identifier(pid)
     directory = directory.absolute()
@@ -228,6 +228,7 @@ def diagnose(directory: Path, pid: str, *, attempt: str | None = None) -> dict[s
         "journal": str(directory / "attempts" / pid / (record["id"] + ".json")),
         "classification": "RESTRICTION_UNDETERMINED", "trigger": "UNKNOWN", "scope": "UNKNOWN",
         "provider_notice": None, "evidence_status": "UNAVAILABLE",
+        "provider_assessment": {"status": "NOT_APPLICABLE"},
         "qualification": "NOT_ESTABLISHED_BY_DIAGNOSTICS",
         "admission": "NO_AUTHORIZATION",
         "limitations": [
@@ -254,4 +255,10 @@ def diagnose(directory: Path, pid: str, *, attempt: str | None = None) -> dict[s
         report["evidence_status"] = "LOCAL_TRANSCRIPT_OBSERVED"
     except (OSError, ValueError, TypeError, RecursionError):
         report["evidence_status"] = "MISSING_INVALID_OR_UNSAFE_EVIDENCE"
+    notice = report.get("provider_notice")
+    if report["evidence_status"] == "LOCAL_TRANSCRIPT_OBSERVED" and isinstance(notice, str):
+        if provider_assessment:
+            report["provider_assessment"] = assess_security_notice(identity, notice, report)
+        else:
+            report["provider_assessment"] = {"status": "SKIPPED_LOCAL_ONLY"}
     return report
