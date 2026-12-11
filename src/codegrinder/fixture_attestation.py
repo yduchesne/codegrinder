@@ -117,6 +117,10 @@ def _text(value: object, label: str, pattern: re.Pattern[str] | None = None) -> 
         raise _fail(label + " is invalid")
     if pattern is not None and not pattern.fullmatch(value):
         raise _fail(label + " is invalid")
+    try:
+        value.encode("utf-8", "strict")
+    except UnicodeEncodeError:
+        raise _fail(label + " is invalid") from None
     return value
 
 

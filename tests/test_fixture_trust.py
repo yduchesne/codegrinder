@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from codegrinder import engine, fixture_lifecycle, fixture_source
+from codegrinder import engine, fixture_attestation, fixture_lifecycle, fixture_source
 from codegrinder.fixture_lifecycle import (
     SCHEMA_V1,
     SCHEMA_V2,
@@ -859,6 +859,150 @@ def test_f2_malformed_persisted_source_pin_path_is_record_invalid(env, tmp_path)
         assert store.operation_path(operation["operation_id"]).read_bytes() == operation_before
         assert store.instance_path(record["instance_id"]).read_bytes() == instance_before
 
+
+@pytest.mark.parametrize(
+    ("location", "field"),
+    [
+        (location, field)
+        for location in ("operation", "instance", "source_pin")
+        for field in ("root", "common_directory")
+    ],
+)
+def test_f1_persisted_selection_path_codec_error_is_record_invalid(
+    env, tmp_path, location, field
+):
+    repo, _commits = make_repo(tmp_path)
+    surrogate = "/tmp/" + "\ud800" + field
+    with engine.single_runner(env.state):
+        prepare_v2(manager_for(env), env, repo)
+        assert len(env.compose.calls("provision")) == 1
+        store = FixtureStore(env.state)
+        operation = read_operation(env, "D04-F-001-CODE")
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        assert fixture_source.validate_selection_record(
+            record["trusted_selection"]
+        ) == record["trusted_selection"]
+        assert fixture_source.validate_source_pin(record["source_pin"]) == record["source_pin"]
+        damaged_operation = json.loads(json.dumps(operation))
+        damaged_record = json.loads(json.dumps(record))
+        if location == "operation":
+            damaged_operation["trusted_selection"][field] = surrogate
+            store.write_operation(damaged_operation)
+            with pytest.raises(FixtureSourceError) as exc:
+                fixture_source.validate_selection_record(
+                    damaged_operation["trusted_selection"]
+                )
+        elif location == "instance":
+            damaged_record["trusted_selection"][field] = surrogate
+            store.write_instance(damaged_record)
+            with pytest.raises(FixtureSourceError) as exc:
+                fixture_source.validate_selection_record(
+                    damaged_record["trusted_selection"]
+                )
+        else:
+            damaged_record["source_pin"][field] = surrogate
+            store.write_instance(damaged_record)
+            with pytest.raises(FixtureSourceError) as exc:
+                fixture_source.validate_source_pin(damaged_record["source_pin"])
+        assert exc.value.code == "FIXTURE_RECORD_INVALID"
+        assert exc.value.detail == (
+            "trusted source root is not canonical"
+            if field == "root"
+            else "trusted common directory is not canonical"
+        )
+        operation_before = store.operation_path(operation["operation_id"]).read_bytes()
+        instance_before = store.instance_path(record["instance_id"]).read_bytes()
+        env.ledger.clear()
+        results = FixtureRecovery(
+            store=store, registry=env.registry, clock=env.clock,
+        ).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].phase == FixturePhase.UNCERTAIN.value
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert not results[0].cleaned
+        assert env.ledger == []
+        assert store.operation_path(operation["operation_id"]).read_bytes() == operation_before
+        assert store.instance_path(record["instance_id"]).read_bytes() == instance_before
+        if location == "operation":
+            with pytest.raises(FixtureLifecycleError) as view_exc:
+                store.redacted_operation(operation["operation_id"])
+            assert view_exc.value.code == "FIXTURE_RECORD_INVALID"
+        else:
+            view = store.redacted_operation(operation["operation_id"])
+            assert view["phase"] == FixturePhase.UNCERTAIN.value
+            assert view["phase"] not in (
+                FixturePhase.READY.value, FixturePhase.CLEANED.value,
+            )
+            assert env.ledger == []
+
+
+def test_f1_malformed_persisted_instance_selection_has_no_effect_authority(env, tmp_path):
+    repo, _commits = make_repo(tmp_path)
+    with engine.single_runner(env.state):
+        session = prepare_v2(manager_for(env), env, repo)
+        store = FixtureStore(env.state)
+        operation = read_operation(env, "D04-F-001-CODE")
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        damaged = json.loads(json.dumps(record))
+        damaged["trusted_selection"]["root"] = "/tmp/" + "\ud800root"
+        store.write_instance(damaged)
+        operation_before = store.operation_path(operation["operation_id"]).read_bytes()
+        instance_before = store.instance_path(record["instance_id"]).read_bytes()
+        env.ledger.clear()
+        callbacks: list[str] = []
+        with pytest.raises(FixtureLifecycleError):
+            session.run_workload(
+                qualify=lambda connections: callbacks.append("qualify"),
+                admit=lambda connections: callbacks.append("admit"),
+                launch=lambda: callbacks.append("launch"),
+                quiesce=lambda identity, timeout: callbacks.append("quiesce"),
+                observe=lambda identity: "EXITED",
+            )
+        assert callbacks == []
+        assert env.ledger == []
+        report = fixture_lifecycle._cleanup_operation(
+            store=store,
+            registry=env.registry,
+            operation=operation,
+            instances=[damaged],
+            workload_cleared=True,
+            error=None,
+        )
+        assert report.phase == FixturePhase.UNCERTAIN.value
+        assert env.ledger == []
+        assert store.operation_path(operation["operation_id"]).read_bytes() == operation_before
+        assert store.instance_path(record["instance_id"]).read_bytes() == instance_before
+        view = store.redacted_operation(operation["operation_id"])
+        assert view["phase"] == FixturePhase.UNCERTAIN.value
+        assert view["phase"] not in (FixturePhase.READY.value, FixturePhase.CLEANED.value)
+        assert env.ledger == []
+
+
+@pytest.mark.parametrize("field", ["root", "common_directory"])
+def test_f1_selection_path_filesystem_error_is_record_invalid(monkeypatch, field):
+    target = "/tmp/realpath-" + field
+    record = {
+        "root": "/tmp/valid-root",
+        "common_directory": "/tmp/valid-common",
+        "commit": "a" * 40,
+    }
+    record[field] = target
+    original = fixture_source.os.path.realpath
+
+    def failing(value):
+        if value == target:
+            raise OSError("injected realpath failure")
+        return original(value)
+
+    monkeypatch.setattr(fixture_source.os.path, "realpath", failing)
+    with pytest.raises(FixtureSourceError) as exc:
+        fixture_source.validate_selection_record(record)
+    assert exc.value.code == "FIXTURE_RECORD_INVALID"
+    assert exc.value.detail == (
+        "trusted source root is not canonical"
+        if field == "root"
+        else "trusted common directory is not canonical"
+    )
+
 # ---------------------------------------------------------------------------
 # A: attestations and admission boundaries
 # ---------------------------------------------------------------------------
@@ -1073,6 +1217,188 @@ def test_a2_disposable_topology_digest_guard_bypass_reaches_fake_inspect(
         assert env.compose.calls("inspect")
         assert env.compose.calls("destroy")
         assert results[0].cleaned
+
+
+def test_f2_persisted_unencodable_topology_text_is_record_invalid(env, tmp_path):
+    repo, _commits = make_repo(tmp_path)
+
+    def non_ascii_topology(request):
+        topology = _default_topology(request)
+        topology["environment"] = [{"name": "RUSTFS_LOG_LEVEL", "value": "café"}]
+        return topology
+
+    env.attestor.factory = non_ascii_topology
+    with engine.single_runner(env.state):
+        session = prepare_v2(manager_for(env), env, repo)
+        assert len(env.compose.calls("provision")) == 1
+        store = FixtureStore(env.state)
+        operation = read_operation(env, "D04-F-001-CODE")
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        spec = fixture_lifecycle._restore_spec(record["spec"])
+        assert record["topology"]["environment"] == [
+            {"name": "RUSTFS_LOG_LEVEL", "value": "café"},
+        ]
+        assert fixture_attestation.validate_topology_record(record["topology"], spec=spec)
+        assert record["topology_digest"] == reference_digest(record["topology"])
+        assert record["binding_digest"] == reference_digest(record["binding"])
+        assert fixture_source.validate_selection_record(
+            record["trusted_selection"]
+        ) == record["trusted_selection"]
+
+        damaged = json.loads(json.dumps(record))
+        damaged["topology"]["environment"][0]["value"] = "\ud800"
+        assert damaged["topology_digest"] == record["topology_digest"]
+        with pytest.raises(fixture_attestation.AttestationError) as unencodable:
+            fixture_attestation.validate_topology_record(damaged["topology"], spec=spec)
+        assert unencodable.value.detail == "environment value is invalid"
+
+        store.write_instance(damaged)
+        operation_before = store.operation_path(operation["operation_id"]).read_bytes()
+        instance_before = store.instance_path(record["instance_id"]).read_bytes()
+        env.ledger.clear()
+        with pytest.raises(FixtureLifecycleError) as direct:
+            fixture_lifecycle._validate_instance(
+                damaged,
+                expected_operation_id=operation["operation_id"],
+                store=store,
+                operation=operation,
+            )
+        assert direct.value.code == "FIXTURE_RECORD_INVALID"
+        assert direct.value.detail == "symbolic topology attestation is invalid"
+
+        results = FixtureRecovery(
+            store=store, registry=env.registry, clock=env.clock,
+        ).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].phase == FixturePhase.UNCERTAIN.value
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert not results[0].cleaned
+        assert env.ledger == []
+        assert store.operation_path(operation["operation_id"]).read_bytes() == operation_before
+        assert store.instance_path(record["instance_id"]).read_bytes() == instance_before
+
+        callbacks: list[str] = []
+        with pytest.raises(FixtureLifecycleError):
+            session.run_workload(
+                qualify=lambda connections: callbacks.append("qualify"),
+                admit=lambda connections: callbacks.append("admit"),
+                launch=lambda: callbacks.append("launch"),
+                quiesce=lambda identity, timeout: callbacks.append("quiesce"),
+                observe=lambda identity: "EXITED",
+            )
+        assert callbacks == []
+        assert env.ledger == []
+
+        report = fixture_lifecycle._cleanup_operation(
+            store=store,
+            registry=env.registry,
+            operation=operation,
+            instances=[damaged],
+            workload_cleared=True,
+            error=None,
+        )
+        assert report.phase == FixturePhase.UNCERTAIN.value
+        assert env.ledger == []
+        assert store.operation_path(operation["operation_id"]).read_bytes() == operation_before
+        assert store.instance_path(record["instance_id"]).read_bytes() == instance_before
+
+        view = store.redacted_operation(operation["operation_id"])
+        assert view["phase"] == FixturePhase.UNCERTAIN.value
+        assert view["phase"] not in (FixturePhase.READY.value, FixturePhase.CLEANED.value)
+        assert env.ledger == []
+
+
+def test_f2_unencodable_attested_topology_is_fixed_admission_failure(env, tmp_path):
+    repo, _commits = make_repo(tmp_path)
+
+    def surrogate_topology(request):
+        topology = _default_topology(request)
+        topology["environment"] = [{"name": "RUSTFS_LOG_LEVEL", "value": "\ud800"}]
+        return topology
+
+    env.attestor.factory = surrogate_topology
+    with engine.single_runner(env.state):
+        with pytest.raises(FixtureLifecycleError) as exc:
+            prepare_v2(manager_for(env), env, repo)
+        assert exc.value.code == "FIXTURE_ADMISSION_FAILED"
+        assert env.ledger == []
+        assert FixtureStore(env.state).operation_paths() == []
+
+
+@pytest.mark.parametrize("label", ["healthcheck argument", "volume target"])
+def test_f2_shared_text_rule_requires_utf8_encodable_unicode(label):
+    assert fixture_attestation._text("café", label) == "café"
+    with pytest.raises(fixture_attestation.AttestationError) as exc:
+        fixture_attestation._text("\ud800", label)
+    assert exc.value.detail == label + " is invalid"
+
+
+@pytest.mark.parametrize(("kind", "detail"), [
+    ("topology", "symbolic topology attestation is invalid"),
+    ("binding", "instance binding attestation is invalid"),
+])
+def test_f2_persisted_canonical_digest_error_maps_to_record_invalid(
+    env, tmp_path, monkeypatch, kind, detail
+):
+    repo, _commits = make_repo(tmp_path)
+    with engine.single_runner(env.state):
+        prepare_v2(manager_for(env), env, repo)
+        store = FixtureStore(env.state)
+        operation = read_operation(env, "D04-F-001-CODE")
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        fixture_lifecycle._validate_instance(
+            record,
+            expected_operation_id=operation["operation_id"],
+            store=store,
+            operation=operation,
+        )
+        original = fixture_lifecycle.canonical_digest
+        target = record["topology"] if kind == "topology" else record["binding"]
+
+        def injected(value):
+            if value == target:
+                raise fixture_attestation.AttestationError(
+                    "injected canonicalization failure"
+                )
+            return original(value)
+
+        monkeypatch.setattr(fixture_lifecycle, "canonical_digest", injected)
+        env.ledger.clear()
+        with pytest.raises(FixtureLifecycleError) as exc:
+            fixture_lifecycle._validate_instance(
+                record,
+                expected_operation_id=operation["operation_id"],
+                store=store,
+                operation=operation,
+            )
+        assert exc.value.code == "FIXTURE_RECORD_INVALID"
+        assert exc.value.detail == detail
+        assert env.ledger == []
+
+
+def test_f2_preparation_binding_digest_error_is_fixed_admission_failure(
+    env, tmp_path, monkeypatch
+):
+    repo, _commits = make_repo(tmp_path)
+    original = fixture_lifecycle.canonical_digest
+
+    def injected(value):
+        if (
+            isinstance(value, dict)
+            and "container_name" in value
+            and "topology_digest" in value
+        ):
+            raise fixture_attestation.AttestationError(
+                "injected binding canonicalization failure"
+            )
+        return original(value)
+
+    monkeypatch.setattr(fixture_lifecycle, "canonical_digest", injected)
+    with engine.single_runner(env.state):
+        with pytest.raises(FixtureLifecycleError) as exc:
+            prepare_v2(manager_for(env), env, repo)
+        assert exc.value.code == "FIXTURE_ADMISSION_FAILED"
+        assert env.ledger == []
+        assert FixtureStore(env.state).operation_paths() == []
 
 
 def test_a3_unsorted_duplicate_and_missing_trusted_inputs_are_rejected(env, tmp_path):

@@ -276,15 +276,26 @@ def _ascii_line(raw: bytes) -> str:
         raise _fail("FIXTURE_SOURCE_INVALID", "Git object evidence was rejected") from None
 
 
+def _selection_path(value: object, detail: str) -> str:
+    """Validate one persisted selection path without resolving it to new bytes."""
+    if not isinstance(value, str):
+        raise _fail("FIXTURE_RECORD_INVALID", detail)
+    try:
+        canonical = os.path.isabs(value) and os.path.realpath(value) == value
+    except (UnicodeError, ValueError, OSError):
+        raise _fail("FIXTURE_RECORD_INVALID", detail) from None
+    if not canonical:
+        raise _fail("FIXTURE_RECORD_INVALID", detail)
+    return value
+
+
 def validate_selection_record(value: object) -> dict:
     """Validate the persisted selection shape without consulting Git or HEAD."""
     if not isinstance(value, dict) or set(value) != {"root", "common_directory", "commit"}:
         raise _fail("FIXTURE_RECORD_INVALID", "trusted source selection is malformed")
-    root, common, commit = value["root"], value["common_directory"], value["commit"]
-    if not isinstance(root, str) or not os.path.isabs(root) or os.path.realpath(root) != root:
-        raise _fail("FIXTURE_RECORD_INVALID", "trusted source root is not canonical")
-    if not isinstance(common, str) or not os.path.isabs(common) or os.path.realpath(common) != common:
-        raise _fail("FIXTURE_RECORD_INVALID", "trusted common directory is not canonical")
+    _selection_path(value["root"], "trusted source root is not canonical")
+    _selection_path(value["common_directory"], "trusted common directory is not canonical")
+    commit = value["commit"]
     if not isinstance(commit, str) or not _OID.fullmatch(commit):
         raise _fail("FIXTURE_RECORD_INVALID", "trusted source commit is not a full object ID")
     return value

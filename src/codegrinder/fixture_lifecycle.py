@@ -904,20 +904,22 @@ def _validate_instance_v2(
             raise _record_error("snapshot identity does not match the trusted source pin")
         try:
             topology = validate_topology_record(topology, spec=spec)
+            calculated_topology_digest = canonical_digest(topology)
         except AttestationError:
             raise _record_error("symbolic topology attestation is invalid") from None
         if topology["source_content_sha256"] != source_pin["content_sha256"]:
             raise _record_error("symbolic topology source does not match the trusted source pin")
-        if topology_digest != canonical_digest(topology):
+        if topology_digest != calculated_topology_digest:
             raise _record_error("symbolic topology digest does not match its object")
         try:
             binding = validate_binding_record(
                 binding, topology=topology, topology_digest=topology_digest,
                 operation_id=operation_id, fixture_id=fixture_id, instance_id=instance_id,
             )
+            calculated_binding_digest = canonical_digest(binding)
         except AttestationError:
             raise _record_error("instance binding attestation is invalid") from None
-        if binding_digest != canonical_digest(binding):
+        if binding_digest != calculated_binding_digest:
             raise _record_error("instance binding digest does not match its object")
     else:
         if any(item is not None for item in (
@@ -2834,6 +2836,7 @@ class FixtureManager:
                 topology=topology, topology_digest=topology_digest,
                 operation_id=operation_id, fixture_id=fixture_id, instance_id=instance_id,
             )
+            binding_digest = canonical_digest(binding)
         except KeyboardInterrupt:
             raise
         except BaseException:
@@ -2841,7 +2844,7 @@ class FixtureManager:
                 "FIXTURE_ADMISSION_FAILED: trusted topology or binding attestation is invalid",
                 operation_id=operation_id, fixture_id=fixture_id, provider=spec.provider,
             ) from None
-        return source_pin, snapshot, topology, topology_digest, binding, canonical_digest(binding)
+        return source_pin, snapshot, topology, topology_digest, binding, binding_digest
 
     def prepare_v2(
         self,
