@@ -706,6 +706,92 @@ def _resolve_reference(
     return _Reference("literal", value=value), value
 
 
+def _declared_reference(value: object, *, label: str) -> _Reference:
+    """Parse one whole-value reference without resolving an instance value."""
+    if not isinstance(value, str) or not value:
+        raise _EvidenceError(label + " reference is malformed")
+    if value.startswith("${"):
+        match = _REFERENCE.fullmatch(value)
+        if match is None:
+            raise _EvidenceError(label + " reference is malformed")
+        reference = match.group(1)
+        if reference == "namespace":
+            return _Reference("namespace")
+        prefix, _separator, name = reference.partition(".")
+        if prefix in ("endpoint", "generated") and name:
+            return _Reference(prefix, name=name)
+        raise _EvidenceError(label + " reference is malformed")
+    if "$" in value or _has_workspace_placeholder(value):
+        raise _EvidenceError(label + " reference is malformed")
+    return _Reference("literal", value=value)
+
+
+def _declared_readiness_plan(readiness: object) -> _ReadinessPlan:
+    if not isinstance(readiness, Mapping):
+        raise _EvidenceError("readiness is malformed")
+    allowed = {"type", "endpoint", "region", "access_key", "secret_key", "health_path"}
+    if (
+        not set(readiness) <= allowed
+        or not {"type", "endpoint", "region", "access_key", "secret_key"} <= set(readiness)
+        or readiness.get("type") != "s3"
+    ):
+        raise _EvidenceError("readiness is malformed")
+    health_path = readiness.get("health_path")
+    if health_path is not None and (
+        type(health_path) is not str
+        or not health_path.startswith("/")
+        or "$" in health_path
+    ):
+        raise _EvidenceError("readiness path is malformed")
+    return _ReadinessPlan(
+        kind="s3",
+        endpoint=_declared_reference(readiness["endpoint"], label="endpoint"),
+        region=_declared_reference(readiness["region"], label="region"),
+        access_key=_declared_reference(readiness["access_key"], label="access_key"),
+        secret_key=_declared_reference(readiness["secret_key"], label="secret_key"),
+        health_path=health_path,
+    )
+
+
+def _declared_export_plans(exports: object) -> tuple[_ExportPlan, ...]:
+    if not isinstance(exports, Mapping) or not exports:
+        raise _EvidenceError("exports are malformed")
+    plans: list[_ExportPlan] = []
+    for name, value in exports.items():
+        if type(name) is not str or not _SAFE_ENV.fullmatch(name):
+            raise _EvidenceError("export name is malformed")
+        plans.append(_ExportPlan(name, _declared_reference(value, label=name)))
+    return tuple(plans)
+
+
+def _validate_owned_export_binding(
+    readiness: _ReadinessPlan, exports: Sequence[_ExportPlan]
+) -> None:
+    """Require exactly the four readiness values plus the unique namespace."""
+    if (
+        readiness.endpoint != _Reference("endpoint", name="RUSTFS_PORT")
+        or readiness.region.kind != "literal"
+        or readiness.access_key != _Reference("generated", name="RUSTFS_ACCESS_KEY")
+        or readiness.secret_key != _Reference("generated", name="RUSTFS_SECRET_KEY")
+    ):
+        raise _EvidenceError("readiness is not the owned RustFS binding")
+    if len(exports) != 5:
+        raise _EvidenceError("owned exports must contain exactly five entries")
+    names = [entry.name for entry in exports]
+    if len(set(names)) != len(names):
+        raise _EvidenceError("owned export names are not distinct")
+    expected = {
+        readiness.endpoint,
+        readiness.region,
+        readiness.access_key,
+        readiness.secret_key,
+        _Reference("namespace"),
+    }
+    references = [entry.reference for entry in exports]
+    if len(set(references)) != len(references) or set(references) != expected:
+        raise _EvidenceError("owned exports do not match the readiness binding")
+
+
 def _readiness_plan(
     spec: FixtureSpec, authority: _Authority, credentials: _Credentials | None
 ) -> tuple[_ReadinessPlan, dict[str, str]]:
@@ -786,6 +872,10 @@ def _export_plans(
         resolved[name] = resolved_value
     if namespace_exports != 1:
         raise _fail("FIXTURE_CONFIG_INVALID")
+    try:
+        _validate_owned_export_binding(_declared_readiness_plan(spec.readiness), plans)
+    except _EvidenceError:
+        raise _fail("FIXTURE_CONFIG_INVALID") from None
     return tuple(plans), resolved
 
 
@@ -1084,6 +1174,7 @@ def _validate_receipt(value: object, authority: _Authority) -> _Receipt:
             raise _EvidenceError("receipt exports are malformed")
         names.add(name)
         plans.append(_ExportPlan(name, _reference_from_record(entry["reference"])))
+    _validate_owned_export_binding(plan, plans)
     resources = value["resources"]
     if not isinstance(resources, list):
         raise _EvidenceError("receipt resources are malformed")
@@ -1138,6 +1229,18 @@ def _json_list(payload: bytes, label: str) -> list[object]:
     if not isinstance(value, list):
         raise _VerificationError(label + " output is not a JSON list")
     return value
+
+
+def _create_acknowledgement(payload: bytes, expected: str) -> None:
+    """Require one exact identity line, tolerating only its terminal newline."""
+    try:
+        text = payload.decode("ascii")
+    except UnicodeDecodeError:
+        raise _VerificationError("create acknowledgement is not ASCII") from None
+    if text.endswith("\n"):
+        text = text[:-1]
+    if not text or "\n" in text or "\r" in text or text != expected:
+        raise _VerificationError("create acknowledgement does not match the resource")
 
 
 
@@ -1209,6 +1312,28 @@ def _verify_network(observed: object, authority: _Authority, *, resource_id: str
         if not isinstance(subnet, Mapping) or type(subnet.get("subnet")) is not str:
             raise _VerificationError("network subnet is malformed")
     return identifier
+
+
+def _verify_effective_ports(
+    settings: Mapping[str, object], expected: Mapping[str, tuple[str, str]], *,
+    required: bool,
+) -> None:
+    ports = settings.get("Ports")
+    if ports is None or ports == {}:
+        if required:
+            raise _VerificationError("container effective port mappings are missing")
+        return
+    if not isinstance(ports, Mapping) or set(ports) != set(expected):
+        raise _VerificationError("container effective port mappings do not match")
+    for key, value in ports.items():
+        if not isinstance(value, list) or len(value) != 1 or not isinstance(value[0], Mapping):
+            raise _VerificationError("container effective port mapping is malformed")
+        host_port, host_ip = expected[key]
+        if (
+            value[0].get("HostPort") != host_port
+            or value[0].get("HostIp") != host_ip
+        ):
+            raise _VerificationError("container effective port mapping does not match")
 
 
 def _expected_ports(binding: Mapping[str, object]) -> dict[str, tuple[str, str]]:
@@ -1313,6 +1438,9 @@ def _verify_container(
             or value[0].get("HostIp") != host_ip
         ):
             raise _VerificationError("container port binding does not match the allocation")
+    _verify_effective_ports(
+        settings, expected_ports, required=state.get("Running") is True
+    )
     if host.get("Privileged") is not False:
         raise _VerificationError("privileged container mode is not admitted")
     if host.get("PublishAllPorts") is True:
@@ -1359,10 +1487,8 @@ def _verify_container(
     if not isinstance(membership, Mapping):
         raise _VerificationError("container network membership is malformed")
     network_id = membership.get("NetworkID")
-    if network_id != authority.network_name and not (
-        isinstance(network_id, str) and _IMAGE_ID.fullmatch(network_id)
-    ):
-        raise _VerificationError("container network identity is malformed")
+    if network_id != authority.network_name:
+        raise _VerificationError("container network identity does not match")
     if state.get("Running") is True:
         if state.get("Paused") is True or state.get("Restarting") is True:
             raise _VerificationError("container process state is not admitted")
@@ -1409,6 +1535,13 @@ class PodmanComposeFixtureProvider:
             raise _fail("FIXTURE_CONFIG_INVALID")
         if not isinstance(spec.exports, Mapping) or not spec.exports:
             raise _fail("FIXTURE_CONFIG_INVALID")
+        try:
+            _validate_owned_export_binding(
+                _declared_readiness_plan(spec.readiness),
+                _declared_export_plans(spec.exports),
+            )
+        except _EvidenceError:
+            raise _fail("FIXTURE_CONFIG_INVALID") from None
 
     def provision(self, spec: FixtureSpec, context: FixtureContext) -> FixtureHandle:
         self.validate(spec)
@@ -1417,10 +1550,10 @@ class PodmanComposeFixtureProvider:
         deadline = self._deadline(context)
         credentials = self._credential_source()
         _validate_generated_credentials(credentials)
-        self._verify_runtime(deadline, "FIXTURE_PROVISION_FAILED")
-        image = self._image_identity(authority, deadline)
         readiness, _readiness_values = _readiness_plan(spec, authority, credentials)
         exports, _export_values = _export_plans(spec, authority, credentials)
+        self._verify_runtime(deadline, "FIXTURE_PROVISION_FAILED")
+        image = self._image_identity(authority, deadline)
         self._create_credentials(context, credentials)
         receipt = _Receipt(
             operation_id=authority.operation_id,
@@ -1443,15 +1576,24 @@ class PodmanComposeFixtureProvider:
         self._start_container(authority, receipt, deadline)
         observed = self._inspect_kind("container", authority.container_name, deadline, "FIXTURE_PROVISION_FAILED")
         try:
-            _identifier, running, _health = _verify_container(
+            identifier, running, _health = _verify_container(
                 observed, authority, receipt.image,
                 credentials=credentials,
                 resource_id=self._require_resource(receipt, "container").id,
             )
+            if not running:
+                raise _VerificationError("container is not running")
+            network = self._inspect_kind(
+                "network", authority.network_name, deadline, "FIXTURE_PROVISION_FAILED"
+            )
+            _verify_network(
+                network, authority,
+                resource_id=self._require_resource(receipt, "network").id,
+            )
+            if self._network_attachments(authority.network_name, deadline) != (identifier,):
+                raise _VerificationError("network attachment does not match")
         except (_VerificationError, FixtureLifecycleError):
             raise _fail("FIXTURE_PROVISION_FAILED") from None
-        if not running:
-            raise _fail("FIXTURE_PROVISION_FAILED")
         return FixtureHandle(
             authority.fixture_id,
             _PROVIDER,
@@ -1540,6 +1682,10 @@ class PodmanComposeFixtureProvider:
             raise _fail("FIXTURE_TIMEOUT")
         exports = self._resolve_exports(receipt, credentials, authority)
         if set(exports) != {entry.name for entry in receipt.exports}:
+            raise _fail("FIXTURE_EXPORT_MISMATCH")
+        if exports != _expected_export_values(
+            receipt, readiness_values, authority.namespace
+        ):
             raise _fail("FIXTURE_EXPORT_MISMATCH")
         return FixtureConnection(MappingProxyType(exports))
 
@@ -1677,7 +1823,7 @@ class PodmanComposeFixtureProvider:
                 if running:
                     self._stop_container(container.id, context, deadline)
                 self._prove_present("container", authority, receipt, credentials, deadline)
-                self._call(
+                self._call_expect(
                     ["container", "rm", container.id],
                     deadline, "FIXTURE_CLEANUP_FAILED",
                 )
@@ -1691,7 +1837,7 @@ class PodmanComposeFixtureProvider:
                 self._prove_present("network", authority, receipt, credentials, deadline)
                 if self._network_attachments(authority.network_name, deadline):
                     raise _EvidenceError("network still has an attachment")
-                self._call(
+                self._call_expect(
                     ["network", "rm", network.id],
                     deadline, "FIXTURE_CLEANUP_FAILED",
                 )
@@ -1701,7 +1847,7 @@ class PodmanComposeFixtureProvider:
                 self._prove_present("volume", authority, receipt, credentials, deadline)
                 if self._volume_consumers(authority.volume_name, deadline):
                     raise _EvidenceError("volume still has a consumer")
-                self._call(
+                self._call_expect(
                     ["volume", "rm", volume.name],
                     deadline, "FIXTURE_CLEANUP_FAILED",
                 )
@@ -1806,10 +1952,11 @@ class PodmanComposeFixtureProvider:
         for key, value in sorted(authority.labels("volume").items()):
             argv.extend(["--label", f"{key}={value}"])
         argv.append(name)
-        self._call_expect(argv, deadline, "FIXTURE_PROVISION_FAILED")
+        result = self._call_expect(argv, deadline, "FIXTURE_PROVISION_FAILED")
         try:
             observed = self._inspect_kind("volume", name, deadline, "FIXTURE_PROVISION_FAILED")
-            _verify_volume(observed, authority, resource_id=None)
+            identifier = _verify_volume(observed, authority, resource_id=None)
+            _create_acknowledgement(result.stdout, identifier)
         except (_VerificationError, FixtureLifecycleError):
             raise _fail("FIXTURE_PROVISION_FAILED") from None
         receipt = receipt.with_resource(_Resource("volume", name, name))
@@ -1826,10 +1973,13 @@ class PodmanComposeFixtureProvider:
         for key, value in sorted(authority.labels("network").items()):
             argv.extend(["--label", f"{key}={value}"])
         argv.append(name)
-        self._call_expect(argv, deadline, "FIXTURE_PROVISION_FAILED")
+        result = self._call_expect(argv, deadline, "FIXTURE_PROVISION_FAILED")
         try:
             observed = self._inspect_kind("network", name, deadline, "FIXTURE_PROVISION_FAILED")
             identifier = _verify_network(observed, authority, resource_id=None)
+            # Podman 4.9.3 acknowledges network creation with its exact name;
+            # typed inspection above binds that name to the receipt identity.
+            _create_acknowledgement(result.stdout, name)
         except (_VerificationError, FixtureLifecycleError):
             raise _fail("FIXTURE_PROVISION_FAILED") from None
         receipt = receipt.with_resource(_Resource("network", name, identifier))
@@ -1869,7 +2019,7 @@ class PodmanComposeFixtureProvider:
             "--restart=no",
             receipt.image.image_id,
         ])
-        self._call_expect(argv, deadline, "FIXTURE_PROVISION_FAILED")
+        result = self._call_expect(argv, deadline, "FIXTURE_PROVISION_FAILED")
         try:
             observed = self._inspect_kind(
                 "container", name, deadline, "FIXTURE_PROVISION_FAILED"
@@ -1878,6 +2028,7 @@ class PodmanComposeFixtureProvider:
                 observed, authority, receipt.image,
                 credentials=credentials, resource_id=None,
             )
+            _create_acknowledgement(result.stdout, identifier)
         except (_VerificationError, FixtureLifecycleError):
             raise _fail("FIXTURE_PROVISION_FAILED") from None
         receipt = receipt.with_resource(_Resource("container", name, identifier))
@@ -2087,6 +2238,19 @@ def _resolve_export_value(
     if reference.kind == "endpoint":
         return _port_endpoint(authority, reference.name)
     return _resolve_reference_value(reference, credentials, authority.namespace)
+
+
+def _expected_export_values(
+    receipt: _Receipt, readiness_values: Mapping[str, str], namespace: str
+) -> dict[str, str]:
+    by_reference = {
+        receipt.readiness.endpoint: readiness_values["endpoint"],
+        receipt.readiness.region: readiness_values["region"],
+        receipt.readiness.access_key: readiness_values["access_key"],
+        receipt.readiness.secret_key: readiness_values["secret_key"],
+        _Reference("namespace"): namespace,
+    }
+    return {entry.name: by_reference[entry.reference] for entry in receipt.exports}
 
 
 def _port_endpoint(authority: _Authority, variable: str) -> str:

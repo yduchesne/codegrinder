@@ -259,6 +259,8 @@ class FakePodman:
         self.networks: dict[str, dict] = {}
         self.containers: dict[str, _Container] = {}
         self.failures: dict[tuple[str, ...], int] = {}
+        self.after_failures: dict[tuple[str, ...], int] = {}
+        self.ack_mutators: dict[str, Callable[[str], str]] = {}
         self.mutators: dict[str, Callable[[dict], None]] = {}
 
     # -- test controls -----------------------------------------------------
@@ -266,8 +268,22 @@ class FakePodman:
     def fail(self, *prefix: str, returncode: int = 125) -> None:
         self.failures[tuple(prefix)] = returncode
 
+    def fail_after_effect(self, *prefix: str, returncode: int = 125) -> None:
+        self.after_failures[tuple(prefix)] = returncode
+
     def clear_failure(self, *prefix: str) -> None:
         self.failures.pop(tuple(prefix), None)
+        self.after_failures.pop(tuple(prefix), None)
+
+    def mutate_ack(self, kind: str, callback: Callable[[str], str]) -> None:
+        self.ack_mutators[kind] = callback
+
+    def clear_ack_mutations(self) -> None:
+        self.ack_mutators.clear()
+
+    def _acknowledge(self, kind: str, value: str) -> str:
+        mutator = self.ack_mutators.get(kind)
+        return value if mutator is None else mutator(value)
 
     def mutate_inspect(self, kind: str, callback: Callable[[dict], None]) -> None:
         self.mutators[kind] = callback
@@ -346,9 +362,13 @@ class FakePodman:
             if command[:len(prefix)] == prefix:
                 return PodmanResult(returncode)
         try:
-            return self._dispatch(command)
+            result = self._dispatch(command)
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
             return PodmanResult(125)
+        for prefix, returncode in self.after_failures.items():
+            if command[:len(prefix)] == prefix:
+                return PodmanResult(returncode, result.stdout)
+        return result
 
     def _dispatch(self, argv: tuple[str, ...]) -> PodmanResult:
         if argv[0] == "info":
@@ -390,7 +410,7 @@ class FakePodman:
                 "Name": name, "Driver": "local", "Mountpoint": f"/fake/vol/{name}",
                 "Labels": _labels_from_argv(argv), "Scope": "local", "MountCount": 0,
             }
-            return PodmanResult(0, name.encode())
+            return PodmanResult(0, self._acknowledge("volume", name).encode())
         if action == "inspect":
             name = argv[-1]
             record = self.volumes.get(name)
@@ -427,7 +447,7 @@ class FakePodman:
                 "subnets": [{"subnet": "10.88.0.0/24", "gateway": "10.88.0.1"}],
                 "dns_enabled": True, "ipv6_enabled": False,
             }
-            return PodmanResult(0, identifier.encode())
+            return PodmanResult(0, self._acknowledge("network", name).encode())
         if action == "inspect":
             name = argv[-1]
             record = self.networks.get(name)
@@ -558,7 +578,7 @@ class FakePodman:
             },
         }
         self.containers[name] = _Container(record, network, volume_name)
-        return PodmanResult(0, identifier.encode())
+        return PodmanResult(0, self._acknowledge("container", identifier).encode())
 
     def _start(self, argv: tuple[str, ...]) -> PodmanResult:
         identifier = argv[-1]

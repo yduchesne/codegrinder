@@ -32,6 +32,7 @@ from fixture_runtime_support import (
     FaultRunner,
     HarnessRustFS,
     IndependentS3,
+    RecordingRunner,
     assert_runtime,
     container_image_chain,
     context_for,
@@ -142,8 +143,13 @@ def test_r2_two_instances_and_port_collision(tmp_path):
         assert len(ports[index]) == len(variables)
         return ports[index]
 
-    with owned_setup(tmp_path / "two", specs=specs, port_supplier=supplier) as setup:
+    with owned_setup(
+        tmp_path / "two", specs=specs, port_supplier=supplier,
+        runner=RecordingRunner(SubprocessPodmanRunner()),
+    ) as setup:
         assert calls["count"] == 2
+        recorder = setup.provider._runner
+        assert isinstance(recorder, RecordingRunner)
         image = image_identity()
         assert image["Digest"] == PINNED_DIGEST
         assert image["Os"] == "linux"
@@ -156,6 +162,8 @@ def test_r2_two_instances_and_port_collision(tmp_path):
             network = binding["network_name"]
             volume = binding["volume_name"]
             inspected = inspect_json("container", container)
+            receipt = json.loads((scratch_path(record) / "fixture-receipt.json").read_text())
+            resources = {entry["kind"]: entry for entry in receipt["resources"]}
             image_id, image_digest = container_image_chain(container)
             assert image_id == image["Id"]
             assert image_digest == PINNED_DIGEST
@@ -178,6 +186,24 @@ def test_r2_two_instances_and_port_collision(tmp_path):
                 assert len(entries) == 1
                 assert entries[0]["HostPort"] == host_port
                 assert entries[0]["HostIp"] == host_ip == "127.0.0.1"
+            effective_ports = inspected["NetworkSettings"]["Ports"]
+            assert set(effective_ports) == set(expected_ports)
+            for key, (host_port, host_ip) in expected_ports.items():
+                entries = effective_ports[key]
+                assert len(entries) == 1
+                assert entries[0]["HostPort"] == host_port
+                assert entries[0]["HostIp"] == host_ip == "127.0.0.1"
+            network_inspection = inspect_json("network", network)
+            assert network_inspection["name"] == network
+            assert network_inspection["driver"] == "bridge"
+            membership = inspected["NetworkSettings"]["Networks"][network]
+            assert membership["NetworkID"] == network
+            assert resources["container"]["id"] == inspected["Id"]
+            assert resources["network"]["id"] == network_inspection["id"]
+            assert resources["volume"]["name"] == volume
+            assert recorder.acks[("volume", volume)].decode("ascii").strip() == volume
+            assert recorder.acks[("network", network)].decode("ascii").strip() == network
+            assert recorder.acks[("container", container)].decode("ascii").strip() == inspected["Id"]
             mounts = inspected["Mounts"]
             assert len(mounts) == 1
             assert mounts[0]["Type"] == "volume"
@@ -263,23 +289,40 @@ def test_r3_health_succeeds_but_wrong_s3_credentials_fail(tmp_path, monkeypatch)
     assert_runtime()
     with owned_setup(tmp_path) as setup:
         record = setup.records[0]
-        endpoint = setup.session.connections[0].environment["RUSTFS_ENDPOINT"]
+        exports = dict(setup.session.connections[0].environment)
+        endpoint = exports["RUSTFS_ENDPOINT"]
         assert health_status(endpoint) == 200
-        real_read = fixture_podman._read_credentials
+        valid = IndependentS3(
+            endpoint, exports["RUSTFS_REGION"],
+            exports["RUSTFS_ACCESS_KEY"], exports["RUSTFS_SECRET_KEY"],
+        )
+        namespace = exports["RUSTFS_BUCKET"]
+        assert namespace not in valid.list_buckets()
+        assert valid.head_bucket(namespace) == 404
 
-        def wrong_secret(context):
-            credentials = real_read(context)
-            return fixture_podman._Credentials(
-                credentials.access_key, credentials.secret_key + "x"
+        real_list = fixture_podman.probe_s3_list
+        reached: list[int] = []
+
+        def wrong_secret_list(endpoint_value, region, access_key, secret_key, *, forbidden, deadline, clock):
+            reached.append(health_status(endpoint_value))
+            return real_list(
+                endpoint_value, region, access_key, secret_key + "x",
+                forbidden=forbidden, deadline=deadline, clock=clock,
             )
 
         handle = fixture_lifecycle._restore_handle(record["handle"])
         with monkeypatch.context() as patch:
-            patch.setattr(fixture_podman, "_read_credentials", wrong_secret)
+            patch.setattr(fixture_podman, "probe_s3_list", wrong_secret_list)
             with pytest.raises(fixture_lifecycle.FixtureLifecycleError) as exc:
                 setup.provider.await_ready(handle, context_for(setup, record))
         assert exc.value.code == "FIXTURE_READINESS_FAILED"
+        assert reached == [200]
         assert health_status(endpoint) == 200
+        wrong = IndependentS3(
+            endpoint, exports["RUSTFS_REGION"],
+            exports["RUSTFS_ACCESS_KEY"], exports["RUSTFS_SECRET_KEY"] + "x",
+        )
+        assert wrong.request("GET", "/").status in (401, 403)
     for record in setup.records:
         assert exists("container", record["binding"]["container_name"]) == 1
 
@@ -502,9 +545,26 @@ def _external_session(state, repo, spec, ambient, fixed_id, monkeypatch):
     return _run()
 
 
-def test_r7_bounded_timeout_and_cleanup_evidence(tmp_path):
+class _ExpiringClock:
+    """Real monotonic clock with one armed reading beyond the supplied deadline."""
+
+    def __init__(self):
+        self._expires_at: float | None = None
+
+    def arm(self, seconds: float = 10_000.0) -> None:
+        self._expires_at = time.monotonic() + seconds
+
+    def __call__(self) -> float:
+        if self._expires_at is not None:
+            value, self._expires_at = self._expires_at, None
+            return value
+        return time.monotonic()
+
+
+def test_r7_bounded_timeout_and_cleanup_evidence(tmp_path, monkeypatch):
     assert_runtime()
-    with owned_setup(tmp_path) as setup:
+    control = tmp_path / "control"
+    with owned_setup(control) as setup:
         record = setup.records[0]
         endpoint = setup.session.connections[0].environment["RUSTFS_ENDPOINT"]
         assert health_status(endpoint) == 200
@@ -514,10 +574,49 @@ def test_r7_bounded_timeout_and_cleanup_evidence(tmp_path):
             setup.provider.await_ready(handle, context)
         assert exc.value.code == "FIXTURE_TIMEOUT"
         setup.session.abort()
-    operation = FixtureStore(tmp_path / "state").read_operation("REAL-OP")
+    operation = FixtureStore(control / "state").read_operation("REAL-OP")
     assert operation is not None
     assert operation["phase"] == "CLEANED"
     for record in setup.records:
         assert exists("container", record["binding"]["container_name"]) == 1
         assert exists("network", record["binding"]["network_name"]) == 1
         assert exists("volume", record["binding"]["volume_name"]) == 1
+
+    case = tmp_path / "timeout"
+    clock = _ExpiringClock()
+    real_list = fixture_podman.probe_s3_list
+    real_head = fixture_podman.probe_s3_head_absent
+    reached: list[str] = []
+
+    def arming_list(*args, **kwargs):
+        result = real_list(*args, **kwargs)
+        reached.append("list")
+        clock.arm()
+        return result
+
+    def recording_head(*args, **kwargs):
+        reached.append("head")
+        return real_head(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fixture_podman, "probe_s3_list", arming_list)
+        patch.setattr(fixture_podman, "probe_s3_head_absent", recording_head)
+        with pytest.raises(FixturePreparationError) as failure:
+            with owned_setup(case, provider_clock=clock):
+                pass
+    assert failure.value.code == "FIXTURE_TIMEOUT"
+    assert reached == ["list", "head"]
+    state = case / "state"
+    operation = FixtureStore(state).read_operation("REAL-OP")
+    assert operation is not None
+    assert operation["phase"] == "CLEANED"
+    assert operation["error"]["code"] == "FIXTURE_TIMEOUT"
+    instance_id = instance_id_for_operation(state, "REAL-OP")
+    record = FixtureStore(state).read_instance(instance_id)
+    assert record is not None
+    assert record["phase"] == "CLEANED"
+    assert record["error"]["code"] == "FIXTURE_TIMEOUT"
+    binding = record["binding"]
+    assert exists("container", binding["container_name"]) == 1
+    assert exists("network", binding["network_name"]) == 1
+    assert exists("volume", binding["volume_name"]) == 1

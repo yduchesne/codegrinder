@@ -268,12 +268,14 @@ def owned_setup(
     operation_id: str = "REAL-OP",
     port_supplier=None,
     runner=None,
+    provider_clock=None,
 ):
     assert_runtime()
     repo = make_repo(tmp_path)
     state = tmp_path / "state"
     provider = PodmanComposeFixtureProvider(
-        runner=runner if runner is not None else SubprocessPodmanRunner()
+        runner=runner if runner is not None else SubprocessPodmanRunner(),
+        clock=provider_clock if provider_clock is not None else time.monotonic,
     )
     registry = FixtureRegistry({"podman-compose": provider}, v2_only={"podman-compose"})
     manager = FixtureManager(state_dir=state, registry=registry)
@@ -429,6 +431,30 @@ class FaultRunner:
                 self.failures += 1
                 return PodmanResult(125)
         return self._runner.run(argv, deadline=deadline)
+
+
+class RecordingRunner:
+    """Transparent real runner that retains successful create acknowledgements."""
+
+    def __init__(self, runner: SubprocessPodmanRunner):
+        self._runner = runner
+        self.acks: dict[tuple[str, str], bytes] = {}
+
+    def run(self, argv, *, deadline: float) -> PodmanResult:
+        command = tuple(argv)
+        result = self._runner.run(command, deadline=deadline)
+        if result.returncode != 0:
+            return result
+        if command[:2] == ("volume", "create"):
+            self.acks[("volume", command[-1])] = result.stdout
+        elif command[:2] == ("network", "create"):
+            self.acks[("network", command[-1])] = result.stdout
+        elif command[:1] == ("create",):
+            for index, item in enumerate(command):
+                if item == "--name" and index + 1 < len(command):
+                    self.acks[("container", command[index + 1])] = result.stdout
+                    break
+        return result
 
 
 def image_identity() -> dict:
