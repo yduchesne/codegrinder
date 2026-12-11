@@ -10,7 +10,7 @@ import re
 import shlex
 
 from .hosted_ci import failed_poll_code, resume_candidate as ci_resume_candidate
-from . import budget_recovery, coding_recovery, merge_execution, protocol_retry
+from . import budget_recovery, coding_recovery, merge_execution, protocol_retry, provider_backoff
 from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
 from .recovery import (
@@ -219,6 +219,13 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
         )
         return RecoveryHint("ci", _stop_code(entry), message, pid, stage,
                             "PENDING (grind resume --ci; live admission required)")
+    if provider_backoff.waiting(entry):
+        backoff = entry["provider_backoff"]
+        exhausted = backoff["status"] == "EXHAUSTED"
+        return RecoveryHint("run", "PROVIDER_BACKOFF_EXHAUSTED" if exhausted else "PROVIDER_BACKOFF_PENDING",
+                            "Run again to start a fresh bounded recovery window." if exhausted else
+                            "Run again to continue the saved provider wait. Preserve state and the worktree.",
+                            pid, stage, "PENDING (provider availability and normal recovery checks required)")
     if coding_recovery.candidate(entry):
         return RecoveryHint("run", "CODING_RECOVERY_PENDING",
                             "After resolving the coding failure, run again. Preserve the worktree and state. "
@@ -322,7 +329,8 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
     attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci", "budget")
                  or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING",
                                "PUBLISH_RECONCILIATION_PENDING", "MERGE_RECONCILIATION_PENDING",
-                               "PROTOCOL_RETRY_PENDING", "CODING_RECOVERY_PENDING", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
+                               "PROTOCOL_RETRY_PENDING", "CODING_RECOVERY_PENDING",
+                               "PROVIDER_BACKOFF_PENDING", "PROVIDER_BACKOFF_EXHAUSTED", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
                                "WAIT_CI", "WAIT_MERGE", "ROADMAP_DECOMPOSITION_REFRESH_PENDING")]
     if len(attention) > 1:
         hint = manual("MULTIPLE_CHECKPOINTS",
