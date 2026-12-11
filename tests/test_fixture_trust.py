@@ -17,7 +17,6 @@ from types import SimpleNamespace
 import pytest
 
 from codegrinder import engine, fixture_lifecycle, fixture_source
-from codegrinder.fixture_attestation import canonical_digest
 from codegrinder.fixture_lifecycle import (
     SCHEMA_V1,
     SCHEMA_V2,
@@ -46,6 +45,18 @@ from codegrinder.fixture_spec import FixtureSpecError, parse_fixture_specs
 
 SECRET = "fixture-" + "sentinel-" + "5c19d2"
 MB = 1_048_576
+
+
+def reference_canonical_bytes(value: object) -> bytes:
+    """Independent canonical JSON bytes; never calls production helpers."""
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
+
+
+def reference_digest(value: object) -> str:
+    """Independent SHA-256 over the reference canonical JSON bytes."""
+    return hashlib.sha256(reference_canonical_bytes(value)).hexdigest()
 
 
 class Clock:
@@ -275,6 +286,21 @@ def make_repo(tmp_path: Path) -> tuple[GitRepo, dict[str, object]]:
     )
     repo.git("commit", "-qm", "gitlink")
     return repo, {"first": commit, "head": repo.git("rev-parse", "HEAD").decode().strip()}
+
+
+def filesystem_selection(repo: GitRepo) -> TrustedSourceSelection:
+    """Build a selection without strict UTF-8 decoding of Git path output."""
+    root = Path(os.path.realpath(repo.root))
+    common_output = repo.git("rev-parse", "--git-common-dir")
+    assert common_output.endswith(b"\n")
+    common = Path(os.fsdecode(common_output[:-1]))
+    if not common.is_absolute():
+        common = root / common
+    return TrustedSourceSelection(
+        root,
+        Path(os.path.realpath(common)),
+        repo.git("rev-parse", "HEAD").decode("ascii").strip(),
+    )
 
 
 def install_fake_git(tmp_path: Path, name: str, *, output: int, sleep: float = 0,
@@ -564,8 +590,8 @@ def test_s1_exact_blob_and_snapshot_survive_worktree_and_head_changes(env, tmp_p
             FixtureStore(env.state).private / record["instance_id"] / record["snapshot"]["name"]
         )
         assert snapshot_path.read_bytes() == expected
-        assert record["topology_digest"] == canonical_digest(record["topology"])
-        assert record["binding_digest"] == canonical_digest(record["binding"])
+        assert record["topology_digest"] == reference_digest(record["topology"])
+        assert record["binding_digest"] == reference_digest(record["binding"])
         # The candidate worktree and HEAD are no longer authority.
         (repo.root / "compose" / "good.yaml").write_bytes(b"changed in the candidate")
         (repo.root / "compose" / "new.yaml").write_bytes(b"new")
@@ -705,22 +731,180 @@ def test_s5_snapshot_tamper_blocks_workload_and_recovery(env, tmp_path, kind):
         assert results[0].code == "FIXTURE_RECORD_INVALID"
         assert env.ledger == []
 
+
+def test_f2_filesystem_path_bytes_survive_real_git_preparation_and_recovery(env, tmp_path):
+    raw_root = os.path.join(os.fsencode(tmp_path), b"trusted-\xff")
+    os.mkdir(raw_root)
+    root = Path(os.fsdecode(raw_root))
+    repo = GitRepo(root)
+    repo.git("init", "-q")
+    (root / "compose").mkdir()
+    trusted = b"services:\n  rustfs:\n    image: reviewed\n"
+    (root / "compose" / "good.yaml").write_bytes(trusted)
+    commit = repo.commit("non-utf8 root")
+    selection = filesystem_selection(repo)
+    assert str(selection.repository_root).endswith("trusted-\udcff")
+    assert validate_selection(selection) == selection
+
+    blob = read_trusted_blob(selection, "compose/good.yaml")
+    expected_oid = repo.git("rev-parse", commit + ":compose/good.yaml").decode("ascii").strip()
+    assert blob.content == trusted
+    assert blob.blob_oid == expected_oid
+    assert blob.size == len(trusted)
+    assert blob.content_sha256 == hashlib.sha256(trusted).hexdigest()
+
+    with engine.single_runner(env.state):
+        prepare_v2(manager_for(env), env, repo, selection=selection)
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        assert record["source_pin"]["root"] == str(selection.repository_root)
+        assert record["source_pin"]["blob_oid"] == expected_oid
+        assert record["source_pin"]["content_sha256"] == hashlib.sha256(trusted).hexdigest()
+        assert len(env.compose.calls("provision")) == 1
+        env.ledger.clear()
+        results = FixtureRecovery(
+            store=FixtureStore(env.state), registry=env.registry, clock=env.clock,
+        ).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].cleaned
+        assert env.compose.calls("inspect")
+        assert env.compose.calls("destroy")
+
+
+@pytest.mark.parametrize("producer", [
+    "top_path", "common_path", "commit_type", "blob_type", "blob_size", "hash_output",
+])
+def test_f2_malformed_git_metadata_is_a_fixed_source_error_before_effects(
+    env, tmp_path, monkeypatch, producer
+):
+    repo, _commits = make_repo(tmp_path)
+    original = fixture_source._run_git
+    state = {"triggered": False, "target": None, "type_calls": 0}
+
+    def target(args):
+        if producer == "top_path":
+            return args[:2] == ["rev-parse", "--show-toplevel"]
+        if producer == "common_path":
+            return args[:2] == ["rev-parse", "--git-common-dir"]
+        if producer == "commit_type":
+            return args[:2] == ["cat-file", "-t"] and state["type_calls"] == 1
+        if producer == "blob_type":
+            return args[:2] == ["cat-file", "-t"] and state["type_calls"] == 2
+        if producer == "blob_size":
+            return args[:2] == ["cat-file", "-s"]
+        return args[:2] == ["hash-object", "--stdin"]
+
+    def substituted(root, args, **kwargs):
+        if args[:2] == ["cat-file", "-t"]:
+            state["type_calls"] += 1
+        if not state["triggered"] and target(args):
+            state["triggered"] = True
+            state["target"] = list(args)
+            return b"\xff\n"
+        return original(root, args, **kwargs)
+
+    monkeypatch.setattr(fixture_source, "_run_git", substituted)
+    with engine.single_runner(env.state):
+        with pytest.raises(FixtureLifecycleError) as exc:
+            prepare_v2(manager_for(env), env, repo)
+        assert exc.value.code == "FIXTURE_SOURCE_INVALID"
+        assert state["triggered"]
+        expected_command = {
+            "top_path": ["rev-parse", "--show-toplevel"],
+            "common_path": ["rev-parse", "--git-common-dir"],
+            "commit_type": ["cat-file", "-t"],
+            "blob_type": ["cat-file", "-t"],
+            "blob_size": ["cat-file", "-s"],
+            "hash_output": ["hash-object", "--stdin"],
+        }[producer]
+        assert state["target"][:2] == expected_command
+        assert env.ledger == []
+        assert FixtureStore(env.state).operation_paths() == []
+
+
+def test_f2_surrogate_compose_path_is_a_fixed_source_error_before_effects(env, tmp_path):
+    repo, _commits = make_repo(tmp_path)
+    with engine.single_runner(env.state):
+        with pytest.raises(FixtureLifecycleError) as exc:
+            prepare_v2(
+                manager_for(env), env, repo,
+                specs={"container": owned_spec("compose/caf\udcff.yaml")},
+            )
+        assert exc.value.code == "FIXTURE_SOURCE_INVALID"
+        assert env.ledger == []
+        assert FixtureStore(env.state).operation_paths() == []
+
+
+def test_f2_malformed_persisted_source_pin_path_is_record_invalid(env, tmp_path):
+    repo, _commits = make_repo(tmp_path)
+    with engine.single_runner(env.state):
+        prepare_v2(manager_for(env), env, repo)
+        store = FixtureStore(env.state)
+        operation = read_operation(env, "D04-F-001-CODE")
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        damaged = json.loads(json.dumps(record))
+        damaged["source_pin"]["path"] = "compose/caf\udcff.yaml"
+        with pytest.raises(FixtureSourceError) as exc:
+            fixture_source.validate_source_pin(damaged["source_pin"])
+        assert exc.value.code == "FIXTURE_RECORD_INVALID"
+        store.write_instance(damaged)
+        operation_before = store.operation_path(operation["operation_id"]).read_bytes()
+        instance_before = store.instance_path(record["instance_id"]).read_bytes()
+        env.ledger.clear()
+        results = FixtureRecovery(
+            store=store, registry=env.registry, clock=env.clock,
+        ).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].phase == FixturePhase.UNCERTAIN.value
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert not results[0].cleaned
+        assert env.ledger == []
+        assert store.operation_path(operation["operation_id"]).read_bytes() == operation_before
+        assert store.instance_path(record["instance_id"]).read_bytes() == instance_before
+
 # ---------------------------------------------------------------------------
 # A: attestations and admission boundaries
 # ---------------------------------------------------------------------------
 
 
+def test_c1_independent_canonical_reference_pins_literal_bytes_and_sha():
+    value = {"z": "café", "a": [2, 1]}
+    literal = b'{"a":[2,1],"z":"caf\xc3\xa9"}'
+    assert reference_canonical_bytes(value) == literal
+    assert reference_digest(value) == hashlib.sha256(literal).hexdigest()
+
+    escaped = b'{"a":[2,1],"z":"caf\\u00e9"}'
+    noncompact = b'{"a": [2, 1], "z": "caf\xc3\xa9"}'
+    assert escaped != literal
+    assert noncompact != literal
+    assert hashlib.sha256(escaped).hexdigest() != reference_digest(value)
+    assert hashlib.sha256(noncompact).hexdigest() != reference_digest(value)
+
+
 def test_a1_valid_attestation_digests_gate_one_fake_provision(env, tmp_path):
     repo, _commits = make_repo(tmp_path)
+
+    def non_ascii_topology(request):
+        topology = _default_topology(request)
+        topology["environment"] = [{"name": "RUSTFS_LOG_LEVEL", "value": "café"}]
+        return topology
+
+    env.attestor.factory = non_ascii_topology
     with engine.single_runner(env.state):
         session = prepare_v2(manager_for(env), env, repo)
         record = read_instances(env, "D04-F-001-CODE")[0]
         assert record["schema"] == SCHEMA_V2
-        assert record["topology_digest"] == canonical_digest(record["topology"])
-        assert record["binding_digest"] == canonical_digest(record["binding"])
+        assert record["topology"]["environment"] == [
+            {"name": "RUSTFS_LOG_LEVEL", "value": "café"},
+        ]
+        assert record["topology_digest"] == reference_digest(record["topology"])
+        assert record["binding_digest"] == reference_digest(record["binding"])
         assert record["binding"]["topology_digest"] == record["topology_digest"]
         assert record["binding"]["instance_id"] == record["instance_id"]
         assert record["binding"]["operation_id"] == record["operation_id"]
+        escaped_topology_digest = hashlib.sha256(
+            json.dumps(
+                record["topology"], sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        assert escaped_topology_digest != record["topology_digest"]
         assert len(env.compose.calls("provision")) == 1
         assert len(env.compose.calls("destroy")) == 0
         session.abort()
@@ -766,6 +950,129 @@ def test_a2_perturbed_attestation_pins_are_uncertain_without_callbacks(env, tmp_
         assert not results[0].cleaned
         assert env.ledger == []
         assert FixtureStore(env.state).read_instance(record["instance_id"]) is not None
+
+
+@pytest.mark.parametrize(("kind", "detail"), [
+    ("stale_topology_digest", "symbolic topology digest does not match its object"),
+    ("stale_topology_content", "symbolic topology digest does not match its object"),
+    ("stale_binding_content", "instance binding digest does not match its object"),
+])
+def test_a2_stale_digest_is_the_first_rejection_and_blocks_every_effect(
+    env, tmp_path, kind, detail
+):
+    repo, _commits = make_repo(tmp_path)
+    with engine.single_runner(env.state):
+        session = prepare_v2(manager_for(env), env, repo)
+        assert len(env.compose.calls("provision")) == 1
+        env.ledger.clear()
+        store = FixtureStore(env.state)
+        operation = read_operation(env, "D04-F-001-CODE")
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        assert record["topology_digest"] == reference_digest(record["topology"])
+        assert record["binding_digest"] == reference_digest(record["binding"])
+
+        damaged = json.loads(json.dumps(record))
+        if kind == "stale_topology_digest":
+            damaged["topology_digest"] = "0" * 64
+            assert damaged["topology_digest"] != reference_digest(damaged["topology"])
+        elif kind == "stale_topology_content":
+            damaged["topology"]["healthcheck"]["retries"] = 4
+            assert damaged["topology"] != record["topology"]
+            assert damaged["topology_digest"] == reference_digest(record["topology"])
+            assert damaged["topology_digest"] != reference_digest(damaged["topology"])
+        else:
+            damaged["binding"]["container_name"] = "alternate-" + record["instance_id"]
+            assert damaged["binding"] != record["binding"]
+            assert damaged["binding_digest"] == reference_digest(record["binding"])
+            assert damaged["binding_digest"] != reference_digest(damaged["binding"])
+        store.write_instance(damaged)
+        operation_before = store.operation_path(operation["operation_id"]).read_bytes()
+        instance_before = store.instance_path(record["instance_id"]).read_bytes()
+        env.ledger.clear()
+
+        with pytest.raises(FixtureLifecycleError) as exc:
+            fixture_lifecycle._validate_instance(
+                damaged,
+                expected_operation_id=operation["operation_id"],
+                store=store,
+                operation=operation,
+            )
+        assert exc.value.code == "FIXTURE_RECORD_INVALID"
+        assert exc.value.detail == detail
+
+        results = FixtureRecovery(
+            store=store, registry=env.registry, clock=env.clock,
+        ).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].phase == FixturePhase.UNCERTAIN.value
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert not results[0].cleaned
+        assert env.ledger == []
+        assert store.operation_path(operation["operation_id"]).read_bytes() == operation_before
+        assert store.instance_path(record["instance_id"]).read_bytes() == instance_before
+
+        callbacks: list[str] = []
+        with pytest.raises(FixtureLifecycleError):
+            session.run_workload(
+                qualify=lambda connections: callbacks.append("qualify"),
+                admit=lambda connections: callbacks.append("admit"),
+                launch=lambda: callbacks.append("launch"),
+                quiesce=lambda identity, timeout: callbacks.append("quiesce"),
+                observe=lambda identity: "EXITED",
+            )
+        assert callbacks == []
+        assert env.ledger == []
+
+        report = fixture_lifecycle._cleanup_operation(
+            store=store,
+            registry=env.registry,
+            operation=operation,
+            instances=[damaged],
+            workload_cleared=True,
+            error=None,
+        )
+        assert report.phase == FixturePhase.UNCERTAIN.value
+        assert env.ledger == []
+        assert store.operation_path(operation["operation_id"]).read_bytes() == operation_before
+        assert store.instance_path(record["instance_id"]).read_bytes() == instance_before
+
+        view = store.redacted_operation("D04-F-001-CODE")
+        assert view["phase"] == FixturePhase.UNCERTAIN.value
+        assert view["phase"] not in (
+            FixturePhase.READY.value, FixturePhase.CLEANED.value,
+        )
+        assert env.ledger == []
+
+
+def test_a2_disposable_topology_digest_guard_bypass_reaches_fake_inspect(
+    env, tmp_path, monkeypatch
+):
+    repo, _commits = make_repo(tmp_path)
+    with engine.single_runner(env.state):
+        prepare_v2(manager_for(env), env, repo)
+        store = FixtureStore(env.state)
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        damaged = json.loads(json.dumps(record))
+        damaged["topology"]["healthcheck"]["retries"] = 4
+        assert damaged["topology_digest"] != reference_digest(damaged["topology"])
+        store.write_instance(damaged)
+        env.ledger.clear()
+
+        original_digest = fixture_lifecycle.canonical_digest
+
+        def stale_topology_digest(value):
+            if value == damaged["topology"]:
+                return record["topology_digest"]
+            return original_digest(value)
+
+        monkeypatch.setattr(
+            fixture_lifecycle, "canonical_digest", stale_topology_digest,
+        )
+        results = FixtureRecovery(
+            store=store, registry=env.registry, clock=env.clock,
+        ).reconcile(operation_id="D04-F-001-CODE")
+        assert env.compose.calls("inspect")
+        assert env.compose.calls("destroy")
+        assert results[0].cleaned
 
 
 def test_a3_unsorted_duplicate_and_missing_trusted_inputs_are_rejected(env, tmp_path):
@@ -1487,7 +1794,7 @@ def test_t3_persisted_collision_retains_evidence_and_blocks_effects(env, tmp_pat
         records = read_instances(env, "D04-F-001-CODE")
         damaged = json.loads(json.dumps(records[1]))
         damaged["binding"]["container_name"] = records[0]["binding"]["container_name"]
-        damaged["binding_digest"] = canonical_digest(damaged["binding"])
+        damaged["binding_digest"] = reference_digest(damaged["binding"])
         for record in (records[0], damaged):
             fixture_lifecycle._validate_instance(
                 record,

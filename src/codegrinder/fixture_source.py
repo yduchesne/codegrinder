@@ -240,7 +240,40 @@ def canonical_path(value: object, code: str = "FIXTURE_SOURCE_INVALID") -> Path:
         raise _fail(code, "trusted source path is invalid")
     if not value.is_absolute():
         raise _fail(code, "trusted source path is not absolute")
-    return Path(os.path.realpath(os.path.abspath(value)))
+    try:
+        return Path(os.path.realpath(os.path.abspath(value)))
+    except (UnicodeError, ValueError):
+        raise _fail(code, "trusted source path is invalid") from None
+    except OSError:
+        if code == "FIXTURE_RECORD_INVALID":
+            raise _fail(code, "trusted source path is invalid") from None
+        raise _fail("FIXTURE_SOURCE_UNAVAILABLE", "trusted repository path is unavailable") from None
+
+
+def _path_line(raw: bytes) -> str:
+    """Decode one Git filesystem path line without losing undecodable bytes."""
+    if not raw.endswith(b"\n"):
+        raise _fail("FIXTURE_SOURCE_INVALID", "Git repository path evidence is malformed")
+    line = raw[:-1]
+    if not line or b"\n" in line:
+        raise _fail("FIXTURE_SOURCE_INVALID", "Git repository path evidence is malformed")
+    try:
+        return os.fsdecode(line)
+    except (UnicodeError, ValueError):
+        raise _fail("FIXTURE_SOURCE_INVALID", "Git repository path evidence is malformed") from None
+
+
+def _ascii_line(raw: bytes) -> str:
+    """Decode one strict printable-ASCII Git metadata line."""
+    if not raw.endswith(b"\n"):
+        raise _fail("FIXTURE_SOURCE_INVALID", "Git object evidence was rejected")
+    line = raw[:-1]
+    if not line or b"\n" in line or any(byte < 0x21 or byte > 0x7E for byte in line):
+        raise _fail("FIXTURE_SOURCE_INVALID", "Git object evidence was rejected")
+    try:
+        return line.decode("ascii")
+    except UnicodeDecodeError:
+        raise _fail("FIXTURE_SOURCE_INVALID", "Git object evidence was rejected") from None
 
 
 def validate_selection_record(value: object) -> dict:
@@ -275,27 +308,31 @@ def validate_selection(selection: object) -> TrustedSourceSelection:
     commit = selection.commit
     if not isinstance(commit, str) or not _OID.fullmatch(commit):
         raise _fail("FIXTURE_SOURCE_INVALID", "trusted source commit is not a full object ID")
-    top = _run_git(root, ["rev-parse", "--show-toplevel"]).decode("utf-8", "strict").strip()
+    top = _path_line(_run_git(root, ["rev-parse", "--show-toplevel"]))
     if os.path.realpath(top) != str(root):
         raise _fail("FIXTURE_SOURCE_INVALID", "trusted root is not the repository top level")
-    common_output = _run_git(root, ["rev-parse", "--git-common-dir"]).decode("utf-8", "strict").strip()
+    common_output = _path_line(_run_git(root, ["rev-parse", "--git-common-dir"]))
     resolved_common = Path(common_output)
     if not resolved_common.is_absolute():
         resolved_common = root / resolved_common
     if os.path.realpath(resolved_common) != str(common):
         raise _fail("FIXTURE_SOURCE_INVALID", "trusted common directory does not match the repository")
-    kind = _run_git(root, ["cat-file", "-t", commit]).decode("ascii", "strict").strip()
+    kind = _ascii_line(_run_git(root, ["cat-file", "-t", commit]))
     if kind != "commit":
         raise _fail("FIXTURE_SOURCE_INVALID", "trusted source OID is not a commit")
     return TrustedSourceSelection(root, common, commit)
 
 
-def _components(path: object) -> list[str]:
+def _components(path: object, code: str = "FIXTURE_SOURCE_INVALID") -> list[str]:
     if not isinstance(path, str) or not path or path.startswith("/") or "\\" in path or _CONTROL.search(path):
-        raise _fail("FIXTURE_SOURCE_INVALID", "trusted source path is malformed")
+        raise _fail(code, "trusted source path is malformed")
+    try:
+        path.encode("utf-8", "strict")
+    except UnicodeEncodeError:
+        raise _fail(code, "trusted source path is not valid UTF-8") from None
     parts = path.split("/")
     if any(part in ("", ".", "..") for part in parts):
-        raise _fail("FIXTURE_SOURCE_INVALID", "trusted source path is malformed")
+        raise _fail(code, "trusted source path is malformed")
     return parts
 
 
@@ -305,7 +342,10 @@ def _tree_entry(root: Path, commit: str, path: str, *, directory: bool) -> tuple
         args.append("-d")
     args.extend([commit, "--", path])
     raw = _run_git(root, args)
-    expected = path.encode("utf-8")
+    try:
+        expected = path.encode("utf-8", "strict")
+    except UnicodeEncodeError:
+        raise _fail("FIXTURE_SOURCE_INVALID", "trusted source path is not valid UTF-8") from None
     for entry in raw.split(b"\0"):
         if not entry:
             continue
@@ -340,10 +380,10 @@ def read_trusted_blob(selection: object, path: object) -> SourceBlob:
         elif mode != "040000" or kind != "tree":
             raise _fail("FIXTURE_SOURCE_INVALID", "trusted intermediate path is not a tree")
     assert oid is not None and isinstance(path, str)
-    kind = _run_git(selected.repository_root, ["cat-file", "-t", oid]).decode("ascii", "strict").strip()
+    kind = _ascii_line(_run_git(selected.repository_root, ["cat-file", "-t", oid]))
     if kind != "blob":
         raise _fail("FIXTURE_SOURCE_INVALID", "trusted object is not a blob")
-    raw_size = _run_git(selected.repository_root, ["cat-file", "-s", oid]).decode("ascii", "strict").strip()
+    raw_size = _ascii_line(_run_git(selected.repository_root, ["cat-file", "-s", oid]))
     if not raw_size.isdigit():
         raise _fail("FIXTURE_SOURCE_INVALID", "trusted blob size is malformed")
     size = int(raw_size)
@@ -352,9 +392,10 @@ def read_trusted_blob(selection: object, path: object) -> SourceBlob:
     content = _run_git(selected.repository_root, ["cat-file", "blob", oid], max_output=MAX_BLOB_BYTES)
     if len(content) != size:
         raise _fail("FIXTURE_SOURCE_INVALID", "trusted blob size does not match its object")
-    hashed = _run_git(
-        selected.repository_root, ["hash-object", "--stdin", "--no-filters"], input_bytes=content
-    ).decode("ascii", "strict").strip()
+    hashed = _ascii_line(_run_git(
+        selected.repository_root, ["hash-object", "--stdin", "--no-filters"],
+        input_bytes=content,
+    ))
     if hashed != oid:
         raise _fail("FIXTURE_SOURCE_INVALID", "trusted blob object ID does not match its bytes")
     digest = hashlib.sha256(content).hexdigest()
@@ -385,7 +426,7 @@ def validate_source_pin(value: object) -> dict:
         "root": value["root"], "common_directory": value["common_directory"], "commit": value["commit"],
     })
     path = value["path"]
-    _components(path)
+    _components(path, "FIXTURE_RECORD_INVALID")
     if not isinstance(value["blob_oid"], str) or not _OID.fullmatch(value["blob_oid"]):
         raise _fail("FIXTURE_RECORD_INVALID", "trusted blob object ID is malformed")
     if type(value["size"]) is not int or not 0 <= value["size"] <= MAX_BLOB_BYTES:
