@@ -298,7 +298,7 @@ execution definition still requires explicit state reconciliation.
 6. **Fix up** via the selected coding adapter when necessary, within a limited budget; apply the same mandatory local-check contract and independently repeat verification and review.
 7. **Wait for merge** and required checks. Only GitHub-confirmed merges advance the roadmap.
 
-The run is pinned to the parsed roadmap execution definition and effective authoring guide. TOML configuration is operational: stop the runner, change supported agent models, reasoning effort, adapters, routes, limits or other valid settings, and run or resume normally. Configuration revisions and per-attempt identities are recorded for audit, not used as a workflow-wide authorization gate. Previous attempts, plans, verification and review evidence remain intact. See [configuration changes](docs/CONFIGURATION.md#change-configuration-during-a-workflow). Runtime state, plans, session traces, and logs reside outside the checkout under `${XDG_STATE_HOME:-~/.local/state}/codegrinder/<stable-repo-roadmap-id>/`. A lock blocks concurrent execution of the same workflow.
+The run is pinned to the parsed roadmap execution definition. TOML configuration and the effective authoring guide are operational: stop the runner, change supported agent models, reasoning effort, adapters, routes, limits or the authoring guide, and run or resume normally. Each invocation freezes the current valid guide for future agent attempts. Configuration revisions, guide changes and per-attempt identities are recorded for audit, not used as a workflow-wide authorization gate. Previous attempts, plans, verification and review evidence remain intact. See [configuration changes](docs/CONFIGURATION.md#change-configuration-during-a-workflow). Runtime state, plans, session traces, and logs reside outside the checkout under `${XDG_STATE_HOME:-~/.local/state}/codegrinder/<stable-repo-roadmap-id>/`. A lock blocks concurrent execution of the same workflow.
 
 The roadmap supplies the default `merge-mode` and required CI checks. Optional `[workflow].merge_mode` in TOML overrides the default; `grind run --merge-mode manual|auto` has highest precedence. Effective `auto` prefers a direct squash merge, using GitHub auto-merge only when needed and enabled, after accepted review and passing required checks; effective `manual` makes no merge request. GitHub protection/approval rules remain authoritative, and both modes advance only after **GitHub confirms the merge**. Switch policy between invocations without resetting the workflow. Manual mode does not cancel an already enabled auto-merge; cancel it explicitly with `gh pr merge PR_NUMBER --disable-auto` if desired. See [Getting started: run or resume the next PR Cycle](docs/GETTING_STARTED.md#6-run-or-resume-the-next-pr-cycle) and [Merge policy](docs/CONFIGURATION.md#merge-policy-automatic-first-manual-second).
 
@@ -681,8 +681,10 @@ retries coding against the approved plan if the worktree is unchanged.
 It preserves partial edits and sends them through corrective planning.
 The new coding attempt must produce its own report and pass verification.
 
-You can omit a previous `--guide` when Codegrinder can verify the original
-guide. Keep that file in place. See [coding recovery](docs/TROUBLESHOOTING.md#recover-a-failed-coding-attempt)
+Select a maintained project guide using `[plan.guide].path` in TOML or
+`--guide`; its current contents apply to future attempts. You can omit a
+previous `--guide` when Codegrinder can verify the original saved explicit
+selection. See [coding recovery](docs/TROUBLESHOOTING.md#recover-a-failed-coding-attempt)
 and [guide selection on restart](docs/CONFIGURATION.md#reusing-a-guide-on-restart).
 
 ### Continue after a planning blocker

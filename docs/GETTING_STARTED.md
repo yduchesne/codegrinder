@@ -406,7 +406,7 @@ waiting in `WAIT_MERGE`. A concurrent invocation using the same
 Workflow state stops with `ANOTHER_RUNNER_ACTIVE`. Do not start a
 second runner to make Codegrinder move forward.
 
-The roadmap execution definition and effective guide content remain pinned. Stop the runner before editing TOML or changing merge policy, then run again with the desired settings. Model, adapter, reasoning effort and routing changes apply to future attempts; consumed attempts and historical evidence are preserved. No old TOML is required. Manual mode does not cancel an existing GitHub auto-merge request; explicitly disable it with `gh pr merge PR_NUMBER --disable-auto` if needed. See [configuration changes](CONFIGURATION.md#change-configuration-during-a-workflow). You may update a PR's optional Status annotation between invocations.
+The roadmap execution definition remains pinned. Stop the runner before editing TOML, updating the selected authoring guide or changing merge policy, then run or resume with the desired settings. Model, adapter, reasoning effort, routing and valid guide changes apply to future attempts; consumed attempts, frozen plans and historical evidence are preserved. No old TOML is required. Manual mode does not cancel an existing GitHub auto-merge request; explicitly disable it with `gh pr merge PR_NUMBER --disable-auto` if needed. See [configuration changes](CONFIGURATION.md#change-configuration-during-a-workflow). You may update a PR's optional Status annotation between invocations.
 Marking it blocked, failed or stopped holds execution without changing the
 saved checkpoint; completion labels still require a verified merge.
 Run `grind explain -c roadmap -d` to inspect declared statuses, saved stages and effective

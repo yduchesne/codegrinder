@@ -484,6 +484,47 @@ def test_plain_run_reopens_legacy_explicit_guide_under_the_runner_lock(scenario,
         os.umask(mask)
 
 
+def test_coding_recovery_adopts_new_guide_without_rewriting_old_attempt(scenario):
+    before = scenario.stop(EMPTY, published=True, partial=True)
+    first = scenario.workers[-1]
+    record = before["execution"]
+    old_audit = scenario.audit.read_bytes()
+    old_plan = first.artifact(PID) / before["active_plan"]
+    old_plan_bytes = old_plan.read_bytes()
+    old_prompt = Path(record["prompt_input"]["path"])
+    old_manifest = Path(record["prompt_input"]["manifest_path"])
+    prompt_bytes, manifest_bytes = old_prompt.read_bytes(), old_manifest.read_bytes()
+    old_revision = first.state["configuration_revisions"][record["configuration_revision"]]
+    # Select the project's version-controlled guide, as with [plan.guide].path.
+    project_guide = scenario.context.repo / "detailed-guide.md"
+    project_guide.write_text("Updated project planning guide")
+    scenario.context = replace(scenario.context, guide=project_guide)
+    again = scenario.worker()
+    assert again.guide_hash != first.guide_hash
+    assert again.run() == 0
+    assert again.entry(PID)["stage"] == "DONE"
+    assert again.entry(PID)["pr_number"] == before["pr_number"]
+    assert "Updated project planning guide" in scenario.planner.calls[-1].prompt
+    assert "Updated project planning guide" in scenario.reviewer.calls[-1].prompt
+    assert "Original planning guide" not in scenario.planner.calls[-1].prompt
+    assert old_plan.read_bytes() == old_plan_bytes
+    assert scenario.audit.read_bytes() == old_audit
+    assert old_prompt.read_bytes() == prompt_bytes
+    assert old_manifest.read_bytes() == manifest_bytes
+    assert first.guide_snapshot.read_bytes() == b"Original planning guide"
+    assert again.guide_snapshot.read_bytes() == b"Updated project planning guide"
+    assert again.state["configuration_revisions"][record["configuration_revision"]] == old_revision
+    for task in (scenario.planner.calls[-1], scenario.reviewer.calls[-1]):
+        manifest = json.loads(Path(task.prompt_input.manifest_path).read_text())
+        guides = [source for source in manifest["sources"] if source["role"] == "effective_authoring_guide"]
+        assert len(guides) == 1
+        assert guides[0]["sha256"] == again.guide_hash
+        assert guides[0]["path"] == str(again.guide_snapshot)
+        audit = json.loads(again._attempt_path(PID, task.attempt_id).read_text())
+        revision = again.state["configuration_revisions"][audit["configuration_revision"]]
+        assert revision["authoring_guide"]["sha256"] == again.guide_hash
+
+
 class BackoffClock:
     """A deterministic wall/monotonic clock; no test waits for a real outage."""
 

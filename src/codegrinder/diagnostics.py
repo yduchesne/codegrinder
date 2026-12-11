@@ -34,7 +34,9 @@ from .prompt_templates import (
     PromptSelectionInfo, describe_prompt_inventory, describe_prompt_selections,
     inspect_prompt_selections, prompt_search_roots,
 )
-from .authoring_guides import AuthoringGuideError, GuideSelection, resolve_authoring_guide
+from .authoring_guides import (
+    AuthoringGuideError, GuideSelection, guide_changed, resolve_authoring_guide, saved_guide_valid,
+)
 from .diagnostic_state import (_error_code, _read_state, describe_state_inventory, review_response_details, safe_text)
 
 CATEGORY_DESCRIPTIONS = {
@@ -389,6 +391,8 @@ def _guide_summary(snapshot: DiagnosticSnapshot, *, details: bool, include_sourc
                 lines.append(f"      {len(item.data)} bytes, sha256={hashlib.sha256(item.data).hexdigest()}")
     if details:
         lines.append(f"  Authoring guide SHA-256: {selection.sha256}")
+        if snapshot.state_dir is not None:
+            lines.append(f"  Effective frozen guide: {safe_text(selection.snapshot_path(snapshot.state_dir))} (materialized on run)")
     return lines
 
 
@@ -605,13 +609,19 @@ def _input_consistency(snapshot: DiagnosticSnapshot) -> tuple[list[str], bool]:
     status = roadmap_input_status(state, roadmap.raw_sha256, roadmap.definition_sha256,
                                   legacy_roadmap_definitions(roadmap.config))
     selection, _ = snapshot.selected_guide
-    changed = ["guide"] if state.get("guide_sha256") != (selection.sha256 if selection is not None else None) else []
+    changed = ["guide"] if selection is None or not saved_guide_valid(state) else []
     config_status = configuration_input_status(
         state, snapshot.config.sha256, snapshot.config.definition_sha256,
         snapshot.config.legacy_prefix_sha256s,
         current_data=snapshot.config.definition_data, current_limits=snapshot.config.attempt_limits,
     )
     lines: list[str] = []
+    if changed:
+        lines.append("  Authoring guide fingerprint: INVALID (saved digest or current source)")
+    elif selection is not None and guide_changed(state, selection):
+        lines.append("  Authoring guide fingerprint: CHANGED (current valid guide applies to future attempts)")
+        lines.append(f"    Saved SHA-256: {safe_text(state.get('guide_sha256'))}")
+        lines.append(f"    Current SHA-256: {selection.sha256}")
     if config_status in {"DEFINITION_CHANGED", "INVALID", "LEGACY_CHANGED"}:
         lines.append("  Configuration fingerprint: CHANGED (current validated settings apply to future attempts)")
     elif config_status == "BUDGET_INCREASE":
@@ -799,6 +809,20 @@ def _state_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]
             revisions = state.get("configuration_revisions")
             if isinstance(revisions, list) and revisions:
                 lines.append(f"  Recorded configuration revisions: {len(revisions)} (latest index {len(revisions) - 1})")
+            guide_history = state.get("guide_input_history", [])
+            if isinstance(guide_history, list):
+                lines.append(f"  Recorded authoring guide changes: {len(guide_history)}")
+                if guide_history and isinstance(guide_history[-1], dict):
+                    change = guide_history[-1]
+                    for label, key in (("Previous", "from"), ("Current", "to")):
+                        revision = change.get(key)
+                        if isinstance(revision, dict):
+                            lines.append(f"    {label} guide SHA-256: {safe_text(revision.get('sha256'))}")
+                            sources = revision.get("sources")
+                            if isinstance(sources, list):
+                                for source in sources:
+                                    if isinstance(source, dict):
+                                        lines.append(f"      {safe_text(source.get('path'))}")
             policy = state.get("merge_policy")
             if isinstance(policy, dict):
                 lines.append(f"  Last applied merge mode (saved): {safe_text(policy.get('mode'))} "

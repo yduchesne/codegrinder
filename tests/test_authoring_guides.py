@@ -68,7 +68,8 @@ class TestAuthoringGuides(unittest.TestCase):
             self.assertIn(str(original), result)
             self.assertIn(first.guide_hash, result)
         self.assertEqual(before, first.state_file.read_bytes())
-        self.assertFalse((self.state / "guide-inputs").exists())
+        self.assertEqual([first.guide_snapshot], list((self.state / "guide-inputs").iterdir()))
+        self.assertEqual(b"# Original guide", first.guide_snapshot.read_bytes())
         for _ in range(2):
             restarted = self.worker()
             self.assertEqual(original, restarted.guide)
@@ -83,16 +84,21 @@ class TestAuthoringGuides(unittest.TestCase):
         self.worker(original)
         wrong = self.project / "different.md"
         wrong.write_text("# Other")
-        with self.assertRaisesRegex(StopWorkflow, "GUIDE_CHANGED"):
-            self.worker(wrong)
         conf = self.project / "grind.toml"
         conf.write_text('[plan.guide]\npath="different.md"\n')
         result = explain(load_config(conf, cwd=self.project), repo=self.project, state_dir=self.state,
                          roadmap=SAMPLE)
-        self.assertIn("Input consistency: CHANGED (guide)", result)
+        self.assertIn("Authoring guide fingerprint: CHANGED", result)
+        self.assertIn("Input consistency: MATCH", result)
         self.assertNotIn("verified saved explicit guide", result)
+        # A valid explicit path switches the source and pins the new bytes.
+        switched = self.worker(wrong)
+        self.assertEqual(wrong, switched.guide)
+        self.assertEqual(b"# Other", switched.guide_snapshot.read_bytes())
+        self.assertEqual(str(original), switched.state["guide_input_history"][-1]["from"]["sources"][0]["path"])
+        self.assertEqual(str(wrong), switched.state["guide_input_history"][-1]["to"]["sources"][0]["path"])
         original.unlink()
-        self.assertEqual(self.put(self.primary, b"# Original"), self.worker().guide)
+        self.assertEqual(self.put(self.primary, b"# Other"), self.worker().guide)
 
     def test_legacy_automatic_guides_are_never_reclassified_as_explicit(self):
         self.put(self.package, b"# Old")
@@ -108,8 +114,10 @@ class TestAuthoringGuides(unittest.TestCase):
             first.state.pop("guide_explicit")
             first.save()
             self.put(self.primary, b"# New")
-            with self.assertRaisesRegex(StopWorkflow, "GUIDE_CHANGED"):
-                self.worker()
+            restarted = self.worker()
+            self.assertEqual("# New", restarted.guide_text)
+            self.assertFalse(restarted.state["guide_explicit"])
+            self.assertEqual(1, len(restarted.state["guide_input_history"]))
 
     def test_saved_explicit_source_rejects_changed_missing_and_symlinked_files(self):
         self.put(self.primary, b"# Automatic")
@@ -250,9 +258,53 @@ class TestAuthoringGuides(unittest.TestCase):
             self.assertEqual("cumulative", worker.state["guide_lookup"])
             original = worker.guide.read_bytes()
             self.put(self.package, b"# Changed package")
-            with self.assertRaisesRegex(StopWorkflow, "GUIDE_CHANGED"):
-                DefaultOrchestrator(context)
+            updated = DefaultOrchestrator(context)
+            self.addCleanup(updated.logs.close)
             self.assertEqual(original, worker.guide.read_bytes())
+            self.assertIn("# Changed package", updated.guide_text)
+            self.assertNotEqual(worker.guide, updated.guide)
+            self.assertEqual(updated.guide_snapshot, updated.guide)
+            history = updated.state["guide_input_history"]
+            self.assertEqual(worker.guide_hash, history[-1]["from"]["sha256"])
+            self.assertEqual(updated.guide_hash, history[-1]["to"]["sha256"])
+
+    def test_legacy_checkpoint_reconciles_without_reconstructing_old_guide(self):
+        original = self.root / "original.md"
+        original.write_text("# Previous")
+        first = self.worker(original)
+        old_digest = first.guide_hash
+        # Emulate a checkpoint from before guide reconciliation. Old attempt
+        # manifests remain authoritative; the old effective bytes may be gone.
+        first.state.pop("guide_snapshot")
+        first.state.pop("guide_input_history")
+        for revision in first.state["configuration_revisions"]:
+            revision.pop("authoring_guide")
+        old_revisions = json.loads(json.dumps(first.state["configuration_revisions"]))
+        first.guide_snapshot.unlink()
+        first.save()
+        original.write_text("# Current")
+        restarted = self.worker(original)
+        self.assertEqual(old_revisions, restarted.state["configuration_revisions"][:-1])
+        history = restarted.state["guide_input_history"]
+        self.assertEqual(old_digest, history[0]["from"]["sha256"])
+        self.assertIsNone(history[0]["from"]["snapshot"])
+        self.assertFalse(first.guide_snapshot.exists())
+        self.assertEqual(b"# Current", restarted.guide_snapshot.read_bytes())
+        self.assertEqual(restarted.state["configuration_revisions"],
+                         self.worker(original).state["configuration_revisions"])
+        self.assertEqual(history, self.worker(original).state["guide_input_history"])
+
+    def test_identical_bytes_new_explicit_path_records_provenance_change(self):
+        original = self.root / "original.md"
+        other = self.project / "guide.md"
+        for path in (original, other):
+            path.write_text("# Shared guide")
+        first = self.worker(original)
+        again = self.worker(other)
+        self.assertEqual(first.guide_hash, again.guide_hash)
+        self.assertEqual(first.guide_snapshot, again.guide_snapshot)
+        self.assertEqual(1, len(again.state["guide_input_history"]))
+        self.assertNotEqual(first.configuration_revision, again.configuration_revision)
 
     def test_explain_resolves_without_materializing_composite(self):
         self.put(self.primary, b"# Local")

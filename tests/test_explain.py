@@ -157,6 +157,17 @@ class TestExplain(unittest.TestCase):
         self.assertNotIn("Recovery: INPUTS_CHANGED", output)
         self.assertEqual(before, (self.state / "state.json").read_bytes())
 
+    def test_explain_changed_valid_guide_is_not_a_recovery_blocker(self):
+        self.saved({"PR-001": {"stage": "WAIT_MERGE"}})
+        before = (self.state / "state.json").read_bytes()
+        self.guide.write_text("Updated authoring guide")
+        output = self.run_explain()
+        self.assertIn("Authoring guide fingerprint: CHANGED", output)
+        self.assertIn("Input consistency: MATCH", output)
+        self.assertIn("Recommended command: grind run", output)
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+        self.assertFalse((self.state / "guide-inputs").exists())
+
     def test_explain_changed_inputs_and_unknown_state_do_not_recommend_execution(self):
         self.saved({"PR-001": {"stage": "WAIT_MERGE"}}, changes={"guide_sha256": "different"})
         output = self.run_explain()

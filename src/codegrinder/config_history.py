@@ -8,6 +8,8 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
+from .authoring_guides import saved_guide
+
 
 def saved_configuration(state: dict) -> dict:
     return {
@@ -16,6 +18,7 @@ def saved_configuration(state: dict) -> dict:
         "agents": deepcopy(state.get("agents")),
         "attempt_routes": deepcopy(state.get("attempt_routes")),
         "attempt_limits": deepcopy(state.get("attempt_limits")),
+        "authoring_guide": deepcopy(saved_guide(state)),
         # Legacy checkpoints did not save the parsed TOML.
         "definition_data": None,
     }

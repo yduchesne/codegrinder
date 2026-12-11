@@ -550,10 +550,12 @@ within 1–100; consumed attempts never reset, and no new attempt can
 start when its count is at or above its current limit. Route thresholds
 must still satisfy the configured limits.
 
-The roadmap definition and effective authoring guide content remain
-separate execution contracts. Changing their paths or effective guide
-contents does not bypass the existing roadmap/guide rules. Changing
-the TOML's roadmap path selects that roadmap's own workflow state.
+The roadmap definition remains a separate execution contract and its
+amendment rules are unchanged. Changing the TOML's roadmap path selects
+that roadmap's own workflow state. The effective authoring guide is
+operational: validated changes to its contents, sources or lookup mode
+apply to new attempts, including REPLAN and REVIEW within the same PR.
+Existing plans, responses and prompt manifests remain immutable.
 
 Configuration fingerprints are audit information, not an admission
 gate. Codegrinder records configuration revisions and the actual agent
@@ -967,8 +969,8 @@ stopped roadmap nor `--ci` authorizes a roadmap amendment. The command also acce
 and `--merge-mode manual|auto`, using the normal path and merge-policy
 rules. It does not accept `--force`. It resumes only the identified PR,
 not the remaining roadmap. The execution definition (except a validated
-explicit amendment) and guide remain pinned; the current validated TOML
-controls future attempts without modifying historical evidence. See [Roadmaps](ROADMAP.md#amend-a-roadmap-after-a-planning-blocker)
+explicit amendment) remains pinned; the current validated TOML and
+effective authoring guide control future attempts without modifying historical evidence. See [Roadmaps](ROADMAP.md#amend-a-roadmap-after-a-planning-blocker)
 for the exact compatibility policy.
 
 See [Workarounds: continue after a planning blocker](TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker)
@@ -1076,39 +1078,53 @@ silently fall back. Automatically discovered root and file symlinks are
 rejected. Guides are limited to 1 MiB per file and 4 MiB combined.
 An explicit missing guide is an error even if the packaged default exists.
 
-The effective guide is frozen in memory and included in planning, replanning
-and review prompts. For a single guide, `{{PATH_AUTHORING_GUIDE}}` is its
-absolute source path. For multiple guides, the orchestrator creates a
-private immutable combined file under `<state-dir>/guide-inputs/`, named
-by its SHA-256 digest, and uses its absolute path. The effective guide hash
-and the actual source fingerprints are recorded; changing the effective
-guide during a saved workflow requires explicit reconciliation.
-`grind explain -c prompts -d` shows the lookup mode, ordered selected paths, effective
-guide path and digest without creating that file or changing state.
+The effective guide is frozen for each invocation, included in planning,
+replanning and review prompts, and stored in a private immutable file
+`<state-dir>/guide-inputs/<sha256>.md` (including for a single source).
+`{{PATH_AUTHORING_GUIDE}}` points to that frozen file. Source paths and
+fingerprints, effective digest, selection mode and snapshot are recorded
+in each new configuration revision; existing revisions and attempt
+manifests are not rewritten. Guide changes are also recorded in
+`guide_input_history` with the prior and new provenance. If a pre-upgrade
+checkpoint lacks an old snapshot, its original digest, available source
+metadata and prompt artifacts are retained; old bytes are not fabricated.
+`grind explain -c prompts -d` shows the selection and prospective frozen
+path without creating it; `grind explain -c state -d` shows saved guide
+changes.
 
 ### Reusing a guide on restart
 
-An existing workflow still requires the exact original guide contents.
-When you omit both `--guide` and `[plan.guide].path`, Codegrinder first
-checks automatic discovery. If that guide matches the saved SHA-256, it
-uses it. If discovery finds no guide or finds different valid contents,
-Codegrinder can reuse a single previously explicit guide. It checks the
-original absolute path without following symlinks and verifies both the
-recorded size and SHA-256 against the saved source and effective guide.
-It never accepts a new guide just because the old one is unavailable.
+To maintain a project-owned guide, set its repository-relative path in
+the workflow's TOML (paths resolve against the invocation CWD):
 
-For example, if you started with `grind run --guide ~/original-guide.md`,
-leave that file in place. On restart, `grind explain -c prompts -d` shows
-which guide was selected. You can then use `grind run` without the flag.
-An explicit CLI or TOML choice still takes precedence and must match the
-saved guide. An invalid automatic candidate still stops resolution.
+```toml
+[plan.guide]
+path = "docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md"
+```
 
-Older checkpoints lack the explicit-selection flag. Codegrinder can
-recognize a single pinned source from exclusive lookup when its filename
-differs from `pr_planning_authoring_guide.md`. If an older explicit guide
-has that standard name and discovery cannot match it, provide its path
-once with the updated CLI. Subsequent invocations can verify the saved
-selection. Keep the original bytes available throughout the workflow.
+Stop the existing runner before updating the guide or changing its
+selection. Ordinary `grind run` or the applicable `grind resume` command
+will adopt the new valid guide and record the change. No extra acceptance
+flag or state edit is needed. An unchanged configuration/guide does not
+append another revision. A new guide does not replan an already approved
+plan, reopen a completed review, change the roadmap or waive a recovery
+check. New planning and review attempts receive the updated guide.
+
+When you omit both `--guide` and `[plan.guide].path`, Codegrinder checks
+automatic discovery. A matching discovered guide is usable. If there
+was no previously explicit source, a new valid automatic selection can
+be adopted. If a saved exclusive explicit source would otherwise be
+replaced, Codegrinder instead tries to reopen that original absolute
+path without following symlinks and verifies its saved size and digest.
+This omission fallback intentionally does not silently adopt changed
+or missing explicit bytes. Select the intended current guide explicitly
+with TOML or `--guide` when changing such a source. Invalid selected files
+remain errors, not a reason to silently fall back.
+
+Legacy checkpoints without an explicit-selection flag still use the
+existing conservative recognition rule: a single pinned exclusive source
+with a nonstandard guide basename may be reopened; otherwise explicitly
+select the intended source if needed.
 
 ## Supplemental prompt templates
 
@@ -1308,7 +1324,7 @@ No directories or checkpoints are created.
 | `{{STEP}}` | Logical step name: `plan`, `code`, `review`, `blocker` |
 | `{{PR_ID}}` | PR identifier **exactly** as parsed from the roadmap (e.g. `BM-01`) |
 | `{{PATH_ROADMAP}}` | Absolute, effective roadmap path after CLI/TOML precedence |
-| `{{PATH_AUTHORING_GUIDE}}` | Absolute effective guide path: a single selected guide, or the frozen combined guide for cumulative lookup |
+| `{{PATH_AUTHORING_GUIDE}}` | Absolute immutable effective guide snapshot path for this invocation |
 | `{{PATH_GENERATED_PLAN}}` | **PLAN/REPLAN/REVIEW only:** absolute artifact destination: `plan.md`, `plan-fixup-N.md`, or `review-plan-N.md`, respectively, under the current PR's workflow artifact directory |
 
 The last variable refers to the destination **the orchestrator will write after validating the structured response**. For REVIEW, it is the proposed corrective plan for the next correction revision, written only for CHANGES_REQUIRED. PASS and STOP return an empty plan_markdown and create no review plan. Codex remains read-only; mandatory REPLAN still produces the sole coding authority.
@@ -1355,7 +1371,7 @@ for the full transition matrix and durable step-result contract.
 
 Unknown top-level keys or nested configuration keys, unsupported adapters, invalid model/provider ID syntax, invalid reasoning levels, malformed TOML, and invalid logging settings are refused. Explicit `--conf` pointing to a missing file is an error, but a missing **default** `./grind.toml` is allowed. For `run`, a missing roadmap, an unresolved or invalid authoring guide, or a nonexistent explicitly selected path is an error. `explain` is more tolerant about missing optional paths because its job is diagnostics, but it still reports invalid configuration.
 
-The roadmap specifies PR dependencies, allowed paths, validation commands and required checks; per-agent attempt budgets are configured in TOML. The roadmap also provides the default merge policy, which can be overridden operationally. Refer to [Roadmaps](ROADMAP.md) for the complete format and status rules. The roadmap implementation definition and guide are pinned; operational TOML settings may change between invocations, with historical configuration and attempt evidence retained.
+The roadmap specifies PR dependencies, allowed paths, validation commands and required checks; per-agent attempt budgets are configured in TOML. The roadmap also provides the default merge policy, which can be overridden operationally. Refer to [Roadmaps](ROADMAP.md) for the complete format and status rules. The roadmap implementation definition remains pinned; operational TOML settings and the effective authoring guide may change between invocations, with historical configuration, guide and attempt evidence retained.
 
 For a conceptual overview of the state machine and injected interfaces, read [Architecture](ARCHITECTURE.md).
 
