@@ -217,12 +217,21 @@ def _string(node: Node, label: str) -> str:
     return node.value
 
 
-def _integer(node: Node, label: str) -> int:
+def _bounded_decimal(text: str, label: str, low: int, high: int) -> int:
+    if len(text) > len(str(high)):
+        raise _fail(label + " is outside its bound")
+    value = int(text)
+    if not low <= value <= high:
+        raise _fail(label + " is outside its bound")
+    return value
+
+
+def _integer(node: Node, label: str, low: int, high: int) -> int:
     if not isinstance(node, ScalarNode) or node.tag != _INT_TAG:
         raise _fail(label + " must be an integer")
     if not _DECIMAL.fullmatch(node.value):
         raise _fail(label + " must be a decimal integer")
-    return int(node.value)
+    return _bounded_decimal(node.value, label, low, high)
 
 
 def _null_or_empty_mapping(node: Node, label: str) -> None:
@@ -381,10 +390,7 @@ def _duration(node: Node, label: str, low: int, high: int) -> int:
     match = _DURATION.fullmatch(text)
     if match is None:
         raise _fail(label + " must be decimal whole seconds")
-    seconds = int(match.group(1))
-    if not low <= seconds <= high:
-        raise _fail(label + " is outside its bound")
-    return seconds
+    return _bounded_decimal(match.group(1), label, low, high)
 
 
 def _compile_healthcheck(node: Node) -> dict[str, object]:
@@ -394,9 +400,7 @@ def _compile_healthcheck(node: Node) -> dict[str, object]:
     argv = [_string(item, "healthcheck argument") for item in _sequence(health["test"], "healthcheck test")]
     if tuple(argv) != _HEALTH_ARGV:
         raise _fail("healthcheck test is not the reviewed exec probe")
-    retries = _integer(health["retries"], "healthcheck retries")
-    if not 1 <= retries <= 100:
-        raise _fail("healthcheck retries is outside its bound")
+    retries = _integer(health["retries"], "healthcheck retries", 1, 100)
     return {
         "argv": argv,
         "interval_seconds": _duration(health["interval"], "healthcheck interval", 1, 3600),

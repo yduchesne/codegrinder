@@ -354,6 +354,50 @@ def semantic(topology: dict) -> dict:
     return {key: value for key, value in topology.items() if key != "source_content_sha256"}
 
 
+def _connected_allocator(calls: list) -> TrustedBindingAllocator:
+    def supplier(variables: tuple[str, ...]) -> list[int]:
+        calls.append(variables)
+        return [35100 + index * 10 for index, _ in enumerate(variables)]
+    return TrustedBindingAllocator(supplier)
+
+
+def _private_entries(store: FixtureStore) -> list[Path]:
+    return sorted(store.private.rglob("*")) if store.private.exists() else []
+
+
+def _assert_zero_manager_effects(env: ManagerEnvironment, supplier_calls: list) -> None:
+    assert supplier_calls == []
+    assert env.ledger == []
+    store = FixtureStore(env.state)
+    assert store.operation_paths() == []
+    assert store.instance_paths() == []
+    assert _private_entries(store) == []
+
+
+def _reject_through_manager(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo: GitRepo, name: str,
+) -> tuple[ManagerEnvironment, list, FixtureLifecycleError]:
+    commands: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(argv, *args, **kwargs):
+        commands.append(list(argv))
+        return real_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    env = manager_environment(tmp_path / (name + "_manager"))
+    supplier_calls: list = []
+    with engine.single_runner(env.state):
+        with pytest.raises(FixtureLifecycleError) as exc:
+            prepare_with_manager(env, repo, allocator=_connected_allocator(supplier_calls))
+        assert exc.value.code == "FIXTURE_ADMISSION_FAILED"
+        assert "trusted topology or binding attestation is invalid" in str(exc.value)
+        _assert_zero_manager_effects(env, supplier_calls)
+    assert commands
+    assert {Path(command[0]).name for command in commands} == {"git"}
+    return env, supplier_calls, exc.value
+
+
 # ---------------------------------------------------------------------------
 # T1: golden bytes, trusted source boundary, independent canonical oracle
 # ---------------------------------------------------------------------------
@@ -520,19 +564,15 @@ def _yaml_adversaries() -> list[tuple[str, str, str]]:
 
 
 @pytest.mark.parametrize(("name", "text", "match"), _yaml_adversaries())
-def test_t2_yaml_adversaries_are_rejected_before_allocation(tmp_path, name, text, match):
+def test_t2_yaml_adversaries_are_rejected_before_allocation(
+    tmp_path, monkeypatch, name, text, match,
+):
     compile_text(tmp_path, COMPOSE_TEXT, name=name + "_control")
-    supplier_calls: list = []
-    allocation = TrustedBindingAllocator(lambda variables: supplier_calls.append(variables) or [])
-    provider_ledger: list = []
-    RecordingProvider(provider_ledger)
     repo = make_repo(tmp_path, content=text.encode("utf-8"), name=name)
     request, _blob = topology_request(repo)
     with pytest.raises(AttestationError, match=match):
         RestrictedComposeCompiler().attest(request)
-    assert supplier_calls == []
-    assert provider_ledger == []
-    assert allocation is not None
+    _reject_through_manager(monkeypatch, tmp_path, repo, name)
 
 
 def test_t2_positive_control_with_comments_quotes_and_normal_structures(tmp_path):
@@ -543,6 +583,26 @@ def test_t2_positive_control_with_comments_quotes_and_normal_structures(tmp_path
     )
     topology = compile_text(tmp_path, text, name="positive")
     assert topology["restart_disabled"] is True
+
+
+def test_t2_connected_manager_positive_control_allocates_persists_and_publishes(tmp_path):
+    repo = make_repo(tmp_path)
+    env = manager_environment(tmp_path)
+    supplier_calls: list = []
+    with engine.single_runner(env.state):
+        prepare_with_manager(env, repo, allocator=_connected_allocator(supplier_calls))
+        assert supplier_calls == [("RUSTFS_CONSOLE_PORT", "RUSTFS_PORT")]
+        assert [entry[0] for entry in env.ledger] == ["validate", "provision", "await_ready"]
+        store = FixtureStore(env.state)
+        assert len(store.operation_paths()) == 1
+        operation = store.read_operation(OPERATION)
+        assert operation is not None
+        record = store.read_instance(operation["instance_ids"][0])
+        assert record is not None
+        assert record["source_pin"]["content_sha256"] == EXPECTED_SHA256
+        assert record["source_pin"]["blob_oid"] == EXPECTED_BLOB_OID
+        snapshot = store.private / record["instance_id"] / record["snapshot"]["name"]
+        assert snapshot.read_bytes() == COMPOSE_BYTES
 
 
 # ---------------------------------------------------------------------------
@@ -724,6 +784,16 @@ def test_t3_allocator_rejects_tampered_topology_before_requesting_ports(
 # ---------------------------------------------------------------------------
 
 
+def _health_field_text(field: str, value: str) -> str:
+    current = {
+        "retries": "      retries: 30",
+        "interval": "      interval: 2s",
+        "timeout": "      timeout: 2s",
+        "start_period": "      start_period: 5s",
+    }[field]
+    return _replace(COMPOSE_TEXT, current, f"      {field}: {value}")
+
+
 def _policy_adversaries() -> list[tuple[str, str, str]]:
     base = COMPOSE_TEXT
     return [
@@ -756,28 +826,82 @@ def _policy_adversaries() -> list[tuple[str, str, str]]:
         ("long_timeout", _replace(base, "      timeout: 2s", "      timeout: 301s"), "timeout"),
         ("zero_retries", _replace(base, "      retries: 30", "      retries: 0"), "retries"),
         ("long_retries", _replace(base, "      retries: 30", "      retries: 101"), "retries"),
+        ("long_digits_retries", _health_field_text("retries", "9" * 5000), "retries"),
+        ("long_digits_interval", _health_field_text("interval", "9" * 5000 + "s"), "interval"),
+        ("long_digits_timeout", _health_field_text("timeout", "9" * 5000 + "s"), "timeout"),
+        ("long_digits_start_period", _health_field_text("start_period", "9" * 5000 + "s"), "start period"),
         ("float_retries", _replace(base, "      retries: 30", "      retries: 1.5"), "scalar"),
         ("security_escape", _replace(base, "no-new-privileges:true", "seccomp=unconfined"), "security"),
         ("restart_enabled", _replace(base, '    restart: "no"', '    restart: "always"'), "restart"),
     ]
 
 
+@pytest.mark.parametrize(("field", "value", "accepted"), [
+    ("retries", "1", True),
+    ("retries", "100", True),
+    ("retries", "101", False),
+    ("retries", "0", False),
+    ("retries", "9" * 5000, False),
+    ("interval", "1s", True),
+    ("interval", "3600s", True),
+    ("interval", "3601s", False),
+    ("interval", "0s", False),
+    ("interval", "9" * 5000 + "s", False),
+    ("timeout", "1s", True),
+    ("timeout", "300s", True),
+    ("timeout", "301s", False),
+    ("timeout", "0s", False),
+    ("timeout", "9" * 5000 + "s", False),
+    ("start_period", "1s", True),
+    ("start_period", "3600s", True),
+    ("start_period", "3601s", False),
+    ("start_period", "0s", False),
+    ("start_period", "9" * 5000 + "s", False),
+])
+def test_t4_healthcheck_bounds_and_long_scalars(tmp_path, field, value, accepted):
+    text = _health_field_text(field, value)
+    label = field.replace("_", " ")
+    if accepted:
+        topology = compile_text(tmp_path, text, name="boundary_" + field)
+        key = "retries" if field == "retries" else field + "_seconds"
+        assert topology["healthcheck"][key] == int(value.removesuffix("s"))
+        return
+    repo = make_repo(tmp_path, content=text.encode("utf-8"), name="boundary_rejected_" + field)
+    request, _blob = topology_request(repo)
+    with pytest.raises(AttestationError, match=label):
+        RestrictedComposeCompiler().attest(request)
+
+
 @pytest.mark.parametrize(("name", "text", "match"), _policy_adversaries())
 def test_t4_one_field_policy_adversaries_are_rejected_without_effects(
-    tmp_path, name, text, match
+    tmp_path, monkeypatch, name, text, match,
 ):
     compile_text(tmp_path, COMPOSE_TEXT, name=name + "_control")
-    supplier_calls: list = []
-    provider_ledger: list = []
-    RecordingProvider(provider_ledger)
-    allocator = TrustedBindingAllocator(lambda variables: supplier_calls.append(variables) or [])
     repo = make_repo(tmp_path, content=text.encode("utf-8"), name=name)
     request, _blob = topology_request(repo)
     with pytest.raises(AttestationError, match=match):
         RestrictedComposeCompiler().attest(request)
+    _reject_through_manager(monkeypatch, tmp_path, repo, name)
+
+
+@pytest.mark.parametrize(("field", "value", "match"), [
+    ("retries", "9" * 5000, "retries"),
+    ("interval", "9" * 5000 + "s", "interval"),
+    ("timeout", "9" * 5000 + "s", "timeout"),
+    ("start_period", "9" * 5000 + "s", "start period"),
+])
+def test_t4_long_healthcheck_scalars_are_rejected_through_manager_without_effects(
+    tmp_path, monkeypatch, field, value, match,
+):
+    text = _health_field_text(field, value)
+    name = "long_manager_" + field
+    repo = make_repo(tmp_path, content=text.encode("utf-8"), name=name)
+    request, _blob = topology_request(repo)
+    with pytest.raises(AttestationError, match=match):
+        RestrictedComposeCompiler().attest(request)
+    _env, supplier_calls, error = _reject_through_manager(monkeypatch, tmp_path, repo, name)
     assert supplier_calls == []
-    assert provider_ledger == []
-    assert allocator is not None
+    assert "9" * 32 not in str(error)
 
 
 def _attempt_rejection(tmp_path: Path, text: str, match: str) -> bool:
@@ -846,6 +970,61 @@ def test_t4_high_risk_family_bypass_defeats_only_its_rejection_then_restores(
         assert _attempt_rejection(tmp_path / (name + "_bypass"), mutated, match) is False
     # Restoring only that validator restores the rejection.
     assert _attempt_rejection(tmp_path / (name + "_restored"), mutated, match) is True
+
+
+def test_t4_mutable_image_bypass_reaches_connected_effects_until_restored(
+    tmp_path, monkeypatch
+):
+    mutable_text = _replace(
+        COMPOSE_TEXT,
+        "image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
+        "image: rustfs/rustfs:1.0.7",
+    )
+    mutable_bytes = mutable_text.encode("utf-8")
+    repo = make_repo(tmp_path, content=mutable_bytes, name="mutable_image")
+    request, _blob = topology_request(repo)
+    with pytest.raises(AttestationError, match="image"):
+        RestrictedComposeCompiler().attest(request)
+
+    env = manager_environment(tmp_path / "bypass")
+    supplier_calls: list = []
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            fixture_compose, "_IMAGES",
+            fixture_compose._IMAGES | {"rustfs/rustfs:1.0.7"},
+        )
+        with engine.single_runner(env.state):
+            prepare_with_manager(env, repo, allocator=_connected_allocator(supplier_calls))
+            assert supplier_calls == [("RUSTFS_CONSOLE_PORT", "RUSTFS_PORT")]
+            assert [entry[0] for entry in env.ledger] == [
+                "validate", "provision", "await_ready",
+            ]
+            store = FixtureStore(env.state)
+            operation = store.read_operation(OPERATION)
+            assert operation is not None
+            assert store.operation_paths() and store.instance_paths()
+            record = store.read_instance(operation["instance_ids"][0])
+            assert record is not None
+            assert record["snapshot"]["content_sha256"] == hashlib.sha256(
+                mutable_bytes
+            ).hexdigest()
+            snapshot = store.private / record["instance_id"] / record["snapshot"]["name"]
+            assert snapshot.read_bytes() == mutable_bytes
+            with pytest.raises(AssertionError):
+                _assert_zero_manager_effects(env, supplier_calls)
+
+    with pytest.raises(AttestationError, match="image"):
+        RestrictedComposeCompiler().attest(request)
+    restored_env = manager_environment(tmp_path / "restored")
+    supplier_calls_restored: list = []
+    with engine.single_runner(restored_env.state):
+        with pytest.raises(FixtureLifecycleError) as exc:
+            prepare_with_manager(
+                restored_env, repo,
+                allocator=_connected_allocator(supplier_calls_restored),
+            )
+        assert exc.value.code == "FIXTURE_ADMISSION_FAILED"
+        _assert_zero_manager_effects(restored_env, supplier_calls_restored)
 
 
 # ---------------------------------------------------------------------------
