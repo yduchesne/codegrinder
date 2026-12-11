@@ -48,12 +48,55 @@ class GuideSelection:
     def manifest(self) -> list[dict]:
         return [source_entry("authoring_guide", item.path, item.data) for item in self.sources]
 
+    def snapshot_path(self, state_dir: Path) -> Path:
+        """A private immutable copy, independent of the live source path."""
+        return state_dir / "guide-inputs" / f"{self.sha256}.md"
+
+    def revision(self, state_dir: Path) -> dict:
+        return {
+            "sha256": self.sha256,
+            "sources": self.manifest(),
+            "lookup": self.mode,
+            "explicit": self.explicit,
+            "snapshot": source_entry("effective_authoring_guide", self.snapshot_path(state_dir), self.data),
+        }
+
+    def freeze(self, state_dir: Path) -> Path:
+        path = self.snapshot_path(state_dir)
+        write_once(path, self.data)
+        return path
+
     def materialize(self, state_dir: Path) -> Path:
-        """Publish only a multi-source guide, after workflow input checks."""
+        """Resolve the source or publish a combined guide for legacy callers."""
         path = self.effective_path(state_dir)
         if len(self.sources) > 1:
             write_once(path, self.data)
         return path
+
+
+def saved_guide(state: dict) -> dict:
+    """Retain known historical provenance, never invent unavailable legacy bytes."""
+    return {
+        "sha256": state.get("guide_sha256"),
+        "sources": state.get("guide_sources"),
+        "lookup": state.get("guide_lookup"),
+        "explicit": state.get("guide_explicit"),
+        "snapshot": state.get("guide_snapshot"),
+    }
+
+
+def saved_guide_valid(state: dict) -> bool:
+    # Legacy state may have only the effective digest. Unknown source metadata
+    # is not corruption; an invalid effective digest is not a guide update.
+    return valid_fingerprint({"sha256": state.get("guide_sha256"), "size_bytes": 0})
+
+
+def guide_changed(state: dict, selection: GuideSelection) -> bool:
+    previous = saved_guide(state)
+    current = {"sha256": selection.sha256, "sources": selection.manifest(),
+               "lookup": selection.mode, "explicit": selection.explicit}
+    return any(previous[key] is not None and previous[key] != value
+               for key, value in current.items())
 
 
 def _read_guide(path: Path) -> GuideSource:
@@ -102,7 +145,7 @@ def _saved_explicit_guide(checkpoint: dict) -> GuideSelection | None:
     except (OSError, ValueError, PromptArtifactError) as exc:
         raise AuthoringGuideError(
             "GUIDE_CHANGED: saved explicit guide is missing, unsafe or changed. "
-            "Restore its original bytes or supply --guide with an identical copy."
+            "Restore its original bytes or explicitly select the intended current guide with --guide or [plan.guide].path."
         ) from exc
     return GuideSelection("first", True, (GuideSource(path, data),), data)
 

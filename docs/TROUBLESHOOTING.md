@@ -67,7 +67,8 @@ for upstream references and compatible setup procedures.
 | `ATTEMPT_LIMIT_HISTORY_INVALID`, `ATTEMPT_LIMIT_STEPS_CHANGED` | Saved budget history or phase topology is inconsistent | Inspect saved evidence; ordinary limit increases/decreases are allowed but do not reset counters |
 | `REPO_INVALID` | Not in intended Git checkout / missing Git repository | Change into correct checkout and verify `git rev-parse --show-toplevel` |
 | `ANOTHER_RUNNER_ACTIVE` | Nonblocking workflow lock is held | Do not remove lock; let the first runner finish, or inspect whether it has terminated and recover deliberately |
-| `ROADMAP_CHANGED`, `GUIDE_CHANGED` | A pinned execution input differs | Restore or reconcile the affected roadmap/guide; do not overwrite state. |
+| `ROADMAP_CHANGED` | The pinned roadmap definition differs | Restore or use an eligible explicit roadmap amendment; do not overwrite state. |
+| `GUIDE_CHANGED`, `GUIDE_HISTORY_INVALID` | Saved implicit-reuse guide evidence is unsafe or inconsistent | Explicitly select the intended valid guide if omitted; reconcile corrupt saved evidence. Do not overwrite state. |
 | `CONFIG_CHANGED`, `AGENT_CONFIG_CHANGED` (older releases) | Older Codegrinder pinned the TOML/agent configuration | Upgrade Codegrinder, edit the valid TOML as needed, and use the ordinary run or resume command. No state reset. |
 
 `grind explain` can show `N/A` for missing optional paths; this does
@@ -236,7 +237,7 @@ Run `grind explain -c state -d` and check for a `VERIFY_RETRY_PENDING` candidate
 
 Each new verification attempt retains `check-N.json` (exact command, exit code, classification and output paths), `check-N.stdout` and `check-N.stderr` in its own `artifacts/<PR-ID>/verify-<attempt-id>/` directory. For a runner failure, an exit status or output file may not exist. The diagnostic names the check and the relevant paths; keep credentials out of roadmap commands and redact sensitive output before sharing. Older `check-N.*` files are preserved. `grind explain` does not run checks or certify recovery readiness.
 
-Keep the original frozen authoring guide bytes when upgrading mid-workflow. Existing explicit and seeded guides are unchanged by a tool reinstall. If an active workflow resolved the package guide directly and the update changed it, restore the exact prior guide through the existing lookup order (the current validated TOML may select the original guide) or reconcile deliberately. Never edit state.json or use force merely to work around a retry.
+Valid guide updates no longer require a workflow reset or the original guide bytes. Stop the runner, explicitly select a maintained project guide in `[plan.guide].path` (or with `--guide`), or update an automatically discovered guide, then use the appropriate run/resume command. Existing prompt manifests and frozen plans remain intact. Codegrinder records the change and freezes the newly selected guide for future attempts. A missing or unsafe saved explicit guide used through omission still requires an explicit valid selection. Never edit state.json or use force merely to work around a retry.
 
 | Error | Meaning and response |
 | --- | --- |

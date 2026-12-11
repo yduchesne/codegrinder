@@ -392,7 +392,7 @@ class TestCli(unittest.TestCase):
             self.assertEqual(["hash-v1", "hash-v2"],
                              [r["raw_sha256"] for r in second.state["configuration_revisions"]])
 
-    def test_guide_change_prohibits_resume(self):
+    def test_guide_change_applies_to_future_attempts(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp, "repo")
             repo.mkdir()
@@ -400,10 +400,18 @@ class TestCli(unittest.TestCase):
             guide = Path(tmp, "guide.md")
             guide.write_text("Authoring guide v1")
             state = Path(tmp, "state")
-            Controller(repo, SAMPLE, state, guide)
+            original = Controller(repo, SAMPLE, state, guide)
+            self.addCleanup(original.logs.close)
             guide.write_text("Authoring guide v2")
-            with self.assertRaisesRegex(StopWorkflow, "GUIDE_CHANGED"):
-                Controller(repo, SAMPLE, state, guide)
+            resumed = Controller(repo, SAMPLE, state, guide)
+            self.addCleanup(resumed.logs.close)
+            self.assertEqual("Authoring guide v2", resumed.guide_text)
+            self.assertEqual(b"Authoring guide v1", original.guide_snapshot.read_bytes())
+            self.assertEqual(b"Authoring guide v2", resumed.guide_snapshot.read_bytes())
+            self.assertEqual(original.guide_hash, resumed.state["guide_input_history"][0]["from"]["sha256"])
+            self.assertEqual(resumed.guide_hash, resumed.state["guide_input_history"][0]["to"]["sha256"])
+            self.assertEqual(original.guide_hash,
+                             resumed.state["configuration_revisions"][0]["authoring_guide"]["sha256"])
 
     def test_roadmap_definition_change_prohibits_resume_but_format_change_is_allowed(self):
         with tempfile.TemporaryDirectory() as tmp:
