@@ -161,13 +161,15 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None) -> None:
         revision -= 1
     operator = reason in _OPERATOR_STOPS
     stops = _OPERATOR_STOPS if operator else _STOPS
-    correction_text = None
+    correction_text = ""
     if operator:
         if resumed:
             value = pending.get("operator_correction")
             if not isinstance(value, str):
                 raise ValueError("CODING_RECOVERY_CORRECTION_INVALID")
             correction = value.encode("utf-8")
+        if correction is None:
+            raise ValueError("CODING_RECOVERY_CORRECTION_INVALID")
         correction_text = validate_prompt(correction).decode("utf-8")
     _check_inputs(orch, pid, entry, manifest, revision, stops[reason][0])
     current = _worktree(orch, pr, entry)
