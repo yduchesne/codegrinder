@@ -594,7 +594,7 @@ def test_harness_unknown_unproved_name_presence_retains_credentials(monkeypatch,
     assert not os.path.lexists(harness.tempdir)
 
 
-@pytest.mark.parametrize("failure", ["raise", "noop"])
+@pytest.mark.parametrize("failure", ["raise", "noop", "missing"])
 def test_harness_local_removal_failure_is_visible_and_retryable(monkeypatch, failure):
     runtime = FakeRuntime()
     _install(monkeypatch, runtime)
@@ -609,6 +609,8 @@ def test_harness_local_removal_failure_is_visible_and_retryable(monkeypatch, fai
         calls.append((path, ignore_errors))
         if failure == "raise" and not ignore_errors:
             raise OSError("injected local removal fault")
+        if failure == "missing":
+            raise FileNotFoundError(path)
 
     monkeypatch.setattr(support.shutil, "rmtree", faulty_rmtree)
     with pytest.raises(support.TeardownError, match="private directory"):
@@ -623,6 +625,65 @@ def test_harness_local_removal_failure_is_visible_and_retryable(monkeypatch, fai
     harness.cleanup()
     assert not os.path.lexists(harness.tempdir)
     assert _destructive(runtime) == destructive
+
+
+@pytest.mark.parametrize("removal", ["noop", "missing"])
+def test_harness_inconclusive_absence_after_resource_cleanup_is_retryable(
+    monkeypatch, removal,
+):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    harness = support.HarnessRustFS()
+    proof = _direct_proof(runtime, "volume", harness.volume, harness.volume,
+                          marker=harness.marker)
+    harness.proofs.append(proof)
+    real_rmtree = shutil.rmtree
+    real_lstat = os.lstat
+    removal_hits = []
+    query_hits = []
+
+    def faulty_rmtree(path, *, ignore_errors=False):
+        removal_hits.append((path, ignore_errors))
+        if removal == "missing":
+            raise FileNotFoundError(path)
+
+    def faulty_lstat(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(harness.tempdir):
+            query_hits.append(os.fspath(path))
+            raise PermissionError("injected private directory query fault")
+        return real_lstat(path, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(support.shutil, "rmtree", faulty_rmtree)
+            fault.setattr(support.os, "lstat", faulty_lstat)
+            caught = None
+            try:
+                harness.cleanup()
+            except support.TeardownError as error:
+                caught = error
+
+        assert removal_hits == [(harness.tempdir, False)]
+        assert query_hits and all(
+            path == os.fspath(harness.tempdir) for path in query_hits
+        )
+        assert runtime.objects["volume"] == {}
+        destructive = _destructive(runtime)
+        assert destructive == [("volume", "rm", proof.name)]
+        assert real_lstat(harness.tempdir)
+        assert real_lstat(harness.env_file)
+        assert harness.proofs == [proof]
+        assert caught is not None, "inconclusive private directory query reported success"
+        assert query_hits == [os.fspath(harness.tempdir)]
+        assert "private directory" in str(caught)
+        assert harness.secret_key not in str(caught)
+
+        harness.cleanup()
+        with pytest.raises(FileNotFoundError):
+            real_lstat(harness.tempdir)
+        assert _destructive(runtime) == destructive
+    finally:
+        real_rmtree(harness.tempdir, ignore_errors=True)
 
 
 class _TraceRunner:

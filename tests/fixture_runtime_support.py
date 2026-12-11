@@ -818,11 +818,16 @@ class HarnessRustFS:
         try:
             shutil.rmtree(self.tempdir)
         except FileNotFoundError:
-            if os.path.lexists(self.tempdir):
-                raise TeardownError("private directory removal is ambiguous") from None
+            pass
         except OSError:
             raise TeardownError("private directory removal failed") from None
-        if os.path.lexists(self.tempdir):
+        try:
+            self.tempdir.lstat()
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise TeardownError("private directory absence could not be verified") from None
+        else:
             raise TeardownError("private directory remains after removal")
 
 
