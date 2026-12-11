@@ -678,6 +678,46 @@ evidence. JSON writes are shared with the original `engine.atomic_json`
 contract; that import remains available. Public fixture execution remains
 unavailable.
 
+### Trusted v2 fixture admission evidence (FIXTURE-03)
+
+FIXTURE-03 adds an internal, explicitly versioned
+`codegrinder.fixture.lifecycle/2` extension for concrete-provider admission.
+The v1 decoder and its provenance digest remain unchanged; a v1 record cannot
+acquire concrete-provider authority, and a registry can mark a provider as
+v2-only. No production Compose compiler, runtime allocator, concrete provider
+or public execution path is registered here.
+
+A v2 owned operation selects one canonical trusted repository root, Git common
+directory and full local commit object ID. The manager validates the selection
+and reads the declared repository-relative path component by component through
+that commit's tree, accepting only ordinary trees and regular `100644` or
+`100755` blobs up to one MiB. Git plumbing runs with argument arrays, no shell,
+no network fetch and bounded output. The pinned repository identity, commit,
+path, blob object ID, byte count and SHA-256 cover the exact bytes, which are
+copied to a private digest-named snapshot with exclusive no-follow creation,
+private mode and file/directory fsync before any `PROVISIONING` phase. Every
+later provider, cleanup and workload boundary reopens and verifies the
+snapshot; a missing or changed snapshot refuses effects. Recovery uses the
+original pin and snapshot, never current TOML, HEAD or candidate worktree
+bytes.
+
+A trusted attestor and allocator, distinct from `FixtureProvider`, supply the
+full symbolic topology and per-instance binding objects. The manager validates
+their exact fields, associations, canonical digests, sorted ports and names,
+resource-name and host-port uniqueness, loopback TCP bindings and typed secret
+slots before recording the instance intent. A digest alone or a provider-owned
+claim is insufficient. External v2 instances instead carry a typed isolation
+policy and, for `s3-bucket`, a manager-derived unique
+`cg-<32 lowercase hex>` namespace recorded before probes. The returned
+connection namespace must equal that allocation before workload admission;
+`probe-only` sessions are refused by the workload seam. At `INTENT`, recovery
+may perform only proven local scratch cleanup without provider calls. After
+`PROVISIONING` or any possible provider effect, missing or inconsistent pins are
+`UNCERTAIN`, retained and never authorize inspect, destroy or a `CLEANED`
+claim. These contracts establish admission evidence only: authenticated probes,
+Compose semantics, runtime comparison, owned Podman effects and real crash
+qualification remain deferred to FIXTURE-03-B through FIXTURE-03-E.
+
 ## Read-only diagnostic collection
 
 The recovery guidance module (`recovery_guidance.py`) classifies saved checkpoint candidates using the existing recovery/admission predicates. Both execution refusals and the prominent `grind explain` recovery section use it. The renderer never edits state, acquires a workflow lock, executes agents, or substitutes for live recovery checks. The state-only view remains independent of the roadmap and guide; the overview also checks pinned input consistency. Only a supported candidate gets a command; manual reconciliation or waiting is explicit otherwise. Explicit CLI input/merge-policy flags are presentation context, not part of the execution identity.

@@ -68,6 +68,25 @@ def _freeze(value: object) -> object:
 
 
 @dataclass(frozen=True)
+class ExternalIsolation:
+    """Typed, non-secret borrowed-service isolation policy.
+
+    A missing policy remains parseable for legacy declarations but is not
+    admitted by the concrete v2 external provider. ``probe-only`` has no
+    workload exports; only ``s3-bucket`` allocates a workload namespace.
+    """
+
+    mode: str
+    namespace_export: str | None = None
+
+    def as_record(self) -> dict:
+        body = {"mode": self.mode}
+        if self.namespace_export is not None:
+            body["namespace_export"] = self.namespace_export
+        return body
+
+
+@dataclass(frozen=True)
 class FixtureSpec:
     """Validated, immutable, non-secret provider definition."""
 
@@ -77,9 +96,24 @@ class FixtureSpec:
     settings: Mapping[str, object]
     readiness: Mapping[str, object]
     exports: Mapping[str, object]
+    isolation: ExternalIsolation | None = None
 
 
-def _compose_settings(value: object, path: str) -> tuple[dict, set[str], set[str]]:
+def _isolation(value: object, path: str) -> ExternalIsolation:
+    if not isinstance(value, dict):
+        raise _invalid(path, "expected an isolation table")
+    mode = value.get("mode")
+    if mode == "s3-bucket":
+        table = _table(value, path, required={"mode", "namespace_export"})
+        export = _env_name(table["namespace_export"], path + ".namespace_export")
+        return ExternalIsolation(mode, export)
+    if mode == "probe-only":
+        _table(value, path, required={"mode"})
+        return ExternalIsolation(mode)
+    raise _invalid(path + ".mode", "supported isolation modes: s3-bucket, probe-only")
+
+
+def _compose_settings(value: object, path: str) -> tuple[dict, set[str], set[str], None]:
     settings = _table(value, path, required={"compose_file", "service", "ports"},
                       optional={"generated_env"})
     file = _string(settings["compose_file"], path + ".compose_file")
@@ -108,20 +142,75 @@ def _compose_settings(value: object, path: str) -> tuple[dict, set[str], set[str
         ref = "generated." + name
         refs.add(ref)
         secret_refs.add(ref)
-    return settings, refs, secret_refs
+    return settings, refs, secret_refs, None
 
 
-def _external_settings(value: object, path: str) -> tuple[dict, set[str], set[str]]:
-    settings = _table(value, path, required={"environment"})
+def _external_settings(value: object, path: str) -> tuple[dict, set[str], set[str], ExternalIsolation | None]:
+    settings = _table(value, path, required={"environment"}, optional={"isolation"})
     names = settings["environment"]
     if not isinstance(names, list) or not names:
         raise _invalid(path + ".environment", "expected a nonempty list of inherited variable names")
     checked = [_env_name(name, path + ".environment") for name in names]
     if len(set(checked)) != len(checked):
         raise _invalid(path + ".environment", "duplicate environment names")
-    refs = {"env." + name for name in checked}
-    # External inputs are opaque to the parser and may be secrets.
-    return settings, refs, refs
+    env_refs = {"env." + name for name in checked}
+    isolation = None
+    if "isolation" in settings:
+        isolation = _isolation(settings["isolation"], path + ".isolation")
+    refs = set(env_refs)
+    if isolation is not None and isolation.mode == "s3-bucket":
+        refs.add("namespace")
+    # External inputs are opaque to the parser and may be secrets. A generated
+    # namespace is not an ambient credential reference.
+    return settings, refs, env_refs, isolation
+
+
+def _isolation_policy(
+    isolation: ExternalIsolation,
+    settings: dict,
+    readiness: dict,
+    exports: dict,
+    path: str,
+) -> None:
+    """Validate the concrete admission policy while keeping legacy parsing intact."""
+    if isolation.mode == "probe-only":
+        if exports:
+            raise _invalid(path + ".exports", "probe-only isolation does not admit workload exports")
+        if readiness.get("type") not in ("http", "s3"):
+            raise _invalid(path + ".readiness.type", "probe-only supports http or s3 readiness")
+        return
+    if readiness.get("type") != "s3":
+        raise _invalid(path + ".readiness.type", "s3-bucket isolation requires s3 readiness")
+    if len(exports) != 5:
+        raise _invalid(path + ".exports", "s3-bucket isolation requires exactly five explicit exports")
+    endpoint = readiness["endpoint"]
+    region = readiness["region"]
+    access_key = readiness["access_key"]
+    secret_key = readiness["secret_key"]
+    for name, value in (("endpoint", endpoint), ("access_key", access_key), ("secret_key", secret_key)):
+        if not isinstance(value, str) or not value.startswith("${env."):
+            raise _invalid(path + ".readiness." + name, "expected a declared whole-value ambient reference")
+    namespace_export = isolation.namespace_export
+    if not isinstance(namespace_export, str) or exports.get(namespace_export) != "${namespace}":
+        raise _invalid(path + ".isolation.namespace_export", "expected the declared namespace export")
+    expected = sorted([endpoint, region, access_key, secret_key, "${namespace}"])
+    observed = sorted(exports.values())
+    if observed != expected:
+        raise _invalid(path + ".exports", "exports must map exactly the readiness values and the allocated namespace")
+    namespace_values = [value for value in exports.values() if value == "${namespace}"]
+    if len(namespace_values) != 1:
+        raise _invalid(path + ".exports", "exactly one namespace export is permitted")
+    # Ambient inputs are exactly the references the readiness contract needs;
+    # an inherited fixed bucket or any extra ambient value would leak into the
+    # consumer and is refused.
+    used_refs = {
+        value for value in (endpoint, access_key, secret_key)
+    }
+    if isinstance(region, str) and region.startswith("${env."):
+        used_refs.add(region)
+    declared_env = {"${env." + name + "}" for name in settings["environment"]}
+    if used_refs != declared_env:
+        raise _invalid(path + ".settings.environment", "ambient inputs must match the readiness contract exactly")
 
 
 def _value(value: object, path: str, refs: set[str], *, required_refs: set[str] | None = None) -> str:
@@ -176,16 +265,25 @@ def parse_fixture_specs(value: object) -> dict[str, FixtureSpec]:
             raise _invalid(path + ".provider", "supported declaration providers: podman-compose, external")
         timeout = _integer(spec.get("startup_timeout_seconds", 120), path + ".startup_timeout_seconds", maximum=3600)
         validator = _compose_settings if provider == "podman-compose" else _external_settings
-        settings, refs, secret_refs = validator(spec["settings"], path + ".settings")
+        settings, refs, secret_refs, isolation = validator(spec["settings"], path + ".settings")
         readiness = _readiness(spec["readiness"], path + ".readiness", refs, secret_refs)
         exports = spec.get("exports")
-        if exports is None and provider == "external":
+        probe_only = isolation is not None and isolation.mode == "probe-only"
+        if exports is None and provider == "external" and not probe_only:
             exports = {name: "${env." + name + "}" for name in settings["environment"]}
-        if not isinstance(exports, dict) or not exports:
+        if probe_only:
+            if exports is not None and exports != {}:
+                raise _invalid(path + ".exports", "probe-only isolation does not admit workload exports")
+            exports = {}
+        if not isinstance(exports, dict) or (not exports and not probe_only):
             raise _invalid(path + ".exports", "expected a nonempty table of environment variable mappings")
         for name, mapping in exports.items():
             _env_name(name, path + ".exports")
             _value(mapping, path + ".exports." + name, refs)
+        if isolation is not None:
+            if provider != "external":
+                raise _invalid(path + ".settings.isolation", "isolation is only valid for external providers")
+            _isolation_policy(isolation, settings, readiness, exports, path)
         result[fixture_id] = FixtureSpec(fixture_id, provider, timeout, _mapping(settings),
-                                         _mapping(readiness), _mapping(exports))
+                                         _mapping(readiness), _mapping(exports), isolation)
     return result

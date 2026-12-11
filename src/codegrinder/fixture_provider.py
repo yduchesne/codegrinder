@@ -7,6 +7,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from .fixture_source import TrustedSourceSelection
 from .fixture_spec import FixtureSpec
 
 
@@ -38,6 +39,17 @@ class FixtureContext:
     trusted_root: Path
     private_directory: Path
     timeout_seconds: int
+    # FIXTURE-03 v2 evidence. Legacy v1 contexts keep the original fields and
+    # meaning; concrete providers consume only manager-validated pins.
+    purpose: str = "WORKFLOW"
+    selection: TrustedSourceSelection | None = None
+    source_pin: Mapping[str, object] | None = None
+    snapshot: Mapping[str, object] | None = None
+    topology: Mapping[str, object] | None = None
+    topology_digest: str | None = None
+    binding: Mapping[str, object] | None = None
+    binding_digest: str | None = None
+    namespace: str | None = None
 
 
 @dataclass(frozen=True)

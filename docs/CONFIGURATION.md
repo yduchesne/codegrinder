@@ -32,17 +32,45 @@ See [Diagnostics](DIAGNOSTICS.md) for category selection and detail options.
 CLI flag. The authoring guide is discovered automatically unless an explicit
 path is selected. Execution initiates real agent and GitHub actions.
 
-## Fixture declarations (FIXTURE-02; execution not yet available)
+## Fixture declarations (FIXTURE-02/FIXTURE-03; execution not yet available)
 
 Named `[fixtures.<id>]` definitions and optional roadmap `### Fixtures`
 requirements have strict static validation. FIXTURE-02 adds an internal
 fixture registry, private lifecycle journal, preparation/session manager and
-crash-recovery coordinator. It adds no configuration keys, CLI option or
+crash-recovery coordinator. FIXTURE-03 adds internal trusted Git-source pins,
+immutable content snapshots, versioned topology/binding attestations and typed
+external isolation admission. Neither adds a configuration key, CLI option or
 public execution path: fixture-enabled `run`/`resume` still fail with
 `FIXTURE_EXECUTION_UNAVAILABLE`, and fixture-free configurations are
 unaffected. The [fixture architecture](FIXTURE_ARCHITECTURE.md) contains
 validated Compose and external RustFS examples, the provider contracts,
 future `--fixtures` selection, and standalone lifecycle commands.
+
+External definitions may include a strict `settings.isolation` table:
+
+```toml
+[fixtures.rustfs.settings]
+environment = [
+    "QUERVANT_RUSTFS_ENDPOINT",
+    "QUERVANT_RUSTFS_REGION",
+    "QUERVANT_RUSTFS_ACCESS_KEY",
+    "QUERVANT_RUSTFS_SECRET_KEY",
+]
+isolation = { mode = "s3-bucket", namespace_export = "QUERVANT_RUSTFS_BUCKET" }
+```
+
+The complete target example is
+[docs/roadmap/fixtures/EXTERNAL_ISOLATION_TARGET.toml](roadmap/fixtures/EXTERNAL_ISOLATION_TARGET.toml).
+`s3-bucket` requires S3 readiness and exactly five explicit exports: the exact
+readiness endpoint, region, access-key and secret-key values, plus the one
+declared namespace export mapped to the whole value `${namespace}`. Credential
+and endpoint values must reference declared ambient inputs; inherited bucket
+inputs, extra ambient inputs or alternate namespace mappings are rejected.
+`probe-only` has no exports or namespace and is not eligible for `CODE`,
+`CODE_FIXUP`, `VERIFY` or a workload. Declarations without `isolation` retain
+their legacy static shape and implicit external exports, but concrete v2
+external admission refuses them before any provider callback.
+
 Never store credential values in TOML or pass them on command lines;
 transient fixture connection environments are not configuration.
 
