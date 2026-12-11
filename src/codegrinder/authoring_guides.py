@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import prompt_templates
-from .prompt_artifacts import PromptArtifactError, read_snapshot, source_entry, utf8, write_once
+from .diagnostic_state import _read_relative
+from .prompt_artifacts import PromptArtifactError, read_snapshot, source_entry, utf8, valid_fingerprint, write_once
 
 GUIDE_FILENAME = "pr_planning_authoring_guide.md"
 MAX_GUIDE_BYTES = 1024 * 1024
@@ -66,8 +67,48 @@ def _read_guide(path: Path) -> GuideSource:
     return GuideSource(path, data)
 
 
+def _saved_explicit_guide(checkpoint: dict) -> GuideSelection | None:
+    """Reopen only one independently pinned explicit source, never a composite."""
+    if checkpoint.get("guide_explicit") is False:
+        return None
+    if "guide_explicit" in checkpoint and checkpoint["guide_explicit"] is not True:
+        raise AuthoringGuideError("GUIDE_CHANGED: invalid saved guide selection")
+    sources = checkpoint.get("guide_sources")
+    if (checkpoint.get("guide_lookup") != "first" or not isinstance(sources, list)
+            or len(sources) != 1 or not isinstance(sources[0], dict)
+            or not isinstance(sources[0].get("path"), str)):
+        if "guide_explicit" not in checkpoint:
+            return None
+        raise AuthoringGuideError("GUIDE_CHANGED: missing saved explicit guide evidence")
+    source = sources[0]
+    path = Path(source["path"])
+    # Before guide_explicit was recorded, a different basename was the
+    # only reliable way to exclude automatic lookup across changed roots.
+    if "guide_explicit" not in checkpoint and path.name == GUIDE_FILENAME:
+        return None
+    pin: dict = {"size_bytes": source.get("size_bytes"), "sha256": source.get("sha256")}
+    if (path.anchor != "/" or not path.name or str(path) != source["path"]
+            or ".." in path.parts or "\0" in source["path"]
+            or source.get("role") != "authoring_guide" or not valid_fingerprint(pin)
+            or not 0 < pin["size_bytes"] <= MAX_GUIDE_BYTES
+            or pin["sha256"] != checkpoint.get("guide_sha256")):
+        raise AuthoringGuideError("GUIDE_CHANGED: invalid saved explicit guide evidence")
+    try:
+        # The saved path is already absolute and canonical. Walk it using
+        # no-follow descriptors, including every intermediate directory.
+        data = _read_relative(Path("/"), path.parts[1:], MAX_GUIDE_BYTES)
+        if not utf8(data).strip() or source_entry("authoring_guide", path, data) != source:
+            raise ValueError("invalid guide")
+    except (OSError, ValueError, PromptArtifactError) as exc:
+        raise AuthoringGuideError(
+            "GUIDE_CHANGED: saved explicit guide is missing, unsafe or changed. "
+            "Restore its original bytes or supply --guide with an identical copy."
+        ) from exc
+    return GuideSelection("first", True, (GuideSource(path, data),), data)
+
+
 def resolve_authoring_guide(
-    explicit: Path | None, *, roots: tuple[Path, ...], lookup: str,
+    explicit: Path | None, *, roots: tuple[Path, ...], lookup: str, checkpoint: dict | None = None,
 ) -> GuideSelection:
     """Explicit paths are exclusive; automatic cumulative lookup includes all roots.
 
@@ -102,6 +143,8 @@ def resolve_authoring_guide(
         if lookup == "first":
             break
     if not selected:
+        if checkpoint is not None and (saved := _saved_explicit_guide(checkpoint)) is not None:
+            return saved
         raise AuthoringGuideError(f"GUIDE_MISSING: no {GUIDE_FILENAME} in the prompt search roots")
     if len(selected) == 1:
         data = selected[0].data
@@ -119,4 +162,7 @@ def resolve_authoring_guide(
         data = b"".join(parts)
     if len(data) > MAX_GUIDE_TOTAL_BYTES:
         raise AuthoringGuideError("GUIDE_TOO_LARGE: cumulative guide exceeds 4 MiB")
-    return GuideSelection(lookup, False, tuple(selected), data)
+    automatic = GuideSelection(lookup, False, tuple(selected), data)
+    if checkpoint is not None and automatic.sha256 != checkpoint.get("guide_sha256"):
+        return _saved_explicit_guide(checkpoint) or automatic
+    return automatic

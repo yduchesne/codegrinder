@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import subprocess
 import sys
 from dataclasses import replace
 import tempfile
@@ -11,8 +12,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from codegrinder.adapters.pi import PiAdapter, PiAdapterError
-from codegrinder.interfaces import CodingResult, CodingTask
+from codegrinder.adapters.pi import PiAdapter, PiAdapterError, PiCompletionError
+from codegrinder.interfaces import CodingResult, CodingTask, PreflightTask
+from codegrinder.preflight import preflight_failure_message
 
 
 def line(value: dict) -> bytes:
@@ -31,6 +33,25 @@ def good_events(model="test-model", provider="test-provider") -> bytes:
         }}),
         line({"type": "agent_settled", "aborted": False}),
     ))
+
+
+def failed_retry_events() -> bytes:
+    """Pi 1.0.4 reports the final failed retry after agent_end, before settlement."""
+    error = '503: {"type":"service_unavailable_error","message":"PRIVATE_DIAGNOSTIC"}'
+    events = [{"type": "agent_start"}]
+    events.extend({"type": "message_end", "message": {"role": "assistant", "stopReason": "toolUse"}}
+                  for _ in range(4))
+    for attempt in range(4):
+        if attempt:
+            events.append({"type": "auto_retry_start", "attempt": attempt, "maxAttempts": 3})
+            events.append({"type": "agent_start"})
+        events.append({"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "error", "errorMessage": error,
+        }})
+        events.append({"type": "agent_end", "willRetry": attempt < 3})
+    events.append({"type": "auto_retry_end", "attempt": 3, "success": False, "finalError": error})
+    events.append({"type": "agent_settled"})
+    return b"".join(map(line, events))
 
 
 class Stream:
@@ -121,11 +142,35 @@ class TestPiStream(unittest.TestCase):
         self.assertEqual("Sensitive final content", Path(result.final_report_path).read_text())
         self.assertEqual(output, Path(result.stdout_path).read_bytes())
 
+    def test_failed_retry_is_terminal_and_provider_error_stays_private(self):
+        self.task = replace(self.task, phase="fixup", fixup_number=2)
+        output = failed_retry_events()
+        with self.assertRaises(PiCompletionError) as raised:
+            self.invoke(FakeProcess(output))
+        self.assertEqual("PI_INCOMPLETE: RETRY_FAILED", str(raised.exception))
+        self.assertEqual(output, (self.task.artifacts / "fixup-2.stdout").read_bytes())
+        self.assertNotIn("PRIVATE_DIAGNOSTIC", (self.task.artifacts / "fixup-2.progress.jsonl").read_text())
+        self.assertFalse((self.task.artifacts / "fixup-2.result.json").exists())
+
+    def test_probe_reports_failed_retry_without_provider_output(self):
+        auth = subprocess.CompletedProcess([], 0, "", "")
+        probe = subprocess.CompletedProcess([], 0, failed_retry_events().decode(), "")
+        with patch("codegrinder.adapters.pi.subprocess.run", side_effect=[auth, probe]):
+            result = self.adapter.preflight(PreflightTask(self.root, "code", 30))
+        self.assertEqual("PI_PROBE_RETRY_FAILED", result.code)
+        hint = preflight_failure_message("code", self.adapter.identity(), result.code)
+        self.assertIn("provider availability", hint)
+        self.assertNotIn("PRIVATE_DIAGNOSTIC", hint)
+
     def test_stream_rejects_fieldless_settled_without_successful_end_and_pending_retry(self):
         prefix = good_events().removesuffix(line({"type": "agent_settled", "aborted": False}))
         settled = line({"type": "agent_settled"})
         cases = [
             (prefix + settled, "RETRY_OR_RUN_PENDING"),
+            (failed_retry_events().removesuffix(settled), "MISSING_SETTLED"),
+            (failed_retry_events().removesuffix(settled)
+             + line({"type": "agent_settled", "aborted": True}), "ABORTED"),
+            (prefix + line({"type": "auto_retry_end", "success": 0}) + settled, "INVALID_RETRY_FLAG"),
             (prefix + line({"type": "agent_end", "willRetry": True}) + settled,
              "RETRY_OR_RUN_PENDING"),
             (prefix + line({"type": "agent_end", "willRetry": False}), "MISSING_SETTLED"),

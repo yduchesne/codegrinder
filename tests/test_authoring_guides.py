@@ -1,6 +1,7 @@
 """Guide discovery, exclusivity, immutable assembly and initialization regression tests."""
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from codegrinder.authoring_guides import (
     AuthoringGuideError, GUIDE_FILENAME, MAX_GUIDE_BYTES, resolve_authoring_guide,
 )
-from codegrinder.engine import StopWorkflow
+from codegrinder.engine import DefaultOrchestrator, StopWorkflow
 from codegrinder.interfaces import WorkflowContext
 from codegrinder.prompt_templates import prompt_search_roots
 from codegrinder import prompt_templates
@@ -41,6 +42,121 @@ class TestAuthoringGuides(unittest.TestCase):
 
     def resolve(self, lookup="first", explicit=None):
         return resolve_authoring_guide(explicit, roots=self.roots, lookup=lookup)
+
+    def worker(self, guide=None):
+        worker = DefaultOrchestrator(WorkflowContext(
+            repo=self.project, roadmap=SAMPLE, state_dir=self.state, guide=guide,
+            prompt_directory=self.primary,
+        ))
+        self.addCleanup(worker.logs.close)
+        return worker
+
+    def test_plain_restart_recovers_legacy_external_guide_and_explain_is_read_only(self):
+        self.put(self.primary, b"# Newly installed guide")
+        original = self.root / "codegrinder-original-guide.md"
+        original.write_text("# Original guide")
+        first = self.worker(original)
+        first.state.pop("guide_explicit")
+        first.state["prs"]["PR-001"] = {"stage": "STOPPED"}
+        first.save()
+        before = first.state_file.read_bytes()
+        config = load_config(cwd=self.project)
+        for categories in (None, ["prompts"]):
+            result = explain(config, repo=self.project, state_dir=self.state, roadmap=SAMPLE,
+                             categories=categories, details=True)
+            self.assertIn("verified saved explicit guide", result)
+            self.assertIn(str(original), result)
+            self.assertIn(first.guide_hash, result)
+        self.assertEqual(before, first.state_file.read_bytes())
+        self.assertFalse((self.state / "guide-inputs").exists())
+        for _ in range(2):
+            restarted = self.worker()
+            self.assertEqual(original, restarted.guide)
+            self.assertEqual(first.guide_hash, restarted.guide_hash)
+            self.assertEqual(first.state["prs"], restarted.state["prs"])
+            self.assertEqual(first.state["guide_sources"], restarted.state["guide_sources"])
+            self.assertTrue(restarted.state["guide_explicit"])
+
+    def test_matching_automatic_guide_and_explicit_paths_take_precedence(self):
+        original = self.root / "original.md"
+        original.write_text("# Original")
+        self.worker(original)
+        wrong = self.project / "different.md"
+        wrong.write_text("# Other")
+        with self.assertRaisesRegex(StopWorkflow, "GUIDE_CHANGED"):
+            self.worker(wrong)
+        conf = self.project / "grind.toml"
+        conf.write_text('[plan.guide]\npath="different.md"\n')
+        result = explain(load_config(conf, cwd=self.project), repo=self.project, state_dir=self.state,
+                         roadmap=SAMPLE)
+        self.assertIn("Input consistency: CHANGED (guide)", result)
+        self.assertNotIn("verified saved explicit guide", result)
+        original.unlink()
+        self.assertEqual(self.put(self.primary, b"# Original"), self.worker().guide)
+
+    def test_legacy_automatic_guides_are_never_reclassified_as_explicit(self):
+        self.put(self.package, b"# Old")
+        self.put(self.primary, b"# New")
+        checkpoint = {"guide_lookup": "first", "guide_sources": [
+            {"path": str(self.package / GUIDE_FILENAME)}], "guide_sha256": "different"}
+        self.assertEqual(b"# New", resolve_authoring_guide(
+            None, roots=self.roots, lookup="first", checkpoint=checkpoint,
+        ).data)
+        with patch.object(prompt_templates, "PROMPT_ROOT", self.package):
+            (self.primary / GUIDE_FILENAME).unlink()
+            first = self.worker()
+            first.state.pop("guide_explicit")
+            first.save()
+            self.put(self.primary, b"# New")
+            with self.assertRaisesRegex(StopWorkflow, "GUIDE_CHANGED"):
+                self.worker()
+
+    def test_saved_explicit_source_rejects_changed_missing_and_symlinked_files(self):
+        self.put(self.primary, b"# Automatic")
+        folder = self.root / "original"
+        original = self.put(folder, b"# Original")
+        worker = self.worker(original)
+        self.assertEqual(original, self.worker().guide)  # explicit despite standard basename
+        before = worker.state_file.read_bytes()
+        original.write_text("# Changed")
+        with self.assertRaisesRegex(StopWorkflow, "GUIDE_CHANGED"):
+            self.worker()
+        original.unlink()
+        with self.assertRaisesRegex(StopWorkflow, "GUIDE_CHANGED"):
+            self.worker()
+        other = self.put(self.root / "other", b"# Original")
+        original.symlink_to(other)
+        with self.assertRaisesRegex(StopWorkflow, "GUIDE_CHANGED"):
+            self.worker()
+        original.unlink()
+        folder.rmdir()
+        folder.symlink_to(other.parent)
+        with self.assertRaisesRegex(StopWorkflow, "GUIDE_CHANGED"):
+            self.worker()
+        self.assertEqual(before, worker.state_file.read_bytes())
+        self.assertEqual(other, self.worker(other).guide)
+
+    def test_saved_guide_requires_single_consistent_source_and_effective_pin(self):
+        guide = self.root / "original.md"
+        guide.write_text("# Original")
+        worker = self.worker(guide)
+        before = worker.state_file.read_bytes()
+        for changes in ({"guide_lookup": "cumulative"}, {"guide_sources": []},
+                        {"guide_explicit": 1}, {"guide_sha256": "0" * 64}):
+            with self.subTest(changes=changes):
+                bad = dict(json.loads(before), **changes)
+                with self.assertRaisesRegex(AuthoringGuideError, "GUIDE_CHANGED"):
+                    resolve_authoring_guide(None, roots=self.roots, lookup="first", checkpoint=bad)
+        for changes in ({"role": "other"}, {"size_bytes": True}, {"path": "relative.md"},
+                        {"path": str(self.root / ".." / guide.name)}, {"size_bytes": 1}):
+            with self.subTest(changes=changes):
+                bad = json.loads(before)
+                bad["guide_sources"][0].update(changes)
+                with self.assertRaisesRegex(AuthoringGuideError, "GUIDE_CHANGED"):
+                    resolve_authoring_guide(None, roots=self.roots, lookup="first", checkpoint=bad)
+        self.assertEqual(guide, resolve_authoring_guide(
+            None, roots=self.roots, lookup="first", checkpoint=worker.state,
+        ).sources[0].path)
 
     def test_first_uses_first_existing_guide_and_ignores_later_invalid_candidates(self):
         package = self.put(self.package, b"# Package")

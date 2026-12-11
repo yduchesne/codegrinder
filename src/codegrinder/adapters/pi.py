@@ -49,6 +49,7 @@ class PiCompletion:
     aborted: bool | None = None
     ended_without_retry: bool = False
     retry_pending: bool = False
+    retry_failed: bool = False
     agent_running: bool = False
 
     def observe(self, event: dict) -> None:
@@ -68,6 +69,7 @@ class PiCompletion:
         if kind == "agent_start":
             self.agent_running = True
             self.ended_without_retry = False
+            self.retry_failed = False
             self.assistant = None
         elif assistant_end:
             self.assistant = message
@@ -87,7 +89,10 @@ class PiCompletion:
         elif kind == "auto_retry_end":
             if type(event.get("success")) is not bool:
                 raise PiCompletionError("INVALID_RETRY_FLAG")
-            self.retry_pending = not event["success"]
+            # Both outcomes end the retry. Wait for settlement to check for
+            # aborts and keep finalError confined to the private transcript.
+            self.retry_pending = False
+            self.retry_failed = not event["success"]
         elif kind == "compaction_end" and "willRetry" in event:
             if type(event["willRetry"]) is not bool:
                 raise PiCompletionError("INVALID_RETRY_FLAG")
@@ -111,6 +116,8 @@ class PiCompletion:
             raise PiCompletionError("MISSING_TERMINAL_EVIDENCE")
         if self.assistant is None:
             raise PiCompletionError("MISSING_ASSISTANT")
+        if self.retry_failed:
+            raise PiCompletionError("RETRY_FAILED")
         if self.assistant.get("stopReason") != "stop":
             raise PiCompletionError("ASSISTANT_NOT_SUCCESSFUL")
         return self.assistant

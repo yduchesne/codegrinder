@@ -10,7 +10,7 @@ import re
 import shlex
 
 from .hosted_ci import failed_poll_code, resume_candidate as ci_resume_candidate
-from . import budget_recovery, merge_execution, protocol_retry
+from . import budget_recovery, coding_recovery, merge_execution, protocol_retry
 from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
 from .recovery import (
@@ -219,6 +219,11 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
         )
         return RecoveryHint("ci", _stop_code(entry), message, pid, stage,
                             "PENDING (grind resume --ci; live admission required)")
+    if coding_recovery.candidate(entry):
+        return RecoveryHint("run", "CODING_RECOVERY_PENDING",
+                            "After resolving the coding failure, run again. Preserve the worktree and state. "
+                            "Codegrinder retries coding against the same plan or replans partial edits.",
+                            pid, stage, "PENDING (run must verify the failed coding attempt, PR and worktree)")
     if protocol_retry.candidate(entry):
         return RecoveryHint("run", "PROTOCOL_RETRY_PENDING",
                             "Retry normal execution; the rejected structured response is preserved and the same stage is revalidated.",
@@ -317,7 +322,7 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
     attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci", "budget")
                  or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING",
                                "PUBLISH_RECONCILIATION_PENDING", "MERGE_RECONCILIATION_PENDING",
-                               "PROTOCOL_RETRY_PENDING", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
+                               "PROTOCOL_RETRY_PENDING", "CODING_RECOVERY_PENDING", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
                                "WAIT_CI", "WAIT_MERGE", "ROADMAP_DECOMPOSITION_REFRESH_PENDING")]
     if len(attention) > 1:
         hint = manual("MULTIPLE_CHECKPOINTS",
@@ -396,6 +401,9 @@ def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryH
                         "ATTEMPT_ROUTING_", "DEPENDENCY_", "PR_SELECTION_INVALID", "PR_SELECTION_NOT_FOUND",
                         "PR_DEPENDENCIES_", "PR_ALREADY_COMPLETED", "FORCE_")):
         return manual(code, "Correct the reported inputs or selection. Use grind explain to identify the eligible PR.")
+    if code == "MAX_ATTEMPTS_REACHED" and hint.code == "CODING_RECOVERY_PENDING":
+        return replace(hint, message="Increase max_attempts for the exhausted step in the TOML configuration "
+                       "before retrying. The failed coding attempt and partial edits are retained.")
     if code.startswith("BUDGET_RECOVERY_"):
         return manual(code, "Budget recovery evidence could not be verified; reconcile the reported cause.", hint.pid, hint.stage)
     if code.startswith("RECOVERY_") and code != "RECOVERY_REQUIRED":

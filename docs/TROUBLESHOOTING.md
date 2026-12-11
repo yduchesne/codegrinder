@@ -159,6 +159,44 @@ the two; exit code alone is not the step-outcome taxonomy.
 
 ## Verification and GitHub PR issues
 
+### Recover a failed coding attempt
+
+Run `grind explain` in the original checkout. If it shows
+`CODING_RECOVERY_PENDING`, restore provider availability if necessary and
+run `grind run`. Keep the existing state, worktree, PR and original guide
+file. With the roadmap configured in `grind.toml`, no other arguments are
+needed when the [saved guide can be verified](CONFIGURATION.md#reusing-a-guide-on-restart).
+Use the same `--conf` or `--roadmap` if needed to select that workflow.
+
+This applies to a recorded failed `CODE` or `CODE_FIXUP` in `STOPPED` with
+one of these outcomes.
+
+| Saved error | What happened |
+| --- | --- |
+| `PI_INCOMPLETE: RETRY_FAILED` | Pi ended its retry sequence unsuccessfully. Raw provider details stay in private artifacts. |
+| `PI_INCOMPLETE: RETRY_OR_RUN_PENDING` | Older versions also reported exhausted retries this way. Codegrinder must establish that the process exited. |
+| `CODING_REPORT_EMPTY` from Pi or `CODEX_CODING_REPORT_MISSING` from Codex | The agent did not return a usable final report. Local edits may still exist. |
+
+Under the runner lock, Codegrinder verifies the failed attempt, process
+exit, recorded agent identity, prompt, plan, feedback, branch, HEAD,
+permitted paths and any existing open PR. If the worktree matches the
+attempt's original snapshot, the next coding attempt uses the same plan.
+If it differs only within scope, Codegrinder preserves the edits and
+starts one `REPLAN` cycle against them before `CODE_FIXUP`. Both paths
+require a new coding report, verification, review and the usual merge gates.
+
+Each new agent invocation consumes its ordinary attempt budget. Existing
+attempt-based routing still applies. If a budget is exhausted, increase
+the affected step's `max_attempts` within the supported limits and run again.
+A repeated coding failure stops for another operator restart. There is no
+automatic provider switch based on the error.
+
+If you see `RECOVERY_CODING_RETRY_REFUSED`, preserve the evidence. Inspect
+`grind explain -c state -d`, the reported conflict and the PR worktree.
+Uncertain worker exit, conflicting results, an unexpected HEAD, changed
+publication or edits outside scope all require reconciliation. Do not
+force a fresh PR, reset files, edit journals or create a substitute report.
+
 ### Recover a rejected structured agent response
 
 A schema/protocol failure in PLAN, REPLAN, REVIEW or BLOCKER is not a

@@ -498,6 +498,25 @@ The command continues the same PR and retains all verification and review gates.
 for examples and the difference from ordinary recovery and force.
 
 
+## Recover a failed coding attempt
+
+If Pi exhausted its retries or the coding agent returned an empty report,
+leave the PR and worktree as they are. Restore service availability if
+necessary. From the original checkout, with the same configured roadmap,
+run the following commands.
+
+```bash
+grind explain
+grind run
+```
+
+Look for `CODING_RECOVERY_PENDING`. If you previously used `--guide`,
+keep the original file available. The CLI can [verify and reuse it](CONFIGURATION.md#reusing-a-guide-on-restart)
+without the flag. With partial edits, the planner reviews the existing work
+before coding continues. Otherwise coding retries the approved plan.
+See [recovery checks](TROUBLESHOOTING.md#recover-a-failed-coding-attempt)
+for supported failures and what to do if verification refuses to continue.
+
 ## Recover a rejected structured agent response
 
 Planning, corrective planning, review and blocker handling use structured

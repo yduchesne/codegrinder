@@ -98,14 +98,9 @@ def _phase(entry: dict, stage: str) -> str:
     return STEPS[stage]
 
 
-def admit(orch: Any, pr: dict) -> bool:
-    """Authorize a fresh invocation without modifying the immutable failed audit."""
-    from .engine import git, modified_paths, validate_paths, validate_plan
-
-    pid = pr["id"]
+def validate_failed_invocation(orch: Any, pid: str, step: str) -> dict:
+    """Check common failed-agent evidence. Only the caller may authorize a retry."""
     entry = orch.entry(pid)
-    if not candidate(entry):
-        return False
     record = entry["execution"]
     stage, aid, code = record["stage"], record.get("id"), record["reason_code"]
     selected_pr(orch.config, orch.state, pid)
@@ -137,20 +132,33 @@ def admit(orch: Any, pr: dict) -> bool:
     result = StepResult(**record["step_result"])
     raw = record["step_result"]
     results = entry.get("step_results")
-    if (result.attempt_id != aid or result.stage != stage or result.step != STEPS[stage]
+    if (result.attempt_id != aid or result.stage != stage or result.step != step
             or result.execution_status != "FAILED" or result.failure_category != "PROTOCOL"
             or result.error_code != code or entry.get("last_step_result") != raw
             or not isinstance(results, list) or any(not isinstance(r, dict) for r in results)
             or [r for r in results if r.get("attempt_id") == aid] != [raw]):
         raise ValueError("PROTOCOL_RETRY_RESULT_UNPROVEN")
-    _validate_admissions(orch, pid, entry, record, source_step=STEPS[stage], require_remaining=False)
+    _validate_admissions(orch, pid, entry, record, source_step=step, require_remaining=False)
     # The existing hard agent invocation budget is independent of this retry
     # limit. A protocol error never grants more invocations than configured.
-    orch._check_attempt_budget(pid, STEPS[stage])
+    orch._check_attempt_budget(pid, step)
     item = validate_prompt_input(orch._input_dir(pid), attempt_id=aid, pr_id=pid,
                                  stage=stage, raw=record.get("prompt_input"))
+    return json.loads(read_pinned(Path(item.manifest_path), item.manifest_pin()))
+
+
+def admit(orch: Any, pr: dict) -> bool:
+    """Authorize a fresh invocation without modifying the immutable failed audit."""
+    from .engine import git, modified_paths, validate_paths, validate_plan
+
+    pid = pr["id"]
+    entry = orch.entry(pid)
+    if not candidate(entry):
+        return False
+    record = entry["execution"]
+    stage, aid, code = record["stage"], record.get("id"), record["reason_code"]
+    manifest = validate_failed_invocation(orch, pid, STEPS[stage])
     phase = _phase(entry, stage)
-    manifest = json.loads(read_pinned(Path(item.manifest_path), item.manifest_pin()))
     if manifest.get("phase") != phase:
         raise ValueError("PROTOCOL_RETRY_PHASE_INVALID")
     _response(orch, pid, record, phase)

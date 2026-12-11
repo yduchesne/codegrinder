@@ -21,6 +21,7 @@ _HINTS = {
     "PI_PROBE_MISSING_SETTLED": "Pi's event stream ended without agent_settled; inspect CLI protocol compatibility or incomplete execution.",
     "PI_PROBE_ABORTED": "Pi explicitly reported that the probe was aborted.",
     "PI_PROBE_RETRY_OR_RUN_PENDING": "Pi's terminal event conflicts with unfinished agent work or a pending retry.",
+    "PI_PROBE_RETRY_FAILED": "Pi's automatic retry failed. Check provider availability before trying again.",
     "PI_PROBE_MISSING_TERMINAL_EVIDENCE": "Pi omitted the abort flag without a final agent_end carrying willRetry=false.",
     "PI_PROBE_MISSING_ASSISTANT": "Pi settled without a final assistant message.",
     "PI_PROBE_ASSISTANT_NOT_SUCCESSFUL": "Pi's final assistant message did not report stopReason=stop.",

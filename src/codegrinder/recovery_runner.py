@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from dataclasses import asdict
 from typing import Any, NoReturn
 
 from .interfaces import CodingResult
-from . import publication, blocker_handler, hosted_ci, merge_execution, parallel_review, config_history, protocol_retry
+from . import (
+    blocker_handler, coding_recovery, config_history, hosted_ci, merge_execution,
+    parallel_review, protocol_retry, publication,
+)
 from .coding_reports import CodingReportError, verified_report
 from .step_results import StepResult
 from .prompt_artifacts import PromptArtifactError, read_snapshot, validate_prompt_input
@@ -751,6 +755,17 @@ class RecoveryCoordinator:
             if preflight_retry_candidate(ent) or verification_retry_candidate(ent):
                 if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
                     self.retry_failed_stage(pr, record)
+                continue
+            if coding_recovery.candidate(ent) or "pending_coding_recovery" in ent:
+                if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
+                    from .engine import AttemptBudgetBlocked, StopWorkflow
+                    try:
+                        coding_recovery.admit(self.c, pr)
+                    except AttemptBudgetBlocked:
+                        raise
+                    except (StopWorkflow, ValueError, OSError, RuntimeError, KeyError, TypeError,
+                            subprocess.TimeoutExpired) as exc:
+                        raise StopWorkflow(f"RECOVERY_CODING_RETRY_REFUSED: {pid}: {exc}") from exc
                 continue
             if protocol_retry.candidate(ent):
                 if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
