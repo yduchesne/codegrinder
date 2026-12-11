@@ -298,7 +298,7 @@ CLI behavior remain unavailable.
 | **Allocated fixture namespace** | Manager-derived `cg-<32 lowercase hex>` bucket name bound to one journaled v2 external instance. It is persisted as non-secret allocation evidence, must be unique across the journal, and must match the returned connection export before workload admission. |
 | **FixtureHandle** | Opaque non-secret resource and ownership identity, separate from transient FixtureConnection environment. |
 | **Owned fixture** | Workflow-attempt or explicit operator-owned disposable infrastructure; only its owner may destroy it. |
-| **External fixture** | Borrowed test service; Codegrinder checks readiness but never manages its lifecycle. Concrete v2 workload admission additionally requires an explicit **Fixture isolation policy**; actual authenticated probes and borrowed-provider behavior remain deferred to FIXTURE-03-B. |
+| **External fixture** | Borrowed test service; Codegrinder checks readiness but never manages its lifecycle. Concrete v2 workload admission additionally requires an explicit **Fixture isolation policy**. FIXTURE-03-B implements the internal borrowed provider: one ambient snapshot per operation, bounded HTTP health, authenticated SigV4 ListBuckets and a signed HeadBucket 404 for the manager-allocated namespace, exact five-export verification and no service or bucket administration. Recovery never reconstructs the transient inputs or replays probes or workloads. Public execution remains unavailable, and real RustFS qualification belongs to FIXTURE-03-D. |
 
 ## Corrective-design terminology
 

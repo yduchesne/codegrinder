@@ -26,6 +26,22 @@ class FixtureStatus(StrEnum):
 
 
 @dataclass(frozen=True)
+class FixtureResolvedInputs:
+    """Transient operation inputs resolved from one ambient snapshot.
+
+    These mappings may contain credentials and are deliberately non-repr,
+    non-comparable and never journaled. They are attached to a provider
+    context only for the live preparation call that captured them.
+    """
+
+    readiness: Mapping[str, str] = field(repr=False)
+    exports: Mapping[str, str] = field(repr=False)
+
+    def __repr__(self) -> str:
+        return "FixtureResolvedInputs(<redacted>)"
+
+
+@dataclass(frozen=True)
 class FixtureContext:
     """Manager-allocated identity recorded before provisioning.
 
@@ -50,6 +66,20 @@ class FixtureContext:
     binding: Mapping[str, object] | None = None
     binding_digest: str | None = None
     namespace: str | None = None
+    # Live-operation-only resolved ambient/readiness/export values. A journal
+    # reconstruction must leave this absent rather than re-reading ambient
+    # input or recreating a connection.
+    resolved_inputs: FixtureResolvedInputs | None = field(
+        default=None, repr=False, compare=False
+    )
+    # Absolute manager startup deadline shared by every concrete preparation
+    # stage. This is live-operation state only and is never journaled.
+    startup_deadline: float | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def resolved(self) -> FixtureResolvedInputs | None:
+        """Compatibility alias for the transient resolved view."""
+        return self.resolved_inputs
 
 
 @dataclass(frozen=True)

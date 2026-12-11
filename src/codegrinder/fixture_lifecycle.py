@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 import os
+from os import environ as _process_environment
 import re
 import secrets
 import shutil
@@ -58,6 +59,7 @@ from .fixture_provider import (
     FixtureHandle,
     FixtureOwnership,
     FixtureProvider,
+    FixtureResolvedInputs,
     FixtureStatus,
 )
 from .fixture_spec import (
@@ -77,6 +79,8 @@ OPERATION_PURPOSE = "WORKFLOW"
 PROVIDER_NAMES = ("external", "podman-compose")
 WORKFLOW_STAGES = frozenset({"CODE", "CODE_FIXUP", "VERIFY"})
 _NAMESPACE = re.compile(r"cg-[0-9a-f]{32}")
+_ENV_REFERENCE = re.compile(r"\$\{env\.([A-Z_][A-Z0-9_]*)\}")
+_NAMESPACE_REFERENCE = "${namespace}"
 PROCESS_ACTIVE = "ACTIVE"
 PROCESS_EXITED = "EXITED"
 PROCESS_UNKNOWN = "UNKNOWN"
@@ -801,6 +805,100 @@ def _namespace_for(instance_id: str) -> str:
     return "cg-" + instance_id
 
 
+def _ambient_snapshot(
+    selected: Sequence[tuple[str, FixtureSpec, FixtureOwnership]],
+    ambient: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Read each distinct declared external input exactly once."""
+    names: set[str] = set()
+    for _fixture_id, spec, _ownership in selected:
+        if spec.provider != "external":
+            continue
+        declared = spec.settings.get("environment")
+        if isinstance(declared, (str, bytes)) or not isinstance(declared, Sequence):
+            raise FixtureLifecycleError("FIXTURE_CONFIG_INVALID: declared ambient inputs are invalid")
+        names.update(declared)
+    source: Mapping[str, str] = (
+        _process_environment if ambient is None else ambient
+    )
+    if not isinstance(source, Mapping):
+        raise FixtureLifecycleError("FIXTURE_CONFIG_INVALID: ambient inputs must be a mapping")
+    snapshot: dict[str, str] = {}
+    for name in sorted(names):
+        try:
+            value = source[name]
+        except KeyboardInterrupt:
+            raise
+        except KeyError:
+            raise FixtureLifecycleError(
+                "FIXTURE_CONFIG_INVALID: a declared ambient input is missing"
+            ) from None
+        except BaseException:
+            raise FixtureLifecycleError(
+                "FIXTURE_CONFIG_INVALID: a declared ambient input is unavailable"
+            ) from None
+        if type(value) is not str or not value:
+            raise FixtureLifecycleError(
+                "FIXTURE_CONFIG_INVALID: every declared ambient input must be a nonempty string"
+            )
+        snapshot[name] = value
+    return snapshot
+
+
+def _resolve_input_value(
+    value: object,
+    snapshot: Mapping[str, str],
+    namespace: str | None,
+    *,
+    allow_namespace: bool,
+) -> str:
+    if not isinstance(value, str) or not value:
+        raise FixtureLifecycleError("FIXTURE_CONFIG_INVALID: an external input is not a string")
+    if value.startswith("${"):
+        reference = _ENV_REFERENCE.fullmatch(value)
+        if reference is not None:
+            name = reference.group(1)
+            if name not in snapshot:
+                raise FixtureLifecycleError(
+                    "FIXTURE_CONFIG_INVALID: a declared ambient input is unresolved"
+                )
+            return snapshot[name]
+        if allow_namespace and value == _NAMESPACE_REFERENCE and namespace is not None:
+            return namespace
+        raise FixtureLifecycleError("FIXTURE_CONFIG_INVALID: an external input is unresolved")
+    if "$" in value:
+        raise FixtureLifecycleError("FIXTURE_CONFIG_INVALID: an external input is unresolved")
+    return value
+
+
+def _resolve_fixture_inputs(
+    spec: FixtureSpec,
+    snapshot: Mapping[str, str],
+    namespace: str | None,
+) -> FixtureResolvedInputs:
+    readiness = {
+        name: _resolve_input_value(
+            value, snapshot, namespace, allow_namespace=False
+        )
+        for name, value in spec.readiness.items()
+    }
+    exports = {
+        name: _resolve_input_value(
+            value, snapshot, namespace, allow_namespace=True
+        )
+        for name, value in spec.exports.items()
+    }
+    if spec.isolation is not None and spec.isolation.mode == "s3-bucket":
+        export = spec.isolation.namespace_export
+        if not isinstance(export, str) or namespace is None or exports.get(export) != namespace:
+            raise FixtureLifecycleError(
+                "FIXTURE_CONFIG_INVALID: the namespace export is unresolved or inconsistent"
+            )
+    return FixtureResolvedInputs(
+        MappingProxyType(readiness), MappingProxyType(exports)
+    )
+
+
 def _validate_instance_v2(
     record: dict,
     *,
@@ -1455,6 +1553,13 @@ def _provider_call(function: Callable, *args: object, code: str) -> object:
         return function(*args)
     except KeyboardInterrupt:
         raise
+    except FixtureLifecycleError as exc:
+        # A concrete provider may detect the manager's absolute startup
+        # deadline before returning. Preserve that fixed timeout classification
+        # instead of relabeling it as an ordinary provider failure.
+        if exc.code == "FIXTURE_TIMEOUT":
+            raise
+        raise FixtureLifecycleError(code) from None
     except BaseException:
         raise FixtureLifecycleError(code) from None
 
@@ -2873,9 +2978,12 @@ class FixtureManager:
         attestor: object | None = None,
         allocator: object | None = None,
         purpose: str = OPERATION_PURPOSE,
+        ambient: Mapping[str, str] | None = None,
     ) -> FixtureSession:
         """Prepare concrete v2 evidence from an explicit trusted Git commit.
 
+        ``ambient`` is an explicit snapshot used only by a concrete external
+        provider; when omitted the current process environment is read once.
         This is an internal seam. It adds no public fixture execution path.
         """
         if purpose != OPERATION_PURPOSE:
@@ -2941,6 +3049,17 @@ class FixtureManager:
                     "fixture_id": None, "provider": None, "cleanup_phase": retained[0].phase,
                 },
             )
+        concrete_external = "external" in self.registry.v2_only() and any(
+            spec.provider == "external" for _fixture_id, spec, _ownership in selected
+        )
+        ambient_snapshot: Mapping[str, str] | None = None
+        if concrete_external:
+            try:
+                ambient_snapshot = _ambient_snapshot(selected, ambient)
+            except FixtureLifecycleError as exc:
+                raise FixtureLifecycleError(
+                    exc.code, pr_id=pr_id, stage=stage, operation_id=operation_id
+                ) from None
         blobs: dict[str, SourceBlob] = {}
         for _fixture_id, spec, _ownership in selected:
             if spec.provider != "podman-compose":
@@ -2969,6 +3088,7 @@ class FixtureManager:
         reserved: set[str] = set()
         existing_namespaces = self._existing_namespaces()
         allocated_namespaces: set[str] = set()
+        resolved_views: dict[str, FixtureResolvedInputs] = {}
         for sequence, (fixture_id, spec, ownership) in enumerate(selected):
             instance_id = self.store.new_instance_id(reserved)
             reserved.add(instance_id)
@@ -2999,6 +3119,17 @@ class FixtureManager:
                         pr_id=pr_id, stage=stage, fixture_id=fixture_id, operation_id=operation_id,
                     )
                 allocated_namespaces.add(namespace)
+            if concrete_external and spec.provider == "external":
+                assert ambient_snapshot is not None
+                try:
+                    resolved_views[instance_id] = _resolve_fixture_inputs(
+                        spec, ambient_snapshot, namespace
+                    )
+                except FixtureLifecycleError as exc:
+                    raise FixtureLifecycleError(
+                        exc.code, pr_id=pr_id, stage=stage, fixture_id=fixture_id,
+                        provider=spec.provider, operation_id=operation_id,
+                    ) from None
             spec_snapshot = _spec_snapshot(spec)
             records.append({
                 "schema": SCHEMA_V2,
@@ -3124,7 +3255,10 @@ class FixtureManager:
         connections: list[FixtureConnection] = []
         for record in records:
             try:
-                connections.append(self._provision(operation, records, record))
+                connections.append(self._provision(
+                    operation, records, record,
+                    resolved_inputs=resolved_views.get(record["instance_id"]),
+                ))
             except KeyboardInterrupt:
                 if not self._selected_scratch_owned(records):
                     raise self._quarantine_preparation(operation, records, record) from None
@@ -3160,10 +3294,17 @@ class FixtureManager:
         return max(1, int(math.ceil(remaining)))
 
     def _check_deadline(self, deadline: float) -> None:
-        if self.clock() > deadline:
+        if self.clock() >= deadline:
             raise FixtureLifecycleError("FIXTURE_TIMEOUT")
 
-    def _context(self, record: dict, timeout_seconds: int) -> FixtureContext:
+    def _context(
+        self,
+        record: dict,
+        timeout_seconds: int,
+        *,
+        resolved_inputs: FixtureResolvedInputs | None = None,
+        startup_deadline: float | None = None,
+    ) -> FixtureContext:
         if record.get("schema") != SCHEMA_V2:
             return FixtureContext(
                 instance_id=record["instance_id"],
@@ -3187,6 +3328,8 @@ class FixtureManager:
             binding=_pinned_mapping(record["binding"]),
             binding_digest=record["binding_digest"],
             namespace=record["namespace"],
+            resolved_inputs=resolved_inputs,
+            startup_deadline=startup_deadline,
         )
 
     def _matches_handle(self, handle: object, record: dict) -> TypeGuard[FixtureHandle]:
@@ -3203,7 +3346,12 @@ class FixtureManager:
             and all(type(item) is str and bool(item) for item in handle.resource_ids)
         )
 
-    def _check_exports(self, connection: object, spec: FixtureSpec) -> FixtureConnection:
+    def _check_exports(
+        self,
+        connection: object,
+        spec: FixtureSpec,
+        resolved_inputs: FixtureResolvedInputs | None = None,
+    ) -> FixtureConnection:
         try:
             if not isinstance(connection, FixtureConnection):
                 raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
@@ -3224,6 +3372,12 @@ class FixtureManager:
                 copied[key] = copied_value
             if copied.keys() != spec.exports.keys():
                 raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
+            if resolved_inputs is not None:
+                expected = resolved_inputs.exports
+                if set(copied) != set(expected) or any(
+                    copied[name] != expected[name] for name in copied
+                ):
+                    raise FixtureLifecycleError("FIXTURE_EXPORT_MISMATCH")
             return FixtureConnection(MappingProxyType(copied))
         except KeyboardInterrupt:
             raise
@@ -3293,7 +3447,12 @@ class FixtureManager:
                 raise FixtureLifecycleError("FIXTURE_RECORD_INVALID") from None
 
     def _provision(
-        self, operation: dict, records: Sequence[dict], record: dict
+        self,
+        operation: dict,
+        records: Sequence[dict],
+        record: dict,
+        *,
+        resolved_inputs: FixtureResolvedInputs | None = None,
     ) -> FixtureConnection:
         fixture_id, provider_name = record["fixture_id"], record["provider"]
         try:
@@ -3317,7 +3476,10 @@ class FixtureManager:
         try:
             self._guard_provider_call(records, provider.validate, spec, code="FIXTURE_VALIDATION_FAILED")
             self._check_deadline(deadline)
-            context = self._context(record, self._remaining(deadline))
+            context = self._context(
+                record, self._remaining(deadline), resolved_inputs=resolved_inputs,
+                startup_deadline=deadline,
+            )
             handle = self._guard_provider_call(
                 records,
                 provider.provision, spec, context, code="FIXTURE_PROVISION_FAILED"
@@ -3333,22 +3495,28 @@ class FixtureManager:
             record["handle"] = handle_record
             record["phase"] = FixturePhase.PROVISIONED.value
             self.store.write_instance(record)
-            context = self._context(record, self._remaining(deadline))
+            context = self._context(
+                record, self._remaining(deadline), resolved_inputs=resolved_inputs,
+                startup_deadline=deadline,
+            )
             connection = self._guard_provider_call(
                 records,
                 provider.await_ready, handle, context, code="FIXTURE_READINESS_FAILED"
             )
             self._check_deadline(deadline)
-            connection = self._check_exports(connection, spec)
+            connection = self._check_exports(connection, spec, resolved_inputs)
             self._check_namespace(connection, record)
+            self._check_deadline(deadline)
         except FixtureLifecycleError as exc:
             raise FixtureLifecycleError(
                 exc.code, fixture_id=fixture_id, provider=provider_name, phase=record["phase"]
             ) from None
         if not self._selected_scratch_owned(records):
             raise FixtureLifecycleError("FIXTURE_RECORD_INVALID")
+        self._check_deadline(deadline)
         record["phase"] = FixturePhase.READY.value
         self.store.write_instance(record)
+        self._check_deadline(deadline)
         return connection
 
     def _fail_preparation(
