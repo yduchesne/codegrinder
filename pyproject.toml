@@ -9,7 +9,7 @@ description = "Deterministic, roadmap-driven Codex/Pi coding workflow orchestrat
 readme = "README.md"
 requires-python = ">=3.14"
 authors = [{name = "Codegrinder contributors"}]
-dependencies = []
+dependencies = ["PyYAML==6.0.3"]
 
 [project.scripts]
 grind = "codegrinder.cli:main"
