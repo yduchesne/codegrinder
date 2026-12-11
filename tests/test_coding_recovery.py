@@ -458,6 +458,7 @@ def test_selected_preflight_outage_waits_without_consuming_coding_attempt(scenar
 
 
 def test_repeated_outage_after_probe_keeps_deadline(scenario, monkeypatch):
+    scenario.context = replace(scenario.context, attempt_limits={"code": 8, "plan": 8, "review": 8})
     before = scenario.stop(FAILED, published=True)
     clock = enable_backoff(scenario, monkeypatch, window=10)
     scenario.script_agent(failed_retry_events())
