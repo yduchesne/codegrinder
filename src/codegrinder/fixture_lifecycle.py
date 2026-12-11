@@ -303,6 +303,22 @@ def _selection_from_record(value: dict) -> TrustedSourceSelection:
     return TrustedSourceSelection(Path(value["root"]), Path(value["common_directory"]), value["commit"])
 
 
+def _isolation_copies_consistent(settings: object, snapshot: Mapping[str, object]) -> bool:
+    """Require the settings and top-level isolation copies to agree exactly."""
+    settings_present = isinstance(settings, Mapping) and "isolation" in settings
+    snapshot_present = "isolation" in snapshot
+    if settings_present != snapshot_present:
+        return False
+    if not settings_present:
+        return True
+    assert isinstance(settings, Mapping)
+    settings_copy = settings["isolation"]
+    snapshot_copy = snapshot["isolation"]
+    if not isinstance(settings_copy, Mapping) or not isinstance(snapshot_copy, Mapping):
+        return False
+    return dict(settings_copy) == dict(snapshot_copy)
+
+
 def _spec_snapshot(spec: FixtureSpec) -> dict:
     if not isinstance(spec, FixtureSpec):
         raise FixtureLifecycleError("FIXTURE_SPEC_INVALID")
@@ -318,6 +334,8 @@ def _spec_snapshot(spec: FixtureSpec) -> dict:
         if not isinstance(spec.isolation, ExternalIsolation):
             raise FixtureLifecycleError("FIXTURE_SPEC_INVALID")
         snapshot["isolation"] = spec.isolation.as_record()
+    if not _isolation_copies_consistent(snapshot.get("settings"), snapshot):
+        raise FixtureLifecycleError("FIXTURE_SPEC_INVALID")
     return snapshot
 
 
@@ -337,6 +355,8 @@ def _restore_spec(snapshot: object) -> FixtureSpec:
         or not snapshot.keys() <= _SPEC_KEYS
     ):
         raise FixtureLifecycleError("FIXTURE_SPEC_INVALID")
+    if not _isolation_copies_consistent(snapshot.get("settings"), snapshot):
+        raise _record_error("spec isolation copies are inconsistent")
     fixture_id = snapshot.get("fixture_id")
     try:
         fixture_id = validate_fixture_id(fixture_id)
@@ -345,11 +365,6 @@ def _restore_spec(snapshot: object) -> FixtureSpec:
     raw = {key: snapshot.get(key) for key in ("provider", "settings", "readiness", "exports")}
     if "startup_timeout_seconds" in snapshot:
         raw["startup_timeout_seconds"] = snapshot["startup_timeout_seconds"]
-    if "isolation" in snapshot:
-        settings = raw["settings"]
-        if not isinstance(settings, Mapping):
-            raise FixtureLifecycleError("FIXTURE_SPEC_INVALID")
-        raw["settings"] = dict(settings, isolation=snapshot["isolation"])
     try:
         return parse_fixture_specs({fixture_id: raw})[fixture_id]
     except FixtureSpecError:

@@ -328,6 +328,17 @@ def validate_selection(selection: object) -> TrustedSourceSelection:
         resolved_common = root / resolved_common
     if os.path.realpath(resolved_common) != str(common):
         raise _fail("FIXTURE_SOURCE_INVALID", "trusted common directory does not match the repository")
+    object_format = _ascii_line(_run_git(
+        root, ["rev-parse", "--show-object-format=storage"], max_output=16,
+    ))
+    expected_length = {"sha1": 40, "sha256": 64}.get(object_format)
+    if expected_length is None:
+        raise _fail("FIXTURE_SOURCE_INVALID", "Git object format is unsupported")
+    if len(commit) != expected_length:
+        raise _fail(
+            "FIXTURE_SOURCE_INVALID",
+            "trusted source commit does not match the repository object format",
+        )
     kind = _ascii_line(_run_git(root, ["cat-file", "-t", commit]))
     if kind != "commit":
         raise _fail("FIXTURE_SOURCE_INVALID", "trusted source OID is not a commit")
@@ -440,6 +451,8 @@ def validate_source_pin(value: object) -> dict:
     _components(path, "FIXTURE_RECORD_INVALID")
     if not isinstance(value["blob_oid"], str) or not _OID.fullmatch(value["blob_oid"]):
         raise _fail("FIXTURE_RECORD_INVALID", "trusted blob object ID is malformed")
+    if len(value["commit"]) != len(value["blob_oid"]):
+        raise _fail("FIXTURE_RECORD_INVALID", "trusted source pin mixes object ID formats")
     if type(value["size"]) is not int or not 0 <= value["size"] <= MAX_BLOB_BYTES:
         raise _fail("FIXTURE_RECORD_INVALID", "trusted blob size is malformed")
     digest = value["content_sha256"]
