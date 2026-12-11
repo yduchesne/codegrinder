@@ -1410,3 +1410,53 @@ The existing roadmap `required-checks` names are used at `WAIT_CI` after indepen
 ### Increase attempt budgets for an existing workflow
 
 Change `max_attempts` in the existing TOML between invocations, including alongside other operational configuration changes. The allowed range remains 1–100; lowering a limit never removes consumed attempts or makes an already exhausted step eligible. Old attempt records retain their original limit, ordinal and journal; the workflow records the limit history separately. If the CLI is budget-blocked, its Recovery section gives all required minimum new values and an executable `grind run --pr ID` command with the current explicit options. New correction feedback is pinned before budget checking; successful locked reconciliation continues the same PR rather than consuming another review attempt. A legacy checkpoint without sufficient identity or feedback evidence fails closed.
+
+
+### Coding provider outage backoff
+
+The orchestrator can wait for transient model-provider failures during CODE
+and CODE_FIXUP. The Pi adapter supplies the initial supported capability;
+other adapters retain their existing behavior. No provider is selected as
+a fallback because of an outage.
+
+All these defaults apply when the table is omitted:
+
+```toml
+[steps.code.backoff]
+enabled = true
+initial_delay_seconds = 15
+multiplier = 2.0
+max_delay_seconds = 300
+max_elapsed_seconds = 3600
+jitter = true
+```
+
+The delay grows exponentially up to max_delay_seconds; equal jitter
+randomizes each delay between half and all of the nominal delay. Set
+enabled = false to retain the ordinary stop/restart behavior. Delays and
+elapsed limits are integer seconds; require 1 <= initial_delay_seconds <=
+max_delay_seconds <= max_elapsed_seconds <= 86400, and a finite multiplier
+greater than 1 and no greater than 10. Boolean values are strict.
+
+The one-hour default is an elapsed outage-recovery window, not one hour
+per sleep. Waits and no-tools model probes do not consume coding attempts.
+Each new coding invocation consumes its normal attempt; corrective planning
+consumes its normal planning attempt. Existing attempt-based routing still
+applies. If that routing selects a different identity for the next attempt,
+the obsolete provider is not probed. No failure-based fallback is added.
+
+The deadline, selected identity, failed attempt, probe count and next
+probe time are persisted in the workflow checkpoint. An active window uses
+its saved policy; a new operator restart after recorded exhaustion may
+start a new window using current settings. An explicit disable allows the
+normal coding/preflight recovery route instead. The provider must return
+a recognized transient error; authentication, permanent quota and unknown
+or malformed output are not silently classified as outages. The Pi
+implementation recognizes structured terminal HTTP 500/502/503/504,
+recognized temporary HTTP 429 and explicit HTTP 408 timeout errors.
+Pi does not expose a verified Retry-After header through the supported
+terminal event contract, so this implementation does not infer it from text.
+
+Use `grind explain -c config -d` and `grind explain -c state -d` to inspect
+the configuration and persisted outage. See
+[provider outage recovery](TROUBLESHOOTING.md#recover-from-a-coding-provider-outage).
