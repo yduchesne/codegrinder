@@ -177,6 +177,8 @@ class TestPiStream(unittest.TestCase):
             '401: {"type":"authentication_error"}',
             '400: {"type":"invalid_model"}',
             '503: {"type":"billing_error"}',
+            '503: {"type":"safety_policy_violation"}',
+            '503: {"type":"service_unavailable_error","message":"This content was flagged for possible cybersecurity risk."}',
             '503: not structured',
             'model said 503: {"type":"service_unavailable_error"}',
             None,
