@@ -6,6 +6,7 @@ RustFS or network-boundary qualification.
 """
 from __future__ import annotations
 
+import codecs
 import time
 
 import pytest
@@ -34,6 +35,48 @@ def signed_state(**overrides) -> ProtocolState:
     return ProtocolState(
         access_key=ACCESS, secret_key=SECRET, region=REGION, **overrides
     )
+
+
+def list_document_text(
+    *,
+    dtd: bool = False,
+    entity: bool = False,
+    comment_marker: bool = False,
+) -> str:
+    """Return a well-formed ListBuckets document with optional DTD controls."""
+    doctype = ""
+    if dtd:
+        if entity:
+            doctype = (
+                '<!DOCTYPE ListAllMyBucketsResult ['
+                '<!ENTITY harmless "fixture">]>'
+            )
+        else:
+            doctype = "<!DOCTYPE ListAllMyBucketsResult>"
+    owner = "&harmless;" if entity else "fixture"
+    comment = (
+        "<!-- literal <!DOCTYPE and <!ENTITY markers are inert -->"
+        if comment_marker
+        else ""
+    )
+    return (
+        doctype
+        + '<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        + comment
+        + f"<Owner><ID>{owner}</ID></Owner>"
+        + "<Buckets><Bucket><Name>one</Name></Bucket></Buckets>"
+        + "</ListAllMyBucketsResult>"
+    )
+
+
+def encoded_document(text: str, encoding: str) -> bytes:
+    if encoding == "utf-16":
+        return text.encode("utf-16")
+    if encoding == "utf-16-le":
+        return codecs.BOM_UTF16_LE + text.encode("utf-16-le")
+    if encoding == "utf-16-be":
+        return codecs.BOM_UTF16_BE + text.encode("utf-16-be")
+    return text.encode("utf-8")
 
 
 def assert_no_administration(server: ProtocolServer) -> None:
@@ -227,6 +270,82 @@ def test_p4_malformed_unrelated_or_paginated_list_xml_is_refused(body):
                 server.endpoint, REGION, ACCESS, SECRET, deadline=deadline()
             )
         assert server.paths() == ["/"]
+
+
+def test_f1_encoded_dtd_signed_list_response_is_refused_at_parser_stage():
+    body = encoded_document(
+        list_document_text(dtd=True, entity=True), "utf-16"
+    )
+    with ProtocolServer(signed_state(list_body=body)) as server:
+        with pytest.raises(FixtureProbeError):
+            probe_s3_list(
+                server.endpoint, REGION, ACCESS, SECRET, deadline=deadline()
+            )
+        assert server.paths() == ["/"]
+        record = server.state.records[-1]
+        assert record["signed"] is True
+        assert record["signature_valid"] is True
+        assert record["access_key"] == ACCESS
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "utf-16-le", "utf-16-be"])
+def test_p4_dtd_free_encoded_list_responses_are_accepted(encoding):
+    body = encoded_document(list_document_text(), encoding)
+    with ProtocolServer(signed_state(list_body=body)) as server:
+        probe_s3_list(
+            server.endpoint, REGION, ACCESS, SECRET, deadline=deadline()
+        )
+        assert server.paths() == ["/"]
+        record = server.state.records[-1]
+        assert record["signed"] is True
+        assert record["signature_valid"] is True
+        assert record["access_key"] == ACCESS
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be"])
+@pytest.mark.parametrize("entity", [False, True])
+def test_p4_encoded_dtd_list_responses_are_refused(encoding, entity):
+    body = encoded_document(
+        list_document_text(dtd=True, entity=entity), encoding
+    )
+    with ProtocolServer(signed_state(list_body=body)) as server:
+        with pytest.raises(FixtureProbeError):
+            probe_s3_list(
+                server.endpoint, REGION, ACCESS, SECRET, deadline=deadline()
+            )
+        assert server.paths() == ["/"]
+        record = server.state.records[-1]
+        assert record["signed"] is True
+        assert record["signature_valid"] is True
+
+
+def test_p4_literal_dtd_markers_in_comment_remain_a_valid_document():
+    body = encoded_document(list_document_text(comment_marker=True), "utf-8")
+    with ProtocolServer(signed_state(list_body=body)) as server:
+        probe_s3_list(
+            server.endpoint, REGION, ACCESS, SECRET, deadline=deadline()
+        )
+        assert server.paths() == ["/"]
+        record = server.state.records[-1]
+        assert record["signed"] is True
+        assert record["signature_valid"] is True
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'<?xml version="1.0" encoding="UTF-16"?><ListAllMyBucketsResult/>',
+        codecs.BOM_UTF16_BE + list_document_text().encode("utf-16-le"),
+    ],
+)
+def test_p4_malformed_or_inconsistent_encoding_is_refused(body):
+    with ProtocolServer(signed_state(list_body=body)) as server:
+        with pytest.raises(FixtureProbeError):
+            probe_s3_list(
+                server.endpoint, REGION, ACCESS, SECRET, deadline=deadline()
+            )
+        assert server.paths() == ["/"]
+        assert server.state.records[-1]["signed"] is True
 
 
 def test_p4_oversized_and_redirected_list_results_are_refused():

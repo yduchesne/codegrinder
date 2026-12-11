@@ -253,6 +253,51 @@ def files_under(root: Path) -> list[Path]:
     return [path for path in root.rglob("*") if path.is_file()]
 
 
+def encoded_dtd_list_body() -> bytes:
+    """A well-formed ListBuckets result whose DTD is hidden by UTF-16 bytes."""
+    text = (
+        '<!DOCTYPE ListAllMyBucketsResult ['
+        '<!ENTITY harmless "fixture">]>'
+        '<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        "<Owner><ID>&harmless;</ID></Owner>"
+        "<Buckets><Bucket><Name>one</Name></Bucket></Buckets>"
+        "</ListAllMyBucketsResult>"
+    )
+    return text.encode("utf-16")
+
+
+def advance_after_ready_instance_write(
+    store: FixtureStore, clock: ManualClock, expiry: float
+) -> list[tuple[float, str]]:
+    """Run the real writer, then advance to exact expiry after an instance READY write."""
+    original = store.write_instance
+    observed: list[tuple[float, str]] = []
+
+    def write_instance(record):
+        original(record)
+        if record.get("phase") == FixturePhase.READY.value and not observed:
+            assert clock() < expiry
+            observed.append((clock(), record["phase"]))
+            clock.value = expiry
+
+    store.write_instance = write_instance
+    return observed
+
+
+def crash_after_ready_instance_write(store: FixtureStore) -> list[str]:
+    original = store.write_instance
+    crashed: list[str] = []
+
+    def write_instance(record):
+        original(record)
+        if record.get("phase") == FixturePhase.READY.value and not crashed:
+            crashed.append(record["phase"])
+            raise SimulatedCrash()
+
+    store.write_instance = write_instance
+    return crashed
+
+
 def test_e1_multi_fixture_snapshot_reads_each_declared_name_once(tmp_path):
     selection = make_selection(tmp_path)
     state = tmp_path / "state"
@@ -563,6 +608,200 @@ def test_f1c_exact_expiry_during_export_validation_never_becomes_ready(
     assert operation["error"]["code"] == "FIXTURE_TIMEOUT"
     instance = FixtureStore(state).read_instance(operation["instance_ids"][0])
     assert instance["phase"] != FixturePhase.READY.value
+
+
+def test_f1_encoded_dtd_signed_list_refuses_before_head_or_session(tmp_path):
+    selection = make_selection(tmp_path)
+    state = tmp_path / "state"
+    spec = external_spec("alpha")
+    with ProtocolServer(
+        ProtocolState(
+            access_key=ACCESS, secret_key=SECRET, region=REGION,
+            list_body=encoded_dtd_list_body(),
+        )
+    ) as server:
+        ambient = ambient_for(server)
+        with engine.single_runner(state):
+            with pytest.raises(
+                FixturePreparationError, match="FIXTURE_READINESS_FAILED"
+            ):
+                prepare(manager_for(state), selection, {"alpha": spec}, ambient)
+        assert server.paths() == ["/health", "/"]
+        assert {record["method"] for record in server.state.records} == {"GET"}
+        list_record = server.state.records[-1]
+        assert list_record["path"] == "/"
+        assert list_record["signed"] is True
+        assert list_record["signature_valid"] is True
+        assert list_record["access_key"] == ACCESS
+        operation = read_operation(state)
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert operation["error"]["code"] == "FIXTURE_READINESS_FAILED"
+        instance = FixtureStore(state).read_instance(operation["instance_ids"][0])
+        assert instance["phase"] == FixturePhase.CLEANED.value
+        assert instance["cleanup"] == {
+            "kind": "EXTERNAL", "destroyed": False,
+            "disposition": "BORROWED_RELEASED",
+        }
+        rendered = json.dumps([operation, instance], sort_keys=True)
+        assert SECRET not in rendered
+        assert "startup_deadline" not in rendered
+        before_reads = dict(ambient.reads)
+        before_records = list(server.state.records)
+        with engine.single_runner(state):
+            results = FixtureRecovery(
+                store=FixtureStore(state),
+                registry=FixtureRegistry(
+                    {"external": ExternalFixtureProvider()}, v2_only=("external",)
+                ),
+                clock=fixture_lifecycle.time.monotonic,
+            ).reconcile(operation_id="D03-B-001-CODE")
+        assert results and results[0].cleaned
+        assert ambient.reads == before_reads
+        assert server.state.records == before_records
+        assert read_operation(state)["phase"] == FixturePhase.CLEANED.value
+
+
+def test_f1_dtd_free_signed_list_reaches_headbucket_and_returns_session(tmp_path):
+    selection = make_selection(tmp_path)
+    state = tmp_path / "state"
+    spec = external_spec("alpha")
+    with ProtocolServer(
+        ProtocolState(access_key=ACCESS, secret_key=SECRET, region=REGION)
+    ) as server:
+        ambient = ambient_for(server)
+        with engine.single_runner(state):
+            session = prepare(
+                manager_for(state), selection, {"alpha": spec}, ambient
+            )
+            namespace = session.connections[0].environment["ALPHA_BUCKET"]
+            assert len(session.connections) == 1
+        assert server.paths() == ["/health", "/", "/" + namespace]
+        assert server.state.records[1]["signed"] is True
+        assert server.state.records[1]["signature_valid"] is True
+        assert server.state.records[2]["signed"] is True
+        assert server.state.records[2]["signature_valid"] is True
+        assert {record["method"] for record in server.state.records} == {"GET", "HEAD"}
+        assert read_operation(state)["phase"] == FixturePhase.READY.value
+
+
+def test_f2_exact_expiry_after_ready_instance_write_never_returns_session(tmp_path):
+    selection = make_selection(tmp_path)
+    state = tmp_path / "state"
+    spec = external_spec("alpha", startup_timeout_seconds=5)
+    clock = ManualClock()
+    with ProtocolServer(
+        ProtocolState(access_key=ACCESS, secret_key=SECRET, region=REGION)
+    ) as server:
+        ambient = ambient_for(server)
+        with engine.single_runner(state):
+            manager = manager_for(
+                state, ExternalFixtureProvider(clock=clock), clock=clock
+            )
+            observed = advance_after_ready_instance_write(
+                manager.store, clock, 1005.0
+            )
+            with pytest.raises(FixturePreparationError, match="FIXTURE_TIMEOUT"):
+                prepare(manager, selection, {"alpha": spec}, ambient)
+        assert len(observed) == 1
+        assert observed[0][0] < 1005.0
+        assert observed[0][1] == FixturePhase.READY.value
+        operation = read_operation(state)
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert operation["error"]["code"] == "FIXTURE_TIMEOUT"
+        instance = FixtureStore(state).read_instance(operation["instance_ids"][0])
+        assert instance["phase"] != FixturePhase.READY.value
+        assert instance["phase"] == FixturePhase.CLEANED.value
+        assert instance["cleanup"] == {
+            "kind": "EXTERNAL", "destroyed": False,
+            "disposition": "BORROWED_RELEASED",
+        }
+        namespace = instance["namespace"]
+        assert server.paths() == ["/health", "/", "/" + namespace]
+        assert {record["method"] for record in server.state.records} == {"GET", "HEAD"}
+        assert server.state.records[1]["signature_valid"] is True
+        rendered = json.dumps([operation, instance], sort_keys=True)
+        assert SECRET not in rendered
+        assert "startup_deadline" not in rendered
+
+
+def test_f2_masking_post_ready_guard_would_return_a_session(tmp_path, monkeypatch):
+    selection = make_selection(tmp_path)
+    state = tmp_path / "state"
+    spec = external_spec("alpha", startup_timeout_seconds=5)
+    clock = ManualClock()
+    with ProtocolServer(
+        ProtocolState(access_key=ACCESS, secret_key=SECRET, region=REGION)
+    ) as server:
+        ambient = ambient_for(server)
+        with engine.single_runner(state):
+            manager = manager_for(
+                state, ExternalFixtureProvider(clock=clock), clock=clock
+            )
+            observed = advance_after_ready_instance_write(
+                manager.store, clock, 1005.0
+            )
+            original_check = manager._check_deadline
+            masked: list[float] = []
+
+            def skip_first_post_ready_check(deadline):
+                if observed and not masked:
+                    masked.append(deadline)
+                    return
+                original_check(deadline)
+
+            monkeypatch.setattr(
+                manager, "_check_deadline", skip_first_post_ready_check
+            )
+            session = prepare(manager, selection, {"alpha": spec}, ambient)
+        assert masked == [1005.0]
+        assert len(session.connections) == 1
+        assert read_operation(state)["phase"] == FixturePhase.READY.value
+        assert server.paths()[:2] == ["/health", "/"]
+
+
+def test_f2_crash_after_ready_instance_write_reconciles_without_replay(tmp_path):
+    selection = make_selection(tmp_path)
+    state = tmp_path / "state"
+    spec = external_spec("alpha", startup_timeout_seconds=5)
+    clock = ManualClock()
+    with ProtocolServer(
+        ProtocolState(access_key=ACCESS, secret_key=SECRET, region=REGION)
+    ) as server:
+        ambient = ambient_for(server)
+        with engine.single_runner(state):
+            manager = manager_for(
+                state, ExternalFixtureProvider(clock=clock), clock=clock
+            )
+            crashed = crash_after_ready_instance_write(manager.store)
+            with pytest.raises(SimulatedCrash):
+                prepare(manager, selection, {"alpha": spec}, ambient)
+        assert crashed == [FixturePhase.READY.value]
+        operation = read_operation(state)
+        instance = FixtureStore(state).read_instance(operation["instance_ids"][0])
+        assert instance["phase"] == FixturePhase.READY.value
+        namespace = instance["namespace"]
+        assert server.paths() == ["/health", "/", "/" + namespace]
+        before_reads = dict(ambient.reads)
+        before_records = list(server.state.records)
+        with engine.single_runner(state):
+            results = FixtureRecovery(
+                store=FixtureStore(state),
+                registry=FixtureRegistry(
+                    {"external": ExternalFixtureProvider()}, v2_only=("external",)
+                ),
+                clock=fixture_lifecycle.time.monotonic,
+            ).reconcile(operation_id="D03-B-001-CODE")
+        assert results and results[0].cleaned
+        assert ambient.reads == before_reads
+        assert server.state.records == before_records
+        operation = read_operation(state)
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        instance = FixtureStore(state).read_instance(operation["instance_ids"][0])
+        assert instance["phase"] == FixturePhase.CLEANED.value
+        assert instance["cleanup"] == {
+            "kind": "EXTERNAL", "destroyed": False,
+            "disposition": "BORROWED_RELEASED",
+        }
 
 
 def test_e5_probe_only_direct_probe_has_no_exports(tmp_path):

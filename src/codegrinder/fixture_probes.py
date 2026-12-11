@@ -28,6 +28,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
+from xml.parsers import expat
 
 _MAX_REQUEST_BYTES = 64 * 1024
 _MAX_RESULT_BYTES = 4 * 1024
@@ -500,11 +501,21 @@ def _local_name(tag: object) -> tuple[str, str]:
 
 
 def _parse_list_buckets(body: bytes) -> tuple[str, ...]:
-    upper = body.upper()
-    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+    # Reject every DTD before tree construction. Expat detects the document
+    # encoding itself, so an encoded DTD cannot hide behind a raw-byte scan.
+    def reject_doctype(*_args: object) -> None:
         raise FixtureProbeError()
+
     try:
-        # DOCTYPE/ENTITY are rejected above and the body is size-bounded; a
+        preparser = expat.ParserCreate()
+        preparser.StartDoctypeDeclHandler = reject_doctype
+        preparser.Parse(body, True)
+    except FixtureProbeError:
+        raise
+    except (expat.ExpatError, ValueError):
+        raise FixtureProbeError() from None
+    try:
+        # The body is size-bounded and has already passed the DTD pre-parse; a
         # defusedxml runtime dependency is deliberately not introduced here.
         root = ET.fromstring(body)  # nosec B314
     except (ET.ParseError, ValueError):
