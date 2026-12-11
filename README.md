@@ -725,3 +725,23 @@ and supply revised planning instructions with
 same PR, worktree and failed attempt, requires a revised plan and applies current
 validated operational TOML only to future attempts. See the
 [terminal coding recovery guide](docs/TROUBLESHOOTING.md#recover-a-terminal-coding-turn-with-corrected-planning-instructions).
+
+### Diagnose a failed coding invocation
+
+`grind diagnose --pr PR_ID [--attempt ATTEMPT_ID]` inspects retained local
+failure evidence even after later planning/blocker attempts. It returns
+JSON without changing state or authorizing recovery. Only a recognized
+security notice triggers one bounded advisory assessment from the historical
+supported adapter, using its recorded provider (where applicable), model
+and reasoning effort. Codex and Pi implement the optional diagnostic
+capability; unsupported adapters report unavailability without fallback.
+Use `--local-only` to avoid the remote call. Optional `--adapter`,
+`--provider`, `--model` and `--reasoning-effort` (alias
+`--reasoning_effort`) override only the advisory identity. For example,
+`grind diagnose --pr PR_ID --provider codex --reasoning-effort xhigh`
+retains the historical Codex model. A changed adapter/provider requires
+an explicit model. The historical coding identity is never rewritten. The advisory response contains a summary and a validated findings
+array with unique IDs, severity, category, certainty, evidence references
+and recommended resolution. A provider notice or model assessment is not
+proof of the precise trigger or affected scope.
+See [diagnostic recovery](docs/TROUBLESHOOTING.md#diagnose-a-failed-coding-invocation).

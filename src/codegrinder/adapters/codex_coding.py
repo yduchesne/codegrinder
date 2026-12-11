@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from ..coding_reports import CodingReportError, persist_report, report_path
 from ..interfaces import (
     AgentExecutionError, CodingProgress, CodingResult, CodingTask, PreflightResult, PreflightTask,
+    ProviderDiagnosticTask,
 )
 from ..authentication import AuthTarget, runtime_failure, wait_with_health
 from ..prompt_artifacts import verified_prompt
@@ -44,6 +45,9 @@ class CodexCodingAdapter:
         # The read-only probe is sufficient to prove model/auth before a
         # separate workspace-write execution, without modifying the worktree.
         return CodexAdapter(self.model, self.reasoning_effort, self.executable).preflight(task)
+
+    def assess_provider_notice(self, task: ProviderDiagnosticTask) -> object:
+        return CodexAdapter(self.model, self.reasoning_effort, self.executable).assess_provider_notice(task)
 
     def execute(self, task: CodingTask) -> CodingResult:
         return asyncio.run(self.execute_async(task))

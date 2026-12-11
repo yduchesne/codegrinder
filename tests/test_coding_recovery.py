@@ -525,6 +525,85 @@ def test_coding_recovery_adopts_new_guide_without_rewriting_old_attempt(scenario
         assert revision["authoring_guide"]["sha256"] == again.guide_hash
 
 
+def test_diagnose_historical_coding_failure_after_replan(scenario, monkeypatch, capsys):
+    from codegrinder.coding_diagnostics import CYBER_NOTICE, diagnose
+
+    before = scenario.stop(CODEX_TURN_FAILED, published=True, partial=True,
+                           failure_message=CYBER_NOTICE + " private-provider-detail")
+    original = scenario.workers[-1]
+    aid = before["execution"]["id"]
+    saved_audit = scenario.audit.read_bytes()
+    # The planner's identical plan blocks recovery; the latest checkpoint is
+    # no longer the failed coding attempt. Its historical evidence persists.
+    again = scenario.worker()
+    assert again.resume(pr_id=PID, prompt=b"Review the remaining authorized requirements.") == 2
+    assert again.entry(PID)["execution"]["id"] != aid
+    before_bytes = again.state_file.read_bytes()
+    report = diagnose(scenario.context.state_dir, PID)
+    assert report["attempt_id"] == aid
+    assert report["failed_stage"] == "CODE_FIXUP"
+    assert report["current_stage"] == "STOPPED"
+    assert report["historical_agent"]["adapter"] == "codex"
+    assert report["classification"] == "POSSIBLE_CYBERSECURITY_RISK"
+    assert report["provider_notice"] == CYBER_NOTICE
+    assert report["trigger"] == report["scope"] == "UNKNOWN"
+    assert report["admission"] == "NO_AUTHORIZATION"
+    assert report["evidence_status"] == "LOCAL_TRANSCRIPT_OBSERVED"
+    assert Path(report["inputs"]["plan"]).name == "plan-fixup-1.md"
+    assert Path(report["stdout"]).name == f"fixup-1-{aid}.stdout"
+    assert "private-provider-detail" not in json.dumps(report)
+    assert diagnose(scenario.context.state_dir, PID, attempt=aid) == report
+    monkeypatch.setattr(cli, "_repo_root", lambda: scenario.context.repo)
+    monkeypatch.setattr(cli, "state_directory", lambda *_: scenario.context.state_dir)
+    monkeypatch.setattr(cli, "DefaultOrchestrator", Mock(side_effect=AssertionError("no orchestrator")))
+    monkeypatch.setattr(GrindConfig, "adapters", Mock(side_effect=AssertionError("no adapters")))
+    conf = scenario.context.repo / "diagnostic.toml"
+    conf.write_text("")
+    capsys.readouterr()
+    assert cli.main(["diagnose", "--pr", PID, "--attempt", aid, "--local-only", "--conf", str(conf),
+                     "--roadmap", str(scenario.context.roadmap)]) == 0
+    assert json.loads(capsys.readouterr().out) == report
+    assessor = Mock(return_value={"status": "AVAILABLE", "authority": "MODEL_ADVISORY_ONLY"})
+    monkeypatch.setattr("codegrinder.coding_diagnostics.assess_security_notice", assessor)
+    assert cli.main(["diagnose", "--pr", PID, "--attempt", aid, "--conf", str(conf),
+                     "--roadmap", str(scenario.context.roadmap)]) == 0
+    assessed = json.loads(capsys.readouterr().out)
+    assert assessed["provider_assessment"]["status"] == "AVAILABLE"
+    assert assessed["admission"] == "NO_AUTHORIZATION"
+    assert assessed["trigger"] == "UNKNOWN"
+    assessor.assert_called_once()
+    identity, notice, evidence = assessor.call_args.args
+    assert identity == original.coder.identity()
+    assert notice == CYBER_NOTICE
+    assert evidence["failed_stage"] == "CODE_FIXUP"
+    assert evidence["inputs"]["provenance"] == "VERIFIED_LOCAL_PINS"
+    assert assessed["provider_assessment"]["identity_source"] == "HISTORICAL"
+    assert cli.main(["diagnose", "--pr", PID, "--attempt", aid, "--conf", str(conf),
+                     "--roadmap", str(scenario.context.roadmap), "--provider", "codex",
+                     "--reasoning_effort", "xhigh"]) == 0
+    overridden = json.loads(capsys.readouterr().out)
+    assert overridden["historical_agent"] == report["historical_agent"]
+    assert overridden["provider_assessment"]["identity_source"] == "EXPLICIT_OVERRIDE"
+    requested = overridden["provider_assessment"]["requested_identity"]
+    assert requested == {**identity, "reasoning_effort": "xhigh"}
+    assert assessor.call_args.args[0] == requested
+    assert overridden["admission"] == "NO_AUTHORIZATION"
+    assert again.state_file.read_bytes() == before_bytes
+    assert scenario.audit.read_bytes() == saved_audit
+    assert original.entry(PID)["execution"]["id"] == aid
+
+
+def test_diagnose_refuses_tampered_prompt_without_fabricating_classification(scenario):
+    from codegrinder.coding_diagnostics import CYBER_NOTICE, diagnose
+
+    before = scenario.stop(CODEX_TURN_FAILED, failure_message=CYBER_NOTICE)
+    path = Path(before["execution"]["prompt_input"]["path"])
+    path.write_text("tampered")
+    report = diagnose(scenario.context.state_dir, PID)
+    assert report["evidence_status"] == "MISSING_INVALID_OR_UNSAFE_EVIDENCE"
+    assert report["classification"] == "RESTRICTION_UNDETERMINED"
+
+
 class BackoffClock:
     """A deterministic wall/monotonic clock; no test waits for a real outage."""
 

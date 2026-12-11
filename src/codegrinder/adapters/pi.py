@@ -15,10 +15,11 @@ from pathlib import Path
 
 from ..interfaces import (
     AgentExecutionError, CodingProgress, CodingResult, CodingTask, PreflightTask, PreflightResult,
+    ProviderDiagnosticError, ProviderDiagnosticTask,
 )
 from ..coding_reports import CodingReportError, extract_final_report, persist_report, report_path
 from ..authentication import AuthTarget, auth_code, pi_event_auth_code, runtime_failure, wait_with_health
-from ..prompt_artifacts import verified_prompt
+from ..prompt_artifacts import read_snapshot, verified_prompt
 
 
 def classify_provider_error(value: object) -> str | None:
@@ -301,6 +302,53 @@ class PiAdapter:
         except (PiAdapterError, ValueError, TypeError, AttributeError):
             return PreflightResult.failed("MODEL_PROBE_INVALID_OUTPUT")
         return PreflightResult.passed()
+
+    def assess_provider_notice(self, task: ProviderDiagnosticTask) -> object:
+        """Request JSON from the historical Pi provider in a tool-free session."""
+        output = task.directory / "assessment.stdout"
+        prompt = (task.prompt + "\nReturn only one JSON object conforming to this schema:\n"
+                  + json.dumps(task.schema, sort_keys=True))
+        with output.open("wb") as stream:
+            result = subprocess.run(
+                [
+                    self.executable, "--mode", "json", "--no-session", "--no-tools",
+                    "--no-extensions", "--no-skills", "--no-context-files",
+                    "--provider", self.provider, "--model", self.model,
+                    "--thinking", self.reasoning_effort,
+                ],
+                cwd=task.directory, input=prompt, text=True,
+                stdout=stream, stderr=subprocess.DEVNULL,
+                timeout=task.timeout_seconds, check=False,
+            )
+        if result.returncode:
+            raise ProviderDiagnosticError("PROVIDER_ASSESSMENT_FAILED")
+        try:
+            raw = read_snapshot(output, limit=4 * 1024 * 1024).decode("utf-8")
+            completion = PiCompletion(expected_provider=self.provider, expected_model=self.model)
+            for line in raw.split("\n"):
+                if not line.strip():
+                    continue
+                event = decode_pi_event(line)
+                if (event.get("parentToolCallId") is not None
+                        or event["type"] in {"tool_execution_start", "tool_execution_end", "tool_execution_update"}):
+                    raise ProviderDiagnosticError("PROVIDER_ASSESSMENT_INVALID")
+                completion.observe(event)
+            assistant = completion.finish()
+            if (assistant.get("provider") != self.provider or assistant.get("model") != self.model
+                    or ("thinkingLevel" in assistant and assistant["thinkingLevel"] != self.reasoning_effort)):
+                raise ProviderDiagnosticError("PROVIDER_ASSESSMENT_IDENTITY_MISMATCH")
+            content = assistant.get("content")
+            if not isinstance(content, list) or any(
+                not isinstance(item, dict) or item.get("type") not in {"text", "thinking"} for item in content
+            ):
+                raise ProviderDiagnosticError("PROVIDER_ASSESSMENT_INVALID")
+            text = "".join(item["text"] for item in content
+                           if item.get("type") == "text" and isinstance(item.get("text"), str))
+            if not text or len(text.encode("utf-8")) > task.max_response_bytes:
+                raise ProviderDiagnosticError("PROVIDER_ASSESSMENT_INVALID")
+            return json.loads(text)
+        except (PiAdapterError, ValueError, UnicodeError, RecursionError) as exc:
+            raise ProviderDiagnosticError("PROVIDER_ASSESSMENT_INVALID") from exc
 
     def execute(self, task: CodingTask) -> CodingResult:
         """Sync compatibility wrapper; async hosts should await execute_async()."""

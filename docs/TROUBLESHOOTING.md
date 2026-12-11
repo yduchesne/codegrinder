@@ -847,3 +847,84 @@ a limit of 12 and a future override beginning at attempt 10 leave attempts
 1–5 unchanged; attempt 6 uses the current default, and attempts 10–12
 use the matching override. Every admitted attempt retains its original
 identity, configuration revision, ordinal, limit and prompt provenance.
+
+
+### Diagnose a failed coding invocation
+
+Use the local, read-only diagnostic command before attempting recovery:
+
+```bash
+grind diagnose --pr PR_ID --conf out/grind.toml
+grind diagnose --pr PR_ID --attempt PR_ID-00000021 --conf out/grind.toml
+```
+
+Replace PR_ID and the attempt identifier with the saved workflow values.
+Use the same repository and resolved roadmap as the original execution;
+`--roadmap PATH` can override TOML. By default the command selects the
+latest failed coding attempt from the PR's recorded step-result history,
+even when the current checkpoint is a later REPLAN or BLOCKER. Specify
+`--attempt` to inspect an older failure in that cycle.
+
+The JSON report identifies the historical adapter, attempt, stage,
+normalized failure code, local journal, original pinned plan and prompt
+manifest, and transcript paths. It recognizes explicitly disclosed
+provider safety notices in structured root terminal events and reports
+aggregate recorded activity without command arguments, tool output, raw
+prompts or arbitrary provider text. The original private transcript is
+retained. A generic notice does not disclose which operation triggered
+a provider's internal decision: trigger and affected scope remain UNKNOWN.
+Missing, malformed or unsafe evidence is reported without assuming a cause.
+
+The local inspection is deterministic. For a recognized security notice
+only, the CLI additionally requests one bounded advisory explanation from
+the historical supported adapter, using its recorded CLI, provider
+(where applicable), model and reasoning effort and the operator's
+current provider account configuration. The dispatcher invokes an
+optional adapter capability, not a hard-coded vendor. Codex uses an
+ephemeral read-only diagnostic session; Pi uses a no-session, no-tools
+invocation and validates the returned provider/model identity. Adapters
+without the capability report unavailability; no substitute is selected. The separate ephemeral, read-only diagnostic session receives
+the recognized provider notice, failed stage, verified plan/prompt provenance
+and aggregate trace metadata. The original frozen plan, prompt and full
+traces remain available at their verified/local artifact paths for authorized
+provider review; they are not automatically resubmitted to the model.
+The assessment explains what the notice and available evidence establish,
+what remains unknown, and official resolution options. Its response is a
+model assessment, not privileged access to the provider's classifier,
+account status or authorization decisions. The assessment has a strict
+structured response: a summary and a `findings` array of individually
+identified entries with severity, category, certainty, description,
+evidence references and recommended resolution. Codegrinder validates
+the response locally, including unique IDs and allowed evidence labels;
+it never treats the findings as review verdicts or coding instructions.
+If unavailable, invalid or refused,
+the local report remains available and no alternate provider is tried.
+Use `--local-only` to avoid this remote call. Ordinary failures remain
+local-only automatically.
+
+All diagnostic identity overrides are optional. For a historical Codex
+failure, for example:
+
+```bash
+grind diagnose --pr PR_ID --provider codex --reasoning_effort xhigh
+```
+
+`--adapter` selects the CLI, `--provider` selects the upstream provider
+for Pi, and `--provider codex` is shorthand for `--adapter codex`.
+`--model` and `--reasoning-effort` (also `--reasoning_effort`) override
+the advisory model and effort. Compatible unspecified fields retain
+their historical values. Changing adapter or upstream provider requires
+an explicit model; Pi requires a provider. Invalid combinations and
+overrides combined with `--local-only` are rejected. The JSON report
+retains `historical_agent` and separately records the advisory
+`requested_identity` and `identity_source`. Overrides do not modify the
+original evidence, TOML, or coding/resume settings and cannot authorize
+continuation. Only the same bounded advisory notice and non-operational
+metadata are sent, regardless of the selected diagnostic identity.
+
+Diagnosis spends no workflow attempt budget, does not run GitHub checks,
+modify the worktree or state, retry the request, probe restrictions,
+choose a fallback provider, or grant permission to continue. The command exits successfully when it produces a
+report, not when the failed implementation is qualified. Resolve provider
+restrictions through the provider's approved process. Existing recovery
+admission and mandatory qualification remain unchanged.

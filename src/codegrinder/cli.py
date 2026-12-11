@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from .initialization import initialize_project
 from .authentication import AuthenticationMonitor, format_report, targets_for
 from .operator_resume import prompt_bytes
 from .diagnostic_state import _read_state
+from .coding_diagnostics import diagnose
 from .recovery_guidance import infer_resume_pr, manual, rejected_command, workflow_hint
 from .run_logging import safe_error_code
 
@@ -111,6 +113,29 @@ def parser() -> argparse.ArgumentParser:
                         help="Optional exclusive authoring guide for diagnostics (overrides TOML and automatic lookup)")
     detail.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
                         help="Roadmap path for diagnostics (overrides TOML)")
+    diagnosis = commands.add_parser(
+        "diagnose", help="Inspect a historical coding failure and assess disclosed safety notices",
+        description="Read saved coding failure evidence and emit JSON. For a recognized safety notice, "
+                    "request one advisory explanation from the historical supported adapter. Does not execute "
+                    "the rejected request, modify state, or authorize resumption.",
+    )
+    diagnosis.add_argument("--pr", required=True, metavar="PR_ID", help="Exact saved roadmap PR identifier")
+    diagnosis.add_argument("--attempt", metavar="ATTEMPT_ID",
+                           help="Exact failed coding attempt (default: latest failed coding attempt for this PR)")
+    diagnosis.add_argument("--local-only", action="store_true",
+                           help="Do not contact a provider; inspect local evidence only")
+    diagnosis.add_argument("--adapter", metavar="ADAPTER",
+                           help="Optional advisory diagnostic adapter override (default: historical adapter)")
+    diagnosis.add_argument("--provider", metavar="PROVIDER",
+                           help="Optional diagnostic provider; codex selects the Codex adapter")
+    diagnosis.add_argument("--model", metavar="MODEL",
+                           help="Optional advisory diagnostic model override")
+    diagnosis.add_argument("--reasoning-effort", "--reasoning_effort", dest="reasoning_effort",
+                           metavar="EFFORT", help="Optional advisory diagnostic reasoning effort override")
+    diagnosis.add_argument("--conf", dest="diagnose_conf", type=Path, metavar="PATH",
+                           help="Original workflow's TOML configuration")
+    diagnosis.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
+                           help="Original roadmap path (overrides TOML)")
     auth = commands.add_parser("auth", help="Inspect live CLI authentication")
     auth.add_argument("--conf", dest="auth_conf", type=Path, metavar="PATH",
                       help="Optional TOML configuration")
@@ -175,6 +200,20 @@ def main(argv: list[str] | None = None) -> int:
             for result in results:
                 print(format_report(result))
             return 0 if results and all(result.code == "READY" for result in results) else 2
+        if args.command == "diagnose":
+            diagnostic_roadmap = args.roadmap.expanduser().resolve() if args.roadmap is not None else configuration.roadmap_path
+            if diagnostic_roadmap is None:
+                raise ConfigurationError("ROADMAP_UNSPECIFIED: supply --roadmap/-r or [plan.roadmap] path in TOML")
+            diagnostic_location = state_directory(_repo_root(), diagnostic_roadmap)
+            diagnostic_overrides = {
+                key: value for key in ("adapter", "provider", "model", "reasoning_effort")
+                if (value := getattr(args, key)) is not None
+            }
+            report = diagnose(diagnostic_location, args.pr, attempt=args.attempt,
+                              provider_assessment=not args.local_only,
+                              assessment_overrides=diagnostic_overrides or None)
+            print(json.dumps(report, indent=2, ensure_ascii=True))
+            return 0
         guide = args.guide.expanduser().resolve() if args.guide is not None else configuration.guide_path
         roadmap = args.roadmap.expanduser().resolve() if args.roadmap is not None else configuration.roadmap_path
         if args.command == "explain":

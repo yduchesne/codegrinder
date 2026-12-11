@@ -57,6 +57,33 @@ class AgentExecutionError(RuntimeError):
     provider_failure: str | None = None
 
 
+class ProviderDiagnosticError(AgentExecutionError):
+    """A failed advisory invocation, with a non-sensitive diagnostic code."""
+
+
+@dataclass(frozen=True)
+class ProviderDiagnosticTask:
+    """One advisory request with no workflow worktree or original coding payload."""
+
+    directory: Path
+    prompt: str
+    schema: dict
+    timeout_seconds: int
+    max_response_bytes: int
+
+
+@runtime_checkable
+class ProviderDiagnosticAssessment(Protocol):
+    """Optional capability of the historically selected coding adapter.
+
+    Implementations use their own CLI/provider and exact model settings,
+    without coding tools, session reuse or fallback where supported.
+    """
+
+    def assess_provider_notice(self, task: ProviderDiagnosticTask) -> object: ...
+    def identity(self) -> dict[str, str]: ...
+
+
 @dataclass(frozen=True)
 class PreflightTask:
     """Preflight context; never includes credentials or a mutable worktree."""

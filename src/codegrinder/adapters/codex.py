@@ -7,9 +7,12 @@ import signal
 import subprocess
 from dataclasses import dataclass
 
-from ..interfaces import AgentExecutionError, PreflightResult, PreflightTask, StructuredTask
+from ..interfaces import (
+    AgentExecutionError, PreflightResult, PreflightTask, StructuredTask,
+    ProviderDiagnosticError, ProviderDiagnosticTask,
+)
 from ..authentication import AuthTarget, auth_code, communicate_with_health, runtime_failure
-from ..prompt_artifacts import verified_prompt
+from ..prompt_artifacts import read_snapshot, verified_prompt
 
 
 class CodexAdapterError(AgentExecutionError):
@@ -78,6 +81,26 @@ class CodexAdapter:
         if "CODEGRINDER_PREFLIGHT_OK" not in probe.stdout:
             return PreflightResult.failed("MODEL_PROBE_UNVERIFIED")
         return PreflightResult.passed()
+
+    def assess_provider_notice(self, task: ProviderDiagnosticTask) -> object:
+        """Isolated advisory request; never resume the original coding session."""
+        schema = task.directory / "schema.json"
+        answer = task.directory / "assessment.json"
+        schema.write_text(json.dumps(task.schema), encoding="utf-8")
+        result = subprocess.run(
+            [
+                self.executable, "exec", "--ephemeral", "--skip-git-repo-check",
+                "--sandbox", "read-only", "-c", 'approval_policy="never"',
+                "--model", self.model, "-c", f"model_reasoning_effort={self.reasoning_effort}",
+                "--output-schema", str(schema), "-o", str(answer), "-",
+            ],
+            cwd=task.directory, input=task.prompt, text=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=task.timeout_seconds, check=False,
+        )
+        if result.returncode:
+            raise ProviderDiagnosticError("PROVIDER_ASSESSMENT_FAILED")
+        return json.loads(read_snapshot(answer, limit=task.max_response_bytes))
 
     def execute(self, task: StructuredTask) -> dict:
         prompt = verified_prompt(task.prompt, task.prompt_input)

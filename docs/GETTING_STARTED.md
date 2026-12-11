@@ -606,3 +606,21 @@ existing PR and failed attempt while requiring a fresh REPLAN; it does not
 retry the rejected request or select a fallback provider. Current validated
 TOML settings apply to future attempts only. See
 [the recovery guide](TROUBLESHOOTING.md#recover-a-terminal-coding-turn-with-corrected-planning-instructions).
+
+## Diagnose a failed coding attempt
+
+Run `grind diagnose --pr PR_ID` with the original configuration and roadmap.
+It emits a local JSON report for the latest failed coding attempt (or use
+`--attempt ATTEMPT_ID`), including historical adapter identity, retained
+artifact locations and any recognized explicit provider notice. For a
+recognized notice only, it requests a bounded advisory explanation through
+the historical supported adapter (including Codex and Pi), with
+its original provider, model and reasoning effort and non-operational
+evidence metadata. The provider assessment includes a structured summary and
+findings array with evidence references and explicit uncertainty.
+Use `--local-only` to skip that call. Optional diagnostic-only overrides
+are `--adapter`, `--provider`, `--model` and `--reasoning-effort`
+(alias `--reasoning_effort`). Unspecified compatible fields inherit
+the failed attempt's identity. See the troubleshooting guide for examples. It does not retry coding or
+authorize recovery. See
+[diagnose a failed coding invocation](TROUBLESHOOTING.md#diagnose-a-failed-coding-invocation).
