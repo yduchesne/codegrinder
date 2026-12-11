@@ -492,3 +492,25 @@ def test_harness_partial_creation_cleans_only_proved_resources(
             assert command[-1] == volume.name
         else:  # pragma: no cover - guarded by the command filter
             raise AssertionError(command)
+
+
+class _TraceRunner:
+    """Return successful inert results without touching any resource."""
+
+    def run(self, argv, *, deadline: float):
+        return support.PodmanResult(0, b"[]")
+
+
+def test_r10_outer_recorder_rejects_only_the_synthetic_destructive_command():
+    query_only = support.LoggingRunner(_TraceRunner())
+    query_only.run(("ps", "-a"), deadline=0)
+    support.assert_no_provider_destructive(query_only)
+
+    destructive = ("container", "rm", "a" * 64)
+    recorder = support.LoggingRunner(_TraceRunner())
+    recorder.run(("ps", "-a"), deadline=0)
+    recorder.run(destructive, deadline=0)
+    with pytest.raises(AssertionError) as caught:
+        support.assert_no_provider_destructive(recorder)
+    assert str(caught.value) == f"provider issued destructive commands: {[destructive]!r}"
+    assert recorder.destructive() == [destructive]

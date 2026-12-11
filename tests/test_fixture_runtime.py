@@ -42,6 +42,7 @@ from fixture_runtime_support import (
     LoggingRunner,
     RecordingRunner,
     TamperRunner,
+    assert_no_provider_destructive,
     assert_runtime,
     capture_provider_proofs,
     cleanup_proved,
@@ -759,6 +760,36 @@ def _exact_cleanup(proofs, *, workload=None) -> None:
     cleanup_proved(proofs, workload=workload)
 
 
+def _ownership_labels(kind: str, observed: dict) -> dict[str, str]:
+    if kind == "container":
+        raw = observed["Config"]["Labels"]
+    elif kind == "network":
+        raw = observed["labels"]
+    else:
+        raw = observed["Labels"]
+    return {
+        key: value for key, value in raw.items()
+        if key.startswith(("codegrinder.fixture.", "codegrinder.test."))
+    }
+
+
+def _assert_saved_provider_resources(proofs) -> None:
+    for proof in proofs:
+        if proof.identity is None:
+            assert exists(proof.kind, proof.name) == 1, (proof.kind, proof.name)
+            continue
+        assert exists(proof.kind, proof.name) == 0, (proof.kind, proof.name)
+        observed = inspect_json(proof.kind, proof.name)
+        if proof.kind == "container":
+            identity = observed["Id"]
+        elif proof.kind == "network":
+            identity = observed["id"]
+        else:
+            identity = observed["Name"]
+        assert identity == proof.identity, (proof.kind, identity, proof.identity)
+        assert _ownership_labels(proof.kind, observed) == proof.label_map(), proof.kind
+
+
 def _pin_projection(operation: dict, record: dict) -> dict:
     return {
         "operation": {
@@ -1216,23 +1247,47 @@ def test_r9_handle_readiness_workload_and_partial_cleanup(tmp_path):
 
 
 def _tamper_inspect(kind: str, mutate):
+    hits: list[tuple[str, ...]] = []
+
     def tamper(command, result):
         if command[:2] != (kind, "inspect") or result.returncode != 0:
             return None
+        hits.append(command)
         entries = json.loads(result.stdout)
         mutate(entries)
         return fixture_podman.PodmanResult(0, json.dumps(entries).encode())
-    return tamper
+
+    return tamper, hits
 
 
-def _tamper_ps(mutate):
+def _tamper_ps(targets, *, owned_container_id: str, injected_id: str, inject: str):
+    exact = {
+        ("ps", "-a", "--filter", f"{kind}={name}", "--format", "json"): kind
+        for kind, name in targets
+    }
+    hits: list[dict] = []
+
     def tamper(command, result):
-        if command[:1] != ("ps",) or result.returncode != 0:
+        kind = exact.get(command)
+        if kind is None:
             return None
+        assert result.returncode == 0, (command, result.returncode)
         entries = json.loads(result.stdout)
-        mutate(entries)
+        original_ids = [entry.get("Id") for entry in entries]
+        assert original_ids == [owned_container_id], (command, original_ids)
+        injected_ids = [injected_id] if kind == inject else []
+        hits.append({
+            "filter": kind,
+            "command": command,
+            "original_ids": original_ids,
+            "injected_ids": injected_ids,
+        })
+        if not injected_ids:
+            return None
+        entries.append({"Id": injected_id, "Names": "foreign"})
         return fixture_podman.PodmanResult(0, json.dumps(entries).encode())
-    return tamper
+
+    return tamper, hits
 
 
 def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
@@ -1258,10 +1313,15 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
         receipt_ids = {
             entry["kind"]: entry["id"] for entry in _receipt_record(record)["resources"]
         }
+        owned_container_id = next(
+            proof.identity for proof in proofs if proof.kind == "container"
+        )
         unrelated = f"cg-unrelated-{unique_suffix()}"
         unrelated_proof = create_test_resource("volume", unrelated)
-        runner = LoggingRunner(SubprocessPodmanRunner())
-        effective = runner
+        delegate = SubprocessPodmanRunner()
+        tamper_hits: list[dict] = []
+        inspect_hits: list[tuple[str, ...]] = []
+        fault_runner = None
         try:
             if mode == "receipt-token":
                 path = scratch_path(record) / "fixture-receipt.json"
@@ -1276,93 +1336,159 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
                 path.write_text(json.dumps(value))
                 os.chmod(path, 0o600)
             elif mode == "inspect-labels":
-                effective = TamperRunner(
-                    SubprocessPodmanRunner(),
-                    _tamper_inspect(
-                        "container",
-                        lambda entries: entries[0]["Config"]["Labels"].pop(
-                            "codegrinder.fixture.token"
-                        ),
+                tamper, inspect_hits = _tamper_inspect(
+                    "container",
+                    lambda entries: entries[0]["Config"]["Labels"].pop(
+                        "codegrinder.fixture.token"
                     ),
                 )
+                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
             elif mode == "inspect-image":
-                effective = TamperRunner(
-                    SubprocessPodmanRunner(),
-                    _tamper_inspect(
-                        "container",
-                        lambda entries: entries[0].__setitem__("ImageDigest", "sha256:" + "0" * 64),
+                tamper, inspect_hits = _tamper_inspect(
+                    "container",
+                    lambda entries: entries[0].__setitem__(
+                        "ImageDigest", "sha256:" + "0" * 64
                     ),
                 )
+                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
             elif mode == "inspect-mount":
-                effective = TamperRunner(
-                    SubprocessPodmanRunner(),
-                    _tamper_inspect(
-                        "container",
-                        lambda entries: entries[0]["Mounts"][0].__setitem__("Name", "foreign"),
+                tamper, inspect_hits = _tamper_inspect(
+                    "container",
+                    lambda entries: entries[0]["Mounts"][0].__setitem__(
+                        "Name", "foreign"
                     ),
                 )
+                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
             elif mode == "inspect-topology":
-                effective = TamperRunner(
-                    SubprocessPodmanRunner(),
-                    _tamper_inspect(
-                        "container",
-                        lambda entries: entries[0]["Config"]["Labels"].__setitem__(
-                            "codegrinder.fixture.topology", "0" * 64
-                        ),
+                tamper, inspect_hits = _tamper_inspect(
+                    "container",
+                    lambda entries: entries[0]["Config"]["Labels"].__setitem__(
+                        "codegrinder.fixture.topology", "0" * 64
                     ),
                 )
+                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
             elif mode == "zero-inspect":
-                effective = TamperRunner(
-                    SubprocessPodmanRunner(),
-                    _tamper_inspect("container", lambda entries: entries.clear()),
+                tamper, inspect_hits = _tamper_inspect(
+                    "container", lambda entries: entries.clear()
                 )
+                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
             elif mode == "multi-inspect":
-                effective = TamperRunner(
-                    SubprocessPodmanRunner(),
-                    _tamper_inspect("container", lambda entries: entries.append(entries[0])),
+                tamper, inspect_hits = _tamper_inspect(
+                    "container", lambda entries: entries.append(entries[0])
                 )
+                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
             elif mode == "attachment":
-                effective = TamperRunner(
-                    SubprocessPodmanRunner(),
-                    _tamper_ps(
-                        lambda entries: entries.append(
-                            {"Id": "a" * 64, "Names": "foreign"}
-                        )
-                    ),
+                tamper, tamper_hits = _tamper_ps(
+                    [("network", names["network"])],
+                    owned_container_id=owned_container_id,
+                    injected_id="a" * 64,
+                    inject="network",
                 )
+                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
             elif mode == "consumer":
-                effective = TamperRunner(
-                    SubprocessPodmanRunner(),
-                    _tamper_ps(
-                        lambda entries: entries.append(
-                            {"Id": "b" * 64, "Names": "foreign"}
-                        )
-                    ),
+                tamper, tamper_hits = _tamper_ps(
+                    [("network", names["network"]), ("volume", names["volume"])],
+                    owned_container_id=owned_container_id,
+                    injected_id="b" * 64,
+                    inject="volume",
                 )
+                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
             elif mode == "missing-credentials":
                 (scratch_path(record) / "fixture-env").unlink()
             elif mode == "removal-failure":
-                effective = FaultRunner(SubprocessPodmanRunner(), ("container", "rm"))
+                fault_runner = FaultRunner(
+                    SubprocessPodmanRunner(), ("container", "rm")
+                )
+                delegate = fault_runner
 
-            results = _recover_owned(state, effective)
+            runner = LoggingRunner(delegate)
+            results = _recover_owned(state, runner)
             assert not results[0].cleaned, (label, results[0])
-            assert results[0].phase in ("UNCERTAIN", "CLEANUP_PENDING"), (label, results[0])
-            assert exists("volume", unrelated) == 0
-            assert exists("container", names["container"]) == 0, label
+            assert scratch_path(record).exists(), label
+            assert store.read_operation("CRASH-OP") is not None
+            if mode == "removal-failure":
+                assert results[0].phase == "CLEANUP_PENDING", (label, results[0])
+                assert results[0].code == "FIXTURE_CLEANUP_FAILED", (label, results[0])
+                assert fault_runner is not None and fault_runner.failures == 1, label
+                assert runner.destructive() == [
+                    ("container", "rm", receipt_ids["container"]),
+                ], (label, runner.destructive())
+                assert store.read_operation("CRASH-OP")["phase"] == "CLEANUP_PENDING"
+            else:
+                assert results[0].phase == "UNCERTAIN", (label, results[0])
+                assert results[0].code == "FIXTURE_CLEANUP_UNCERTAIN", (label, results[0])
+                assert_no_provider_destructive(runner)
+                assert store.read_operation("CRASH-OP")["phase"] == "UNCERTAIN", label
+                if inspect_hits:
+                    assert len(inspect_hits) == 1, (label, inspect_hits)
+                if mode == "attachment":
+                    assert [hit["filter"] for hit in tamper_hits] == ["network"]
+                    assert tamper_hits[0]["original_ids"] == [owned_container_id]
+                    assert tamper_hits[0]["injected_ids"] == ["a" * 64]
+                    assert [
+                        command for command in runner.commands if command[:1] == ("ps",)
+                    ] == [tamper_hits[0]["command"]]
+                    assert not any(
+                        f"volume={names['volume']}" in command
+                        for command in runner.commands
+                    )
+                elif mode == "consumer":
+                    assert [hit["filter"] for hit in tamper_hits] == [
+                        "network", "volume",
+                    ]
+                    assert all(
+                        hit["original_ids"] == [owned_container_id]
+                        for hit in tamper_hits
+                    ), tamper_hits
+                    assert tamper_hits[0]["injected_ids"] == []
+                    assert tamper_hits[1]["injected_ids"] == ["b" * 64]
+                    assert [
+                        command for command in runner.commands if command[:1] == ("ps",)
+                    ] == [hit["command"] for hit in tamper_hits]
+            _assert_saved_provider_resources(proofs)
+            _assert_saved_provider_resources((unrelated_proof,))
             if mode == "removal-failure":
                 retry_runner = LoggingRunner(SubprocessPodmanRunner())
                 retry = _recover_owned(state, retry_runner)
                 assert retry[0].cleaned, (label, retry[0])
+                assert retry[0].phase == "CLEANED", (label, retry[0])
                 assert retry_runner.destructive() == [
                     ("container", "rm", receipt_ids["container"]),
                     ("network", "rm", receipt_ids["network"]),
                     ("volume", "rm", names["volume"]),
-                ]
+                ], (label, retry_runner.destructive())
                 for kind, name in names.items():
                     assert exists(kind, name) == 1, (label, kind)
+                assert not scratch_path(record).exists()
         finally:
             _exact_cleanup((unrelated_proof,))
             _exact_cleanup(proofs)
+
+    # A clean stopped-container boundary proves the same recorder sees the
+    # exact ordered successful vector with no stop.
+    _, state, store, _operation, record, proofs = _crash_owned(
+        tmp_path / "clean-after-receipt-container", "after_receipt_container"
+    )
+    names = _binding_names(record)
+    receipt_ids = {
+        entry["kind"]: entry["id"] for entry in _receipt_record(record)["resources"]
+    }
+    try:
+        runner = LoggingRunner(SubprocessPodmanRunner())
+        results = _recover_owned(state, runner)
+        assert results[0].cleaned, results[0]
+        assert results[0].phase == "CLEANED", results[0]
+        assert runner.destructive() == [
+            ("container", "rm", receipt_ids["container"]),
+            ("network", "rm", receipt_ids["network"]),
+            ("volume", "rm", names["volume"]),
+        ], runner.destructive()
+        for kind, name in names.items():
+            assert exists(kind, name) == 1, kind
+        assert not scratch_path(record).exists()
+        assert store.read_operation("CRASH-OP")["phase"] == "CLEANED"
+    finally:
+        _exact_cleanup(proofs)
 
     # Unavailable runtime and absent exact-name collisions are independent.
     _, state, store, _operation, record, proofs = _crash_owned(
@@ -1370,13 +1496,17 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
     )
     names = _binding_names(record)
     try:
-        runner = LoggingRunner(
-            FaultRunner(SubprocessPodmanRunner(), ("--version",))
-        )
+        fault_runner = FaultRunner(SubprocessPodmanRunner(), ("--version",))
+        runner = LoggingRunner(fault_runner)
         results = _recover_owned(state, runner)
         assert not results[0].cleaned
-        assert runner.destructive() == []
-        assert exists("volume", names["volume"]) == 0
+        assert results[0].phase == "UNCERTAIN"
+        assert results[0].code == "FIXTURE_CLEANUP_UNCERTAIN"
+        assert fault_runner.failures >= 1
+        assert_no_provider_destructive(runner)
+        assert store.read_operation("CRASH-OP")["phase"] == "UNCERTAIN"
+        assert scratch_path(record).exists()
+        _assert_saved_provider_resources(proofs)
     finally:
         _exact_cleanup(proofs)
 

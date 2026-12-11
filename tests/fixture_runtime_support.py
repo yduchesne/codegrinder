@@ -23,6 +23,7 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from codegrinder import engine, fixture_lifecycle
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
@@ -810,10 +811,16 @@ class HarnessRustFS:
             shutil.rmtree(self.tempdir, ignore_errors=True)
 
 
+class PodmanRunnerLike(Protocol):
+    """Minimal structural runner boundary shared by the test-only delegates."""
+
+    def run(self, argv, *, deadline: float) -> PodmanResult: ...
+
+
 class FaultRunner:
     """Delegate to the real runner, failing a selected command prefix."""
 
-    def __init__(self, runner: SubprocessPodmanRunner, *prefixes: tuple[str, ...]):
+    def __init__(self, runner: PodmanRunnerLike, *prefixes: tuple[str, ...]):
         self._runner = runner
         self._prefixes = prefixes
         self.failures = 0
@@ -829,7 +836,7 @@ class FaultRunner:
 class RecordingRunner:
     """Transparent real runner that retains successful create acknowledgements."""
 
-    def __init__(self, runner: SubprocessPodmanRunner):
+    def __init__(self, runner: PodmanRunnerLike):
         self._runner = runner
         self.acks: dict[tuple[str, str], bytes] = {}
 
@@ -853,7 +860,7 @@ class RecordingRunner:
 class LoggingRunner:
     """Transparent real runner retained for command-log assertions."""
 
-    def __init__(self, runner: SubprocessPodmanRunner):
+    def __init__(self, runner: PodmanRunnerLike):
         self._runner = runner
         self.commands: list[tuple[str, ...]] = []
 
@@ -874,10 +881,17 @@ class LoggingRunner:
         ]
 
 
+def assert_no_provider_destructive(recorder: LoggingRunner) -> None:
+    """Fail on any provider destructive command recorded by the outer runner."""
+    commands = recorder.destructive()
+    if commands:
+        raise AssertionError(f"provider issued destructive commands: {commands!r}")
+
+
 class TamperRunner:
     """Delegate to the real runner, then overlay one selected result field."""
 
-    def __init__(self, runner: SubprocessPodmanRunner, tamper):
+    def __init__(self, runner: PodmanRunnerLike, tamper):
         self._runner = runner
         self._tamper = tamper
 

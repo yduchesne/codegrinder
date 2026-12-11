@@ -2200,6 +2200,126 @@ def test_f1_residual_scratch_recovery_retains_invalid_receipt(tmp_path):
     assert operation["phase"] != FixturePhase.CLEANED.value
 
 
+class _QueryRecordingRunner:
+    """Record the exact provider ``ps`` query responses around the fake boundary."""
+
+    def __init__(self, delegate: FakePodman):
+        self._delegate = delegate
+        self.ps_queries: list[tuple[tuple[str, ...], list[str]]] = []
+
+    def run(self, argv, *, deadline: float) -> fixture_podman.PodmanResult:
+        command = tuple(argv)
+        result = self._delegate.run(command, deadline=deadline)
+        if command[:1] == ("ps",) and result.returncode == 0:
+            self.ps_queries.append(
+                (command, [entry["Id"] for entry in json.loads(result.stdout)])
+            )
+        return result
+
+
+def test_f1_direct_destroy_proves_foreign_volume_consumer_before_stop(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(
+            tmp_path, repo, fake, operation_id="OP-F1-CONSUMER", state_dir=state
+        )
+        context = prepared.manager._context(prepared.record, 60)
+        container, network, volume = _owned_names(prepared.record)
+        owned_id = fake.containers[container].record["Id"]
+        network_id = fake.networks[network]["id"]
+        _, unrelated_network, _ = fake.add_unrelated_resources("foreign")
+        foreign_id = fake.add_foreign_container(
+            "cg-foreign", network=unrelated_network, volume=volume
+        )
+        unrelated_volume = "cg-unrelated-foreign"
+        unrelated_container_id = fake.containers[unrelated_volume].record["Id"]
+        assert foreign_id != owned_id
+        receipt_path = prepared.scratch / "fixture-receipt.json"
+        receipt_before = receipt_path.read_bytes()
+        recorder = _QueryRecordingRunner(fake)
+        provider = PodmanComposeFixtureProvider(runner=recorder)
+        start = len(fake.calls)
+        with pytest.raises(FixtureLifecycleError) as exc:
+            provider.destroy(prepared.spec, context)
+        assert exc.value.code == "FIXTURE_CLEANUP_UNCERTAIN"
+        later = fake.calls[start:]
+        assert not any(
+            command[:1] in (("stop",), ("start",), ("create",))
+            or command[:2] in (
+                ("container", "rm"), ("network", "rm"), ("volume", "rm"),
+                ("network", "create"), ("volume", "create"),
+            )
+            for command in later
+        ), later
+        network_query = (
+            "ps", "-a", "--filter", f"network={network}", "--format", "json"
+        )
+        volume_query = (
+            "ps", "-a", "--filter", f"volume={volume}", "--format", "json"
+        )
+        assert [query for query, _ids in recorder.ps_queries] == [
+            network_query, volume_query,
+        ]
+        assert recorder.ps_queries[0][1] == [owned_id]
+        assert recorder.ps_queries[1][1] == [owned_id, foreign_id]
+        assert fake.containers[container].record["Id"] == owned_id
+        assert fake.containers["cg-foreign"].record["Id"] == foreign_id
+        assert fake.networks[network]["id"] == network_id
+        assert volume in fake.volumes
+        assert unrelated_network in fake.networks
+        assert unrelated_volume in fake.volumes
+        assert (
+            fake.containers[unrelated_volume].record["Id"] == unrelated_container_id
+        )
+        assert receipt_path.read_bytes() == receipt_before
+        assert prepared.scratch.exists()
+        fake.containers.clear()
+        fake.networks.clear()
+        fake.volumes.clear()
+
+
+def test_f1_direct_destroy_without_foreign_consumers_removes_only_owned(tmp_path):
+    repo = make_repo(tmp_path)
+    case = tmp_path / "clean"
+    case.mkdir()
+    fake = FakePodman()
+    state = case / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(
+            case, repo, fake, operation_id="OP-F1-DIRECT-CLEAN", state_dir=state
+        )
+        context = prepared.manager._context(prepared.record, 60)
+        container, network, volume = _owned_names(prepared.record)
+        owned_id = fake.containers[container].record["Id"]
+        network_id = fake.networks[network]["id"]
+        recorder = _QueryRecordingRunner(fake)
+        provider = PodmanComposeFixtureProvider(runner=recorder)
+        start = len(fake.calls)
+        provider.destroy(prepared.spec, context)
+        assert fake.containers == {}
+        assert fake.networks == {}
+        assert fake.volumes == {}
+        destructive = [
+            command for command in fake.calls[start:]
+            if command[:1] in (("stop",), ("start",))
+            or command[:2] in (
+                ("container", "rm"), ("network", "rm"), ("volume", "rm"),
+            )
+        ]
+        assert destructive == [
+            ("stop", "--time", "30", owned_id),
+            ("container", "rm", owned_id),
+            ("network", "rm", network_id),
+            ("volume", "rm", volume),
+        ]
+        assert recorder.ps_queries
+        assert all(
+            set(ids) <= {owned_id} for _query, ids in recorder.ps_queries
+        ), recorder.ps_queries
+
+
 def test_f1_present_container_requires_complete_proven_topology_before_destroy(tmp_path):
     repo = make_repo(tmp_path)
     for index, mode in enumerate(
