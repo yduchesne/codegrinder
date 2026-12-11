@@ -409,7 +409,9 @@ def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryH
                         "ATTEMPT_ROUTING_", "DEPENDENCY_", "PR_SELECTION_INVALID", "PR_SELECTION_NOT_FOUND",
                         "PR_DEPENDENCIES_", "PR_ALREADY_COMPLETED", "FORCE_")):
         return manual(code, "Correct the reported inputs or selection. Use grind explain to identify the eligible PR.")
-    if code == "MAX_ATTEMPTS_REACHED" and hint.code == "CODING_RECOVERY_PENDING":
+    if code == "MAX_ATTEMPTS_REACHED" and hint.code in (
+        "CODING_RECOVERY_PENDING", "PROVIDER_BACKOFF_PENDING", "PROVIDER_BACKOFF_EXHAUSTED",
+    ):
         return replace(hint, message="Increase max_attempts for the exhausted step in the TOML configuration "
                        "before retrying. The failed coding attempt and partial edits are retained.")
     if code.startswith("BUDGET_RECOVERY_"):
