@@ -29,7 +29,7 @@ class GuidanceParser(argparse.ArgumentParser):
         print(f"{self.prog}: error: {message}", file=sys.stderr)
         if self.prog.endswith(" resume") or any(flag in message for flag in ("--ci", "--prompt", "--prompt-file")):
             print("Resume selects a unique stopped PR or requires --pr to disambiguate. "
-                  "Use --ci for eligible review/CI stops and a prompt for planning unless an amendment suffices. "
+                  "Use --ci for eligible review/CI stops and a correction prompt for planning or a terminal coding stop. "
                   "An ordinary interruption uses grind run. Inspect grind explain for the actual command.",
                   file=sys.stderr)
         print("Use grind --help, grind run --help or grind resume --help for valid options. "
@@ -69,9 +69,9 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
                      help="Versioned roadmap (overrides [plan.roadmap] path in TOML; relative paths use CWD)")
     resume = commands.add_parser(
-        "resume", help="Continue stopped planning or re-enter hosted CI",
-        description="Resume the same PR after a blocked PLAN, REPLAN or eligible review/CI stop. "
-                    "Accepts compatible roadmap amendments on explicit planning resume. "
+        "resume", help="Continue stopped planning, correct a terminal coding stop or re-enter hosted CI",
+        description="Resume the same PR after a blocked PLAN, REPLAN, eligible terminal coding failure or review/CI stop. "
+                    "Accepts compatible roadmap amendments on explicit planning resume. Terminal coding failures require a correction prompt and fresh REPLAN. "
                     "Preserves the branch, worktree, attempts and all review gates.",
     )
     resume.add_argument("--pr", metavar="PR_ID",

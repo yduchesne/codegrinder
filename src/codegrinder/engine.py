@@ -57,7 +57,7 @@ from .recovery_runner import RecoveryCoordinator
 from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, pending_prompt, validate_resume
 from . import roadmap_amendment, roadmap_decomposition
 from . import (
-    blocker_handler, budget_recovery, convergence, hosted_ci, merge_execution, parallel_review,
+    blocker_handler, budget_recovery, coding_recovery, convergence, hosted_ci, merge_execution, parallel_review,
     protocol_retry, provider_backoff, recovery_guidance,
 )
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
@@ -1496,6 +1496,9 @@ AUTHORITATIVE DETAILED PLAN AUTHORING GUIDE:
         )
         try:
             markdown = validate_plan(result)
+            if (feedback.get("source") == "operator_coding_recovery"
+                    and markdown.strip() == previous_plan.strip()):
+                raise PlanningBlocked("PLANNING_BLOCKED: operator coding recovery requires a revised plan")
         except PlanningBlocked as exc:
             blocker_handler.record_planning_block(self, pid, "REPLAN", str(exc))
             raise
@@ -2303,7 +2306,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                            duration_ms=int((time.monotonic()-started)*1000))
 
     def resume(self, *, pr_id: str, prompt: bytes | None = None) -> int:
-        """Explicitly continue a blocked planning stage, including compatible roadmap edits."""
+        """Explicitly continue blocked planning or an operator-corrected coding stop."""
         return self.run(pr_id=pr_id, resume_prompt=prompt, resume_planning=True)
 
     def resume_ci(self, *, pr_id: str) -> int:
@@ -2340,6 +2343,18 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                     self.preflight()
                     self.reconcile_completed()
                     hosted_ci.admit_resume(self, pr_id)
+                elif planning and coding_recovery.operator_candidate(self.state["prs"].get(pr_id, {})):
+                    assert pr_id is not None
+                    if amendment is not None or self.context.roadmap_decomposition is not None:
+                        raise StopWorkflow("RESUME_CODING_ROADMAP_AMENDMENT_UNSUPPORTED")
+                    pr = selected_pr(self.config, self.state, pr_id, check_dependencies=False)
+                    self._check_authentication((GITHUB,), refresh=False, force=True)
+                    # The stopped turn is not an approved report or a transient outage.
+                    # Admit only a pinned, operator-directed REPLAN on the existing PR.
+                    coding_recovery.admit(self, pr, correction=resume_prompt)
+                    self._check_authentication(self._auth_targets(), refresh=True, force=True)
+                    self.preflight()
+                    self.reconcile_completed()
                 elif planning:
                     assert pr_id is not None
                     # No worker refresh or state transition until the saved
@@ -2390,7 +2405,7 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                     self.recover_interrupted()
                     self._check_initial_roadmap_hold()
                     hint = recovery_guidance.workflow_hint(self.state, self.config["prs"])
-                    if hint.action in ("plan", "ci"):
+                    if hint.action in ("plan", "ci", "coding"):
                         raise StopWorkflow("OPERATOR_RESUME_REQUIRED: saved workflow needs explicit continuation")
                     self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()

@@ -713,3 +713,13 @@ For an existing `REVIEW_STOP` or eligible `WAIT_CI` stop, run `grind resume --pr
 ### Continue after attempt-budget exhaustion
 
 When `MAX_ATTEMPTS_REACHED` occurs, read the CLI's recovery recommendation (or run `grind explain`). For an eligible checkpoint it identifies the exhausted `max_attempts` settings and their minimum new values, then gives a complete `grind run --pr …` command with the supplied input and merge-policy options. Increase the indicated limits in `grind.toml` (or your `--conf` file), then execute that command. The same published PR, plans, feedback and consumed attempts are retained. A correction cycle requires a remaining slot in plan, code and review. Limits remain bounded to 1–100; decreases do not reset consumed attempts, and valid model/routing edits affect future attempts only. Ambiguous recovery evidence is still refused. See [Troubleshooting](docs/TROUBLESHOOTING.md#continue-after-attempt-budget-exhaustion).
+
+### Correct a terminal coding turn
+
+A terminal Codex turn failure requires explicit operator correction, not an
+automatic retry or provider fallback. Inspect the failure, resolve its cause,
+and supply revised planning instructions with
+`grind resume --pr PR_ID --prompt-file correction.md`. Codegrinder retains the
+same PR, worktree and failed attempt, requires a revised plan and applies current
+validated operational TOML only to future attempts. See the
+[terminal coding recovery guide](docs/TROUBLESHOOTING.md#recover-a-terminal-coding-turn-with-corrected-planning-instructions).
