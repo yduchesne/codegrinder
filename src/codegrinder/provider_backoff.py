@@ -59,7 +59,8 @@ def _metadata(record: object) -> dict | None:
 
 
 def _valid_time(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and 0 <= value <= 2**53 and math.isfinite(value))
 
 
 def _saved(entry: dict) -> tuple[dict, BackoffSettings] | None:
@@ -249,9 +250,9 @@ def await_provider(orch: Any, pr: dict, *, restart_exhausted: bool) -> bool:
         ))
         if not isinstance(result, PreflightResult):
             raise ValueError("RECOVERY_PROVIDER_BACKOFF_PROBE_INVALID")
+        if min(value["deadline"] - time.time(), deadline - time.monotonic()) < 1:
+            continue
         if result.ok:
-            if min(value["deadline"] - time.time(), deadline - time.monotonic()) <= 0:
-                continue
             value["status"] = "READY"
             orch.save()
             orch.logs.emit("PROVIDER_RECOVERED", pr_id=pid, step="code", state="STOPPED",
