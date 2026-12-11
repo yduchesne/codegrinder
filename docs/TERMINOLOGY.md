@@ -271,8 +271,9 @@ contracts and boundaries.
 
 See [Fixture architecture](FIXTURE_ARCHITECTURE.md) for the normative design.
 FIXTURE-02 implements internal declarations, provider contracts, lifecycle,
-persistence and recovery only; public fixture execution and CLI behavior
-remain unavailable.
+persistence and recovery. FIXTURE-03 adds the internal trusted-source,
+attestation and isolation admission contracts. Public fixture execution and
+CLI behavior remain unavailable.
 
 | Term | Definition and boundary |
 | --- | --- |
@@ -285,9 +286,17 @@ remain unavailable.
 | **Fixture instance** | One uniquely identified service allocation or borrowed-service binding, scoped to an attempt or an explicit operator operation. Its unpredictable `instance_id` is distinct from the logical fixture ID and the Step Attempt operation ID. |
 | **Fixture operation** | One internal fixture set for one intended `CODE`, `CODE_FIXUP` or `VERIFY` Step Attempt, identified by the journaled attempt ID rather than the one-based agent budget number. |
 | **Fixture lifecycle journal** | Private protected records of operation intent, pinned declaration snapshot, provenance, phases, provider handle, workload binding, validated non-secret process identity, fixed safe error evidence and a finite cleanup disposition. Operation and instance identities are bound to their canonical storage paths; displaced, duplicate or malformed records are uncertain and never authorize effects. `CLEANED` also requires the instance private scratch path to be absent. It never contains connection environments or credential values. |
+| **Fixture lifecycle v2 record** | Explicit `codegrinder.fixture.lifecycle/2` operation or instance evidence for concrete-provider admission. It pins the trusted source selection, owned source bytes and snapshot, symbolic topology, per-instance binding, purpose and any allocated namespace. V1 records retain their original fields, provenance digest and fake-provider recovery meaning; they never acquire concrete-provider authority. |
+| **Trusted source selection** | Orchestrator-selected canonical repository root, Git common directory and full commit object ID used for a v2 owned fixture. HEAD, branch labels, candidate worktree paths, current TOML and provider claims are not authority. |
+| **Source pin** | Exact repository identity, commit, POSIX path, Git blob object ID, byte count and SHA-256 recorded for a selected regular Git blob. Symlinks, gitlinks, absent or oversized objects are invalid. |
+| **Immutable content snapshot** | Private, digest-named copy of exact trusted source bytes, published before any provisional effect and revalidated on every use. Recovery reads this snapshot, never current candidate or worktree bytes. |
+| **Symbolic topology attestation** | Canonical non-secret normalized topology from a trusted compiler/attestor: selected service, digest-pinned image, loopback ports, owned volume and network, non-secret environment, typed generated-secret slots, healthcheck, no-new-privileges and restart-disabled. Its digest covers canonical JSON bytes; a caller- or provider-supplied digest alone is insufficient. |
+| **Instance binding attestation** | Canonical per-instance effective non-secret allocation: operation, fixture and instance identities; symbolic-topology digest; sorted allocated host ports; exact container, network and volume names; and the same secret-slot IDs. The manager validates it against the symbolic topology and instance intent before provider calls. |
+| **Fixture isolation policy** | Typed external declaration selecting `s3-bucket` with one namespace export or `probe-only` with no workflow exports. Missing policy remains parseable for legacy declarations but is refused by concrete v2 external admission; probe-only is not eligible for workflow stages. |
+| **Allocated fixture namespace** | Manager-derived `cg-<32 lowercase hex>` bucket name bound to one journaled v2 external instance. It is persisted as non-secret allocation evidence, must be unique across the journal, and must match the returned connection export before workload admission. |
 | **FixtureHandle** | Opaque non-secret resource and ownership identity, separate from transient FixtureConnection environment. |
 | **Owned fixture** | Workflow-attempt or explicit operator-owned disposable infrastructure; only its owner may destroy it. |
-| **External fixture** | Borrowed test service; Codegrinder checks readiness but never manages its lifecycle. |
+| **External fixture** | Borrowed test service; Codegrinder checks readiness but never manages its lifecycle. Concrete v2 workload admission additionally requires an explicit **Fixture isolation policy**; actual authenticated probes and borrowed-provider behavior remain deferred to FIXTURE-03-B. |
 
 ## Corrective-design terminology
 
