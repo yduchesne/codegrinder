@@ -15,7 +15,7 @@ from typing import Any, NoReturn
 from .interfaces import CodingResult
 from . import (
     blocker_handler, coding_recovery, config_history, hosted_ci, merge_execution,
-    parallel_review, protocol_retry, publication,
+    parallel_review, protocol_retry, provider_backoff, publication,
 )
 from .coding_reports import CodingReportError, verified_report
 from .step_results import StepResult
@@ -333,6 +333,7 @@ class RecoveryCoordinator:
                 result = self.completed_coding(pid, record)
                 if result is None:
                     self.block(pid, "RECOVERY_CODING_EVIDENCE_MISSING")
+                ent.pop("provider_backoff", None)
                 ent["latest_coding_attempt"] = record["id"]
                 if not any(
                     item.get("attempt_id") == record["id"]
@@ -402,6 +403,7 @@ class RecoveryCoordinator:
                 except StopWorkflow:
                     self.block(pid, "RECOVERY_SCOPE_VIOLATION")
                 ent = self.c.entry(pid)
+                ent.pop("provider_backoff", None)
                 ent["latest_coding_attempt"] = record["id"]
                 if not any(item.get("attempt_id") == record["id"]
                            for item in ent.get("coding_results", [])):
@@ -748,6 +750,15 @@ class RecoveryCoordinator:
                 # a potentially repeated step merely because its stage exists.
                 from .engine import StopWorkflow
                 raise StopWorkflow(f"RECOVERY_LEGACY_STATE_REQUIRES_RECONCILIATION: {pid}")
+            if ("provider_backoff" in ent or isinstance(record, dict) and record.get("provider_failure") is not None):
+                if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
+                    from .engine import StopWorkflow
+                    try:
+                        if provider_backoff.ensure_pending(self.c, pr):
+                            continue
+                    except (ValueError, OSError, RuntimeError, KeyError, TypeError,
+                            subprocess.TimeoutExpired) as exc:
+                        raise StopWorkflow(f"RECOVERY_PROVIDER_BACKOFF_REFUSED: {pid}: {exc}") from exc
             if publication_recovery_candidate(ent):
                 if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
                     self.recover_failed_publication(pr, record)

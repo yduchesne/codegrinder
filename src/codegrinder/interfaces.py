@@ -4,7 +4,7 @@ The controller must depend on these protocols, never on a particular agent CLI.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
 
@@ -12,6 +12,7 @@ from .run_logging import LoggingSettings
 from .prompt_artifacts import PromptInput
 from .fixture_spec import FixtureSpec
 from .convergence import DEFAULT_THRESHOLD
+from .coding_settings import CodingSettings
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,7 @@ class WorkflowContext:
     fixture_specs: dict[str, FixtureSpec] | None = None
     reassessment_after_cycles: int = DEFAULT_THRESHOLD
     roadmap_decomposition: bytes | None = None  # explicit, immutable operator approval input
+    coding_settings: CodingSettings = field(default_factory=CodingSettings)
 
 
 @runtime_checkable
@@ -51,6 +53,8 @@ class Orchestrator(Protocol):
 
 class AgentExecutionError(RuntimeError):
     """Shared failure type for pluggable step implementations."""
+
+    provider_failure: str | None = None
 
 
 @dataclass(frozen=True)

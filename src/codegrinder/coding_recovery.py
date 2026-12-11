@@ -17,6 +17,7 @@ from .recovery import worktree_snapshot
 _STOPS = {
     "PiCompletionError: PI_INCOMPLETE: RETRY_OR_RUN_PENDING": ("pi", "PI_INCOMPLETE"),
     "PiCompletionError: PI_INCOMPLETE: RETRY_FAILED": ("pi", "PI_INCOMPLETE"),
+    "PiCompletionError: PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL": ("pi", "PI_INCOMPLETE"),
     "PiAdapterError: CODING_REPORT_EMPTY": ("pi", "CODING_REPORT_EMPTY"),
     "CodexCodingError: CODEX_CODING_REPORT_MISSING": ("codex", "CODEX_CODING_REPORT_MISSING"),
 }
@@ -32,7 +33,13 @@ def candidate(entry: dict) -> bool:
             and not entry.get("superseded_by") and record.get("recovery") is None
             and (entry.get("stage") == "STOPPED" or isinstance(pending, dict))
             and isinstance(reason, str) and reason in _STOPS
-            and record.get("reason_code") == _STOPS[reason][1])
+            and record.get("reason_code") == _STOPS[reason][1]
+            and (reason != "PiCompletionError: PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL"
+                 or isinstance(record.get("provider_failure"), dict)
+                 and record["provider_failure"].get("stop_reason") == reason
+                 and record["provider_failure"].get("code") in (
+                     "PROVIDER_UNAVAILABLE", "PROVIDER_RATE_LIMITED", "PROVIDER_TIMEOUT", "PROVIDER_CONNECTION_FAILED",
+                 )))
 
 
 def _check_inputs(orch: Any, pid: str, entry: dict, manifest: dict, revision: int, adapter: str) -> None:

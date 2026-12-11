@@ -21,6 +21,7 @@ from .config_identity import definition_sha256, legacy_prefix_hashes
 from .convergence import DEFAULT_THRESHOLD, valid_threshold
 from .run_logging import LoggingSettings
 from .authentication import AuthenticationSettings
+from .coding_settings import BackoffSettings, CodingSettings
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, PROMPT_LOOKUP_MODES
 
 DEFAULT_MAX_ATTEMPTS = {"plan": 3, "code": 3, "review": 3}
@@ -60,6 +61,7 @@ class GrindConfig:
     definition_data: dict | None = field(default=None, repr=False)
     fixtures: dict[str, FixtureSpec] = field(default_factory=dict)
     reassessment_after_cycles: int = DEFAULT_THRESHOLD
+    coding_settings: CodingSettings = field(default_factory=CodingSettings)
 
     def adapters(self) -> tuple[PlanningStep, CodingStep, ReviewStep]:
         """Construct phase adapters; the orchestration engine remains vendor-neutral."""
@@ -202,6 +204,7 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
     known_steps = set(DEFAULTS) | {"blocker"}
     if set(steps) - known_steps:
         raise ConfigurationError(f"CONFIG_INVALID: unknown phases: {sorted(set(steps) - known_steps)}")
+    coding_settings = CodingSettings()
     resolved: dict[str, dict[str, str]] = {}
     attempt_limits: dict[str, int] = {}
     attempt_routes: dict[str, dict] = {}
@@ -209,6 +212,15 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         supplied = steps.get(phase, {})
         if not isinstance(supplied, dict):
             raise ConfigurationError(f"CONFIG_INVALID: steps.{phase} must be a TOML table")
+        if phase == "code" and "backoff" in supplied:
+            supplied = dict(supplied)
+            backoff = supplied.pop("backoff")
+            if not isinstance(backoff, dict):
+                raise ConfigurationError("CONFIG_INVALID: steps.code.backoff must be a TOML table")
+            try:
+                coding_settings = CodingSettings(BackoffSettings(**backoff))
+            except (TypeError, ValueError) as exc:
+                raise ConfigurationError(f"CONFIG_INVALID: steps.code.backoff: {exc}") from exc
         if "thinking" in supplied:
             raise ConfigurationError(
                 "CONFIG_DEPRECATED_THINKING: steps.code.thinking is no longer supported; "
@@ -264,4 +276,5 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         merge_mode=merge_mode, definition_sha256=definition,
         legacy_prefix_sha256s=legacy_prefix_hashes(raw, definition), definition_data=data,
         fixtures=fixtures, reassessment_after_cycles=reassessment_after_cycles,
+        coding_settings=coding_settings,
     )

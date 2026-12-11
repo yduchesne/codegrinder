@@ -498,6 +498,16 @@ The command continues the same PR and retains all verification and review gates.
 for examples and the difference from ordinary recovery and force.
 
 
+## Wait for a coding provider outage
+
+Pi supports orchestrator-managed provider backoff by default. After a
+confirmed transient failure, Codegrinder uses bounded no-tools availability
+probes with exponential delays for up to one hour. Partial coding work
+and the original PR are preserved. A restart with plain `grind run` resumes
+the saved wait; after recorded exhaustion the next run starts a new window.
+See [configuration](CONFIGURATION.md#coding-provider-outage-backoff)
+and [provider outage recovery](TROUBLESHOOTING.md#recover-from-a-coding-provider-outage).
+
 ## Recover a failed coding attempt
 
 If Pi exhausted its retries or the coding agent returned an empty report,

@@ -311,6 +311,9 @@ def _configuration_summary(snapshot: DiagnosticSnapshot, *, details: bool, overv
             f"  Roadmap: {_path_label(snapshot.roadmap)}",
             f"  TOML merge mode override: {config.merge_mode or 'N/A (inherit roadmap)'}",
             f"  Convergence reassessment after cycles: {config.reassessment_after_cycles or 'disabled'}",
+            f"  Coding provider backoff: {'enabled (supporting adapters)' if config.coding_settings.backoff.enabled else 'disabled'}",
+            f"    Initial delay: {config.coding_settings.backoff.initial_delay_seconds}s; multiplier: {config.coding_settings.backoff.multiplier}",
+            f"    Maximum delay: {config.coding_settings.backoff.max_delay_seconds}s; window: {config.coding_settings.backoff.max_elapsed_seconds}s; jitter: {config.coding_settings.backoff.jitter}",
             f"  Explicit authoring guide: {_path_label(snapshot.guide)}",
             f"  Prompt directory: {safe_text(config.prompt_directory)}",
             f"  Prompt lookup: {config.prompt_lookup}",
@@ -456,6 +459,14 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig, state_dir: Path |
     for key, label in (("blocked_reason", "Blocked reason"), ("stopped_reason", "Stopped reason")):
         if key in entry:
             lines.append(f"  {label}: {_error_code(entry[key])}")
+    backoff = entry.get("provider_backoff")
+    if isinstance(backoff, dict):
+        lines.append(f"  Provider backoff status: {safe_text(backoff.get('status'))}")
+        for key, label in (("source_attempt", "source attempt"), ("stage", "source stage"),
+                           ("code", "reason"), ("probes", "probe count"),
+                           ("started_at", "started (UTC epoch)"), ("deadline", "deadline (UTC epoch)"),
+                           ("next_probe_at", "next probe (UTC epoch)")):
+            lines.append(f"    {label}: {safe_text(backoff.get(key))}")
     observation = entry.get("review_observation")
     if isinstance(observation, dict) and observation.get("verdict") in ("PASS", "CHANGES_REQUIRED"):
         lines.append(f"  Independent review: {observation['verdict']} (saved; not reverified)")

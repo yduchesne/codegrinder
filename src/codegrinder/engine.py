@@ -56,7 +56,10 @@ from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
 from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, pending_prompt, validate_resume
 from . import roadmap_amendment, roadmap_decomposition
-from . import blocker_handler, budget_recovery, convergence, hosted_ci, merge_execution, parallel_review, protocol_retry, recovery_guidance
+from . import (
+    blocker_handler, budget_recovery, convergence, hosted_ci, merge_execution, parallel_review,
+    protocol_retry, provider_backoff, recovery_guidance,
+)
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
 from .prompt_artifacts import (
@@ -1131,7 +1134,14 @@ class DefaultOrchestrator:
         coder = self.coder
         if self.routing_active:
             coder, selected, matched = self._selected_adapter(pid, "code")
-            self._preflight_selected("code", coder)
+        if self.routing_active or (self.context.coding_settings.backoff.enabled and provider_backoff.supports(coder)):
+            try:
+                self._preflight_selected("code", coder)
+            except StopWorkflow as exc:
+                code = preflight_failure_reason(str(exc))
+                if code is not None:
+                    provider_backoff.failure_evidence(self, pid, coder, code, f"{type(exc).__name__}: {exc}")
+                raise
         item = self._persist_step_prompt(pid, kind, coder, selected, prompt, sources)
         self._admit_agent_attempt(
             pid, "code", selected=selected, matched_threshold=matched,
@@ -1171,6 +1181,7 @@ class DefaultOrchestrator:
                 fixup_number=self.entry(pid)["fixups"], attempt_id=attempt_id,
             )
             ent = self.entry(pid)
+            ent.pop("provider_backoff", None)  # A verified coding report ends this outage window.
             ent["latest_coding_attempt"] = attempt_id or None
             ent.setdefault("coding_results", []).append(asdict(result))
             if attempt_id:
@@ -1178,6 +1189,10 @@ class DefaultOrchestrator:
             else:
                 self.save()  # Persist before advancing to VERIFY.
         except Exception as exc:
+            if isinstance(exc, AgentExecutionError) and exc.provider_failure is not None:
+                provider_backoff.failure_evidence(
+                    self, pid, coder, exc.provider_failure, f"{type(exc).__name__}: {exc}",
+                )
             self.logs.emit("STEP_FINISH", pr_id=pid, step=kind,
                            state=self.entry(pid)["stage"], disposition="FAILED",
                            level="ERROR", duration_ms=int((time.monotonic()-started)*1000),
@@ -2248,6 +2263,11 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
         for phase, adapter in (
             ("plan", self.planner), ("code", self.coder), ("review", self.reviewer)
         ):
+            # Supported coding adapters probe at the journaled stage boundary;
+            # an outage before launch must be resumable against that PR.
+            if (phase == "code" and self.context.coding_settings.backoff.enabled
+                    and provider_backoff.supports(adapter)):
+                continue
             if adapter is None or not callable(getattr(adapter, "preflight", None)):
                 raise StopWorkflow(f"ADAPTER_PREFLIGHT_UNSUPPORTED: phase={phase}")
             identity = adapter.identity()
@@ -2424,6 +2444,13 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
     def process(self, *, once=False, follow=False, wait_seconds=30,
                 max_wait_minutes=None, selected_pr_id: str | None = None):
         self.recover_interrupted()  # also enforced for direct engine callers
+        # A new operator invocation may open another bounded window after
+        # exhaustion. Never reset it inside the same process loop.
+        restart_exhausted = {
+            pid for pid, entry in self.state["prs"].items()
+            if isinstance(entry.get("provider_backoff"), dict)
+            and entry["provider_backoff"].get("status") == "EXHAUSTED"
+        }
         current = None
         wait_started = None
         while True:
@@ -2456,6 +2483,26 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                         continue
                 except (StopWorkflow, SelectionOverrideError, publication.PublicationError, RecoveryError,
                         OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    print(f"STOP: {exc}", file=sys.stderr)
+                    self._print_recovery(pid, error=exc)
+                    return 2
+            if provider_backoff.waiting(self.entry(pid)):
+                try:
+                    restart = pid in restart_exhausted
+                    restart_exhausted.discard(pid)
+                    if not provider_backoff.await_provider(self, pr, restart_exhausted=restart):
+                        print("STOP: PROVIDER_BACKOFF_EXHAUSTED", file=sys.stderr)
+                        self._print_recovery(pid)
+                        return 2
+                    # Normal recovery validates the exact failed coding or
+                    # unlaunched preflight record. A probe grants no authority.
+                    self.recover_interrupted()
+                    continue
+                except AuthenticationFailure as exc:
+                    return self._suspend_authentication(exc, pid)
+                except (StopWorkflow, StepExecutionError, AgentExecutionError, publication.PublicationError,
+                        RecoveryError, SelectionOverrideError, OSError, ValueError, KeyError,
+                        TypeError, subprocess.TimeoutExpired) as exc:
                     print(f"STOP: {exc}", file=sys.stderr)
                     self._print_recovery(pid, error=exc)
                     return 2
@@ -2500,6 +2547,13 @@ FROZEN DETAILED PLAN AUTHORING GUIDE:
                                        state=stage_before, disposition="FAILED",
                                        level="ERROR", error_code=safe_error_code(retry_error))
                         print(f"Protocol retry refused: {safe_error_code(retry_error)}", file=sys.stderr)
+                if stage_before in provider_backoff.CODING_STAGES:
+                    try:
+                        if provider_backoff.ensure_pending(self, pr):
+                            continue
+                    except (ValueError, RuntimeError, OSError, SelectionOverrideError,
+                            RecoveryError, KeyError, TypeError, subprocess.TimeoutExpired) as retry_error:
+                        print(f"Provider backoff refused: {safe_error_code(retry_error)}", file=sys.stderr)
                 self.stop(pid, f"{type(e).__name__}: {e}")
                 return 2
             if stage_before in ("WAIT_CI", "WAIT_MERGE") and not moved:

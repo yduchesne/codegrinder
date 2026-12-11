@@ -64,6 +64,15 @@ max_attempts = 3
 # reasoning_effort = "high"
 # A Codex override must NOT contain provider = "deepseek".
 
+# Optional provider outage backoff (currently Pi only). These are defaults.
+# [steps.code.backoff]
+# enabled = true
+# initial_delay_seconds = 15
+# multiplier = 2.0
+# max_delay_seconds = 300
+# max_elapsed_seconds = 3600
+# jitter = true
+
 [steps.review]
 adapter = "codex"
 model = "gpt-6-sol"

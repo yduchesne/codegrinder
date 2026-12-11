@@ -15,6 +15,8 @@ from codegrinder import cli, engine, publication, recovery_guidance
 from codegrinder.adapters.codex_coding import CodexCodingAdapter
 from codegrinder.adapters.pi import PiAdapter, PiCompletion, PiCompletionError
 from codegrinder.config import GrindConfig
+from codegrinder.coding_settings import BackoffSettings, CodingSettings
+from codegrinder import provider_backoff
 from codegrinder.interfaces import PreflightResult, WorkflowContext
 from codegrinder.recovery import process_identity, process_status
 from test_codex_coding import successful_stream
@@ -50,7 +52,10 @@ class Scenario:
         engine.git(repo, "push", "-u", "origin", "main")
         guide = root / "original-guide.md"
         guide.write_text("Original planning guide")
-        self.context = WorkflowContext(repo, roadmap, root / "state", guide, recovery_cli_options=("--guide", str(guide)))
+        self.context = WorkflowContext(
+            repo, roadmap, root / "state", guide, recovery_cli_options=("--guide", str(guide)),
+            coding_settings=CodingSettings(BackoffSettings(enabled=False)),
+        )
         self.planner, self.reviewer = FakePlanner(), FakeReviewer()
         self.script = root / "pi"
         self.coder = PiAdapter(executable=str(self.script))
@@ -318,7 +323,9 @@ def test_plain_run_reopens_legacy_explicit_guide_under_the_runner_lock(scenario,
     monkeypatch.setenv("XDG_STATE_HOME", str(context.state_dir))
     monkeypatch.setattr(cli, "AuthenticationMonitor", lambda *_: None)
     monkeypatch.setattr(GrindConfig, "adapters", lambda _: (scenario.planner, scenario.coder, scenario.reviewer))
-    (context.repo / "grind.toml").write_text('[plan.roadmap]\npath = "roadmap.md"\n')
+    (context.repo / "grind.toml").write_text(
+        '[plan.roadmap]\npath = "roadmap.md"\n[steps.code.backoff]\nenabled = false\n'
+    )
     scenario.reviewer.first_review_requires_changes = False
     scenario.script_agent(failed_retry_events(), "partial\n")
     mask = os.umask(0o077)
@@ -339,3 +346,130 @@ def test_plain_run_reopens_legacy_explicit_guide_under_the_runner_lock(scenario,
         assert "Original planning guide" in scenario.planner.calls[-1].prompt
     finally:
         os.umask(mask)
+
+
+class BackoffClock:
+    """A deterministic wall/monotonic clock; no test waits for a real outage."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.delays = []
+
+    def time(self):
+        return self.now
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.delays.append(seconds)
+        self.now += seconds
+
+
+def enable_backoff(scenario, monkeypatch, *, window=30):
+    clock = BackoffClock()
+    monkeypatch.setattr(provider_backoff, "time", clock)
+    scenario.context = replace(
+        scenario.context, coding_settings=CodingSettings(BackoffSettings(
+            initial_delay_seconds=2, max_delay_seconds=8, max_elapsed_seconds=window, jitter=False,
+        )),
+    )
+    return clock
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_provider_backoff_reuses_failed_attempt_and_existing_pr(scenario, monkeypatch, partial):
+    before = scenario.stop(FAILED, published=True, partial=partial)
+    old = scenario.audit.read_bytes()
+    clock = enable_backoff(scenario, monkeypatch)
+    responses = iter([PreflightResult.failed("PROVIDER_UNAVAILABLE"),
+                      PreflightResult.failed("PROVIDER_RATE_LIMITED"), PreflightResult.passed(),
+                      PreflightResult.passed()])
+    monkeypatch.setattr(PiAdapter, "preflight", lambda *_: next(responses))
+    restarted = scenario.worker()
+    assert restarted.run() == 0
+    after = restarted.entry(PID)
+    assert after["stage"] == "DONE"
+    assert after["pr_number"] == before["pr_number"]
+    assert after["step_attempt_counts"]["code"] == before["step_attempt_counts"]["code"] + 1
+    assert after["fixups"] == before["fixups"] + int(partial)
+    assert "provider_backoff" not in after
+    assert scenario.audit.read_bytes() == old
+    assert clock.delays == [2.0, 4.0, 8.0]
+
+
+def test_provider_backoff_exhaustion_restarts_same_checkpoint(scenario, monkeypatch):
+    before = scenario.stop(FAILED, published=True, partial=True)
+    old = scenario.audit.read_bytes()
+    clock = enable_backoff(scenario, monkeypatch, window=10)
+    monkeypatch.setattr(PiAdapter, "preflight", lambda *_: PreflightResult.failed("PROVIDER_UNAVAILABLE"))
+    first = scenario.worker()
+    assert first.run() == 2
+    after = first.entry(PID)
+    assert after["stage"] == "STOPPED"
+    assert after["provider_backoff"]["status"] == "EXHAUSTED"
+    assert after["provider_backoff"]["deadline"] == 1010.0
+    assert after["step_attempt_counts"] == before["step_attempt_counts"]
+    assert after["fixups"] == before["fixups"]
+    assert recovery_guidance.entry_hint(PID, after).code == "PROVIDER_BACKOFF_EXHAUSTED"
+    assert clock.now <= 1010.0
+    monkeypatch.setattr(PiAdapter, "preflight", lambda *_: PreflightResult.passed())
+    assert scenario.worker().run() == 0
+    assert scenario.audit.read_bytes() == old
+
+
+def test_interrupt_during_wait_preserves_original_deadline(scenario, monkeypatch):
+    before = scenario.stop(FAILED, published=True)
+    clock = enable_backoff(scenario, monkeypatch)
+    first = scenario.worker()
+    first.recover_interrupted()
+    saved = dict(first.entry(PID)["provider_backoff"])
+    original_sleep = clock.sleep
+
+    def interrupted(seconds):
+        clock.now += 1
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(clock, "sleep", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        first.process()
+    monkeypatch.setattr(clock, "sleep", original_sleep)
+    monkeypatch.setattr(PiAdapter, "preflight", lambda *_: PreflightResult.passed())
+    again = scenario.worker()
+    assert again.entry(PID)["provider_backoff"] == saved
+    assert again.run() == 0
+    assert clock.delays == [1.0]
+    assert again.entry(PID)["step_attempt_counts"]["code"] == before["step_attempt_counts"]["code"] + 1
+
+
+def test_selected_preflight_outage_waits_without_consuming_coding_attempt(scenario, monkeypatch):
+    clock = enable_backoff(scenario, monkeypatch)
+    scenario.reviewer.first_review_requires_changes = False
+    scenario.script_agent(good_events(scenario.coder.model, scenario.coder.provider), "finished\n")
+    responses = iter([PreflightResult.failed("PROVIDER_UNAVAILABLE"),
+                      PreflightResult.passed(), PreflightResult.passed()])
+    monkeypatch.setattr(PiAdapter, "preflight", lambda *_: next(responses))
+    worker = scenario.worker()
+    assert worker.run() == 0
+    assert worker.entry(PID)["step_attempt_counts"]["code"] == 1
+    assert worker.entry(PID)["fixups"] == 0
+    assert clock.delays == [2.0]
+    results = [r for r in worker.entry(PID)["step_results"] if r["stage"] == "CODE"]
+    assert [r["execution_status"] for r in results] == ["FAILED", "SUCCEEDED"]
+
+
+def test_repeated_outage_after_probe_keeps_deadline(scenario, monkeypatch):
+    scenario.context = replace(scenario.context, attempt_limits={"code": 8, "plan": 8, "review": 8})
+    before = scenario.stop(FAILED, published=True)
+    clock = enable_backoff(scenario, monkeypatch, window=10)
+    scenario.script_agent(failed_retry_events())
+    responses = iter([PreflightResult.passed(), PreflightResult.passed(),
+                      PreflightResult.failed("PROVIDER_UNAVAILABLE")])
+    monkeypatch.setattr(PiAdapter, "preflight", lambda *_: next(responses))
+    worker = scenario.worker()
+    assert worker.run() == 2
+    after = worker.entry(PID)
+    assert after["provider_backoff"]["status"] == "EXHAUSTED"
+    assert after["provider_backoff"]["deadline"] == 1010.0
+    assert after["step_attempt_counts"]["code"] == before["step_attempt_counts"]["code"] + 1
+    assert clock.now <= 1010.0

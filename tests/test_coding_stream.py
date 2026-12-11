@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from codegrinder.adapters.pi import PiAdapter, PiAdapterError, PiCompletionError
+from codegrinder.adapters.pi import PiAdapter, PiAdapterError, PiCompletionError, classify_provider_error
 from codegrinder.interfaces import CodingResult, CodingTask, PreflightTask
 from codegrinder.preflight import preflight_failure_message
 
@@ -148,6 +148,7 @@ class TestPiStream(unittest.TestCase):
         with self.assertRaises(PiCompletionError) as raised:
             self.invoke(FakeProcess(output))
         self.assertEqual("PI_INCOMPLETE: RETRY_FAILED", str(raised.exception))
+        self.assertEqual("PROVIDER_UNAVAILABLE", raised.exception.provider_failure)
         self.assertEqual(output, (self.task.artifacts / "fixup-2.stdout").read_bytes())
         self.assertNotIn("PRIVATE_DIAGNOSTIC", (self.task.artifacts / "fixup-2.progress.jsonl").read_text())
         self.assertFalse((self.task.artifacts / "fixup-2.result.json").exists())
@@ -157,10 +158,32 @@ class TestPiStream(unittest.TestCase):
         probe = subprocess.CompletedProcess([], 0, failed_retry_events().decode(), "")
         with patch("codegrinder.adapters.pi.subprocess.run", side_effect=[auth, probe]):
             result = self.adapter.preflight(PreflightTask(self.root, "code", 30))
-        self.assertEqual("PI_PROBE_RETRY_FAILED", result.code)
+        self.assertEqual("PROVIDER_UNAVAILABLE", result.code)
         hint = preflight_failure_message("code", self.adapter.identity(), result.code)
-        self.assertIn("provider availability", hint)
+        self.assertIn("transient server error", hint)
         self.assertNotIn("PRIVATE_DIAGNOSTIC", hint)
+
+    def test_provider_error_classification_is_conservative(self):
+        for status in (500, 502, 503, 504):
+            self.assertEqual("PROVIDER_UNAVAILABLE", classify_provider_error(
+                f'{status}: {{"type":"service_unavailable_error","message":"private"}}'))
+        self.assertEqual("PROVIDER_RATE_LIMITED", classify_provider_error(
+            '429: {"error":{"type":"rate_limit_error"}}'))
+        self.assertEqual("PROVIDER_TIMEOUT", classify_provider_error(
+            '408: {"type":"request_timeout"}'))
+        for value in (
+            '429: {"type":"insufficient_quota"}',
+            '429: {"type":"rate_limit_error","message":"insufficient balance"}',
+            '401: {"type":"authentication_error"}',
+            '400: {"type":"invalid_model"}',
+            '503: {"type":"billing_error"}',
+            '503: {"type":"safety_policy_violation"}',
+            '503: {"type":"service_unavailable_error","message":"This content was flagged for possible cybersecurity risk."}',
+            '503: not structured',
+            'model said 503: {"type":"service_unavailable_error"}',
+            None,
+        ):
+            self.assertIsNone(classify_provider_error(value))
 
     def test_stream_rejects_fieldless_settled_without_successful_end_and_pending_retry(self):
         prefix = good_events().removesuffix(line({"type": "agent_settled", "aborted": False}))
