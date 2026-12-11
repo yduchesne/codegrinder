@@ -10,6 +10,11 @@ qualified. The checked-in `grind.toml` selects this roadmap for native
 self-hosting with automatic merge and automatic authoring-guide discovery.
 The separate [sandbox roadmap](docs/roadmap/sandbox-v0.2.0/ROADMAP.md) will
 integrate the qualified fixture subsystem.
+The separate [assessment architecture](docs/ASSESSMENT_ARCHITECTURE.md) and
+[assessment roadmap](docs/roadmap/assessment/ROADMAP.md) describe the planned
+read-only, agent-driven roadmap assessment and preventive initial-plan gate.
+This is not yet an available CLI command. The fixture roadmap remains the
+checked-in self-hosting default.
 
 ## Installation from GitHub
 
