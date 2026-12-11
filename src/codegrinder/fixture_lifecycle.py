@@ -1553,6 +1553,13 @@ def _provider_call(function: Callable, *args: object, code: str) -> object:
         return function(*args)
     except KeyboardInterrupt:
         raise
+    except FixtureLifecycleError as exc:
+        # A concrete provider may detect the manager's absolute startup
+        # deadline before returning. Preserve that fixed timeout classification
+        # instead of relabeling it as an ordinary provider failure.
+        if exc.code == "FIXTURE_TIMEOUT":
+            raise
+        raise FixtureLifecycleError(code) from None
     except BaseException:
         raise FixtureLifecycleError(code) from None
 
@@ -3287,7 +3294,7 @@ class FixtureManager:
         return max(1, int(math.ceil(remaining)))
 
     def _check_deadline(self, deadline: float) -> None:
-        if self.clock() > deadline:
+        if self.clock() >= deadline:
             raise FixtureLifecycleError("FIXTURE_TIMEOUT")
 
     def _context(
@@ -3296,6 +3303,7 @@ class FixtureManager:
         timeout_seconds: int,
         *,
         resolved_inputs: FixtureResolvedInputs | None = None,
+        startup_deadline: float | None = None,
     ) -> FixtureContext:
         if record.get("schema") != SCHEMA_V2:
             return FixtureContext(
@@ -3321,6 +3329,7 @@ class FixtureManager:
             binding_digest=record["binding_digest"],
             namespace=record["namespace"],
             resolved_inputs=resolved_inputs,
+            startup_deadline=startup_deadline,
         )
 
     def _matches_handle(self, handle: object, record: dict) -> TypeGuard[FixtureHandle]:
@@ -3468,7 +3477,8 @@ class FixtureManager:
             self._guard_provider_call(records, provider.validate, spec, code="FIXTURE_VALIDATION_FAILED")
             self._check_deadline(deadline)
             context = self._context(
-                record, self._remaining(deadline), resolved_inputs=resolved_inputs
+                record, self._remaining(deadline), resolved_inputs=resolved_inputs,
+                startup_deadline=deadline,
             )
             handle = self._guard_provider_call(
                 records,
@@ -3486,7 +3496,8 @@ class FixtureManager:
             record["phase"] = FixturePhase.PROVISIONED.value
             self.store.write_instance(record)
             context = self._context(
-                record, self._remaining(deadline), resolved_inputs=resolved_inputs
+                record, self._remaining(deadline), resolved_inputs=resolved_inputs,
+                startup_deadline=deadline,
             )
             connection = self._guard_provider_call(
                 records,
@@ -3495,14 +3506,17 @@ class FixtureManager:
             self._check_deadline(deadline)
             connection = self._check_exports(connection, spec, resolved_inputs)
             self._check_namespace(connection, record)
+            self._check_deadline(deadline)
         except FixtureLifecycleError as exc:
             raise FixtureLifecycleError(
                 exc.code, fixture_id=fixture_id, provider=provider_name, phase=record["phase"]
             ) from None
         if not self._selected_scratch_owned(records):
             raise FixtureLifecycleError("FIXTURE_RECORD_INVALID")
+        self._check_deadline(deadline)
         record["phase"] = FixturePhase.READY.value
         self.store.write_instance(record)
+        self._check_deadline(deadline)
         return connection
 
     def _fail_preparation(

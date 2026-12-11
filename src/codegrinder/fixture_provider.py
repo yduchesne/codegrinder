@@ -72,6 +72,9 @@ class FixtureContext:
     resolved_inputs: FixtureResolvedInputs | None = field(
         default=None, repr=False, compare=False
     )
+    # Absolute manager startup deadline shared by every concrete preparation
+    # stage. This is live-operation state only and is never journaled.
+    startup_deadline: float | None = field(default=None, repr=False, compare=False)
 
     @property
     def resolved(self) -> FixtureResolvedInputs | None:

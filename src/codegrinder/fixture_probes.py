@@ -82,6 +82,10 @@ def parse_endpoint(value: object) -> Endpoint:
         raise _invalid_endpoint()
     if any(character.isspace() or character == "\\" for character in value):
         raise _invalid_endpoint()
+    # Reject suffix delimiters before urlsplit can discard an empty query or
+    # fragment. Their parsed values being empty does not make them an origin.
+    if "?" in value or "#" in value:
+        raise _invalid_endpoint()
     try:
         parts = urlsplit(value)
         port = parts.port
@@ -210,6 +214,11 @@ def _run_worker(
         raise FixtureProbeError() from None
     try:
         try:
+            remaining = _remaining(deadline, clock)
+        except FixtureProbeError:
+            _kill_and_reap(process)
+            raise
+        try:
             stdout, _stderr = process.communicate(payload, timeout=remaining)
         except subprocess.TimeoutExpired:
             _kill_and_reap(process)
@@ -217,6 +226,10 @@ def _run_worker(
         except BaseException:
             _kill_and_reap(process)
             raise
+        try:
+            _remaining(deadline, clock)
+        except FixtureProbeError:
+            raise FixtureProbeError("FIXTURE_TIMEOUT") from None
         if process.returncode != 0 or len(stdout) > _MAX_RESULT_BYTES:
             raise FixtureProbeError()
         try:
@@ -400,7 +413,7 @@ def _http_request(
 ) -> tuple[int, bytes]:
     connection = _connection(endpoint, timeout)
     try:
-        connection.putrequest(method, path, skip_accept_encoding=True)
+        connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
         for name, value in headers.items():
             connection.putheader(name, value)
         connection.endheaders()

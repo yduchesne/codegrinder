@@ -54,6 +54,12 @@ def assert_no_administration(server: ProtocolServer) -> None:
         "http://127.0.0.1:9000/path",
         "http://127.0.0.1:9000/?query=1",
         "http://127.0.0.1:9000/#fragment",
+        "http://127.0.0.1:9000?query=1",
+        "http://127.0.0.1:9000#fragment",
+        "http://127.0.0.1:9000?",
+        "http://127.0.0.1:9000#",
+        "http://127.0.0.1:9000/?",
+        "http://127.0.0.1:9000/#",
         "http://127.0.0.1:9000\\bad",
         "http://127.0.0.1:not-a-port",
         "http://bad_host:9000",
@@ -72,6 +78,31 @@ def test_p4_valid_endpoint_is_not_rewritten():
     )
     ipv6 = parse_endpoint("http://[::1]:9000/")
     assert (ipv6.host, ipv6.port, ipv6.host_header) == ("::1", 9000, "[::1]:9000")
+    assert parse_endpoint("http://127.0.0.1:9000/").host_header == "127.0.0.1:9000"
+
+
+@pytest.mark.parametrize("suffix", ["?", "#", "?query=1", "#fragment"])
+def test_f3_parent_probes_refuse_suffixes_before_launch(monkeypatch, suffix):
+    launches: list[object] = []
+
+    def no_popen(*args, **kwargs):
+        launches.append((args, kwargs))
+        raise AssertionError("an invalid endpoint must not launch a worker")
+
+    monkeypatch.setattr(fixture_probes.subprocess, "Popen", no_popen)
+    with ProtocolServer(signed_state()) as server:
+        for base in (server.endpoint, server.endpoint + "/"):
+            endpoint = base + suffix
+            with pytest.raises(FixtureProbeError):
+                probe_health(endpoint, "/health", deadline=deadline())
+            with pytest.raises(FixtureProbeError):
+                probe_s3_list(endpoint, REGION, ACCESS, SECRET, deadline=deadline())
+            with pytest.raises(FixtureProbeError):
+                probe_s3_head_absent(
+                    endpoint, REGION, ACCESS, SECRET, NAMESPACE, deadline=deadline()
+                )
+        assert server.state.records == []
+    assert launches == []
 
 
 def test_p1_health_accepts_only_2xx_and_sends_one_unauthenticated_get():
@@ -331,8 +362,62 @@ from codegrinder import fixture_probe_worker  # noqa: E402
 from codegrinder.fixture_probes import (  # noqa: E402
     _perform_request,
     _remaining,
+    _run_worker,
     _sign_headers,
 )
+
+
+class ManualClock:
+    def __init__(self, value: float = 1000.0):
+        self.value = value
+
+    def __call__(self) -> float:
+        return self.value
+
+    def advance(self, seconds: float) -> None:
+        self.value += seconds
+
+
+class FakeWorkerProcess:
+    def __init__(
+        self,
+        clock: ManualClock,
+        *,
+        startup_advance: float = 0.0,
+        communication_advance: float = 0.0,
+        result: bytes = b'{"code":"OK","ok":true,"version":1}',
+    ):
+        self.clock = clock
+        self.result = result
+        self.pid = 2**31 - 1
+        self.returncode: int | None = None
+        self.killed = False
+        self.reaped = False
+        self.communications: list[tuple[object, object]] = []
+        self.startup_advance = startup_advance
+        self.communication_advance = communication_advance
+        clock.advance(startup_advance)
+
+    def communicate(self, input=None, timeout=None):
+        self.communications.append((input, timeout))
+        if self.killed:
+            self.returncode = -9
+            self.reaped = True
+            return b"", b""
+        self.clock.advance(self.communication_advance)
+        self.returncode = 0
+        return self.result, b""
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        self.reaped = True
+        return self.returncode
 
 
 def _direct(server: ProtocolServer, operation: str, **fields) -> None:
@@ -382,6 +467,94 @@ def test_worker_direct_rejects_bad_requests_without_network():
                 secret_key=SECRET, bucket="../bad",
             )
         assert server.state.records == []
+
+
+@pytest.mark.parametrize("suffix", ["?", "#", "?query=1", "#fragment"])
+def test_f3_worker_rejects_query_and_fragment_suffixes_without_network(suffix):
+    with ProtocolServer(signed_state()) as server:
+        requests = []
+        for base in (server.endpoint, server.endpoint + "/"):
+            endpoint = base + suffix
+            requests.extend([
+                {
+                    "version": 1, "operation": "health", "endpoint": endpoint,
+                    "path": "/health", "timeout_seconds": 5.0,
+                },
+                {
+                    "version": 1, "operation": "s3-list", "endpoint": endpoint,
+                    "region": REGION, "access_key": ACCESS, "secret_key": SECRET,
+                    "forbidden": NAMESPACE, "timeout_seconds": 5.0,
+                },
+                {
+                    "version": 1, "operation": "s3-head", "endpoint": endpoint,
+                    "region": REGION, "access_key": ACCESS, "secret_key": SECRET,
+                    "bucket": NAMESPACE, "timeout_seconds": 5.0,
+                },
+            ])
+        for request in requests:
+            with pytest.raises(FixtureProbeError):
+                _perform_request(request)
+        assert server.state.records == []
+
+
+def test_f2_each_probe_sends_exactly_one_expected_host():
+    with ProtocolServer(signed_state()) as server:
+        _direct(server, "health", path="/health")
+        _direct(
+            server, "s3-list", region=REGION, access_key=ACCESS,
+            secret_key=SECRET, forbidden=NAMESPACE,
+        )
+        _direct(
+            server, "s3-head", region=REGION, access_key=ACCESS,
+            secret_key=SECRET, bucket=NAMESPACE,
+        )
+        assert server.paths() == ["/health", "/", "/" + NAMESPACE]
+        assert [record["host_count"] for record in server.state.records] == [1, 1, 1]
+        assert {record["host"] for record in server.state.records} == {
+            f"127.0.0.1:{server.httpd.server_port}"
+        }
+        assert all(record["host_valid"] for record in server.state.records)
+        assert all(record["signature_valid"] for record in server.signed_records())
+
+
+def test_f1b_worker_startup_overrun_is_killed_before_communicate(monkeypatch):
+    clock = ManualClock()
+    deadline = clock() + 1.0
+    process = FakeWorkerProcess(clock)
+
+    def popen(*args, **kwargs):
+        clock.advance(2.0)
+        return process
+
+    monkeypatch.setattr(fixture_probes.subprocess, "Popen", popen)
+    with pytest.raises(FixtureProbeError, match="FIXTURE_TIMEOUT"):
+        _run_worker({}, deadline=deadline, clock=clock)
+    assert process.killed is True
+    assert process.reaped is True
+    assert all(payload is None for payload, _timeout in process.communications)
+
+
+def test_f1b_worker_late_complete_success_is_refused(monkeypatch):
+    clock = ManualClock()
+    process = FakeWorkerProcess(clock, communication_advance=2.0)
+    monkeypatch.setattr(
+        fixture_probes.subprocess, "Popen", lambda *args, **kwargs: process
+    )
+    with pytest.raises(FixtureProbeError, match="FIXTURE_TIMEOUT"):
+        _run_worker({}, deadline=clock() + 1.0, clock=clock)
+    assert process.returncode == 0
+    assert process.communications and process.communications[0][0] is not None
+
+
+def test_f1b_worker_timely_complete_success_is_accepted(monkeypatch):
+    clock = ManualClock()
+    process = FakeWorkerProcess(clock)
+    monkeypatch.setattr(
+        fixture_probes.subprocess, "Popen", lambda *args, **kwargs: process
+    )
+    _run_worker({}, deadline=clock() + 1.0, clock=clock)
+    assert process.killed is False
+    assert process.communications and process.communications[0][0] is not None
 
 
 @pytest.mark.parametrize("timeout", [True, "5", 0, -1, 4000])

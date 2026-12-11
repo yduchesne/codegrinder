@@ -41,6 +41,7 @@ class ProtocolState:
     buckets: tuple[str, ...] = ()
     redirect_target: str = "/redirected"
     require_valid_signature: bool = True
+    expected_host: str | None = None
     records: list[dict] = field(default_factory=list)
 
     def list_document(self) -> bytes:
@@ -125,7 +126,18 @@ def _handler(state: ProtocolState):
         def log_message(self, format, *args):  # noqa: A002 - stdlib signature
             return None
 
+        def _host_state(self) -> tuple[list[str], bool]:
+            hosts = self.headers.get_all("Host") or []
+            expected = state.expected_host
+            valid = (
+                len(hosts) == 1
+                and bool(hosts[0])
+                and (expected is None or hosts[0] == expected)
+            )
+            return hosts, valid
+
         def _record(self, signed: bool, valid: bool, access: str) -> None:
+            hosts, host_valid = self._host_state()
             state.records.append(
                 {
                     "method": self.command,
@@ -133,8 +145,18 @@ def _handler(state: ProtocolState):
                     "signed": signed,
                     "signature_valid": valid,
                     "access_key": access,
+                    "host_count": len(hosts),
+                    "host": hosts[0] if len(hosts) == 1 else None,
+                    "host_valid": host_valid,
                 }
             )
+
+        def _host_refused(self, *, head: bool = False) -> bool:
+            _hosts, host_valid = self._host_state()
+            if host_valid:
+                return False
+            self._respond(400, head=head)
+            return True
 
         def _respond(
             self,
@@ -156,21 +178,25 @@ def _handler(state: ProtocolState):
                 self.wfile.flush()
 
         def _signed_request(self) -> tuple[bool, bool, str]:
+            hosts, host_valid = self._host_state()
+            host = hosts[0] if len(hosts) == 1 else ""
             authorization = self.headers.get("Authorization", "")
             valid, access = _signature_valid(
                 self.command,
                 self.path,
-                self.headers.get("Host", ""),
+                host,
                 authorization,
                 self.headers.get("x-amz-date", ""),
                 self.headers.get("x-amz-content-sha256", ""),
                 state,
             )
-            return bool(authorization), valid, access
+            return bool(authorization), valid and host_valid, access
 
         def do_GET(self):  # noqa: N802 - stdlib hook
             if self.path == state.health_path:
                 self._record(False, False, "")
+                if self._host_refused():
+                    return
                 if state.health_delay:
                     threading.Event().wait(state.health_delay)
                 location = state.redirect_target if state.health_status in (301, 302, 303, 307, 308) else None
@@ -179,6 +205,8 @@ def _handler(state: ProtocolState):
             if self.path == "/":
                 signed, valid, access = self._signed_request()
                 self._record(signed, valid, access)
+                if self._host_refused():
+                    return
                 if state.list_delay:
                     threading.Event().wait(state.list_delay)
                 if state.require_valid_signature and not valid:
@@ -194,6 +222,8 @@ def _handler(state: ProtocolState):
             if self.path.startswith("/") and self.path != "/":
                 signed, valid, access = self._signed_request()
                 self._record(signed, valid, access)
+                if self._host_refused(head=True):
+                    return
                 if state.head_delay:
                     threading.Event().wait(state.head_delay)
                 if state.require_valid_signature and not valid:
@@ -225,6 +255,7 @@ class ProtocolServer:
     ):
         self.state = state or ProtocolState()
         self.httpd = _Server(("127.0.0.1", 0), _handler(self.state))
+        self.state.expected_host = f"127.0.0.1:{self.httpd.server_port}"
         self.scheme = "http"
         if certfile is not None and keyfile is not None:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

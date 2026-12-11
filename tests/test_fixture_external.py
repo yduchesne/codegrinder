@@ -59,6 +59,17 @@ class Ambient(dict):
         return super().__getitem__(key)
 
 
+class ManualClock:
+    def __init__(self, value: float = 1000.0):
+        self.value = value
+
+    def __call__(self) -> float:
+        return self.value
+
+    def advance(self, seconds: float) -> None:
+        self.value += seconds
+
+
 class GitRepo:
     def __init__(self, root: Path):
         self.root = root
@@ -113,6 +124,7 @@ def external_spec(
     export_prefix: str | None = None,
     probe_only: bool = False,
     include_isolation: bool = True,
+    startup_timeout_seconds: int | None = None,
 ) -> FixtureSpec:
     prefix = export_prefix or fixture_id.upper()
     environment = [
@@ -140,6 +152,8 @@ def external_spec(
             prefix + "_SECRET_KEY": "${env." + env_prefix + "_SECRET_KEY}",
         },
     }
+    if startup_timeout_seconds is not None:
+        definition["startup_timeout_seconds"] = startup_timeout_seconds
     if probe_only:
         definition["settings"] = {
             "environment": [env_prefix + "_ENDPOINT"],
@@ -178,10 +192,27 @@ def ambient_for(server: ProtocolServer, prefix: str = "SHARED") -> Ambient:
 def manager_for(
     state: Path,
     provider: object | None = None,
+    *,
+    clock=None,
 ) -> FixtureManager:
     provider = provider or ExternalFixtureProvider()
     registry = FixtureRegistry({"external": provider}, v2_only=("external",))
-    return FixtureManager(state_dir=state, registry=registry)
+    if clock is None:
+        return FixtureManager(state_dir=state, registry=registry)
+    return FixtureManager(state_dir=state, registry=registry, clock=clock)
+
+
+class FractionalProvisionProvider(ExternalFixtureProvider):
+    """Consume part of the manager budget while provisioning succeeds."""
+
+    def __init__(self, clock: ManualClock):
+        super().__init__(clock=clock)
+        self.clock = clock
+
+    def provision(self, spec, context):
+        handle = super().provision(spec, context)
+        self.clock.advance(0.5)
+        return handle
 
 
 def prepare(
@@ -438,6 +469,100 @@ def test_e5_e6_borrowed_identity_and_no_administration(tmp_path):
     assert "resolved" not in repr(context)
     assert SECRET not in repr(resolved)
     assert SECRET not in str(resolved)
+
+
+def test_f1a_manager_keeps_one_original_deadline_for_all_probes(tmp_path, monkeypatch):
+    selection = make_selection(tmp_path)
+    state = tmp_path / "state"
+    spec = external_spec("alpha", startup_timeout_seconds=5)
+    clock = ManualClock()
+    calls: list[tuple[str, float, float]] = []
+
+    def fake_health(endpoint, path, *, deadline, clock):
+        calls.append(("health", deadline, clock()))
+        clock.value = 1005.25
+
+    def fake_list(*args, deadline, clock, **kwargs):
+        if clock() >= deadline:
+            raise fixture_external.FixtureProbeError("FIXTURE_TIMEOUT")
+        calls.append(("list", deadline, clock()))
+
+    def fake_head(*args, deadline, clock, **kwargs):
+        if clock() >= deadline:
+            raise fixture_external.FixtureProbeError("FIXTURE_TIMEOUT")
+        calls.append(("head", deadline, clock()))
+
+    monkeypatch.setattr(fixture_external, "probe_health", fake_health)
+    monkeypatch.setattr(fixture_external, "probe_s3_list", fake_list)
+    monkeypatch.setattr(fixture_external, "probe_s3_head_absent", fake_head)
+    provider = FractionalProvisionProvider(clock)
+    with ProtocolServer(ProtocolState(access_key=ACCESS, secret_key=SECRET, region=REGION)) as server:
+        ambient = ambient_for(server)
+        with engine.single_runner(state):
+            with pytest.raises(FixturePreparationError, match="FIXTURE_TIMEOUT"):
+                prepare(
+                    manager_for(state, provider, clock=clock),
+                    selection,
+                    {"alpha": spec},
+                    ambient,
+                )
+        assert server.state.records == []
+    assert [name for name, _deadline, _now in calls] == ["health"]
+    assert calls[0][1] == pytest.approx(1005.0)
+    assert calls[0][2] < 1005.0
+    operation = read_operation(state)
+    assert operation["phase"] == FixturePhase.CLEANED.value
+    assert operation["error"]["code"] == "FIXTURE_TIMEOUT"
+    instance = FixtureStore(state).read_instance(operation["instance_ids"][0])
+    assert instance["phase"] != FixturePhase.READY.value
+    assert "startup_deadline" not in json.dumps(operation, sort_keys=True)
+    assert "startup_deadline" not in json.dumps(instance, sort_keys=True)
+
+
+def test_f1c_exact_expiry_during_export_validation_never_becomes_ready(
+    tmp_path, monkeypatch
+):
+    selection = make_selection(tmp_path)
+    state = tmp_path / "state"
+    spec = external_spec("alpha", startup_timeout_seconds=5)
+    clock = ManualClock()
+    calls: list[str] = []
+    monkeypatch.setattr(
+        fixture_external, "probe_health", lambda *args, **kwargs: calls.append("health")
+    )
+    monkeypatch.setattr(
+        fixture_external, "probe_s3_list", lambda *args, **kwargs: calls.append("list")
+    )
+    monkeypatch.setattr(
+        fixture_external,
+        "probe_s3_head_absent",
+        lambda *args, **kwargs: calls.append("head"),
+    )
+
+    class ExportExpiryManager(FixtureManager):
+        def _check_exports(self, connection, spec, resolved_inputs=None):
+            checked = super()._check_exports(connection, spec, resolved_inputs)
+            self.clock.value = 1005.0
+            return checked
+
+    provider = ExternalFixtureProvider(clock=clock)
+    manager = ExportExpiryManager(
+        state_dir=state,
+        registry=FixtureRegistry({"external": provider}, v2_only=("external",)),
+        clock=clock,
+    )
+    with ProtocolServer(ProtocolState(access_key=ACCESS, secret_key=SECRET, region=REGION)) as server:
+        ambient = ambient_for(server)
+        with engine.single_runner(state):
+            with pytest.raises(FixturePreparationError, match="FIXTURE_TIMEOUT"):
+                prepare(manager, selection, {"alpha": spec}, ambient)
+        assert server.state.records == []
+    assert calls == ["health", "list", "head"]
+    operation = read_operation(state)
+    assert operation["phase"] == FixturePhase.CLEANED.value
+    assert operation["error"]["code"] == "FIXTURE_TIMEOUT"
+    instance = FixtureStore(state).read_instance(operation["instance_ids"][0])
+    assert instance["phase"] != FixturePhase.READY.value
 
 
 def test_e5_probe_only_direct_probe_has_no_exports(tmp_path):

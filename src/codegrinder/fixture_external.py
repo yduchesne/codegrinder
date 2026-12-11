@@ -138,7 +138,9 @@ class ExternalFixtureProvider:
             parse_endpoint(endpoint)
         except FixtureProbeError:
             raise _fail("FIXTURE_CONFIG_INVALID") from None
-        deadline = self._clock() + context.timeout_seconds
+        deadline = context.startup_deadline
+        if deadline is None:
+            deadline = self._clock() + context.timeout_seconds
         try:
             if kind == "http":
                 probe_health(
