@@ -118,6 +118,7 @@ class DiagnosticSnapshot:
         try:
             return resolve_authoring_guide(
                 self.guide, roots=self.roots, lookup=self.config.prompt_lookup,
+                checkpoint=self.state[0] if self.guide is None else None,
             ), None
         except (AuthoringGuideError, OSError, RuntimeError) as exc:
             return None, safe_text(str(exc))
@@ -368,6 +369,8 @@ def _guide_summary(snapshot: DiagnosticSnapshot, *, details: bool, include_sourc
         return [f"  Authoring guide: INVALID ({error!r})"]
     lines = [f"  Authoring guide lookup: {selection.mode}" +
              (" (explicit; exclusive)" if selection.explicit else " (automatic)")]
+    if selection.explicit and snapshot.guide is None:
+        lines.append("  Authoring guide selection: verified saved explicit guide")
     if len(selection.sources) == 1:
         lines.append(f"  Authoring guide: {safe_text(selection.sources[0].path)} (present)")
     elif snapshot.state_dir is not None:

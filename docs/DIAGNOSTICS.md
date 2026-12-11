@@ -61,6 +61,10 @@ fingerprint, latest saved step result, recovery and provenance metadata,
 and saved selection override information, when available. It does not
 print the full prompt tree, roadmap inventory or state directory inventory.
 
+For `CODING_RECOVERY_PENDING`, [ordinary run](TROUBLESHOOTING.md#recover-a-failed-coding-attempt)
+checks the prior coding process, inputs, worktree and publication. Offline
+inspection cannot establish whether it will retry coding or replan edits.
+
 ## Diagnostic categories
 
 | Category | Normal output | Additional output with `--details` |
@@ -152,10 +156,11 @@ directory listing. No diagnostic changes the files to work around a limit.
 
 A malformed or unreadable saved checkpoint does not prevent the directory
 inventory. State inspection does not require the roadmap to parse or the
-guide/templates to resolve. Likewise, prompt-only inspection does not load
-the saved PR checkpoint or execution journals. All categories share lazy
-local inputs where appropriate; there is no recursive state inventory in
-the default overview.
+guide/templates to resolve. When no current explicit guide is selected,
+prompt inspection can read the bounded local checkpoint to verify the
+previous guide selection. The line `Authoring guide selection: verified saved explicit guide`
+identifies a reused file. Prompt inspection never reads execution journals.
+The default overview skips recursive state inventory.
 
 FIXTURE-02's private lifecycle journal under `fixtures/` is implemented but
 not yet included in `grind explain`, and there is no public fixture CLI

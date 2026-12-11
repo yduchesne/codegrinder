@@ -1036,6 +1036,30 @@ guide during a saved workflow requires explicit reconciliation.
 `grind explain -c prompts -d` shows the lookup mode, ordered selected paths, effective
 guide path and digest without creating that file or changing state.
 
+### Reusing a guide on restart
+
+An existing workflow still requires the exact original guide contents.
+When you omit both `--guide` and `[plan.guide].path`, Codegrinder first
+checks automatic discovery. If that guide matches the saved SHA-256, it
+uses it. If discovery finds no guide or finds different valid contents,
+Codegrinder can reuse a single previously explicit guide. It checks the
+original absolute path without following symlinks and verifies both the
+recorded size and SHA-256 against the saved source and effective guide.
+It never accepts a new guide just because the old one is unavailable.
+
+For example, if you started with `grind run --guide ~/original-guide.md`,
+leave that file in place. On restart, `grind explain -c prompts -d` shows
+which guide was selected. You can then use `grind run` without the flag.
+An explicit CLI or TOML choice still takes precedence and must match the
+saved guide. An invalid automatic candidate still stops resolution.
+
+Older checkpoints lack the explicit-selection flag. Codegrinder can
+recognize a single pinned source from exclusive lookup when its filename
+differs from `pr_planning_authoring_guide.md`. If an older explicit guide
+has that standard name and discovery cannot match it, provide its path
+once with the updated CLI. Subsequent invocations can verify the saved
+selection. Keep the original bytes available throughout the workflow.
+
 ## Supplemental prompt templates
 
 Codegrinder constructs the authoritative prompt for each agent stage and appends supplemental instructions from external or packaged templates. Configure the optional `[prompts]` table in `grind.toml`:

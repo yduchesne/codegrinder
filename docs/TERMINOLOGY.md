@@ -196,7 +196,9 @@ revision or PR cycle.
 execution evidence with process identity, worktree content, and where
 needed GitHub state. `grind run` invokes it automatically for normal
 workflow execution. It can safely resume, retry, replan, or stop for
-manual intervention; it must not invent a successful outcome.
+manual intervention. A recognized failed coding attempt stays failed in
+its journal. A retry uses another Step Attempt. Preserved partial changes
+require a Correction Cycle before coding can continue.
 
 **Supersession**: an explicit, auditable operator decision to abandon
 eligible unfinished execution state in favor of a new, isolated

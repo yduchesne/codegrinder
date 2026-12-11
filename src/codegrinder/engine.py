@@ -379,11 +379,20 @@ class DefaultOrchestrator:
             raise StopWorkflow("REPO_INVALID: path is not a Git checkout")
         if self.repo == self.state_dir or self.repo in self.state_dir.parents:
             raise StopWorkflow("STATE_DIR_INSIDE_REPO: use a separate sibling directory")
+        self.state_file = self.state_dir / "state.json"
+        checkpoint = None
+        if self.state_file.is_symlink():
+            raise StopWorkflow("WORKFLOW_STATE_INVALID: state file is a symlink")
+        if self.state_file.exists():
+            checkpoint = load_json(self.state_file)
+            if (not isinstance(checkpoint, dict) or not isinstance(checkpoint.get("prs"), dict)
+                    or any(not isinstance(entry, dict) for entry in checkpoint["prs"].values())):
+                raise StopWorkflow("WORKFLOW_STATE_INVALID")
         from .authoring_guides import AuthoringGuideError
         try:
             guide_selection = resolve_authoring_guide(
                 guide, roots=prompt_search_roots(self.prompt_directory, self.state_dir),
-                lookup=context.prompt_lookup,
+                lookup=context.prompt_lookup, checkpoint=checkpoint,
             )
         except AuthoringGuideError as exc:
             raise StopWorkflow(str(exc)) from exc
@@ -407,14 +416,10 @@ class DefaultOrchestrator:
             source_entry("roadmap", self.roadmap, roadmap_bytes),
             *guide_selection.manifest(),
         ]
-        self.state_file = self.state_dir / "state.json"
         self.pending_roadmap_amendment: roadmap_amendment.Amendment | None = None
         previous_configuration = None
-        if self.state_file.exists():
-            self.state = load_json(self.state_file)
-            if (not isinstance(self.state, dict) or not isinstance(self.state.get("prs"), dict)
-                    or any(not isinstance(entry, dict) for entry in self.state["prs"].values())):
-                raise StopWorkflow("WORKFLOW_STATE_INVALID")
+        if checkpoint is not None:
+            self.state = checkpoint
             input_status = roadmap_input_status(self.state, self.hash, self.definition_hash,
                                                 legacy_roadmap_definitions(self.config))
             if input_status in {"DEFINITION_CHANGED", "LEGACY_CHANGED"} and context.roadmap_resume_pr is not None:
@@ -522,6 +527,7 @@ class DefaultOrchestrator:
             self.workflow_sources.append(source_entry("effective_authoring_guide", self.guide, guide_selection.data))
         self.state["guide_sources"] = guide_selection.manifest()
         self.state["guide_lookup"] = guide_selection.mode
+        self.state["guide_explicit"] = guide_selection.explicit
         self.state_dir.mkdir(parents=True, exist_ok=True)
         if self.pending_roadmap_amendment is None:
             roadmap_amendment.preserve_snapshot(self.state_dir, roadmap_bytes)
@@ -919,7 +925,10 @@ class DefaultOrchestrator:
         if isinstance(old, dict):
             if old.get("status") == "RUNNING":
                 raise StopWorkflow(f"UNRECONCILED_ATTEMPT: {pid}")
-            if old.get("status") == "FAILED" and ent.get("stage") == old.get("stage"):
+            if old.get("status") == "FAILED" and (
+                ent.get("stage") == old.get("stage") or "pending_coding_recovery" in ent
+                or (old.get("stage") in ("CODE", "CODE_FIXUP") and stage == "REPLAN")
+            ):
                 # Only a fresh locked reconciliation can authorize replacing
                 # this pointer. The failed attempt's audit file is retained.
                 if self._failed_attempt_retries.pop(pid, None) != old.get("id"):
@@ -940,6 +949,8 @@ class DefaultOrchestrator:
                 record["protocol_retry_from"] = old["id"]
             elif old.get("status") == "INTERRUPTED" and old.get("protocol_retry_from") is not None:
                 record["protocol_retry_from"] = old["protocol_retry_from"]
+        if "pending_coding_recovery" in ent:
+            record["coding_recovery_from"] = ent.pop("pending_coding_recovery")
         if refresh is not None:
             record["decomposition_refresh"] = refresh
             ent.pop("decomposition_refresh")
@@ -1504,7 +1515,8 @@ Only an evidenced genuine blocker outside the authorized design/paths, an
 unavailable indispensable prerequisite after authorized remediation, or an actual
 external interruption permits an incomplete handoff. Record the exact blocker,
 observations, attempted remedies and remaining checks; do not claim success.
-Leave changed files in this worktree. Report exact commands and results
+Leave changed files in this worktree. End with a nonempty final text report,
+even when no additional edits were needed. Report exact commands and results
 (including achieved coverage where applicable). Codegrinder independently
 executes VERIFY, then owns commits, pushes, review coordination and merge."""
         if fixup:

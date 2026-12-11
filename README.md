@@ -662,6 +662,19 @@ budget; its per-PR counter is independent of planning and review.
 See [automatic blocker handling](docs/CONFIGURATION.md#automatic-blocker-handling)
 and [the workarounds guide](docs/TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker).
 
+### Continue after a coding failure
+
+When `grind explain` shows `CODING_RECOVERY_PENDING`, keep the worktree
+and run `grind run` from the same checkout once the coding service is
+available. Codegrinder checks the saved attempt and existing PR, then
+retries coding against the approved plan if the worktree is unchanged.
+It preserves partial edits and sends them through corrective planning.
+The new coding attempt must produce its own report and pass verification.
+
+You can omit a previous `--guide` when Codegrinder can verify the original
+guide. Keep that file in place. See [coding recovery](docs/TROUBLESHOOTING.md#recover-a-failed-coding-attempt)
+and [guide selection on restart](docs/CONFIGURATION.md#reusing-a-guide-on-restart).
+
 ### Continue after a planning blocker
 
 When a completed planner asks for a missing design decision, use

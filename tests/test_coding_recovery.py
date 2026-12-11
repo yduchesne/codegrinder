@@ -1,0 +1,341 @@
+"""Recover an admitted coding failure with a real Git worktree and child process."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pytest
+
+from codegrinder import cli, engine, publication, recovery_guidance
+from codegrinder.adapters.codex_coding import CodexCodingAdapter
+from codegrinder.adapters.pi import PiAdapter, PiCompletion, PiCompletionError
+from codegrinder.config import GrindConfig
+from codegrinder.interfaces import PreflightResult, WorkflowContext
+from codegrinder.recovery import process_identity, process_status
+from test_codex_coding import successful_stream
+from test_coding_stream import failed_retry_events, good_events, line
+from test_workflow_simulated import SAMPLE, FakePlanner, FakeReviewer, completed
+
+PID = "PR-001"
+REPOSITORY = "example.invalid/owner/project"
+URL = f"https://{REPOSITORY}/pull/173"
+LEGACY = "PiCompletionError: PI_INCOMPLETE: RETRY_OR_RUN_PENDING"
+FAILED = "PiCompletionError: PI_INCOMPLETE: RETRY_FAILED"
+EMPTY = "PiAdapterError: CODING_REPORT_EMPTY"
+CODEX_EMPTY = "CodexCodingError: CODEX_CODING_REPORT_MISSING"
+ABORTED = "PiCompletionError: PI_INCOMPLETE: ABORTED"
+
+
+class Scenario:
+    """Use an isolated bare origin and the Pi adapter against a scripted executable."""
+
+    def __init__(self, root, monkeypatch):
+        repo, remote = root / "repo", root / "origin.git"
+        repo.mkdir()
+        engine.git(root, "init", "--bare", str(remote))
+        engine.git(repo, "init", "-b", "main")
+        engine.git(repo, "config", "user.email", "test@example.invalid")
+        engine.git(repo, "config", "user.name", "Test")
+        engine.git(repo, "remote", "add", "origin", str(remote))
+        roadmap = repo / "roadmap.md"
+        roadmap.write_text(SAMPLE.read_text().split("## PR-002:")[0].replace(
+            "REPLACE_WITH_REAL_TEST_COMMAND", "test -s src/file.py"))
+        engine.git(repo, "add", "roadmap.md")
+        engine.git(repo, "commit", "-m", "Test roadmap")
+        engine.git(repo, "push", "-u", "origin", "main")
+        guide = root / "original-guide.md"
+        guide.write_text("Original planning guide")
+        self.context = WorkflowContext(repo, roadmap, root / "state", guide, recovery_cli_options=("--guide", str(guide)))
+        self.planner, self.reviewer = FakePlanner(), FakeReviewer()
+        self.script = root / "pi"
+        self.coder = PiAdapter(executable=str(self.script))
+        self.planner.preflight = self.reviewer.preflight = Mock(return_value=PreflightResult.passed())
+        monkeypatch.setattr(PiAdapter, "preflight", lambda *_: PreflightResult.passed())
+        monkeypatch.setattr(CodexCodingAdapter, "preflight", lambda *_: PreflightResult.passed())
+        self.created = False
+        self.pr_state = "OPEN"
+        self.local_run = engine.run
+        monkeypatch.setattr(engine, "run", self.command)
+        monkeypatch.setattr(publication, "origin_repository", lambda *_: REPOSITORY)
+        self.workers = []
+
+    def command(self, cmd, cwd, **kwargs):
+        if cmd[0] != "gh":
+            return self.local_run(cmd, cwd, **kwargs)
+        if cmd[:3] == ["gh", "pr", "create"]:
+            assert not self.created, "Never recreate the published PR"
+            self.created = True
+            return completed(cmd)
+        if cmd[:2] == ["gh", "api"] and "/actions/runs?" in cmd[-1]:
+            return completed(cmd, '{"workflow_runs": [], "total_count": 0}')
+        if cmd[:3] == ["gh", "pr", "checks"]:
+            return completed(cmd, '[{"name":"REPLACE_WITH_REAL_GITHUB_CHECK_NAME","bucket":"pass"}]')
+        branch = f"prflow/{PID}"
+        info = {"headRefOid": publication.remote_head(cwd, branch, engine.git), "headRefName": branch,
+                "number": 173, "url": URL, "state": self.pr_state, "baseRefName": "main", "isCrossRepository": False}
+        if cmd[:3] == ["gh", "pr", "list"]:
+            return completed(cmd, json.dumps([info] if self.created else []))
+        assert cmd[:4] == ["gh", "pr", "view", "173"]
+        return completed(cmd, json.dumps({**info, "state": "MERGED", "mergedAt": "then",
+                                         "mergeCommit": {"oid": "f" * 40}}))
+
+    def worker(self):
+        worker = engine.DefaultOrchestrator(self.context, planner=self.planner, coder=self.coder, reviewer=self.reviewer)
+        self.workers.append(worker)
+        return worker
+
+    def script_agent(self, events, edit=""):
+        self.script.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\nfrom pathlib import Path\nsys.stdin.read()\n"
+            "Path('src').mkdir(exist_ok=True)\n"
+            f"edit = {edit!r}\nif edit:\n    with Path('src/file.py').open('a') as f:\n        f.write(edit)\n"
+            f"sys.stdout.buffer.write({events!r})\n"
+        )
+        self.script.chmod(0o700)
+
+    def stop(self, reason=FAILED, *, published=False, partial=False):
+        if reason == CODEX_EMPTY:
+            self.coder = CodexCodingAdapter(executable=str(self.script))
+            success = successful_stream()
+        else:
+            success = good_events(self.coder.model, self.coder.provider)
+        worker = self.worker()
+        self.reviewer.first_review_requires_changes = published
+        if published:
+            self.script_agent(success, "published\n")
+            for stage in ("PLAN", "CODE", "VERIFY", "PUBLISH", "REVIEW", "WAIT_CI", "REPLAN"):
+                assert worker.entry(PID)["stage"] == stage
+                assert worker.advance(worker.config["prs"][0])
+        if reason == EMPTY:
+            events = (line({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": []}})
+                      + line({"type": "agent_settled", "aborted": False}))
+        elif reason == CODEX_EMPTY:
+            events = successful_stream("")
+        elif reason == ABORTED:
+            events = line({"type": "agent_settled", "aborted": True})
+        else:
+            events = failed_retry_events()
+        self.script_agent(events, "partial\n" if partial else "")
+        if reason == LEGACY:
+            # Reproduce the old adapter's exception without editing any checkpoint.
+            with patch.object(PiCompletion, "finish", side_effect=PiCompletionError("RETRY_OR_RUN_PENDING")):
+                assert worker.run() == 2
+        else:
+            assert worker.run() == 2
+        entry = worker.entry(PID)
+        assert entry["stage"] == "STOPPED"
+        assert entry["stopped_reason"] == reason
+        record = entry["execution"]
+        assert record["launch_state"] == "LAUNCHED" and process_status(record["process"]) == "EXITED"
+        self.audit = worker._attempt_path(PID, record["id"])
+        self.wt = worker.wt(PID)
+        self.script_agent(success, "finished\n")
+        return entry
+
+
+@pytest.fixture
+def scenario(tmp_path, monkeypatch):
+    case = Scenario(tmp_path, monkeypatch)
+    yield case
+    for worker in case.workers:
+        worker.logs.close()
+
+
+@pytest.mark.parametrize("reason,published,partial", [
+    (LEGACY, True, False), (LEGACY, True, True), (FAILED, False, False),
+    (EMPTY, True, True), (EMPTY, False, True), (CODEX_EMPTY, False, False),
+])
+def test_run_continues_same_pr(scenario, reason, published, partial):
+    before = scenario.stop(reason, published=published, partial=partial)
+    old_audit = scenario.audit.read_bytes()
+    old_plan = before["active_plan"]
+    hint = recovery_guidance.entry_hint(PID, before)
+    assert hint.code == "CODING_RECOVERY_PENDING"
+    assert hint.command(scenario.context.recovery_cli_options) == f"grind run --guide {scenario.context.guide}"
+    if reason == EMPTY:
+        scenario.context = replace(scenario.context, guide=None, recovery_cli_options=())
+    again = scenario.worker()
+    assert again.guide_text == "Original planning guide"
+    assert again.run() == 0
+    entry = again.entry(PID)
+    assert (entry["stage"], entry["pr_number"], entry["pr_url"]) == ("DONE", 173, URL)
+    assert scenario.audit.read_bytes() == old_audit
+    assert entry["step_attempt_counts"]["code"] == before["step_attempt_counts"]["code"] + 1
+    assert entry["step_attempt_counts"]["plan"] == before["step_attempt_counts"]["plan"] + int(partial)
+    assert entry["fixups"] == before["fixups"] + int(partial)
+    if partial:
+        assert old_plan in scenario.planner.calls[-1].prompt
+        feedback = json.loads((again.artifact(PID) / entry["active_feedback"]).read_text())
+        assert feedback["previous_plan"] == old_plan
+    else:
+        assert entry["active_plan"] == old_plan
+    results = entry["step_results"][len(before["step_results"]):]
+    assert [r["stage"] for r in results] == (["REPLAN"] if partial else []) + [
+        "CODE_FIXUP" if published or partial else "CODE", "VERIFY", "PUBLISH", "REVIEW", "WAIT_CI", "WAIT_MERGE"]
+    expected = (["published"] if published else []) + (["partial"] if partial else []) + ["finished"]
+    assert (scenario.wt / "src/file.py").read_text().splitlines() == expected
+    if published:
+        assert engine.git(scenario.wt, "rev-parse", "HEAD^") == before["published_head"]
+
+
+@pytest.mark.parametrize("problem", [
+    "audit", "active", "plan", "prompt", "scope", "branch", "closed", "head", "feedback",
+    "result.json", "report.md", "rename",
+])
+def test_refuse_unsafe_recovery_without_consuming_another_attempt(scenario, problem, capsys):
+    before = scenario.stop(published=problem in ("closed", "feedback"))
+    record = before["execution"]
+    if problem == "audit":
+        scenario.audit.write_text("{}")
+    elif problem == "active":
+        record["process"] = process_identity(os.getpid())
+        scenario.workers[-1]._save_attempt(PID)
+    elif problem == "plan":
+        (scenario.workers[-1].artifact(PID) / before["active_plan"]).write_text("tampered")
+    elif problem == "prompt":
+        Path(record["prompt_input"]["path"]).write_text("tampered")
+    elif problem == "scope":
+        (scenario.wt / "unauthorized").write_text("preserve")
+    elif problem == "rename":
+        engine.git(scenario.wt, "mv", "roadmap.md", "src/moved.md")
+    elif problem == "feedback":
+        (scenario.workers[-1].artifact(PID) / before["active_feedback"]).write_text("{}")
+    elif problem in ("result.json", "report.md"):
+        (scenario.workers[-1].artifact(PID) / f"code-0-{record['id']}.{problem}").write_text("conflict")
+    elif problem == "branch":
+        engine.git(scenario.wt, "switch", "-c", "unexpected")
+    elif problem == "closed":
+        scenario.pr_state = "CLOSED"
+    elif problem == "head":
+        engine.git(scenario.wt, "commit", "--allow-empty", "-m", "unexpected")
+    again = scenario.worker()
+    assert again.run() == 2
+    assert "RECOVERY_CODING_RETRY_REFUSED" in capsys.readouterr().err
+    assert again.entry(PID)["stage"] == "STOPPED"
+    assert again.entry(PID)["step_attempt_admissions"] == before["step_attempt_admissions"]
+    assert again.entry(PID)["execution"] == record
+
+
+def test_budget_exhaustion_keeps_failed_attempt_available_for_limit_increase(scenario):
+    scenario.context = replace(scenario.context, attempt_limits={"code": 1, "plan": 3, "review": 3})
+    before = scenario.stop()
+    again = scenario.worker()
+    assert again.run() == 2
+    assert again.entry(PID)["step_attempt_counts"] == before["step_attempt_counts"]
+    scenario.context = replace(scenario.context, attempt_limits={"code": 2, "plan": 3, "review": 3})
+    assert scenario.worker().run() == 0
+
+
+def test_new_invocation_obeys_attempt_route_and_preserves_old_identity(scenario):
+    codex = CodexCodingAdapter(executable=str(scenario.script))
+    scenario.planner.identity = scenario.reviewer.identity = codex.identity
+    scenario.context = replace(scenario.context, attempt_routes={
+        "plan": {"default": codex.identity(), "overrides": []},
+        "review": {"default": codex.identity(), "overrides": []},
+        "code": {"default": scenario.coder.identity(), "overrides": [{"from_attempt": 2, "identity": codex.identity()}]},
+    })
+    scenario.stop()
+    scenario.script_agent(successful_stream(), "finished\n")
+    again = scenario.worker()
+    with patch.object(engine, "make_adapter", return_value=codex):
+        assert again.run() == 0
+    attempts = [a for a in again.entry(PID)["step_attempt_admissions"] if a["step"] == "code"]
+    assert [(a["number"], a["selected_adapter"]["adapter"], a["from_attempt"]) for a in attempts] == [
+        (1, "pi", None), (2, "codex", 2)]
+    assert json.loads(scenario.audit.read_text())["agent_identity"] == scenario.coder.identity()
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("modify", [False, True])
+def test_interruption_after_admission_rechecks_snapshot_without_repeating_transition(scenario, partial, modify):
+    before = scenario.stop(LEGACY, published=True, partial=partial)
+    admitted = scenario.worker()
+    admitted.recover_interrupted()
+    target = "REPLAN" if partial else "CODE_FIXUP"
+    assert admitted.entry(PID)["stage"] == target
+    assert admitted.entry(PID)["step_attempt_counts"] == before["step_attempt_counts"]
+    revision = before["fixups"] + int(partial)
+    assert admitted.entry(PID)["fixups"] == revision
+    admitted.logs.close()
+    if modify:
+        (scenario.wt / "src/file.py").write_text("changed after admission\n")
+    again = scenario.worker()
+    assert again.run() == (2 if modify else 0)
+    final = again.entry(PID)
+    assert final["fixups"] == revision
+    assert final["step_attempt_counts"]["code"] == before["step_attempt_counts"]["code"] + int(not modify)
+    assert len([e for e in final["history"] if e["from"] == "STOPPED" and e["to"] == target]) == 1
+    if modify:
+        assert final["step_attempt_admissions"] == before["step_attempt_admissions"]
+        assert (scenario.wt / "src/file.py").read_text() == "changed after admission\n"
+    else:
+        assert "pending_coding_recovery" not in final
+
+
+@pytest.mark.parametrize("hold", [False, True])
+def test_unrelated_abort_or_held_roadmap_cannot_trigger_recovery(scenario, hold):
+    before = scenario.stop(FAILED if hold else ABORTED)
+    if hold:
+        roadmap = scenario.context.roadmap
+        roadmap.write_text(roadmap.read_text().replace("pending", "blocked"))
+    else:
+        assert recovery_guidance.entry_hint(PID, before).action == "manual"
+    again = scenario.worker()
+    assert again.run() == 2
+    assert again.entry(PID) == before
+
+
+def test_existing_unpublished_verification_edits_are_part_of_the_fixup_baseline(scenario):
+    roadmap = scenario.context.roadmap
+    roadmap.write_text(roadmap.read_text().replace(
+        "test -s src/file.py", 'grep -q finished src/file.py || { echo "test failed"; exit 1; }'))
+    scenario.reviewer.first_review_requires_changes = False
+    scenario.script_agent(good_events(scenario.coder.model, scenario.coder.provider), "incomplete\n")
+    worker = scenario.worker()
+    for stage in ("PLAN", "CODE", "VERIFY", "REPLAN"):
+        assert worker.entry(PID)["stage"] == stage
+        assert worker.advance(worker.config["prs"][0])
+    scenario.script_agent(failed_retry_events())
+    assert worker.run() == 2
+    record = worker.entry(PID)["execution"]
+    assert record["stage"] == "CODE_FIXUP" and record["baseline"]["dirty"]
+    scenario.script_agent(good_events(scenario.coder.model, scenario.coder.provider), "finished\n")
+    again = scenario.worker()
+    assert again.run() == 0
+    assert again.entry(PID)["fixups"] == 1
+    assert (again.wt(PID) / "src/file.py").read_text() == "incomplete\nfinished\n"
+
+
+def test_plain_run_reopens_legacy_explicit_guide_under_the_runner_lock(scenario, monkeypatch):
+    context = scenario.context
+    monkeypatch.chdir(context.repo)
+    monkeypatch.setenv("XDG_STATE_HOME", str(context.state_dir))
+    monkeypatch.setattr(cli, "AuthenticationMonitor", lambda *_: None)
+    monkeypatch.setattr(GrindConfig, "adapters", lambda _: (scenario.planner, scenario.coder, scenario.reviewer))
+    (context.repo / "grind.toml").write_text('[plan.roadmap]\npath = "roadmap.md"\n')
+    scenario.reviewer.first_review_requires_changes = False
+    scenario.script_agent(failed_retry_events(), "partial\n")
+    mask = os.umask(0o077)
+    try:
+        with patch.object(PiCompletion, "finish", side_effect=PiCompletionError("RETRY_OR_RUN_PENDING")):
+            assert cli.main(["run", "--guide", str(context.guide)]) == 2
+        state = cli.state_directory(context.repo, context.roadmap) / "state.json"
+        checkpoint = json.loads(state.read_text())
+        assert checkpoint["prs"][PID]["stopped_reason"] == LEGACY
+        # Pre-upgrade checkpoints retained the source and digest only.
+        checkpoint.pop("guide_explicit", None)
+        state.write_text(json.dumps(checkpoint))
+        scenario.script_agent(good_events(scenario.coder.model, scenario.coder.provider), "finished\n")
+        assert cli.main(["run"]) == 0
+        saved = json.loads(state.read_text())
+        assert saved["prs"][PID]["stage"] == "DONE"
+        assert saved["guide_sha256"] == checkpoint["guide_sha256"]
+        assert "Original planning guide" in scenario.planner.calls[-1].prompt
+    finally:
+        os.umask(mask)
