@@ -151,6 +151,44 @@ grind run --roadmap docs/ROADMAP.v2.md
 
 The file names above are examples: **they must actually exist in the target checkout** and the roadmap must match the [roadmap authoring convention](ROADMAP.md). Execution also requires configured, authenticated Codex, Pi, and `gh`. Start with `grind explain` to inspect the resolved configuration and state path without contacting GitHub or invoking agents. See [Diagnostics](DIAGNOSTICS.md), [Configuration](CONFIGURATION.md) and [Architecture](ARCHITECTURE.md) for details.
 
+## Fixture runtime qualification
+
+The real fixture gate is required for changes to the owned fixture provider and
+runs locally and in hosted quality:
+
+```bash
+bash scripts/test-fixtures.sh
+```
+
+Prerequisites are deliberately narrow and fail closed:
+
+- native Linux, a non-root user and Python 3.14 through the locked `uv`
+  environment;
+- Podman `4.9.3` (`4.9.3+ds1-1ubuntu0.2` on Ubuntu 24.04) with `crun`,
+  `uidmap`, `slirp4netns` and `fuse-overlayfs`;
+- subordinate UID/GID mappings for the runner user, a working rootless network
+  backend and `podman info` reporting `Host.Security.Rootless = true`;
+- the exact local image
+  `docker.io/rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`.
+
+The script never pulls a mutable tag, never runs privileged containers and
+never uses a remote Podman socket. If the pinned image is absent, acquire only
+that digest:
+
+```bash
+podman pull docker.io/rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+```
+
+Real tests create disposable `cg-<instance>` containers, bridge networks,
+volumes and bucket namespaces. They use only loopback endpoints and generated
+test credentials; no production endpoint, real model credential or shared
+service is involved. A failed safety case retains its exact owned resources for
+inspection rather than running a broad cleanup. The current D increment covers
+normal provisioning, readiness, collision, cleanup and injected-failure
+safety; exhaustive crash-window and foreign-owner qualification remains
+FIXTURE-03-E. The gate is not a performance benchmark, and successful
+container health alone is never S3 admission evidence.
+
 ## Upgrade, switch revisions, and uninstall
 
 To refresh an installation that follows the moving `main` branch:
