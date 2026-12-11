@@ -333,6 +333,7 @@ class RecoveryCoordinator:
                 result = self.completed_coding(pid, record)
                 if result is None:
                     self.block(pid, "RECOVERY_CODING_EVIDENCE_MISSING")
+                ent.pop("provider_backoff", None)
                 ent["latest_coding_attempt"] = record["id"]
                 if not any(
                     item.get("attempt_id") == record["id"]
@@ -402,6 +403,7 @@ class RecoveryCoordinator:
                 except StopWorkflow:
                     self.block(pid, "RECOVERY_SCOPE_VIOLATION")
                 ent = self.c.entry(pid)
+                ent.pop("provider_backoff", None)
                 ent["latest_coding_attempt"] = record["id"]
                 if not any(item.get("attempt_id") == record["id"]
                            for item in ent.get("coding_results", [])):
