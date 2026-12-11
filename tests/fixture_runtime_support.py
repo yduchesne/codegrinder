@@ -6,6 +6,7 @@ are verified independently.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import http.client
@@ -900,6 +901,185 @@ class TamperRunner:
         result = self._runner.run(command, deadline=deadline)
         replacement = self._tamper(command, result)
         return result if replacement is None else replacement
+
+
+INSPECT_FIELD_MISSING = object()
+
+
+@dataclass(frozen=True)
+class InspectTamperHit:
+    """Safe projections of one exact targeted container-inspection mutation."""
+
+    command: tuple[str, ...]
+    original_count: int
+    altered_count: int
+    original_id: str | None
+    altered_id: str | None
+    original_value: object
+    altered_value: object
+    original_digest: str
+    altered_digest: str
+
+
+def _inspect_field(entry: object, field: tuple[object, ...] | None) -> object:
+    if field is None:
+        return None
+    value = entry
+    for part in field:
+        try:
+            value = value[part]  # type: ignore[index]
+        except (IndexError, KeyError, TypeError):
+            return INSPECT_FIELD_MISSING
+    return value
+
+
+def make_inspect_tamper(
+    *,
+    kind: str,
+    expected_name: str,
+    expected_id: str,
+    mutate,
+    field: tuple[object, ...] | None = None,
+    expected_original: object = None,
+    expected_altered: object = None,
+    altered_count: int = 1,
+):
+    """Build an exact, observable inspection mutation and its safe hit log.
+
+    Only the allocated resource's successful one-object inspection is
+    intercepted. Original evidence is decoded and validated before the
+    separate altered document is produced, so a no-op or wrong-target
+    mutation fails the test instead of manufacturing an UNCERTAIN outcome.
+    """
+    command = (kind, "inspect", "--format", "json", expected_name)
+    hits: list[InspectTamperHit] = []
+
+    def tamper(candidate, result):
+        if candidate != command:
+            return None
+        if result.returncode != 0:
+            raise AssertionError(
+                f"targeted {command!r} failed with {result.returncode}"
+            )
+        try:
+            original = json.loads(result.stdout)
+        except (TypeError, ValueError) as exc:
+            raise AssertionError(
+                f"targeted {command!r} was not valid JSON: {exc}"
+            ) from None
+        if not isinstance(original, list) or len(original) != 1:
+            raise AssertionError(
+                f"targeted {command!r} did not return exactly one object"
+            )
+        entry = original[0]
+        if not isinstance(entry, dict):
+            raise AssertionError(f"targeted {command!r} object is malformed")
+        if entry.get("Id") != expected_id:
+            raise AssertionError(
+                f"targeted {command!r} identity does not match the saved resource"
+            )
+        observed_name = entry.get("Name")
+        if (
+            not isinstance(observed_name, str)
+            or observed_name.lstrip("/") != expected_name
+        ):
+            raise AssertionError(
+                f"targeted {command!r} name does not match the allocation"
+            )
+        original_value = _inspect_field(entry, field)
+        if field is not None and original_value != expected_original:
+            raise AssertionError(
+                f"targeted {command!r} original field does not match"
+            )
+        altered = copy.deepcopy(original)
+        mutate(altered)
+        if not isinstance(altered, list) or len(altered) != altered_count:
+            raise AssertionError(
+                f"targeted {command!r} altered object count is unexpected"
+            )
+        altered_entry = altered[0] if altered else None
+        altered_id = (
+            altered_entry.get("Id")
+            if isinstance(altered_entry, dict)
+            else None
+        )
+        altered_value = _inspect_field(altered_entry, field)
+        if field is not None and altered_value != expected_altered:
+            raise AssertionError(
+                f"targeted {command!r} altered field does not match"
+            )
+        original_payload = json.dumps(
+            original, sort_keys=True, separators=(",", ":")
+        ).encode()
+        altered_payload = json.dumps(
+            altered, sort_keys=True, separators=(",", ":")
+        ).encode()
+        if original_payload == altered_payload:
+            raise AssertionError(
+                f"targeted {command!r} mutation did not change the response"
+            )
+        hits.append(InspectTamperHit(
+            command=command,
+            original_count=len(original),
+            altered_count=len(altered),
+            original_id=entry.get("Id"),
+            altered_id=altered_id,
+            original_value=original_value,
+            altered_value=altered_value,
+            original_digest=hashlib.sha256(original_payload).hexdigest(),
+            altered_digest=hashlib.sha256(altered_payload).hexdigest(),
+        ))
+        return PodmanResult(0, json.dumps(altered).encode())
+
+    return tamper, hits
+
+
+def assert_exact_inspect_tamper(
+    hits,
+    commands,
+    *,
+    command: tuple[str, ...],
+    original_id: str,
+    field: tuple[object, ...] | None = None,
+    expected_original: object = None,
+    expected_altered: object = None,
+    original_count: int = 1,
+    altered_count: int = 1,
+) -> None:
+    """Require one targeted inspection and its specified altered response."""
+    observed = [entry for entry in commands if entry == command]
+    if len(observed) != 1:
+        raise AssertionError(
+            "exact target inspect command trace requires exactly one "
+            f"{command!r}; observed {len(observed)}"
+        )
+    if len(hits) != 1:
+        raise AssertionError(
+            f"exact target inspect hits require exactly one {command!r}; "
+            f"observed {len(hits)}"
+        )
+    hit = hits[0]
+    if hit.command != command:
+        raise AssertionError("targeted inspect hit command does not match")
+    if hit.original_count != original_count:
+        raise AssertionError(
+            f"original inspect object count was {hit.original_count}, "
+            f"expected {original_count}"
+        )
+    if hit.altered_count != altered_count:
+        raise AssertionError(
+            f"altered inspect object count was {hit.altered_count}, "
+            f"expected {altered_count}"
+        )
+    if hit.original_id != original_id:
+        raise AssertionError("original inspect identity does not match the saved ID")
+    if field is not None:
+        if hit.original_value != expected_original:
+            raise AssertionError("original selected field does not match")
+        if hit.altered_value != expected_altered:
+            raise AssertionError("altered selected field does not match")
+    if hit.original_digest == hit.altered_digest:
+        raise AssertionError("original and altered inspect responses are identical")
 
 
 def run_crash_child(

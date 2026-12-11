@@ -49,6 +49,14 @@ from fixture_podman_support import (
     registry,
     spec_for,
 )
+from fixture_runtime_support import (
+    FaultRunner,
+    LoggingRunner,
+    TamperRunner,
+    assert_exact_inspect_tamper,
+    assert_no_provider_destructive,
+    make_inspect_tamper,
+)
 
 SCRIPTS = ROOT / "scripts"
 
@@ -2004,6 +2012,73 @@ def test_inspect_returns_unknown_for_malformed_or_foreign_evidence(tmp_path):
             fake.containers.clear()
             fake.networks.clear()
             fake.volumes.clear()
+
+
+def test_inspect_tamper_assertion_rejects_early_refusal_and_accepts_target(
+    tmp_path,
+):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    altered_digest = "sha256:" + "0" * 64
+    with engine.single_runner(state):
+        prepared = prepare_one(
+            tmp_path, repo, fake, operation_id="OP-INSPECT-TAMPER",
+            state_dir=state,
+        )
+        context = prepared.manager._context(prepared.record, 60)
+        container, _network, _volume = _owned_names(prepared.record)
+        owned_id = fake.containers[container].record["Id"]
+        command = ("container", "inspect", "--format", "json", container)
+        tamper, hits = make_inspect_tamper(
+            kind="container",
+            expected_name=container,
+            expected_id=owned_id,
+            mutate=lambda entries: entries[0].__setitem__(
+                "ImageDigest", altered_digest
+            ),
+            field=("ImageDigest",),
+            expected_original=fake.digest,
+            expected_altered=altered_digest,
+        )
+
+        # An earlier runtime refusal must not qualify as the inspection oracle.
+        fault = FaultRunner(fake, ("--version",))
+        refused = LoggingRunner(fault)
+        provider = PodmanComposeFixtureProvider(runner=refused)
+        assert provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        assert fault.failures == 1
+        assert hits == []
+        assert not any(entry == command for entry in refused.commands)
+        assert_no_provider_destructive(refused)
+        with pytest.raises(AssertionError, match="exact target inspect command"):
+            assert_exact_inspect_tamper(
+                hits,
+                refused.commands,
+                command=command,
+                original_id=owned_id,
+                field=("ImageDigest",),
+                expected_original=fake.digest,
+                expected_altered=altered_digest,
+            )
+
+        # The same assertion accepts one exact successful targeted mutation.
+        accepted = LoggingRunner(TamperRunner(fake, tamper))
+        provider = PodmanComposeFixtureProvider(runner=accepted)
+        assert provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        assert len(hits) == 1
+        assert hits[0].original_id == owned_id
+        assert_exact_inspect_tamper(
+            hits,
+            accepted.commands,
+            command=command,
+            original_id=owned_id,
+            field=("ImageDigest",),
+            expected_original=fake.digest,
+            expected_altered=altered_digest,
+        )
+        assert_no_provider_destructive(accepted)
+        assert fake.containers[container].record["ImageDigest"] == fake.digest
 
 
 def _assert_no_destructive_effect(

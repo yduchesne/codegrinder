@@ -36,12 +36,14 @@ from fixture_podman_support import (
     spec_for,
 )
 from fixture_runtime_support import (
+    INSPECT_FIELD_MISSING,
     FaultRunner,
     HarnessRustFS,
     IndependentS3,
     LoggingRunner,
     RecordingRunner,
     TamperRunner,
+    assert_exact_inspect_tamper,
     assert_no_provider_destructive,
     assert_runtime,
     capture_provider_proofs,
@@ -57,6 +59,7 @@ from fixture_runtime_support import (
     image_identity,
     inspect_json,
     instance_id_for_operation,
+    make_inspect_tamper,
     owned_setup,
     pods_with_filter,
     podman,
@@ -1246,20 +1249,6 @@ def test_r9_handle_readiness_workload_and_partial_cleanup(tmp_path):
         _exact_cleanup(proofs)
 
 
-def _tamper_inspect(kind: str, mutate):
-    hits: list[tuple[str, ...]] = []
-
-    def tamper(command, result):
-        if command[:2] != (kind, "inspect") or result.returncode != 0:
-            return None
-        hits.append(command)
-        entries = json.loads(result.stdout)
-        mutate(entries)
-        return fixture_podman.PodmanResult(0, json.dumps(entries).encode())
-
-    return tamper, hits
-
-
 def _tamper_ps(targets, *, owned_container_id: str, injected_id: str, inject: str):
     exact = {
         ("ps", "-a", "--filter", f"{kind}={name}", "--format", "json"): kind
@@ -1310,20 +1299,77 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
         case = tmp_path / label
         _, state, store, _operation, record, proofs = _crash_owned(case, fault)
         names = _binding_names(record)
+        receipt_resources = _receipt_record(record)["resources"]
         receipt_ids = {
-            entry["kind"]: entry["id"] for entry in _receipt_record(record)["resources"]
+            entry["kind"]: entry["id"] for entry in receipt_resources
         }
+        receipt_token = next(
+            (
+                entry["token"] for entry in receipt_resources
+                if entry["kind"] == "container"
+            ),
+            None,
+        )
         owned_container_id = next(
             proof.identity for proof in proofs if proof.kind == "container"
         )
+        inspect_mutations = {
+            "inspect-labels": lambda entries: entries[0]["Config"]["Labels"].pop(
+                "codegrinder.fixture.token"
+            ),
+            "inspect-image": lambda entries: entries[0].__setitem__(
+                "ImageDigest", "sha256:" + "0" * 64
+            ),
+            "inspect-mount": lambda entries: entries[0]["Mounts"][0].__setitem__(
+                "Name", "foreign"
+            ),
+            "inspect-topology": lambda entries: entries[0]["Config"]["Labels"].__setitem__(
+                "codegrinder.fixture.topology", "0" * 64
+            ),
+            "zero-inspect": lambda entries: entries.clear(),
+            "multi-inspect": lambda entries: entries.append(entries[0]),
+        }
+        inspect_expectations = {
+            "inspect-labels": {
+                "field": ("Config", "Labels", "codegrinder.fixture.token"),
+                "expected_original": receipt_token,
+                "expected_altered": INSPECT_FIELD_MISSING,
+            },
+            "inspect-image": {
+                "field": ("ImageDigest",),
+                "expected_original": PINNED_DIGEST,
+                "expected_altered": "sha256:" + "0" * 64,
+            },
+            "inspect-mount": {
+                "field": ("Mounts", 0, "Name"),
+                "expected_original": names["volume"],
+                "expected_altered": "foreign",
+            },
+            "inspect-topology": {
+                "field": ("Config", "Labels", "codegrinder.fixture.topology"),
+                "expected_original": record["topology_digest"],
+                "expected_altered": "0" * 64,
+            },
+            "zero-inspect": {"altered_count": 0},
+            "multi-inspect": {"altered_count": 2},
+        }
         unrelated = f"cg-unrelated-{unique_suffix()}"
         unrelated_proof = create_test_resource("volume", unrelated)
         delegate = SubprocessPodmanRunner()
         tamper_hits: list[dict] = []
-        inspect_hits: list[tuple[str, ...]] = []
+        inspect_hits: list = []
         fault_runner = None
         try:
-            if mode == "receipt-token":
+            if mode in inspect_mutations:
+                tamper, inspect_hits = make_inspect_tamper(
+                    kind="container",
+                    expected_name=names["container"],
+                    expected_id=owned_container_id,
+                    mutate=inspect_mutations[mode],
+                    **inspect_expectations[mode],
+                )
+                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
+            elif mode == "receipt-token":
                 path = scratch_path(record) / "fixture-receipt.json"
                 value = json.loads(path.read_text())
                 value["resources"][-1]["token"] = "0" * 32
@@ -1335,48 +1381,6 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
                 value["resources"][-1]["id"] = "f" * 64
                 path.write_text(json.dumps(value))
                 os.chmod(path, 0o600)
-            elif mode == "inspect-labels":
-                tamper, inspect_hits = _tamper_inspect(
-                    "container",
-                    lambda entries: entries[0]["Config"]["Labels"].pop(
-                        "codegrinder.fixture.token"
-                    ),
-                )
-                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
-            elif mode == "inspect-image":
-                tamper, inspect_hits = _tamper_inspect(
-                    "container",
-                    lambda entries: entries[0].__setitem__(
-                        "ImageDigest", "sha256:" + "0" * 64
-                    ),
-                )
-                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
-            elif mode == "inspect-mount":
-                tamper, inspect_hits = _tamper_inspect(
-                    "container",
-                    lambda entries: entries[0]["Mounts"][0].__setitem__(
-                        "Name", "foreign"
-                    ),
-                )
-                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
-            elif mode == "inspect-topology":
-                tamper, inspect_hits = _tamper_inspect(
-                    "container",
-                    lambda entries: entries[0]["Config"]["Labels"].__setitem__(
-                        "codegrinder.fixture.topology", "0" * 64
-                    ),
-                )
-                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
-            elif mode == "zero-inspect":
-                tamper, inspect_hits = _tamper_inspect(
-                    "container", lambda entries: entries.clear()
-                )
-                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
-            elif mode == "multi-inspect":
-                tamper, inspect_hits = _tamper_inspect(
-                    "container", lambda entries: entries.append(entries[0])
-                )
-                delegate = TamperRunner(SubprocessPodmanRunner(), tamper)
             elif mode == "attachment":
                 tamper, tamper_hits = _tamper_ps(
                     [("network", names["network"])],
@@ -1419,8 +1423,17 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
                 assert results[0].code == "FIXTURE_CLEANUP_UNCERTAIN", (label, results[0])
                 assert_no_provider_destructive(runner)
                 assert store.read_operation("CRASH-OP")["phase"] == "UNCERTAIN", label
-                if inspect_hits:
-                    assert len(inspect_hits) == 1, (label, inspect_hits)
+                if mode in inspect_expectations:
+                    assert_exact_inspect_tamper(
+                        inspect_hits,
+                        runner.commands,
+                        command=(
+                            "container", "inspect", "--format", "json",
+                            names["container"],
+                        ),
+                        original_id=owned_container_id,
+                        **inspect_expectations[mode],
+                    )
                 if mode == "attachment":
                     assert [hit["filter"] for hit in tamper_hits] == ["network"]
                     assert tamper_hits[0]["original_ids"] == [owned_container_id]
