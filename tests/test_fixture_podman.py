@@ -49,6 +49,14 @@ from fixture_podman_support import (
     registry,
     spec_for,
 )
+from fixture_runtime_support import (
+    FaultRunner,
+    LoggingRunner,
+    TamperRunner,
+    assert_exact_inspect_tamper,
+    assert_no_provider_destructive,
+    make_inspect_tamper,
+)
 
 SCRIPTS = ROOT / "scripts"
 
@@ -763,23 +771,28 @@ def test_f1_create_ack_mismatch_stops_before_receipt_and_later_effects(
             case, repo, fake, state_dir=state, operation_id="OP-ACK-" + kind
         )
         assert error.code == "FIXTURE_PROVISION_FAILED"
-        receipt = json.loads(
-            (Path(record["context"]["private_directory"]) / "fixture-receipt.json").read_text()
-        )
-        assert [entry["kind"] for entry in receipt["resources"]] == resources
+        scratch = Path(record["context"]["private_directory"])
+        if scratch.exists():
+            receipt = json.loads((scratch / "fixture-receipt.json").read_text())
+            if receipt.get("version") == 2:
+                assert "pending" in receipt
+                assert [entry["kind"] for entry in receipt["resources"]] == resources
+            else:
+                assert [entry["kind"] for entry in receipt["resources"]] == resources
         if kind == "volume":
             assert fake.commands("network", "create") == []
         if kind in ("volume", "network"):
             assert fake.commands("create") == []
             assert fake.commands("start") == []
-        assert fake.commands("container", "rm") == []
-        assert fake.commands("network", "rm") == []
-        assert fake.commands("volume", "rm") == []
+        # The durable pending create lets recovery remove only the exact
+        # acknowledged-mismatch resource; no later provision step may run.
+        assert fake.commands("start") == []
+        assert fake.containers == {}
+        assert fake.networks == {}
+        assert fake.volumes == {}
         context = manager._context(record, 60)
-        assert provider.inspect(spec, context) is FixtureStatus.UNKNOWN
-        assert record["phase"] in {
-            FixturePhase.CLEANUP_PENDING.value, FixturePhase.UNCERTAIN.value,
-        }
+        assert provider.inspect(spec, context) is FixtureStatus.ABSENT
+        assert record["phase"] == FixturePhase.CLEANED.value
 
 
 def test_u2_name_collision_and_runtime_errors_never_delete_foreign_resources(tmp_path):
@@ -2001,6 +2014,73 @@ def test_inspect_returns_unknown_for_malformed_or_foreign_evidence(tmp_path):
             fake.volumes.clear()
 
 
+def test_inspect_tamper_assertion_rejects_early_refusal_and_accepts_target(
+    tmp_path,
+):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    altered_digest = "sha256:" + "0" * 64
+    with engine.single_runner(state):
+        prepared = prepare_one(
+            tmp_path, repo, fake, operation_id="OP-INSPECT-TAMPER",
+            state_dir=state,
+        )
+        context = prepared.manager._context(prepared.record, 60)
+        container, _network, _volume = _owned_names(prepared.record)
+        owned_id = fake.containers[container].record["Id"]
+        command = ("container", "inspect", "--format", "json", container)
+        tamper, hits = make_inspect_tamper(
+            kind="container",
+            expected_name=container,
+            expected_id=owned_id,
+            mutate=lambda entries: entries[0].__setitem__(
+                "ImageDigest", altered_digest
+            ),
+            field=("ImageDigest",),
+            expected_original=fake.digest,
+            expected_altered=altered_digest,
+        )
+
+        # An earlier runtime refusal must not qualify as the inspection oracle.
+        fault = FaultRunner(fake, ("--version",))
+        refused = LoggingRunner(fault)
+        provider = PodmanComposeFixtureProvider(runner=refused)
+        assert provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        assert fault.failures == 1
+        assert hits == []
+        assert not any(entry == command for entry in refused.commands)
+        assert_no_provider_destructive(refused)
+        with pytest.raises(AssertionError, match="exact target inspect command"):
+            assert_exact_inspect_tamper(
+                hits,
+                refused.commands,
+                command=command,
+                original_id=owned_id,
+                field=("ImageDigest",),
+                expected_original=fake.digest,
+                expected_altered=altered_digest,
+            )
+
+        # The same assertion accepts one exact successful targeted mutation.
+        accepted = LoggingRunner(TamperRunner(fake, tamper))
+        provider = PodmanComposeFixtureProvider(runner=accepted)
+        assert provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        assert len(hits) == 1
+        assert hits[0].original_id == owned_id
+        assert_exact_inspect_tamper(
+            hits,
+            accepted.commands,
+            command=command,
+            original_id=owned_id,
+            field=("ImageDigest",),
+            expected_original=fake.digest,
+            expected_altered=altered_digest,
+        )
+        assert_no_provider_destructive(accepted)
+        assert fake.containers[container].record["ImageDigest"] == fake.digest
+
+
 def _assert_no_destructive_effect(
     fake: FakePodman, start: int, *, allow_stop: bool = False
 ) -> None:
@@ -2193,6 +2273,126 @@ def test_f1_residual_scratch_recovery_retains_invalid_receipt(tmp_path):
     operation = FixtureStore(state).read_operation(prepared.operation_id)
     assert operation is not None
     assert operation["phase"] != FixturePhase.CLEANED.value
+
+
+class _QueryRecordingRunner:
+    """Record the exact provider ``ps`` query responses around the fake boundary."""
+
+    def __init__(self, delegate: FakePodman):
+        self._delegate = delegate
+        self.ps_queries: list[tuple[tuple[str, ...], list[str]]] = []
+
+    def run(self, argv, *, deadline: float) -> fixture_podman.PodmanResult:
+        command = tuple(argv)
+        result = self._delegate.run(command, deadline=deadline)
+        if command[:1] == ("ps",) and result.returncode == 0:
+            self.ps_queries.append(
+                (command, [entry["Id"] for entry in json.loads(result.stdout)])
+            )
+        return result
+
+
+def test_f1_direct_destroy_proves_foreign_volume_consumer_before_stop(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(
+            tmp_path, repo, fake, operation_id="OP-F1-CONSUMER", state_dir=state
+        )
+        context = prepared.manager._context(prepared.record, 60)
+        container, network, volume = _owned_names(prepared.record)
+        owned_id = fake.containers[container].record["Id"]
+        network_id = fake.networks[network]["id"]
+        _, unrelated_network, _ = fake.add_unrelated_resources("foreign")
+        foreign_id = fake.add_foreign_container(
+            "cg-foreign", network=unrelated_network, volume=volume
+        )
+        unrelated_volume = "cg-unrelated-foreign"
+        unrelated_container_id = fake.containers[unrelated_volume].record["Id"]
+        assert foreign_id != owned_id
+        receipt_path = prepared.scratch / "fixture-receipt.json"
+        receipt_before = receipt_path.read_bytes()
+        recorder = _QueryRecordingRunner(fake)
+        provider = PodmanComposeFixtureProvider(runner=recorder)
+        start = len(fake.calls)
+        with pytest.raises(FixtureLifecycleError) as exc:
+            provider.destroy(prepared.spec, context)
+        assert exc.value.code == "FIXTURE_CLEANUP_UNCERTAIN"
+        later = fake.calls[start:]
+        assert not any(
+            command[:1] in (("stop",), ("start",), ("create",))
+            or command[:2] in (
+                ("container", "rm"), ("network", "rm"), ("volume", "rm"),
+                ("network", "create"), ("volume", "create"),
+            )
+            for command in later
+        ), later
+        network_query = (
+            "ps", "-a", "--filter", f"network={network}", "--format", "json"
+        )
+        volume_query = (
+            "ps", "-a", "--filter", f"volume={volume}", "--format", "json"
+        )
+        assert [query for query, _ids in recorder.ps_queries] == [
+            network_query, volume_query,
+        ]
+        assert recorder.ps_queries[0][1] == [owned_id]
+        assert recorder.ps_queries[1][1] == [owned_id, foreign_id]
+        assert fake.containers[container].record["Id"] == owned_id
+        assert fake.containers["cg-foreign"].record["Id"] == foreign_id
+        assert fake.networks[network]["id"] == network_id
+        assert volume in fake.volumes
+        assert unrelated_network in fake.networks
+        assert unrelated_volume in fake.volumes
+        assert (
+            fake.containers[unrelated_volume].record["Id"] == unrelated_container_id
+        )
+        assert receipt_path.read_bytes() == receipt_before
+        assert prepared.scratch.exists()
+        fake.containers.clear()
+        fake.networks.clear()
+        fake.volumes.clear()
+
+
+def test_f1_direct_destroy_without_foreign_consumers_removes_only_owned(tmp_path):
+    repo = make_repo(tmp_path)
+    case = tmp_path / "clean"
+    case.mkdir()
+    fake = FakePodman()
+    state = case / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(
+            case, repo, fake, operation_id="OP-F1-DIRECT-CLEAN", state_dir=state
+        )
+        context = prepared.manager._context(prepared.record, 60)
+        container, network, volume = _owned_names(prepared.record)
+        owned_id = fake.containers[container].record["Id"]
+        network_id = fake.networks[network]["id"]
+        recorder = _QueryRecordingRunner(fake)
+        provider = PodmanComposeFixtureProvider(runner=recorder)
+        start = len(fake.calls)
+        provider.destroy(prepared.spec, context)
+        assert fake.containers == {}
+        assert fake.networks == {}
+        assert fake.volumes == {}
+        destructive = [
+            command for command in fake.calls[start:]
+            if command[:1] in (("stop",), ("start",))
+            or command[:2] in (
+                ("container", "rm"), ("network", "rm"), ("volume", "rm"),
+            )
+        ]
+        assert destructive == [
+            ("stop", "--time", "30", owned_id),
+            ("container", "rm", owned_id),
+            ("network", "rm", network_id),
+            ("volume", "rm", volume),
+        ]
+        assert recorder.ps_queries
+        assert all(
+            set(ids) <= {owned_id} for _query, ids in recorder.ps_queries
+        ), recorder.ps_queries
 
 
 def test_f1_present_container_requires_complete_proven_topology_before_destroy(tmp_path):
@@ -2512,6 +2712,64 @@ def test_f1_no_container_partial_state_cleans_present_proven_dependencies(tmp_pa
             _abort_if_ready(prepared)
 
 
+def test_f1_saved_container_cleanup_without_credentials_requires_exact_topology(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake, state_dir=state)
+        context = prepared.manager._context(prepared.record, 60)
+        container, network, volume = _owned_names(prepared.record)
+        saved_id = fake.containers[container].record["Id"]
+        (prepared.scratch / "fixture-env").unlink()
+        start = len(fake.calls)
+
+        prepared.provider.destroy(prepared.spec, context)
+
+        later = fake.calls[start:]
+        assert ("container", "rm", saved_id) in later
+        assert not any(command[:2] == ("container", "rm") and command[-1] != saved_id
+                       for command in later)
+        assert container not in fake.containers
+        assert network not in fake.networks
+        assert volume not in fake.volumes
+        assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.ABSENT
+        _abort_if_ready(prepared)
+
+
+def test_f1_pending_live_container_without_credentials_refuses_before_stop(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake, state_dir=state)
+        context = prepared.manager._context(prepared.record, 60)
+        container, network, volume = _owned_names(prepared.record)
+        receipt_path = prepared.scratch / "fixture-receipt.json"
+        receipt = json.loads(receipt_path.read_text())
+        saved_container = next(resource for resource in receipt["resources"]
+                               if resource["kind"] == "container")
+        receipt["resources"] = [resource for resource in receipt["resources"]
+                                if resource["kind"] != "container"]
+        receipt["pending"] = {
+            "kind": "container", "name": container,
+            "token": saved_container["token"],
+        }
+        receipt_path.write_text(json.dumps(receipt))
+        (prepared.scratch / "fixture-env").unlink()
+        start = len(fake.calls)
+
+        assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        with pytest.raises(FixtureLifecycleError) as exc:
+            prepared.provider.destroy(prepared.spec, context)
+        assert exc.value.code == "FIXTURE_CLEANUP_UNCERTAIN"
+        _assert_no_destructive_effect(fake, start)
+        assert container in fake.containers
+        assert network in fake.networks
+        assert volume in fake.volumes
+        assert receipt_path.is_file()
+
+
 def test_f1_container_absent_unsupported_volume_retains_dependencies(tmp_path):
     repo = make_repo(tmp_path)
     fake = FakePodman()
@@ -2763,3 +3021,231 @@ def test_runner_start_and_clock_errors():
         fixture_podman.SubprocessPodmanRunner().run(
             ["x"], deadline="not-a-deadline"  # type: ignore[arg-type]
         )
+
+
+def test_v2_private_receipt_pending_intent_and_strict_order(tmp_path):
+    spec, context, authority, credentials = _helper_authority(tmp_path)
+    fp = fixture_podman
+    readiness = fp._readiness_plan(spec, authority, credentials)[0]
+    exports = fp._export_plans(spec, authority, credentials)[0]
+    volume = authority.volume_name
+    network = authority.network_name
+    container = authority.container_name
+    tokens = [f"{index:032x}" for index in range(1, 6)]
+    base = fp._Receipt(
+        operation_id=authority.operation_id,
+        fixture_id=authority.fixture_id,
+        instance_id=authority.instance_id,
+        topology_digest=authority.topology_digest,
+        binding_digest=authority.binding_digest,
+        namespace=authority.namespace,
+        image=fp._ImageIdentity(
+            authority.image_reference, authority.image_digest, "a" * 64
+        ),
+        readiness=readiness,
+        exports=exports,
+        version=fp._RECEIPT_VERSION_V2,
+    )
+
+    def validate(record):
+        return fp._validate_receipt(record, authority, readiness, exports)
+
+    assert validate(base.as_record()).version == fp._RECEIPT_VERSION_V2
+    pending = base.with_pending(fp._Pending("volume", volume, tokens[0]))
+    assert validate(pending.as_record()).pending == fp._Pending("volume", volume, tokens[0])
+    with_volume = pending.with_resource(fp._Resource("volume", volume, volume, tokens[0]))
+    assert with_volume.pending is None
+    assert validate(with_volume.as_record()).resource("volume").token == tokens[0]
+    with_network = with_volume.with_pending(
+        fp._Pending("network", network, tokens[1])
+    )
+    with_network = with_network.with_resource(
+        fp._Resource("network", network, "b" * 64, tokens[1])
+    )
+    with_container = with_network.with_pending(
+        fp._Pending("container", container, tokens[2])
+    )
+    with_container = with_container.with_resource(
+        fp._Resource("container", container, "c" * 64, tokens[2])
+    )
+    assert validate(with_container.as_record()).pending is None
+
+    valid = with_volume.with_pending(fp._Pending("network", network, tokens[1])).as_record()
+    malformed = []
+    for mutate in (
+        lambda record: record.pop("pending"),
+        lambda record: record.__setitem__("extra", True),
+        lambda record: record.__setitem__(
+            "pending", {"kind": "container", "name": container, "token": tokens[1]}
+        ),
+        lambda record: record.__setitem__(
+            "pending", {"kind": "network", "name": network, "token": "short"}
+        ),
+        lambda record: record.__setitem__(
+            "pending", {"kind": "network", "name": network, "token": tokens[0]}
+        ),
+        lambda record: record["resources"][0].pop("token"),
+        lambda record: record["resources"][0].__setitem__("token", "z" * 32),
+        lambda record: record.__setitem__("resources", [
+            {"kind": "network", "name": network, "id": "b" * 64, "token": tokens[1]},
+        ]),
+        lambda record: record.__setitem__("resources", [
+            {"kind": "volume", "name": volume, "id": volume, "token": tokens[0]},
+            {"kind": "volume", "name": volume, "id": volume, "token": tokens[1]},
+        ]),
+        lambda record: record.__setitem__("pending", {
+            "kind": "volume", "name": volume, "token": tokens[1],
+        }),
+    ):
+        record = json.loads(json.dumps(valid))
+        mutate(record)
+        malformed.append(record)
+    for record in malformed:
+        with pytest.raises(fp._EvidenceError):
+            validate(record)
+
+    # The v1 decoder remains available for already persisted D receipts and
+    # never acquires pending or token authority.
+    v1 = fp._Receipt(
+        operation_id=authority.operation_id,
+        fixture_id=authority.fixture_id,
+        instance_id=authority.instance_id,
+        topology_digest=authority.topology_digest,
+        binding_digest=authority.binding_digest,
+        namespace=authority.namespace,
+        image=base.image,
+        readiness=readiness,
+        exports=exports,
+        resources=(fp._Resource("volume", volume, volume),),
+        version=fp._RECEIPT_VERSION_V1,
+    )
+    decoded = validate(v1.as_record())
+    assert decoded.version == fp._RECEIPT_VERSION_V1
+    assert decoded.pending is None
+    assert decoded.resource("volume").token == ""
+    record = v1.as_record()
+    record["version"] = fp._RECEIPT_VERSION_V2
+    with pytest.raises(fp._EvidenceError):
+        validate(record)
+
+
+def test_f1_v2_receipt_resource_count_and_exact_version_bounds(tmp_path):
+    spec, _context, authority, credentials = _helper_authority(tmp_path)
+    fp = fixture_podman
+    readiness = fp._readiness_plan(spec, authority, credentials)[0]
+    exports = fp._export_plans(spec, authority, credentials)[0]
+    tokens = [f"{index:032x}" for index in range(1, 5)]
+    base = fp._Receipt(
+        operation_id=authority.operation_id,
+        fixture_id=authority.fixture_id,
+        instance_id=authority.instance_id,
+        topology_digest=authority.topology_digest,
+        binding_digest=authority.binding_digest,
+        namespace=authority.namespace,
+        image=fp._ImageIdentity(
+            authority.image_reference, authority.image_digest, "a" * 64
+        ),
+        readiness=readiness,
+        exports=exports,
+        version=fp._RECEIPT_VERSION_V2,
+    )
+
+    def validate(record):
+        return fp._validate_receipt(record, authority, readiness, exports)
+
+    ordered = [
+        fp._Resource("volume", authority.volume_name, authority.volume_name, tokens[0]),
+        fp._Resource("network", authority.network_name, "b" * 64, tokens[1]),
+        fp._Resource("container", authority.container_name, "c" * 64, tokens[2]),
+    ]
+    for count in range(4):
+        record = base.as_record()
+        record["resources"] = [
+            {
+                "kind": item.kind, "name": item.name, "id": item.id,
+                "token": item.token,
+            }
+            for item in ordered[:count]
+        ]
+        record["pending"] = None
+        decoded = validate(record)
+        assert [item.kind for item in decoded.resources] == [
+            item.kind for item in ordered[:count]
+        ]
+
+    # One resource beyond the fixed creation order must be typed invalid
+    # evidence, not an uncaught IndexError. All pins and other fields remain
+    # valid so a pin or field failure cannot mask the count boundary.
+    oversized = base.as_record()
+    oversized["resources"] = [
+        {
+            "kind": item.kind, "name": item.name, "id": item.id,
+            "token": item.token,
+        }
+        for item in ordered
+    ] + [{
+        "kind": "volume", "name": authority.volume_name,
+        "id": authority.volume_name, "token": tokens[3],
+    }]
+    oversized["pending"] = None
+    with pytest.raises(fp._EvidenceError):
+        validate(oversized)
+
+    # Only exact JSON integers may select a receipt decoder.
+    v1 = fp._Receipt(
+        operation_id=authority.operation_id,
+        fixture_id=authority.fixture_id,
+        instance_id=authority.instance_id,
+        topology_digest=authority.topology_digest,
+        binding_digest=authority.binding_digest,
+        namespace=authority.namespace,
+        image=base.image,
+        readiness=readiness,
+        exports=exports,
+        resources=(ordered[0],),
+        version=fp._RECEIPT_VERSION_V1,
+    )
+    for version in (True, 1.0):
+        record = v1.as_record()
+        record["version"] = version
+        with pytest.raises(fp._EvidenceError):
+            validate(record)
+    record = base.as_record()
+    record["version"] = 2.0
+    with pytest.raises(fp._EvidenceError):
+        validate(record)
+
+
+def test_f1_oversized_on_disk_receipt_refuses_inspect_destroy_and_cleanup(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake, state_dir=state)
+        path = prepared.scratch / "fixture-receipt.json"
+        payload = json.loads(path.read_text())
+        volume = prepared.record["binding"]["volume_name"]
+        payload["resources"].append({
+            "kind": "volume", "name": volume, "id": volume,
+            "token": "0" * 32,
+        })
+        path.write_text(json.dumps(payload))
+        os.chmod(path, 0o600)
+        context = prepared.manager._context(prepared.record, 60)
+        assert prepared.provider.inspect(
+            prepared.spec, context
+        ) is FixtureStatus.UNKNOWN
+        with pytest.raises(FixtureLifecycleError) as exc:
+            prepared.provider.destroy(prepared.spec, context)
+        assert exc.value.code == "FIXTURE_CLEANUP_UNCERTAIN"
+        start = len(fake.calls)
+        with pytest.raises(FixtureCleanupError):
+            prepared.session.abort()
+        _assert_no_destructive_effect(fake, start)
+        assert prepared.scratch.exists()
+        record = FixtureStore(state).read_instance(prepared.instance_id)
+        assert record is not None
+        assert record["phase"] != FixturePhase.CLEANED.value
+        operation = FixtureStore(state).read_operation(prepared.operation_id)
+        assert operation is not None
+        assert prepared.instance_id in operation["cleanup"]["retained_instance_ids"]

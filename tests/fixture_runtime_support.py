@@ -6,14 +6,17 @@ are verified independently.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import http.client
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -21,8 +24,9 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
-from codegrinder import engine
+from codegrinder import engine, fixture_lifecycle
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
 from codegrinder.fixture_lifecycle import FixtureManager, FixtureRegistry, FixtureStore
 from codegrinder.fixture_podman import (
@@ -86,6 +90,384 @@ def pods_with_filter(kind: str, value: str) -> list[str]:
 
 def unique_suffix() -> str:
     return os.urandom(8).hex()
+
+
+# ---------------------------------------------------------------------------
+# Independent test-resource teardown proofs
+# ---------------------------------------------------------------------------
+
+_FIXTURE_LABEL_PREFIX = "codegrinder.fixture."
+_TEST_LABEL_PREFIX = "codegrinder.test."
+_OWNERSHIP_PREFIXES = (_FIXTURE_LABEL_PREFIX, _TEST_LABEL_PREFIX)
+_TEST_MARKER_LABEL = _TEST_LABEL_PREFIX + "fixture"
+_TEST_KIND_LABEL = _TEST_LABEL_PREFIX + "kind"
+_TOKEN_LABEL = _FIXTURE_LABEL_PREFIX + "token"
+_RESOURCE_KINDS = ("container", "network", "volume")
+_RESOURCE_ID = re.compile(r"[0-9a-f]{16,64}")
+
+
+class TeardownError(RuntimeError):
+    """A destructive test cleanup lacks fresh exact-resource authority."""
+
+
+@dataclass(frozen=True)
+class ResourceProof:
+    """Immutable, independently captured authority for one test resource."""
+
+    kind: str
+    name: str
+    identity: str | None
+    labels: tuple[tuple[str, str], ...]
+    origin: str
+
+    def label_map(self) -> dict[str, str]:
+        return dict(self.labels)
+
+
+def _presence(kind: str, name: str) -> int:
+    try:
+        status = exists(kind, name)
+    except BaseException:
+        raise TeardownError(f"{kind}: presence query failed") from None
+    if type(status) is not int or status not in (0, 1):
+        raise TeardownError(f"{kind}: presence query returned {status!r}")
+    return status
+
+
+def _inspect_single(kind: str, name: str) -> dict:
+    try:
+        result = podman(kind, "inspect", "--format", "json", name, check=False)
+    except BaseException:
+        raise TeardownError(f"{kind}: inspection could not be executed") from None
+    if result.returncode != 0:
+        raise TeardownError(f"{kind}: inspection failed")
+    try:
+        entries = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        raise TeardownError(f"{kind}: inspection was not valid JSON") from None
+    if not isinstance(entries, list) or len(entries) != 1:
+        raise TeardownError(f"{kind}: inspection did not return exactly one object")
+    observed = entries[0]
+    if not isinstance(observed, dict):
+        raise TeardownError(f"{kind}: inspection object is malformed")
+    return observed
+
+
+def _observed_name(kind: str, observed: dict) -> str:
+    value = observed.get("Name") if kind != "network" else observed.get("name")
+    if type(value) is not str:
+        raise TeardownError(f"{kind}: inspected name is malformed")
+    return value.lstrip("/") if kind == "container" else value
+
+
+def _observed_identity(kind: str, observed: dict) -> str:
+    if kind == "container":
+        value = observed.get("Id")
+    elif kind == "network":
+        value = observed.get("id")
+    else:
+        value = observed.get("Name")
+    if type(value) is not str or not value:
+        raise TeardownError(f"{kind}: inspected identity is malformed")
+    if kind in ("container", "network") and not _RESOURCE_ID.fullmatch(value):
+        raise TeardownError(f"{kind}: inspected identity is malformed")
+    return value
+
+
+def _observed_ownership(kind: str, observed: dict) -> dict[str, str]:
+    if kind == "container":
+        config = observed.get("Config")
+        raw = config.get("Labels") if isinstance(config, dict) else None
+    elif kind == "network":
+        raw = observed.get("labels")
+    else:
+        raw = observed.get("Labels")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise TeardownError(f"{kind}: inspected labels are malformed")
+    for key, value in raw.items():
+        if type(key) is not str or type(value) is not str:
+            raise TeardownError(f"{kind}: inspected labels are malformed")
+    return {
+        key: value for key, value in raw.items()
+        if key.startswith(_OWNERSHIP_PREFIXES)
+    }
+
+
+def _proof_from_inspection(
+    kind: str,
+    name: str,
+    origin: str,
+    expected_labels: dict[str, str],
+    *,
+    expected_identity: str | None = None,
+) -> ResourceProof:
+    observed = _inspect_single(kind, name)
+    if _observed_name(kind, observed) != name:
+        raise TeardownError(f"{kind}: inspected name does not match the allocation")
+    identity = _observed_identity(kind, observed)
+    if expected_identity is not None and identity != expected_identity:
+        raise TeardownError(f"{kind}: inspected identity does not match the creation proof")
+    if _observed_ownership(kind, observed) != expected_labels:
+        raise TeardownError(f"{kind}: inspected ownership labels do not match")
+    return ResourceProof(
+        kind, name, identity,
+        tuple(sorted(expected_labels.items())), origin,
+    )
+
+
+def _binding_names(record: dict) -> dict[str, str]:
+    binding = record.get("binding")
+    if not isinstance(binding, dict):
+        raise TeardownError("record binding is unavailable")
+    names = {
+        "container": binding.get("container_name"),
+        "network": binding.get("network_name"),
+        "volume": binding.get("volume_name"),
+    }
+    if any(type(value) is not str or not value for value in names.values()):
+        raise TeardownError("record binding names are malformed")
+    return names  # type: ignore[return-value]
+
+
+def _receipt_path(record: dict) -> Path:
+    return scratch_path(record) / "fixture-receipt.json"
+
+
+def read_receipt(record: dict) -> dict | None:
+    path = _receipt_path(record)
+    if not path.exists():
+        return None
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        raise TeardownError("receipt is unreadable") from None
+    if not isinstance(value, dict):
+        raise TeardownError("receipt is malformed")
+    return value
+
+
+def _receipt_expected(receipt: dict | None, kind: str) -> tuple[str | None, str] | None:
+    if receipt is None:
+        return None
+    resources = receipt.get("resources")
+    if not isinstance(resources, list):
+        raise TeardownError("receipt resources are malformed")
+    matches = [
+        entry for entry in resources
+        if isinstance(entry, dict) and entry.get("kind") == kind
+    ]
+    if len(matches) > 1:
+        raise TeardownError("receipt resource identity is ambiguous")
+    pending = receipt.get("pending")
+    if pending is not None and not isinstance(pending, dict):
+        raise TeardownError("receipt pending identity is malformed")
+    if matches and pending is not None and pending.get("kind") == kind:
+        raise TeardownError("receipt resource identity is ambiguous")
+    if matches:
+        entry = matches[0]
+        identity = entry.get("id")
+        token = entry.get("token")
+        if type(identity) is not str or not identity:
+            raise TeardownError("receipt resource identity is malformed")
+        if type(token) is not str:
+            raise TeardownError("receipt resource token is malformed")
+        return identity, token
+    if pending is not None and pending.get("kind") == kind:
+        token = pending.get("token")
+        if type(token) is not str or not token:
+            raise TeardownError("receipt pending token is malformed")
+        return None, token
+    return None
+
+
+def _provider_labels(record: dict, kind: str, token: str) -> dict[str, str]:
+    labels = {
+        "codegrinder.fixture.operation": record.get("operation_id"),
+        "codegrinder.fixture.fixture": record.get("fixture_id"),
+        "codegrinder.fixture.instance": record.get("instance_id"),
+        "codegrinder.fixture.topology": record.get("topology_digest"),
+        "codegrinder.fixture.binding": record.get("binding_digest"),
+        "codegrinder.fixture.kind": kind,
+        _TOKEN_LABEL: token,
+    }
+    if any(type(value) is not str or not value for value in labels.values()):
+        raise TeardownError("record ownership identity is malformed")
+    return labels  # type: ignore[return-value]
+
+
+def capture_provider_proofs(record: dict, *, receipt: dict | None = None) -> tuple[ResourceProof, ...]:
+    """Capture provider-created identities from the untampered record/receipt."""
+    if receipt is None:
+        receipt = read_receipt(record)
+    names = _binding_names(record)
+    proofs: list[ResourceProof] = []
+    for kind in _RESOURCE_KINDS:
+        name = names[kind]
+        expected = _receipt_expected(receipt, kind)
+        if _presence(kind, name) == 1:
+            proofs.append(ResourceProof(kind, name, None, (), "provider"))
+            continue
+        if expected is None:
+            raise TeardownError(f"{kind}: present without creation proof")
+        expected_identity, token = expected
+        proofs.append(_proof_from_inspection(
+            kind, name, "provider", _provider_labels(record, kind, token),
+            expected_identity=expected_identity,
+        ))
+    return tuple(proofs)
+
+
+def capture_direct_proof(kind: str, name: str, marker: str) -> ResourceProof:
+    """Capture a directly created test resource with its fresh marker."""
+    if kind not in _RESOURCE_KINDS:
+        raise TeardownError("resource kind is invalid")
+    if type(marker) is not str or not marker:
+        raise TeardownError("test resource marker is malformed")
+    if _presence(kind, name) == 1:
+        raise TeardownError(f"{kind}: test resource is absent before capture")
+    return _proof_from_inspection(kind, name, "test", {
+        _TEST_MARKER_LABEL: marker,
+        _TEST_KIND_LABEL: kind,
+    })
+
+
+def _checked(*args: str) -> subprocess.CompletedProcess:
+    try:
+        result = podman(*args, check=False)
+    except BaseException:
+        raise TeardownError(f"{args[0]}: command could not be executed") from None
+    if result.returncode != 0:
+        raise TeardownError(f"{args[0]}: command failed")
+    return result
+
+
+def create_test_resource(
+    kind: str, name: str, *, marker: str | None = None,
+) -> ResourceProof:
+    """Create and immediately prove one disposable, marked test resource."""
+    if kind not in ("network", "volume"):
+        raise TeardownError("direct test creation supports network or volume only")
+    marker = marker or unique_suffix()
+    argv = [kind, "create"]
+    if kind == "network":
+        argv.extend(["--driver", "bridge"])
+    argv.extend([
+        "--label", f"{_TEST_MARKER_LABEL}={marker}",
+        "--label", f"{_TEST_KIND_LABEL}={kind}",
+        name,
+    ])
+    _checked(*argv)
+    return capture_direct_proof(kind, name, marker)
+
+
+def require_process_exited(identity: object) -> None:
+    if identity is None:
+        return
+    try:
+        status = fixture_lifecycle.process_status(identity)
+    except BaseException:
+        raise TeardownError("workload process status is unknown") from None
+    if status != fixture_lifecycle.PROCESS_EXITED:
+        raise TeardownError("workload process has not exited")
+
+
+def _recheck(proof: ResourceProof) -> dict | None:
+    if _presence(proof.kind, proof.name) == 1:
+        return None
+    if proof.identity is None:
+        raise TeardownError(f"{proof.kind}: absent proof name is now present")
+    observed = _inspect_single(proof.kind, proof.name)
+    if _observed_name(proof.kind, observed) != proof.name:
+        raise TeardownError(f"{proof.kind}: inspected name does not match the saved proof")
+    if _observed_identity(proof.kind, observed) != proof.identity:
+        raise TeardownError(f"{proof.kind}: inspected identity changed")
+    if _observed_ownership(proof.kind, observed) != proof.label_map():
+        raise TeardownError(f"{proof.kind}: inspected ownership labels changed")
+    return observed
+
+
+def _running(observed: dict) -> bool:
+    state = observed.get("State")
+    running = state.get("Running") if isinstance(state, dict) else None
+    if type(running) is not bool:
+        raise TeardownError("container: running state is malformed")
+    return running
+
+
+def _require_no_consumer(proof: ResourceProof) -> None:
+    try:
+        consumers = pods_with_filter(proof.kind, proof.name)
+    except BaseException:
+        raise TeardownError(f"{proof.kind}: consumer observation failed") from None
+    if not isinstance(consumers, list) or any(type(item) is not str for item in consumers):
+        raise TeardownError(f"{proof.kind}: consumer observation is malformed")
+    if consumers:
+        raise TeardownError(f"{proof.kind}: resource has an unexpected consumer")
+
+
+def _require_absent(proof: ResourceProof) -> None:
+    if _presence(proof.kind, proof.name) != 1:
+        raise TeardownError(f"{proof.kind}: removal did not prove absence")
+
+
+def _cleanup_container(proof: ResourceProof) -> None:
+    observed = _recheck(proof)
+    if observed is None:
+        return
+    if _running(observed):
+        _checked("stop", "--time", "10", proof.identity)
+        observed = _recheck(proof)
+        if observed is None:
+            raise TeardownError("container: disappeared during the checked stop")
+        if _running(observed):
+            raise TeardownError("container: still running after the checked stop")
+    observed = _recheck(proof)
+    if observed is None:
+        return
+    if _running(observed):
+        raise TeardownError("container: still running before removal")
+    _checked("container", "rm", proof.identity)
+    _require_absent(proof)
+
+
+def _cleanup_network(proof: ResourceProof) -> None:
+    observed = _recheck(proof)
+    if observed is None:
+        return
+    _require_no_consumer(proof)
+    _checked("network", "rm", proof.identity)
+    _require_absent(proof)
+
+
+def _cleanup_volume(proof: ResourceProof) -> None:
+    observed = _recheck(proof)
+    if observed is None:
+        return
+    _require_no_consumer(proof)
+    _checked("volume", "rm", proof.name)
+    _require_absent(proof)
+
+
+def cleanup_proved(
+    proofs: tuple[ResourceProof, ...] | list[ResourceProof], *, workload: object = None,
+) -> None:
+    """Remove only resources still matched by their saved exact identity."""
+    require_process_exited(workload)
+    by_kind: dict[str, ResourceProof] = {}
+    for proof in proofs:
+        if proof.kind not in _RESOURCE_KINDS or proof.kind in by_kind:
+            raise TeardownError("cleanup proofs are malformed or ambiguous")
+        by_kind[proof.kind] = proof
+    for kind, action in (
+        ("container", _cleanup_container),
+        ("network", _cleanup_network),
+        ("volume", _cleanup_volume),
+    ):
+        proof = by_kind.get(kind)
+        if proof is not None:
+            action(proof)
 
 
 # ---------------------------------------------------------------------------
@@ -353,14 +735,28 @@ class HarnessRustFS:
         )
         os.chmod(self.env_file, 0o600)
         self.started = False
+        self.marker = "harness-" + self.suffix
+        self.proofs: list[ResourceProof] = []
 
     @property
     def endpoint(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
     def start(self) -> None:
-        podman("network", "create", "--driver", "bridge", self.network)
-        podman("volume", "create", self.volume)
+        podman(
+            "network", "create", "--driver", "bridge",
+            "--label", f"{_TEST_MARKER_LABEL}={self.marker}",
+            "--label", f"{_TEST_KIND_LABEL}=network",
+            self.network,
+        )
+        self.proofs.append(capture_direct_proof("network", self.network, self.marker))
+        podman(
+            "volume", "create",
+            "--label", f"{_TEST_MARKER_LABEL}={self.marker}",
+            "--label", f"{_TEST_KIND_LABEL}=volume",
+            self.volume,
+        )
+        self.proofs.append(capture_direct_proof("volume", self.volume, self.marker))
         image_id = json.loads(
             podman("image", "inspect", "--format", "json", CANONICAL_IMAGE).stdout
         )[0]["Id"]
@@ -379,8 +775,11 @@ class HarnessRustFS:
             "--health-interval", "2s", "--health-timeout", "2s",
             "--health-retries", "30", "--health-start-period", "5s",
             "--security-opt", "no-new-privileges", "--restart=no",
+            "--label", f"{_TEST_MARKER_LABEL}={self.marker}",
+            "--label", f"{_TEST_KIND_LABEL}=container",
             image_id,
         )
+        self.proofs.append(capture_direct_proof("container", self.container, self.marker))
         podman("start", self.container)
         self.started = True
         self.wait_health()
@@ -407,20 +806,41 @@ class HarnessRustFS:
         return exists("container", self.container) == 0
 
     def cleanup(self) -> None:
-        if exists("container", self.container) == 0:
-            podman("stop", "--time", "20", self.container, check=False)
-            podman("container", "rm", self.container, check=False)
-        if exists("network", self.network) == 0:
-            podman("network", "rm", self.network, check=False)
-        if exists("volume", self.volume) == 0:
-            podman("volume", "rm", self.volume, check=False)
-        shutil.rmtree(self.tempdir, ignore_errors=True)
+        captured = {(proof.kind, proof.name) for proof in self.proofs}
+        for kind, name in (
+            ("container", self.container),
+            ("network", self.network),
+            ("volume", self.volume),
+        ):
+            if (kind, name) not in captured and _presence(kind, name) != 1:
+                raise TeardownError(f"{kind}: unproved allocated resource is present")
+        cleanup_proved(self.proofs)
+        try:
+            shutil.rmtree(self.tempdir)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise TeardownError("private directory removal failed") from None
+        try:
+            self.tempdir.lstat()
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise TeardownError("private directory absence could not be verified") from None
+        else:
+            raise TeardownError("private directory remains after removal")
+
+
+class PodmanRunnerLike(Protocol):
+    """Minimal structural runner boundary shared by the test-only delegates."""
+
+    def run(self, argv, *, deadline: float) -> PodmanResult: ...
 
 
 class FaultRunner:
     """Delegate to the real runner, failing a selected command prefix."""
 
-    def __init__(self, runner: SubprocessPodmanRunner, *prefixes: tuple[str, ...]):
+    def __init__(self, runner: PodmanRunnerLike, *prefixes: tuple[str, ...]):
         self._runner = runner
         self._prefixes = prefixes
         self.failures = 0
@@ -436,7 +856,7 @@ class FaultRunner:
 class RecordingRunner:
     """Transparent real runner that retains successful create acknowledgements."""
 
-    def __init__(self, runner: SubprocessPodmanRunner):
+    def __init__(self, runner: PodmanRunnerLike):
         self._runner = runner
         self.acks: dict[tuple[str, str], bytes] = {}
 
@@ -455,6 +875,251 @@ class RecordingRunner:
                     self.acks[("container", command[index + 1])] = result.stdout
                     break
         return result
+
+
+class LoggingRunner:
+    """Transparent real runner retained for command-log assertions."""
+
+    def __init__(self, runner: PodmanRunnerLike):
+        self._runner = runner
+        self.commands: list[tuple[str, ...]] = []
+
+    def run(self, argv, *, deadline: float) -> PodmanResult:
+        command = tuple(argv)
+        self.commands.append(command)
+        return self._runner.run(command, deadline=deadline)
+
+    def destructive(self) -> list[tuple[str, ...]]:
+        return [
+            command for command in self.commands
+            if command[:1] in (("stop",), ("start",))
+            or command[:2] in (
+                ("container", "rm"), ("network", "rm"), ("volume", "rm"),
+                ("volume", "create"), ("network", "create"), ("container", "create"),
+            )
+            or command[:1] == ("create",)
+        ]
+
+
+def assert_no_provider_destructive(recorder: LoggingRunner) -> None:
+    """Fail on any provider destructive command recorded by the outer runner."""
+    commands = recorder.destructive()
+    if commands:
+        raise AssertionError(f"provider issued destructive commands: {commands!r}")
+
+
+class TamperRunner:
+    """Delegate to the real runner, then overlay one selected result field."""
+
+    def __init__(self, runner: PodmanRunnerLike, tamper):
+        self._runner = runner
+        self._tamper = tamper
+
+    def run(self, argv, *, deadline: float) -> PodmanResult:
+        command = tuple(argv)
+        result = self._runner.run(command, deadline=deadline)
+        replacement = self._tamper(command, result)
+        return result if replacement is None else replacement
+
+
+INSPECT_FIELD_MISSING = object()
+
+
+@dataclass(frozen=True)
+class InspectTamperHit:
+    """Safe projections of one exact targeted container-inspection mutation."""
+
+    command: tuple[str, ...]
+    original_count: int
+    altered_count: int
+    original_id: str | None
+    altered_id: str | None
+    original_value: object
+    altered_value: object
+    original_digest: str
+    altered_digest: str
+
+
+def _inspect_field(entry: object, field: tuple[object, ...] | None) -> object:
+    if field is None:
+        return None
+    value = entry
+    for part in field:
+        try:
+            value = value[part]  # type: ignore[index]
+        except (IndexError, KeyError, TypeError):
+            return INSPECT_FIELD_MISSING
+    return value
+
+
+def make_inspect_tamper(
+    *,
+    kind: str,
+    expected_name: str,
+    expected_id: str,
+    mutate,
+    field: tuple[object, ...] | None = None,
+    expected_original: object = None,
+    expected_altered: object = None,
+    altered_count: int = 1,
+):
+    """Build an exact, observable inspection mutation and its safe hit log.
+
+    Only the allocated resource's successful one-object inspection is
+    intercepted. Original evidence is decoded and validated before the
+    separate altered document is produced, so a no-op or wrong-target
+    mutation fails the test instead of manufacturing an UNCERTAIN outcome.
+    """
+    command = (kind, "inspect", "--format", "json", expected_name)
+    hits: list[InspectTamperHit] = []
+
+    def tamper(candidate, result):
+        if candidate != command:
+            return None
+        if result.returncode != 0:
+            raise AssertionError(
+                f"targeted {command!r} failed with {result.returncode}"
+            )
+        try:
+            original = json.loads(result.stdout)
+        except (TypeError, ValueError) as exc:
+            raise AssertionError(
+                f"targeted {command!r} was not valid JSON: {exc}"
+            ) from None
+        if not isinstance(original, list) or len(original) != 1:
+            raise AssertionError(
+                f"targeted {command!r} did not return exactly one object"
+            )
+        entry = original[0]
+        if not isinstance(entry, dict):
+            raise AssertionError(f"targeted {command!r} object is malformed")
+        if entry.get("Id") != expected_id:
+            raise AssertionError(
+                f"targeted {command!r} identity does not match the saved resource"
+            )
+        observed_name = entry.get("Name")
+        if (
+            not isinstance(observed_name, str)
+            or observed_name.lstrip("/") != expected_name
+        ):
+            raise AssertionError(
+                f"targeted {command!r} name does not match the allocation"
+            )
+        original_value = _inspect_field(entry, field)
+        if field is not None and original_value != expected_original:
+            raise AssertionError(
+                f"targeted {command!r} original field does not match"
+            )
+        altered = copy.deepcopy(original)
+        mutate(altered)
+        if not isinstance(altered, list) or len(altered) != altered_count:
+            raise AssertionError(
+                f"targeted {command!r} altered object count is unexpected"
+            )
+        altered_entry = altered[0] if altered else None
+        altered_id = (
+            altered_entry.get("Id")
+            if isinstance(altered_entry, dict)
+            else None
+        )
+        altered_value = _inspect_field(altered_entry, field)
+        if field is not None and altered_value != expected_altered:
+            raise AssertionError(
+                f"targeted {command!r} altered field does not match"
+            )
+        original_payload = json.dumps(
+            original, sort_keys=True, separators=(",", ":")
+        ).encode()
+        altered_payload = json.dumps(
+            altered, sort_keys=True, separators=(",", ":")
+        ).encode()
+        if original_payload == altered_payload:
+            raise AssertionError(
+                f"targeted {command!r} mutation did not change the response"
+            )
+        hits.append(InspectTamperHit(
+            command=command,
+            original_count=len(original),
+            altered_count=len(altered),
+            original_id=entry.get("Id"),
+            altered_id=altered_id,
+            original_value=original_value,
+            altered_value=altered_value,
+            original_digest=hashlib.sha256(original_payload).hexdigest(),
+            altered_digest=hashlib.sha256(altered_payload).hexdigest(),
+        ))
+        return PodmanResult(0, json.dumps(altered).encode())
+
+    return tamper, hits
+
+
+def assert_exact_inspect_tamper(
+    hits,
+    commands,
+    *,
+    command: tuple[str, ...],
+    original_id: str,
+    field: tuple[object, ...] | None = None,
+    expected_original: object = None,
+    expected_altered: object = None,
+    original_count: int = 1,
+    altered_count: int = 1,
+) -> None:
+    """Require one targeted inspection and its specified altered response."""
+    observed = [entry for entry in commands if entry == command]
+    if len(observed) != 1:
+        raise AssertionError(
+            "exact target inspect command trace requires exactly one "
+            f"{command!r}; observed {len(observed)}"
+        )
+    if len(hits) != 1:
+        raise AssertionError(
+            f"exact target inspect hits require exactly one {command!r}; "
+            f"observed {len(hits)}"
+        )
+    hit = hits[0]
+    if hit.command != command:
+        raise AssertionError("targeted inspect hit command does not match")
+    if hit.original_count != original_count:
+        raise AssertionError(
+            f"original inspect object count was {hit.original_count}, "
+            f"expected {original_count}"
+        )
+    if hit.altered_count != altered_count:
+        raise AssertionError(
+            f"altered inspect object count was {hit.altered_count}, "
+            f"expected {altered_count}"
+        )
+    if hit.original_id != original_id:
+        raise AssertionError("original inspect identity does not match the saved ID")
+    if field is not None:
+        if hit.original_value != expected_original:
+            raise AssertionError("original selected field does not match")
+        if hit.altered_value != expected_altered:
+            raise AssertionError("altered selected field does not match")
+    if hit.original_digest == hit.altered_digest:
+        raise AssertionError("original and altered inspect responses are identical")
+
+
+def run_crash_child(
+    *arguments: str,
+    timeout: float = 180.0,
+    stdin_payload: str | None = None,
+    argv_sink: list[str] | None = None,
+) -> subprocess.CompletedProcess:
+    """Run the separate crash child with this interpreter and test imports.
+
+    Transient credentials travel only over bounded stdin. The exact child argv
+    can be captured for an independent exposure assertion without changing
+    the environment or the child's observable arguments.
+    """
+    command = [sys.executable, str(ROOT / "tests" / "fixture_crash_child.py"), *arguments]
+    if argv_sink is not None:
+        argv_sink.extend(command)
+    return subprocess.run(
+        command, cwd=ROOT, capture_output=True, text=True, timeout=timeout,
+        input=stdin_payload,
+    )
 
 
 def image_identity() -> dict:

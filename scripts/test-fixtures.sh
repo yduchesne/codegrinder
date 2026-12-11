@@ -22,6 +22,11 @@ required_tests=(
   "tests/test_fixture_runtime.py::test_r5_normal_cleanup_and_injected_failures"
   "tests/test_fixture_runtime.py::test_r6_external_borrowing_and_occupied_namespace"
   "tests/test_fixture_runtime.py::test_r7_bounded_timeout_and_cleanup_evidence"
+  "tests/test_fixture_runtime.py::test_r8_crash_windows_recover_or_retain_owned_resources"
+  "tests/test_fixture_runtime.py::test_r9_handle_readiness_workload_and_partial_cleanup"
+  "tests/test_fixture_runtime.py::test_r10_foreign_and_tampered_evidence_never_deletes"
+  "tests/test_fixture_runtime.py::test_r11_external_interruption_never_reprobes_or_reuses_namespace"
+  "tests/test_fixture_runtime.py::test_r12_gate_rejects_missing_skip_xfail_failure"
 )
 
 if (( ${#required_tests[@]} == 0 )); then

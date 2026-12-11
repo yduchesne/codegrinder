@@ -183,11 +183,17 @@ Real tests create disposable `cg-<instance>` containers, bridge networks,
 volumes and bucket namespaces. They use only loopback endpoints and generated
 test credentials; no production endpoint, real model credential or shared
 service is involved. A failed safety case retains its exact owned resources for
-inspection rather than running a broad cleanup. The current D increment covers
-normal provisioning, readiness, collision, cleanup and injected-failure
-safety; exhaustive crash-window and foreign-owner qualification remains
-FIXTURE-03-E. The gate is not a performance benchmark, and successful
-container health alone is never S3 admission evidence.
+inspection rather than running a broad cleanup. The gate covers normal
+provisioning, readiness, collision, cleanup, injected failures, real crash
+windows before and after each create or receipt update, surviving-workload
+refusal, partial cleanup, and foreign-resource/tampered-evidence refusal. The
+crash cases run a separate Python child process, require its exit status 73,
+inspect the real Podman state independently, then reconcile from a fresh
+manager under a newly acquired runner lock. The gate is not a performance
+benchmark, and successful container health alone is never S3 admission
+evidence. Observed limits are the single supported Podman version and pinned
+image above; a missing runtime, image, case, credential file or typed identity
+proof fails closed rather than being skipped.
 
 ## Upgrade, switch revisions, and uninstall
 

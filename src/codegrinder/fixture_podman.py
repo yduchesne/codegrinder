@@ -66,7 +66,9 @@ _HEX_ID = re.compile(r"[0-9a-f]{16,64}")
 
 _ENV_FILE = "fixture-env"
 _RECEIPT_FILE = "fixture-receipt.json"
-_RECEIPT_VERSION = 1
+_RECEIPT_VERSION_V1 = 1
+_RECEIPT_VERSION_V2 = 2
+_RECEIPT_VERSION = _RECEIPT_VERSION_V2
 _MAX_RECEIPT_BYTES = 65536
 _MAX_CREDENTIAL_BYTES = 4096
 _MAX_COMMAND_OUTPUT = 1 << 20
@@ -74,6 +76,8 @@ _MAX_COMMAND_SECONDS = 300.0
 _MAX_STOP_SECONDS = 30
 
 _KINDS = ("container", "network", "volume")
+_CREATION_ORDER = ("volume", "network", "container")
+_TOKEN = re.compile(r"[0-9a-f]{32}")
 _LABEL_PREFIX = "codegrinder.fixture."
 _LABEL_KEYS = (
     "codegrinder.fixture.operation",
@@ -83,6 +87,7 @@ _LABEL_KEYS = (
     "codegrinder.fixture.binding",
     "codegrinder.fixture.kind",
 )
+_TOKEN_LABEL = "codegrinder.fixture.token"
 _PLACEHOLDER_ACCESS = "quervant-test-access"
 _PLACEHOLDER_SECRET = "quervant-test-secret"
 _CREDENTIAL_NAMES = ("RUSTFS_ACCESS_KEY", "RUSTFS_SECRET_KEY")
@@ -252,6 +257,16 @@ class _Resource:
     kind: str
     name: str
     id: str
+    token: str = ""
+
+
+@dataclass(frozen=True)
+class _Pending:
+    """Durable intent written before one exact Podman creation effect."""
+
+    kind: str
+    name: str
+    token: str
 
 
 @dataclass(frozen=True)
@@ -282,6 +297,8 @@ class _Receipt:
     readiness: _ReadinessPlan
     exports: tuple[_ExportPlan, ...]
     resources: tuple[_Resource, ...] = ()
+    version: int = _RECEIPT_VERSION_V1
+    pending: _Pending | None = None
 
     def resource(self, kind: str) -> _Resource | None:
         for entry in self.resources:
@@ -289,13 +306,32 @@ class _Receipt:
                 return entry
         return None
 
+    def with_pending(self, pending: _Pending) -> _Receipt:
+        return _Receipt(
+            self.operation_id, self.fixture_id, self.instance_id,
+            self.topology_digest, self.binding_digest, self.namespace,
+            self.image, self.readiness, self.exports, self.resources,
+            self.version, pending,
+        )
+
     def with_resource(self, resource: _Resource) -> _Receipt:
         kept = tuple(entry for entry in self.resources if entry.kind != resource.kind)
+        pending = self.pending
+        if pending is not None and pending.kind == resource.kind:
+            pending = None
         return _Receipt(
             self.operation_id, self.fixture_id, self.instance_id,
             self.topology_digest, self.binding_digest, self.namespace,
             self.image, self.readiness, self.exports,
-            kept + (resource,),
+            kept + (resource,), self.version, pending,
+        )
+
+    def without_pending(self) -> _Receipt:
+        return _Receipt(
+            self.operation_id, self.fixture_id, self.instance_id,
+            self.topology_digest, self.binding_digest, self.namespace,
+            self.image, self.readiness, self.exports, self.resources,
+            self.version, None,
         )
 
     def as_record(self) -> dict:
@@ -308,8 +344,7 @@ class _Receipt:
         }
         if self.readiness.health_path is not None:
             readiness["health_path"] = self.readiness.health_path
-        return {
-            "version": _RECEIPT_VERSION,
+        base: dict[str, object] = {
             "operation_id": self.operation_id,
             "fixture_id": self.fixture_id,
             "instance_id": self.instance_id,
@@ -326,11 +361,30 @@ class _Receipt:
                 {"name": entry.name, "reference": _reference_record(entry.reference)}
                 for entry in self.exports
             ],
-            "resources": [
+        }
+        if self.version == _RECEIPT_VERSION_V1:
+            base["version"] = _RECEIPT_VERSION_V1
+            base["resources"] = [
                 {"kind": entry.kind, "name": entry.name, "id": entry.id}
                 for entry in self.resources
-            ],
+            ]
+            return base
+        if self.version != _RECEIPT_VERSION_V2:
+            raise _EvidenceError("receipt version is unsupported")
+        base["version"] = _RECEIPT_VERSION_V2
+        base["resources"] = [
+            {
+                "kind": entry.kind, "name": entry.name, "id": entry.id,
+                "token": entry.token,
+            }
+            for entry in self.resources
+        ]
+        base["pending"] = None if self.pending is None else {
+            "kind": self.pending.kind,
+            "name": self.pending.name,
+            "token": self.pending.token,
         }
+        return base
 
 
 def _reference_record(reference: _Reference) -> dict[str, str]:
@@ -1155,13 +1209,37 @@ def _validate_receipt(
     pinned_plan: _ReadinessPlan,
     pinned_exports: Sequence[_ExportPlan],
 ) -> _Receipt:
-    if not isinstance(value, dict) or set(value) != {
-        "version", "operation_id", "fixture_id", "instance_id", "topology_digest",
-        "binding_digest", "namespace", "image", "readiness", "exports", "resources",
-    }:
+    if not isinstance(value, dict):
         raise _EvidenceError("receipt has an invalid field set")
-    if value["version"] != _RECEIPT_VERSION:
+    version = value.get("version")
+    # ``True``, ``1.0`` and ``2.0`` compare equal to the integer versions but
+    # are not durable receipt versions. Require the exact JSON integer before
+    # dispatch so a non-integral value cannot select a decoder.
+    if type(version) is not int:
         raise _EvidenceError("receipt version is unsupported")
+    if version == _RECEIPT_VERSION_V1:
+        return _validate_receipt_v1(value, authority, pinned_plan, pinned_exports)
+    if version == _RECEIPT_VERSION_V2:
+        return _validate_receipt_v2(value, authority, pinned_plan, pinned_exports)
+    raise _EvidenceError("receipt version is unsupported")
+
+
+_RECEIPT_FIELDS = {
+    "version", "operation_id", "fixture_id", "instance_id", "topology_digest",
+    "binding_digest", "namespace", "image", "readiness", "exports", "resources",
+}
+
+
+def _validate_receipt_common(
+    value: dict,
+    authority: _Authority,
+    pinned_plan: _ReadinessPlan,
+    pinned_exports: Sequence[_ExportPlan],
+    *,
+    expected_fields: set[str],
+) -> tuple[dict, _ReadinessPlan, tuple[_ExportPlan, ...]]:
+    if set(value) != expected_fields:
+        raise _EvidenceError("receipt has an invalid field set")
     for key, expected in (
         ("operation_id", authority.operation_id),
         ("fixture_id", authority.fixture_id),
@@ -1223,15 +1301,34 @@ def _validate_receipt(
         raise _EvidenceError("receipt readiness does not match the pinned declaration")
     if _export_binding(plans) != _export_binding(pinned_exports):
         raise _EvidenceError("receipt exports do not match the pinned declaration")
-    resources = value["resources"]
-    if not isinstance(resources, list):
-        raise _EvidenceError("receipt resources are malformed")
-    checked: list[_Resource] = []
-    expected_names = {
+    return image, plan, tuple(plans)
+
+
+def _resource_names(authority: _Authority) -> dict[str, str]:
+    return {
         "container": authority.container_name,
         "network": authority.network_name,
         "volume": authority.volume_name,
     }
+
+
+def _validate_receipt_v1(
+    value: dict,
+    authority: _Authority,
+    pinned_plan: _ReadinessPlan,
+    pinned_exports: Sequence[_ExportPlan],
+) -> _Receipt:
+    if value.get("version") != _RECEIPT_VERSION_V1:
+        raise _EvidenceError("receipt version is unsupported")
+    image, plan, plans = _validate_receipt_common(
+        value, authority, pinned_plan, pinned_exports,
+        expected_fields=_RECEIPT_FIELDS,
+    )
+    resources = value["resources"]
+    if not isinstance(resources, list):
+        raise _EvidenceError("receipt resources are malformed")
+    checked: list[_Resource] = []
+    expected_names = _resource_names(authority)
     seen: set[str] = set()
     for entry in resources:
         if not isinstance(entry, dict) or set(entry) != {"kind", "name", "id"}:
@@ -1259,8 +1356,87 @@ def _validate_receipt(
             authority.image_reference, authority.image_digest, image["id"]
         ),
         readiness=plan,
-        exports=tuple(plans),
+        exports=plans,
         resources=tuple(checked),
+        version=_RECEIPT_VERSION_V1,
+    )
+
+
+def _validate_receipt_v2(
+    value: dict,
+    authority: _Authority,
+    pinned_plan: _ReadinessPlan,
+    pinned_exports: Sequence[_ExportPlan],
+) -> _Receipt:
+    if value.get("version") != _RECEIPT_VERSION_V2:
+        raise _EvidenceError("receipt version is unsupported")
+    image, plan, plans = _validate_receipt_common(
+        value, authority, pinned_plan, pinned_exports,
+        expected_fields=_RECEIPT_FIELDS | {"pending"},
+    )
+    resources = value["resources"]
+    if not isinstance(resources, list):
+        raise _EvidenceError("receipt resources are malformed")
+    # The creation order has a fixed finite length. Bound the list before any
+    # indexed lookup so an oversized private receipt is refused as invalid
+    # evidence rather than raising an uncaught IndexError.
+    if len(resources) > len(_CREATION_ORDER):
+        raise _EvidenceError("receipt resource order is malformed")
+    expected_names = _resource_names(authority)
+    checked: list[_Resource] = []
+    tokens: set[str] = set()
+    for index, entry in enumerate(resources):
+        if not isinstance(entry, dict) or set(entry) != {"kind", "name", "id", "token"}:
+            raise _EvidenceError("receipt resources are malformed")
+        kind, name, identifier = entry["kind"], entry["name"], entry["id"]
+        token = entry["token"]
+        if kind not in _KINDS or kind != _CREATION_ORDER[index] or name != expected_names[kind]:
+            raise _EvidenceError("receipt resource identity or order is malformed")
+        if type(identifier) is not str or not identifier:
+            raise _EvidenceError("receipt resource identity is malformed")
+        if kind == "volume":
+            if identifier != name:
+                raise _EvidenceError("receipt volume identity is malformed")
+        elif not _IMAGE_ID.fullmatch(identifier):
+            raise _EvidenceError("receipt resource identity is malformed")
+        if type(token) is not str or not _TOKEN.fullmatch(token) or token in tokens:
+            raise _EvidenceError("receipt resource correlation token is malformed")
+        tokens.add(token)
+        checked.append(_Resource(kind, name, identifier, token))
+    pending_value = value["pending"]
+    pending: _Pending | None = None
+    if pending_value is not None:
+        if not isinstance(pending_value, dict) or set(pending_value) != {"kind", "name", "token"}:
+            raise _EvidenceError("receipt pending creation is malformed")
+        kind, name, token = pending_value["kind"], pending_value["name"], pending_value["token"]
+        next_kind = _CREATION_ORDER[len(checked)] if len(checked) < len(_CREATION_ORDER) else None
+        if (
+            kind not in _KINDS
+            or kind != next_kind
+            or name != expected_names[kind]
+            or type(token) is not str
+            or not _TOKEN.fullmatch(token)
+            or token in tokens
+        ):
+            raise _EvidenceError("receipt pending creation is malformed")
+        pending = _Pending(kind, name, token)
+    elif len(checked) > len(_CREATION_ORDER):
+        raise _EvidenceError("receipt resource order is malformed")
+    return _Receipt(
+        operation_id=authority.operation_id,
+        fixture_id=authority.fixture_id,
+        instance_id=authority.instance_id,
+        topology_digest=authority.topology_digest,
+        binding_digest=authority.binding_digest,
+        namespace=authority.namespace,
+        image=_ImageIdentity(
+            authority.image_reference, authority.image_digest, image["id"]
+        ),
+        readiness=plan,
+        exports=plans,
+        resources=tuple(checked),
+        version=_RECEIPT_VERSION_V2,
+        pending=pending,
     )
 
 
@@ -1310,10 +1486,16 @@ def _fixture_labels(value: object) -> dict[str, str]:
     return observed
 
 
-def _expected_fixture_labels(authority: _Authority, kind: str) -> dict[str, str]:
+def _expected_fixture_labels(
+    authority: _Authority, kind: str, token: str | None = None
+) -> dict[str, str]:
     expected = authority.labels(kind)
     if set(expected) != set(_LABEL_KEYS):
         raise _VerificationError("expected labels are malformed")
+    if token is not None:
+        if type(token) is not str or not _TOKEN.fullmatch(token):
+            raise _VerificationError("expected correlation token is malformed")
+        expected[_TOKEN_LABEL] = token
     return expected
 
 
@@ -1338,7 +1520,10 @@ def _verify_volume_options(value: object) -> None:
     raise _VerificationError("volume backing options are not admitted")
 
 
-def _verify_volume(observed: object, authority: _Authority, *, resource_id: str | None) -> str:
+def _verify_volume(
+    observed: object, authority: _Authority, *, resource_id: str | None,
+    token: str | None = None,
+) -> str:
     if not isinstance(observed, Mapping):
         raise _VerificationError("volume inspection is malformed")
     if observed.get("Name") != authority.volume_name:
@@ -1351,7 +1536,9 @@ def _verify_volume(observed: object, authority: _Authority, *, resource_id: str 
     if anonymous is not None and anonymous is not False:
         raise _VerificationError("anonymous volume is not an owned resource")
     _verify_volume_options(observed.get("Options"))
-    if _fixture_labels(observed.get("Labels")) != _expected_fixture_labels(authority, "volume"):
+    if _fixture_labels(observed.get("Labels")) != _expected_fixture_labels(
+        authority, "volume", token
+    ):
         raise _VerificationError("volume labels do not match")
     mountpoint = observed.get("Mountpoint")
     if type(mountpoint) is not str or not mountpoint.startswith("/"):
@@ -1359,7 +1546,10 @@ def _verify_volume(observed: object, authority: _Authority, *, resource_id: str 
     return authority.volume_name
 
 
-def _verify_network(observed: object, authority: _Authority, *, resource_id: str | None) -> str:
+def _verify_network(
+    observed: object, authority: _Authority, *, resource_id: str | None,
+    token: str | None = None,
+) -> str:
     if not isinstance(observed, Mapping):
         raise _VerificationError("network inspection is malformed")
     if observed.get("name") != authority.network_name:
@@ -1371,7 +1561,9 @@ def _verify_network(observed: object, authority: _Authority, *, resource_id: str
         raise _VerificationError("network identity does not match the receipt")
     if observed.get("driver") != "bridge" or observed.get("internal") is not False:
         raise _VerificationError("network driver or isolation is not admitted")
-    if _fixture_labels(observed.get("labels")) != _expected_fixture_labels(authority, "network"):
+    if _fixture_labels(observed.get("labels")) != _expected_fixture_labels(
+        authority, "network", token
+    ):
         raise _VerificationError("network labels do not match")
     interface = observed.get("network_interface")
     if type(interface) is not str or not interface:
@@ -1470,6 +1662,7 @@ def _verify_container(
     *,
     credentials: _Credentials | None,
     resource_id: str | None,
+    token: str | None = None,
 ) -> tuple[str, bool, str | None]:
     if not isinstance(observed, Mapping):
         raise _VerificationError("container inspection is malformed")
@@ -1493,7 +1686,9 @@ def _verify_container(
         raise _VerificationError("container inspection is incomplete")
     assert isinstance(config, Mapping) and isinstance(host, Mapping)
     assert isinstance(state, Mapping) and isinstance(settings, Mapping)
-    if _fixture_labels(config.get("Labels")) != _expected_fixture_labels(authority, "container"):
+    if _fixture_labels(config.get("Labels")) != _expected_fixture_labels(
+        authority, "container", token
+    ):
         raise _VerificationError("container labels do not match")
     _verify_environment(config, authority, credentials)
     expected_ports = _expected_ports(authority.binding)
@@ -1668,6 +1863,7 @@ class PodmanComposeFixtureProvider:
             image=image,
             readiness=readiness,
             exports=exports,
+            version=_RECEIPT_VERSION_V2,
         )
         self._save_receipt(context, receipt)
 
@@ -1679,10 +1875,13 @@ class PodmanComposeFixtureProvider:
         self._start_container(authority, receipt, deadline)
         observed = self._inspect_kind("container", authority.container_name, deadline, "FIXTURE_PROVISION_FAILED")
         try:
+            container_resource = self._require_resource(receipt, "container")
+            network_resource = self._require_resource(receipt, "network")
             identifier, running, _health = _verify_container(
                 observed, authority, receipt.image,
                 credentials=credentials,
-                resource_id=self._require_resource(receipt, "container").id,
+                resource_id=container_resource.id,
+                token=container_resource.token or None,
             )
             if not running:
                 raise _VerificationError("container is not running")
@@ -1691,7 +1890,8 @@ class PodmanComposeFixtureProvider:
             )
             _verify_network(
                 network, authority,
-                resource_id=self._require_resource(receipt, "network").id,
+                resource_id=network_resource.id,
+                token=network_resource.token or None,
             )
             if self._network_attachments(authority.network_name, deadline) != (identifier,):
                 raise _VerificationError("network attachment does not match")
@@ -1727,9 +1927,12 @@ class PodmanComposeFixtureProvider:
             raise _fail("FIXTURE_IDENTITY_MISMATCH")
         self._verify_handle(handle, authority, receipt)
         credentials = self._read_credentials(context)
-        container_id = self._require_resource(receipt, "container").id
-        network_id = self._require_resource(receipt, "network").id
-        volume_id = self._require_resource(receipt, "volume").id
+        container_resource = self._require_resource(receipt, "container")
+        network_resource = self._require_resource(receipt, "network")
+        volume_resource = self._require_resource(receipt, "volume")
+        container_id = container_resource.id
+        network_id = network_resource.id
+        volume_id = volume_resource.id
         try:
             container = self._inspect_kind(
                 "container", authority.container_name, deadline, "FIXTURE_READINESS_FAILED"
@@ -1737,19 +1940,26 @@ class PodmanComposeFixtureProvider:
             _identifier, running, health = _verify_container(
                 container, authority, receipt.image,
                 credentials=credentials, resource_id=container_id,
+                token=container_resource.token or None,
             )
             if not running or health == "unhealthy":
                 raise _VerificationError("container is not running healthy")
             network = self._inspect_kind(
                 "network", authority.network_name, deadline, "FIXTURE_READINESS_FAILED"
             )
-            _verify_network(network, authority, resource_id=network_id)
+            _verify_network(
+                network, authority, resource_id=network_id,
+                token=network_resource.token or None,
+            )
             if self._network_attachments(authority.network_name, deadline) != (container_id,):
                 raise _VerificationError("network attachment does not match")
             volume = self._inspect_kind(
                 "volume", authority.volume_name, deadline, "FIXTURE_READINESS_FAILED"
             )
-            _verify_volume(volume, authority, resource_id=volume_id)
+            _verify_volume(
+                volume, authority, resource_id=volume_id,
+                token=volume_resource.token or None,
+            )
             if self._volume_consumers(authority.volume_name, deadline) != (container_id,):
                 raise _VerificationError("volume consumer does not match")
             readiness_values = _resolve_readiness_with_binding(
@@ -1838,37 +2048,54 @@ class PodmanComposeFixtureProvider:
             return FixtureStatus.UNKNOWN
         credentials = self._credentials_for_inspection(context)
         present = {kind: code == 0 for kind, code in presence.items()}
-        if present["container"] and not (present["network"] and present["volume"]):
+        admitted = {resource.kind: resource for resource in receipt.resources}
+        pending = receipt.pending if receipt.version == _RECEIPT_VERSION_V2 else None
+        expected_present = set(admitted)
+        if pending is not None:
+            expected_present.add(pending.kind)
+        if any(kind for kind, value in present.items() if value and kind not in expected_present):
             return FixtureStatus.UNKNOWN
         try:
             container_id: str | None = None
-            if present["container"]:
-                container_id = self._prove_present(
-                    "container", authority, receipt, credentials, deadline
+            running = False
+            health: str | None = None
+            for kind in _CREATION_ORDER:
+                resource = admitted.get(kind)
+                if resource is None or not present[kind]:
+                    continue
+                identifier, running, health = self._prove_resource(
+                    kind, authority, resource, receipt.image, credentials, deadline
                 )
+                if kind == "container":
+                    container_id = identifier
+            if pending is not None and present[pending.kind]:
+                if pending.kind in ("network", "container") and not present["volume"]:
+                    return FixtureStatus.UNKNOWN
+                if pending.kind == "container" and not present["network"]:
+                    return FixtureStatus.UNKNOWN
+                if pending.kind == "container" and credentials is None:
+                    return FixtureStatus.UNKNOWN
+                identifier, running, health = self._prove_pending(
+                    authority, receipt, credentials, deadline
+                )
+                if pending.kind == "container":
+                    container_id = identifier
+            if present["container"] and not (present["network"] and present["volume"]):
+                return FixtureStatus.UNKNOWN
+            if present["container"] and container_id is None:
+                return FixtureStatus.UNKNOWN
             if present["network"]:
-                self._prove_present(
-                    "network", authority, receipt, credentials, deadline
-                )
                 attachments = self._network_attachments(authority.network_name, deadline)
                 if attachments != (() if container_id is None else (container_id,)):
                     return FixtureStatus.UNKNOWN
             if present["volume"]:
-                self._prove_present(
-                    "volume", authority, receipt, credentials, deadline
-                )
                 consumers = self._volume_consumers(authority.volume_name, deadline)
                 if consumers != (() if container_id is None else (container_id,)):
                     return FixtureStatus.UNKNOWN
+            if pending is not None:
+                return FixtureStatus.PROVISIONING
             if container_id is None:
                 return FixtureStatus.PROVISIONING
-            observed = self._inspect_kind(
-                "container", authority.container_name, deadline, "FIXTURE_CLEANUP_UNCERTAIN"
-            )
-            _identifier, running, health = _verify_container(
-                observed, authority, receipt.image,
-                credentials=credentials, resource_id=container_id,
-            )
             if not running or health == "unhealthy":
                 return FixtureStatus.FAILED
             return FixtureStatus.READY
@@ -1909,7 +2136,36 @@ class PodmanComposeFixtureProvider:
             raise _fail("FIXTURE_CLEANUP_UNCERTAIN")
         credentials = self._credentials_for_inspection(context)
         present = {kind: code == 0 for kind, code in presence.items()}
+        admitted = {resource.kind: resource for resource in receipt.resources}
+        pending = receipt.pending if receipt.version == _RECEIPT_VERSION_V2 else None
+        expected_present = set(admitted)
+        if pending is not None:
+            expected_present.add(pending.kind)
+        if any(kind for kind, value in present.items() if value and kind not in expected_present):
+            raise _fail("FIXTURE_CLEANUP_UNCERTAIN")
         try:
+            if pending is not None:
+                if present[pending.kind]:
+                    if pending.kind in ("network", "container") and not present["volume"]:
+                        raise _EvidenceError("pending predecessor is absent")
+                    if pending.kind == "container" and not present["network"]:
+                        raise _EvidenceError("pending predecessor is absent")
+                    if pending.kind == "container" and credentials is None:
+                        raise _EvidenceError("pending container credentials are unavailable")
+                    # Persist the exact inspected identity and clear the pending
+                    # record before any stop or removal.
+                    identifier, _running, _health = self._prove_pending(
+                        authority, receipt, credentials, deadline
+                    )
+                    receipt = receipt.with_resource(_Resource(
+                        pending.kind, pending.name, identifier, pending.token
+                    ))
+                    self._save_receipt(context, receipt)
+                else:
+                    # The pending name is definitely absent; clear that intent
+                    # before any predecessor cleanup.
+                    receipt = receipt.without_pending()
+                    self._save_receipt(context, receipt)
             if present["container"]:
                 container = self._require_resource(receipt, "container")
                 self._require_resource(receipt, "network")
@@ -2059,24 +2315,44 @@ class PodmanComposeFixtureProvider:
             raise _fail(code)
         return _ImageIdentity(authority.image_reference, authority.image_digest, image_id)
 
+    def _pending_create(
+        self, context: FixtureContext, authority: _Authority, receipt: _Receipt,
+        kind: str,
+    ) -> _Receipt:
+        name = {
+            "volume": authority.volume_name,
+            "network": authority.network_name,
+            "container": authority.container_name,
+        }[kind]
+        pending = _Pending(kind, name, secrets.token_hex(16))
+        receipt = receipt.with_pending(pending)
+        self._save_receipt(context, receipt)
+        return receipt
+
     def _create_volume(
         self, context: FixtureContext, authority: _Authority, receipt: _Receipt,
         deadline: float,
     ) -> _Receipt:
         name = authority.volume_name
         self._require_absent("volume", name, deadline)
+        receipt = self._pending_create(context, authority, receipt, "volume")
+        pending = receipt.pending
+        assert pending is not None and pending.kind == "volume"
         argv = ["volume", "create"]
         for key, value in sorted(authority.labels("volume").items()):
             argv.extend(["--label", f"{key}={value}"])
+        argv.extend(["--label", f"{_TOKEN_LABEL}={pending.token}"])
         argv.append(name)
         result = self._call_expect(argv, deadline, "FIXTURE_PROVISION_FAILED")
         try:
             observed = self._inspect_kind("volume", name, deadline, "FIXTURE_PROVISION_FAILED")
-            identifier = _verify_volume(observed, authority, resource_id=None)
+            identifier = _verify_volume(
+                observed, authority, resource_id=None, token=pending.token
+            )
             _create_acknowledgement(result.stdout, identifier)
         except (_VerificationError, FixtureLifecycleError):
             raise _fail("FIXTURE_PROVISION_FAILED") from None
-        receipt = receipt.with_resource(_Resource("volume", name, name))
+        receipt = receipt.with_resource(_Resource("volume", name, name, pending.token))
         self._save_receipt(context, receipt)
         return receipt
 
@@ -2086,20 +2362,28 @@ class PodmanComposeFixtureProvider:
     ) -> _Receipt:
         name = authority.network_name
         self._require_absent("network", name, deadline)
+        receipt = self._pending_create(context, authority, receipt, "network")
+        pending = receipt.pending
+        assert pending is not None and pending.kind == "network"
         argv = ["network", "create", "--driver", "bridge"]
         for key, value in sorted(authority.labels("network").items()):
             argv.extend(["--label", f"{key}={value}"])
+        argv.extend(["--label", f"{_TOKEN_LABEL}={pending.token}"])
         argv.append(name)
         result = self._call_expect(argv, deadline, "FIXTURE_PROVISION_FAILED")
         try:
             observed = self._inspect_kind("network", name, deadline, "FIXTURE_PROVISION_FAILED")
-            identifier = _verify_network(observed, authority, resource_id=None)
+            identifier = _verify_network(
+                observed, authority, resource_id=None, token=pending.token
+            )
             # Podman 4.9.3 acknowledges network creation with its exact name;
             # typed inspection above binds that name to the receipt identity.
             _create_acknowledgement(result.stdout, name)
         except (_VerificationError, FixtureLifecycleError):
             raise _fail("FIXTURE_PROVISION_FAILED") from None
-        receipt = receipt.with_resource(_Resource("network", name, identifier))
+        receipt = receipt.with_resource(
+            _Resource("network", name, identifier, pending.token)
+        )
         self._save_receipt(context, receipt)
         return receipt
 
@@ -2109,6 +2393,9 @@ class PodmanComposeFixtureProvider:
     ) -> _Receipt:
         name = authority.container_name
         self._require_absent("container", name, deadline)
+        receipt = self._pending_create(context, authority, receipt, "container")
+        pending = receipt.pending
+        assert pending is not None and pending.kind == "container"
         argv = [
             "create", "--name", name, "--pull=never", "--image-volume=ignore",
             "--network", authority.network_name,
@@ -2117,6 +2404,7 @@ class PodmanComposeFixtureProvider:
         ]
         for key, value in sorted(authority.labels("container").items()):
             argv.extend(["--label", f"{key}={value}"])
+        argv.extend(["--label", f"{_TOKEN_LABEL}={pending.token}"])
         for env_name, env_value in authority.non_secret_environment:
             argv.extend(["--env", f"{env_name}={env_value}"])
         for variable, host_port, container_port in authority.ports:
@@ -2144,12 +2432,18 @@ class PodmanComposeFixtureProvider:
             )
             identifier, _running, _health = _verify_container(
                 observed, authority, receipt.image,
-                credentials=credentials, resource_id=None,
+                credentials=credentials, resource_id=None, token=pending.token,
             )
+            if self._network_attachments(authority.network_name, deadline) != (identifier,):
+                raise _VerificationError("network attachment does not match")
+            if self._volume_consumers(authority.volume_name, deadline) != (identifier,):
+                raise _VerificationError("volume consumer does not match")
             _create_acknowledgement(result.stdout, identifier)
         except (_VerificationError, FixtureLifecycleError):
             raise _fail("FIXTURE_PROVISION_FAILED") from None
-        receipt = receipt.with_resource(_Resource("container", name, identifier))
+        receipt = receipt.with_resource(
+            _Resource("container", name, identifier, pending.token)
+        )
         self._save_receipt(context, receipt)
         return receipt
 
@@ -2207,12 +2501,8 @@ class PodmanComposeFixtureProvider:
         container = self._require_resource(receipt, "container")
         self._require_resource(receipt, "network")
         self._require_resource(receipt, "volume")
-        observed = self._inspect_kind(
-            "container", authority.container_name, deadline, "FIXTURE_CLEANUP_UNCERTAIN"
-        )
-        identifier, running, _health = _verify_container(
-            observed, authority, receipt.image,
-            credentials=credentials, resource_id=container.id,
+        identifier, running, _health = self._prove_resource(
+            "container", authority, container, receipt.image, credentials, deadline
         )
         self._prove_present("network", authority, receipt, credentials, deadline)
         if self._network_attachments(authority.network_name, deadline) != (container.id,):
@@ -2222,11 +2512,10 @@ class PodmanComposeFixtureProvider:
             raise _EvidenceError("volume consumer does not match")
         return identifier, running
 
-    def _prove_present(
-        self, kind: str, authority: _Authority, receipt: _Receipt,
-        credentials: _Credentials | None, deadline: float,
-    ) -> str:
-        resource = self._require_resource(receipt, kind)
+    def _prove_resource(
+        self, kind: str, authority: _Authority, resource: _Resource,
+        image: _ImageIdentity, credentials: _Credentials | None, deadline: float,
+    ) -> tuple[str, bool, str | None]:
         observed = self._inspect_kind(
             kind,
             {
@@ -2237,17 +2526,66 @@ class PodmanComposeFixtureProvider:
             deadline,
             "FIXTURE_CLEANUP_UNCERTAIN",
         )
+        token = resource.token or None
         if kind == "container":
-            identifier, _running, _health = _verify_container(
-                observed, authority, receipt.image,
-                credentials=credentials, resource_id=resource.id,
+            identifier, running, health = _verify_container(
+                observed, authority, image,
+                credentials=credentials, resource_id=resource.id, token=token,
             )
-            return identifier
+            return identifier, running, health
         if kind == "network":
-            return _verify_network(observed, authority, resource_id=resource.id)
+            return _verify_network(
+                observed, authority, resource_id=resource.id, token=token
+            ), False, None
         if kind == "volume":
-            return _verify_volume(observed, authority, resource_id=resource.id)
+            return _verify_volume(
+                observed, authority, resource_id=resource.id, token=token
+            ), False, None
         raise _EvidenceError("resource kind is invalid")
+
+    def _prove_pending(
+        self, authority: _Authority, receipt: _Receipt,
+        credentials: _Credentials | None, deadline: float,
+    ) -> tuple[str, bool, str | None]:
+        pending = receipt.pending
+        if pending is None:
+            raise _EvidenceError("pending creation is absent")
+        observed = self._inspect_kind(
+            pending.kind,
+            {
+                "container": authority.container_name,
+                "network": authority.network_name,
+                "volume": authority.volume_name,
+            }[pending.kind],
+            deadline,
+            "FIXTURE_CLEANUP_UNCERTAIN",
+        )
+        if pending.kind == "container":
+            if credentials is None:
+                raise _EvidenceError("pending container credentials are unavailable")
+            return _verify_container(
+                observed, authority, receipt.image,
+                credentials=credentials, resource_id=None, token=pending.token,
+            )
+        if pending.kind == "network":
+            return _verify_network(
+                observed, authority, resource_id=None, token=pending.token
+            ), False, None
+        if pending.kind == "volume":
+            return _verify_volume(
+                observed, authority, resource_id=None, token=pending.token
+            ), False, None
+        raise _EvidenceError("resource kind is invalid")
+
+    def _prove_present(
+        self, kind: str, authority: _Authority, receipt: _Receipt,
+        credentials: _Credentials | None, deadline: float,
+    ) -> str:
+        resource = self._require_resource(receipt, kind)
+        identifier, _running, _health = self._prove_resource(
+            kind, authority, resource, receipt.image, credentials, deadline
+        )
+        return identifier
 
     # -- private evidence --------------------------------------------------
 

@@ -714,9 +714,22 @@ connection namespace must equal that allocation before workload admission;
 may perform only proven local scratch cleanup without provider calls. After
 `PROVISIONING` or any possible provider effect, missing or inconsistent pins are
 `UNCERTAIN`, retained and never authorize inspect, destroy or a `CLEANED`
-claim. These contracts establish admission evidence only: authenticated probes,
-Compose semantics, runtime comparison, owned Podman effects and real crash
-qualification remain deferred to FIXTURE-03-B through FIXTURE-03-E.
+claim. These contracts establish admission evidence only.
+
+FIXTURE-03-D adds the internal owned Podman provider; FIXTURE-03-E qualifies
+crash recovery and foreign-resource safety. New provisions use a v2 private
+provider receipt with one durable pending creation record before each volume,
+network and container effect, including the exact allocated name and a fresh
+correlation token also present as a label. A successful create persists the
+exact inspected ID and clears pending before the next create or start. Recovery
+proves the original pinned source snapshot, topology, binding, image and
+allocation, adopts a pending resource only after the full typed proof, persists
+the newly inspected ID before any removal, and re-proves it at each destructive
+boundary. A v1 receipt remains readable only for its saved exact IDs. Missing
+or ambiguous evidence leaves `UNCERTAIN` or `CLEANUP_PENDING`, never `CLEANED`;
+borrowed external recovery releases only local scratch and never reprobes,
+creates, deletes or reuses its namespace. Public fixture execution remains
+unavailable.
 
 ## Read-only diagnostic collection
 
