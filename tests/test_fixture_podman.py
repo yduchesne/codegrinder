@@ -2874,3 +2874,125 @@ def test_v2_private_receipt_pending_intent_and_strict_order(tmp_path):
     record["version"] = fp._RECEIPT_VERSION_V2
     with pytest.raises(fp._EvidenceError):
         validate(record)
+
+
+def test_f1_v2_receipt_resource_count_and_exact_version_bounds(tmp_path):
+    spec, _context, authority, credentials = _helper_authority(tmp_path)
+    fp = fixture_podman
+    readiness = fp._readiness_plan(spec, authority, credentials)[0]
+    exports = fp._export_plans(spec, authority, credentials)[0]
+    tokens = [f"{index:032x}" for index in range(1, 5)]
+    base = fp._Receipt(
+        operation_id=authority.operation_id,
+        fixture_id=authority.fixture_id,
+        instance_id=authority.instance_id,
+        topology_digest=authority.topology_digest,
+        binding_digest=authority.binding_digest,
+        namespace=authority.namespace,
+        image=fp._ImageIdentity(
+            authority.image_reference, authority.image_digest, "a" * 64
+        ),
+        readiness=readiness,
+        exports=exports,
+        version=fp._RECEIPT_VERSION_V2,
+    )
+
+    def validate(record):
+        return fp._validate_receipt(record, authority, readiness, exports)
+
+    ordered = [
+        fp._Resource("volume", authority.volume_name, authority.volume_name, tokens[0]),
+        fp._Resource("network", authority.network_name, "b" * 64, tokens[1]),
+        fp._Resource("container", authority.container_name, "c" * 64, tokens[2]),
+    ]
+    for count in range(4):
+        record = base.as_record()
+        record["resources"] = [
+            {
+                "kind": item.kind, "name": item.name, "id": item.id,
+                "token": item.token,
+            }
+            for item in ordered[:count]
+        ]
+        record["pending"] = None
+        decoded = validate(record)
+        assert [item.kind for item in decoded.resources] == [
+            item.kind for item in ordered[:count]
+        ]
+
+    # One resource beyond the fixed creation order must be typed invalid
+    # evidence, not an uncaught IndexError. All pins and other fields remain
+    # valid so a pin or field failure cannot mask the count boundary.
+    oversized = base.as_record()
+    oversized["resources"] = [
+        {
+            "kind": item.kind, "name": item.name, "id": item.id,
+            "token": item.token,
+        }
+        for item in ordered
+    ] + [{
+        "kind": "volume", "name": authority.volume_name,
+        "id": authority.volume_name, "token": tokens[3],
+    }]
+    oversized["pending"] = None
+    with pytest.raises(fp._EvidenceError):
+        validate(oversized)
+
+    # Only exact JSON integers may select a receipt decoder.
+    v1 = fp._Receipt(
+        operation_id=authority.operation_id,
+        fixture_id=authority.fixture_id,
+        instance_id=authority.instance_id,
+        topology_digest=authority.topology_digest,
+        binding_digest=authority.binding_digest,
+        namespace=authority.namespace,
+        image=base.image,
+        readiness=readiness,
+        exports=exports,
+        resources=(ordered[0],),
+        version=fp._RECEIPT_VERSION_V1,
+    )
+    for version in (True, 1.0):
+        record = v1.as_record()
+        record["version"] = version
+        with pytest.raises(fp._EvidenceError):
+            validate(record)
+    record = base.as_record()
+    record["version"] = 2.0
+    with pytest.raises(fp._EvidenceError):
+        validate(record)
+
+
+def test_f1_oversized_on_disk_receipt_refuses_inspect_destroy_and_cleanup(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake, state_dir=state)
+        path = prepared.scratch / "fixture-receipt.json"
+        payload = json.loads(path.read_text())
+        volume = prepared.record["binding"]["volume_name"]
+        payload["resources"].append({
+            "kind": "volume", "name": volume, "id": volume,
+            "token": "0" * 32,
+        })
+        path.write_text(json.dumps(payload))
+        os.chmod(path, 0o600)
+        context = prepared.manager._context(prepared.record, 60)
+        assert prepared.provider.inspect(
+            prepared.spec, context
+        ) is FixtureStatus.UNKNOWN
+        with pytest.raises(FixtureLifecycleError) as exc:
+            prepared.provider.destroy(prepared.spec, context)
+        assert exc.value.code == "FIXTURE_CLEANUP_UNCERTAIN"
+        start = len(fake.calls)
+        with pytest.raises(FixtureCleanupError):
+            prepared.session.abort()
+        _assert_no_destructive_effect(fake, start)
+        assert prepared.scratch.exists()
+        record = FixtureStore(state).read_instance(prepared.instance_id)
+        assert record is not None
+        assert record["phase"] != FixturePhase.CLEANED.value
+        operation = FixtureStore(state).read_operation(prepared.operation_id)
+        assert operation is not None
+        assert prepared.instance_id in operation["cleanup"]["retained_instance_ids"]

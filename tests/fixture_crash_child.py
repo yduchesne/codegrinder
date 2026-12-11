@@ -8,10 +8,13 @@ fresh manager/provider/recovery instance under a newly acquired lock.
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 from codegrinder import engine, fixture_external, fixture_podman
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
@@ -30,10 +33,134 @@ from codegrinder.recovery import process_identity
 from fixture_podman_support import GitRepo, spec_for
 
 EXIT_CODE = 73
+# A distinct status proves the child reached the selected crash hook instead of
+# silently falling off the end of a case that never fired.
+MISSED_FAULT_EXIT_CODE = 74
+_MAX_EXTERNAL_STDIN = 4096
+_EXTERNAL_FIELDS = ("endpoint", "region", "access_key", "secret_key")
 
 
 def _crash() -> None:
     os._exit(EXIT_CODE)
+
+
+def _missed() -> NoReturn:
+    os._exit(MISSED_FAULT_EXIT_CODE)
+
+
+def _input_refused() -> NoReturn:
+    # Never echo, print or include the supplied payload in an exception.
+    raise SystemExit(2)
+
+
+def _read_external_ambient() -> dict[str, str]:
+    """Read bounded transient credentials from stdin, never from argv."""
+    payload = sys.stdin.buffer.read(_MAX_EXTERNAL_STDIN + 1)
+    if len(payload) > _MAX_EXTERNAL_STDIN:
+        _input_refused()
+    try:
+        value = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        _input_refused()
+    if not isinstance(value, dict) or set(value) != set(_EXTERNAL_FIELDS):
+        _input_refused()
+    for key in _EXTERNAL_FIELDS:
+        item = value[key]
+        if type(item) is not str or not item:
+            _input_refused()
+    ambient_names = {
+        "endpoint": "FIXTURE_ENDPOINT",
+        "region": "FIXTURE_REGION",
+        "access_key": "FIXTURE_ACCESS_KEY",
+        "secret_key": "FIXTURE_SECRET_KEY",
+    }
+    return {ambient_names[key]: value[key] for key in _EXTERNAL_FIELDS}
+
+
+def _write_launch_marker(path: Path, identity: dict) -> None:
+    """Durably record only the non-secret process identity for the parent."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(
+        path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600
+    )
+    try:
+        data = json.dumps(
+            identity, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8")
+        os.write(descriptor, data)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+def _spawn_workload() -> subprocess.Popen:
+    return subprocess.Popen(
+        ["sleep", "300"], start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _run_workload(session, fault: str, marker: str | None) -> NoReturn:
+    if fault == "before_launch":
+        def launch():
+            _crash()
+        session.run_workload(
+            qualify=lambda connections: None,
+            admit=lambda: None,
+            launch=launch,
+            quiesce=lambda identity, timeout: None,
+            observe=process_status,
+        )
+        _missed()
+    if fault == "after_launch_before_binding":
+        def launch():
+            process = _spawn_workload()
+            identity = process_identity(process.pid)
+            if not marker:
+                _missed()
+            _write_launch_marker(Path(marker), identity)
+            _crash()
+        session.run_workload(
+            qualify=lambda connections: None,
+            admit=lambda: None,
+            launch=launch,
+            quiesce=lambda identity, timeout: None,
+            observe=process_status,
+        )
+        _missed()
+    if fault == "exited_workload":
+        holder: dict[str, subprocess.Popen] = {}
+
+        def launch():
+            process = _spawn_workload()
+            holder["process"] = process
+            return process_identity(process.pid)
+
+        def quiesce(identity, timeout):
+            process = holder.get("process")
+            if process is None:
+                _missed()
+            os.killpg(identity["pid"], signal.SIGTERM)
+            process.wait(timeout=10)
+            if process_status(identity) != "EXITED":
+                _missed()
+            _crash()
+
+        session.run_workload(
+            qualify=lambda connections: None,
+            admit=lambda: None,
+            launch=launch,
+            quiesce=quiesce,
+            observe=process_status,
+        )
+        _missed()
+    _missed()
 
 
 def _create_kind(command: tuple[str, ...]) -> str | None:
@@ -176,14 +303,19 @@ def _owned(args: argparse.Namespace) -> None:
                 quiesce=lambda identity, timeout: identity.terminate(),
                 observe=process_status,
             )
+        elif args.fault in {
+            "before_launch", "after_launch_before_binding", "exited_workload",
+        }:
+            _run_workload(session, args.fault, args.launch_marker)
         else:
             # The requested boundary did not fire; make the missing injection
             # visible instead of leaving a healthy session behind.
-            _crash()
-    _crash()
+            _missed()
+    _missed()
 
 
 def _external(args: argparse.Namespace) -> None:
+    ambient = _read_external_ambient()
     real_list = fixture_external.probe_s3_list
     real_head = fixture_external.probe_s3_head_absent
 
@@ -230,12 +362,6 @@ def _external(args: argparse.Namespace) -> None:
             "FIXTURE_SECRET_KEY": "${env.FIXTURE_SECRET_KEY}",
         },
     }})["rustfs"]
-    ambient = {
-        "FIXTURE_ENDPOINT": args.endpoint,
-        "FIXTURE_REGION": args.region,
-        "FIXTURE_ACCESS_KEY": args.access_key,
-        "FIXTURE_SECRET_KEY": args.secret_key,
-    }
     store = manager.store
     with engine.single_runner(Path(args.state)):
         original = store.new_instance_id
@@ -252,7 +378,7 @@ def _external(args: argparse.Namespace) -> None:
             )
         finally:
             store.new_instance_id = original  # type: ignore[method-assign]
-    _crash()
+    _missed()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -264,10 +390,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fixture-id", default="rustfs")
     parser.add_argument("--fault", required=True)
     parser.add_argument("--ports", default="")
-    parser.add_argument("--endpoint", default="")
-    parser.add_argument("--region", default="us-east-1")
-    parser.add_argument("--access-key", default="")
-    parser.add_argument("--secret-key", default="")
+    parser.add_argument("--launch-marker", default="")
     parser.add_argument("--instance-id", default="")
     args = parser.parse_args(argv)
     if args.mode == "owned":

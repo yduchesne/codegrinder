@@ -1212,6 +1212,11 @@ def _validate_receipt(
     if not isinstance(value, dict):
         raise _EvidenceError("receipt has an invalid field set")
     version = value.get("version")
+    # ``True``, ``1.0`` and ``2.0`` compare equal to the integer versions but
+    # are not durable receipt versions. Require the exact JSON integer before
+    # dispatch so a non-integral value cannot select a decoder.
+    if type(version) is not int:
+        raise _EvidenceError("receipt version is unsupported")
     if version == _RECEIPT_VERSION_V1:
         return _validate_receipt_v1(value, authority, pinned_plan, pinned_exports)
     if version == _RECEIPT_VERSION_V2:
@@ -1372,6 +1377,11 @@ def _validate_receipt_v2(
     resources = value["resources"]
     if not isinstance(resources, list):
         raise _EvidenceError("receipt resources are malformed")
+    # The creation order has a fixed finite length. Bound the list before any
+    # indexed lookup so an oversized private receipt is refused as invalid
+    # evidence rather than raising an uncaught IndexError.
+    if len(resources) > len(_CREATION_ORDER):
+        raise _EvidenceError("receipt resource order is malformed")
     expected_names = _resource_names(authority)
     checked: list[_Resource] = []
     tokens: set[str] = set()

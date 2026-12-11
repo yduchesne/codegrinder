@@ -496,11 +496,24 @@ class TamperRunner:
         return result if replacement is None else replacement
 
 
-def run_crash_child(*arguments: str, timeout: float = 180.0) -> subprocess.CompletedProcess:
-    """Run the separate crash child with this interpreter and test imports."""
+def run_crash_child(
+    *arguments: str,
+    timeout: float = 180.0,
+    stdin_payload: str | None = None,
+    argv_sink: list[str] | None = None,
+) -> subprocess.CompletedProcess:
+    """Run the separate crash child with this interpreter and test imports.
+
+    Transient credentials travel only over bounded stdin. The exact child argv
+    can be captured for an independent exposure assertion without changing
+    the environment or the child's observable arguments.
+    """
+    command = [sys.executable, str(ROOT / "tests" / "fixture_crash_child.py"), *arguments]
+    if argv_sink is not None:
+        argv_sink.extend(command)
     return subprocess.run(
-        [sys.executable, str(ROOT / "tests" / "fixture_crash_child.py"), *arguments],
-        cwd=ROOT, capture_output=True, text=True, timeout=timeout,
+        command, cwd=ROOT, capture_output=True, text=True, timeout=timeout,
+        input=stdin_payload,
     )
 
 
