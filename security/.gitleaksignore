@@ -1,2 +1,4 @@
 # Synthetic redaction-test sentinel in the frozen FIXTURE-02 candidate; not a credential.
 2b98b0f10cd6434049d015fbb2b059ed80bcab51:tests/test_fixture_lifecycle.py:generic-api-key:41
+# Non-secret glossary wording at commit aeedc46; Gitleaks generic-api-key heuristic, not a credential.
+aeedc46a8ad3e78fe0d93303de02f12be7f9ec86:docs/TERMINOLOGY.md:generic-api-key:294

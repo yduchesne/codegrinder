@@ -853,6 +853,8 @@ def _validate_instance_v2(
     timeout = context["timeout_seconds"]
     if type(timeout) is not int or not 1 <= timeout <= 3600:
         raise _record_error("pinned fixture timeout is invalid")
+    if timeout != spec.startup_timeout_seconds:
+        raise _record_error("pinned fixture timeout does not match its declaration")
     if store is not None and context["private_directory"] != str(store.private / instance_id):
         raise _record_error("pinned fixture private directory escaped lifecycle storage")
     if operation is not None:
@@ -1273,6 +1275,17 @@ class FixtureStore:
                 FixtureRecovery._ordered_instances(operation, scan.instances.get(operation_id, []))
             except FixtureRecordError:
                 identity_invalid = True
+        if not identity_invalid and operation["schema"] == SCHEMA_V2:
+            try:
+                records = []
+                for instance_id in operation["instance_ids"]:
+                    record = self.read_instance(instance_id)
+                    if record is None:
+                        raise _record_error("operation instance record is missing")
+                    records.append(record)
+                _validate_fixture_set(operation, records, store=self)
+            except FixtureLifecycleError:
+                identity_invalid = True
         fixtures = []
         views = []
         for instance_id in operation["instance_ids"]:
@@ -1559,6 +1572,71 @@ def _v2_owned_record(record: Mapping[str, object]) -> bool:
     return record.get("schema") == SCHEMA_V2 and record.get("provider") == "podman-compose"
 
 
+def _validate_fixture_set(
+    operation: object,
+    records: Sequence[dict],
+    *,
+    store: FixtureStore | None = None,
+) -> list[_PinnedFixture]:
+    """Validate one complete operation and its cross-instance allocations.
+
+    Per-instance validation remains authoritative for binding shape, ranges,
+    topology association and within-binding uniqueness. This shared boundary
+    additionally rejects a repeated owned host port or owned resource name
+    anywhere in the operation's complete ordered fixture set.
+    """
+    operation = _validate_operation(operation)
+    expected = operation["instance_ids"]
+    by_id: dict[str, dict] = {}
+    for record in records:
+        instance_id = record.get("instance_id") if isinstance(record, dict) else None
+        if not isinstance(instance_id, str) or instance_id in by_id:
+            raise _record_error("instance record identity is missing or duplicated")
+        by_id[instance_id] = record
+    if set(by_id) != set(expected) or len(by_id) != len(expected):
+        raise _record_error("operation references a missing or foreign instance record")
+    pinned_records: list[_PinnedFixture] = []
+    for sequence, instance_id in enumerate(expected):
+        record = by_id[instance_id]
+        pinned = _validate_instance(
+            record,
+            expected_operation_id=operation["operation_id"],
+            store=store,
+            operation=operation,
+        )
+        if record.get("sequence") != sequence:
+            raise _record_error("instance acquisition order does not match its operation")
+        pinned_records.append(pinned)
+    if operation.get("schema") != SCHEMA_V2:
+        return pinned_records
+    ports: list[int] = []
+    names: list[str] = []
+    for pinned in pinned_records:
+        record = pinned.record
+        if not _v2_owned_record(record):
+            continue
+        binding = record.get("binding")
+        if not isinstance(binding, Mapping):
+            raise _record_error("instance binding attestation is invalid")
+        binding_ports = binding.get("ports")
+        if not isinstance(binding_ports, list):
+            raise _record_error("instance binding attestation is invalid")
+        for entry in binding_ports:
+            if not isinstance(entry, Mapping) or type(entry.get("host_port")) is not int:
+                raise _record_error("instance binding attestation is invalid")
+            ports.append(entry["host_port"])
+        for key in ("container_name", "network_name", "volume_name"):
+            name = binding.get(key)
+            if not isinstance(name, str):
+                raise _record_error("instance binding attestation is invalid")
+            names.append(name)
+    if len(set(ports)) != len(ports):
+        raise _record_error("owned host ports collide across the fixture set")
+    if len(set(names)) != len(names):
+        raise _record_error("owned resource names collide across the fixture set")
+    return pinned_records
+
+
 def _snapshot_identity(record: Mapping[str, object]) -> tuple[str, int, str]:
     snapshot = record.get("snapshot")
     if not isinstance(snapshot, Mapping) or set(snapshot) != {"name", "size", "content_sha256"}:
@@ -1763,6 +1841,19 @@ def _cleanup_operation(
             code="FIXTURE_RECORD_INVALID",
         )
 
+    if isinstance(operation, dict) and operation.get("schema") == SCHEMA_V2:
+        try:
+            _validate_fixture_set(operation, instances, store=store)
+        except FixtureLifecycleError as exc:
+            retained_ids: list[str] = []
+            for record in instances:
+                value = record.get("instance_id") if isinstance(record, Mapping) else None
+                retained_ids.append(value if isinstance(value, str) else "unavailable")
+            return _CleanupReport(
+                FixturePhase.UNCERTAIN.value,
+                retained_instance_ids=retained_ids,
+                code=exc.code,
+            )
     cleaned: list[str] = []
     quarantine = quarantine_if_unproven()
     if quarantine is not None:
@@ -2132,6 +2223,7 @@ class FixtureSession:
                 ):
                     raise self._stale()
                 fresh_records.append(record)
+            _validate_fixture_set(fresh, fresh_records, store=self._store)
             if self._snapshot is None:
                 raise self._stale()
             operation_bytes, record_bytes = self._snapshot
@@ -2926,6 +3018,13 @@ class FixtureManager:
             })
             operation["instance_ids"].append(instance_id)
         try:
+            _validate_fixture_set(operation, records, store=self.store)
+        except FixtureLifecycleError:
+            raise FixtureLifecycleError(
+                "FIXTURE_ADMISSION_FAILED: owned fixture allocations are not unique",
+                pr_id=pr_id, stage=stage, operation_id=operation_id,
+            ) from None
+        try:
             _fixture_record_bytes(operation)
             _fixture_record_bytes(_future_envelope(
                 operation, instance_ids=operation["instance_ids"]
@@ -3597,14 +3696,9 @@ class FixtureRecovery:
             return FixtureRecoveryResult(identifier, FixturePhase.UNCERTAIN.value, exc.code, False)
         phase = operation["phase"]
         try:
-            ordered = self._ordered_instances(operation, records)
-            for sequence, record in enumerate(ordered):
-                pinned = _validate_instance(
-                    record, expected_operation_id=operation["operation_id"],
-                    store=self.store, operation=operation,
-                )
-                if record.get("sequence") != sequence:
-                    raise _record_error("instance acquisition order does not match its operation")
+            pinned_records = _validate_fixture_set(operation, records, store=self.store)
+            ordered = [pinned.record for pinned in pinned_records]
+            for pinned in pinned_records:
                 if pinned.ownership is FixtureOwnership.OPERATOR:
                     raise FixtureLifecycleError("FIXTURE_OWNERSHIP_INVALID")
         except FixtureLifecycleError as exc:

@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import selectors
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -58,17 +60,66 @@ def _fail(code: str, detail: str) -> FixtureSourceError:
     return FixtureSourceError(code, detail)
 
 
+# Process values required to locate and run the installed Git binary. Ambient
+# GIT_* variables are never inherited: repository selection, object redirection,
+# replacement refs, configuration and protocol helpers come only from the
+# explicit command and the repository-local configuration.
+_PROCESS_ENV_ALLOWLIST = frozenset({
+    "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "WINDIR",
+    "TMPDIR", "TMP", "TEMP",
+})
+
+
 def _git_env() -> dict[str, str]:
-    env = dict(os.environ)
-    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
-        env.pop(name, None)
+    env = {
+        name: os.environ[name]
+        for name in _PROCESS_ENV_ALLOWLIST
+        if name in os.environ
+    }
     env.update({
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_REPLACE_OBJECTS": "1",
         "GIT_NO_LAZY_FETCH": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
         "LC_ALL": "C",
     })
     return env
+
+
+def _stop_git(process: subprocess.Popen[bytes], selector: selectors.BaseSelector) -> None:
+    """Close pipes, terminate or kill the child as needed and reap it."""
+    try:
+        selector.close()
+    except OSError:
+        pass
+    for stream in (process.stdin, process.stdout):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    if process.poll() is not None:
+        return
+    try:
+        process.terminate()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=1)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def _run_git(
@@ -78,24 +129,110 @@ def _run_git(
     input_bytes: bytes | None = None,
     max_output: int = _GIT_MAX_OUTPUT,
 ) -> bytes:
+    """Run one read-only Git plumbing command with bounded streaming I/O.
+
+    stdout is consumed incrementally under a single monotonic deadline. At most
+    ``max_output + 1`` bytes are retained, so an overflowing child is detected
+    and stopped before its complete output is captured.
+    """
+    if type(max_output) is not int or max_output < 0:
+        raise _fail("FIXTURE_SOURCE_INVALID", "Git output bound is invalid")
+    process: subprocess.Popen[bytes] | None = None
+    selector = selectors.DefaultSelector()
     try:
-        completed = subprocess.run(
-            ["git", "-C", str(root), *args],
-            input=input_bytes,
-            stdin=subprocess.DEVNULL if input_bytes is None else None,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=_GIT_TIMEOUT_SECONDS,
-            check=False,
-            env=_git_env(),
-        )
+        try:
+            process = subprocess.Popen(
+                ["git", "-C", str(root), *args],
+                stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=_git_env(),
+                bufsize=0,
+                close_fds=True,
+            )
+        except (OSError, ValueError):
+            raise _fail("FIXTURE_SOURCE_UNAVAILABLE", "Git plumbing is unavailable") from None
+        stdout = process.stdout
+        if stdout is None:
+            raise _fail("FIXTURE_SOURCE_UNAVAILABLE", "Git plumbing is unavailable")
+        deadline = time.monotonic() + _GIT_TIMEOUT_SECONDS
+        stdout_fd = stdout.fileno()
+        os.set_blocking(stdout_fd, False)
+        selector.register(stdout_fd, selectors.EVENT_READ, "stdout")
+        pending_input = memoryview(input_bytes) if input_bytes is not None else None
+        stdin_fd: int | None = None
+        if process.stdin is not None:
+            stdin_fd = process.stdin.fileno()
+            os.set_blocking(stdin_fd, False)
+            if pending_input is not None and len(pending_input):
+                selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
+            else:
+                process.stdin.close()
+        chunks: list[bytes] = []
+        total = 0
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _fail("FIXTURE_SOURCE_UNAVAILABLE", "Git plumbing timed out")
+            events = selector.select(remaining)
+            if not events:
+                raise _fail("FIXTURE_SOURCE_UNAVAILABLE", "Git plumbing timed out")
+            for key, _mask in events:
+                if key.data == "stdin":
+                    assert stdin_fd is not None and pending_input is not None
+                    try:
+                        written = os.write(stdin_fd, pending_input[:65536])
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        # The child stopped reading stdin; close our end and
+                        # continue draining stdout until it exits.
+                        selector.unregister(stdin_fd)
+                        if process.stdin is not None:
+                            process.stdin.close()
+                        pending_input = None
+                        continue
+                    pending_input = pending_input[written:]
+                    if not pending_input:
+                        selector.unregister(stdin_fd)
+                        if process.stdin is not None:
+                            process.stdin.close()
+                        pending_input = None
+                    continue
+                try:
+                    data = os.read(stdout_fd, min(65536, max_output + 1 - total))
+                except BlockingIOError:
+                    continue
+                if not data:
+                    selector.unregister(stdout_fd)
+                    stdout.close()
+                    continue
+                total += len(data)
+                if total > max_output:
+                    chunks.append(bytes(data[: len(data) - (total - max_output - 1)]))
+                    raise _fail("FIXTURE_SOURCE_INVALID", "Git output exceeded its bound")
+                chunks.append(data)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _fail("FIXTURE_SOURCE_UNAVAILABLE", "Git plumbing timed out")
+        try:
+            returncode = process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            raise _fail("FIXTURE_SOURCE_UNAVAILABLE", "Git plumbing timed out") from None
+        if returncode != 0:
+            raise _fail("FIXTURE_SOURCE_INVALID", "Git object evidence was rejected")
+        return b"".join(chunks)
+    except FixtureSourceError:
+        raise
+    except KeyboardInterrupt:
+        raise
     except (OSError, subprocess.SubprocessError):
         raise _fail("FIXTURE_SOURCE_UNAVAILABLE", "Git plumbing is unavailable") from None
-    if completed.returncode != 0:
-        raise _fail("FIXTURE_SOURCE_INVALID", "Git object evidence was rejected")
-    if len(completed.stdout) > max_output:
-        raise _fail("FIXTURE_SOURCE_INVALID", "Git output exceeded its bound")
-    return completed.stdout
+    finally:
+        if process is not None:
+            _stop_git(process, selector)
+        else:
+            selector.close()
 
 
 def canonical_path(value: object, code: str = "FIXTURE_SOURCE_INVALID") -> Path:

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from codegrinder import engine, fixture_lifecycle
+from codegrinder import engine, fixture_lifecycle, fixture_source
 from codegrinder.fixture_attestation import canonical_digest
 from codegrinder.fixture_lifecycle import (
     SCHEMA_V1,
@@ -277,6 +277,89 @@ def make_repo(tmp_path: Path) -> tuple[GitRepo, dict[str, object]]:
     return repo, {"first": commit, "head": repo.git("rev-parse", "HEAD").decode().strip()}
 
 
+def install_fake_git(tmp_path: Path, name: str, *, output: int, sleep: float = 0,
+                     sustained: bool = False, pid_file: Path | None = None) -> Path:
+    directory = tmp_path / name
+    directory.mkdir()
+    script = directory / "git"
+    lines = ["#!/usr/bin/env python3", "import os, time"]
+    if pid_file is not None:
+        lines.append(f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))")
+    lines += [
+        f"data = b'x' * {output}",
+        "view = memoryview(data)",
+        "while view:",
+        "    view = view[os.write(1, view):]",
+    ]
+    if sustained:
+        lines += ["while True:", "    os.write(1, b'x' * 4096)"]
+    if sleep:
+        lines.append(f"time.sleep({sleep})")
+    script.write_text("\n".join(lines) + "\n")
+    script.chmod(0o755)
+    return directory
+
+
+def pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def configure_pair_collision(env, variant: str) -> None:
+    base_topology = _default_topology
+
+    def topology_factory(request):
+        topology = base_topology(request)
+        if variant == "network":
+            topology["network"] = "shared-network"
+        elif variant == "volume":
+            topology["volume"] = {"source": "shared-volume", "target": "/data"}
+        elif variant == "cross-kind" and request.fixture_id == "beta-owned":
+            topology["network"] = "shared-cross"
+        return topology
+
+    if variant in ("network", "volume", "cross-kind"):
+        env.attestor.factory = topology_factory
+    if variant not in ("port", "container", "cross-kind"):
+        return
+
+    def binding_factory(request):
+        env.allocator.sequence += 1
+        sequence = env.allocator.sequence
+        ports = [
+            {
+                "variable": entry["variable"],
+                "host_port": 25000 if variant == "port" else 24000 + sequence * 10 + index,
+                "container_port": entry["container_port"],
+                "host_ip": "127.0.0.1",
+                "protocol": "tcp",
+            }
+            for index, entry in enumerate(request.topology["ports"])
+        ]
+        container_name = "container-" + request.instance_id
+        if variant == "container":
+            container_name = "shared-container"
+        elif variant == "cross-kind" and request.fixture_id == "alpha-owned":
+            container_name = "shared-cross"
+        return {
+            "version": 1,
+            "operation_id": request.operation_id,
+            "fixture_id": request.fixture_id,
+            "instance_id": request.instance_id,
+            "topology_digest": request.topology_digest,
+            "ports": ports,
+            "container_name": container_name,
+            "network_name": request.topology["network"],
+            "volume_name": request.topology["volume"]["source"],
+            "secret_slots": request.topology["secret_slots"],
+        }
+
+    env.allocator.factory = binding_factory
+
+
 def owned_spec(compose_file: str = "compose/good.yaml", fixture_id: str = "container"):
     return parse_fixture_specs({fixture_id: {
         "provider": "podman-compose",
@@ -305,6 +388,42 @@ def owned_spec(compose_file: str = "compose/good.yaml", fixture_id: str = "conta
             "RUSTFS_SECRET_KEY": "${generated.RUSTFS_SECRET_KEY}",
         },
     }})[fixture_id]
+
+
+def owned_pair_specs():
+    raw = {}
+    for fixture_id, prefix, port in (
+        ("alpha-owned", "ALPHA", 9000),
+        ("beta-owned", "BETA", 9002),
+    ):
+        raw[fixture_id] = {
+            "provider": "podman-compose",
+            "startup_timeout_seconds": 60,
+            "settings": {
+                "compose_file": "compose/good.yaml",
+                "service": "rustfs",
+                "ports": {f"{prefix}_PORT": port},
+                "generated_env": {
+                    f"{prefix}_ACCESS_KEY": "access-key",
+                    f"{prefix}_SECRET_KEY": "random-secret",
+                },
+            },
+            "readiness": {
+                "type": "s3",
+                "endpoint": f"${{endpoint.{prefix}_PORT}}",
+                "region": "us-east-1",
+                "access_key": f"${{generated.{prefix}_ACCESS_KEY}}",
+                "secret_key": f"${{generated.{prefix}_SECRET_KEY}}",
+            },
+            "exports": {
+                f"{prefix}_ENDPOINT": f"${{endpoint.{prefix}_PORT}}",
+                f"{prefix}_REGION": "us-east-1",
+                f"{prefix}_BUCKET": "${namespace}",
+                f"{prefix}_ACCESS_KEY": f"${{generated.{prefix}_ACCESS_KEY}}",
+                f"{prefix}_SECRET_KEY": f"${{generated.{prefix}_SECRET_KEY}}",
+            },
+        }
+    return parse_fixture_specs(raw)
 
 
 def s3_spec(fixture_id: str = "alpha", namespace_export: str = "ALPHA_BUCKET"):
@@ -463,15 +582,25 @@ def test_s1_exact_blob_and_snapshot_survive_worktree_and_head_changes(env, tmp_p
         assert read_instances(env, "D04-F-001-CODE")[0]["source_pin"] == source
 
 
-def test_s2_blob_size_bounds(tmp_path):
+def test_s2_blob_size_bounds(tmp_path, monkeypatch):
     repo, _commits = make_repo(tmp_path)
     selection = repo.selection()
     empty = read_trusted_blob(selection, "compose/empty.yaml")
     exact = read_trusted_blob(selection, "compose/exact.yaml")
     assert empty.size == 0 and empty.content == b""
     assert exact.size == MB and len(exact.content) == MB
+    calls = []
+    original = fixture_source._run_git
+
+    def recording(root, args, **kwargs):
+        calls.append(list(args))
+        return original(root, args, **kwargs)
+
+    monkeypatch.setattr(fixture_source, "_run_git", recording)
     with pytest.raises(FixtureSourceError, match="FIXTURE_SOURCE_INVALID"):
         read_trusted_blob(selection, "compose/oversize.yaml")
+    assert any(args[:2] == ["cat-file", "-s"] for args in calls)
+    assert not any(args[:2] == ["cat-file", "blob"] for args in calls)
 
 
 def test_s3_selection_requires_the_repository_top_level_and_common_directory(tmp_path):
@@ -507,11 +636,16 @@ def test_s3_missing_commit_path_and_unsafe_modes_are_rejected(tmp_path):
 
 @pytest.mark.parametrize("mutation", ["blob", "digest", "size", "root", "commit"])
 def test_s4_altered_source_pin_is_uncertain_without_provider_callbacks(env, tmp_path, mutation):
-    repo, _commits = make_repo(tmp_path)
+    repo, commits = make_repo(tmp_path)
     with engine.single_runner(env.state):
         prepare_v2(manager_for(env), env, repo)
+        assert env.compose.calls("provision")
         env.ledger.clear()
         record = read_instances(env, "D04-F-001-CODE")[0]
+        trusted_bytes = repo.git("show", commits["head"] + ":compose/good.yaml")
+        assert record["source_pin"]["content_sha256"] == hashlib.sha256(
+            trusted_bytes
+        ).hexdigest()
         damaged = json.loads(json.dumps(record))
         if mutation == "blob":
             damaged["source_pin"].update(blob_oid="0" * 40)
@@ -528,17 +662,22 @@ def test_s4_altered_source_pin_is_uncertain_without_provider_callbacks(env, tmp_
             store=FixtureStore(env.state), registry=env.registry, clock=env.clock
         ).reconcile(operation_id="D04-F-001-CODE")
         assert results[0].phase == FixturePhase.UNCERTAIN.value
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
         assert not results[0].cleaned
         assert env.ledger == []
+        persisted = FixtureStore(env.state).read_instance(record["instance_id"])
+        assert persisted["source_pin"] == damaged["source_pin"]
 
 
 @pytest.mark.parametrize("kind", ["missing", "truncated", "changed", "symlink"])
 def test_s5_snapshot_tamper_blocks_workload_and_recovery(env, tmp_path, kind):
-    repo, _commits = make_repo(tmp_path)
+    repo, commits = make_repo(tmp_path)
     with engine.single_runner(env.state):
         session = prepare_v2(manager_for(env), env, repo)
         record = read_instances(env, "D04-F-001-CODE")[0]
         path = FixtureStore(env.state).private / record["instance_id"] / record["snapshot"]["name"]
+        trusted_bytes = repo.git("show", commits["head"] + ":compose/good.yaml")
+        assert path.read_bytes() == trusted_bytes
         if kind == "missing":
             path.unlink()
         elif kind == "truncated":
@@ -563,6 +702,7 @@ def test_s5_snapshot_tamper_blocks_workload_and_recovery(env, tmp_path, kind):
             store=FixtureStore(env.state), registry=env.registry, clock=env.clock
         ).reconcile(operation_id="D04-F-001-CODE")
         assert results[0].phase == FixturePhase.UNCERTAIN.value
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
         assert env.ledger == []
 
 # ---------------------------------------------------------------------------
@@ -595,6 +735,7 @@ def test_a2_perturbed_attestation_pins_are_uncertain_without_callbacks(env, tmp_
     repo, _commits = make_repo(tmp_path)
     with engine.single_runner(env.state):
         prepare_v2(manager_for(env), env, repo)
+        assert env.compose.calls("provision")
         env.ledger.clear()
         record = read_instances(env, "D04-F-001-CODE")[0]
         damaged = json.loads(json.dumps(record))
@@ -621,6 +762,7 @@ def test_a2_perturbed_attestation_pins_are_uncertain_without_callbacks(env, tmp_
             store=FixtureStore(env.state), registry=env.registry, clock=env.clock
         ).reconcile(operation_id="D04-F-001-CODE")
         assert results[0].phase == FixturePhase.UNCERTAIN.value
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
         assert not results[0].cleaned
         assert env.ledger == []
         assert FixtureStore(env.state).read_instance(record["instance_id"]) is not None
@@ -890,6 +1032,39 @@ def test_e3_returned_namespace_must_match_the_allocation(env, tmp_path):
         assert env.external.calls("destroy") == []
 
 
+def test_e3_namespace_export_valid_control_and_one_field_mutation(env, tmp_path):
+    repo, _commits = make_repo(tmp_path)
+    with engine.single_runner(env.state):
+        session = prepare_v2(
+            manager_for(env), env, repo, specs={"alpha": s3_spec()},
+        )
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        expected_namespace = "cg-" + record["instance_id"]
+        assert record["namespace"] == expected_namespace
+        assert session.connections[0].environment["ALPHA_BUCKET"] == expected_namespace
+        assert env.external.calls("await_ready")
+        session.abort()
+        assert env.external.calls("destroy") == []
+
+        wrong_namespace = "cg-" + "0" * 32
+        assert wrong_namespace != expected_namespace
+        env.external.connection_override = {
+            "ALPHA_ENDPOINT": "http://127.0.0.1",
+            "ALPHA_REGION": "us-east-1",
+            "ALPHA_ACCESS": "access",
+            "ALPHA_SECRET": "secret",
+            "ALPHA_BUCKET": wrong_namespace,
+        }
+        env.ledger.clear()
+        with pytest.raises(FixturePreparationError, match="FIXTURE_EXPORT_MISMATCH"):
+            prepare_v2(
+                manager_for(env), env, repo, specs={"alpha": s3_spec()},
+                operation_id="D04-F-002-CODE",
+            )
+        assert env.external.calls("inspect") == []
+        assert env.external.calls("destroy") == []
+
+
 def test_e4_probe_only_parses_but_cannot_reach_a_workload(env, tmp_path):
     repo, _commits = make_repo(tmp_path)
     spec = probe_only_spec()
@@ -1019,6 +1194,7 @@ def test_j3_unknown_or_mixed_schema_and_altered_pins_retain_records(env, tmp_pat
         env.ledger.clear()
         results = FixtureRecovery(store=store, registry=env.registry, clock=env.clock).reconcile()
         assert any(result.phase == FixturePhase.UNCERTAIN.value for result in results)
+        assert all(result.code == "FIXTURE_RECORD_INVALID" for result in results)
         assert env.ledger == []
         assert store.operation_path(operation["operation_id"]).read_bytes() == before_operation
         assert store.instance_path(record["instance_id"]).read_bytes() == before_instance
@@ -1056,3 +1232,401 @@ def test_g1_registry_has_no_real_provider_registration():
     assert registry.v2_only() == ()
     with pytest.raises(FixtureLifecycleError, match="FIXTURE_PROVIDER_UNAVAILABLE"):
         registry.provider_for("podman-compose")
+
+
+# ---------------------------------------------------------------------------
+# T: causal controls for the correction-cycle invariants
+# ---------------------------------------------------------------------------
+
+
+def test_t1_replacement_ref_and_inherited_git_overrides_cannot_redirect_source(
+    env, tmp_path, monkeypatch
+):
+    repo, commits = make_repo(tmp_path)
+    original_commit = commits["head"]
+    original_bytes = repo.git("show", original_commit + ":compose/good.yaml")
+    original_blob = repo.git(
+        "rev-parse", original_commit + ":compose/good.yaml"
+    ).decode().strip()
+    base = repo.selection()
+    selection = TrustedSourceSelection(
+        base.repository_root, base.common_directory, original_commit
+    )
+    (repo.root / "compose" / "good.yaml").write_bytes(b"alternate tree bytes\n")
+    alternate_commit = repo.commit("alternate")
+    repo.git("replace", original_commit, alternate_commit)
+
+    replacement_enabled = subprocess.run(
+        ["git", "-C", str(repo.root), "cat-file", "blob",
+         original_commit + ":compose/good.yaml"],
+        capture_output=True, check=True, env=repo.env,
+    ).stdout
+    assert replacement_enabled == b"alternate tree bytes\n"
+
+    replacement_disabled_env = dict(repo.env, GIT_NO_REPLACE_OBJECTS="1")
+    oracle_bytes = subprocess.run(
+        ["git", "-C", str(repo.root), "cat-file", "blob",
+         original_commit + ":compose/good.yaml"],
+        capture_output=True, check=True, env=replacement_disabled_env,
+    ).stdout
+    oracle_blob = subprocess.run(
+        ["git", "-C", str(repo.root), "rev-parse",
+         original_commit + ":compose/good.yaml"],
+        capture_output=True, check=True, env=replacement_disabled_env,
+    ).stdout.decode().strip()
+    assert oracle_bytes == original_bytes
+    assert oracle_blob == original_blob
+
+    original_path = os.environ["PATH"]
+    monkeypatch.setenv("GIT_OBJECT_DIRECTORY", str(tmp_path / "foreign-objects"))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(tmp_path / "foreign-common"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.bare")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    assert "GIT_OBJECT_DIRECTORY" not in fixture_source._git_env()
+    assert "GIT_COMMON_DIR" not in fixture_source._git_env()
+    assert "GIT_CONFIG_COUNT" not in fixture_source._git_env()
+    assert fixture_source._git_env()["GIT_NO_REPLACE_OBJECTS"] == "1"
+
+    blob = read_trusted_blob(selection, "compose/good.yaml")
+    assert blob.content == original_bytes
+    assert blob.blob_oid == original_blob
+    assert blob.content_sha256 == hashlib.sha256(original_bytes).hexdigest()
+
+    with engine.single_runner(env.state):
+        session = prepare_v2(manager_for(env), env, repo, selection=selection)
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        assert record["source_pin"]["commit"] == original_commit
+        assert record["source_pin"]["blob_oid"] == original_blob
+        assert record["source_pin"]["content_sha256"] == hashlib.sha256(
+            original_bytes
+        ).hexdigest()
+        snapshot = (
+            FixtureStore(env.state).private / record["instance_id"]
+            / record["snapshot"]["name"]
+        )
+        assert snapshot.read_bytes() == original_bytes
+        (repo.root / "compose" / "good.yaml").write_bytes(b"later worktree bytes\n")
+        repo.commit("later head")
+        assert snapshot.read_bytes() == original_bytes
+        assert record["source_pin"]["commit"] == original_commit
+        assert original_path
+        session.abort()
+
+
+def test_t2_bounded_child_output_timeout_and_reaping(tmp_path, monkeypatch):
+    limit = 1024
+    original_path = os.environ["PATH"]
+    counts = {"bytes": 0}
+    original_read = fixture_source.os.read
+
+    def counting_read(descriptor, size):
+        data = original_read(descriptor, size)
+        counts["bytes"] += len(data)
+        return data
+
+    monkeypatch.setattr(fixture_source.os, "read", counting_read)
+    for index, emitted in enumerate((0, limit, limit + 1)):
+        pid_file = tmp_path / f"pid-{index}"
+        directory = install_fake_git(
+            tmp_path, f"bounded-{index}", output=emitted, pid_file=pid_file,
+        )
+        monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{original_path}")
+        counts["bytes"] = 0
+        if emitted > limit:
+            with pytest.raises(FixtureSourceError) as exc:
+                fixture_source._run_git(
+                    tmp_path, ["cat-file", "blob", "x"], max_output=limit,
+                )
+            assert exc.value.code == "FIXTURE_SOURCE_INVALID"
+        else:
+            assert fixture_source._run_git(
+                tmp_path, ["cat-file", "blob", "x"], max_output=limit,
+            ) == b"x" * emitted
+        assert counts["bytes"] <= limit + 1
+        assert not pid_is_alive(int(pid_file.read_text()))
+
+
+def test_t2_sustained_writer_is_stopped_before_full_capture(tmp_path, monkeypatch):
+    limit = 1024
+    original_path = os.environ["PATH"]
+    pid_file = tmp_path / "sustained-pid"
+    directory = install_fake_git(
+        tmp_path, "sustained-git", output=limit + 1, sustained=True,
+        pid_file=pid_file,
+    )
+    monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{original_path}")
+    counts = {"bytes": 0}
+    original_read = fixture_source.os.read
+
+    def counting_read(descriptor, size):
+        data = original_read(descriptor, size)
+        counts["bytes"] += len(data)
+        return data
+
+    monkeypatch.setattr(fixture_source.os, "read", counting_read)
+    with pytest.raises(FixtureSourceError) as exc:
+        fixture_source._run_git(
+            tmp_path, ["cat-file", "blob", "x"], max_output=limit,
+        )
+    assert exc.value.code == "FIXTURE_SOURCE_INVALID"
+    assert counts["bytes"] <= limit + 1
+    assert not pid_is_alive(int(pid_file.read_text()))
+
+
+def test_t2_sleeping_child_times_out_and_is_reaped(tmp_path, monkeypatch):
+    original_path = os.environ["PATH"]
+    pid_file = tmp_path / "sleeping-pid"
+    directory = install_fake_git(
+        tmp_path, "sleeping-git", output=0, sleep=5, pid_file=pid_file,
+    )
+    monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{original_path}")
+    monkeypatch.setattr(fixture_source, "_GIT_TIMEOUT_SECONDS", 0.2)
+    with pytest.raises(FixtureSourceError) as exc:
+        fixture_source._run_git(tmp_path, ["cat-file", "blob", "x"], max_output=1024)
+    assert exc.value.code == "FIXTURE_SOURCE_UNAVAILABLE"
+    assert not pid_is_alive(int(pid_file.read_text()))
+
+
+def test_t2_legacy_helper_control_captures_the_full_output_before_checking(
+    tmp_path, monkeypatch
+):
+    limit = 1024
+    original_path = os.environ["PATH"]
+    directory = install_fake_git(tmp_path, "legacy-git", output=8192)
+    monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{original_path}")
+    completed = subprocess.run(
+        ["git", "-C", str(tmp_path), "cat-file", "blob", "x"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        env=dict(os.environ),
+    )
+    assert len(completed.stdout) == 8192 > limit
+    with pytest.raises(FixtureSourceError) as exc:
+        fixture_source._run_git(
+            tmp_path, ["cat-file", "blob", "x"], max_output=limit,
+        )
+    assert exc.value.code == "FIXTURE_SOURCE_INVALID"
+
+
+def test_t3_distinct_owned_allocations_reach_both_provisions(env, tmp_path):
+    repo, _commits = make_repo(tmp_path)
+    with engine.single_runner(env.state):
+        session = prepare_v2(
+            manager_for(env), env, repo, specs=owned_pair_specs(),
+        )
+        assert len(env.compose.calls("provision")) == 2
+        records = read_instances(env, "D04-F-001-CODE")
+        ports = [
+            entry["host_port"]
+            for record in records
+            for entry in record["binding"]["ports"]
+        ]
+        names = [
+            record["binding"][key]
+            for record in records
+            for key in ("container_name", "network_name", "volume_name")
+        ]
+        assert len(ports) == len(set(ports))
+        assert len(names) == len(set(names))
+        session.abort()
+        assert len(env.compose.calls("destroy")) == 2
+
+
+@pytest.mark.parametrize(
+    "variant", ["port", "container", "network", "volume", "cross-kind"]
+)
+def test_t3_cross_instance_collision_is_rejected_before_effects(
+    env, tmp_path, variant
+):
+    repo, _commits = make_repo(tmp_path)
+    with engine.single_runner(env.state):
+        configure_pair_collision(env, variant)
+        with pytest.raises(FixtureLifecycleError, match="FIXTURE_ADMISSION_FAILED"):
+            prepare_v2(manager_for(env), env, repo, specs=owned_pair_specs())
+        assert env.ledger == []
+        assert FixtureStore(env.state).operation_paths() == []
+
+
+def test_t3_disposable_set_validator_bypass_reaches_fake_provider(
+    env, tmp_path, monkeypatch
+):
+    repo, _commits = make_repo(tmp_path)
+
+    def permissive_set_validator(operation, records, *, store=None):
+        operation = fixture_lifecycle._validate_operation(operation)
+        return [
+            fixture_lifecycle._validate_instance(
+                record,
+                expected_operation_id=operation["operation_id"],
+                store=store,
+                operation=operation,
+            )
+            for record in records
+        ]
+
+    with engine.single_runner(env.state):
+        configure_pair_collision(env, "port")
+        monkeypatch.setattr(
+            fixture_lifecycle, "_validate_fixture_set", permissive_set_validator,
+        )
+        session = prepare_v2(
+            manager_for(env), env, repo, specs=owned_pair_specs(),
+        )
+        assert len(env.compose.calls("provision")) == 2
+        session.abort()
+
+
+def test_t3_persisted_collision_retains_evidence_and_blocks_effects(env, tmp_path):
+    repo, _commits = make_repo(tmp_path)
+    with engine.single_runner(env.state):
+        session = prepare_v2(
+            manager_for(env), env, repo, specs=owned_pair_specs(),
+        )
+        store = FixtureStore(env.state)
+        operation = read_operation(env, "D04-F-001-CODE")
+        records = read_instances(env, "D04-F-001-CODE")
+        damaged = json.loads(json.dumps(records[1]))
+        damaged["binding"]["container_name"] = records[0]["binding"]["container_name"]
+        damaged["binding_digest"] = canonical_digest(damaged["binding"])
+        for record in (records[0], damaged):
+            fixture_lifecycle._validate_instance(
+                record,
+                expected_operation_id=operation["operation_id"],
+                store=store,
+                operation=operation,
+            )
+        store.write_instance(damaged)
+        operation_before = store.operation_path(operation["operation_id"]).read_bytes()
+        instance_before = {
+            record["instance_id"]: store.instance_path(record["instance_id"]).read_bytes()
+            for record in records
+        }
+        env.ledger.clear()
+        results = FixtureRecovery(
+            store=store, registry=env.registry, clock=env.clock,
+        ).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].phase == FixturePhase.UNCERTAIN.value
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert env.ledger == []
+        assert store.operation_path(operation["operation_id"]).read_bytes() == operation_before
+        assert {
+            instance_id: store.instance_path(instance_id).read_bytes()
+            for instance_id in instance_before
+        } == instance_before
+
+        callbacks: list[str] = []
+        with pytest.raises(FixtureLifecycleError):
+            session.run_workload(
+                qualify=lambda connections: callbacks.append("qualify"),
+                admit=lambda: callbacks.append("admit"),
+                launch=lambda: callbacks.append("launch"),
+                quiesce=lambda identity, timeout: callbacks.append("quiesce"),
+                observe=lambda identity: "EXITED",
+            )
+        assert callbacks == []
+        assert env.ledger == []
+
+        report = fixture_lifecycle._cleanup_operation(
+            store=store,
+            registry=env.registry,
+            operation=operation,
+            instances=[records[0], damaged],
+            workload_cleared=True,
+            error=None,
+        )
+        assert report.phase == FixturePhase.UNCERTAIN.value
+        assert env.ledger == []
+        assert store.operation_path(operation["operation_id"]).read_bytes() == operation_before
+        assert {
+            instance_id: store.instance_path(instance_id).read_bytes()
+            for instance_id in instance_before
+        } == instance_before
+
+        view = store.redacted_operation("D04-F-001-CODE")
+        assert view["phase"] == FixturePhase.UNCERTAIN.value
+        assert view["phase"] not in (
+            FixturePhase.READY.value, FixturePhase.CLEANED.value,
+        )
+        assert env.ledger == []
+
+
+def test_t4_valid_v2_recovery_reaches_inspect_and_destroy(env, tmp_path):
+    repo, _commits = make_repo(tmp_path)
+    with engine.single_runner(env.state):
+        prepare_v2(manager_for(env), env, repo)
+        env.ledger.clear()
+        results = FixtureRecovery(
+            store=FixtureStore(env.state), registry=env.registry, clock=env.clock,
+        ).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].cleaned
+        assert results[0].phase == FixturePhase.CLEANED.value
+        assert env.compose.calls("inspect")
+        assert env.compose.calls("destroy")
+
+
+def test_t4_divergent_context_timeout_is_uncertain_and_bypass_reaches_inspect(
+    env, tmp_path, monkeypatch
+):
+    repo, _commits = make_repo(tmp_path)
+    with engine.single_runner(env.state):
+        session = prepare_v2(manager_for(env), env, repo)
+        store = FixtureStore(env.state)
+        operation = read_operation(env, "D04-F-001-CODE")
+        record = read_instances(env, "D04-F-001-CODE")[0]
+        assert record["context"]["timeout_seconds"] == 60
+        damaged = json.loads(json.dumps(record))
+        damaged["context"]["timeout_seconds"] = 61
+        store.write_instance(damaged)
+        operation_before = store.operation_path(operation["operation_id"]).read_bytes()
+        instance_before = store.instance_path(record["instance_id"]).read_bytes()
+        env.ledger.clear()
+        results = FixtureRecovery(
+            store=store, registry=env.registry, clock=env.clock,
+        ).reconcile(operation_id="D04-F-001-CODE")
+        assert results[0].phase == FixturePhase.UNCERTAIN.value
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert env.ledger == []
+        assert store.operation_path(operation["operation_id"]).read_bytes() == operation_before
+        assert store.instance_path(record["instance_id"]).read_bytes() == instance_before
+        view = store.redacted_operation("D04-F-001-CODE")
+        assert view["phase"] == FixturePhase.UNCERTAIN.value
+        assert view["phase"] not in (
+            FixturePhase.READY.value, FixturePhase.CLEANED.value,
+        )
+
+        callbacks: list[str] = []
+        with pytest.raises(FixtureLifecycleError):
+            session.run_workload(
+                qualify=lambda connections: callbacks.append("qualify"),
+                admit=lambda: callbacks.append("admit"),
+                launch=lambda: callbacks.append("launch"),
+                quiesce=lambda identity, timeout: callbacks.append("quiesce"),
+                observe=lambda identity: "EXITED",
+            )
+        assert callbacks == []
+        assert env.ledger == []
+
+        original_validate = fixture_lifecycle._validate_instance_v2
+
+        def ignoring_timeout_association(record, **kwargs):
+            if record.get("schema") == SCHEMA_V2:
+                record = dict(record)
+                spec = fixture_lifecycle._restore_spec(record["spec"])
+                record["context"] = {
+                    **record["context"],
+                    "timeout_seconds": spec.startup_timeout_seconds,
+                }
+            return original_validate(record, **kwargs)
+
+        monkeypatch.setattr(
+            fixture_lifecycle,
+            "_validate_instance_v2",
+            ignoring_timeout_association,
+        )
+        env.ledger.clear()
+        results = FixtureRecovery(
+            store=store, registry=env.registry, clock=env.clock,
+        ).reconcile(operation_id="D04-F-001-CODE")
+        assert env.compose.calls("inspect")
+        assert env.compose.calls("destroy")
+        assert results[0].cleaned
