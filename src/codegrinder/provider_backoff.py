@@ -39,7 +39,7 @@ def delay_seconds(settings: BackoffSettings, retries: int) -> float:
         if delay >= settings.max_delay_seconds:
             break
         delay = min(settings.max_delay_seconds, delay * settings.multiplier)
-    return random.uniform(delay / 2, delay) if settings.jitter else delay
+    return random.SystemRandom().uniform(delay / 2, delay) if settings.jitter else delay
 
 
 def _metadata(record: object) -> dict | None:
