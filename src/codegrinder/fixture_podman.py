@@ -53,6 +53,7 @@ from .fixture_provider import (
 from .fixture_source import TrustedSourceSelection
 
 _PROVIDER = "podman-compose"
+_SUPPORTED_PODMAN_VERSION = b"podman version 4.9.3"
 _PURPOSE = "WORKFLOW"
 _NAMESPACE_PREFIX = "cg-"
 _INSTANCE = re.compile(r"[0-9a-f]{32}")
@@ -1316,6 +1317,27 @@ def _expected_fixture_labels(authority: _Authority, kind: str) -> dict[str, str]
     return expected
 
 
+def _admit_unset_or_enum(
+    value: object, allowed: frozenset[str], message: str
+) -> None:
+    """Admit only Podman 4.9.3's unset representation or a reviewed value."""
+    if value is None:
+        return
+    if type(value) is not str:
+        raise _VerificationError(message)
+    if value == "" or value in allowed:
+        return
+    raise _VerificationError(message)
+
+
+def _verify_volume_options(value: object) -> None:
+    if value is None:
+        return
+    if type(value) is dict and not value:
+        return
+    raise _VerificationError("volume backing options are not admitted")
+
+
 def _verify_volume(observed: object, authority: _Authority, *, resource_id: str | None) -> str:
     if not isinstance(observed, Mapping):
         raise _VerificationError("volume inspection is malformed")
@@ -1325,8 +1347,10 @@ def _verify_volume(observed: object, authority: _Authority, *, resource_id: str 
         raise _VerificationError("volume identity does not match")
     if observed.get("Driver") != "local" or observed.get("Scope") != "local":
         raise _VerificationError("volume driver or scope is not admitted")
-    if observed.get("Anonymous") is True:
+    anonymous = observed.get("Anonymous")
+    if anonymous is not None and anonymous is not False:
         raise _VerificationError("anonymous volume is not an owned resource")
+    _verify_volume_options(observed.get("Options"))
     if _fixture_labels(observed.get("Labels")) != _expected_fixture_labels(authority, "volume"):
         raise _VerificationError("volume labels do not match")
     mountpoint = observed.get("Mountpoint")
@@ -1490,13 +1514,22 @@ def _verify_container(
     )
     if host.get("Privileged") is not False:
         raise _VerificationError("privileged container mode is not admitted")
-    if host.get("PublishAllPorts") is True:
+    publish_all = host.get("PublishAllPorts")
+    if publish_all is not None and publish_all is not False:
         raise _VerificationError("unexpected published ports are not admitted")
-    if host.get("NetworkMode") == "host":
-        raise _VerificationError("host networking is not admitted")
-    for setting in ("PidMode", "IpcMode", "UTSMode", "UsernsMode"):
-        if host.get(setting) == "host":
-            raise _VerificationError("host namespace sharing is not admitted")
+    _admit_unset_or_enum(
+        host.get("NetworkMode"),
+        frozenset({"bridge", authority.network_name}),
+        "container network mode is not admitted",
+    )
+    if type(host.get("IpcMode")) is not str or host["IpcMode"] != "private":
+        raise _VerificationError("container IPC mode is not private")
+    for setting in ("PidMode", "UTSMode", "UsernsMode"):
+        _admit_unset_or_enum(
+            host.get(setting),
+            frozenset({"private", "default"}),
+            "container namespace mode is not admitted",
+        )
     security = host.get("SecurityOpt")
     if not isinstance(security, list) or set(security) != {"no-new-privileges"}:
         raise _VerificationError("container security options do not match")
@@ -1519,6 +1552,11 @@ def _verify_container(
         or mount.get("RW") is not True
     ):
         raise _VerificationError("container data mount does not match")
+    _admit_unset_or_enum(
+        mount.get("Propagation"),
+        frozenset({"private", "rprivate"}),
+        "container mount propagation is not admitted",
+    )
     health = config.get("Healthcheck")
     if not isinstance(health, Mapping):
         raise _VerificationError("container healthcheck is missing")
@@ -1958,6 +1996,12 @@ class PodmanComposeFixtureProvider:
         return self._clock() + min(timeout, _MAX_COMMAND_SECONDS)
 
     def _verify_runtime(self, deadline: float, code: str) -> None:
+        version = self._call(["--version"], deadline, code)
+        if (
+            version.returncode != 0
+            or version.stdout.rstrip(b" \t\r\n") != _SUPPORTED_PODMAN_VERSION
+        ):
+            raise _fail(code)
         result = self._call(
             ["info", "--format", "{{.Host.Security.Rootless}}"], deadline, code
         )
@@ -2090,6 +2134,7 @@ class PodmanComposeFixtureProvider:
             "--health-start-period", f"{authority.health_start_period}s",
             "--security-opt", "no-new-privileges",
             "--restart=no",
+            "--ipc=private",
             receipt.image.image_id,
         ])
         result = self._call_expect(argv, deadline, "FIXTURE_PROVISION_FAILED")

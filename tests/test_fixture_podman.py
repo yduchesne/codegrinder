@@ -9,10 +9,12 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -256,8 +258,9 @@ def test_u1_valid_pins_reach_the_first_expected_call_and_valid_spec_is_checked(t
     fake = FakePodman()
     provider = PodmanComposeFixtureProvider(runner=fake)
     handle = provider.provision(spec, context)
-    assert fake.calls[0][0] == "info"
-    assert fake.calls[0][1].startswith("--format")
+    assert fake.calls[0] == ("--version",)
+    assert fake.calls[1][0] == "info"
+    assert fake.calls[1][1].startswith("--format")
     assert handle.provider == "podman-compose"
     assert handle.instance_id == context.instance_id
     assert len(handle.resource_ids) == 3
@@ -333,6 +336,347 @@ def _container_mutations():
         ),
         "identity": lambda record: record.__setitem__("Id", "f" * 64),
     }
+
+
+def _volume_and_mount_mutations():
+    return {
+        "volume-options": ("volume", lambda record: record.__setitem__(
+            "Options", {"type": "nfs"}
+        )),
+        "volume-options-string": ("volume", lambda record: record.__setitem__(
+            "Options", "type=nfs"
+        )),
+        "volume-options-list": ("volume", lambda record: record.__setitem__(
+            "Options", ["type=nfs"]
+        )),
+        "volume-anonymous-true": ("volume", lambda record: record.__setitem__(
+            "Anonymous", True
+        )),
+        "volume-anonymous-int": ("volume", lambda record: record.__setitem__(
+            "Anonymous", 1
+        )),
+        "volume-anonymous-string": ("volume", lambda record: record.__setitem__(
+            "Anonymous", "false"
+        )),
+        "volume-anonymous-map": ("volume", lambda record: record.__setitem__(
+            "Anonymous", {"value": False}
+        )),
+        "mount-propagation-shared": ("container", lambda record: record[
+            "Mounts"
+        ][0].__setitem__("Propagation", "shared")),
+        "mount-propagation-slave": ("container", lambda record: record[
+            "Mounts"
+        ][0].__setitem__("Propagation", "slave")),
+        "mount-propagation-host": ("container", lambda record: record[
+            "Mounts"
+        ][0].__setitem__("Propagation", "host")),
+        "mount-propagation-list": ("container", lambda record: record[
+            "Mounts"
+        ][0].__setitem__("Propagation", ["rprivate"])),
+    }
+
+
+def _namespace_and_publication_mutations():
+    cases: dict[str, Callable[[dict], None]] = {}
+    for field in ("PidMode", "IpcMode", "UTSMode", "UsernsMode"):
+        for label, value in (
+            ("host", "host"),
+            ("none", "none"),
+            ("shareable", "shareable"),
+            ("container", "container:foreign"),
+            ("path", "/proc/1/ns/user"),
+            ("list", ["private"]),
+            ("map", {"mode": "private"}),
+        ):
+            cases[f"{field.lower()}-{label}"] = (
+                lambda record, field=field, value=value: record["HostConfig"].__setitem__(
+                    field, value
+                )
+            )
+    for label, value in (
+        ("missing", "missing"), ("null", None), ("empty", ""),
+        ("default", "default"),
+    ):
+        def mutate_ipc(record: dict, value=value) -> None:
+            if value == "missing":
+                record["HostConfig"].pop("IpcMode", None)
+            else:
+                record["HostConfig"]["IpcMode"] = value
+        cases[f"ipcmode-{label}"] = mutate_ipc
+    for label, value in (
+        ("none", "none"),
+        ("host", "host"),
+        ("container", "container:foreign"),
+        ("path", "/proc/1/ns/net"),
+        ("list", ["bridge"]),
+        ("map", {"mode": "bridge"}),
+    ):
+        cases[f"network-mode-{label}"] = (
+            lambda record, value=value: record["HostConfig"].__setitem__(
+                "NetworkMode", value
+            )
+        )
+    for label, value in (
+        ("int", 1),
+        ("string", "false"),
+        ("list", []),
+        ("map", {}),
+    ):
+        cases[f"publish-all-{label}"] = (
+            lambda record, value=value: record["HostConfig"].__setitem__(
+                "PublishAllPorts", value
+            )
+        )
+    return cases
+
+
+def _permitted_topology_forms(network_name: str) -> list[tuple[str, str, Callable[[dict], None]]]:
+    cases: list[tuple[str, str, Callable[[dict], None]]] = []
+    for label, value in (
+        ("volume-options-null", None),
+        ("volume-options-empty", {}),
+        ("volume-anonymous-null", None),
+        ("volume-anonymous-false", False),
+    ):
+        cases.append(("volume", label, lambda record, value=value, label=label: (
+            record.__setitem__(
+                "Options" if label.startswith("volume-options") else "Anonymous", value
+            )
+        )))
+    for label, value in (
+        ("mount-propagation-missing", "missing"),
+        ("mount-propagation-null", None),
+        ("mount-propagation-empty", ""),
+        ("mount-propagation-private", "private"),
+        ("mount-propagation-rprivate", "rprivate"),
+    ):
+        def mutate_mount(record: dict, value=value) -> None:
+            if value == "missing":
+                record["Mounts"][0].pop("Propagation", None)
+            else:
+                record["Mounts"][0]["Propagation"] = value
+        cases.append(("container", label, mutate_mount))
+    for label, value in (
+        ("network-mode-bridge", "bridge"),
+        ("network-mode-owned", network_name),
+    ):
+        cases.append(("container", label, lambda record, value=value: record[
+            "HostConfig"
+        ].__setitem__("NetworkMode", value)))
+    for field in ("PidMode", "UTSMode", "UsernsMode"):
+        for label, value in (
+            ("missing", "missing"),
+            ("null", None),
+            ("empty", ""),
+            ("private", "private"),
+            ("default", "default"),
+        ):
+            def mutate_namespace(record: dict, field=field, value=value) -> None:
+                if value == "missing":
+                    record["HostConfig"].pop(field, None)
+                else:
+                    record["HostConfig"][field] = value
+            cases.append(("container", f"{field.lower()}-{label}", mutate_namespace))
+    cases.append(("container", "ipcmode-private", lambda record: record[
+        "HostConfig"
+    ].__setitem__("IpcMode", "private")))
+    for label, value in (("publish-all-null", None), ("publish-all-false", False)):
+        cases.append(("container", label, lambda record, value=value: record[
+            "HostConfig"
+        ].__setitem__("PublishAllPorts", value)))
+    return cases
+
+
+def test_f1_f2_single_effective_topology_defects_fail_at_create(tmp_path):
+    repo = make_repo(tmp_path)
+    mutations = {
+        **{label: (kind, mutate) for label, (kind, mutate)
+           in _volume_and_mount_mutations().items()},
+        **{label: ("container", mutate)
+           for label, mutate in _namespace_and_publication_mutations().items()},
+    }
+    for index, (label, (kind, mutate)) in enumerate(mutations.items()):
+        case = tmp_path / label
+        case.mkdir()
+        spec, context = make_context(
+            repo, case, instance_id=f"{index + 1:032x}", operation_id=f"OP-CREATE-{index}"
+        )
+        fake = FakePodman()
+        fake.mutate_inspect(kind, mutate)
+        provider = PodmanComposeFixtureProvider(runner=fake)
+        with pytest.raises(FixtureLifecycleError) as exc:
+            provider.provision(spec, context)
+        assert exc.value.code == "FIXTURE_PROVISION_FAILED", label
+        assert fake.commands("start") == [], label
+        assert fake.commands("stop") == [], label
+        assert fake.commands("container", "rm") == [], label
+        assert fake.commands("network", "rm") == [], label
+        assert fake.commands("volume", "rm") == [], label
+        assert (context.private_directory / "fixture-receipt.json").exists(), label
+        if kind == "volume":
+            assert fake.commands("network", "create") == [], label
+        else:
+            assert fake.containers, label
+            assert fake.networks, label
+            assert fake.volumes, label
+
+
+def test_private_ipc_is_explicit_in_create_command(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    spec, context = make_context(repo, tmp_path)
+    provider = PodmanComposeFixtureProvider(runner=fake)
+    provider.provision(spec, context)
+    (command,) = fake.commands("create")
+    assert command.count("--ipc=private") == 1
+    assert command[-2] == "--ipc=private"
+    assert fake.commands("start")
+    assert next(iter(fake.containers.values())).record["HostConfig"]["IpcMode"] == "private"
+
+
+def test_fake_create_rejects_duplicate_and_unsupported_ipc_flags(tmp_path):
+    repo = make_repo(tmp_path)
+    source = FakePodman()
+    spec, context = make_context(repo, tmp_path)
+    PodmanComposeFixtureProvider(runner=source).provision(spec, context)
+    (valid,) = source.commands("create")
+
+    def fresh() -> FakePodman:
+        fake = FakePodman()
+        fake.volumes.update(source.volumes)
+        fake.networks.update(source.networks)
+        return fake
+
+    positive = fresh()
+    assert positive.run(valid, deadline=time.monotonic() + 30).returncode == 0
+    assert next(iter(positive.containers.values())).record["HostConfig"]["IpcMode"] == "private"
+    for bad in (
+        valid[:-1] + ("--ipc=private", valid[-1]),
+        tuple("--ipc=host" if arg == "--ipc=private" else arg for arg in valid),
+        valid[:-2] + ("--ipc", "private", valid[-1]),
+    ):
+        fake = fresh()
+        assert fake.run(bad, deadline=time.monotonic() + 30).returncode == 125
+        assert fake.containers == {}
+
+
+class _DroppedIpcFlagFake(FakePodman):
+    """Retain the provider command but model a runtime that ignores its IPC flag."""
+
+    submitted_create: tuple[str, ...] | None = None
+
+    def run(self, argv, *, deadline):
+        if argv[0] == "create":
+            self.submitted_create = tuple(argv)
+            argv = [arg for arg in argv if arg != "--ipc=private"]
+        return super().run(argv, deadline=deadline)
+
+
+def test_missing_effective_private_ipc_refuses_before_start_or_handle(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = _DroppedIpcFlagFake()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        _provider, _manager, state, _spec, record, failure = prepare_failure(
+            tmp_path, repo, fake, state_dir=state
+        )
+    assert failure.code == "FIXTURE_PROVISION_FAILED"
+    assert fake.submitted_create is not None
+    assert fake.submitted_create.count("--ipc=private") == 1
+    assert fake.commands("create") and "--ipc=private" not in fake.commands("create")[0]
+    assert fake.commands("container", "inspect")
+    assert next(iter(fake.containers.values())).record["HostConfig"]["IpcMode"] == "shareable"
+    assert fake.commands("start") == []
+    assert fake.commands("stop") == []
+    assert fake.commands("container", "rm") == []
+    assert record["handle"] is None
+    assert record["phase"] == FixturePhase.UNCERTAIN.value
+    receipt = json.loads((Path(record["context"]["private_directory"]) / "fixture-receipt.json").read_text())
+    assert {resource["kind"] for resource in receipt["resources"]} == {"volume", "network"}
+    operation = FixtureStore(state).read_operation(OPERATION)
+    assert operation is not None
+    assert operation["phase"] == FixturePhase.UNCERTAIN.value
+    assert record["instance_id"] in operation["cleanup"]["retained_instance_ids"]
+
+
+def test_f1_f2_permitted_unset_and_private_forms_remain_admitted(tmp_path):
+    repo = make_repo(tmp_path)
+    case_count = len(_permitted_topology_forms("placeholder"))
+    for index in range(case_count):
+        case = tmp_path / f"allowed-{index}"
+        case.mkdir()
+        spec, context = make_context(
+            repo, case, instance_id=f"{index + 1:032x}", operation_id=f"OP-ALLOWED-{index}"
+        )
+        kind, label, mutate = _permitted_topology_forms(
+            dict(context.binding)["network_name"]
+        )[index]
+        fake = FakePodman()
+        fake.mutate_inspect(kind, mutate)
+        provider = PodmanComposeFixtureProvider(runner=fake)
+        provider.provision(spec, context)
+        assert fake.commands("start"), label
+
+
+def test_f1_f2_single_effective_topology_defects_block_readiness_and_cleanup(
+    tmp_path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    mutations = {
+        **{label: (kind, mutate) for label, (kind, mutate)
+           in _volume_and_mount_mutations().items()},
+        **{label: ("container", mutate)
+           for label, mutate in _namespace_and_publication_mutations().items()},
+    }
+    for index, (label, (kind, mutate)) in enumerate(mutations.items()):
+        case = tmp_path / f"after-{label}"
+        case.mkdir()
+        fake = FakePodman()
+        state = case / "state"
+        calls: list[str] = []
+        _install_probes(monkeypatch, calls, {})
+        with engine.single_runner(state):
+            prepared = prepare_one(
+                case, repo, fake, operation_id=f"OP-AFTER-{index}", state_dir=state
+            )
+            record = prepared.record
+            context = prepared.manager._context(record, 60)
+            handle = fixture_lifecycle._restore_handle(record["handle"])
+            calls.clear()
+            fake.mutate_inspect(kind, mutate)
+            with pytest.raises(FixtureLifecycleError) as exc:
+                prepared.provider.await_ready(handle, context)
+            assert exc.value.code == "FIXTURE_READINESS_FAILED", label
+            assert calls == [], label
+            assert prepared.provider.inspect(
+                prepared.spec, context
+            ) is FixtureStatus.UNKNOWN, label
+            start = len(fake.calls)
+            with pytest.raises(FixtureLifecycleError) as destroyed:
+                prepared.provider.destroy(prepared.spec, context)
+            assert destroyed.value.code == "FIXTURE_CLEANUP_UNCERTAIN", label
+            _assert_no_destructive_effect(fake, start)
+            assert calls == [], label
+            _assert_retained_cleanup_failure(prepared, fake, start)
+            assert calls == [], label
+            container, network, volume = _owned_names(record)
+            assert container in fake.containers, label
+            assert network in fake.networks, label
+            assert volume in fake.volumes, label
+            if label in {"ipcmode-shareable", "ipcmode-host"}:
+                retained = FixtureStore(state).read_instance(prepared.instance_id)
+                assert retained is not None and retained["handle"] is not None
+                assert retained["phase"] != FixturePhase.CLEANED.value
+                assert prepared.scratch.is_dir()
+                assert (prepared.scratch / "fixture-receipt.json").is_file()
+                assert set(retained["handle"]["resource_ids"]) == {
+                    fake.containers[container].record["Id"],
+                    fake.networks[network]["id"], volume,
+                }
+            fake.clear_mutations()
+            fake.containers.clear()
+            fake.networks.clear()
+            fake.volumes.clear()
 
 
 def test_u2_single_inspected_field_defects_fail_without_deletion(tmp_path):
@@ -646,6 +990,131 @@ def test_f3_effective_privilege_and_device_extensions_block_readiness_and_remova
             fake.containers.clear()
             fake.networks.clear()
             fake.volumes.clear()
+
+
+class _VersionTimeoutFake(FakePodman):
+    def run(self, argv, *, deadline):
+        if tuple(argv)[:1] == ("--version",):
+            self.calls.append(tuple(argv))
+            raise fixture_podman._PodmanTimeout("version command timed out")
+        return super().run(argv, deadline=deadline)
+
+
+@pytest.mark.parametrize(
+    "label,version_output,returncode,timeout",
+    [
+        ("alternate", b"podman version 4.9.4\n", None, False),
+        ("suffix", b"podman version 4.9.3 extra\n", None, False),
+        ("leading-space", b" podman version 4.9.3\n", None, False),
+        ("extra-line", b"podman version 4.9.3\nextra\n", None, False),
+        ("malformed-bytes", b"\xff\xfe\n", None, False),
+        ("nonzero", None, 125, False),
+        ("timeout", None, None, True),
+    ],
+)
+def test_f3_runtime_version_mismatch_refuses_provision_before_effects(
+    tmp_path, label, version_output, returncode, timeout
+):
+    repo = make_repo(tmp_path)
+    case = tmp_path / label
+    case.mkdir()
+    fake = _VersionTimeoutFake() if timeout else FakePodman()
+    if version_output is not None:
+        assert not timeout
+        fake.version_output = version_output
+    if returncode is not None:
+        fake.fail("--version", returncode=returncode)
+    state = case / "state"
+    with engine.single_runner(state):
+        provider, manager, _state, spec, record, error = prepare_failure(
+            case, repo, fake, state_dir=state, operation_id=f"OP-VERSION-{label}"
+        )
+        assert error.code in {"FIXTURE_PROVISION_FAILED", "FIXTURE_TIMEOUT"}, label
+        if timeout:
+            assert error.code == "FIXTURE_TIMEOUT", label
+        else:
+            assert error.code == "FIXTURE_PROVISION_FAILED", label
+        assert fake.commands("--version"), label
+        assert fake.commands("info") == [], label
+        assert fake.commands("create") == [], label
+        assert fake.commands("start") == [], label
+        assert fake.commands("stop") == [], label
+        assert fake.commands("container", "rm") == [], label
+        assert fake.commands("network", "rm") == [], label
+        assert fake.commands("volume", "rm") == [], label
+        context = manager._context(record, 60)
+        assert provider.inspect(spec, context) is FixtureStatus.UNKNOWN, label
+        assert Path(record["context"]["private_directory"]).exists(), label
+        assert record["phase"] != FixturePhase.CLEANED.value, label
+        start = len(fake.calls)
+        results = FixtureRecovery(
+            store=FixtureStore(state), registry=registry(provider)
+        ).reconcile(operation_id=f"OP-VERSION-{label}")
+    assert len(results) == 1, label
+    assert not results[0].cleaned, label
+    assert results[0].code in {
+        "FIXTURE_PROVISION_FAILED", "FIXTURE_TIMEOUT", "FIXTURE_CLEANUP_UNCERTAIN",
+    }, label
+    _assert_no_destructive_effect(fake, start)
+    record = FixtureStore(state).read_instance(record["instance_id"])
+    assert record is not None, label
+    assert record["phase"] in {
+        FixturePhase.CLEANUP_PENDING.value, FixturePhase.UNCERTAIN.value,
+    }, label
+    assert Path(record["context"]["private_directory"]).exists(), label
+
+
+def test_f3_runtime_version_flip_blocks_readiness_inspection_and_cleanup(
+    tmp_path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    calls: list[str] = []
+    _install_probes(monkeypatch, calls, {})
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake, state_dir=state)
+        record = prepared.record
+        context = prepared.manager._context(record, 60)
+        handle = fixture_lifecycle._restore_handle(record["handle"])
+        container, network, volume = _owned_names(record)
+        fake.version_output = b"podman version 4.9.4\n"
+        calls.clear()
+        with pytest.raises(FixtureLifecycleError) as exc:
+            prepared.provider.await_ready(handle, context)
+        assert exc.value.code == "FIXTURE_READINESS_FAILED"
+        assert calls == []
+        assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        start = len(fake.calls)
+        with pytest.raises(FixtureLifecycleError) as destroyed:
+            prepared.provider.destroy(prepared.spec, context)
+        assert destroyed.value.code == "FIXTURE_CLEANUP_UNCERTAIN"
+        _assert_no_destructive_effect(fake, start)
+        assert calls == []
+        assert container in fake.containers
+        assert network in fake.networks
+        assert volume in fake.volumes
+        _assert_retained_cleanup_failure(prepared, fake, start)
+        assert container in fake.containers
+        assert network in fake.networks
+        assert volume in fake.volumes
+        retry_start = len(fake.calls)
+        results = FixtureRecovery(
+            store=FixtureStore(state), registry=registry(prepared.provider)
+        ).reconcile(operation_id=prepared.operation_id)
+        assert len(results) == 1
+        assert not results[0].cleaned
+        assert results[0].code in {
+            "FIXTURE_OPERATION_ABORTED", "FIXTURE_CLEANUP_UNCERTAIN",
+        }
+        _assert_no_destructive_effect(fake, retry_start)
+        assert container in fake.containers
+        assert network in fake.networks
+        assert volume in fake.volumes
+        assert prepared.scratch.exists()
+        fake.containers.clear()
+        fake.networks.clear()
+        fake.volumes.clear()
 
 
 def test_f2_effective_topology_mismatch_blocks_readiness_and_deletion(tmp_path):
@@ -1329,18 +1798,22 @@ def test_u5_surviving_workload_refuses_teardown(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _run_gate(tmp_path: Path, name: str, source: str, required: str) -> subprocess.CompletedProcess:
+def _run_gate(
+    tmp_path: Path, name: str, source: str, required: str | None
+) -> subprocess.CompletedProcess:
     path = tmp_path / f"test_{name}.py"
     path.write_text(source, encoding="utf-8")
     node_id = f"{path.name}::test_case"
+    args = [
+        sys.executable, "-m", "pytest", "-q", "-o", "addopts=",
+        "--strict-markers", "-p", "fixture_gate",
+    ]
+    if required is not None:
+        args.extend(["--fixture-required-test", required or node_id])
+    args.append(path.name)
     env = dict(os.environ, PYTHONPATH=str(SCRIPTS))
     return subprocess.run(
-        [
-            sys.executable, "-m", "pytest", "-q", "-o", "addopts=",
-            "--strict-markers", "-p", "fixture_gate",
-            "--fixture-required-test", required or node_id, path.name,
-        ],
-        capture_output=True, text=True, env=env, cwd=tmp_path,
+        args, capture_output=True, text=True, env=env, cwd=tmp_path,
     )
 
 
@@ -1349,6 +1822,99 @@ def test_u6_gate_accepts_a_complete_passing_collection(tmp_path):
         tmp_path, "passing", "def test_case():\n    assert True\n", ""
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_u6_gate_rejects_zero_registered_cases_even_when_a_test_passes(tmp_path):
+    result = _run_gate(
+        tmp_path,
+        "zero-registered",
+        "def test_case():\n    assert True\n",
+        None,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "1 passed" in result.stdout
+    assert "FIXTURE GATE: no mandatory runtime cases were registered" in output
+
+
+def _run_fixture_script(
+    tmp_path: Path, source: str, *, podman_version: str = "podman version 4.9.3"
+) -> tuple[subprocess.CompletedProcess, Path]:
+    root = tmp_path / "fixture-root"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    script = scripts / "test-fixtures.sh"
+    script.write_text(source, encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    podman = bin_dir / "podman"
+    podman.write_text(
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        f"  --version) echo '{podman_version}'; exit 0 ;;\n"
+        "  info) case \"$3\" in\n"
+        "    *Rootless*) echo true ;;\n"
+        "    *NetworkBackend*) echo netavark ;;\n"
+        "    *OCIRuntime.Name*) echo crun ;;\n"
+        "    *) exit 125 ;;\n"
+        "  esac; exit 0 ;;\n"
+        "  image) if [ \"$2\" = exists ]; then exit 0; fi\n"
+        "    if [ \"$2\" = inspect ]; then\n"
+        "      echo 'sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c'\n"
+        "      exit 0\n"
+        "    fi; exit 125 ;;\n"
+        "  *) exit 125 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    os.chmod(podman, 0o755)
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/bin/sh\necho \"UV_CALLED $*\" >> \"$UV_LOG\"\nexit 0\n",
+        encoding="utf-8",
+    )
+    os.chmod(uv, 0o755)
+    log = tmp_path / "uv.log"
+    log.write_text("", encoding="utf-8")
+    env = dict(
+        os.environ,
+        PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        UV_LOG=str(log),
+    )
+    result = subprocess.run(
+        ["bash", str(script)], capture_output=True, text=True, cwd=root, env=env
+    )
+    return result, log
+
+
+def test_f4_shell_gate_rejects_version_suffix_before_uv(tmp_path):
+    source = (SCRIPTS / "test-fixtures.sh").read_text(encoding="utf-8")
+    result, log = _run_fixture_script(
+        tmp_path, source, podman_version="podman version 4.9.3 extra"
+    )
+    assert result.returncode != 0
+    assert "FIXTURE GATE FAILED" in result.stderr
+    assert "podman 4.9.3 is required" in result.stderr
+    assert log.read_text(encoding="utf-8") == ""
+
+
+def test_f4_shell_gate_rejects_empty_registration_before_uv(tmp_path):
+    source = (SCRIPTS / "test-fixtures.sh").read_text(encoding="utf-8")
+    empty = re.sub(
+        r"required_tests=\(\n(?:  .*\n)+\)",
+        "required_tests=()\n",
+        source,
+        count=1,
+    )
+    assert "required_tests=()" in empty
+    exact_result, exact_log = _run_fixture_script(tmp_path / "exact", source)
+    assert exact_result.returncode == 0, exact_result.stderr
+    assert "UV_CALLED" in exact_log.read_text(encoding="utf-8")
+    result, log = _run_fixture_script(tmp_path / "empty", empty)
+    assert result.returncode != 0
+    assert "FIXTURE GATE FAILED" in result.stderr
+    assert "no mandatory runtime cases are registered" in result.stderr
+    assert log.read_text(encoding="utf-8") == ""
 
 
 def test_u6_gate_rejects_zero_collection_missing_id_skip_and_failure(tmp_path):
@@ -1696,7 +2262,9 @@ def test_f1_destroy_disappearance_between_presence_and_proof_refuses(tmp_path):
 
 def test_f1_post_stop_mutation_blocks_container_and_dependency_removal(tmp_path):
     repo = make_repo(tmp_path)
-    for index, mode in enumerate(("network-id", "volume-labels")):
+    for index, mode in enumerate((
+        "network-id", "volume-labels", "volume-options", "ipc-shareable",
+    )):
         case = tmp_path / mode
         case.mkdir()
         fake = FakePodman()
@@ -1710,11 +2278,21 @@ def test_f1_post_stop_mutation_blocks_container_and_dependency_removal(tmp_path)
                     if fake.commands("stop"):
                         record["id"] = "f" * 64
                 fake.mutate_inspect("network", mutate)
-            else:
+            elif mode == "volume-labels":
                 def mutate(record: dict) -> None:
                     if fake.commands("stop"):
                         record["Labels"] = {"foreign": "true"}
                 fake.mutate_inspect("volume", mutate)
+            elif mode == "volume-options":
+                def mutate(record: dict) -> None:
+                    if fake.commands("stop"):
+                        record["Options"] = {"type": "nfs"}
+                fake.mutate_inspect("volume", mutate)
+            else:
+                def mutate(record: dict) -> None:
+                    if fake.commands("stop"):
+                        record["HostConfig"]["IpcMode"] = "shareable"
+                fake.mutate_inspect("container", mutate)
             start = len(fake.calls)
             with pytest.raises(FixtureLifecycleError) as exc:
                 prepared.provider.destroy(prepared.spec, context)
@@ -1932,6 +2510,35 @@ def test_f1_no_container_partial_state_cleans_present_proven_dependencies(tmp_pa
             )
             assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.ABSENT
             _abort_if_ready(prepared)
+
+
+def test_f1_container_absent_unsupported_volume_retains_dependencies(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake, state_dir=state)
+        context = prepared.manager._context(prepared.record, 60)
+        container, network, volume = _owned_names(prepared.record)
+        del fake.containers[container]
+        (prepared.scratch / "fixture-env").unlink()
+        fake.mutate_inspect(
+            "volume", lambda record: record.__setitem__("Options", {"type": "nfs"})
+        )
+        start = len(fake.calls)
+        with pytest.raises(FixtureLifecycleError) as exc:
+            prepared.provider.destroy(prepared.spec, context)
+        assert exc.value.code == "FIXTURE_CLEANUP_UNCERTAIN"
+        _assert_no_destructive_effect(fake, start)
+        assert network in fake.networks
+        assert volume in fake.volumes
+        assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        _assert_retained_cleanup_failure(prepared, fake, start)
+        assert network in fake.networks
+        assert volume in fake.volumes
+        fake.clear_mutations()
+        fake.networks.clear()
+        fake.volumes.clear()
 
 
 def test_malformed_receipt_fails_closed_without_deletion(tmp_path):

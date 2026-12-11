@@ -97,7 +97,8 @@ FIXTURE-03-D supplies the internal owned `podman-compose` provider for the
 reviewed RustFS declaration. It recompiles the manager-pinned trusted source
 and binding before any effect, requires a rootless Podman 4.9.3 runtime and the
 exact digest-pinned image, generates disposable credentials into one private
-env file, and records secret-free resource receipts after each create. It never
+env file, explicitly requests private IPC for the owned container, and records
+secret-free resource receipts after each create. It never
 runs `podman-compose`, never uses a shell or a broad deletion command, and
 refuses uncertain ownership instead of inferring it from a name. Readiness uses
 the existing bounded HTTP health probe followed by authenticated ListBuckets

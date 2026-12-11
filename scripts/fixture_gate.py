@@ -79,6 +79,9 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     required = gate["required"]
     assert isinstance(required, tuple)
     if not required:
+        if session.exitstatus == 0:
+            session.exitstatus = 1
+        print("FIXTURE GATE: no mandatory runtime cases were registered")
         return
     missing = [nodeid for nodeid in required if nodeid not in gate["passed"]]
     rejected = sorted(gate["rejected"])

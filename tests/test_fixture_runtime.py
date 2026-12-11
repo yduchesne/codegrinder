@@ -127,6 +127,7 @@ def test_r1_gate_preflight_rejects_unavailable_runtime_or_image(tmp_path):
 
 def test_r2_two_instances_and_port_collision(tmp_path):
     assert_runtime()
+    assert podman("--version").stdout.rstrip() == "podman version 4.9.3"
     specs = [
         spec_for("rustfs-a", export_prefix="A_"),
         spec_for("rustfs-b", export_prefix="B_"),
@@ -172,6 +173,15 @@ def test_r2_two_instances_and_port_collision(tmp_path):
             assert inspected["HostConfig"]["RestartPolicy"] == {
                 "Name": "no", "MaximumRetryCount": 0
             }
+            assert inspected["HostConfig"]["PublishAllPorts"] is False
+            network_mode = inspected["HostConfig"]["NetworkMode"]
+            assert type(network_mode) is str
+            assert network_mode in {"bridge", network}
+            assert inspected["HostConfig"]["IpcMode"] == "private"
+            for field in ("PidMode", "UTSMode", "UsernsMode"):
+                mode = inspected["HostConfig"].get(field)
+                assert mode is None or type(mode) is str
+                assert mode in {None, "", "private", "default"}, (field, mode)
             for field in (
                 "CapAdd", "Devices", "DeviceRequests", "DeviceCgroupRules",
             ):
@@ -205,6 +215,10 @@ def test_r2_two_instances_and_port_collision(tmp_path):
             assert volume_inspection["Name"] == volume
             assert volume_inspection["Driver"] == "local"
             assert volume_inspection["Scope"] == "local"
+            options = volume_inspection.get("Options")
+            assert options is None or options == {}, options
+            anonymous = volume_inspection.get("Anonymous")
+            assert anonymous is None or anonymous is False, anonymous
 
             def fixture_labels(labels: dict) -> dict:
                 return {
@@ -239,6 +253,9 @@ def test_r2_two_instances_and_port_collision(tmp_path):
             assert mounts[0]["Name"] == volume
             assert mounts[0]["Destination"] == "/data/rustfs0"
             assert mounts[0]["RW"] is True
+            propagation = mounts[0].get("Propagation")
+            assert propagation is None or type(propagation) is str
+            assert propagation in {None, "", "private", "rprivate"}, propagation
             assert all(mount["Type"] == "volume" for mount in mounts)
             assert set(inspected["NetworkSettings"]["Networks"]) == {network}
             assert inspected["Config"]["Healthcheck"]["Test"] == [

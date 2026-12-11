@@ -55,8 +55,8 @@ def podman(*args: str, check: bool = True) -> subprocess.CompletedProcess:
 
 
 def assert_runtime() -> None:
-    version = podman("--version").stdout.strip()
-    if not version.startswith("podman version 4.9.3"):
+    version = podman("--version").stdout.rstrip()
+    if version != "podman version 4.9.3":
         raise AssertionError(f"podman 4.9.3 is required, observed: {version}")
     if podman("info", "--format", "{{.Host.Security.Rootless}}").stdout.strip() != "true":
         raise AssertionError("rootless Podman runtime is not available")

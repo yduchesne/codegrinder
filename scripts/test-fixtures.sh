@@ -24,6 +24,11 @@ required_tests=(
   "tests/test_fixture_runtime.py::test_r7_bounded_timeout_and_cleanup_evidence"
 )
 
+if (( ${#required_tests[@]} == 0 )); then
+  echo "FIXTURE GATE FAILED: no mandatory runtime cases are registered" >&2
+  exit 1
+fi
+
 fail() {
   echo "FIXTURE GATE FAILED: $*" >&2
   exit 1
@@ -35,10 +40,8 @@ command -v uv >/dev/null 2>&1 || fail "uv is not installed"
 [[ "$(id -u)" -ne 0 ]] || fail "the real fixture gate requires a non-root runner"
 
 version="$("$PODMAN" --version)" || fail "podman version could not be read"
-case "$version" in
-  "podman version 4.9.3"|"podman version 4.9.3 "*) ;;
-  *) fail "podman 4.9.3 is required, observed: $version" ;;
-esac
+[[ "$version" == "podman version 4.9.3" ]] \
+  || fail "podman 4.9.3 is required, observed: $version"
 
 rootless="$("$PODMAN" info --format '{{.Host.Security.Rootless}}')" \
   || fail "rootless Podman runtime is unavailable"

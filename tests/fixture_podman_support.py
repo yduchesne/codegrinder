@@ -257,6 +257,7 @@ class FakePodman:
         self.digest = digest
         self.image_missing = False
         self.rootless = b"true\n"
+        self.version_output = b"podman version 4.9.3\n"
         self.volumes: dict[str, dict] = {}
         self.networks: dict[str, dict] = {}
         self.containers: dict[str, _Container] = {}
@@ -389,6 +390,8 @@ class FakePodman:
         return result
 
     def _dispatch(self, argv: tuple[str, ...]) -> PodmanResult:
+        if argv[0] == "--version":
+            return PodmanResult(0, self.version_output)
         if argv[0] == "info":
             return PodmanResult(0, self.rootless)
         if argv[0] == "image":
@@ -518,6 +521,9 @@ class FakePodman:
         return PodmanResult(125)
 
     def _create_container(self, argv: tuple[str, ...]) -> PodmanResult:
+        ipc_flags = [arg for arg in argv if arg == "--ipc" or arg.startswith("--ipc=")]
+        if ipc_flags not in ([], ["--ipc=private"]):
+            return PodmanResult(125)
         names = _values_from_argv(argv, "--name")
         if len(names) != 1:
             return PodmanResult(125)
@@ -578,6 +584,7 @@ class FakePodman:
                 "Privileged": False,
                 "PublishAllPorts": False,
                 "NetworkMode": "bridge",
+                "IpcMode": "private" if ipc_flags else "shareable",
                 "CapAdd": [],
                 "Devices": [],
                 "DeviceRequests": [],
