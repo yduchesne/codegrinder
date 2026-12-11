@@ -30,7 +30,7 @@ def classify_provider_error(value: object) -> str | None:
     """
     if not isinstance(value, str) or len(value) > 32768:
         return None
-    match = re.match(r"^([45][0-9]{2}):\\s*(.*)$", value.strip(), re.DOTALL)
+    match = re.match(r"^([45][0-9]{2}):\s*(.*)$", value.strip(), re.DOTALL)
     if match is None:
         return None
     status = int(match.group(1))
@@ -45,11 +45,13 @@ def classify_provider_error(value: object) -> str | None:
         return None
     identifiers = {error[k].lower() for k in ("type", "code") if isinstance(error.get(k), str)}
     message = error.get("message")
-    if (any(any(term in item for term in ("quota", "balance", "billing", "credit", "payment", "auth"))
+    if (any(any(term in item for term in ("quota", "balance", "billing", "credit", "payment", "auth",
+                                                       "safety", "policy", "moderation", "content_filter", "refusal"))
             for item in identifiers)
             or isinstance(message, str) and any(term in message.lower() for term in
                 ("insufficient quota", "insufficient balance", "insufficient credit", "billing", "payment required",
-                 "exhausted quota", "quota exceeded"))):
+                 "exhausted quota", "quota exceeded", "flagged for possible cybersecurity risk",
+                 "safety restriction", "content policy", "content filter", "policy violation"))):
         return None
     if status == 429 and identifiers & {"rate_limit_error", "rate_limit_exceeded", "rate_limited",
                                        "too_many_requests", "rate_limit"}:
