@@ -93,6 +93,8 @@ class PiCompletion:
     retry_failed: bool = False
     agent_running: bool = False
     retry_failure_code: str | None = None
+    expected_provider: str | None = None
+    expected_model: str | None = None
 
     def observe(self, event: dict) -> None:
         # Subagent events are not evidence for the root invocation.
@@ -161,11 +163,14 @@ class PiCompletion:
         if self.assistant is None:
             raise PiCompletionError("MISSING_ASSISTANT")
         provider_failure = None
-        if self.assistant.get("stopReason") == "error":
-            assistant_code = classify_provider_error(self.assistant.get("errorMessage"))
+        if (self.assistant.get("stopReason") == "error"
+                and (self.expected_provider is None or self.assistant.get("provider") in (None, self.expected_provider))
+                and (self.expected_model is None or self.assistant.get("model") in (None, self.expected_model))):
+            assistant_error = self.assistant.get("errorMessage")
+            assistant_code = classify_provider_error(assistant_error)
             if self.retry_failed:
-                if assistant_code is not None and assistant_code == self.retry_failure_code:
-                    provider_failure = assistant_code
+                if assistant_code == self.retry_failure_code or assistant_error is None:
+                    provider_failure = self.retry_failure_code
             else:
                 provider_failure = assistant_code
         if self.retry_failed:
@@ -185,8 +190,8 @@ def decode_pi_event(line: str) -> dict:
     return event
 
 
-def validate_pi_events(text: str) -> dict:
-    completion = PiCompletion()
+def validate_pi_events(text: str, *, provider: str | None = None, model: str | None = None) -> dict:
+    completion = PiCompletion(expected_provider=provider, expected_model=model)
     # LF only: U+2028/U+2029 inside JSON strings are not record boundaries.
     for line in text.split("\n"):
         if line.strip():
@@ -273,7 +278,7 @@ class PiAdapter:
         if probe.returncode:
             return PreflightResult.failed(auth_code(probe.stderr) or "MODEL_PROBE_FAILED")
         try:
-            assistant = validate_pi_events(probe.stdout)
+            assistant = validate_pi_events(probe.stdout, provider=self.provider, model=self.model)
             content = assistant.get("content")
             if not isinstance(content, list) or not content:
                 return PreflightResult.failed("MODEL_PROBE_UNVERIFIED")
@@ -351,7 +356,7 @@ class PiAdapter:
         tool_calls = 0
         failed_tools = 0
         session_id: str | None = None
-        completion = PiCompletion()
+        completion = PiCompletion(expected_provider=self.provider, expected_model=self.model)
         progress_sequence = 0
         updates = 0
         max_line_bytes = 4 * 1024 * 1024
