@@ -512,6 +512,23 @@ instances is not safely supported just because their lock files differ.
 See [Architecture: Concurrency](ARCHITECTURE.md#concurrency-running-several-grind-instances)
 and [Restart and crash recovery](ARCHITECTURE.md#restart-and-crash-recovery).
 
+## Real fixture runtime gate failures
+
+`bash scripts/test-fixtures.sh` fails closed and prints `FIXTURE GATE FAILED`
+for a missing runtime, wrong Podman version, non-rootless operation, an
+unavailable pinned image or a mandatory case that was not collected or skipped.
+Correct the host prerequisite rather than bypassing the script; never substitute
+a mutable tag, run a privileged container, or add a skip. See
+[Installation](INSTALLATION.md#fixture-runtime-qualification) for the exact
+versions and helper packages.
+
+If the real provider leaves owned resources after a failed provision or
+cleanup, do not run `podman system reset`, `podman network prune` or Compose
+`down -v`. The journal and private receipt identify the expected instance,
+names and any proven IDs. Inspect those exact resources and preserve the
+`CLEANUP_PENDING` or `UNCERTAIN` evidence; reconciliation belongs to the
+operator. Broad deletion can remove unrelated services and is not authorized.
+
 ## Official external CLI reference
 
 | Tool | Authoritative upstream reference |

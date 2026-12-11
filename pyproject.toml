@@ -36,6 +36,9 @@ codegrinder = ["grind.toml.example", "schemas/*.json", "prompt_examples/*.json",
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers --cov=codegrinder --cov-report=term-missing --cov-report=xml --cov-fail-under=85"
+markers = [
+    "fixture_runtime: requires rootless Podman 4.9.3 and the pinned RustFS image; run through scripts/test-fixtures.sh",
+]
 
 [tool.coverage.run]
 branch = true

@@ -32,7 +32,7 @@ See [Diagnostics](DIAGNOSTICS.md) for category selection and detail options.
 CLI flag. The authoring guide is discovered automatically unless an explicit
 path is selected. Execution initiates real agent and GitHub actions.
 
-## Fixture declarations (FIXTURE-02/FIXTURE-03/FIXTURE-03-B; execution not yet available)
+## Fixture declarations (FIXTURE-02/FIXTURE-03/03-B/03-C/03-D; execution not yet available)
 
 Named `[fixtures.<id>]` definitions and optional roadmap `### Fixtures`
 requirements have strict static validation. FIXTURE-02 adds an internal
@@ -40,8 +40,11 @@ fixture registry, private lifecycle journal, preparation/session manager and
 crash-recovery coordinator. FIXTURE-03 adds internal trusted Git-source pins,
 immutable content snapshots, versioned topology/binding attestations and typed
 external isolation admission. FIXTURE-03-B adds the internal concrete
-external provider and bounded authenticated protocol probes. These increments
-add no configuration key, CLI option or public execution path: fixture-enabled
+external provider and bounded authenticated protocol probes. FIXTURE-03-C
+adds the restricted Compose compiler and pre-effect topology/binding
+attestation. FIXTURE-03-D adds the internal rootless owned provider and the
+mandatory real-runtime gate. These increments add no configuration key, CLI
+option or public execution path: fixture-enabled
 `run`/`resume` still fail with `FIXTURE_EXECUTION_UNAVAILABLE`, and fixture-free
 configurations are unaffected. The [fixture architecture](FIXTURE_ARCHITECTURE.md) contains
 validated Compose and external RustFS examples, the provider contracts,
@@ -90,12 +93,35 @@ provider never creates, starts, stops, deletes or otherwise administers the
 borrowed service or a bucket. Recovery releases only local scratch; it does not
 re-read ambient input, re-probe or recreate a connection or workload.
 
+FIXTURE-03-D supplies the internal owned `podman-compose` provider for the
+reviewed RustFS declaration. It recompiles the manager-pinned trusted source
+and binding before any effect, requires a rootless Podman 4.9.3 runtime and the
+exact digest-pinned image, generates disposable credentials into one private
+env file, and records secret-free resource receipts after each create. It never
+runs `podman-compose`, never uses a shell or a broad deletion command, and
+refuses uncertain ownership instead of inferring it from a name. Readiness uses
+the existing bounded HTTP health probe followed by authenticated ListBuckets
+and signed HeadBucket absence. Removal re-inspects the exact container,
+network and volume and proceeds in container, network, volume order.
+
+The corresponding mandatory real-runtime gate is:
+
+```bash
+bash scripts/test-fixtures.sh
+```
+
+It verifies the native non-root rootless runtime and pinned local image, then
+runs only `tests/test_fixture_runtime.py` with a gate plugin that requires every
+listed case to be collected and pass without skip or xfail. Missing
+prerequisites, an unavailable image and mandatory skips are failures, never
+successful qualifications. Exact host prerequisites and limits are documented
+in [Installation](INSTALLATION.md#fixture-runtime-qualification).
+
 This support is internal only. Public `run`/`resume` fixture execution remains
-unavailable, probe-only remains a direct read-only observation mode rather than
-workflow admission, and real RustFS protocol discrimination is deferred to
-FIXTURE-03-D. FIXTURE-06-B owns any later public admission. Never store
-credential values in TOML or pass them on command lines; transient fixture
-connection environments are not configuration.
+unavailable and probe-only remains a direct read-only observation mode rather
+than workflow admission. FIXTURE-06-B owns any later public admission. Never
+store credential values in TOML or pass them on command lines; transient
+fixture connection environments are not configuration.
 
 ## Project initialization
 

@@ -1,0 +1,1132 @@
+"""FIXTURE-03-D deterministic provider, gate and ownership tests.
+
+The repository, compiler, allocator, manager, journal and lifecycle are real.
+Only the Podman command boundary and the authenticated network probes are
+deterministic test doubles; the real gate lives in test_fixture_runtime.py.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from codegrinder import engine, fixture_lifecycle, fixture_podman
+from codegrinder.fixture_lifecycle import (
+    FixtureCleanupError,
+    FixtureExecutionError,
+    FixtureLifecycleError,
+    FixtureManager,
+    FixturePhase,
+    FixturePreparationError,
+    FixtureStore,
+)
+from codegrinder.fixture_podman import PodmanComposeFixtureProvider
+from codegrinder.fixture_probes import FixtureProbeError
+from codegrinder.fixture_provider import FixtureContext, FixtureOwnership, FixtureStatus
+from codegrinder.fixture_spec import FixtureSpec
+
+from fixture_podman_support import (
+    CANONICAL_IMAGE,
+    FakePodman,
+    OPERATION,
+    PR_ID,
+    ROOT,
+    STAGE,
+    default_ports,
+    make_context,
+    make_repo,
+    registry,
+    spec_for,
+)
+
+SCRIPTS = ROOT / "scripts"
+
+
+@pytest.fixture(autouse=True)
+def _default_probes(monkeypatch):
+    # Manager-level tests prove ordering and failure classification without a
+    # live service. test_u3 installs its own recording/failing probes.
+    monkeypatch.setattr(fixture_podman, "probe_health", lambda *args, **kwargs: None)
+    monkeypatch.setattr(fixture_podman, "probe_s3_list", lambda *args, **kwargs: None)
+    monkeypatch.setattr(fixture_podman, "probe_s3_head_absent", lambda *args, **kwargs: None)
+
+
+# ---------------------------------------------------------------------------
+# Manager helpers
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Prepared:
+    provider: PodmanComposeFixtureProvider
+    manager: FixtureManager
+    session: object
+    spec: FixtureSpec
+    state: Path
+    record: dict
+    name: str
+    operation_id: str
+
+    @property
+    def instance_id(self) -> str:
+        return self.record["instance_id"]
+
+    @property
+    def scratch(self) -> Path:
+        return Path(self.record["context"]["private_directory"])
+
+
+def _manager(tmp_path: Path, fake: FakePodman, state_dir: Path | None = None) -> tuple[PodmanComposeFixtureProvider, FixtureManager, Path]:
+    state = state_dir if state_dir is not None else tmp_path / "state"
+    provider = PodmanComposeFixtureProvider(runner=fake)
+    manager = FixtureManager(state_dir=state, registry=registry(provider))
+    return provider, manager, state
+
+
+def prepare_one(
+    tmp_path: Path,
+    repo,
+    fake: FakePodman,
+    *,
+    operation_id: str = OPERATION,
+    spec: FixtureSpec | None = None,
+    ports: list[int] | None = None,
+    state_dir: Path | None = None,
+) -> Prepared:
+    from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
+
+    spec = spec or spec_for()
+    provider, manager, state = _manager(tmp_path, fake, state_dir)
+    fixture_id = spec.fixture_id
+    session = manager.prepare_v2(
+        operation_id=operation_id,
+        pr_id=PR_ID,
+        stage=STAGE,
+        fixture_ids=[fixture_id],
+        specs={fixture_id: spec},
+        selection=repo.selection(),
+        attestor=RestrictedComposeCompiler(),
+        allocator=TrustedBindingAllocator(
+            lambda variables: list(ports) if ports is not None else default_ports(variables)
+        ),
+    )
+    record = FixtureStore(state).read_instance(json_instance_id(state, operation_id))
+    assert record is not None
+    return Prepared(provider, manager, session, spec, state, record, fixture_id, operation_id)
+
+
+def json_instance_id(state: Path, operation_id: str) -> str:
+    store = FixtureStore(state)
+    operation = store.read_operation(operation_id)
+    assert operation is not None
+    return operation["instance_ids"][0]
+
+
+def _abort_if_ready(prepared: Prepared) -> None:
+    operation = prepared.session._operation
+    if operation is not None and operation["phase"] == FixturePhase.READY.value:
+        prepared.session.abort()
+
+
+def _owned_names(record: dict) -> tuple[str, str, str]:
+    binding = record["binding"]
+    return (
+        binding["container_name"],
+        binding["network_name"],
+        binding["volume_name"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# U1: pinned identity is the only authority for runtime effects
+# ---------------------------------------------------------------------------
+
+
+def _context_mutations(repo, root: Path):
+    for index, (label, mutate) in enumerate([
+        ("source-pin", lambda spec, context: dataclasses.replace(
+            context, source_pin={**dict(context.source_pin), "content_sha256": "0" * 64}
+        )),
+        ("snapshot", lambda spec, context: dataclasses.replace(
+            context, snapshot={**dict(context.snapshot), "size": 1}
+        )),
+        ("selection", lambda spec, context: dataclasses.replace(
+            context, selection=dataclasses.replace(context.selection, commit="0" * 40)
+        )),
+        ("topology-image", lambda spec, context: dataclasses.replace(
+            context, topology={**dict(context.topology), "image": CANONICAL_IMAGE.replace("69bd", "0000")}
+        )),
+        ("topology-extra", lambda spec, context: dataclasses.replace(
+            context, topology={**dict(context.topology), "extra": True}
+        )),
+        ("topology-digest", lambda spec, context: dataclasses.replace(
+            context, topology_digest="0" * 64
+        )),
+        ("binding-operation", lambda spec, context: dataclasses.replace(
+            context, binding={**dict(context.binding), "operation_id": "OTHER"}
+        )),
+        ("binding-instance", lambda spec, context: dataclasses.replace(
+            context, binding={**dict(context.binding), "instance_id": "f" * 32}
+        )),
+        ("binding-extra", lambda spec, context: dataclasses.replace(
+            context, binding={**dict(context.binding), "extra": True}
+        )),
+        ("binding-digest", lambda spec, context: dataclasses.replace(
+            context, binding_digest="0" * 64
+        )),
+        ("ownership", lambda spec, context: dataclasses.replace(
+            context, ownership=FixtureOwnership.EXTERNAL
+        )),
+        ("purpose", lambda spec, context: dataclasses.replace(context, purpose="OTHER")),
+        ("instance", lambda spec, context: dataclasses.replace(
+            context, instance_id="f" * 32
+        )),
+    ]):
+        case = root / label
+        case.mkdir(parents=True)
+        spec, context = make_context(
+            repo, case, instance_id=f"{index + 1:032x}", operation_id=f"OP-{index}"
+        )
+        yield label, spec, mutate(spec, context)
+
+
+def test_u1_invalid_pins_never_reach_the_podman_boundary(tmp_path):
+    repo = make_repo(tmp_path)
+    for label, spec, context in _context_mutations(repo, tmp_path):
+        fake = FakePodman()
+        provider = PodmanComposeFixtureProvider(runner=fake)
+        with pytest.raises(FixtureLifecycleError) as exc:
+            provider.provision(spec, context)
+        assert exc.value.code in {
+            "FIXTURE_ADMISSION_FAILED",
+            "FIXTURE_IDENTITY_MISMATCH",
+            "FIXTURE_OWNERSHIP_INVALID",
+            "FIXTURE_CONFIG_INVALID",
+        }, label
+        assert fake.calls == [], label
+        assert list(context.private_directory.iterdir()) == [], label
+
+
+def test_u1_valid_pins_reach_the_first_expected_call_and_valid_spec_is_checked(tmp_path):
+    repo = make_repo(tmp_path)
+    spec, context = make_context(repo, tmp_path / "valid")
+    fake = FakePodman()
+    provider = PodmanComposeFixtureProvider(runner=fake)
+    handle = provider.provision(spec, context)
+    assert fake.calls[0][0] == "info"
+    assert fake.calls[0][1].startswith("--format")
+    assert handle.provider == "podman-compose"
+    assert handle.instance_id == context.instance_id
+    assert len(handle.resource_ids) == 3
+    assert set(fake.volumes) == {dict(context.binding)["volume_name"]}
+    assert set(fake.networks) == {dict(context.binding)["network_name"]}
+    assert set(fake.containers) == {dict(context.binding)["container_name"]}
+    provider.destroy(spec, context)
+    assert fake.volumes == {}
+    assert fake.networks == {}
+    assert fake.containers == {}
+
+
+def test_u1_spec_provider_and_invalid_declaration_are_refused_before_effects(tmp_path):
+    repo = make_repo(tmp_path)
+    spec, context = make_context(repo, tmp_path / "spec")
+    fake = FakePodman()
+    provider = PodmanComposeFixtureProvider(runner=fake)
+    external = dataclasses.replace(spec, provider="external")
+    with pytest.raises(FixtureLifecycleError) as exc:
+        provider.provision(external, context)
+    assert exc.value.code == "FIXTURE_SPEC_INVALID"
+    assert fake.calls == []
+
+
+# ---------------------------------------------------------------------------
+# U2: effective topology must agree with the pin
+# ---------------------------------------------------------------------------
+
+
+def test_u2_valid_simulation_reaches_ready_with_matching_topology(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        try:
+            assert prepared.session.operation_id == OPERATION
+            connection = prepared.session.connections[0]
+            assert set(connection.environment) == set(prepared.spec.exports)
+            container_name, _network_name, _volume_name = _owned_names(prepared.record)
+            assert container_name in fake.containers
+            receipt = json.loads((prepared.scratch / "fixture-receipt.json").read_text())
+            assert [entry["kind"] for entry in receipt["resources"]] == [
+                "volume", "network", "container"
+            ]
+            assert receipt["image"]["digest"] == fixture_podman._pinned_digest(CANONICAL_IMAGE)
+            assert fake.commands("container", "rm") == []
+        finally:
+            _abort_if_ready(prepared)
+    assert fake.volumes == {}
+    assert fake.networks == {}
+    assert fake.containers == {}
+
+
+def _container_mutations():
+    return {
+        "image": lambda record: record.__setitem__("Image", "0" * 64),
+        "port": lambda record: record["HostConfig"]["PortBindings"]["9000/tcp"][0].__setitem__(
+            "HostPort", "1"
+        ),
+        "mount": lambda record: record["Mounts"][0].__setitem__("Name", "foreign-volume"),
+        "labels": lambda record: record["Config"]["Labels"].__setitem__(
+            "codegrinder.fixture.instance", "0" * 32
+        ),
+        "health": lambda record: record["Config"]["Healthcheck"].__setitem__(
+            "Test", ["CMD-SHELL", "curl -f http://127.0.0.1:9000/health"]
+        ),
+        "security": lambda record: record["HostConfig"].__setitem__(
+            "SecurityOpt", ["privileged"]
+        ),
+        "restart": lambda record: record["HostConfig"].__setitem__(
+            "RestartPolicy", {"Name": "always", "MaximumRetryCount": 0}
+        ),
+        "identity": lambda record: record.__setitem__("Id", "f" * 64),
+    }
+
+
+def test_u2_single_inspected_field_defects_fail_without_deletion(tmp_path):
+    repo = make_repo(tmp_path)
+    for index, (label, mutate) in enumerate(_container_mutations().items()):
+        case = tmp_path / label
+        case.mkdir()
+        spec, context = make_context(
+            repo, case, instance_id=f"{index + 1:032x}", operation_id=f"OP-{index}"
+        )
+        fake = FakePodman()
+        fake.mutate_inspect("container", mutate)
+        provider = PodmanComposeFixtureProvider(runner=fake)
+        with pytest.raises(FixtureLifecycleError):
+            provider.provision(spec, context)
+        assert fake.commands("container", "rm") == [], label
+        assert fake.commands("network", "rm") == [], label
+        assert fake.commands("volume", "rm") == [], label
+        assert (context.private_directory / "fixture-receipt.json").exists(), label
+        assert fake.volumes, label
+
+
+def test_u2_single_network_and_volume_field_defects_fail_without_deletion(tmp_path):
+    repo = make_repo(tmp_path)
+    for index, (kind, mutate) in enumerate([
+        ("network", lambda record: record.__setitem__("driver", "macvlan")),
+        ("network", lambda record: record.__setitem__("labels", {"foreign": "true"})),
+        ("volume", lambda record: record.__setitem__("Labels", {"foreign": "true"})),
+        ("volume", lambda record: record.__setitem__("Driver", "nfs")),
+    ]):
+        case = tmp_path / f"{kind}-{index}"
+        case.mkdir()
+        spec, context = make_context(
+            repo, case, instance_id=f"{index + 1:032x}", operation_id=f"OP-{index}"
+        )
+        fake = FakePodman()
+        fake.mutate_inspect(kind, mutate)
+        provider = PodmanComposeFixtureProvider(runner=fake)
+        with pytest.raises(FixtureLifecycleError):
+            provider.provision(spec, context)
+        assert fake.commands("container", "rm") == []
+        assert fake.commands("network", "rm") == []
+        assert fake.commands("volume", "rm") == []
+
+
+def test_u2_name_collision_and_runtime_errors_never_delete_foreign_resources(tmp_path):
+    repo = make_repo(tmp_path)
+    spec, context = make_context(repo, tmp_path / "collision")
+    volume_name = dict(context.binding)["volume_name"]
+    fake = FakePodman()
+    fake.add_foreign_volume(volume_name)
+    provider = PodmanComposeFixtureProvider(runner=fake)
+    with pytest.raises(FixtureLifecycleError) as exc:
+        provider.provision(spec, context)
+    assert exc.value.code == "FIXTURE_PROVISION_FAILED"
+    assert volume_name in fake.volumes
+    assert fake.commands("volume", "rm") == []
+    assert fake.commands("create") == []
+
+    for index, (label, failure) in enumerate([
+        ("exists", ("volume", "exists")),
+        ("create", ("volume", "create")),
+        ("info", ("info",)),
+        ("image", ("image", "inspect")),
+    ]):
+        case = tmp_path / label
+        case.mkdir()
+        spec, context = make_context(
+            repo, case, instance_id=f"{index + 1:032x}", operation_id=f"OP-{label}"
+        )
+        fake = FakePodman()
+        fake.fail(*failure)
+        provider = PodmanComposeFixtureProvider(runner=fake)
+        with pytest.raises(FixtureLifecycleError) as exc:
+            provider.provision(spec, context)
+        assert exc.value.code in {"FIXTURE_PROVISION_FAILED", "FIXTURE_TIMEOUT"}
+        assert fake.commands("volume", "rm") == []
+        assert fake.commands("container", "rm") == []
+        assert fake.commands("network", "rm") == []
+
+
+def test_u2_image_provenance_and_collision_failures_are_bounded(tmp_path):
+    repo = make_repo(tmp_path)
+    spec, context = make_context(repo, tmp_path / "image")
+    fake = FakePodman()
+    fake.image_missing = True
+    provider = PodmanComposeFixtureProvider(runner=fake)
+    with pytest.raises(FixtureLifecycleError) as exc:
+        provider.provision(spec, context)
+    assert exc.value.code == "FIXTURE_PROVISION_FAILED"
+    assert fake.commands("create") == []
+
+    case = tmp_path / "wrong-image"
+    case.mkdir()
+    spec, context = make_context(repo, case, instance_id="b" * 32, operation_id="OP-IMAGE")
+    fake = FakePodman(digest="sha256:" + "0" * 64)
+    provider = PodmanComposeFixtureProvider(runner=fake)
+    with pytest.raises(FixtureLifecycleError) as exc:
+        provider.provision(spec, context)
+    assert exc.value.code == "FIXTURE_PROVISION_FAILED"
+    assert fake.commands("create") == []
+
+
+# ---------------------------------------------------------------------------
+# U3: readiness ordering and fail-closed probes
+# ---------------------------------------------------------------------------
+
+
+def _install_probes(monkeypatch, calls: list[str], failures: dict[str, BaseException]):
+    def health(endpoint, path, *, deadline, clock):
+        calls.append("health")
+        failure = failures.get("health")
+        if failure is not None:
+            raise failure
+
+    def s3_list(endpoint, region, access_key, secret_key, *, forbidden, deadline, clock):
+        calls.append("list")
+        assert forbidden is not None
+        failure = failures.get("list")
+        if failure is not None:
+            raise failure
+
+    def head_absent(endpoint, region, access_key, secret_key, bucket, *, deadline, clock):
+        calls.append("head")
+        failure = failures.get("head")
+        if failure is not None:
+            raise failure
+
+    monkeypatch.setattr(fixture_podman, "probe_health", health)
+    monkeypatch.setattr(fixture_podman, "probe_s3_list", s3_list)
+    monkeypatch.setattr(fixture_podman, "probe_s3_head_absent", head_absent)
+
+
+def test_u3_success_order_is_health_list_absent_head(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    calls: list[str] = []
+    _install_probes(monkeypatch, calls, {})
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        try:
+            assert calls == ["health", "list", "head"]
+            assert prepared.session.connections[0].environment
+        finally:
+            _abort_if_ready(prepared)
+    assert fake.volumes == {}
+    assert fake.containers == {}
+
+
+@pytest.mark.parametrize("stage,error_code", [
+    ("list", "FIXTURE_READINESS_FAILED"),
+    ("head", "FIXTURE_READINESS_FAILED"),
+    ("health", "FIXTURE_TIMEOUT"),
+])
+def test_u3_failed_probe_never_returns_a_connection(
+    tmp_path, monkeypatch, stage, error_code
+):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    calls: list[str] = []
+    failure = FixtureProbeError(error_code)
+    _install_probes(monkeypatch, calls, {stage: failure})
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        with pytest.raises(FixturePreparationError) as exc:
+            prepare_one(tmp_path, repo, fake)
+        assert exc.value.code == error_code
+        assert calls == (["health", "list", "head"][: ["health", "list", "head"].index(stage) + 1])
+    assert fake.volumes == {}
+    assert fake.networks == {}
+    assert fake.containers == {}
+
+
+def test_u3_malformed_reply_and_cancellation_are_refused(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    calls: list[str] = []
+    _install_probes(monkeypatch, calls, {"list": FixtureProbeError()})
+    with engine.single_runner(tmp_path / "state"):
+        with pytest.raises(FixturePreparationError) as exc:
+            prepare_one(tmp_path, repo, fake)
+        assert exc.value.code == "FIXTURE_READINESS_FAILED"
+    assert fake.containers == {}
+
+    fake = FakePodman()
+    calls = []
+    _install_probes(monkeypatch, calls, {"health": KeyboardInterrupt()})
+    with engine.single_runner(tmp_path / "state-cancel"):
+        with pytest.raises(KeyboardInterrupt):
+            prepare_one(
+                tmp_path, repo, fake, operation_id="OP-CANCEL",
+                state_dir=tmp_path / "state-cancel",
+            )
+        operation = FixtureStore(tmp_path / "state-cancel").read_operation("OP-CANCEL")
+        assert operation is not None
+        assert operation["phase"] == FixturePhase.CLEANED.value
+    assert fake.volumes == {}
+    assert fake.containers == {}
+
+
+# ---------------------------------------------------------------------------
+# U4: transient credentials and declared exports
+# ---------------------------------------------------------------------------
+
+
+def _credential_file(prepared: Prepared) -> tuple[str, str]:
+    text = (prepared.scratch / "fixture-env").read_text()
+    values = dict(line.split("=", 1) for line in text.splitlines() if line)
+    return values["RUSTFS_ACCESS_KEY"], values["RUSTFS_SECRET_KEY"]
+
+
+def test_u4_credentials_exports_and_redaction(tmp_path):
+    repo = make_repo(tmp_path)
+    collected: list[tuple[Prepared, str, str, dict]] = []
+    for index, name in enumerate(("one", "two")):
+        fake = FakePodman()
+        state = tmp_path / f"state-{name}"
+        case = tmp_path / name
+        case.mkdir()
+        with engine.single_runner(state):
+            prepared = prepare_one(
+                case, repo, fake, operation_id=f"OP-{index}", state_dir=state
+            )
+            try:
+                access, secret = _credential_file(prepared)
+                connection = prepared.session.connections[0]
+                exports = dict(connection.environment)
+                binding = dict(prepared.record["binding"])
+                assert exports == {
+                    "RUSTFS_ENDPOINT": f"http://127.0.0.1:{next(p['host_port'] for p in binding['ports'] if p['variable'] == 'RUSTFS_PORT')}",
+                    "RUSTFS_REGION": "us-east-1",
+                    "RUSTFS_BUCKET": "cg-" + prepared.instance_id,
+                    "RUSTFS_ACCESS_KEY": access,
+                    "RUSTFS_SECRET_KEY": secret,
+                }
+                assert stat.S_IMODE(os.stat(prepared.scratch).st_mode) == 0o700
+                assert stat.S_IMODE(os.stat(prepared.scratch / "fixture-env").st_mode) == 0o600
+                assert access not in ("quervant-test-access", "quervant-test-secret")
+                assert secret not in ("quervant-test-access", "quervant-test-secret")
+                secret_bytes = secret.encode()
+                access_bytes = access.encode()
+                for path in (
+                    FixtureStore(state).operation_path(f"OP-{index}"),
+                    FixtureStore(state).instance_path(prepared.instance_id),
+                    prepared.scratch / "fixture-receipt.json",
+                ):
+                    payload = path.read_bytes()
+                    assert secret_bytes not in payload
+                    assert access_bytes not in payload
+                assert secret not in json.dumps(prepared.session.redacted())
+                assert secret not in repr(connection)
+                for command in fake.calls:
+                    for token in command:
+                        assert secret not in token
+                        assert access not in token
+                collected.append((prepared, access, secret, exports))
+            finally:
+                _abort_if_ready(prepared)
+    assert collected[0][1] != collected[1][1]
+    assert collected[0][2] != collected[1][2]
+
+
+def test_u4_unsafe_credential_file_is_refused(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        try:
+            access, secret = _credential_file(prepared)
+
+            def context() -> FixtureContext:
+                record = FixtureStore(state).read_instance(prepared.instance_id)
+                assert record is not None
+                return prepared.manager._context(
+                    record, 60, startup_deadline=time.monotonic() + 30
+                )
+
+            handle = fixture_lifecycle._restore_handle(prepared.record["handle"])
+            path = prepared.scratch / "fixture-env"
+            target = tmp_path / "outside-env"
+            target.write_text(
+                f"RUSTFS_ACCESS_KEY={access}\nRUSTFS_SECRET_KEY={secret}\n"
+            )
+            os.chmod(target, 0o600)
+            path.unlink()
+            os.symlink(target, path)
+            with pytest.raises(FixtureLifecycleError):
+                prepared.provider.await_ready(handle, context())
+
+            path.unlink()
+            path.write_text(
+                f"RUSTFS_ACCESS_KEY={access}\nRUSTFS_SECRET_KEY={secret}\n"
+            )
+            os.chmod(path, 0o644)
+            with pytest.raises(FixtureLifecycleError):
+                prepared.provider.await_ready(handle, context())
+        finally:
+            _abort_if_ready(prepared)
+    assert fake.containers == {}
+
+
+# ---------------------------------------------------------------------------
+# U5: ownership-proven removal
+# ---------------------------------------------------------------------------
+
+
+def test_u5_normal_cleanup_uses_reverse_dependency_order_and_preserves_unrelated(
+    tmp_path,
+):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        container, network, volume = _owned_names(prepared.record)
+        fake.add_unrelated_resources("keep")
+        prepared.session.abort()
+        assert container not in fake.containers
+        assert network not in fake.networks
+        assert volume not in fake.volumes
+        assert "cg-unrelated-keep" in fake.volumes
+        assert "cg-unrelated-keep" in fake.networks
+        assert "cg-unrelated-keep" in fake.containers
+        removals = [
+            command for command in fake.calls
+            if command[:2] in (
+                ("container", "rm"), ("network", "rm"), ("volume", "rm"),
+            )
+        ]
+        assert [command[:2] for command in removals] == [
+            ("container", "rm"), ("network", "rm"), ("volume", "rm"),
+        ]
+    operation = FixtureStore(state).read_operation(OPERATION)
+    assert operation is not None
+    assert operation["phase"] == FixturePhase.CLEANED.value
+    assert not prepared.scratch.exists()
+
+
+@pytest.mark.parametrize("failure,removed", [
+    (("stop",), ()),
+    (("container", "rm"), ()),
+    (("network", "inspect"), ()),
+    (("network", "rm"), ("container rm",)),
+    (("volume", "rm"), ("container rm", "network rm")),
+])
+def test_u5_cleanup_failure_preserves_evidence_and_never_advances(
+    tmp_path, failure, removed
+):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        container, network, volume = _owned_names(prepared.record)
+        fake.fail(*failure)
+        with pytest.raises(FixtureCleanupError):
+            prepared.session.abort()
+        attempted = [
+            "container rm" if command[:2] == ("container", "rm")
+            else "network rm" if command[:2] == ("network", "rm")
+            else "volume rm" if command[:2] == ("volume", "rm")
+            else ""
+            for command in fake.calls
+        ]
+        attempted = [item for item in attempted if item]
+        successful = []
+        if container not in fake.containers:
+            successful.append("container rm")
+        if network not in fake.networks:
+            successful.append("network rm")
+        if volume not in fake.volumes:
+            successful.append("volume rm")
+        assert successful == list(removed)
+        order = {"container rm": 0, "network rm": 1, "volume rm": 2}
+        positions = [order[command] for command in attempted]
+        assert positions == sorted(positions)
+        record = FixtureStore(state).read_instance(prepared.instance_id)
+        assert record is not None
+        assert record["phase"] in {
+            FixturePhase.CLEANUP_PENDING.value, FixturePhase.UNCERTAIN.value,
+        }
+        operation = FixtureStore(state).read_operation(OPERATION)
+        assert operation is not None
+        assert operation["phase"] in {
+            FixturePhase.CLEANUP_PENDING.value, FixturePhase.UNCERTAIN.value,
+        }
+        if "container rm" not in removed:
+            assert container in fake.containers
+        if "network rm" not in removed:
+            assert network in fake.networks
+        if "volume rm" not in removed:
+            assert volume in fake.volumes
+
+
+def test_u5_foreign_attachment_and_changed_identity_block_removal(tmp_path):
+    repo = make_repo(tmp_path)
+    for index, kind in enumerate(("foreign", "identity", "receipt")):
+        case = tmp_path / kind
+        case.mkdir()
+        fake = FakePodman()
+        state = case / "state"
+        with engine.single_runner(state):
+            prepared = prepare_one(case, repo, fake, operation_id=f"OP-{index}")
+            container, network, _volume = _owned_names(prepared.record)
+            if kind == "foreign":
+                fake.add_foreign_container("cg-foreign", network=network)
+            elif kind == "identity":
+                fake.mutate_inspect("network", lambda record: record.__setitem__("id", "f" * 64))
+            else:
+                (prepared.scratch / "fixture-receipt.json").unlink()
+            with pytest.raises(FixtureCleanupError):
+                prepared.session.abort()
+            assert fake.commands("container", "rm") == []
+            assert fake.commands("network", "rm") == []
+            assert fake.commands("volume", "rm") == []
+            assert container in fake.containers
+            assert network in fake.networks
+            assert prepared.scratch.exists()
+            fake.clear_mutations()
+            # Direct removal of the disposable fake state; no broad host action.
+            del fake.containers[container]
+            del fake.networks[network]
+
+
+def test_u5_repeated_proven_absence_is_safe(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        prepared.session.abort()
+        record = FixtureStore(state).read_instance(prepared.instance_id)
+        assert record is not None
+        context = prepared.manager._context(record, 60)
+        assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.ABSENT
+        before = len(fake.calls)
+        prepared.provider.destroy(prepared.spec, context)
+        repeated = fake.calls[before:]
+        assert not any(
+            command[:2] in (("container", "rm"), ("network", "rm"), ("volume", "rm"))
+            for command in repeated
+        )
+
+
+def test_u5_surviving_workload_refuses_teardown(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        identity = {
+            "pid": os.getpid(),
+            "boot_id": "12345678-1234-4234-8234-123456789abc",
+            "start_ticks": "77",
+        }
+        with pytest.raises(FixtureExecutionError) as exc:
+            prepared.session.run_workload(
+                qualify=lambda connections: None,
+                admit=lambda: None,
+                launch=lambda: identity,
+                quiesce=lambda identity, timeout: None,
+                observe=lambda identity: fixture_lifecycle.PROCESS_ACTIVE,
+            )
+        assert exc.value.code == "FIXTURE_WORKLOAD_ACTIVE"
+        assert fake.commands("container", "rm") == []
+        assert fake.commands("network", "rm") == []
+        assert fake.commands("volume", "rm") == []
+        operation = FixtureStore(state).read_operation(OPERATION)
+        assert operation is not None
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+
+
+# ---------------------------------------------------------------------------
+# U6: gate helper
+# ---------------------------------------------------------------------------
+
+
+def _run_gate(tmp_path: Path, name: str, source: str, required: str) -> subprocess.CompletedProcess:
+    path = tmp_path / f"test_{name}.py"
+    path.write_text(source, encoding="utf-8")
+    node_id = f"{path.name}::test_case"
+    env = dict(os.environ, PYTHONPATH=str(SCRIPTS))
+    return subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-q", "-o", "addopts=",
+            "--strict-markers", "-p", "fixture_gate",
+            "--fixture-required-test", required or node_id, path.name,
+        ],
+        capture_output=True, text=True, env=env, cwd=tmp_path,
+    )
+
+
+def test_u6_gate_accepts_a_complete_passing_collection(tmp_path):
+    result = _run_gate(
+        tmp_path, "passing", "def test_case():\n    assert True\n", ""
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_u6_gate_rejects_zero_collection_missing_id_skip_and_failure(tmp_path):
+    cases = [
+        ("zero", "", ""),
+        ("missing", "def test_case():\n    assert True\n", "test_missing.py::other"),
+        (
+            "skip",
+            "import pytest\n\n@pytest.mark.skip(reason='x')\ndef test_case():\n    assert True\n",
+            "",
+        ),
+        ("failure", "def test_case():\n    assert False\n", ""),
+        (
+            "empty-param",
+            "import pytest\n\n@pytest.mark.parametrize('value', [])\ndef test_case(value):\n    assert value\n",
+            "",
+        ),
+    ]
+    for name, source, required in cases:
+        result = _run_gate(tmp_path, name, source, required)
+        assert result.returncode != 0, name
+
+
+# ---------------------------------------------------------------------------
+# Boundary and status tests
+# ---------------------------------------------------------------------------
+
+
+def test_inspect_statuses_are_derived_only_from_proven_evidence(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        try:
+            record = prepared.record
+            context = prepared.manager._context(record, 60)
+            container, network, volume = _owned_names(record)
+            assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.READY
+
+            fake.containers[container].record["State"] = {
+                "Status": "exited", "Running": False, "Paused": False,
+                "Restarting": False, "Health": {"Status": "unhealthy"},
+            }
+            assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.FAILED
+
+            del fake.containers[container]
+            assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.PROVISIONING
+
+            (prepared.scratch / "fixture-receipt.json").unlink()
+            assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+
+            del fake.networks[network]
+            del fake.volumes[volume]
+            assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.ABSENT
+        finally:
+            fake.containers.clear()
+            fake.networks.clear()
+            fake.volumes.clear()
+
+
+def test_inspect_returns_unknown_for_malformed_or_foreign_evidence(tmp_path):
+    repo = make_repo(tmp_path)
+    for index, mode in enumerate(("malformed", "foreign")):
+        case = tmp_path / mode
+        case.mkdir()
+        fake = FakePodman()
+        state = case / "state"
+        with engine.single_runner(state):
+            prepared = prepare_one(case, repo, fake, operation_id=f"OP-{index}")
+            record = prepared.record
+            context = prepared.manager._context(record, 60)
+            _container, network, _volume = _owned_names(record)
+            if mode == "malformed":
+                fake.fail("container", "inspect")
+            else:
+                fake.add_foreign_container("cg-foreign", network=network)
+            assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+            with pytest.raises(FixtureCleanupError):
+                prepared.session.abort()
+            fake.clear_failure("container", "inspect")
+            fake.containers.clear()
+            fake.networks.clear()
+            fake.volumes.clear()
+
+
+def test_destroy_tolerates_absent_resources_and_missing_credentials(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        record = prepared.record
+        context = prepared.manager._context(record, 60)
+        container, network, volume = _owned_names(record)
+        (prepared.scratch / "fixture-env").unlink()
+        del fake.networks[network]
+        del fake.volumes[volume]
+        prepared.provider.destroy(prepared.spec, context)
+        assert container not in fake.containers
+        assert fake.commands("network", "rm") == []
+        assert fake.commands("volume", "rm") == []
+        assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.ABSENT
+        before = len(fake.calls)
+        prepared.provider.destroy(prepared.spec, context)
+        assert not any(
+            command[:2] in (("container", "rm"), ("network", "rm"), ("volume", "rm"))
+            for command in fake.calls[before:]
+        )
+
+
+def test_malformed_receipt_fails_closed_without_deletion(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        record = prepared.record
+        context = prepared.manager._context(record, 60)
+        (prepared.scratch / "fixture-receipt.json").write_text("{}\n")
+        assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        with pytest.raises(FixtureLifecycleError):
+            prepared.provider.destroy(prepared.spec, context)
+        assert fake.commands("container", "rm") == []
+        assert fake.commands("network", "rm") == []
+        assert fake.commands("volume", "rm") == []
+        fake.containers.clear()
+        fake.networks.clear()
+        fake.volumes.clear()
+
+
+def test_runner_enforces_deadline_and_output_bounds():
+    runner = fixture_podman.SubprocessPodmanRunner(executable="/bin/sh", max_output_bytes=1)
+    with pytest.raises(fixture_podman._PodmanError):
+        runner.run([], deadline=time.monotonic() + 5)
+    with pytest.raises(fixture_podman._PodmanError):
+        runner.run(["-c", "printf ok"], deadline=time.monotonic() + 5)
+    with pytest.raises(fixture_podman._PodmanTimeout):
+        runner.run(["-c", "sleep 5"], deadline=time.monotonic() + 0.1)
+    with pytest.raises(fixture_podman._PodmanTimeout):
+        runner.run(["-c", "true"], deadline=time.monotonic() - 1)
+    success = fixture_podman.SubprocessPodmanRunner(executable="/bin/sh")
+    assert success.run(["-c", "printf ok"], deadline=time.monotonic() + 5).stdout == b"ok"
+
+
+def _helper_authority(tmp_path: Path):
+    repo = make_repo(tmp_path)
+    spec, context = make_context(repo, tmp_path / "helper")
+    authority = fixture_podman._attested_authority(spec, context)
+    credentials = fixture_podman._Credentials("CG" + "a" * 16, "b" * 32)
+    return spec, context, authority, credentials
+
+
+def test_reference_receipt_and_resolution_boundaries(tmp_path):
+    spec, context, authority, credentials = _helper_authority(tmp_path)
+    fp = fixture_podman
+    for value in (
+        None, {}, {"kind": "literal"}, {"kind": "literal", "value": ""},
+        {"kind": "literal", "value": "$x"}, {"kind": "endpoint"},
+        {"kind": "endpoint", "name": "bad name"}, {"kind": "namespace", "extra": 1},
+        {"kind": "unknown"},
+    ):
+        with pytest.raises(fp._EvidenceError):
+            fp._reference_from_record(value)
+    for reference in (
+        fp._Reference("literal", value="x"),
+        fp._Reference("endpoint", name="RUSTFS_PORT"),
+        fp._Reference("generated", name="RUSTFS_ACCESS_KEY"),
+        fp._Reference("namespace"),
+    ):
+        assert fp._reference_from_record(fp._reference_record(reference)) == reference
+    with pytest.raises(fp._EvidenceError):
+        fp._reference_record(fp._Reference("unknown"))
+    for bad in ("no-at", "x@sha256:short"):
+        with pytest.raises(fp._EvidenceError):
+            fp._pinned_digest(bad)
+    with pytest.raises(fp._EvidenceError):
+        fp._mapping(None, "x")
+
+    for value in (
+        "", "${bad}", "${endpoint.NOPE}", "${generated.NOPE}",
+        "${unknown.value}", "mixed$value", "quervant-test-access",
+    ):
+        with pytest.raises(FixtureLifecycleError):
+            fp._resolve_reference(value, authority=authority, credentials=credentials, label="x")
+    assert fp._resolve_reference(
+        "${generated.RUSTFS_ACCESS_KEY}", authority=authority,
+        credentials=credentials, label="x",
+    )[1] == credentials.access_key
+    assert fp._resolve_reference(
+        "${namespace}", authority=authority, credentials=credentials, label="x",
+    )[1] == authority.namespace
+
+
+def test_readiness_and_export_plan_boundaries(tmp_path):
+    spec, _context, authority, credentials = _helper_authority(tmp_path)
+    fp = fixture_podman
+    valid_readiness = dict(spec.readiness)
+    invalid_readiness = [
+        {"type": "http", "endpoint": "${endpoint.RUSTFS_PORT}"},
+        {**valid_readiness, "extra": "x"},
+        {**valid_readiness, "endpoint": "literal"},
+        {**valid_readiness, "health_path": "relative"},
+        {**valid_readiness, "health_path": "/bad?query"},
+        {**valid_readiness, "endpoint": "${endpoint.NOPE}"},
+    ]
+    for readiness in invalid_readiness:
+        with pytest.raises(FixtureLifecycleError):
+            fp._readiness_plan(dataclasses.replace(spec, readiness=readiness), authority, credentials)
+    plan, values = fp._readiness_plan(spec, authority, credentials)
+    assert plan.kind == "s3"
+    assert values["endpoint"].startswith("http://127.0.0.1:")
+
+    valid_exports = dict(spec.exports)
+    invalid_exports = [
+        {key: value for key, value in valid_exports.items() if key != "RUSTFS_BUCKET"},
+        {**valid_exports, "EXTRA_BUCKET": "${namespace}"},
+        {**valid_exports, "RUSTFS_ENDPOINT": "${endpoint.RUSTFS_PORT}"},
+    ]
+    # Duplicate endpoint references are rejected even with distinct keys.
+    invalid_exports[-1] = {
+        "ONE": "${endpoint.RUSTFS_PORT}",
+        "TWO": "${endpoint.RUSTFS_PORT}",
+        "BUCKET": "${namespace}",
+    }
+    for exports in invalid_exports:
+        with pytest.raises(FixtureLifecycleError):
+            fp._export_plans(dataclasses.replace(spec, exports=exports), authority, credentials)
+    plans, resolved = fp._export_plans(spec, authority, credentials)
+    assert len(plans) == 5
+    assert resolved["RUSTFS_BUCKET"] == authority.namespace
+
+
+def test_private_credential_and_receipt_boundaries(tmp_path):
+    spec, context, authority, credentials = _helper_authority(tmp_path)
+    fp = fixture_podman
+    parent = tmp_path / "scratch"
+    parent.mkdir(parents=True, exist_ok=True)
+
+    def fresh(mode: int = 0o700) -> FixtureContext:
+        path = parent / f"p{len(list(parent.iterdir()))}"
+        path.mkdir(mode=mode)
+        os.chmod(path, mode)
+        return dataclasses.replace(context, private_directory=path)
+
+    for mode in (0o755,):
+        with pytest.raises(fp._EvidenceError):
+            fp._scratch_present(fresh(mode))
+    missing = dataclasses.replace(context, private_directory=parent / "missing")
+    assert fp._scratch_present(missing) is False
+    file_context = fresh()
+    (file_context.private_directory / "file").write_text("x")
+    with pytest.raises(fp._EvidenceError):
+        fp._scratch_present(dataclasses.replace(context, private_directory=file_context.private_directory / "file"))
+
+    invalid_credentials = [
+        "",
+        "RUSTFS_ACCESS_KEY=CG123\n",
+        "RUSTFS_ACCESS_KEY=CG123\nRUSTFS_SECRET_KEY=s\nEXTRA=x\n",
+        "WRONG=1\nRUSTFS_SECRET_KEY=s\n",
+        "RUSTFS_ACCESS_KEY=bad key\nRUSTFS_SECRET_KEY=s\n",
+        "RUSTFS_ACCESS_KEY=quervant-test-access\nRUSTFS_SECRET_KEY=s\n",
+        "RUSTFS_ACCESS_KEY=CG123\nRUSTFS_SECRET_KEY=quervant-test-secret\n",
+    ]
+    for index, payload in enumerate(invalid_credentials):
+        scratch = fresh()
+        path = scratch.private_directory / "fixture-env"
+        path.write_text(payload)
+        os.chmod(path, 0o600)
+        with pytest.raises(fp._EvidenceError):
+            fp._read_credentials(scratch)
+    valid = fresh()
+    path = valid.private_directory / "fixture-env"
+    path.write_text("RUSTFS_ACCESS_KEY=CG123\nRUSTFS_SECRET_KEY=secret\n")
+    os.chmod(path, 0o600)
+    assert fp._read_credentials(valid) == fp._Credentials("CG123", "secret")
+    os.chmod(path, 0o644)
+    with pytest.raises(fp._EvidenceError):
+        fp._read_credentials(valid)
+    os.chmod(path, 0o600)
+    link = fresh()
+    target = tmp_path / "target-env"
+    target.write_text("RUSTFS_ACCESS_KEY=CG123\nRUSTFS_SECRET_KEY=secret\n")
+    os.chmod(target, 0o600)
+    os.symlink(target, link.private_directory / "fixture-env")
+    with pytest.raises(fp._EvidenceError):
+        fp._read_credentials(link)
+
+    # Receipt evidence must match every pinned identity and finite shape.
+    receipt_context = fresh()
+    fp._write_receipt(receipt_context, fp._Receipt(
+        operation_id=authority.operation_id,
+        fixture_id=authority.fixture_id,
+        instance_id=authority.instance_id,
+        topology_digest=authority.topology_digest,
+        binding_digest=authority.binding_digest,
+        namespace=authority.namespace,
+        image=fp._ImageIdentity(authority.image_reference, authority.image_digest, "a" * 64),
+        readiness=fp._readiness_plan(spec, authority, credentials)[0],
+        exports=fp._export_plans(spec, authority, credentials)[0],
+    ))
+    receipt_path = receipt_context.private_directory / "fixture-receipt.json"
+    base = json.loads(receipt_path.read_text())
+    assert fp._read_receipt(receipt_context, authority) is not None
+    mutations = [
+        {**base, "version": 2},
+        {**base, "operation_id": "other"},
+        {**base, "image": {**base["image"], "digest": "sha256:" + "0" * 64}},
+        {**base, "readiness": {**base["readiness"], "type": "http"}},
+        {**base, "exports": []},
+        {**base, "resources": [{"kind": "volume", "name": "x", "id": "x"}]},
+        {key: value for key, value in base.items() if key != "resources"},
+    ]
+    for record in mutations:
+        receipt_path.write_text(json.dumps(record))
+        os.chmod(receipt_path, 0o600)
+        with pytest.raises(fp._EvidenceError):
+            fp._read_receipt(receipt_context, authority)
+    receipt_path.write_text("not-json")
+    with pytest.raises(fp._EvidenceError):
+        fp._read_receipt(receipt_context, authority)
+    receipt_path.unlink()
+    assert fp._read_receipt(receipt_context, authority) is None
+
+
+def test_runner_start_and_clock_errors():
+    runner = fixture_podman.SubprocessPodmanRunner(executable="/does/not/exist")
+    with pytest.raises(fixture_podman._PodmanError):
+        runner.run(["x"], deadline=time.monotonic() + 5)
+    with pytest.raises(fixture_podman._PodmanError):
+        fixture_podman.SubprocessPodmanRunner().run(
+            ["x"], deadline="not-a-deadline"  # type: ignore[arg-type]
+        )
