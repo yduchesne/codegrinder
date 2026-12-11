@@ -595,3 +595,14 @@ requires replanning, verification, review and CI as applicable.
 ### Continue an exhausted attempt budget
 
 If Codegrinder stops at `MAX_ATTEMPTS_REACHED`, consult the printed **Recovery** section or plain `grind explain`. For a supported checkpoint the CLI supplies the minimum required `max_attempts` increases and an executable command such as `grind run --pr D04-B --merge-mode auto`. Edit the existing TOML step table(s) and run the displayed command. Other valid operational changes are permitted at the same time. Do not reset state, use `--force`, or repeat an already completed review. A genuine planning or review STOP is a separate condition and may still require the appropriate `grind resume` mode.
+
+## Correct a terminal coding failure
+
+If `grind explain` reports `CODING_OPERATOR_CORRECTION_REQUIRED`, inspect the
+original terminal failure and prepare a legitimate revised planning correction.
+Use `grind resume --pr PR_ID --prompt-file correction.md` with the original
+checkout, roadmap, guide and any necessary CLI options. This preserves the
+existing PR and failed attempt while requiring a fresh REPLAN; it does not
+retry the rejected request or select a fallback provider. Current validated
+TOML settings apply to future attempts only. See
+[the recovery guide](TROUBLESHOOTING.md#recover-a-terminal-coding-turn-with-corrected-planning-instructions).

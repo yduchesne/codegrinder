@@ -41,9 +41,9 @@ class RecoveryHint:
             args = ["grind", "run"]
         elif self.action == "budget" and self.pid is not None:
             args = ["grind", "run", "--pr", self.pid]
-        elif self.action in ("plan", "ci", "amend") and self.pid is not None:
+        elif self.action in ("plan", "ci", "amend", "coding") and self.pid is not None:
             args = ["grind", "resume", "--pr", self.pid]
-            if self.action == "plan":
+            if self.action in ("plan", "coding"):
                 args.extend(["--prompt-file", "correction.md"])
             elif self.action == "ci":
                 args.append("--ci")
@@ -226,6 +226,12 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "Run again to start a fresh bounded recovery window." if exhausted else
                             "Run again to continue the saved provider wait. Preserve state and the worktree.",
                             pid, stage, "PENDING (provider availability and normal recovery checks required)")
+    if coding_recovery.operator_candidate(entry):
+        return RecoveryHint("coding", "CODING_OPERATOR_CORRECTION_REQUIRED",
+                            "Inspect the terminal failure. Resolve provider restrictions through the authorized "
+                            "process; supply revised legitimate planning instructions in correction.md. "
+                            "The same PR will replan; no unchanged coding replay or automatic failover.",
+                            pid, stage, "PENDING (explicit corrected planning handoff; live admission required)")
     if coding_recovery.candidate(entry):
         return RecoveryHint("run", "CODING_RECOVERY_PENDING",
                             "After resolving the coding failure, run again. Preserve the worktree and state. "
@@ -326,7 +332,7 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
             elif pr.get("status") == "DONE" and not is_completed(entry.get("stage")):
                 hints[pid] = manual("MERGE_UNVERIFIED", "Reconcile the declared completion with GitHub.", pid)
     # A live or unreconciled worker anywhere in the workflow takes precedence.
-    attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci", "budget")
+    attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci", "budget", "coding")
                  or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING",
                                "PUBLISH_RECONCILIATION_PENDING", "MERGE_RECONCILIATION_PENDING",
                                "PROTOCOL_RETRY_PENDING", "CODING_RECOVERY_PENDING",
@@ -376,7 +382,7 @@ def infer_resume_pr(state: dict | None, *, ci: bool = False) -> str:
         if entry.get("stage") != "STOPPED":
             continue
         hint = entry_hint(pid, entry)
-        if hint.action in ("plan", "ci"):
+        if hint.action in ("plan", "ci", "coding"):
             candidates.append(hint)
     if not candidates:
         raise ValueError("RESUME_SELECTION_NONE: no eligible stopped PR; inspect grind explain")
@@ -384,7 +390,7 @@ def infer_resume_pr(state: dict | None, *, ci: bool = False) -> str:
         identifiers = ", ".join(sorted(h.pid for h in candidates if h.pid is not None))
         raise ValueError(f"RESUME_SELECTION_AMBIGUOUS: multiple stopped PRs ({identifiers}); specify --pr PR_ID")
     candidate = candidates[0]
-    if candidate.action != ("ci" if ci else "plan"):
+    if candidate.action not in (("ci",) if ci else ("plan", "coding")):
         raise ValueError("RESUME_SELECTION_MODE_MISMATCH: use the resume mode shown by grind explain")
     assert candidate.pid is not None
     return candidate.pid
@@ -409,8 +415,11 @@ def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryH
                         "ATTEMPT_ROUTING_", "DEPENDENCY_", "PR_SELECTION_INVALID", "PR_SELECTION_NOT_FOUND",
                         "PR_DEPENDENCIES_", "PR_ALREADY_COMPLETED", "FORCE_")):
         return manual(code, "Correct the reported inputs or selection. Use grind explain to identify the eligible PR.")
+    if code == "RESUME_CODING_CORRECTION_REQUIRED" and hint.action == "coding":
+        return hint
     if code == "MAX_ATTEMPTS_REACHED" and hint.code in (
-        "CODING_RECOVERY_PENDING", "PROVIDER_BACKOFF_PENDING", "PROVIDER_BACKOFF_EXHAUSTED",
+        "CODING_RECOVERY_PENDING", "CODING_OPERATOR_CORRECTION_REQUIRED",
+        "PROVIDER_BACKOFF_PENDING", "PROVIDER_BACKOFF_EXHAUSTED",
     ):
         return replace(hint, message="Increase max_attempts for the exhausted step in the TOML configuration "
                        "before retrying. The failed coding attempt and partial edits are retained.")
@@ -420,9 +429,11 @@ def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryH
         return manual(code, "A recovery safety check refused execution. Resolve the reported evidence conflict.",
                       hint.pid, hint.stage)
     if requested in ("plan", "ci"):
+        if requested == "plan" and hint.action == "coding":
+            requested = "coding"
         if code in ("RESUME_OTHER_PR_ACTIVE", "CI_RESUME_OTHER_PR_ACTIVE"):
             return replace(hint, message="Another PR requires attention before this continuation. " + hint.message)
-        if hint.action != requested and hint.action in ("plan", "ci", "run", "wait", "budget"):
+        if hint.action != requested and hint.action in ("plan", "ci", "run", "wait", "budget", "coding"):
             return replace(hint, message="The requested resume mode does not match the saved checkpoint. " + hint.message)
         if code.startswith(("RESUME_", "CI_RESUME_", "PROMPT_", "PUBLISH_", "SCOPE_", "MAX_ATTEMPTS_")):
             return manual(code, "The requested continuation was refused. Resolve the reported cause before retrying.",

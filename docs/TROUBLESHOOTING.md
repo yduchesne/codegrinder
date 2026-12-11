@@ -797,3 +797,52 @@ A non-transient or unclassified failure is not a reason to keep probing.
 Follow the error's normal recovery instructions; preserve evidence if
 admission is refused. This policy does not fix a broken provider, grant
 credits, retry authentication failures, or select another provider.
+
+
+### Recover a terminal coding turn with corrected planning instructions
+
+A Codex `CODEX_CODING_TURN_FAILED` stop is not evidence of a transient
+outage and does not authorize repeating the original coding request. The
+error can represent a provider restriction. Inspect the failed attempt's
+private stdout/stderr, confirm the legitimate authorized scope, and resolve
+any provider restriction through its approved process before proceeding.
+Prepare a UTF-8 file (`correction.md`) describing the actual corrective
+planning work. Do not use a provider change to circumvent a rejection.
+
+From the original checkout, retaining the same roadmap and guide, use:
+
+```bash
+grind explain -c state -d --conf out/grind.toml --merge-mode auto
+grind resume --pr PR_ID --prompt-file correction.md --conf out/grind.toml --merge-mode auto
+```
+
+Replace PR_ID with the saved roadmap identifier. With a unique eligible
+stopped PR, `--pr` may be omitted. The correction is required even when
+the failed worker made no edits. Codegrinder validates the old terminal
+journal, exited process, pinned plan and feedback, publication identity,
+allowed paths and remaining budgets before admitting a new REPLAN. It
+preserves the original PR, branch, worktree, consumed attempts and failed
+audit, and pins the operator correction in the new feedback. The planner
+must independently produce a revised valid plan or return BLOCKED; an
+unchanged plan is rejected. No failed or intermediate coding report can
+authorize verification. All ordinary verification, review, hosted CI and
+merge gates still apply. After an admitted correction is interrupted,
+ordinary `grind run` revalidates the saved admission and continues it.
+
+### Update operational coding configuration between attempts
+
+The same `grind.toml` may be edited between invocations: change
+`max_attempts`, the default coding adapter/model/provider/reasoning effort,
+or any `[[steps.code.overrides]]` threshold and identity. Routing is
+one-based and evaluated against the next unconsumed coding attempt, not
+the current fixup revision or a reset counter. For ordinary recoverable
+coding failures, run `grind run` after correcting the cause; for an
+unclassified terminal turn, use the explicit corrected-planning path
+above. Configuration changes alone never authorize a prohibited request,
+an unsafe checkpoint, a new PR, or automatic provider fallback.
+
+For example, for an ordinary non-policy coding failure at attempt 5,
+a limit of 12 and a future override beginning at attempt 10 leave attempts
+1–5 unchanged; attempt 6 uses the current default, and attempts 10–12
+use the matching override. Every admitted attempt retains its original
+identity, configuration revision, ordinal, limit and prompt provenance.

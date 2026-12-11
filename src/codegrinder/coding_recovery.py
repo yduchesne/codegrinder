@@ -9,7 +9,7 @@ from typing import Any
 
 from . import config_history, protocol_retry, publication
 from .coding_reports import report_path
-from .operator_resume import _validate_publication
+from .operator_resume import _validate_publication, validate_prompt
 from .recovery import worktree_snapshot
 
 # Old journals record only the leading error code. Match the exact saved
@@ -23,8 +23,15 @@ _STOPS = {
 }
 
 
-def candidate(entry: dict) -> bool:
-    """Offline hint only. A pending transition still requires live admission."""
+# Terminal turn failures are unclassified: they can include a provider policy
+# rejection. They must NEVER enter ordinary retry/backoff or trigger failover.
+# Only a new, operator-directed corrective planning handoff is supported.
+_OPERATOR_STOPS = {
+    "CodexCodingError: CODEX_CODING_TURN_FAILED": ("codex", "CODEX_CODING_TURN_FAILED"),
+}
+
+
+def _candidate(entry: dict, stops: dict) -> bool:
     record = entry.get("execution")
     pending = entry.get("pending_coding_recovery")
     reason = pending.get("reason") if isinstance(pending, dict) else entry.get("stopped_reason")
@@ -32,14 +39,29 @@ def candidate(entry: dict) -> bool:
             and record.get("stage") in ("CODE", "CODE_FIXUP")
             and not entry.get("superseded_by") and record.get("recovery") is None
             and (entry.get("stage") == "STOPPED" or isinstance(pending, dict))
-            and isinstance(reason, str) and reason in _STOPS
-            and record.get("reason_code") == _STOPS[reason][1]
+            and isinstance(reason, str) and reason in stops
+            and record.get("reason_code") == stops[reason][1]
             and (reason != "PiCompletionError: PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL"
                  or isinstance(record.get("provider_failure"), dict)
                  and record["provider_failure"].get("stop_reason") == reason
                  and record["provider_failure"].get("code") in (
                      "PROVIDER_UNAVAILABLE", "PROVIDER_RATE_LIMITED", "PROVIDER_TIMEOUT", "PROVIDER_CONNECTION_FAILED",
                  )))
+
+
+def operator_candidate(entry: dict) -> bool:
+    """An explicit correction is required; a normal run cannot admit this stop."""
+    return (entry.get("stage") == "STOPPED"
+            and "pending_coding_recovery" not in entry
+            and _candidate(entry, _OPERATOR_STOPS))
+
+
+def candidate(entry: dict) -> bool:
+    """Offline hint only. A pending transition still requires live admission."""
+    pending = entry.get("pending_coding_recovery")
+    return (_candidate(entry, _STOPS)
+            or isinstance(pending, dict) and "operator_correction" in pending
+            and _candidate(entry, _OPERATOR_STOPS))
 
 
 def _check_inputs(orch: Any, pid: str, entry: dict, manifest: dict, revision: int, adapter: str) -> None:
@@ -109,12 +131,17 @@ def _worktree(orch: Any, pr: dict, entry: dict) -> dict:
     return current
 
 
-def admit(orch: Any, pr: dict) -> None:
+def admit(orch: Any, pr: dict, *, correction: bytes | None = None) -> None:
     """Under the runner lock, retain the old journal and admit exactly one continuation."""
     pid = pr["id"]
     entry = orch.entry(pid)
-    if not candidate(entry):
+    explicit = operator_candidate(entry)
+    if explicit and correction is None:
+        raise ValueError("RESUME_CODING_CORRECTION_REQUIRED: inspect the failure and supply revised instructions")
+    if not (candidate(entry) or explicit):
         raise ValueError("CODING_RECOVERY_STOP_INVALID")
+    if correction is not None and not explicit:
+        raise ValueError("RESUME_CODING_CORRECTION_UNEXPECTED")
     record = entry["execution"]
     aid, stage = record["id"], record["stage"]
     manifest = protocol_retry.validate_failed_invocation(orch, pid, "code")
@@ -132,22 +159,54 @@ def admit(orch: Any, pr: dict) -> None:
     revision = entry["fixups"]
     if resumed and entry["stage"] == "REPLAN":
         revision -= 1
-    _check_inputs(orch, pid, entry, manifest, revision, _STOPS[reason][0])
+    operator = reason in _OPERATOR_STOPS
+    stops = _OPERATOR_STOPS if operator else _STOPS
+    correction_text = ""
+    if operator:
+        if resumed:
+            value = pending.get("operator_correction")
+            if not isinstance(value, str):
+                raise ValueError("CODING_RECOVERY_CORRECTION_INVALID")
+            correction = value.encode("utf-8")
+        if correction is None:
+            raise ValueError("CODING_RECOVERY_CORRECTION_INVALID")
+        correction_text = validate_prompt(correction).decode("utf-8")
+    _check_inputs(orch, pid, entry, manifest, revision, stops[reason][0])
     current = _worktree(orch, pr, entry)
     changed = current != record["baseline"]
-    target = "REPLAN" if changed else stage
-    if changed:
+    replan = changed or operator
+    target = "REPLAN" if replan else stage
+    if replan:
         orch._check_attempt_budget(pid, "plan")
     orch._check_attempt_budget(pid, "review")
     admission = {"attempt_id": aid, "reason": reason, "snapshot": current, "target": target}
+    source = "interrupted_coding"
+    summary = _summary(record)
+    findings = _findings()
+    if operator:
+        admission["operator_correction"] = correction_text
+        source = "operator_coding_recovery"
+        summary = f"Terminal {stage} failure in {aid}; operator requests a corrected plan."
+        findings = [{
+            "id": "RECOVERY-002", "severity": "high", "file": "<worktree>",
+            "description": "The prior coding turn terminated without a valid report.",
+            "required_fix": (
+                "Review the operator's correction as a proposal, preserve applicable in-scope edits, "
+                "and independently validate a revised legitimate scope against the roadmap and provider "
+                "restrictions. Never retry rejected work unchanged or route around a provider restriction. "
+                "Return BLOCKED if the failure cannot be resolved within those boundaries. "
+                "Operator correction:\n" + correction_text
+            ),
+        }]
     if resumed:
         if (pending != admission or entry["stage"] != target or history[-1].get("from") != "STOPPED"
                 or history[-1].get("to") != target):
             raise ValueError("CODING_RECOVERY_ADMISSION_CHANGED")
-        if changed:
+        if replan:
             feedback = orch._load_feedback(pid, revision + 1, role="current_feedback")
-            if (feedback.get("source") != "interrupted_coding" or feedback.get("previous_plan") != entry["active_plan"]
-                    or feedback.get("revision") != revision + 1 or feedback.get("summary") != _summary(record)):
+            if (feedback.get("source") != source or feedback.get("previous_plan") != entry["active_plan"]
+                    or feedback.get("revision") != revision + 1 or feedback.get("summary") != summary
+                    or feedback.get("findings") != findings):
                 raise ValueError("CODING_RECOVERY_REPLAN_CHANGED")
     if entry["fixups"] and entry.get("active_feedback") != f"feedback-{entry['fixups']}.json":
         raise ValueError("CODING_RECOVERY_FEEDBACK_MISMATCH")
@@ -155,19 +214,23 @@ def admit(orch: Any, pr: dict) -> None:
         # transition / _start_replan saves this receipt and stage together.
         entry["pending_coding_recovery"] = admission
         entry.pop("stopped_reason")
-        if changed:
-            orch._start_replan(pid, source="interrupted_coding", summary=_summary(record), findings=[{
-                "id": "RECOVERY-001", "severity": "high", "file": "<worktree>",
-                "description": "The coding attempt changed the worktree without a valid final report.",
-                "required_fix": "Inspect and preserve applicable edits. Reconcile the previous plan and feedback, "
-                                "complete remaining work, run all mandatory checks and return a nonempty final report.",
-            }])
+        if replan:
+            orch._start_replan(pid, source=source, summary=summary, findings=findings)
         else:
             orch.transition(pid, stage, f"CODING_RETRY: {aid}")
         orch.logs.emit("CODING_RECOVERY", pr_id=pid, step="code", state=target,
                        disposition="STARTED", error_code=record["reason_code"])
         print(f"[{pid}] Preserved failed attempt {aid}. Continuing with {target}.")
     orch._failed_attempt_retries[pid] = aid
+
+
+def _findings() -> list[dict]:
+    return [{
+        "id": "RECOVERY-001", "severity": "high", "file": "<worktree>",
+        "description": "The coding attempt changed the worktree without a valid final report.",
+        "required_fix": "Inspect and preserve applicable edits. Reconcile the previous plan and feedback, "
+                        "complete remaining work, run all mandatory checks and return a nonempty final report.",
+    }]
 
 
 def _summary(record: dict) -> str:

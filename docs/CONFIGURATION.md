@@ -1487,3 +1487,14 @@ terminal event contract, so this implementation does not infer it from text.
 Use `grind explain -c config -d` and `grind explain -c state -d` to inspect
 the configuration and persisted outage. See
 [provider outage recovery](TROUBLESHOOTING.md#recover-from-a-coding-provider-outage).
+
+### Operational routing changes on recovery
+
+Edit validated coding defaults, override thresholds or `max_attempts` between
+invocations without editing workflow state. Each future admission uses the
+current effective configuration and next consumed-attempt ordinal; the old
+configuration revision, selected identity and attempt limit remain historical
+evidence. This applies both to ordinary recovery and to a terminal coding stop
+that has been explicitly admitted into corrected planning. A configuration edit
+alone never authorizes a retry of an unclassified failed turn. See
+[terminal coding recovery](TROUBLESHOOTING.md#recover-a-terminal-coding-turn-with-corrected-planning-instructions).

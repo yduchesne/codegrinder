@@ -14,14 +14,14 @@ import pytest
 from codegrinder import cli, engine, publication, recovery_guidance
 from codegrinder.adapters.codex_coding import CodexCodingAdapter
 from codegrinder.adapters.pi import PiAdapter, PiCompletion, PiCompletionError
-from codegrinder.config import GrindConfig
+from codegrinder.config import GrindConfig, load_config
 from codegrinder.coding_settings import BackoffSettings, CodingSettings
 from codegrinder import provider_backoff
 from codegrinder.interfaces import PreflightResult, WorkflowContext
 from codegrinder.recovery import process_identity, process_status
-from test_codex_coding import successful_stream
+from test_codex_coding import event, successful_stream
 from test_coding_stream import failed_retry_events, good_events, line
-from test_workflow_simulated import SAMPLE, FakePlanner, FakeReviewer, completed
+from test_workflow_simulated import SAMPLE, VALID_PLAN, FakePlanner, FakeReviewer, completed
 
 PID = "PR-001"
 REPOSITORY = "example.invalid/owner/project"
@@ -30,6 +30,7 @@ LEGACY = "PiCompletionError: PI_INCOMPLETE: RETRY_OR_RUN_PENDING"
 FAILED = "PiCompletionError: PI_INCOMPLETE: RETRY_FAILED"
 EMPTY = "PiAdapterError: CODING_REPORT_EMPTY"
 CODEX_EMPTY = "CodexCodingError: CODEX_CODING_REPORT_MISSING"
+CODEX_TURN_FAILED = "CodexCodingError: CODEX_CODING_TURN_FAILED"
 ABORTED = "PiCompletionError: PI_INCOMPLETE: ABORTED"
 
 
@@ -104,8 +105,9 @@ class Scenario:
         )
         self.script.chmod(0o700)
 
-    def stop(self, reason=FAILED, *, published=False, partial=False):
-        if reason == CODEX_EMPTY:
+    def stop(self, reason=FAILED, *, published=False, partial=False,
+             failure_message="The turn was interrupted before completion"):
+        if reason in (CODEX_EMPTY, CODEX_TURN_FAILED):
             self.coder = CodexCodingAdapter(executable=str(self.script))
             success = successful_stream()
         else:
@@ -122,6 +124,10 @@ class Scenario:
                       + line({"type": "agent_settled", "aborted": False}))
         elif reason == CODEX_EMPTY:
             events = successful_stream("")
+        elif reason == CODEX_TURN_FAILED:
+            events = (event({"type": "thread.started", "thread_id": "failed-thread"})
+                      + event({"type": "turn.started"})
+                      + event({"type": "turn.failed", "error": {"message": failure_message}}))
         elif reason == ABORTED:
             events = line({"type": "agent_settled", "aborted": True})
         else:
@@ -254,6 +260,136 @@ def test_new_invocation_obeys_attempt_route_and_preserves_old_identity(scenario)
     assert [(a["number"], a["selected_adapter"]["adapter"], a["from_attempt"]) for a in attempts] == [
         (1, "pi", None), (2, "codex", 2)]
     assert json.loads(scenario.audit.read_text())["agent_identity"] == scenario.coder.identity()
+
+
+def _apply_toml(scenario, *, limit, threshold):
+    path = scenario.context.repo / "grind.toml"
+    path.write_text(
+        '[steps.plan]\nmax_attempts = 12\n'
+        '[steps.review]\nmax_attempts = 12\n'
+        '[steps.code]\nadapter = "pi"\nprovider = "deepseek"\nmodel = "deepseek-flash"\n'
+        'reasoning_effort = "high"\n'
+        f'max_attempts = {limit}\n'
+        '[[steps.code.overrides]]\n'
+        f'from_attempt = {threshold}\nadapter = "codex"\nmodel = "gpt-6-sol"\nreasoning_effort = "high"\n'
+        '[steps.code.backoff]\nenabled = false\n'
+    )
+    conf = load_config(path)
+    scenario.context = replace(
+        scenario.context, attempt_routes=conf.attempt_routes,
+        attempt_limits={key: conf.attempt_limits[key] for key in ("plan", "code", "review")},
+        configuration_sha256=conf.sha256, configuration_definition_sha256=conf.definition_sha256,
+        configuration_definition_data=conf.definition_data,
+    )
+    return conf
+
+
+def test_changed_toml_applies_only_to_future_coding_attempts(scenario):
+    # Real parsed TOML. Keep the old routed Codex audit even though the next
+    # attempt resolves under Pi and the limit/override threshold both change.
+    codex = CodexCodingAdapter(executable=str(scenario.script))
+    pi = PiAdapter(executable=str(scenario.script))
+    scenario.planner.identity = scenario.reviewer.identity = codex.identity
+    old = _apply_toml(scenario, limit=5, threshold=1)
+    scenario.stop(CODEX_EMPTY, published=True)
+    for _ in range(3):
+        scenario.script_agent(successful_stream(""))
+        assert scenario.worker().run() == 2
+    failed = scenario.workers[-1]
+    before = failed.entry(PID)
+    assert before["step_attempt_counts"]["code"] == 5
+    old_attempt = before["execution"]
+    audit = failed._attempt_path(PID, old_attempt["id"])
+    saved = audit.read_bytes()
+    new = _apply_toml(scenario, limit=12, threshold=10)
+    scenario.coder = pi
+    scenario.script_agent(good_events(pi.model, pi.provider), "finished\n")
+    again = scenario.worker()
+    assert again.run() == 0
+    entry = again.entry(PID)
+    attempts = [item for item in entry["step_attempt_admissions"] if item["step"] == "code"]
+    assert len(attempts) == 6
+    assert attempts[4]["selected_adapter"] == codex.identity()
+    assert attempts[4]["from_attempt"] == 1
+    assert attempts[5]["selected_adapter"] == pi.identity()
+    assert attempts[5]["from_attempt"] is None
+    assert attempts[4]["configuration_revision"] != attempts[5]["configuration_revision"]
+    revisions = again.state["configuration_revisions"]
+    assert revisions[attempts[4]["configuration_revision"]]["raw_sha256"] == old.sha256
+    assert revisions[attempts[5]["configuration_revision"]]["raw_sha256"] == new.sha256
+    assert old_attempt["attempt_budget"]["limit"] == 5
+    assert entry["pr_number"] == 173 and entry["stage"] == "DONE"
+    assert audit.read_bytes() == saved
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_terminal_turn_failure_requires_explicit_revised_plan(scenario, partial):
+    before = scenario.stop(CODEX_TURN_FAILED, published=True, partial=partial)
+    saved = scenario.audit.read_bytes()
+    hint = recovery_guidance.entry_hint(PID, before)
+    assert hint.action == "coding"
+    assert recovery_guidance.infer_resume_pr(scenario.workers[-1].state) == PID
+    assert scenario.worker().run() == 2
+    assert scenario.worker().resume(pr_id=PID) == 2
+    assert scenario.audit.read_bytes() == saved
+    correction = b"Correct the remaining test fixture; retain the existing authorized scope."
+    corrected = VALID_PLAN + "\nCorrect the remaining test fixture."
+    with patch.object(scenario.planner, "execute", return_value={
+        "status": "READY", "plan_markdown": corrected,
+    }) as planning:
+        again = scenario.worker()
+        assert again.resume(pr_id=PID, prompt=correction) == 0
+    assert planning.call_count == 1
+    assert correction.decode() in planning.call_args.args[0].prompt
+    entry = again.entry(PID)
+    assert entry["pr_number"] == 173 and entry["stage"] == "DONE"
+    assert entry["fixups"] == before["fixups"] + 1
+    assert entry["step_attempt_counts"]["code"] == before["step_attempt_counts"]["code"] + 1
+    assert entry["active_plan"] != before["active_plan"]
+    assert scenario.audit.read_bytes() == saved
+    feedback = json.loads((again.artifact(PID) / entry["active_feedback"]).read_text())
+    assert feedback["source"] == "operator_coding_recovery"
+    assert correction.decode() in feedback["findings"][0]["required_fix"]
+    expected = ["published"] + (["partial"] if partial else []) + ["finished"]
+    assert (scenario.wt / "src/file.py").read_text().splitlines() == expected
+
+
+def test_policy_rejection_is_not_an_automatic_retry(scenario):
+    before = scenario.stop(CODEX_TURN_FAILED,
+                           failure_message="This content was flagged for possible cybersecurity risk.")
+    saved = scenario.audit.read_bytes()
+    again = scenario.worker()
+    assert again.run() == 2
+    assert again.entry(PID) == before
+    assert scenario.audit.read_bytes() == saved
+
+
+def test_corrected_plan_cannot_replay_unchanged_plan(scenario):
+    before = scenario.stop(CODEX_TURN_FAILED)
+    saved = scenario.audit.read_bytes()
+    again = scenario.worker()
+    # FakePlanner normally returns the original plan. It must not be accepted
+    # as a correction, even though it meets the normal structural schema.
+    assert again.resume(pr_id=PID, prompt=b"Investigate the failure and revise the scope.") == 2
+    assert again.entry(PID)["step_attempt_counts"]["code"] == before["step_attempt_counts"]["code"]
+    assert scenario.audit.read_bytes() == saved
+
+
+def test_explicit_coding_recovery_revalidates_pending_handoff(scenario):
+    from codegrinder import coding_recovery
+
+    before = scenario.stop(CODEX_TURN_FAILED, published=True, partial=True)
+    saved = scenario.audit.read_bytes()
+    admitted = scenario.worker()
+    coding_recovery.admit(admitted, admitted.config["prs"][0],
+                          correction=b"Correct the remaining test fixture.")
+    assert admitted.entry(PID)["stage"] == "REPLAN"
+    assert admitted.entry(PID)["step_attempt_counts"] == before["step_attempt_counts"]
+    (scenario.wt / "src/file.py").write_text("changed after admission\n")
+    again = scenario.worker()
+    assert again.run() == 2
+    assert again.entry(PID)["step_attempt_counts"] == before["step_attempt_counts"]
+    assert scenario.audit.read_bytes() == saved
 
 
 @pytest.mark.parametrize("partial", [False, True])
