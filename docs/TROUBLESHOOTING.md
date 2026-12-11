@@ -847,3 +847,38 @@ a limit of 12 and a future override beginning at attempt 10 leave attempts
 1–5 unchanged; attempt 6 uses the current default, and attempts 10–12
 use the matching override. Every admitted attempt retains its original
 identity, configuration revision, ordinal, limit and prompt provenance.
+
+
+### Diagnose a failed coding invocation
+
+Use the local, read-only diagnostic command before attempting recovery:
+
+```bash
+grind diagnose --pr PR_ID --conf out/grind.toml
+grind diagnose --pr PR_ID --attempt PR_ID-00000021 --conf out/grind.toml
+```
+
+Replace PR_ID and the attempt identifier with the saved workflow values.
+Use the same repository and resolved roadmap as the original execution;
+`--roadmap PATH` can override TOML. By default the command selects the
+latest failed coding attempt from the PR's recorded step-result history,
+even when the current checkpoint is a later REPLAN or BLOCKER. Specify
+`--attempt` to inspect an older failure in that cycle.
+
+The JSON report identifies the historical adapter, attempt, stage,
+normalized failure code, local journal, original pinned plan and prompt
+manifest, and transcript paths. It recognizes explicitly disclosed
+provider safety notices in structured root terminal events and reports
+aggregate recorded activity without command arguments, tool output, raw
+prompts or arbitrary provider text. The original private transcript is
+retained. A generic notice does not disclose which operation triggered
+a provider's internal decision: trigger and affected scope remain UNKNOWN.
+Missing, malformed or unsafe evidence is reported without assuming a cause.
+
+This is deterministic local inspection, not an agent invocation. It spends
+no attempt budget, does not run GitHub checks, modify the worktree or state,
+retry the request, probe restrictions, choose a fallback provider, or grant
+permission to continue. The command exits successfully when it produces a
+report, not when the failed implementation is qualified. Resolve provider
+restrictions through the provider's approved process. Existing recovery
+admission and mandatory qualification remain unchanged.

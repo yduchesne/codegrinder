@@ -67,6 +67,12 @@ class RecoveryHint:
             lines.append("  Recovery remains subject to the runner lock and live evidence checks.")
         elif self.action != "none":
             lines.append("  No automatic execution command recommended until this condition is resolved.")
+        if self.pid is not None and self.code in ("CODING_OPERATOR_CORRECTION_REQUIRED", "CODING_RECOVERY_PENDING"):
+            diagnostic_options = [value for index in range(0, len(options) - 1, 2)
+                                  if options[index] in ("--conf", "--roadmap")
+                                  for value in options[index:index + 2]]
+            lines.append("  Diagnose failed coding: " + shlex.join(
+                ["grind", "diagnose", "--pr", self.pid, *diagnostic_options]))
         if self.action != "none":
             lines.append("  Inspect: " + shlex.join(["grind", "explain", "-c", "state", "-d", *options]))
         # Even trusted operator-selected paths may contain terminal controls.

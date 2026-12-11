@@ -19,6 +19,7 @@ from .initialization import initialize_project
 from .authentication import AuthenticationMonitor, format_report, targets_for
 from .operator_resume import prompt_bytes
 from .diagnostic_state import _read_state
+from .coding_diagnostics import diagnose
 from .recovery_guidance import infer_resume_pr, manual, rejected_command, workflow_hint
 from .run_logging import safe_error_code
 
@@ -111,6 +112,18 @@ def parser() -> argparse.ArgumentParser:
                         help="Optional exclusive authoring guide for diagnostics (overrides TOML and automatic lookup)")
     detail.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
                         help="Roadmap path for diagnostics (overrides TOML)")
+    diagnosis = commands.add_parser(
+        "diagnose", help="Inspect a historical failed coding attempt without running agents",
+        description="Read saved coding failure evidence and emit a JSON report. Does not execute the "
+                    "rejected request, modify state, or authorize resumption.",
+    )
+    diagnosis.add_argument("--pr", required=True, metavar="PR_ID", help="Exact saved roadmap PR identifier")
+    diagnosis.add_argument("--attempt", metavar="ATTEMPT_ID",
+                           help="Exact failed coding attempt (default: latest failed coding attempt for this PR)")
+    diagnosis.add_argument("--conf", dest="diagnose_conf", type=Path, metavar="PATH",
+                           help="Original workflow's TOML configuration")
+    diagnosis.add_argument("-r", "--roadmap", type=Path, metavar="PATH",
+                           help="Original roadmap path (overrides TOML)")
     auth = commands.add_parser("auth", help="Inspect live CLI authentication")
     auth.add_argument("--conf", dest="auth_conf", type=Path, metavar="PATH",
                       help="Optional TOML configuration")
@@ -175,6 +188,15 @@ def main(argv: list[str] | None = None) -> int:
             for result in results:
                 print(format_report(result))
             return 0 if results and all(result.code == "READY" for result in results) else 2
+        if args.command == "diagnose":
+            roadmap = args.roadmap.expanduser().resolve() if args.roadmap is not None else configuration.roadmap_path
+            if roadmap is None:
+                raise ConfigurationError("ROADMAP_UNSPECIFIED: supply --roadmap/-r or [plan.roadmap] path in TOML")
+            location = state_directory(_repo_root(), roadmap)
+            report = diagnose(location, args.pr, attempt=args.attempt)
+            import json
+            print(json.dumps(report, indent=2, ensure_ascii=True))
+            return 0
         guide = args.guide.expanduser().resolve() if args.guide is not None else configuration.guide_path
         roadmap = args.roadmap.expanduser().resolve() if args.roadmap is not None else configuration.roadmap_path
         if args.command == "explain":

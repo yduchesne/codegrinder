@@ -725,3 +725,11 @@ and supply revised planning instructions with
 same PR, worktree and failed attempt, requires a revised plan and applies current
 validated operational TOML only to future attempts. See the
 [terminal coding recovery guide](docs/TROUBLESHOOTING.md#recover-a-terminal-coding-turn-with-corrected-planning-instructions).
+
+### Diagnose a failed coding invocation
+
+`grind diagnose --pr PR_ID [--attempt ATTEMPT_ID]` inspects retained local
+failure evidence even after later planning/blocker attempts. It returns
+JSON without running agents, changing state or authorizing recovery. A
+provider notice is not proof of the precise trigger or affected scope.
+See [diagnostic recovery](docs/TROUBLESHOOTING.md#diagnose-a-failed-coding-invocation).

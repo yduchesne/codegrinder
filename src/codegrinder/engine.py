@@ -1556,6 +1556,12 @@ Only an evidenced genuine blocker outside the authorized design/paths, an
 unavailable indispensable prerequisite after authorized remediation, or an actual
 external interruption permits an incomplete handoff. Record the exact blocker,
 observations, attempted remedies and remaining checks; do not claim success.
+If the provider explicitly reports a security or policy restriction, stop the
+affected work and preserve its stated reason and outstanding requirements.
+Distinguish provider-disclosed facts from unknowns; do not infer internal
+classification criteria, probe restrictions, retry rejected work through
+another route or claim successful qualification. If the harness terminates
+before you can report, Codegrinder retains the local terminal evidence.
 Leave changed files in this worktree. End with a nonempty final text report,
 even when no additional edits were needed. Report exact commands and results
 (including achieved coverage where applicable). Codegrinder independently
