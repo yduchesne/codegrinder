@@ -194,8 +194,32 @@ def test_r2_two_instances_and_port_collision(tmp_path):
                 assert entries[0]["HostPort"] == host_port
                 assert entries[0]["HostIp"] == host_ip == "127.0.0.1"
             network_inspection = inspect_json("network", network)
+            volume_inspection = inspect_json("volume", volume)
             assert network_inspection["name"] == network
             assert network_inspection["driver"] == "bridge"
+            assert volume_inspection["Name"] == volume
+            assert volume_inspection["Driver"] == "local"
+            assert volume_inspection["Scope"] == "local"
+
+            def fixture_labels(labels: dict) -> dict:
+                return {
+                    key: value for key, value in labels.items()
+                    if key.startswith("codegrinder.fixture.")
+                }
+
+            def expected_labels(kind: str) -> dict:
+                return {
+                    "codegrinder.fixture.operation": record["operation_id"],
+                    "codegrinder.fixture.fixture": record["fixture_id"],
+                    "codegrinder.fixture.instance": record["instance_id"],
+                    "codegrinder.fixture.topology": record["topology_digest"],
+                    "codegrinder.fixture.binding": record["binding_digest"],
+                    "codegrinder.fixture.kind": kind,
+                }
+
+            assert fixture_labels(inspected["Config"]["Labels"]) == expected_labels("container")
+            assert fixture_labels(network_inspection["labels"]) == expected_labels("network")
+            assert fixture_labels(volume_inspection["Labels"]) == expected_labels("volume")
             membership = inspected["NetworkSettings"]["Networks"][network]
             assert membership["NetworkID"] == network
             assert resources["container"]["id"] == inspected["Id"]

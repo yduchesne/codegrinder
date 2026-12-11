@@ -792,6 +792,43 @@ def _validate_owned_export_binding(
         raise _EvidenceError("owned exports do not match the readiness binding")
 
 
+def _export_binding(plans: Sequence[_ExportPlan]) -> dict[str, _Reference]:
+    return {entry.name: entry.reference for entry in plans}
+
+
+def _pinned_owned_declaration(
+    context: FixtureContext,
+) -> tuple[_ReadinessPlan, tuple[_ExportPlan, ...]]:
+    """Parse the independent frozen owned declaration carried by the context."""
+    readiness = context.owned_readiness
+    exports = context.owned_exports
+    if readiness is None or exports is None:
+        raise _EvidenceError("owned declaration pin is missing")
+    plan = _declared_readiness_plan(readiness)
+    plans = _declared_export_plans(exports)
+    _validate_owned_export_binding(plan, plans)
+    return plan, plans
+
+
+def _require_supplied_spec_matches_pin(spec: FixtureSpec, context: FixtureContext) -> None:
+    """Reject a supplied declaration that differs from the durable owned pin."""
+    try:
+        pinned_plan, pinned_exports = _pinned_owned_declaration(context)
+    except _EvidenceError:
+        raise _fail("FIXTURE_ADMISSION_FAILED") from None
+    try:
+        supplied_plan = _declared_readiness_plan(spec.readiness)
+        supplied_exports = _declared_export_plans(spec.exports)
+        _validate_owned_export_binding(supplied_plan, supplied_exports)
+    except _EvidenceError:
+        raise _fail("FIXTURE_CONFIG_INVALID") from None
+    if (
+        supplied_plan != pinned_plan
+        or _export_binding(supplied_exports) != _export_binding(pinned_exports)
+    ):
+        raise _fail("FIXTURE_CONFIG_INVALID")
+
+
 def _readiness_plan(
     spec: FixtureSpec, authority: _Authority, credentials: _Credentials | None
 ) -> tuple[_ReadinessPlan, dict[str, str]]:
@@ -1070,6 +1107,7 @@ def _write_receipt(context: FixtureContext, receipt: _Receipt) -> None:
 
 
 def _read_receipt(context: FixtureContext, authority: _Authority) -> _Receipt | None:
+    pinned_plan, pinned_exports = _pinned_owned_declaration(context)
     if not _scratch_present(context):
         return None
     path = _scratch_directory(context) / _RECEIPT_FILE
@@ -1107,10 +1145,15 @@ def _read_receipt(context: FixtureContext, authority: _Authority) -> _Receipt | 
         record = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise _EvidenceError("receipt is not valid JSON") from None
-    return _validate_receipt(record, authority)
+    return _validate_receipt(record, authority, pinned_plan, pinned_exports)
 
 
-def _validate_receipt(value: object, authority: _Authority) -> _Receipt:
+def _validate_receipt(
+    value: object,
+    authority: _Authority,
+    pinned_plan: _ReadinessPlan,
+    pinned_exports: Sequence[_ExportPlan],
+) -> _Receipt:
     if not isinstance(value, dict) or set(value) != {
         "version", "operation_id", "fixture_id", "instance_id", "topology_digest",
         "binding_digest", "namespace", "image", "readiness", "exports", "resources",
@@ -1175,6 +1218,10 @@ def _validate_receipt(value: object, authority: _Authority) -> _Receipt:
         names.add(name)
         plans.append(_ExportPlan(name, _reference_from_record(entry["reference"])))
     _validate_owned_export_binding(plan, plans)
+    if plan != pinned_plan:
+        raise _EvidenceError("receipt readiness does not match the pinned declaration")
+    if _export_binding(plans) != _export_binding(pinned_exports):
+        raise _EvidenceError("receipt exports do not match the pinned declaration")
     resources = value["resources"]
     if not isinstance(resources, list):
         raise _EvidenceError("receipt resources are malformed")
@@ -1545,6 +1592,7 @@ class PodmanComposeFixtureProvider:
 
     def provision(self, spec: FixtureSpec, context: FixtureContext) -> FixtureHandle:
         self.validate(spec)
+        _require_supplied_spec_matches_pin(spec, context)
         authority = _attested_authority(spec, context)
         self._verify_scratch(context)
         deadline = self._deadline(context)
@@ -1610,6 +1658,10 @@ class PodmanComposeFixtureProvider:
         self, handle: FixtureHandle, context: FixtureContext
     ) -> FixtureConnection:
         authority = _binding_authority(context)
+        try:
+            _pinned_owned_declaration(context)
+        except _EvidenceError:
+            raise _fail("FIXTURE_IDENTITY_MISMATCH") from None
         deadline = self._deadline(context)
         self._verify_runtime(deadline, "FIXTURE_READINESS_FAILED")
         try:
@@ -1692,6 +1744,7 @@ class PodmanComposeFixtureProvider:
     def inspect(self, spec: FixtureSpec, context: FixtureContext) -> FixtureStatus:
         try:
             authority = _attested_authority(spec, context)
+            _require_supplied_spec_matches_pin(spec, context)
         except (FixtureLifecycleError, _EvidenceError):
             return FixtureStatus.UNKNOWN
         try:
@@ -1770,6 +1823,7 @@ class PodmanComposeFixtureProvider:
 
     def destroy(self, spec: FixtureSpec, context: FixtureContext) -> None:
         authority = _attested_authority(spec, context)
+        _require_supplied_spec_matches_pin(spec, context)
         deadline = self._deadline(context)
         self._verify_runtime(deadline, "FIXTURE_CLEANUP_UNCERTAIN")
         try:
@@ -1804,34 +1858,33 @@ class PodmanComposeFixtureProvider:
         try:
             if present["container"]:
                 container = self._require_resource(receipt, "container")
-                self._prove_present("container", authority, receipt, credentials, deadline)
-                if present["network"]:
-                    self._prove_present("network", authority, receipt, credentials, deadline)
-                    if self._network_attachments(authority.network_name, deadline) != (container.id,):
-                        raise _EvidenceError("network has a foreign attachment")
-                if present["volume"]:
-                    self._prove_present("volume", authority, receipt, credentials, deadline)
-                    if self._volume_consumers(authority.volume_name, deadline) != (container.id,):
-                        raise _EvidenceError("volume has a foreign consumer")
-                observed = self._inspect_kind(
-                    "container", authority.container_name, deadline, "FIXTURE_CLEANUP_UNCERTAIN"
-                )
-                _identifier, running, _health = _verify_container(
-                    observed, authority, receipt.image,
-                    credentials=credentials, resource_id=container.id,
+                self._require_resource(receipt, "network")
+                self._require_resource(receipt, "volume")
+                _identifier, running = self._prove_complete_topology(
+                    authority, receipt, credentials, deadline
                 )
                 if running:
                     self._stop_container(container.id, context, deadline)
-                self._prove_present("container", authority, receipt, credentials, deadline)
+                    self._prove_complete_topology(
+                        authority, receipt, credentials, deadline
+                    )
                 self._call_expect(
                     ["container", "rm", container.id],
                     deadline, "FIXTURE_CLEANUP_FAILED",
                 )
                 self._require_absent("container", authority.container_name, deadline)
-            elif present["network"] and self._network_attachments(authority.network_name, deadline):
-                raise _EvidenceError("network has a foreign attachment")
-            elif present["volume"] and self._volume_consumers(authority.volume_name, deadline):
-                raise _EvidenceError("volume has a foreign consumer")
+            else:
+                # A container-free partial state may clean each receipt-proven
+                # dependency, but only when no foreign attachment or consumer
+                # remains. Absence never authorizes a name- or label-only guess.
+                if present["network"]:
+                    self._prove_present("network", authority, receipt, credentials, deadline)
+                    if self._network_attachments(authority.network_name, deadline):
+                        raise _EvidenceError("network has a foreign attachment")
+                if present["volume"]:
+                    self._prove_present("volume", authority, receipt, credentials, deadline)
+                    if self._volume_consumers(authority.volume_name, deadline):
+                        raise _EvidenceError("volume has a foreign consumer")
             if present["network"]:
                 network = self._require_resource(receipt, "network")
                 self._prove_present("network", authority, receipt, credentials, deadline)
@@ -2080,6 +2133,29 @@ class PodmanComposeFixtureProvider:
         if len(set(identifiers)) != len(identifiers):
             raise _EvidenceError(label + " evidence is duplicated")
         return tuple(identifiers)
+
+    def _prove_complete_topology(
+        self, authority: _Authority, receipt: _Receipt,
+        credentials: _Credentials | None, deadline: float,
+    ) -> tuple[str, bool]:
+        """Require the full receipt-matched owned topology at one boundary."""
+        container = self._require_resource(receipt, "container")
+        self._require_resource(receipt, "network")
+        self._require_resource(receipt, "volume")
+        observed = self._inspect_kind(
+            "container", authority.container_name, deadline, "FIXTURE_CLEANUP_UNCERTAIN"
+        )
+        identifier, running, _health = _verify_container(
+            observed, authority, receipt.image,
+            credentials=credentials, resource_id=container.id,
+        )
+        self._prove_present("network", authority, receipt, credentials, deadline)
+        if self._network_attachments(authority.network_name, deadline) != (container.id,):
+            raise _EvidenceError("network attachment does not match")
+        self._prove_present("volume", authority, receipt, credentials, deadline)
+        if self._volume_consumers(authority.volume_name, deadline) != (container.id,):
+            raise _EvidenceError("volume consumer does not match")
+        return identifier, running
 
     def _prove_present(
         self, kind: str, authority: _Authority, receipt: _Receipt,

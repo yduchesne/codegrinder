@@ -24,7 +24,7 @@ from codegrinder.fixture_attestation import (
     canonical_digest,
 )
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
-from codegrinder.fixture_lifecycle import FixtureRegistry
+from codegrinder.fixture_lifecycle import FixtureRegistry, _pinned_mapping
 from codegrinder.fixture_podman import PodmanResult
 from codegrinder.fixture_provider import FixtureContext, FixtureOwnership
 from codegrinder.fixture_source import TrustedSourceSelection, read_trusted_blob
@@ -192,6 +192,8 @@ def make_context(
         topology_digest=topology_digest,
         binding=binding,
         binding_digest=binding_digest,
+        owned_readiness=_pinned_mapping(spec.readiness),
+        owned_exports=_pinned_mapping(spec.exports),
         startup_deadline=startup_deadline if startup_deadline is not None else time.monotonic() + 60,
     )
     return spec, context
@@ -262,6 +264,7 @@ class FakePodman:
         self.after_failures: dict[tuple[str, ...], int] = {}
         self.ack_mutators: dict[str, Callable[[str], str]] = {}
         self.mutators: dict[str, Callable[[dict], None]] = {}
+        self.before_calls: dict[tuple[str, ...], Callable[[], bool | None]] = {}
 
     # -- test controls -----------------------------------------------------
 
@@ -290,6 +293,16 @@ class FakePodman:
 
     def clear_mutations(self) -> None:
         self.mutators.clear()
+
+    def before_call(self, *prefix: str, callback: Callable[[], bool | None]) -> None:
+        """Run a one-shot hook before the first matching command.
+
+        Returning ``False`` keeps the hook armed for a later matching call.
+        """
+        self.before_calls[tuple(prefix)] = callback
+
+    def clear_before_calls(self) -> None:
+        self.before_calls.clear()
 
     def add_foreign_volume(self, name: str) -> None:
         self.volumes[name] = {
@@ -358,6 +371,11 @@ class FakePodman:
     def run(self, argv: Sequence[str], *, deadline: float) -> PodmanResult:
         command = tuple(argv)
         self.calls.append(command)
+        for prefix, callback in list(self.before_calls.items()):
+            if command[:len(prefix)] == prefix:
+                if callback() is not False:
+                    self.before_calls.pop(prefix, None)
+                break
         for prefix, returncode in self.failures.items():
             if command[:len(prefix)] == prefix:
                 return PodmanResult(returncode)

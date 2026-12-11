@@ -295,6 +295,22 @@ def _pinned_mapping(value: object) -> Mapping[str, object] | None:
     return MappingProxyType({str(key): _frozen(item) for key, item in value.items()})
 
 
+def _owned_declaration_pins(
+    record: Mapping[str, object],
+) -> tuple[Mapping[str, object] | None, Mapping[str, object] | None]:
+    """Return the frozen owned readiness/export declaration from a v2 record."""
+    if record.get("schema") != SCHEMA_V2 or record.get("provider") != "podman-compose":
+        return None, None
+    snapshot = record.get("spec")
+    if not isinstance(snapshot, Mapping):
+        raise _record_error("pinned owned spec is missing")
+    readiness = snapshot.get("readiness")
+    exports = snapshot.get("exports")
+    if not isinstance(readiness, Mapping) or not isinstance(exports, Mapping):
+        raise _record_error("pinned owned declaration is missing")
+    return _pinned_mapping(readiness), _pinned_mapping(exports)
+
+
 def _selection_record(selection: TrustedSourceSelection) -> dict:
     return {
         "root": str(selection.repository_root),
@@ -1076,6 +1092,7 @@ def _validate_instance_v2(
             raise _record_error("cleaned instance is missing its cleanup evidence")
     elif phase is not FixturePhase.CLEANUP_PENDING and cleanup is not None:
         raise _record_error("instance cleanup evidence is not valid in this phase")
+    owned_readiness, owned_exports = _owned_declaration_pins(record)
     pinned_context = FixtureContext(
         instance_id=instance_id,
         ownership=ownership,
@@ -1091,6 +1108,8 @@ def _validate_instance_v2(
         binding=_pinned_mapping(binding),
         binding_digest=binding_digest,
         namespace=namespace,
+        owned_readiness=owned_readiness,
+        owned_exports=owned_exports,
     )
     return _PinnedFixture(record, spec, pinned_context, ownership, handle)
 
@@ -3313,6 +3332,7 @@ class FixtureManager:
                 private_directory=Path(record["context"]["private_directory"]),
                 timeout_seconds=timeout_seconds,
             )
+        owned_readiness, owned_exports = _owned_declaration_pins(record)
         return FixtureContext(
             instance_id=record["instance_id"],
             ownership=FixtureOwnership(record["ownership"]),
@@ -3329,6 +3349,8 @@ class FixtureManager:
             binding_digest=record["binding_digest"],
             namespace=record["namespace"],
             resolved_inputs=resolved_inputs,
+            owned_readiness=owned_readiness,
+            owned_exports=owned_exports,
             startup_deadline=startup_deadline,
         )
 

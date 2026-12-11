@@ -72,6 +72,15 @@ class FixtureContext:
     resolved_inputs: FixtureResolvedInputs | None = field(
         default=None, repr=False, compare=False
     )
+    # Secret-free declaration pinned from the validated, durable v2 spec. Owned
+    # providers compare each receipt and supplied spec against this independent
+    # pin before readiness or destructive authority. Live-only; never journaled.
+    owned_readiness: Mapping[str, object] | None = field(
+        default=None, repr=False, compare=False
+    )
+    owned_exports: Mapping[str, object] | None = field(
+        default=None, repr=False, compare=False
+    )
     # Absolute manager startup deadline shared by every concrete preparation
     # stage. This is live-operation state only and is never journaled.
     startup_deadline: float | None = field(default=None, repr=False, compare=False)
