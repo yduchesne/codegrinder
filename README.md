@@ -662,6 +662,16 @@ budget; its per-PR counter is independent of planning and review.
 See [automatic blocker handling](docs/CONFIGURATION.md#automatic-blocker-handling)
 and [the workarounds guide](docs/TROUBLESHOOTING.md#workarounds-continue-after-a-planning-blocker).
 
+### Wait for a transient coding provider outage
+
+With Pi, Codegrinder automatically waits for a recognized provider outage
+using lightweight probes and exponential backoff, bounded by a one-hour
+elapsed window by default. The existing PR, failed attempt and partial
+edits remain recoverable with ordinary `grind run` after interruption or
+exhaustion. No new provider fallback is selected; other adapters keep
+their existing behavior. See [configuration](docs/CONFIGURATION.md#coding-provider-outage-backoff)
+and [recovery](docs/TROUBLESHOOTING.md#recover-from-a-coding-provider-outage).
+
 ### Continue after a coding failure
 
 When `grind explain` shows `CODING_RECOVERY_PENDING`, keep the worktree
