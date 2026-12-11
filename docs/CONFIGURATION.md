@@ -94,16 +94,27 @@ borrowed service or a bucket. Recovery releases only local scratch; it does not
 re-read ambient input, re-probe or recreate a connection or workload.
 
 FIXTURE-03-D supplies the internal owned `podman-compose` provider for the
-reviewed RustFS declaration. It recompiles the manager-pinned trusted source
+reviewed RustFS declaration, and FIXTURE-03-E qualifies its crash recovery and
+foreign-resource boundaries. It recompiles the manager-pinned trusted source
 and binding before any effect, requires a rootless Podman 4.9.3 runtime and the
 exact digest-pinned image, generates disposable credentials into one private
 env file, explicitly requests private IPC for the owned container, and records
-secret-free resource receipts after each create. It never
-runs `podman-compose`, never uses a shell or a broad deletion command, and
-refuses uncertain ownership instead of inferring it from a name. Readiness uses
-the existing bounded HTTP health probe followed by authenticated ListBuckets
-and signed HeadBucket absence. Removal re-inspects the exact container,
-network and volume and proceeds in container, network, volume order.
+secret-free resource receipts. New provisions write a v2 private receipt with
+one pending creation intent before each volume, network and container create;
+the intent records the exact allocated name and a fresh correlation token that
+is also passed as a Codegrinder label. Only after the real create, exact
+acknowledgement and typed inspection are proved is the exact resource ID
+persisted and the pending intent cleared. A v1 receipt remains readable only
+for its already saved exact resource IDs and never authorizes adopting a
+missing ID. The provider never runs `podman-compose`, never uses a shell or a
+broad deletion command, and refuses uncertain ownership instead of inferring
+it from a name. Readiness uses the existing bounded HTTP health probe followed
+by authenticated ListBuckets and signed HeadBucket absence. Removal re-proves
+the pending or saved identity, persists any newly inspected ID before a
+destructive call, re-inspects at each boundary, and proceeds in container,
+network, volume order. Recovery refuses deletion when the token, labels, ID,
+name, kind, image, mount, topology, attachments or consumers are ambiguous, or
+when the admitted workload has not been observed to exit.
 
 The corresponding mandatory real-runtime gate is:
 

@@ -2045,6 +2045,17 @@ def _cleanup_operation(
             retained.append(instance_id)
             failure_code = failure_code or exc.code
             continue
+        if record.get("cleanup") is not None and not _private_path_present(store, record):
+            # A durable provider outcome plus an absent proven scratch path is
+            # the only remaining local-cleanup evidence. A crash after scratch
+            # removal but before the final CLEANED write must not require the
+            # already-removed snapshot or provoke a second provider effect.
+            if _finalize_cleanup(store, record):
+                cleaned.append(instance_id)
+            else:
+                retained.append(instance_id)
+                failure_code = failure_code or "FIXTURE_CLEANUP_FAILED"
+            continue
         if (
             _v2_owned_record(record)
             and phase == FixturePhase.INTENT.value

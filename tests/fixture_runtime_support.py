@@ -14,6 +14,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -455,6 +456,52 @@ class RecordingRunner:
                     self.acks[("container", command[index + 1])] = result.stdout
                     break
         return result
+
+
+class LoggingRunner:
+    """Transparent real runner retained for command-log assertions."""
+
+    def __init__(self, runner: SubprocessPodmanRunner):
+        self._runner = runner
+        self.commands: list[tuple[str, ...]] = []
+
+    def run(self, argv, *, deadline: float) -> PodmanResult:
+        command = tuple(argv)
+        self.commands.append(command)
+        return self._runner.run(command, deadline=deadline)
+
+    def destructive(self) -> list[tuple[str, ...]]:
+        return [
+            command for command in self.commands
+            if command[:1] in (("stop",), ("start",))
+            or command[:2] in (
+                ("container", "rm"), ("network", "rm"), ("volume", "rm"),
+                ("volume", "create"), ("network", "create"), ("container", "create"),
+            )
+            or command[:1] == ("create",)
+        ]
+
+
+class TamperRunner:
+    """Delegate to the real runner, then overlay one selected result field."""
+
+    def __init__(self, runner: SubprocessPodmanRunner, tamper):
+        self._runner = runner
+        self._tamper = tamper
+
+    def run(self, argv, *, deadline: float) -> PodmanResult:
+        command = tuple(argv)
+        result = self._runner.run(command, deadline=deadline)
+        replacement = self._tamper(command, result)
+        return result if replacement is None else replacement
+
+
+def run_crash_child(*arguments: str, timeout: float = 180.0) -> subprocess.CompletedProcess:
+    """Run the separate crash child with this interpreter and test imports."""
+    return subprocess.run(
+        [sys.executable, str(ROOT / "tests" / "fixture_crash_child.py"), *arguments],
+        cwd=ROOT, capture_output=True, text=True, timeout=timeout,
+    )
 
 
 def image_identity() -> dict:

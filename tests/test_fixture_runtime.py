@@ -9,19 +9,23 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import signal
 import subprocess
+import sys
+import textwrap
 import time
 from pathlib import Path
 
 import pytest
 
-from codegrinder import fixture_lifecycle, fixture_podman
+from codegrinder import engine, fixture_lifecycle, fixture_podman
+from codegrinder.fixture_external import ExternalFixtureProvider
 from codegrinder.fixture_lifecycle import (
     FixturePreparationError,
     FixtureRegistry,
     FixtureStore,
 )
-from codegrinder.fixture_podman import SubprocessPodmanRunner
+from codegrinder.fixture_podman import PodmanComposeFixtureProvider, SubprocessPodmanRunner
 
 from fixture_podman_support import (
     make_repo,
@@ -32,8 +36,12 @@ from fixture_runtime_support import (
     FaultRunner,
     HarnessRustFS,
     IndependentS3,
+    LoggingRunner,
     RecordingRunner,
+    TamperRunner,
     assert_runtime,
+    compose_file,
+    free_port,
     container_image_chain,
     context_for,
     exists,
@@ -45,6 +53,7 @@ from fixture_runtime_support import (
     owned_setup,
     pods_with_filter,
     podman,
+    run_crash_child,
     scratch_path,
     unique_suffix,
 )
@@ -62,6 +71,11 @@ REQUIRED_NODE_IDS = [
     "test_r5_normal_cleanup_and_injected_failures",
     "test_r6_external_borrowing_and_occupied_namespace",
     "test_r7_bounded_timeout_and_cleanup_evidence",
+    "test_r8_crash_windows_recover_or_retain_owned_resources",
+    "test_r9_handle_readiness_workload_and_partial_cleanup",
+    "test_r10_foreign_and_tampered_evidence_never_deletes",
+    "test_r11_external_interruption_never_reprobes_or_reuses_namespace",
+    "test_r12_gate_rejects_missing_skip_xfail_failure",
 ]
 
 
@@ -227,7 +241,7 @@ def test_r2_two_instances_and_port_collision(tmp_path):
                 }
 
             def expected_labels(kind: str) -> dict:
-                return {
+                labels = {
                     "codegrinder.fixture.operation": record["operation_id"],
                     "codegrinder.fixture.fixture": record["fixture_id"],
                     "codegrinder.fixture.instance": record["instance_id"],
@@ -235,6 +249,10 @@ def test_r2_two_instances_and_port_collision(tmp_path):
                     "codegrinder.fixture.binding": record["binding_digest"],
                     "codegrinder.fixture.kind": kind,
                 }
+                token = resources[kind].get("token")
+                if token is not None:
+                    labels["codegrinder.fixture.token"] = token
+                return labels
 
             assert fixture_labels(inspected["Config"]["Labels"]) == expected_labels("container")
             assert fixture_labels(network_inspection["labels"]) == expected_labels("network")
@@ -666,3 +684,591 @@ def test_r7_bounded_timeout_and_cleanup_evidence(tmp_path, monkeypatch):
     assert exists("container", binding["container_name"]) == 1
     assert exists("network", binding["network_name"]) == 1
     assert exists("volume", binding["volume_name"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# FIXTURE-03-E: crash-window and foreign-resource qualification
+# ---------------------------------------------------------------------------
+
+
+def _crash_owned(
+    base: Path,
+    fault: str,
+    *,
+    operation_id: str = "CRASH-OP",
+    repo=None,
+    ports: list[int] | None = None,
+):
+    base.mkdir(parents=True, exist_ok=True)
+    repo = repo or make_repo(base)
+    state = base / "state"
+    ports = ports or [free_port(), free_port()]
+    while ports[1] == ports[0]:
+        ports[1] = free_port()
+    result = run_crash_child(
+        "owned", "--state", str(state), "--repo", str(repo.root),
+        "--operation-id", operation_id, "--fault", fault,
+        "--ports", ",".join(str(port) for port in ports),
+    )
+    assert result.returncode == 73, (fault, result.returncode, result.stderr[-2000:])
+    store = FixtureStore(state)
+    operation = store.read_operation(operation_id)
+    assert operation is not None
+    instance_id = operation["instance_ids"][0]
+    record = store.read_instance(instance_id)
+    assert record is not None
+    return repo, state, store, operation, record
+
+
+def _recover_owned(state: Path, runner=None, *, quiesce=None):
+    provider = PodmanComposeFixtureProvider(
+        runner=runner if runner is not None else SubprocessPodmanRunner()
+    )
+    registry = FixtureRegistry(
+        {"podman-compose": provider}, v2_only={"podman-compose"}
+    )
+    with engine.single_runner(state):
+        return fixture_lifecycle.FixtureRecovery(
+            store=FixtureStore(state), registry=registry
+        ).reconcile(quiesce=quiesce)
+
+
+def _receipt_record(record: dict) -> dict:
+    return json.loads((scratch_path(record) / "fixture-receipt.json").read_text())
+
+
+def _binding_names(record: dict) -> dict[str, str]:
+    binding = record["binding"]
+    return {
+        "volume": binding["volume_name"],
+        "network": binding["network_name"],
+        "container": binding["container_name"],
+    }
+
+
+def _exact_cleanup(record: dict) -> None:
+    for kind, name in _binding_names(record).items():
+        if exists(kind, name) != 0:
+            continue
+        if kind == "container":
+            podman("stop", "--time", "10", name, check=False)
+            podman("container", "rm", name, check=False)
+        else:
+            podman(kind, "rm", name, check=False)
+
+
+def _pin_projection(operation: dict, record: dict) -> dict:
+    return {
+        "operation": {
+            key: operation[key]
+            for key in ("instance_ids", "trusted_selection", "purpose", "schema")
+        },
+        "record": {
+            key: record[key]
+            for key in (
+                "source_pin", "snapshot", "topology", "topology_digest",
+                "binding", "binding_digest", "instance_id", "fixture_id",
+            )
+        },
+    }
+
+
+def _assert_no_replay(commands: list[tuple[str, ...]]) -> None:
+    replay = [
+        command for command in commands
+        if command[:2] in (
+            ("volume", "create"), ("network", "create"), ("container", "create"),
+        )
+        or command[:1] in (("create",), ("start",))
+    ]
+    assert replay == []
+
+
+R8_CASES = [
+    ("before_create_volume", [], "volume"),
+    ("after_create_volume", [], "volume"),
+    ("after_receipt_volume", ["volume"], None),
+    ("before_create_network", ["volume"], "network"),
+    ("after_create_network", ["volume"], "network"),
+    ("after_receipt_network", ["volume", "network"], None),
+    ("before_create_container", ["volume", "network"], "container"),
+    ("after_create_container", ["volume", "network"], "container"),
+    ("after_receipt_container", ["volume", "network", "container"], None),
+]
+
+
+def test_r8_crash_windows_recover_or_retain_owned_resources(tmp_path):
+    assert_runtime()
+    for fault, resources, pending in R8_CASES:
+        case = tmp_path / fault
+        _, state, store, operation, record = _crash_owned(case, fault)
+        pins = _pin_projection(operation, record)
+        names = _binding_names(record)
+        expected_present = {
+            "volume": fault not in ("before_create_volume",),
+            "network": fault in {
+                "after_create_network", "after_receipt_network",
+                "before_create_container", "after_create_container",
+                "after_receipt_container",
+            },
+            "container": fault in {"after_create_container", "after_receipt_container"},
+        }
+        for kind, name in names.items():
+            assert exists(kind, name) == (0 if expected_present[kind] else 1), (fault, kind)
+        receipt = _receipt_record(record)
+        assert receipt["version"] == 2
+        assert [entry["kind"] for entry in receipt["resources"]] == resources
+        if pending is None:
+            assert receipt["pending"] is None
+        else:
+            assert receipt["pending"]["kind"] == pending
+            assert receipt["pending"]["name"] == names[pending]
+        for entry in receipt["resources"]:
+            assert isinstance(entry["id"], str) and entry["id"]
+            assert entry["name"] == names[entry["kind"]]
+            assert len(entry["token"]) == 32
+
+        unrelated = f"cg-unrelated-{unique_suffix()}"
+        podman("volume", "create", unrelated)
+        try:
+            logging_runner = LoggingRunner(SubprocessPodmanRunner())
+            results = _recover_owned(state, logging_runner)
+            assert len(results) == 1, fault
+            assert results[0].cleaned, (fault, results[0])
+            assert results[0].phase == "CLEANED", (fault, results[0])
+            for kind, name in names.items():
+                assert exists(kind, name) == 1, (fault, kind)
+            assert exists("volume", unrelated) == 0
+            assert _pin_projection(operation, store.read_instance(record["instance_id"])) == pins
+            _assert_no_replay(logging_runner.commands)
+            assert not scratch_path(record).exists()
+
+            # A later explicit reconcile must not issue another deletion.
+            second_runner = LoggingRunner(SubprocessPodmanRunner())
+            second = _recover_owned(state, second_runner)
+            assert len(second) == 1
+            assert second[0].cleaned
+            assert second_runner.destructive() == []
+            assert exists("volume", unrelated) == 0
+        finally:
+            podman("volume", "rm", unrelated, check=False)
+            _exact_cleanup(record)
+
+    # Negative control: a present resource with no valid pending intent or
+    # recorded ID must remain retained, never be adopted by name.
+    _, state, _store, _operation, record = _crash_owned(
+        tmp_path / "negative", "after_create_volume"
+    )
+    receipt_path = scratch_path(record) / "fixture-receipt.json"
+    receipt = json.loads(receipt_path.read_text())
+    receipt["pending"] = None
+    receipt_path.write_text(json.dumps(receipt))
+    os.chmod(receipt_path, 0o600)
+    runner = LoggingRunner(SubprocessPodmanRunner())
+    try:
+        results = _recover_owned(state, runner)
+        assert not results[0].cleaned
+        assert results[0].phase in ("UNCERTAIN", "CLEANUP_PENDING")
+        assert exists("volume", _binding_names(record)["volume"]) == 0
+        assert runner.destructive() == []
+    finally:
+        _exact_cleanup(record)
+
+
+R9_CASES = [
+    "before_handle",
+    "after_handle",
+    "after_readiness",
+    "after_stop",
+    "after_remove_container",
+    "after_remove_network",
+    "after_remove_volume",
+    "before_cleanup_write",
+]
+
+
+def test_r9_handle_readiness_workload_and_partial_cleanup(tmp_path):
+    assert_runtime()
+    for fault in R9_CASES:
+        case = tmp_path / fault
+        _, state, store, _operation, record = _crash_owned(case, fault)
+        runner = LoggingRunner(SubprocessPodmanRunner())
+        results = _recover_owned(state, runner)
+        assert len(results) == 1, fault
+        assert results[0].cleaned, (fault, results[0])
+        assert results[0].phase == "CLEANED", (fault, results[0])
+        for kind, name in _binding_names(record).items():
+            assert exists(kind, name) == 1, (fault, kind)
+        _assert_no_replay(runner.commands)
+        assert not scratch_path(record).exists()
+
+    # A real surviving workload blocks every Podman removal, then an observed
+    # exit permits one bounded cleanup without replaying environment approval.
+    _, state, store, operation, record = _crash_owned(tmp_path / "active", "active_workload")
+    names = _binding_names(record)
+    runner = LoggingRunner(SubprocessPodmanRunner())
+    results = _recover_owned(state, runner)
+    assert not results[0].cleaned
+    assert results[0].code == "FIXTURE_WORKLOAD_ACTIVE"
+    assert exists("container", names["container"]) == 0
+    assert runner.destructive() == []
+    process = operation["workload"]["process"]
+    os.killpg(process["pid"], signal.SIGTERM)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if fixture_lifecycle.process_status(process) == fixture_lifecycle.PROCESS_EXITED:
+            break
+        time.sleep(0.2)
+    assert fixture_lifecycle.process_status(process) == fixture_lifecycle.PROCESS_EXITED
+    retry_runner = LoggingRunner(SubprocessPodmanRunner())
+    retry = _recover_owned(state, retry_runner)
+    assert retry[0].cleaned
+    assert retry_runner.destructive() == [
+        ("stop", "--time", "30", record["handle"]["resource_ids"][0]),
+        ("container", "rm", record["handle"]["resource_ids"][0]),
+        ("network", "rm", record["handle"]["resource_ids"][1]),
+        ("volume", "rm", names["volume"]),
+    ]
+    for kind, name in names.items():
+        assert exists(kind, name) == 1, kind
+
+    # Recovery uses the pinned snapshot even when current repository Compose
+    # bytes change after admission.
+    repo, state, store, _operation, record = _crash_owned(
+        tmp_path / "changed", "after_handle"
+    )
+    compose = repo.root / compose_file()
+    compose.write_bytes(compose.read_bytes() + b"\n# changed after admission\n")
+    runner = LoggingRunner(SubprocessPodmanRunner())
+    results = _recover_owned(state, runner)
+    assert results[0].cleaned
+    _assert_no_replay(runner.commands)
+    for kind, name in _binding_names(record).items():
+        assert exists(kind, name) == 1, kind
+
+    # A corrupted snapshot refuses before any provider effect.
+    _, state, store, _operation, record = _crash_owned(
+        tmp_path / "corrupt", "after_handle"
+    )
+    blob = scratch_path(record) / record["snapshot"]["name"]
+    blob.write_bytes(b"corrupted snapshot")
+    os.chmod(blob, 0o600)
+    runner = LoggingRunner(SubprocessPodmanRunner())
+    try:
+        results = _recover_owned(state, runner)
+        assert not results[0].cleaned
+        assert results[0].code == "FIXTURE_RECORD_INVALID"
+        assert runner.destructive() == []
+        for kind, name in _binding_names(record).items():
+            assert exists(kind, name) == 0, kind
+    finally:
+        _exact_cleanup(record)
+
+
+def _tamper_inspect(kind: str, mutate):
+    def tamper(command, result):
+        if command[:2] != (kind, "inspect") or result.returncode != 0:
+            return None
+        entries = json.loads(result.stdout)
+        mutate(entries)
+        return fixture_podman.PodmanResult(0, json.dumps(entries).encode())
+    return tamper
+
+
+def _tamper_ps(mutate):
+    def tamper(command, result):
+        if command[:1] != ("ps",) or result.returncode != 0:
+            return None
+        entries = json.loads(result.stdout)
+        mutate(entries)
+        return fixture_podman.PodmanResult(0, json.dumps(entries).encode())
+    return tamper
+
+
+def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
+    assert_runtime()
+    cases = [
+        ("token", "after_receipt_container", "receipt-token"),
+        ("identity", "after_receipt_container", "receipt-id"),
+        ("labels", "after_receipt_container", "inspect-labels"),
+        ("image", "after_receipt_container", "inspect-image"),
+        ("mount", "after_receipt_container", "inspect-mount"),
+        ("topology", "after_receipt_container", "inspect-topology"),
+        ("zero-inspect", "after_receipt_container", "zero-inspect"),
+        ("multi-inspect", "after_receipt_container", "multi-inspect"),
+        ("attachment", "after_receipt_container", "attachment"),
+        ("consumer", "after_receipt_container", "consumer"),
+        ("missing-token-intent", "after_create_container", "missing-credentials"),
+        ("removal-failure", "after_receipt_container", "removal-failure"),
+    ]
+    for label, fault, mode in cases:
+        case = tmp_path / label
+        _, state, store, _operation, record = _crash_owned(case, fault)
+        names = _binding_names(record)
+        receipt_ids = {
+            entry["kind"]: entry["id"] for entry in _receipt_record(record)["resources"]
+        }
+        unrelated = f"cg-unrelated-{unique_suffix()}"
+        podman("volume", "create", unrelated)
+        runner = LoggingRunner(SubprocessPodmanRunner())
+        effective = runner
+        try:
+            if mode == "receipt-token":
+                path = scratch_path(record) / "fixture-receipt.json"
+                value = json.loads(path.read_text())
+                value["resources"][-1]["token"] = "0" * 32
+                path.write_text(json.dumps(value))
+                os.chmod(path, 0o600)
+            elif mode == "receipt-id":
+                path = scratch_path(record) / "fixture-receipt.json"
+                value = json.loads(path.read_text())
+                value["resources"][-1]["id"] = "f" * 64
+                path.write_text(json.dumps(value))
+                os.chmod(path, 0o600)
+            elif mode == "inspect-labels":
+                effective = TamperRunner(
+                    SubprocessPodmanRunner(),
+                    _tamper_inspect(
+                        "container",
+                        lambda entries: entries[0]["Config"]["Labels"].pop(
+                            "codegrinder.fixture.token"
+                        ),
+                    ),
+                )
+            elif mode == "inspect-image":
+                effective = TamperRunner(
+                    SubprocessPodmanRunner(),
+                    _tamper_inspect(
+                        "container",
+                        lambda entries: entries[0].__setitem__("ImageDigest", "sha256:" + "0" * 64),
+                    ),
+                )
+            elif mode == "inspect-mount":
+                effective = TamperRunner(
+                    SubprocessPodmanRunner(),
+                    _tamper_inspect(
+                        "container",
+                        lambda entries: entries[0]["Mounts"][0].__setitem__("Name", "foreign"),
+                    ),
+                )
+            elif mode == "inspect-topology":
+                effective = TamperRunner(
+                    SubprocessPodmanRunner(),
+                    _tamper_inspect(
+                        "container",
+                        lambda entries: entries[0]["Config"]["Labels"].__setitem__(
+                            "codegrinder.fixture.topology", "0" * 64
+                        ),
+                    ),
+                )
+            elif mode == "zero-inspect":
+                effective = TamperRunner(
+                    SubprocessPodmanRunner(),
+                    _tamper_inspect("container", lambda entries: entries.clear()),
+                )
+            elif mode == "multi-inspect":
+                effective = TamperRunner(
+                    SubprocessPodmanRunner(),
+                    _tamper_inspect("container", lambda entries: entries.append(entries[0])),
+                )
+            elif mode == "attachment":
+                effective = TamperRunner(
+                    SubprocessPodmanRunner(),
+                    _tamper_ps(
+                        lambda entries: entries.append(
+                            {"Id": "a" * 64, "Names": "foreign"}
+                        )
+                    ),
+                )
+            elif mode == "consumer":
+                effective = TamperRunner(
+                    SubprocessPodmanRunner(),
+                    _tamper_ps(
+                        lambda entries: entries.append(
+                            {"Id": "b" * 64, "Names": "foreign"}
+                        )
+                    ),
+                )
+            elif mode == "missing-credentials":
+                (scratch_path(record) / "fixture-env").unlink()
+            elif mode == "removal-failure":
+                effective = FaultRunner(SubprocessPodmanRunner(), ("container", "rm"))
+
+            results = _recover_owned(state, effective)
+            assert not results[0].cleaned, (label, results[0])
+            assert results[0].phase in ("UNCERTAIN", "CLEANUP_PENDING"), (label, results[0])
+            assert exists("volume", unrelated) == 0
+            assert exists("container", names["container"]) == 0, label
+            if mode == "removal-failure":
+                retry_runner = LoggingRunner(SubprocessPodmanRunner())
+                retry = _recover_owned(state, retry_runner)
+                assert retry[0].cleaned, (label, retry[0])
+                assert retry_runner.destructive() == [
+                    ("container", "rm", receipt_ids["container"]),
+                    ("network", "rm", receipt_ids["network"]),
+                    ("volume", "rm", names["volume"]),
+                ]
+                for kind, name in names.items():
+                    assert exists(kind, name) == 1, (label, kind)
+        finally:
+            podman("volume", "rm", unrelated, check=False)
+            _exact_cleanup(record)
+
+    # Missing runtime/version and a foreign exact-name network collision both
+    # leave the real owned resource intact.
+    _, state, store, _operation, record = _crash_owned(
+        tmp_path / "runtime", "after_receipt_volume"
+    )
+    names = _binding_names(record)
+    foreign_network = names["network"]
+    podman("network", "create", "--driver", "bridge", foreign_network)
+    foreign_id = inspect_json("network", foreign_network)["id"]
+    try:
+        runner = LoggingRunner(
+            FaultRunner(SubprocessPodmanRunner(), ("--version",))
+        )
+        results = _recover_owned(state, runner)
+        assert not results[0].cleaned
+        assert runner.destructive() == []
+        assert exists("volume", names["volume"]) == 0
+        assert inspect_json("network", foreign_network)["id"] == foreign_id
+    finally:
+        podman("network", "rm", foreign_network, check=False)
+        _exact_cleanup(record)
+
+
+class _CountingS3(IndependentS3):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.requests: list[tuple[str, str]] = []
+
+    def request(self, method: str, path: str):
+        self.requests.append((method, path))
+        return super().request(method, path)
+
+
+def test_r11_external_interruption_never_reprobes_or_reuses_namespace(tmp_path):
+    assert_runtime()
+    harness = HarnessRustFS()
+    harness.start()
+    try:
+        client = _CountingS3(
+            harness.endpoint, "us-east-1", harness.access_key, harness.secret_key
+        )
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                initial = client.list_buckets()
+                break
+            except AssertionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.5)
+        container_id = inspect_json("container", harness.container)["Id"]
+        for fault in ("after_external_list", "after_external_head"):
+            case = tmp_path / fault
+            case.mkdir()
+            repo = make_repo(case)
+            state = case / "state"
+            instance_id = os.urandom(16).hex()
+            result = run_crash_child(
+                "external", "--state", str(state), "--repo", str(repo.root),
+                "--operation-id", f"EXT-{fault}", "--fault", fault,
+                "--endpoint", harness.endpoint, "--region", "us-east-1",
+                "--access-key", harness.access_key,
+                "--secret-key", harness.secret_key,
+                "--instance-id", instance_id,
+            )
+            assert result.returncode == 73, (fault, result.stderr[-2000:])
+            store = FixtureStore(state)
+            operation = store.read_operation(f"EXT-{fault}")
+            assert operation is not None
+            record = store.read_instance(instance_id)
+            assert record is not None
+            namespace = record["namespace"]
+            assert namespace == "cg-" + instance_id
+            before_requests = list(client.requests)
+            assert namespace not in initial
+            assert client.head_bucket(namespace) == 404
+            before_requests = list(client.requests)
+
+            class NoContactExternal(ExternalFixtureProvider):
+                def inspect(self, spec, context):
+                    raise AssertionError("borrowed recovery must not contact the provider")
+
+                def destroy(self, spec, context):
+                    raise AssertionError("borrowed recovery must not destroy")
+
+            registry = FixtureRegistry(
+                {"external": NoContactExternal()}, v2_only={"external"}
+            )
+            with engine.single_runner(state):
+                results = fixture_lifecycle.FixtureRecovery(
+                    store=FixtureStore(state), registry=registry
+                ).reconcile()
+            assert results[0].cleaned, (fault, results[0])
+            assert results[0].phase == "CLEANED"
+            assert client.requests == before_requests
+            assert client.list_buckets() == initial
+            assert client.head_bucket(namespace) == 404
+            assert inspect_json("container", harness.container)["Id"] == container_id
+            with engine.single_runner(state):
+                retry = fixture_lifecycle.FixtureRecovery(
+                    store=FixtureStore(state), registry=registry
+                ).reconcile()
+            assert retry[0].cleaned
+            reread = FixtureStore(state).read_instance(instance_id)
+            assert reread is not None
+            assert reread["namespace"] == namespace
+            assert reread["phase"] == "CLEANED"
+    finally:
+        harness.cleanup()
+
+
+def _run_gate_subprocess(tmp_path: Path, source: str, required: str) -> subprocess.CompletedProcess:
+    test_file = tmp_path / "test_gate_case.py"
+    test_file.write_text(textwrap.dedent(source))
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = (
+        str(ROOT / "scripts")
+        + (os.pathsep + environment["PYTHONPATH"] if environment.get("PYTHONPATH") else "")
+    )
+    return subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-q", "-o", "addopts=",
+            "--strict-markers", "-p", "fixture_gate",
+            "--fixture-required-test", f"test_gate_case.py::{required}",
+            str(test_file),
+        ],
+        capture_output=True, text=True, cwd=tmp_path, env=environment,
+    )
+
+
+def test_r12_gate_rejects_missing_skip_xfail_failure(tmp_path):
+    assert_runtime()
+    script = SCRIPT.read_text()
+    for name in REQUIRED_NODE_IDS:
+        assert f"test_fixture_runtime.py::{name}" in script, name
+    cases = [
+        ("missing", "def test_present():\n    assert True\n", "test_absent", False),
+        (
+            "skip",
+            "import pytest\n\ndef test_skips():\n    pytest.skip('not qualified')\n",
+            "test_skips", False,
+        ),
+        (
+            "xfail",
+            "import pytest\n\n@pytest.mark.xfail\ndef test_xfails():\n    assert False\n",
+            "test_xfails", False,
+        ),
+        ("failure", "def test_fails():\n    assert False\n", "test_fails", False),
+        ("pass", "def test_passes():\n    assert True\n", "test_passes", True),
+    ]
+    for label, source, required, expected_success in cases:
+        case = tmp_path / label
+        case.mkdir()
+        result = _run_gate_subprocess(case, source, required)
+        if expected_success:
+            assert result.returncode == 0, (label, result.stdout, result.stderr)
+        else:
+            assert result.returncode != 0, (label, result.stdout, result.stderr)

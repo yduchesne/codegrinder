@@ -525,9 +525,26 @@ versions and helper packages.
 If the real provider leaves owned resources after a failed provision or
 cleanup, do not run `podman system reset`, `podman network prune` or Compose
 `down -v`. The journal and private receipt identify the expected instance,
-names and any proven IDs. Inspect those exact resources and preserve the
-`CLEANUP_PENDING` or `UNCERTAIN` evidence; reconciliation belongs to the
-operator. Broad deletion can remove unrelated services and is not authorized.
+names, pending creation intent, correlation token and any proven IDs. Inspect
+those exact resources and preserve the `CLEANUP_PENDING` or `UNCERTAIN`
+evidence; reconciliation belongs to the operator. A missing or malformed
+pending intent, token, label, image, mount, topology, attachment or consumer,
+a missing credential file, an unavailable runtime and an active or unknown
+workload are all removal refusals, not permission to delete by name. Broad
+deletion can remove unrelated services and is not authorized.
+
+The crash-window and foreign-resource cases are included in the same gate; to
+rerun them directly after the script's runtime preflight:
+
+```bash
+CODEGRINDER_FIXTURE_RUNTIME=1 uv run --no-sync pytest -q -o addopts= \
+  --strict-markers -m fixture_runtime tests/test_fixture_runtime.py \
+  -k 'test_r8 or test_r9 or test_r10 or test_r11 or test_r12'
+```
+
+A retained `CLEANUP_PENDING` resource may be retried by a later explicit
+reconcile. `UNCERTAIN` evidence remains stopped until reconciled explicitly;
+do not edit the journal, receipt or protected evidence to manufacture success.
 
 ## Official external CLI reference
 

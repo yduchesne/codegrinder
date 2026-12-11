@@ -763,23 +763,28 @@ def test_f1_create_ack_mismatch_stops_before_receipt_and_later_effects(
             case, repo, fake, state_dir=state, operation_id="OP-ACK-" + kind
         )
         assert error.code == "FIXTURE_PROVISION_FAILED"
-        receipt = json.loads(
-            (Path(record["context"]["private_directory"]) / "fixture-receipt.json").read_text()
-        )
-        assert [entry["kind"] for entry in receipt["resources"]] == resources
+        scratch = Path(record["context"]["private_directory"])
+        if scratch.exists():
+            receipt = json.loads((scratch / "fixture-receipt.json").read_text())
+            if receipt.get("version") == 2:
+                assert "pending" in receipt
+                assert [entry["kind"] for entry in receipt["resources"]] == resources
+            else:
+                assert [entry["kind"] for entry in receipt["resources"]] == resources
         if kind == "volume":
             assert fake.commands("network", "create") == []
         if kind in ("volume", "network"):
             assert fake.commands("create") == []
             assert fake.commands("start") == []
-        assert fake.commands("container", "rm") == []
-        assert fake.commands("network", "rm") == []
-        assert fake.commands("volume", "rm") == []
+        # The durable pending create lets recovery remove only the exact
+        # acknowledged-mismatch resource; no later provision step may run.
+        assert fake.commands("start") == []
+        assert fake.containers == {}
+        assert fake.networks == {}
+        assert fake.volumes == {}
         context = manager._context(record, 60)
-        assert provider.inspect(spec, context) is FixtureStatus.UNKNOWN
-        assert record["phase"] in {
-            FixturePhase.CLEANUP_PENDING.value, FixturePhase.UNCERTAIN.value,
-        }
+        assert provider.inspect(spec, context) is FixtureStatus.ABSENT
+        assert record["phase"] == FixturePhase.CLEANED.value
 
 
 def test_u2_name_collision_and_runtime_errors_never_delete_foreign_resources(tmp_path):
@@ -2763,3 +2768,109 @@ def test_runner_start_and_clock_errors():
         fixture_podman.SubprocessPodmanRunner().run(
             ["x"], deadline="not-a-deadline"  # type: ignore[arg-type]
         )
+
+
+def test_v2_private_receipt_pending_intent_and_strict_order(tmp_path):
+    spec, context, authority, credentials = _helper_authority(tmp_path)
+    fp = fixture_podman
+    readiness = fp._readiness_plan(spec, authority, credentials)[0]
+    exports = fp._export_plans(spec, authority, credentials)[0]
+    volume = authority.volume_name
+    network = authority.network_name
+    container = authority.container_name
+    tokens = [f"{index:032x}" for index in range(1, 6)]
+    base = fp._Receipt(
+        operation_id=authority.operation_id,
+        fixture_id=authority.fixture_id,
+        instance_id=authority.instance_id,
+        topology_digest=authority.topology_digest,
+        binding_digest=authority.binding_digest,
+        namespace=authority.namespace,
+        image=fp._ImageIdentity(
+            authority.image_reference, authority.image_digest, "a" * 64
+        ),
+        readiness=readiness,
+        exports=exports,
+        version=fp._RECEIPT_VERSION_V2,
+    )
+
+    def validate(record):
+        return fp._validate_receipt(record, authority, readiness, exports)
+
+    assert validate(base.as_record()).version == fp._RECEIPT_VERSION_V2
+    pending = base.with_pending(fp._Pending("volume", volume, tokens[0]))
+    assert validate(pending.as_record()).pending == fp._Pending("volume", volume, tokens[0])
+    with_volume = pending.with_resource(fp._Resource("volume", volume, volume, tokens[0]))
+    assert with_volume.pending is None
+    assert validate(with_volume.as_record()).resource("volume").token == tokens[0]
+    with_network = with_volume.with_pending(
+        fp._Pending("network", network, tokens[1])
+    )
+    with_network = with_network.with_resource(
+        fp._Resource("network", network, "b" * 64, tokens[1])
+    )
+    with_container = with_network.with_pending(
+        fp._Pending("container", container, tokens[2])
+    )
+    with_container = with_container.with_resource(
+        fp._Resource("container", container, "c" * 64, tokens[2])
+    )
+    assert validate(with_container.as_record()).pending is None
+
+    valid = with_volume.with_pending(fp._Pending("network", network, tokens[1])).as_record()
+    malformed = []
+    for mutate in (
+        lambda record: record.pop("pending"),
+        lambda record: record.__setitem__("extra", True),
+        lambda record: record.__setitem__(
+            "pending", {"kind": "container", "name": container, "token": tokens[1]}
+        ),
+        lambda record: record.__setitem__(
+            "pending", {"kind": "network", "name": network, "token": "short"}
+        ),
+        lambda record: record.__setitem__(
+            "pending", {"kind": "network", "name": network, "token": tokens[0]}
+        ),
+        lambda record: record["resources"][0].pop("token"),
+        lambda record: record["resources"][0].__setitem__("token", "z" * 32),
+        lambda record: record.__setitem__("resources", [
+            {"kind": "network", "name": network, "id": "b" * 64, "token": tokens[1]},
+        ]),
+        lambda record: record.__setitem__("resources", [
+            {"kind": "volume", "name": volume, "id": volume, "token": tokens[0]},
+            {"kind": "volume", "name": volume, "id": volume, "token": tokens[1]},
+        ]),
+        lambda record: record.__setitem__("pending", {
+            "kind": "volume", "name": volume, "token": tokens[1],
+        }),
+    ):
+        record = json.loads(json.dumps(valid))
+        mutate(record)
+        malformed.append(record)
+    for record in malformed:
+        with pytest.raises(fp._EvidenceError):
+            validate(record)
+
+    # The v1 decoder remains available for already persisted D receipts and
+    # never acquires pending or token authority.
+    v1 = fp._Receipt(
+        operation_id=authority.operation_id,
+        fixture_id=authority.fixture_id,
+        instance_id=authority.instance_id,
+        topology_digest=authority.topology_digest,
+        binding_digest=authority.binding_digest,
+        namespace=authority.namespace,
+        image=base.image,
+        readiness=readiness,
+        exports=exports,
+        resources=(fp._Resource("volume", volume, volume),),
+        version=fp._RECEIPT_VERSION_V1,
+    )
+    decoded = validate(v1.as_record())
+    assert decoded.version == fp._RECEIPT_VERSION_V1
+    assert decoded.pending is None
+    assert decoded.resource("volume").token == ""
+    record = v1.as_record()
+    record["version"] = fp._RECEIPT_VERSION_V2
+    with pytest.raises(fp._EvidenceError):
+        validate(record)
