@@ -96,9 +96,24 @@ def test_provider_assessment_uses_only_disclosed_notice_and_safe_context(monkeyp
         assert kwargs["check"] is False
         assert kwargs["cwd"].name.startswith("grind-provider-diagnostic-")
         Path(args[args.index("-o") + 1]).write_text(json.dumps({
-            "interpretation": "A generic safety notice.",
-            "limitations": "No specific operation can be identified.",
-            "recommended_resolution": "Use official feedback or authorized access channels.",
+            "summary": "The provider disclosed a generic safety notice.",
+            "findings": [{
+                "id": "SD-001",
+                "severity": "high",
+                "category": "provider_notice",
+                "certainty": "provider_disclosed",
+                "description": "A possible cybersecurity risk was reported.",
+                "evidence_refs": ["PROVIDER_NOTICE"],
+                "recommended_resolution": "Use official feedback or authorized access channels.",
+            }, {
+                "id": "SD-002",
+                "severity": "medium",
+                "category": "evidence_limitation",
+                "certainty": "unknown",
+                "description": "No specific operation can be identified.",
+                "evidence_refs": ["EVIDENCE_LIMITS"],
+                "recommended_resolution": "Request a provider review of the original incident.",
+            }],
         }))
         return subprocess.CompletedProcess(args, 0)
 
@@ -109,6 +124,9 @@ def test_provider_assessment_uses_only_disclosed_notice_and_safe_context(monkeyp
     assert report["authority"] == "MODEL_ADVISORY_ONLY"
     assert report["trigger"] == report["scope"] == "UNKNOWN"
     assert report["authorization"] == "NONE"
+    assert len(report["findings"]) == 2
+    assert [finding["id"] for finding in report["findings"]] == ["SD-001", "SD-002"]
+    assert report["findings"][1]["certainty"] == "unknown"
     assert not calls[0][1]["cwd"].exists()
 
 
@@ -159,3 +177,47 @@ def test_provider_assessment_fails_closed(monkeypatch, mode, expected):
     assert report["status"] == expected
     assert report["authorization"] == "NONE"
     assert len(calls) == 1
+
+
+def _finding():
+    return {
+        "id": "SD-001", "severity": "medium", "category": "evidence_limitation",
+        "certainty": "unknown", "description": "The trigger is unknown.",
+        "evidence_refs": ["EVIDENCE_LIMITS"], "recommended_resolution": "Request official review.",
+    }
+
+
+@pytest.mark.parametrize("changes", [
+    {"id": "invalid"},
+    {"severity": "fatal"},
+    {"category": "coding_fix"},
+    {"certainty": "verified_clearance"},
+    {"certainty": "provider_disclosed"},
+    {"certainty": "locally_observed"},
+    {"description": ""},
+    {"description": "x" * 1201},
+    {"evidence_refs": []},
+    {"evidence_refs": ["NONEXISTENT"]},
+    {"evidence_refs": ["EVIDENCE_LIMITS", "EVIDENCE_LIMITS"]},
+    {"evidence_refs": [{"private": "payload"}]},
+    {"recommended_resolution": None},
+    {"authorization": "granted"},
+])
+def test_structured_diagnostic_finding_validation_rejects_invalid_fields(changes):
+    from codegrinder.provider_diagnostics import _valid_response
+
+    finding = _finding()
+    assert _valid_response({"summary": "Advisory only.", "findings": [finding]})
+    finding.update(changes)
+    assert not _valid_response({"summary": "Advisory only.", "findings": [finding]})
+
+
+def test_structured_diagnostic_response_rejects_duplicate_ids_and_unknown_fields():
+    from codegrinder.provider_diagnostics import _valid_response
+
+    finding = _finding()
+    assert not _valid_response({"summary": "Advisory only.", "findings": []})
+    assert not _valid_response({"summary": "Advisory only.", "findings": [finding, finding]})
+    assert not _valid_response({"summary": "Advisory only.", "findings": [finding], "verdict": "PASS"})
+    assert not _valid_response({"summary": "", "findings": [finding]})
+    assert not _valid_response({"summary": "Advisory only.", "findings": [None]})

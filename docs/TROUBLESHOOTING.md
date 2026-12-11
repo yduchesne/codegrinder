@@ -887,7 +887,13 @@ provider review; they are not automatically resubmitted to the model.
 The assessment explains what the notice and available evidence establish,
 what remains unknown, and official resolution options. Its response is a
 model assessment, not privileged access to the provider's classifier,
-account status or authorization decisions. If unavailable or refused,
+account status or authorization decisions. The assessment has a strict
+structured response: a summary and a `findings` array of individually
+identified entries with severity, category, certainty, description,
+evidence references and recommended resolution. Codegrinder validates
+the response locally, including unique IDs and allowed evidence labels;
+it never treats the findings as review verdicts or coding instructions.
+If unavailable, invalid or refused,
 the local report remains available and no alternate provider is tried.
 Use `--local-only` to avoid this remote call. Ordinary failures remain
 local-only automatically.

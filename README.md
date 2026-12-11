@@ -733,6 +733,8 @@ failure evidence even after later planning/blocker attempts. It returns
 JSON without changing state or authorizing recovery. Only a recognized
 security notice triggers one bounded advisory assessment from the historical
 supported adapter (currently Codex); use `--local-only` to avoid the remote
-call. A provider notice or model assessment is not proof of the precise
-trigger or affected scope.
+call. The advisory response contains a summary and a validated findings
+array with unique IDs, severity, category, certainty, evidence references
+and recommended resolution. A provider notice or model assessment is not
+proof of the precise trigger or affected scope.
 See [diagnostic recovery](docs/TROUBLESHOOTING.md#diagnose-a-failed-coding-invocation).

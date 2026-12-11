@@ -615,6 +615,8 @@ It emits a local JSON report for the latest failed coding attempt (or use
 artifact locations and any recognized explicit provider notice. For a
 recognized notice only, it requests a bounded advisory explanation through
 the historical supported adapter (Codex), with non-operational evidence
-metadata. Use `--local-only` to skip that call. It does not retry coding or
+metadata. The provider assessment includes a structured summary and
+findings array with evidence references and explicit uncertainty.
+Use `--local-only` to skip that call. It does not retry coding or
 authorize recovery. See
 [diagnose a failed coding invocation](TROUBLESHOOTING.md#diagnose-a-failed-coding-invocation).
