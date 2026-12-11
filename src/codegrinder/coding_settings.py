@@ -1,0 +1,31 @@
+"""Immutable coding operational settings, independent of adapter identity."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class BackoffSettings:
+    enabled: bool = True
+    initial_delay_seconds: int = 15
+    multiplier: float = 2.0
+    max_delay_seconds: int = 300
+    max_elapsed_seconds: int = 3600
+    jitter: bool = True
+
+    def __post_init__(self) -> None:
+        if type(self.enabled) is not bool or type(self.jitter) is not bool:
+            raise ValueError("BACKOFF_SETTINGS_INVALID: enabled and jitter must be booleans")
+        if (any(type(n) is not int for n in (self.initial_delay_seconds, self.max_delay_seconds,
+                                             self.max_elapsed_seconds))
+                or not 1 <= self.initial_delay_seconds <= self.max_delay_seconds <= self.max_elapsed_seconds <= 86400
+                or type(self.multiplier) not in (float, int)
+                or not 1.0 < self.multiplier <= 10.0):
+            raise ValueError("BACKOFF_SETTINGS_INVALID: require 1 <= initial <= max_delay <= max_elapsed <= 86400 "
+                             "and 1 < multiplier <= 10")
+
+
+@dataclass(frozen=True)
+class CodingSettings:
+    backoff: BackoffSettings = field(default_factory=BackoffSettings)
+
