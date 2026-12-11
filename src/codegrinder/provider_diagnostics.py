@@ -14,9 +14,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .attempt_routing import validate_spec
+from .attempt_routing import make_adapter
 from .diagnostic_state import safe_text
-from .prompt_artifacts import read_snapshot
+from .interfaces import ProviderDiagnosticAssessment, ProviderDiagnosticError, ProviderDiagnosticTask
 
 CYBER_NOTICE = "This content was flagged for possible cybersecurity risk."
 CYBER_NOTICE_FULL = (
@@ -166,6 +166,7 @@ def assess_security_notice(identity: dict, notice: str, evidence: dict) -> dict[
         "status": "UNAVAILABLE",
         "adapter": safe_text(adapter),
         "model": safe_text(identity.get("model")),
+        "reasoning_effort": safe_text(identity.get("reasoning_effort")),
         "authority": "MODEL_ADVISORY_ONLY",
         "trigger": "UNKNOWN",
         "scope": "UNKNOWN",
@@ -176,37 +177,34 @@ def assess_security_notice(identity: dict, notice: str, evidence: dict) -> dict[
     if notice not in NOTICE_TEXTS:
         report["status"] = "UNRECOGNIZED_NOTICE"
         return report
-    if adapter != "codex":
-        report["status"] = "ADAPTER_ASSESSMENT_UNSUPPORTED"
-        return report
+    if "provider" in identity:
+        report["provider"] = safe_text(identity["provider"])
     try:
-        spec = validate_spec("code", identity, path="historical diagnostic adapter")
+        historical = make_adapter("code", identity)
     except ValueError:
         report["status"] = "HISTORICAL_IDENTITY_INVALID"
         return report
-    # Historical model/adapter, not current routing. The operator's current
-    # provider account configuration applies. No workflow files in scratch.
+    if not isinstance(historical, ProviderDiagnosticAssessment):
+        report["status"] = "ADAPTER_ASSESSMENT_UNSUPPORTED"
+        return report
+    if historical.identity() != identity:
+        report["status"] = "PROVIDER_ASSESSMENT_IDENTITY_MISMATCH"
+        return report
+    # The shared dispatcher is provider-neutral. Each adapter owns its
+    # invocation and response transport; none receives a workflow worktree.
     try:
         with tempfile.TemporaryDirectory(prefix="grind-provider-diagnostic-") as scratch:
-            root = Path(scratch)
-            schema = root / "schema.json"
-            answer = root / "assessment.json"
-            schema.write_text(json.dumps(_SCHEMA), encoding="utf-8")
-            result = subprocess.run(
-                [
-                    "codex", "exec", "--ephemeral", "--skip-git-repo-check",
-                    "--sandbox", "read-only", "-c", 'approval_policy="never"',
-                    "--model", spec["model"], "-c", f'model_reasoning_effort={spec["reasoning_effort"]}',
-                    "--output-schema", str(schema), "-o", str(answer), "-",
-                ],
-                cwd=root, input=_assessment_prompt(notice, evidence), text=True,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=ASSESSMENT_TIMEOUT_SECONDS, check=False,
-            )
-            if result.returncode:
-                report["status"] = "PROVIDER_ASSESSMENT_FAILED"
-                return report
-            response = json.loads(read_snapshot(answer, limit=MAX_ASSESSMENT_BYTES))
+            response = historical.assess_provider_notice(ProviderDiagnosticTask(
+                directory=Path(scratch), prompt=_assessment_prompt(notice, evidence),
+                schema=_SCHEMA, timeout_seconds=ASSESSMENT_TIMEOUT_SECONDS,
+                max_response_bytes=MAX_ASSESSMENT_BYTES,
+            ))
+    except ProviderDiagnosticError as exc:
+        report["status"] = str(exc) if str(exc) in {
+            "PROVIDER_ASSESSMENT_FAILED", "PROVIDER_ASSESSMENT_INVALID",
+            "PROVIDER_ASSESSMENT_IDENTITY_MISMATCH",
+        } else "PROVIDER_ASSESSMENT_FAILED"
+        return report
     except subprocess.TimeoutExpired:
         report["status"] = "PROVIDER_ASSESSMENT_TIMEOUT"
         return report

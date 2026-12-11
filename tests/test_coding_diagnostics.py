@@ -144,7 +144,7 @@ def test_provider_assessment_never_falls_back_or_calls_unsupported_adapter(monke
 
     invoke = Mock(side_effect=AssertionError("no provider invocation"))
     monkeypatch.setattr("codegrinder.provider_diagnostics.subprocess.run", invoke)
-    assert assess_security_notice({"adapter": "pi"}, CYBER_NOTICE, {})["status"] == "ADAPTER_ASSESSMENT_UNSUPPORTED"
+    assert assess_security_notice({"adapter": "pi"}, CYBER_NOTICE, {})["status"] == "HISTORICAL_IDENTITY_INVALID"
     assert assess_security_notice({"adapter": "codex"}, "unknown", {})["status"] == "UNRECOGNIZED_NOTICE"
     assert assess_security_notice({"adapter": "codex"}, CYBER_NOTICE, {})["status"] == "HISTORICAL_IDENTITY_INVALID"
     invoke.assert_not_called()
@@ -221,3 +221,108 @@ def test_structured_diagnostic_response_rejects_duplicate_ids_and_unknown_fields
     assert not _valid_response({"summary": "Advisory only.", "findings": [finding], "verdict": "PASS"})
     assert not _valid_response({"summary": "", "findings": [finding]})
     assert not _valid_response({"summary": "Advisory only.", "findings": [None]})
+
+
+def test_diagnostic_dispatch_depends_on_capability_not_vendor(monkeypatch):
+    from unittest.mock import Mock
+    from codegrinder.provider_diagnostics import assess_security_notice
+
+    identity = {"adapter": "future-adapter", "provider": "historical-provider",
+                "model": "historical-model", "reasoning_effort": "high"}
+
+    class HistoricalAdapter:
+        def identity(self):
+            return identity
+
+        def assess_provider_notice(self, task):
+            assert task.directory.is_dir()
+            assert CYBER_NOTICE in task.prompt
+            assert task.schema["required"] == ["summary", "findings"]
+            assert task.timeout_seconds == 120
+            return {"summary": "Advisory only.", "findings": [_finding()]}
+
+    factory = Mock(return_value=HistoricalAdapter())
+    monkeypatch.setattr("codegrinder.provider_diagnostics.make_adapter", factory)
+    result = assess_security_notice(identity, CYBER_NOTICE, {})
+    factory.assert_called_once_with("code", identity)
+    assert result["status"] == "AVAILABLE"
+    assert result["adapter"] == "future-adapter"
+    assert result["provider"] == "historical-provider"
+    assert result["authorization"] == "NONE"
+
+
+def test_diagnostic_adapter_without_capability_never_falls_back(monkeypatch):
+    from unittest.mock import Mock
+    from codegrinder.provider_diagnostics import assess_security_notice
+
+    identity = {"adapter": "future-adapter"}
+    factory = Mock(return_value=object())
+    monkeypatch.setattr("codegrinder.provider_diagnostics.make_adapter", factory)
+    assert assess_security_notice(identity, CYBER_NOTICE, {})["status"] == "ADAPTER_ASSESSMENT_UNSUPPORTED"
+    factory.assert_called_once_with("code", identity)
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("ok", "AVAILABLE"),
+    ("provider", "PROVIDER_ASSESSMENT_IDENTITY_MISMATCH"),
+    ("model", "PROVIDER_ASSESSMENT_IDENTITY_MISMATCH"),
+    ("thinking", "PROVIDER_ASSESSMENT_IDENTITY_MISMATCH"),
+    ("tool", "PROVIDER_ASSESSMENT_INVALID"),
+    ("error", "PROVIDER_ASSESSMENT_INVALID"),
+    ("exit", "PROVIDER_ASSESSMENT_FAILED"),
+])
+def test_pi_assessment_uses_historical_provider_model_and_effort(monkeypatch, mode, expected):
+    import subprocess
+    from codegrinder.provider_diagnostics import assess_security_notice
+
+    identity = {"adapter": "pi", "provider": "historical-provider",
+                "model": "historical-model", "reasoning_effort": "xhigh"}
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        assert args[0] == "pi"
+        for flag in ("--no-session", "--no-tools", "--no-extensions", "--no-skills", "--no-context-files"):
+            assert flag in args
+        assert args[args.index("--provider") + 1] == identity["provider"]
+        assert args[args.index("--model") + 1] == identity["model"]
+        assert args[args.index("--thinking") + 1] == identity["reasoning_effort"]
+        assert CYBER_NOTICE in kwargs["input"]
+        assert "PRIVATE-PLAN" not in kwargs["input"]
+        assistant = {
+            "role": "assistant", "stopReason": "stop",
+            "provider": identity["provider"], "model": identity["model"],
+            "thinkingLevel": identity["reasoning_effort"],
+            "content": [{"type": "text", "text": json.dumps({
+                "summary": "Advisory only.", "findings": [_finding()],
+            })}],
+        }
+        if mode == "provider":
+            assistant["provider"] = "different-provider"
+        elif mode == "model":
+            assistant["model"] = "different-model"
+        elif mode == "thinking":
+            assistant["thinkingLevel"] = "low"
+        elif mode == "error":
+            assistant["stopReason"] = "error"
+            assistant["errorMessage"] = CYBER_NOTICE
+        if mode == "tool":
+            kwargs["stdout"].write(stream({"type": "tool_execution_start", "toolName": "read"}))
+        kwargs["stdout"].write(stream(
+            {"type": "agent_start"},
+            {"type": "message_end", "message": assistant},
+            {"type": "agent_end", "willRetry": False},
+            {"type": "agent_settled", "aborted": False},
+        ))
+        return subprocess.CompletedProcess(args, 1 if mode == "exit" else 0)
+
+    monkeypatch.setattr("codegrinder.provider_diagnostics.subprocess.run", fake_run)
+    report = assess_security_notice(identity, CYBER_NOTICE, {"prompt": "PRIVATE-PLAN"})
+    assert report["status"] == expected
+    assert report["adapter"] == "pi"
+    assert report["provider"] == identity["provider"]
+    assert report["model"] == identity["model"]
+    assert report["reasoning_effort"] == identity["reasoning_effort"]
+    assert report["authorization"] == "NONE"
+    assert len(calls) == 1
+    assert bool(report["findings"]) == (mode == "ok")

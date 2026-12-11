@@ -614,8 +614,9 @@ It emits a local JSON report for the latest failed coding attempt (or use
 `--attempt ATTEMPT_ID`), including historical adapter identity, retained
 artifact locations and any recognized explicit provider notice. For a
 recognized notice only, it requests a bounded advisory explanation through
-the historical supported adapter (Codex), with non-operational evidence
-metadata. The provider assessment includes a structured summary and
+the historical supported adapter (including Codex and Pi), with
+its original provider, model and reasoning effort and non-operational
+evidence metadata. The provider assessment includes a structured summary and
 findings array with evidence references and explicit uncertainty.
 Use `--local-only` to skip that call. It does not retry coding or
 authorize recovery. See

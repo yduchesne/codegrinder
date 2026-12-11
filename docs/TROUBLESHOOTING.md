@@ -877,9 +877,13 @@ Missing, malformed or unsafe evidence is reported without assuming a cause.
 
 The local inspection is deterministic. For a recognized security notice
 only, the CLI additionally requests one bounded advisory explanation from
-the historical supported adapter (currently Codex), using its recorded
-model and reasoning effort and the operator's current provider account
-configuration. The separate ephemeral, read-only diagnostic session receives
+the historical supported adapter, using its recorded CLI, provider
+(where applicable), model and reasoning effort and the operator's
+current provider account configuration. The dispatcher invokes an
+optional adapter capability, not a hard-coded vendor. Codex uses an
+ephemeral read-only diagnostic session; Pi uses a no-session, no-tools
+invocation and validates the returned provider/model identity. Adapters
+without the capability report unavailability; no substitute is selected. The separate ephemeral, read-only diagnostic session receives
 the recognized provider notice, failed stage, verified plan/prompt provenance
 and aggregate trace metadata. The original frozen plan, prompt and full
 traces remain available at their verified/local artifact paths for authorized
