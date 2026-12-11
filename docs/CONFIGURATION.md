@@ -32,17 +32,18 @@ See [Diagnostics](DIAGNOSTICS.md) for category selection and detail options.
 CLI flag. The authoring guide is discovered automatically unless an explicit
 path is selected. Execution initiates real agent and GitHub actions.
 
-## Fixture declarations (FIXTURE-02/FIXTURE-03; execution not yet available)
+## Fixture declarations (FIXTURE-02/FIXTURE-03/FIXTURE-03-B; execution not yet available)
 
 Named `[fixtures.<id>]` definitions and optional roadmap `### Fixtures`
 requirements have strict static validation. FIXTURE-02 adds an internal
 fixture registry, private lifecycle journal, preparation/session manager and
 crash-recovery coordinator. FIXTURE-03 adds internal trusted Git-source pins,
 immutable content snapshots, versioned topology/binding attestations and typed
-external isolation admission. Neither adds a configuration key, CLI option or
-public execution path: fixture-enabled `run`/`resume` still fail with
-`FIXTURE_EXECUTION_UNAVAILABLE`, and fixture-free configurations are
-unaffected. The [fixture architecture](FIXTURE_ARCHITECTURE.md) contains
+external isolation admission. FIXTURE-03-B adds the internal concrete
+external provider and bounded authenticated protocol probes. These increments
+add no configuration key, CLI option or public execution path: fixture-enabled
+`run`/`resume` still fail with `FIXTURE_EXECUTION_UNAVAILABLE`, and fixture-free
+configurations are unaffected. The [fixture architecture](FIXTURE_ARCHITECTURE.md) contains
 validated Compose and external RustFS examples, the provider contracts,
 future `--fixtures` selection, and standalone lifecycle commands.
 
@@ -71,8 +72,30 @@ inputs, extra ambient inputs or alternate namespace mappings are rejected.
 their legacy static shape and implicit external exports, but concrete v2
 external admission refuses them before any provider callback.
 
-Never store credential values in TOML or pass them on command lines;
-transient fixture connection environments are not configuration.
+FIXTURE-03-B supplies the internal concrete external provider used by the
+lifecycle seam. For an `s3-bucket` operation it reads every distinct name in
+the declared `settings.environment` union exactly once, from an explicitly
+supplied ambient mapping or the current process environment, and requires a
+plain nonempty string. Those values are resolved against the manager-pinned
+namespace and remain transient; they never enter the journal, diagnostics,
+rendered records or errors. The provider performs an optional bounded HTTP
+health GET, an authenticated SigV4 ListBuckets request with well-formed
+response validation, and a signed HeadBucket request that must receive exactly
+404 for the fresh `cg-<instance>` namespace. It returns exactly the five
+declared exports only after those checks succeed and the manager confirms their
+exact values. Wrong credentials, redirects, malformed or oversized responses,
+an occupied, forbidden or uncertain namespace, a missing or altered export and
+an expired deadline all refuse admission with fixed redacted evidence. The
+provider never creates, starts, stops, deletes or otherwise administers the
+borrowed service or a bucket. Recovery releases only local scratch; it does not
+re-read ambient input, re-probe or recreate a connection or workload.
+
+This support is internal only. Public `run`/`resume` fixture execution remains
+unavailable, probe-only remains a direct read-only observation mode rather than
+workflow admission, and real RustFS protocol discrimination is deferred to
+FIXTURE-03-D. FIXTURE-06-B owns any later public admission. Never store
+credential values in TOML or pass them on command lines; transient fixture
+connection environments are not configuration.
 
 ## Project initialization
 
