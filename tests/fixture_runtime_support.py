@@ -11,6 +11,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -23,7 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from codegrinder import engine
+from codegrinder import engine, fixture_lifecycle
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
 from codegrinder.fixture_lifecycle import FixtureManager, FixtureRegistry, FixtureStore
 from codegrinder.fixture_podman import (
@@ -87,6 +88,384 @@ def pods_with_filter(kind: str, value: str) -> list[str]:
 
 def unique_suffix() -> str:
     return os.urandom(8).hex()
+
+
+# ---------------------------------------------------------------------------
+# Independent test-resource teardown proofs
+# ---------------------------------------------------------------------------
+
+_FIXTURE_LABEL_PREFIX = "codegrinder.fixture."
+_TEST_LABEL_PREFIX = "codegrinder.test."
+_OWNERSHIP_PREFIXES = (_FIXTURE_LABEL_PREFIX, _TEST_LABEL_PREFIX)
+_TEST_MARKER_LABEL = _TEST_LABEL_PREFIX + "fixture"
+_TEST_KIND_LABEL = _TEST_LABEL_PREFIX + "kind"
+_TOKEN_LABEL = _FIXTURE_LABEL_PREFIX + "token"
+_RESOURCE_KINDS = ("container", "network", "volume")
+_RESOURCE_ID = re.compile(r"[0-9a-f]{16,64}")
+
+
+class TeardownError(RuntimeError):
+    """A destructive test cleanup lacks fresh exact-resource authority."""
+
+
+@dataclass(frozen=True)
+class ResourceProof:
+    """Immutable, independently captured authority for one test resource."""
+
+    kind: str
+    name: str
+    identity: str | None
+    labels: tuple[tuple[str, str], ...]
+    origin: str
+
+    def label_map(self) -> dict[str, str]:
+        return dict(self.labels)
+
+
+def _presence(kind: str, name: str) -> int:
+    try:
+        status = exists(kind, name)
+    except BaseException:
+        raise TeardownError(f"{kind}: presence query failed") from None
+    if type(status) is not int or status not in (0, 1):
+        raise TeardownError(f"{kind}: presence query returned {status!r}")
+    return status
+
+
+def _inspect_single(kind: str, name: str) -> dict:
+    try:
+        result = podman(kind, "inspect", "--format", "json", name, check=False)
+    except BaseException:
+        raise TeardownError(f"{kind}: inspection could not be executed") from None
+    if result.returncode != 0:
+        raise TeardownError(f"{kind}: inspection failed")
+    try:
+        entries = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        raise TeardownError(f"{kind}: inspection was not valid JSON") from None
+    if not isinstance(entries, list) or len(entries) != 1:
+        raise TeardownError(f"{kind}: inspection did not return exactly one object")
+    observed = entries[0]
+    if not isinstance(observed, dict):
+        raise TeardownError(f"{kind}: inspection object is malformed")
+    return observed
+
+
+def _observed_name(kind: str, observed: dict) -> str:
+    value = observed.get("Name") if kind != "network" else observed.get("name")
+    if type(value) is not str:
+        raise TeardownError(f"{kind}: inspected name is malformed")
+    return value.lstrip("/") if kind == "container" else value
+
+
+def _observed_identity(kind: str, observed: dict) -> str:
+    if kind == "container":
+        value = observed.get("Id")
+    elif kind == "network":
+        value = observed.get("id")
+    else:
+        value = observed.get("Name")
+    if type(value) is not str or not value:
+        raise TeardownError(f"{kind}: inspected identity is malformed")
+    if kind in ("container", "network") and not _RESOURCE_ID.fullmatch(value):
+        raise TeardownError(f"{kind}: inspected identity is malformed")
+    return value
+
+
+def _observed_ownership(kind: str, observed: dict) -> dict[str, str]:
+    if kind == "container":
+        config = observed.get("Config")
+        raw = config.get("Labels") if isinstance(config, dict) else None
+    elif kind == "network":
+        raw = observed.get("labels")
+    else:
+        raw = observed.get("Labels")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise TeardownError(f"{kind}: inspected labels are malformed")
+    for key, value in raw.items():
+        if type(key) is not str or type(value) is not str:
+            raise TeardownError(f"{kind}: inspected labels are malformed")
+    return {
+        key: value for key, value in raw.items()
+        if key.startswith(_OWNERSHIP_PREFIXES)
+    }
+
+
+def _proof_from_inspection(
+    kind: str,
+    name: str,
+    origin: str,
+    expected_labels: dict[str, str],
+    *,
+    expected_identity: str | None = None,
+) -> ResourceProof:
+    observed = _inspect_single(kind, name)
+    if _observed_name(kind, observed) != name:
+        raise TeardownError(f"{kind}: inspected name does not match the allocation")
+    identity = _observed_identity(kind, observed)
+    if expected_identity is not None and identity != expected_identity:
+        raise TeardownError(f"{kind}: inspected identity does not match the creation proof")
+    if _observed_ownership(kind, observed) != expected_labels:
+        raise TeardownError(f"{kind}: inspected ownership labels do not match")
+    return ResourceProof(
+        kind, name, identity,
+        tuple(sorted(expected_labels.items())), origin,
+    )
+
+
+def _binding_names(record: dict) -> dict[str, str]:
+    binding = record.get("binding")
+    if not isinstance(binding, dict):
+        raise TeardownError("record binding is unavailable")
+    names = {
+        "container": binding.get("container_name"),
+        "network": binding.get("network_name"),
+        "volume": binding.get("volume_name"),
+    }
+    if any(type(value) is not str or not value for value in names.values()):
+        raise TeardownError("record binding names are malformed")
+    return names  # type: ignore[return-value]
+
+
+def _receipt_path(record: dict) -> Path:
+    return scratch_path(record) / "fixture-receipt.json"
+
+
+def read_receipt(record: dict) -> dict | None:
+    path = _receipt_path(record)
+    if not path.exists():
+        return None
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        raise TeardownError("receipt is unreadable") from None
+    if not isinstance(value, dict):
+        raise TeardownError("receipt is malformed")
+    return value
+
+
+def _receipt_expected(receipt: dict | None, kind: str) -> tuple[str | None, str] | None:
+    if receipt is None:
+        return None
+    resources = receipt.get("resources")
+    if not isinstance(resources, list):
+        raise TeardownError("receipt resources are malformed")
+    matches = [
+        entry for entry in resources
+        if isinstance(entry, dict) and entry.get("kind") == kind
+    ]
+    if len(matches) > 1:
+        raise TeardownError("receipt resource identity is ambiguous")
+    pending = receipt.get("pending")
+    if pending is not None and not isinstance(pending, dict):
+        raise TeardownError("receipt pending identity is malformed")
+    if matches and pending is not None and pending.get("kind") == kind:
+        raise TeardownError("receipt resource identity is ambiguous")
+    if matches:
+        entry = matches[0]
+        identity = entry.get("id")
+        token = entry.get("token")
+        if type(identity) is not str or not identity:
+            raise TeardownError("receipt resource identity is malformed")
+        if type(token) is not str:
+            raise TeardownError("receipt resource token is malformed")
+        return identity, token
+    if pending is not None and pending.get("kind") == kind:
+        token = pending.get("token")
+        if type(token) is not str or not token:
+            raise TeardownError("receipt pending token is malformed")
+        return None, token
+    return None
+
+
+def _provider_labels(record: dict, kind: str, token: str) -> dict[str, str]:
+    labels = {
+        "codegrinder.fixture.operation": record.get("operation_id"),
+        "codegrinder.fixture.fixture": record.get("fixture_id"),
+        "codegrinder.fixture.instance": record.get("instance_id"),
+        "codegrinder.fixture.topology": record.get("topology_digest"),
+        "codegrinder.fixture.binding": record.get("binding_digest"),
+        "codegrinder.fixture.kind": kind,
+        _TOKEN_LABEL: token,
+    }
+    if any(type(value) is not str or not value for value in labels.values()):
+        raise TeardownError("record ownership identity is malformed")
+    return labels  # type: ignore[return-value]
+
+
+def capture_provider_proofs(record: dict, *, receipt: dict | None = None) -> tuple[ResourceProof, ...]:
+    """Capture provider-created identities from the untampered record/receipt."""
+    if receipt is None:
+        receipt = read_receipt(record)
+    names = _binding_names(record)
+    proofs: list[ResourceProof] = []
+    for kind in _RESOURCE_KINDS:
+        name = names[kind]
+        expected = _receipt_expected(receipt, kind)
+        if _presence(kind, name) == 1:
+            proofs.append(ResourceProof(kind, name, None, (), "provider"))
+            continue
+        if expected is None:
+            raise TeardownError(f"{kind}: present without creation proof")
+        expected_identity, token = expected
+        proofs.append(_proof_from_inspection(
+            kind, name, "provider", _provider_labels(record, kind, token),
+            expected_identity=expected_identity,
+        ))
+    return tuple(proofs)
+
+
+def capture_direct_proof(kind: str, name: str, marker: str) -> ResourceProof:
+    """Capture a directly created test resource with its fresh marker."""
+    if kind not in _RESOURCE_KINDS:
+        raise TeardownError("resource kind is invalid")
+    if type(marker) is not str or not marker:
+        raise TeardownError("test resource marker is malformed")
+    if _presence(kind, name) == 1:
+        raise TeardownError(f"{kind}: test resource is absent before capture")
+    return _proof_from_inspection(kind, name, "test", {
+        _TEST_MARKER_LABEL: marker,
+        _TEST_KIND_LABEL: kind,
+    })
+
+
+def _checked(*args: str) -> subprocess.CompletedProcess:
+    try:
+        result = podman(*args, check=False)
+    except BaseException:
+        raise TeardownError(f"{args[0]}: command could not be executed") from None
+    if result.returncode != 0:
+        raise TeardownError(f"{args[0]}: command failed")
+    return result
+
+
+def create_test_resource(
+    kind: str, name: str, *, marker: str | None = None,
+) -> ResourceProof:
+    """Create and immediately prove one disposable, marked test resource."""
+    if kind not in ("network", "volume"):
+        raise TeardownError("direct test creation supports network or volume only")
+    marker = marker or unique_suffix()
+    argv = [kind, "create"]
+    if kind == "network":
+        argv.extend(["--driver", "bridge"])
+    argv.extend([
+        "--label", f"{_TEST_MARKER_LABEL}={marker}",
+        "--label", f"{_TEST_KIND_LABEL}={kind}",
+        name,
+    ])
+    _checked(*argv)
+    return capture_direct_proof(kind, name, marker)
+
+
+def require_process_exited(identity: object) -> None:
+    if identity is None:
+        return
+    try:
+        status = fixture_lifecycle.process_status(identity)
+    except BaseException:
+        raise TeardownError("workload process status is unknown") from None
+    if status != fixture_lifecycle.PROCESS_EXITED:
+        raise TeardownError("workload process has not exited")
+
+
+def _recheck(proof: ResourceProof) -> dict | None:
+    if _presence(proof.kind, proof.name) == 1:
+        return None
+    if proof.identity is None:
+        raise TeardownError(f"{proof.kind}: absent proof name is now present")
+    observed = _inspect_single(proof.kind, proof.name)
+    if _observed_name(proof.kind, observed) != proof.name:
+        raise TeardownError(f"{proof.kind}: inspected name does not match the saved proof")
+    if _observed_identity(proof.kind, observed) != proof.identity:
+        raise TeardownError(f"{proof.kind}: inspected identity changed")
+    if _observed_ownership(proof.kind, observed) != proof.label_map():
+        raise TeardownError(f"{proof.kind}: inspected ownership labels changed")
+    return observed
+
+
+def _running(observed: dict) -> bool:
+    state = observed.get("State")
+    running = state.get("Running") if isinstance(state, dict) else None
+    if type(running) is not bool:
+        raise TeardownError("container: running state is malformed")
+    return running
+
+
+def _require_no_consumer(proof: ResourceProof) -> None:
+    try:
+        consumers = pods_with_filter(proof.kind, proof.name)
+    except BaseException:
+        raise TeardownError(f"{proof.kind}: consumer observation failed") from None
+    if not isinstance(consumers, list) or any(type(item) is not str for item in consumers):
+        raise TeardownError(f"{proof.kind}: consumer observation is malformed")
+    if consumers:
+        raise TeardownError(f"{proof.kind}: resource has an unexpected consumer")
+
+
+def _require_absent(proof: ResourceProof) -> None:
+    if _presence(proof.kind, proof.name) != 1:
+        raise TeardownError(f"{proof.kind}: removal did not prove absence")
+
+
+def _cleanup_container(proof: ResourceProof) -> None:
+    observed = _recheck(proof)
+    if observed is None:
+        return
+    if _running(observed):
+        _checked("stop", "--time", "10", proof.identity)
+        observed = _recheck(proof)
+        if observed is None:
+            raise TeardownError("container: disappeared during the checked stop")
+        if _running(observed):
+            raise TeardownError("container: still running after the checked stop")
+    observed = _recheck(proof)
+    if observed is None:
+        return
+    if _running(observed):
+        raise TeardownError("container: still running before removal")
+    _checked("container", "rm", proof.identity)
+    _require_absent(proof)
+
+
+def _cleanup_network(proof: ResourceProof) -> None:
+    observed = _recheck(proof)
+    if observed is None:
+        return
+    _require_no_consumer(proof)
+    _checked("network", "rm", proof.identity)
+    _require_absent(proof)
+
+
+def _cleanup_volume(proof: ResourceProof) -> None:
+    observed = _recheck(proof)
+    if observed is None:
+        return
+    _require_no_consumer(proof)
+    _checked("volume", "rm", proof.name)
+    _require_absent(proof)
+
+
+def cleanup_proved(
+    proofs: tuple[ResourceProof, ...] | list[ResourceProof], *, workload: object = None,
+) -> None:
+    """Remove only resources still matched by their saved exact identity."""
+    require_process_exited(workload)
+    by_kind: dict[str, ResourceProof] = {}
+    for proof in proofs:
+        if proof.kind not in _RESOURCE_KINDS or proof.kind in by_kind:
+            raise TeardownError("cleanup proofs are malformed or ambiguous")
+        by_kind[proof.kind] = proof
+    for kind, action in (
+        ("container", _cleanup_container),
+        ("network", _cleanup_network),
+        ("volume", _cleanup_volume),
+    ):
+        proof = by_kind.get(kind)
+        if proof is not None:
+            action(proof)
 
 
 # ---------------------------------------------------------------------------
@@ -354,14 +733,28 @@ class HarnessRustFS:
         )
         os.chmod(self.env_file, 0o600)
         self.started = False
+        self.marker = "harness-" + self.suffix
+        self.proofs: list[ResourceProof] = []
 
     @property
     def endpoint(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
     def start(self) -> None:
-        podman("network", "create", "--driver", "bridge", self.network)
-        podman("volume", "create", self.volume)
+        podman(
+            "network", "create", "--driver", "bridge",
+            "--label", f"{_TEST_MARKER_LABEL}={self.marker}",
+            "--label", f"{_TEST_KIND_LABEL}=network",
+            self.network,
+        )
+        self.proofs.append(capture_direct_proof("network", self.network, self.marker))
+        podman(
+            "volume", "create",
+            "--label", f"{_TEST_MARKER_LABEL}={self.marker}",
+            "--label", f"{_TEST_KIND_LABEL}=volume",
+            self.volume,
+        )
+        self.proofs.append(capture_direct_proof("volume", self.volume, self.marker))
         image_id = json.loads(
             podman("image", "inspect", "--format", "json", CANONICAL_IMAGE).stdout
         )[0]["Id"]
@@ -380,8 +773,11 @@ class HarnessRustFS:
             "--health-interval", "2s", "--health-timeout", "2s",
             "--health-retries", "30", "--health-start-period", "5s",
             "--security-opt", "no-new-privileges", "--restart=no",
+            "--label", f"{_TEST_MARKER_LABEL}={self.marker}",
+            "--label", f"{_TEST_KIND_LABEL}=container",
             image_id,
         )
+        self.proofs.append(capture_direct_proof("container", self.container, self.marker))
         podman("start", self.container)
         self.started = True
         self.wait_health()
@@ -408,14 +804,10 @@ class HarnessRustFS:
         return exists("container", self.container) == 0
 
     def cleanup(self) -> None:
-        if exists("container", self.container) == 0:
-            podman("stop", "--time", "20", self.container, check=False)
-            podman("container", "rm", self.container, check=False)
-        if exists("network", self.network) == 0:
-            podman("network", "rm", self.network, check=False)
-        if exists("volume", self.volume) == 0:
-            podman("volume", "rm", self.volume, check=False)
-        shutil.rmtree(self.tempdir, ignore_errors=True)
+        try:
+            cleanup_proved(self.proofs)
+        finally:
+            shutil.rmtree(self.tempdir, ignore_errors=True)
 
 
 class FaultRunner:

@@ -43,7 +43,10 @@ from fixture_runtime_support import (
     RecordingRunner,
     TamperRunner,
     assert_runtime,
+    capture_provider_proofs,
+    cleanup_proved,
     compose_file,
+    create_test_resource,
     free_port,
     container_image_chain,
     context_for,
@@ -306,7 +309,7 @@ def test_r2_two_instances_and_port_collision(tmp_path):
 
     # Occupied candidate port: bounded failure, no unrelated removal, no rebind.
     unrelated = f"cg-unrelated-{unique_suffix()}"
-    podman("volume", "create", unrelated)
+    unrelated_proof = create_test_resource("volume", unrelated)
     port, listener = held_port()
     console = int(_pair()[0])
     try:
@@ -339,7 +342,7 @@ def test_r2_two_instances_and_port_collision(tmp_path):
         assert exists("volume", unrelated) == 0
     finally:
         listener.close()
-        podman("volume", "rm", unrelated, check=False)
+        _exact_cleanup((unrelated_proof,))
 
 
 def _pair() -> tuple[int, int]:
@@ -444,7 +447,7 @@ def test_r4_independent_s3_credentials_and_secret_free_records(tmp_path):
 def test_r5_normal_cleanup_and_injected_failures(tmp_path, monkeypatch):
     assert_runtime()
     unrelated = f"cg-unrelated-{unique_suffix()}"
-    podman("volume", "create", unrelated)
+    unrelated_proof = create_test_resource("volume", unrelated)
     try:
         with owned_setup(tmp_path / "normal") as setup:
             record = setup.records[0]
@@ -460,7 +463,7 @@ def test_r5_normal_cleanup_and_injected_failures(tmp_path, monkeypatch):
             assert exists("volume", unrelated) == 0
             assert not scratch_path(record).exists()
     finally:
-        podman("volume", "rm", unrelated, check=False)
+        _exact_cleanup((unrelated_proof,))
 
     for label, prefix in [
         ("create", ("create",)),
@@ -514,16 +517,16 @@ def test_r5_normal_cleanup_and_injected_failures(tmp_path, monkeypatch):
     assert exists("container", binding["container_name"]) == 1
     assert exists("network", binding["network_name"]) == 0
     assert exists("volume", binding["volume_name"]) == 0
-    # Exact-name test cleanup of retained owned resources.
-    podman("network", "rm", binding["network_name"], check=False)
-    podman("volume", "rm", binding["volume_name"], check=False)
+    # Test cleanup of the retained provider-owned resources is itself proof
+    # based and re-inspects every exact identity at the destructive boundary.
+    _exact_cleanup(capture_provider_proofs(record))
 
 
 def test_r6_external_borrowing_and_occupied_namespace(tmp_path, monkeypatch):
     assert_runtime()
     harness = HarnessRustFS()
-    harness.start()
     try:
+        harness.start()
         spec = external_spec()
         repo = make_repo(tmp_path)
         ambient = {
@@ -722,7 +725,8 @@ def _crash_owned(
     instance_id = operation["instance_ids"][0]
     record = store.read_instance(instance_id)
     assert record is not None
-    return repo, state, store, operation, record
+    proofs = capture_provider_proofs(record)
+    return repo, state, store, operation, record, proofs
 
 
 def _recover_owned(state: Path, runner=None, *, quiesce=None):
@@ -751,15 +755,8 @@ def _binding_names(record: dict) -> dict[str, str]:
     }
 
 
-def _exact_cleanup(record: dict) -> None:
-    for kind, name in _binding_names(record).items():
-        if exists(kind, name) != 0:
-            continue
-        if kind == "container":
-            podman("stop", "--time", "10", name, check=False)
-            podman("container", "rm", name, check=False)
-        else:
-            podman(kind, "rm", name, check=False)
+def _exact_cleanup(proofs, *, workload=None) -> None:
+    cleanup_proved(proofs, workload=workload)
 
 
 def _pin_projection(operation: dict, record: dict) -> dict:
@@ -806,7 +803,7 @@ def test_r8_crash_windows_recover_or_retain_owned_resources(tmp_path):
     assert_runtime()
     for fault, resources, pending in R8_CASES:
         case = tmp_path / fault
-        _, state, store, operation, record = _crash_owned(case, fault)
+        _, state, store, operation, record, proofs = _crash_owned(case, fault)
         pins = _pin_projection(operation, record)
         names = _binding_names(record)
         expected_present = {
@@ -834,7 +831,7 @@ def test_r8_crash_windows_recover_or_retain_owned_resources(tmp_path):
             assert len(entry["token"]) == 32
 
         unrelated = f"cg-unrelated-{unique_suffix()}"
-        podman("volume", "create", unrelated)
+        unrelated_proof = create_test_resource("volume", unrelated)
         try:
             logging_runner = LoggingRunner(SubprocessPodmanRunner())
             results = _recover_owned(state, logging_runner)
@@ -856,12 +853,12 @@ def test_r8_crash_windows_recover_or_retain_owned_resources(tmp_path):
             assert second_runner.destructive() == []
             assert exists("volume", unrelated) == 0
         finally:
-            podman("volume", "rm", unrelated, check=False)
-            _exact_cleanup(record)
+            _exact_cleanup((unrelated_proof,))
+            _exact_cleanup(proofs)
 
     # Negative control: a present resource with no valid pending intent or
     # recorded ID must remain retained, never be adopted by name.
-    _, state, _store, _operation, record = _crash_owned(
+    _, state, _store, _operation, record, proofs = _crash_owned(
         tmp_path / "negative", "after_create_volume"
     )
     receipt_path = scratch_path(record) / "fixture-receipt.json"
@@ -877,7 +874,7 @@ def test_r8_crash_windows_recover_or_retain_owned_resources(tmp_path):
         assert exists("volume", _binding_names(record)["volume"]) == 0
         assert runner.destructive() == []
     finally:
-        _exact_cleanup(record)
+        _exact_cleanup(proofs)
 
 
 R9_CASES = [
@@ -986,7 +983,7 @@ def test_r9_handle_readiness_workload_and_partial_cleanup(tmp_path):
     assert_runtime()
     for fault, operation_phase, instance_phase, presence, mode in R9_CASES:
         case = tmp_path / fault
-        _, state, store, operation, record = _crash_owned(case, fault)
+        _, state, store, operation, record, proofs = _crash_owned(case, fault)
         try:
             _assert_pre_recovery_boundary(
                 store, operation, record,
@@ -1016,12 +1013,12 @@ def test_r9_handle_readiness_workload_and_partial_cleanup(tmp_path):
             assert second_runner.destructive() == []
             assert store.read_operation(operation["operation_id"])["workload"] == operation["workload"]
         finally:
-            _exact_cleanup(record)
+            _exact_cleanup(proofs)
 
     # A crash in the launch callback before it spawns leaves the operation at
     # LAUNCHING with no workload evidence. Recovery must retain the resources
     # and never replay the launch.
-    _, state, store, operation, record = _crash_owned(
+    _, state, store, operation, record, proofs = _crash_owned(
         tmp_path / "before-launch", "before_launch"
     )
     try:
@@ -1048,12 +1045,12 @@ def test_r9_handle_readiness_workload_and_partial_cleanup(tmp_path):
         assert not second[0].cleaned
         assert second_runner.destructive() == []
     finally:
-        _exact_cleanup(record)
+        _exact_cleanup(proofs)
 
     # A real spawned workload whose identity was not yet durably bound is
     # likewise never inferred as safe to clean, even after it exits.
     marker = tmp_path / "launch-marker.json"
-    _, state, store, operation, record = _crash_owned(
+    _, state, store, operation, record, proofs = _crash_owned(
         tmp_path / "after-launch-before-binding",
         "after_launch_before_binding",
         launch_marker=marker,
@@ -1098,15 +1095,20 @@ def test_r9_handle_readiness_workload_and_partial_cleanup(tmp_path):
         assert store.read_operation(operation["operation_id"])["phase"] == "LAUNCHING"
     finally:
         try:
-            if fixture_lifecycle.process_status(identity) != "EXITED":
+            if fixture_lifecycle.process_status(identity) != fixture_lifecycle.PROCESS_EXITED:
                 os.killpg(identity["pid"], signal.SIGKILL)
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if fixture_lifecycle.process_status(identity) == fixture_lifecycle.PROCESS_EXITED:
+                        break
+                    time.sleep(0.2)
         except (OSError, KeyError):
             pass
-        _exact_cleanup(record)
+        _exact_cleanup(proofs, workload=identity)
 
     # A durably bound workload that exits during quiescence may be cleaned only
     # after recovery rechecks the saved identity.
-    _, state, store, operation, record = _crash_owned(
+    _, state, store, operation, record, proofs = _crash_owned(
         tmp_path / "exited-workload", "exited_workload"
     )
     try:
@@ -1133,41 +1135,56 @@ def test_r9_handle_readiness_workload_and_partial_cleanup(tmp_path):
         assert second[0].cleaned
         assert second_runner.destructive() == []
     finally:
-        _exact_cleanup(record)
+        _exact_cleanup(proofs, workload=process)
 
     # A real surviving workload blocks every Podman removal, then an observed
     # exit permits one bounded cleanup without replaying environment approval.
-    _, state, store, operation, record = _crash_owned(tmp_path / "active", "active_workload")
+    _, state, store, operation, record, proofs = _crash_owned(
+        tmp_path / "active", "active_workload"
+    )
     names = _binding_names(record)
-    runner = LoggingRunner(SubprocessPodmanRunner())
-    results = _recover_owned(state, runner)
-    assert not results[0].cleaned
-    assert results[0].code == "FIXTURE_WORKLOAD_ACTIVE"
-    assert exists("container", names["container"]) == 0
-    assert runner.destructive() == []
     process = operation["workload"]["process"]
-    os.killpg(process["pid"], signal.SIGTERM)
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        if fixture_lifecycle.process_status(process) == fixture_lifecycle.PROCESS_EXITED:
-            break
-        time.sleep(0.2)
-    assert fixture_lifecycle.process_status(process) == fixture_lifecycle.PROCESS_EXITED
-    retry_runner = LoggingRunner(SubprocessPodmanRunner())
-    retry = _recover_owned(state, retry_runner)
-    assert retry[0].cleaned
-    assert retry_runner.destructive() == [
-        ("stop", "--time", "30", record["handle"]["resource_ids"][0]),
-        ("container", "rm", record["handle"]["resource_ids"][0]),
-        ("network", "rm", record["handle"]["resource_ids"][1]),
-        ("volume", "rm", names["volume"]),
-    ]
-    for kind, name in names.items():
-        assert exists(kind, name) == 1, kind
+    try:
+        runner = LoggingRunner(SubprocessPodmanRunner())
+        results = _recover_owned(state, runner)
+        assert not results[0].cleaned
+        assert results[0].code == "FIXTURE_WORKLOAD_ACTIVE"
+        assert exists("container", names["container"]) == 0
+        assert runner.destructive() == []
+        os.killpg(process["pid"], signal.SIGTERM)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if fixture_lifecycle.process_status(process) == fixture_lifecycle.PROCESS_EXITED:
+                break
+            time.sleep(0.2)
+        assert fixture_lifecycle.process_status(process) == fixture_lifecycle.PROCESS_EXITED
+        retry_runner = LoggingRunner(SubprocessPodmanRunner())
+        retry = _recover_owned(state, retry_runner)
+        assert retry[0].cleaned
+        assert retry_runner.destructive() == [
+            ("stop", "--time", "30", record["handle"]["resource_ids"][0]),
+            ("container", "rm", record["handle"]["resource_ids"][0]),
+            ("network", "rm", record["handle"]["resource_ids"][1]),
+            ("volume", "rm", names["volume"]),
+        ]
+        for kind, name in names.items():
+            assert exists(kind, name) == 1, kind
+    finally:
+        try:
+            if fixture_lifecycle.process_status(process) != fixture_lifecycle.PROCESS_EXITED:
+                os.killpg(process["pid"], signal.SIGKILL)
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if fixture_lifecycle.process_status(process) == fixture_lifecycle.PROCESS_EXITED:
+                        break
+                    time.sleep(0.2)
+        except (OSError, KeyError):
+            pass
+        _exact_cleanup(proofs, workload=process)
 
     # Recovery uses the pinned snapshot even when current repository Compose
     # bytes change after admission.
-    repo, state, store, _operation, record = _crash_owned(
+    repo, state, store, _operation, record, _proofs = _crash_owned(
         tmp_path / "changed", "after_handle"
     )
     compose = repo.root / compose_file()
@@ -1180,7 +1197,7 @@ def test_r9_handle_readiness_workload_and_partial_cleanup(tmp_path):
         assert exists(kind, name) == 1, kind
 
     # A corrupted snapshot refuses before any provider effect.
-    _, state, store, _operation, record = _crash_owned(
+    _, state, store, _operation, record, proofs = _crash_owned(
         tmp_path / "corrupt", "after_handle"
     )
     blob = scratch_path(record) / record["snapshot"]["name"]
@@ -1195,7 +1212,7 @@ def test_r9_handle_readiness_workload_and_partial_cleanup(tmp_path):
         for kind, name in _binding_names(record).items():
             assert exists(kind, name) == 0, kind
     finally:
-        _exact_cleanup(record)
+        _exact_cleanup(proofs)
 
 
 def _tamper_inspect(kind: str, mutate):
@@ -1236,13 +1253,13 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
     ]
     for label, fault, mode in cases:
         case = tmp_path / label
-        _, state, store, _operation, record = _crash_owned(case, fault)
+        _, state, store, _operation, record, proofs = _crash_owned(case, fault)
         names = _binding_names(record)
         receipt_ids = {
             entry["kind"]: entry["id"] for entry in _receipt_record(record)["resources"]
         }
         unrelated = f"cg-unrelated-{unique_suffix()}"
-        podman("volume", "create", unrelated)
+        unrelated_proof = create_test_resource("volume", unrelated)
         runner = LoggingRunner(SubprocessPodmanRunner())
         effective = runner
         try:
@@ -1344,11 +1361,11 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
                 for kind, name in names.items():
                     assert exists(kind, name) == 1, (label, kind)
         finally:
-            podman("volume", "rm", unrelated, check=False)
-            _exact_cleanup(record)
+            _exact_cleanup((unrelated_proof,))
+            _exact_cleanup(proofs)
 
     # Unavailable runtime and absent exact-name collisions are independent.
-    _, state, store, _operation, record = _crash_owned(
+    _, state, store, _operation, record, proofs = _crash_owned(
         tmp_path / "runtime", "after_receipt_volume"
     )
     names = _binding_names(record)
@@ -1361,17 +1378,17 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
         assert runner.destructive() == []
         assert exists("volume", names["volume"]) == 0
     finally:
-        _exact_cleanup(record)
+        _exact_cleanup(proofs)
 
     # A foreign resource at a pending volume name is never adopted or removed,
     # even with a fully working Podman runtime.
-    _, state, store, _operation, record = _crash_owned(
+    _, state, store, _operation, record, proofs = _crash_owned(
         tmp_path / "pending-volume-collision", "before_create_volume"
     )
     names = _binding_names(record)
     volume_name = names["volume"]
-    podman("volume", "create", volume_name)
-    foreign_volume = inspect_json("volume", volume_name)["Name"]
+    foreign_proof = create_test_resource("volume", volume_name)
+    foreign_volume = foreign_proof.identity
     foreign_removed = False
     try:
         assert exists("volume", volume_name) == 0
@@ -1389,15 +1406,15 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
         assert _receipt_record(record)["pending"]["kind"] == "volume"
         assert store.read_operation("CRASH-OP")["phase"] == "UNCERTAIN"
     finally:
-        if exists("volume", volume_name) == 0:
-            assert inspect_json("volume", volume_name)["Name"] == foreign_volume
-            podman("volume", "rm", foreign_volume, check=False)
+        if not foreign_removed:
+            _exact_cleanup((foreign_proof,))
             foreign_removed = True
         assert foreign_removed or exists("volume", volume_name) != 0
+        _exact_cleanup(proofs)
 
     # Same crash boundary without a collision reaches CLEANED and removes only
     # the exact admitted volume.
-    _, state, store, _operation, record = _crash_owned(
+    _, state, store, _operation, record, proofs = _crash_owned(
         tmp_path / "pending-volume-clean", "before_create_volume"
     )
     try:
@@ -1408,12 +1425,12 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
         assert runner.destructive() == []
         assert not scratch_path(record).exists()
     finally:
-        _exact_cleanup(record)
+        _exact_cleanup(proofs)
 
     # A foreign resource at an unadmitted network name never grants cleanup
     # authority. The owned predecessor volume survives and no destructive
     # provider command is issued.
-    _, state, store, _operation, record = _crash_owned(
+    _, state, store, _operation, record, proofs = _crash_owned(
         tmp_path / "network-collision", "after_receipt_volume"
     )
     names = _binding_names(record)
@@ -1421,8 +1438,8 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
         entry["kind"]: entry["id"] for entry in _receipt_record(record)["resources"]
     }
     foreign_network = names["network"]
-    podman("network", "create", "--driver", "bridge", foreign_network)
-    foreign_id = inspect_json("network", foreign_network)["id"]
+    foreign_proof = create_test_resource("network", foreign_network)
+    foreign_id = foreign_proof.identity
     foreign_removed = False
     try:
         assert exists("volume", names["volume"]) == 0
@@ -1446,7 +1463,7 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
         # then show the collision journal remains retained rather than
         # laundering the same uncertainty into CLEANED.
         assert inspect_json("network", foreign_network)["id"] == foreign_id
-        podman("network", "rm", foreign_id)
+        _exact_cleanup((foreign_proof,))
         foreign_removed = True
         retry_runner = LoggingRunner(SubprocessPodmanRunner())
         retry = _recover_owned(state, retry_runner)
@@ -1456,16 +1473,14 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
         assert exists("volume", names["volume"]) == 0
         assert store.read_operation("CRASH-OP")["phase"] == "UNCERTAIN"
     finally:
-        if not foreign_removed and exists("network", foreign_network) == 0:
-            assert inspect_json("network", foreign_network)["id"] == foreign_id
-            podman("network", "rm", foreign_id, check=False)
-        if exists("volume", names["volume"]) == 0:
-            assert inspect_json("volume", names["volume"])["Name"] == receipt_ids["volume"]
-            podman("volume", "rm", receipt_ids["volume"], check=False)
+        if not foreign_removed:
+            _exact_cleanup((foreign_proof,))
+            foreign_removed = True
+        _exact_cleanup(proofs)
 
     # A separate collision-free sibling from the same boundary cleans exactly
     # the admitted predecessor.
-    _, state, store, _operation, record = _crash_owned(
+    _, state, store, _operation, record, proofs = _crash_owned(
         tmp_path / "network-clean", "after_receipt_volume"
     )
     names = _binding_names(record)
@@ -1477,7 +1492,7 @@ def test_r10_foreign_and_tampered_evidence_never_deletes(tmp_path):
         assert runner.destructive() == [("volume", "rm", names["volume"])]
         assert not scratch_path(record).exists()
     finally:
-        _exact_cleanup(record)
+        _exact_cleanup(proofs)
 
 
 class _CountingS3(IndependentS3):
@@ -1493,8 +1508,8 @@ class _CountingS3(IndependentS3):
 def test_r11_external_interruption_never_reprobes_or_reuses_namespace(tmp_path):
     assert_runtime()
     harness = HarnessRustFS()
-    harness.start()
     try:
+        harness.start()
         client = _CountingS3(
             harness.endpoint, "us-east-1", harness.access_key, harness.secret_key
         )
