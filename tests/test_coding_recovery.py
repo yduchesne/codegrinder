@@ -444,6 +444,7 @@ def test_interrupt_during_wait_preserves_original_deadline(scenario, monkeypatch
 
 def test_selected_preflight_outage_waits_without_consuming_coding_attempt(scenario, monkeypatch):
     clock = enable_backoff(scenario, monkeypatch)
+    scenario.reviewer.first_review_requires_changes = False
     scenario.script_agent(good_events(scenario.coder.model, scenario.coder.provider), "finished\n")
     responses = iter([PreflightResult.failed("PROVIDER_UNAVAILABLE"),
                       PreflightResult.passed(), PreflightResult.passed()])
