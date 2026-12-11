@@ -18,6 +18,7 @@ from . import (
     parallel_review, protocol_retry, provider_backoff, publication,
 )
 from .coding_reports import CodingReportError, verified_report
+from .fixture_coding import cleaned_pre_admission_retry
 from .step_results import StepResult
 from .prompt_artifacts import PromptArtifactError, read_snapshot, validate_prompt_input
 from .preflight import preflight_failure_reason, safe_preflight_code
@@ -737,6 +738,53 @@ class RecoveryCoordinator:
         self.c.logs.emit(retry_event, pr_id=pid, step=stage, state=stage,
                          disposition="SUCCEEDED", error_code=retry_code)
 
+    def _fixture_pre_admission_retry(self, pid: str, record: dict) -> bool:
+        """Allow a normal locked retry only after a CLEANED fixture preparation.
+
+        No admission, result, process or worktree change may exist. A changed
+        definition, unknown cleanup or published work never takes this path.
+        """
+        runtime = getattr(self.c, "fixture_runtime", None)
+        if runtime is None:
+            return False
+        entry = self.c.entry(pid)
+        if (entry.get("published_head") is not None or entry.get("pending_coding_recovery") is not None
+                or entry.get("superseded_by") is not None):
+            return False
+        marker = record.get("fixture_pre_admission_failure")
+        if not isinstance(marker, dict):
+            return False
+        operation_id = marker.get("operation_id")
+        if not isinstance(operation_id, str):
+            return False
+        try:
+            operation = runtime.manager.store.read_operation(operation_id)
+        except (OSError, ValueError, RuntimeError):
+            return False
+        baseline = record.get("baseline")
+        if not isinstance(baseline, dict):
+            return False
+        from .engine import git
+
+        try:
+            current = worktree_snapshot(self.c.wt(pid), git)
+        except (RecoveryError, OSError, ValueError):
+            return False
+        admissions = entry.get("step_attempt_admissions", [])
+        if not isinstance(admissions, list):
+            return False
+        if not cleaned_pre_admission_retry(
+            operation=operation,
+            attempt=record,
+            admissions=admissions,
+            worktree_unchanged=current == baseline,
+        ):
+            return False
+        self.c._failed_attempt_retries[pid] = record["id"]
+        self.c.logs.emit("FIXTURE_PRE_ADMISSION_RETRY", pr_id=pid, step=record.get("stage", ""),
+                         state=entry.get("stage", ""), disposition="SUCCEEDED")
+        return True
+
     def reconcile(self) -> None:
         """No agent is invoked until all RUNNING attempts have been resolved."""
         for pr in self.c.config["prs"]:
@@ -794,6 +842,8 @@ class RecoveryCoordinator:
                 continue
             if isinstance(record, dict) and record.get("status") == "FAILED":
                 if ent.get("stage") == record.get("stage"):
+                    if self._fixture_pre_admission_retry(pid, record):
+                        continue
                     from .engine import StopWorkflow
                     raise StopWorkflow(f"RECOVERY_FAILED_ATTEMPT_REQUIRES_RECONCILIATION: {pid}")
             if not isinstance(record, dict) or record.get("status") != "RUNNING":

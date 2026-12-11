@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Protocol, runtime_checkable
+from typing import Callable, Mapping, Protocol, runtime_checkable
 
 from .run_logging import LoggingSettings
 from .prompt_artifacts import PromptInput
@@ -187,6 +187,32 @@ class CodingTask:
     on_health_check: Callable[[], None] | None = None
     health_interval_seconds: int = 300
     prompt_input: PromptInput | None = None
+    # Internal fixture seam: a complete, detached environment. When omitted the
+    # adapter inherits the parent environment exactly as before.
+    environment: Mapping[str, str] | None = field(default=None, repr=False)
+
+
+FIXTURE_PROBE_MARKER_ENV = "CODEGRINDER_FIXTURE_PROBE_MARKER"
+FIXTURE_PROBE_URL_ENV = "CODEGRINDER_FIXTURE_PROBE_URL"
+FIXTURE_PROBE_COMMAND = (
+    "python3 -c 'import os, urllib.request; "
+    'print("RESULT:" + os.environ["CODEGRINDER_FIXTURE_PROBE_MARKER"] + ":" + '
+    'str(urllib.request.urlopen(os.environ["CODEGRINDER_FIXTURE_PROBE_URL"], timeout=5).status))\''
+)
+
+
+@dataclass(frozen=True)
+class FixtureQualificationTask:
+    """Non-secret native-boundary probe input; never carries fixture exports."""
+
+    worktree: Path
+    state_dir: Path
+    url: str = field(repr=False)
+    marker: str = field(repr=False)
+    timeout_seconds: int = 90
+    # Sanitized baseline environment. When omitted the adapter reads the
+    # current process environment, exactly as the legacy probe tests expect.
+    environment: Mapping[str, str] | None = field(default=None, repr=False)
 
 
 @runtime_checkable

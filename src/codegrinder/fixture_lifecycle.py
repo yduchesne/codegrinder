@@ -69,7 +69,7 @@ from .fixture_spec import (
     parse_fixture_specs,
     validate_fixture_id,
 )
-from .recovery import process_status
+from .recovery import process_identity, process_status
 
 SCHEMA = "codegrinder.fixture.lifecycle/1"
 SCHEMA_V1 = SCHEMA
@@ -2229,6 +2229,15 @@ class FixtureWorkloadOutcome:
     redacted: dict
 
 
+@dataclass(frozen=True)
+class FixtureCodingOutcome:
+    """One completed blocking coding launch with secret-free lifecycle evidence."""
+
+    result: object
+    process: object | None
+    redacted: dict
+
+
 class FixtureSession:
     """One prepared fixture set plus its internal workload-boundary seam.
 
@@ -2604,6 +2613,167 @@ class FixtureSession:
         if self._last_join:
             raise FixtureCleanupError("FIXTURE_CLEANUP_INCOMPLETE", **self._error_fields()) from None
         return FixtureWorkloadOutcome(process=identity, redacted=self.redacted())
+
+    @staticmethod
+    def _pre_spawn_launch_failure(exc: BaseException) -> bool:
+        text = str(exc)
+        return text.startswith((
+            "CODEX_CODING_LAUNCH_FAILED", "PI_LAUNCH_FAILED",
+            "CODEX_CODING_ENVIRONMENT_INVALID", "PI_ENVIRONMENT_INVALID",
+        ))
+
+    def run_coding(
+        self,
+        *,
+        qualify: Callable[[tuple[FixtureConnection, ...]], None],
+        admit: Callable[[], None],
+        execute: Callable[[Callable[[int], None]], object],
+        on_process_started: Callable[[int], None] | None = None,
+        quiesce: Callable[[object | None, int], object | None] = lambda identity, timeout: None,
+        observe: Callable[[object], object] = process_status,
+    ) -> FixtureCodingOutcome:
+        """Qualify, admit and run one blocking coding child, then clean up.
+
+        The adapter callback supplies the real child PID immediately after
+        spawn. A typed launch failure before any callback may clean READY
+        resources. An exception after the callback is cleaned only after a
+        proven exited process group; unknown or surviving identity retains the
+        operation as uncertain. The original coding exception is re-raised.
+        """
+        if any(self._probe_only(record) for record in self._records):
+            raise FixtureExecutionError("FIXTURE_ADMISSION_FAILED", **self._error_fields())
+        if self._operation is not None:
+            self._verify_session_ready()
+            self._used = True
+        self._verify_connection_namespaces()
+        try:
+            qualify(self._connections)
+        except KeyboardInterrupt:
+            if self._operation is not None:
+                self._verify_ready_after_callback()
+                _cleanup_operation(
+                    store=self._store, registry=self._registry, operation=self._operation,
+                    instances=self._records, workload_cleared=True,
+                    error=self._record_error("FIXTURE_INTERRUPTED", self._phase()),
+                )
+            raise
+        except BaseException:
+            if self._operation is not None:
+                self._verify_ready_after_callback()
+            error = self._record_error("FIXTURE_QUALIFICATION_FAILED", self._phase())
+            report = None
+            if self._operation is not None:
+                report = _cleanup_operation(
+                    store=self._store, registry=self._registry, operation=self._operation,
+                    instances=self._records, workload_cleared=True, error=error,
+                )
+            raise self._preparation_failure(error, report) from None
+        if self._operation is not None:
+            self._verify_ready_after_callback()
+        try:
+            admit()
+        except KeyboardInterrupt:
+            if self._operation is not None:
+                self._verify_after_admission()
+                _cleanup_operation(
+                    store=self._store, registry=self._registry, operation=self._operation,
+                    instances=self._records, workload_cleared=True,
+                    error=self._record_error("FIXTURE_INTERRUPTED", self._phase()),
+                )
+            raise
+        except BaseException:
+            if self._operation is not None:
+                self._verify_after_admission()
+            error = self._record_error("FIXTURE_ADMISSION_FAILED", self._phase())
+            if self._operation is not None:
+                _cleanup_operation(
+                    store=self._store, registry=self._registry, operation=self._operation,
+                    instances=self._records, workload_cleared=True, error=error,
+                )
+            raise FixtureExecutionError(error["code"], **self._error_fields()) from None
+        if self._operation is not None:
+            self._verify_after_admission()
+        self._set_phase(FixturePhase.LAUNCHING)
+        captured: dict[str, object] = {"spawned": False, "identity": None, "result": None}
+
+        def started(child_pid: int) -> None:
+            identity = _process_identity(process_identity(child_pid))
+            captured["identity"] = identity
+            captured["spawned"] = True
+            if on_process_started is not None:
+                on_process_started(child_pid)
+
+        try:
+            outcome = execute(started)
+            captured["result"] = outcome
+        except KeyboardInterrupt:
+            identity = captured["identity"]
+            if captured["spawned"] and identity is not None and self._operation is not None:
+                self._operation["workload"] = {"launched": True, "process": identity}
+                self._set_phase(FixturePhase.ACTIVE)
+                self._quiesce_and_clean(
+                    identity=identity, quiesce=quiesce, observe=observe,
+                    error=self._record_error("FIXTURE_INTERRUPTED", FixturePhase.QUIESCING.value),
+                )
+            else:
+                self._retain_launch_failure("FIXTURE_INTERRUPTED")
+            raise
+        except BaseException as exc:
+            identity = captured["identity"]
+            if not captured["spawned"]:
+                if self._pre_spawn_launch_failure(exc) and self._operation is not None:
+                    error = self._record_error(
+                        "FIXTURE_WORKLOAD_LAUNCH_FAILED", self._phase()
+                    )
+                    report = _cleanup_operation(
+                        store=self._store, registry=self._registry, operation=self._operation,
+                        instances=self._records, workload_cleared=True, error=error,
+                    )
+                    self._last_join = report.retained_instance_ids
+                    if not report.cleaned:
+                        raise FixtureCleanupError(
+                            "FIXTURE_CLEANUP_INCOMPLETE", **self._error_fields()
+                        ) from exc
+                else:
+                    self._retain_launch_failure("FIXTURE_WORKLOAD_UNKNOWN")
+                raise
+            if identity is None or self._operation is None:
+                self._retain_launch_failure("FIXTURE_WORKLOAD_UNKNOWN")
+                raise
+            self._operation["workload"] = {"launched": True, "process": identity}
+            self._set_phase(FixturePhase.ACTIVE)
+            status = self._quiesce_and_clean(
+                identity=identity, quiesce=quiesce, observe=observe,
+                error=_recorded_error(
+                    "FIXTURE_WORKLOAD_LAUNCH_FAILED", FixturePhase.QUIESCING.value
+                ),
+            )
+            if status != PROCESS_EXITED:
+                code = "FIXTURE_WORKLOAD_ACTIVE" if status == PROCESS_ACTIVE else "FIXTURE_WORKLOAD_UNKNOWN"
+                raise FixtureExecutionError(code, **self._error_fields()) from exc
+            if self._last_join:
+                raise FixtureCleanupError("FIXTURE_CLEANUP_INCOMPLETE", **self._error_fields()) from exc
+            raise
+        identity = captured["identity"]
+        if identity is None:
+            self._retain_launch_failure("FIXTURE_PROCESS_IDENTITY_INVALID")
+            raise FixtureExecutionError(
+                "FIXTURE_PROCESS_IDENTITY_INVALID", **self._error_fields()
+            )
+        if self._operation is not None:
+            self._operation["workload"] = {"launched": True, "process": identity}
+            self._set_phase(FixturePhase.ACTIVE)
+            status = self._quiesce_and_clean(
+                identity=identity, quiesce=quiesce, observe=observe, error=None
+            )
+            if status != PROCESS_EXITED:
+                code = "FIXTURE_WORKLOAD_ACTIVE" if status == PROCESS_ACTIVE else "FIXTURE_WORKLOAD_UNKNOWN"
+                raise FixtureExecutionError(code, **self._error_fields())
+            if self._last_join:
+                raise FixtureCleanupError("FIXTURE_CLEANUP_INCOMPLETE", **self._error_fields())
+        return FixtureCodingOutcome(
+            result=captured["result"], process=identity, redacted=self.redacted()
+        )
 
     def abort(self) -> None:
         """Close a prepared session without launching a workload."""

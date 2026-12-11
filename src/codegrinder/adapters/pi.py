@@ -14,12 +14,16 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ..interfaces import (
-    AgentExecutionError, CodingProgress, CodingResult, CodingTask, PreflightTask, PreflightResult,
-    ProviderDiagnosticError, ProviderDiagnosticTask,
+    AgentExecutionError, CodingProgress, CodingResult, CodingTask, FixtureQualificationTask,
+    PreflightTask, PreflightResult, ProviderDiagnosticError, ProviderDiagnosticTask,
 )
 from ..coding_reports import CodingReportError, extract_final_report, persist_report, report_path
 from ..authentication import AuthTarget, auth_code, pi_event_auth_code, runtime_failure, wait_with_health
 from ..prompt_artifacts import read_snapshot, verified_prompt
+from .native_probe import (
+    FixtureProbeFailure, final_message_has_result, is_controlled_tool_event,
+    probe_environment, probe_prompt, tool_event_has_result,
+)
 
 
 def classify_provider_error(value: object) -> str | None:
@@ -350,6 +354,68 @@ class PiAdapter:
         except (PiAdapterError, ValueError, UnicodeError, RecursionError) as exc:
             raise ProviderDiagnosticError("PROVIDER_ASSESSMENT_INVALID") from exc
 
+    def _coding_argv(self, session_dir: Path) -> list[str]:
+        return [
+            self.executable, "--mode", "json", "--provider", self.provider,
+            "--model", self.model, "--thinking", self.reasoning_effort,
+            "--session-dir", str(session_dir),
+        ]
+
+    @staticmethod
+    def _environment(environment: object | None) -> dict[str, str] | None:
+        if environment is None:
+            return None
+        if not isinstance(environment, dict):
+            raise PiAdapterError("PI_ENVIRONMENT_INVALID")
+        return dict(environment)
+
+    def qualify_fixture(self, task: FixtureQualificationTask) -> None:
+        """Prove the selected Pi JSON launch boundary can reach a fixture."""
+        if not isinstance(task, FixtureQualificationTask):
+            raise FixtureProbeFailure()
+        session_dir = task.state_dir / "pi-qualification"
+        session_dir.mkdir(parents=True, exist_ok=True)
+        base = task.environment if task.environment is not None else os.environ
+        environment = probe_environment(base, task.marker, task.url)
+        try:
+            completed = subprocess.run(
+                self._coding_argv(session_dir), cwd=str(task.worktree),
+                input=probe_prompt(), text=True, capture_output=True, encoding="utf-8",
+                timeout=max(1, task.timeout_seconds), check=False, env=environment,
+            )
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            raise FixtureProbeFailure() from None
+        if completed.returncode != 0:
+            raise FixtureProbeFailure()
+        events: list[object] = []
+        final: str | None = None
+        try:
+            for line in completed.stdout.split("\n"):
+                if not line.strip():
+                    continue
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise ValueError
+                events.append(event)
+                message = event.get("message")
+                if (event.get("type") == "message_end" and isinstance(message, dict)
+                        and message.get("role") == "assistant"):
+                    content = message.get("content")
+                    if isinstance(content, list):
+                        final = "\n".join(
+                            item["text"] for item in content
+                            if isinstance(item, dict) and item.get("type") == "text"
+                            and isinstance(item.get("text"), str)
+                        )
+        except (TypeError, ValueError):
+            raise FixtureProbeFailure() from None
+        if not any(is_controlled_tool_event(event) for event in events):
+            raise FixtureProbeFailure()
+        if not tool_event_has_result(events, task.marker):
+            raise FixtureProbeFailure()
+        if final is None or not final_message_has_result(final, task.marker):
+            raise FixtureProbeFailure()
+
     def execute(self, task: CodingTask) -> CodingResult:
         """Sync compatibility wrapper; async hosts should await execute_async()."""
         return asyncio.run(self.execute_async(task))
@@ -370,11 +436,8 @@ class PiAdapter:
             task.artifacts, phase=task.phase,
             fixup_number=task.fixup_number, attempt_id=task.attempt_id,
         )
-        args = [
-            self.executable, "--mode", "json", "--provider", self.provider,
-            "--model", self.model, "--thinking", self.reasoning_effort,
-            "--session-dir", str(session_dir),
-        ]
+        args = self._coding_argv(session_dir)
+        environment = self._environment(task.environment)
         payload = verified_prompt(task.prompt, task.prompt_input).encode("utf-8")
         try:
             # Pi reads non-TTY stdin in JSON mode. A private temporary file
@@ -386,7 +449,7 @@ class PiAdapter:
                 process = await asyncio.create_subprocess_exec(
                     *args, cwd=str(task.worktree), stdin=input_file,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
+                    start_new_session=True, env=environment,
                 )
         except OSError as exc:
             raise PiAdapterError("PI_LAUNCH_FAILED") from exc

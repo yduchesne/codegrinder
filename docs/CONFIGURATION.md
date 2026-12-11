@@ -32,7 +32,7 @@ See [Diagnostics](DIAGNOSTICS.md) for category selection and detail options.
 CLI flag. The authoring guide is discovered automatically unless an explicit
 path is selected. Execution initiates real agent and GitHub actions.
 
-## Fixture declarations (FIXTURE-02/FIXTURE-03/03-B/03-C/03-D; execution not yet available)
+## Fixture declarations (FIXTURE-02 through FIXTURE-04; public execution not yet available)
 
 Named `[fixtures.<id>]` definitions and optional roadmap `### Fixtures`
 requirements have strict static validation. FIXTURE-02 adds an internal
@@ -43,8 +43,13 @@ external isolation admission. FIXTURE-03-B adds the internal concrete
 external provider and bounded authenticated protocol probes. FIXTURE-03-C
 adds the restricted Compose compiler and pre-effect topology/binding
 attestation. FIXTURE-03-D adds the internal rootless owned provider and the
-mandatory real-runtime gate. These increments add no configuration key, CLI
-option or public execution path: fixture-enabled
+mandatory real-runtime gate. FIXTURE-03-E qualifies crash recovery and
+foreign-resource safety. FIXTURE-04 adds an internal-only native coding
+boundary: an explicitly injected runtime may prepare one fresh fixture set per
+`CODE`/`CODE_FIXUP` Step Attempt, qualify the selected Codex or Pi CLI, deliver
+only validated exports to that child and clean up after proven process exit.
+These increments add no configuration key, CLI option or public execution path.
+The CLI never constructs the internal runtime, so fixture-enabled
 `run`/`resume` still fail with `FIXTURE_EXECUTION_UNAVAILABLE`, and fixture-free
 configurations are unaffected. The [fixture architecture](FIXTURE_ARCHITECTURE.md) contains
 validated Compose and external RustFS examples, the provider contracts,
@@ -134,6 +139,45 @@ unavailable and probe-only remains a direct read-only observation mode rather
 than workflow admission. FIXTURE-06-B owns any later public admission. Never
 store credential values in TOML or pass them on command lines; transient
 fixture connection environments are not configuration.
+
+### Internal native coding boundary (FIXTURE-04)
+
+When a fixture runtime is explicitly injected into `DefaultOrchestrator` (never
+through the CLI), a fixture-requiring `CODE` or `CODE_FIXUP` attempt uses the
+existing roadmap `### Fixtures` order and the configured fixture definitions.
+Before any provider effect it proves the local fetched `origin/<base-branch>`
+commit equals the remotely confirmed base ref and is a full commit object in
+the trusted repository. The candidate worktree, branch label and candidate
+Compose bytes are never source authority. Each attempt gets a distinct fixture
+operation keyed by its existing Step Attempt ID and fresh instance identities.
+
+Declared export names are validated before provisioning. Duplicate names,
+missing definitions, reserved process/runtime names and ambient collisions are
+refused. Reserved names include `PATH`, `HOME`, `SHELL`, `TMPDIR`, `XDG_*`,
+`GIT_*`, `GH_*`, `PYTHON*`, `UV_*`, `CODEX_*`, `PI_*`, `LD_*`, `DYLD_*` and
+standard proxy variables. One narrow exception exists for a validated
+`external` declaration that explicitly names the same ambient input: the
+returned export must be byte-for-byte equal to the captured input. The
+allocated namespace never takes this exception.
+
+The selected native CLI must first pass a bounded, non-secret probe through the
+same Codex `workspace-write` or Pi JSON launch policy. The probe receives a
+random marker and the validated consumer health URL, but no fixture credential
+exports. Host readiness alone does not admit coding. Only after a controlled
+tool event and an independently parsed marker/HTTP-success result does the
+engine admit the code budget once and launch the coding child with a detached
+copy of the parent environment plus the exact validated exports. Planning,
+review, blocker, hosted waits, authentication, Git/GitHub helpers and
+fixture-free coding receive no fixture environment.
+
+A safely cleaned pre-admission preparation or qualification failure leaves the
+code attempt counter unchanged. The failed attempt journal is preserved. A
+later ordinary locked run may create a new Step Attempt only when the fixture
+operation is `CLEANED`, there is no coding admission, result or process, and
+the worktree baseline is unchanged. Changed definitions, uncertain cleanup,
+launch uncertainty and published work never use that retry path. Independent
+fixture provisioning for `VERIFY` and full cross-stage interruption recovery
+remain future work.
 
 ## Project initialization
 

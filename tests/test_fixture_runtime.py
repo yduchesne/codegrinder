@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from codegrinder import engine, fixture_external, fixture_lifecycle, fixture_podman
+from codegrinder.fixture_coding import fixture_health_urls
 from codegrinder.fixture_external import ExternalFixtureProvider
 from codegrinder.fixture_lifecycle import (
     FixtureManager,
@@ -90,10 +91,11 @@ REQUIRED_NODE_IDS = [
 
 
 def health_status(endpoint: str) -> int:
-    host, port = endpoint.removeprefix("http://").split(":")
+    host_port, _, path = endpoint.removeprefix("http://").partition("/")
+    host, port = host_port.split(":")
     connection = http.client.HTTPConnection(host, int(port), timeout=5)
     try:
-        connection.request("GET", "/health")
+        connection.request("GET", "/" + path if path else "/health")
         response = connection.getresponse()
         response.read()
         return response.status
@@ -2006,3 +2008,41 @@ def test_r12_gate_rejects_missing_skip_xfail_failure(tmp_path):
         )
         assert result.returncode != 0, (label, output)
         assert diagnostic in output, (label, output)
+
+
+def test_r13_native_coding_child_qualification_and_cleanup(tmp_path):
+    """Real owned fixture plus a real blocking child and run_coding cleanup."""
+    assert_runtime()
+    result_holder = {"result": object(), "callbacks": []}
+    with owned_setup(tmp_path / "coding", specs=[spec_for("rustfs-coding")]) as setup:
+        spec = spec_for("rustfs-coding")
+        health_url = fixture_health_urls(
+            [spec.fixture_id], {spec.fixture_id: spec}, setup.session.connections,
+        )[0]
+        assert health_status(health_url) == 200
+
+        def execute(started):
+            child = subprocess.Popen(["true"], start_new_session=True)
+            started(child.pid)
+            child.wait()
+            result_holder["callbacks"].append("execute")
+            return result_holder["result"]
+
+        outcome = setup.session.run_coding(
+            qualify=lambda connections: result_holder["callbacks"].append("qualify"),
+            admit=lambda: result_holder["callbacks"].append("admit"),
+            execute=execute,
+            quiesce=lambda identity, timeout: result_holder["callbacks"].append("quiesce"),
+        )
+        assert outcome.result is result_holder["result"]
+        assert result_holder["callbacks"] == ["qualify", "admit", "execute", "quiesce"]
+        operation = FixtureStore(setup.state).read_operation(setup.session.operation_id)
+        assert operation["phase"] == "CLEANED"
+        assert not any(
+            exists(kind, name) == 0
+            for kind, name in (
+                ("container", setup.records[0]["binding"]["container_name"]),
+                ("network", setup.records[0]["binding"]["network_name"]),
+                ("volume", setup.records[0]["binding"]["volume_name"]),
+            )
+        )
