@@ -150,7 +150,7 @@ def lookup_pr(wt: Path, branch: str, repository: str, run_fn: Callable, *,
     return latest
 
 
-def closed_history_reusable(info: dict | None, *, branch: str, base: str) -> bool:
+def closed_history_reusable(info: dict | None, *, branch: str, base: str) -> TypeGuard[dict]:
     """The latest row represents exclusively closed same-repo history."""
     return bool(info is not None and info["state"] == "CLOSED"
                 and info["headRefName"] == branch and info["baseRefName"] == base
