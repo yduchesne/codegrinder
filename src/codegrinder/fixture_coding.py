@@ -413,5 +413,3 @@ def preparation_failure_evidence(exc: BaseException) -> dict | None:
         return None
     evidence = exc.evidence
     return evidence if isinstance(evidence, dict) else None
-
-

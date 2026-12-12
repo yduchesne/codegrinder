@@ -24,6 +24,7 @@ from codegrinder.adapters.native_probe import (
     FixtureProbeFailure,
     _MAX_STREAM_BYTES,
     parse_probe_stream,
+    pi_tool_executions,
     probe_environment,
     run_probe_process,
     validate_codex_probe,
@@ -666,7 +667,7 @@ def test_pre_admission_retry_requires_clean_unchanged_operation():
 
 
 def _fake_codex_cli(path: Path, *, mode: str) -> None:
-    script = f"""#!/usr/bin/env python3
+    script = f"""#!{sys.executable}
 import json, os, urllib.request
 from codegrinder.interfaces import FIXTURE_PROBE_COMMAND
 mode = {mode!r}
@@ -704,7 +705,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{}}}}))
 
 
 def _fake_pi_cli(path: Path, *, mode: str) -> None:
-    script = f"""#!/usr/bin/env python3
+    script = f"""#!{sys.executable}
 import json, os, urllib.request
 from codegrinder.interfaces import FIXTURE_PROBE_COMMAND
 mode = {mode!r}
@@ -722,6 +723,19 @@ print(json.dumps({{"type": "session", "id": "probe-session"}}))
 if mode != "no-tool":
     print(json.dumps({{"type": "tool_execution_start", "toolCallId": "call-1",
                        "toolName": "bash", "args": {{"command": command, "timeout": 30}}}}))
+    if mode == "root-update":
+        for partial in ("partial", "partial-again"):
+            print(json.dumps({{"type": "tool_execution_update", "toolCallId": "call-1",
+                               "toolName": "bash",
+                               "args": {{"command": command, "timeout": 30}},
+                               "partialResult": {{"content": [{{"type": "text",
+                                                               "text": partial}}]}}}}))
+    if mode == "unrelated-update":
+        print(json.dumps({{"type": "tool_execution_update", "toolCallId": "call-2",
+                           "toolName": "bash",
+                           "args": {{"command": "echo unrelated", "timeout": 30}},
+                           "partialResult": {{"content": [{{"type": "text",
+                                                           "text": result}}]}}}}))
     if mode == "child-tool":
         child = {{"toolCallId": "child-1", "parentToolCallId": "call-1",
                   "toolName": "bash"}}
@@ -750,15 +764,19 @@ print(json.dumps({{"type": "agent_settled", "aborted": False}}))
     path.chmod(0o755)
 
 
-@pytest.mark.parametrize(("adapter_factory", "writer", "argv0"), [
-    (lambda executable: CodexCodingAdapter(executable=executable), _fake_codex_cli, "codex"),
+@pytest.mark.parametrize(("adapter_factory", "writer", "argv0", "modes"), [
+    (lambda executable: CodexCodingAdapter(executable=executable), _fake_codex_cli, "codex",
+     ("ok", "no-tool", "wrong-url", "wrong-marker", "unrelated-token", "failed")),
     (lambda executable: PiAdapter(provider="test-provider", model="test-model",
-                                  executable=executable), _fake_pi_cli, "pi"),
+                                  executable=executable), _fake_pi_cli, "pi",
+     ("ok", "no-tool", "wrong-url", "wrong-marker", "unrelated-token", "failed",
+      "root-update", "unrelated-update")),
 ])
-def test_native_probe_positive_and_negative_controls(tmp_path, adapter_factory, writer, argv0):
+def test_native_probe_positive_and_negative_controls(
+    tmp_path, adapter_factory, writer, argv0, modes,
+):
     with HealthServer() as health:
-        for mode in ("ok", "no-tool", "wrong-url", "wrong-marker",
-                     "unrelated-token", "failed"):
+        for mode in modes:
             cli = tmp_path / f"{argv0}-{mode}"
             writer(cli, mode=mode)
             adapter = adapter_factory(str(cli))
@@ -767,7 +785,7 @@ def test_native_probe_positive_and_negative_controls(tmp_path, adapter_factory, 
                 url=health.endpoint + "/health", marker="marker-" + mode,
                 timeout_seconds=20,
             )
-            if mode == "ok":
+            if mode in ("ok", "root-update"):
                 adapter.qualify_fixture(task)
             else:
                 with pytest.raises(FixtureProbeFailure):
@@ -810,6 +828,144 @@ def test_pi_adapter_and_engine_reject_subagent_tool_before_admission(tmp_path):
         assert coder.tasks == []
         assert orchestrator.entry("P1")["step_attempt_counts"]["code"] == 0
         assert orchestrator.entry("P1")["step_attempt_admissions"] == []
+
+
+@pytest.mark.parametrize(("stage", "kind"), [("CODE", "code"), ("CODE_FIXUP", "fixup")])
+def test_pi_and_engine_reject_unrelated_root_update_before_admission(
+    tmp_path, stage, kind,
+):
+    """The shared Pi parser, adapter and both engine coding stages refuse an
+    otherwise valid controlled probe that carries an unrelated root update.
+
+    The fake CLI performs its successful controlled HTTP request and emits a
+    fully valid result, final answer and settlement; only the extra root
+    ``tool_execution_update`` distinguishes the rejected stream.
+    """
+    with HealthServer() as health:
+        ambient = _ambient(health.endpoint)
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        cli = tmp_path / f"pi-unrelated-update-{kind}"
+        _fake_pi_cli(cli, mode="unrelated-update")
+        adapter = PiAdapter(
+            provider="test-provider", model="test-model", executable=str(cli),
+        )
+        direct = FixtureQualificationTask(
+            worktree=tmp_path, state_dir=tmp_path / "direct",
+            url=health.endpoint + "/health", marker="unrelated-update-marker",
+            timeout_seconds=20,
+        )
+        with pytest.raises(FixtureProbeFailure):
+            adapter.qualify_fixture(direct)
+        # The CLI reached the controlled probe and answered with HTTP 200, so
+        # the failure is the update parser, not bad fake-CLI output or HTTP.
+        assert health.requests and health.requests[0][0] == "/health"
+
+        coder = RecordingCoder()
+
+        def qualify(task):
+            coder.qualifications.append(task)
+            adapter.qualify_fixture(task)
+
+        coder.qualify_fixture = qualify
+        orchestrator = _orchestrator(
+            tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True,
+        )
+        orchestrator._begin_attempt("P1", stage)
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        with engine.single_runner(tmp_path / "state"):
+            with pytest.raises(
+                FixturePreparationError, match="FIXTURE_QUALIFICATION_FAILED"
+            ):
+                orchestrator._coding(gitrepo.root, "P1", kind, "implement")
+        entry = orchestrator.entry("P1")
+        assert coder.tasks == []
+        assert coder.child_pids == []
+        assert len(coder.qualifications) == 1
+        assert coder.qualifications[0].marker == "fixture-marker-sentinel"
+        assert entry["step_attempt_counts"]["code"] == 0
+        assert entry["step_attempt_admissions"] == []
+        # External fixtures are not provider-destroyed; the validated session
+        # still releases its operation record with zero admission.
+        assert [call[0] for call in provider.calls] == [
+            "validate", "provision", "ready",
+        ]
+        execution = entry["execution"]
+        assert execution["status"] == "RUNNING"
+        assert execution["launch_state"] == "NOT_STARTED"
+        assert execution["process"] is None
+        assert execution["fixture_pre_admission_failure"]["cleanup_phase"] == "CLEANED"
+        operation = FixtureStore(tmp_path / "state").read_operation(execution["id"])
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert operation["error"]["code"] == "FIXTURE_QUALIFICATION_FAILED"
+        assert operation["workload"] == {"launched": False, "process": None}
+        serialized = json.dumps(execution)
+        assert ambient["FIXTURE_SECRET_KEY"] not in serialized
+        assert ambient["FIXTURE_ACCESS_KEY"] not in serialized
+
+
+@pytest.mark.parametrize(("stage", "kind"), [("CODE", "code"), ("CODE_FIXUP", "fixup")])
+def test_engine_admits_matching_root_update_stream_once(tmp_path, stage, kind):
+    """A matching streaming update is valid evidence and admits exactly once."""
+    with HealthServer() as health:
+        ambient = _ambient(health.endpoint)
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        cli = tmp_path / f"pi-root-update-{kind}"
+        _fake_pi_cli(cli, mode="root-update")
+        adapter = PiAdapter(
+            provider="test-provider", model="test-model", executable=str(cli),
+        )
+        coder = RecordingCoder()
+
+        def qualify(task):
+            coder.qualifications.append(task)
+            adapter.qualify_fixture(task)
+
+        coder.qualify_fixture = qualify
+        orchestrator = _orchestrator(
+            tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True,
+        )
+        orchestrator._begin_attempt("P1", stage)
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        with engine.single_runner(tmp_path / "state"):
+            result = orchestrator._coding(gitrepo.root, "P1", kind, "implement")
+        assert result.status == "COMPLETED"
+        assert len(coder.tasks) == 1
+        task = coder.tasks[0]
+        assert task.phase == kind
+        assert task.environment is not None
+        expected = {
+            "FIXTURE_ENDPOINT": ambient["FIXTURE_ENDPOINT"],
+            "FIXTURE_REGION": ambient["FIXTURE_REGION"],
+            "FIXTURE_ACCESS_KEY": ambient["FIXTURE_ACCESS_KEY"],
+            "FIXTURE_SECRET_KEY": ambient["FIXTURE_SECRET_KEY"],
+            "UNRELATED_SENTINEL": "unrelated-sentinel",
+        }
+        for name, value in expected.items():
+            assert task.environment[name] == value
+        assert task.environment["FIXTURE_BUCKET"]
+        for reserved in (FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV):
+            assert reserved not in task.environment
+        assert set(task.environment) == {*expected, "FIXTURE_BUCKET"}
+        assert coder.qualifications
+        assert coder.qualifications[0].marker == "fixture-marker-sentinel"
+        entry = orchestrator.entry("P1")
+        assert entry["step_attempt_counts"]["code"] == 1
+        attempt_id = entry["execution"]["id"]
+        admissions = [
+            item for item in entry["step_attempt_admissions"]
+            if item["attempt_id"] == attempt_id
+        ]
+        assert len(admissions) == 1
+        assert entry["execution"]["fixture_operation"]["phase"] == FixturePhase.CLEANED.value
+        # External fixtures are not provider-destroyed; the validated session
+        # still releases its operation record with zero admission.
+        assert [call[0] for call in provider.calls] == [
+            "validate", "provision", "ready",
+        ]
 
 
 def _codex_probe_events(marker: str, overrides=None):
@@ -860,6 +1016,20 @@ def _pi_probe_events(marker: str, overrides=None):
     for index, replacement in (overrides or {}).items():
         events[index] = replacement
     return events
+
+
+def _pi_update(**overrides):
+    event = {
+        "type": "tool_execution_update", "toolCallId": "call-1",
+        "toolName": "bash",
+        "args": {"command": FIXTURE_PROBE_COMMAND, "timeout": 30},
+    }
+    event.update(overrides)
+    return event
+
+
+def _pi_insert_update(events, update, index=2):
+    return events[:index] + [update] + events[index:]
 
 
 def test_native_probes_reject_unbound_altered_and_malformed_evidence():
@@ -1034,6 +1204,100 @@ def test_native_probes_reject_early_fenced_and_subagent_evidence():
     # Pi: settlement must be the successful final root event.
     with pytest.raises(FixtureProbeFailure):
         validate_pi_probe(tuple(_pi_probe_events(marker)[:-1]), marker)
+
+
+def test_pi_root_update_is_bound_to_the_sole_controlled_call():
+    marker = "update-marker"
+    token = f"RESULT:{marker}:200"
+    base = _pi_probe_events(marker)
+    validate_pi_probe(tuple(base), marker)
+
+    forged = _pi_update(
+        partialResult={"content": [{"type": "text", "text": token}]},
+    )
+    # Absent, single and repeated matching streaming updates belong to the one
+    # active call; an update's ``partialResult`` is never success evidence.
+    validate_pi_probe(tuple(_pi_insert_update(base, forged)), marker)
+    validate_pi_probe(
+        tuple(_pi_insert_update(_pi_insert_update(base, forged), dict(forged))), marker,
+    )
+    validate_pi_probe(
+        tuple(_pi_insert_update(base, _pi_update(
+            partialResult={"content": [{"type": "text", "text": "noise"}]},
+        ))), marker,
+    )
+    null_start = _pi_probe_events(marker, {1: {
+        "type": "tool_execution_start", "toolCallId": "call-1",
+        "toolName": "bash",
+        "args": {"command": FIXTURE_PROBE_COMMAND, "timeout": None},
+    }})
+    validate_pi_probe(tuple(_pi_insert_update(null_start, _pi_update(
+        args={"command": FIXTURE_PROBE_COMMAND},
+    ))), marker)
+    absent_start = _pi_probe_events(marker, {1: {
+        "type": "tool_execution_start", "toolCallId": "call-1",
+        "toolName": "bash", "args": {"command": FIXTURE_PROBE_COMMAND},
+    }})
+    validate_pi_probe(tuple(_pi_insert_update(absent_start, _pi_update(
+        args={"command": FIXTURE_PROBE_COMMAND, "timeout": None},
+    ))), marker)
+
+    # Each negative differs from the valid stream only by its root update, so
+    # the failure is attributable to the update accounting itself.
+    negatives = [
+        _pi_update(toolCallId="call-2"),
+        _pi_update(toolCallId=""),
+        _pi_update(toolCallId=None),
+        _pi_update(toolName="read"),
+        _pi_update(args={"command": FIXTURE_PROBE_COMMAND + " ", "timeout": 30}),
+        _pi_update(args={"command": FIXTURE_PROBE_COMMAND, "timeout": 5}),
+        _pi_update(args={"command": FIXTURE_PROBE_COMMAND, "timeout": "30"}),
+        _pi_update(args={"command": FIXTURE_PROBE_COMMAND, "timeout": 30,
+                         "workdir": "/tmp"}),
+        _pi_update(args={"timeout": 30}),
+        _pi_update(args=None),
+    ]
+    for update in negatives:
+        with pytest.raises(FixtureProbeFailure):
+            pi_tool_executions(tuple(_pi_insert_update(base, update)))
+    # An update before the start, after the paired end, or from a child call is
+    # refused even when every other event in the stream is valid evidence.
+    for events in (
+        base[:1] + [forged] + base[1:],
+        base[:3] + [forged] + base[3:],
+        base[:3] + [_pi_update(args={"command": FIXTURE_PROBE_COMMAND})] + base[3:],
+        base[:3] + [_pi_update(args={"timeout": 30})] + base[3:],
+        _pi_insert_update(base, {**forged, "parentToolCallId": "call-1"}),
+    ):
+        with pytest.raises(FixtureProbeFailure):
+            pi_tool_executions(tuple(events))
+    # While two root calls exist, neither may carry streaming updates. The
+    # balanced two-call stream is otherwise accepted by the pairing parser.
+    other_start = {
+        "type": "tool_execution_start", "toolCallId": "call-2", "toolName": "bash",
+        "args": {"command": FIXTURE_PROBE_COMMAND, "timeout": 30},
+    }
+    other_end = {
+        "type": "tool_execution_end", "toolCallId": "call-2", "toolName": "bash",
+        "isError": False, "result": {"content": [{"type": "text", "text": "other"}]},
+    }
+    assert len(pi_tool_executions(tuple(
+        base[:2] + [other_start, other_end] + base[2:]
+    ))) == 2
+    with pytest.raises(FixtureProbeFailure):
+        pi_tool_executions(tuple(
+            base[:2] + [other_start, forged, other_end] + base[2:]
+        ))
+    # A forged ``partialResult`` cannot substitute for the paired end result.
+    altered = _pi_insert_update(base, forged)
+    altered[3] = {
+        "type": "tool_execution_end", "toolCallId": "call-1",
+        "toolName": "bash", "isError": False,
+        "result": {"content": [{"type": "text", "text": "RESULT:forged:200"}]},
+    }
+    assert len(pi_tool_executions(tuple(altered))) == 1
+    with pytest.raises(FixtureProbeFailure):
+        validate_pi_probe(tuple(altered), marker)
 
 
 def test_probe_process_reports_quiescence_and_terminates_on_timeout(tmp_path):

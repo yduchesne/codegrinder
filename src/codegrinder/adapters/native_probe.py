@@ -543,14 +543,49 @@ def _pi_result_text(result: object) -> str | None:
     return "".join(parts) if parts else None
 
 
+def _pi_tool_arguments(args: object) -> Mapping[str, Any]:
+    """Validate the exact controlled bash arguments shared by Pi events.
+
+    Pi includes the optional ``timeout`` tool argument even when the model
+    omits it (``null``). An absent key and ``null`` mean the same omitted
+    timeout; a present numeric timeout remains bounded. Any other shape or
+    extra argument is not controlled evidence.
+    """
+    if not isinstance(args, Mapping) or "command" not in args:
+        raise FixtureProbeFailure()
+    if set(args) - {"command", "timeout"}:
+        raise FixtureProbeFailure()
+    if not isinstance(args.get("command"), str):
+        raise FixtureProbeFailure()
+    timeout = args.get("timeout")
+    if timeout is not None and (
+        type(timeout) is not int
+        or timeout <= 0
+        or timeout > _MAX_PI_TIMEOUT_SECONDS
+    ):
+        raise FixtureProbeFailure()
+    return args
+
+
+def _pi_timeout(args: Mapping[str, Any]) -> int | None:
+    """Normalize an absent and an explicit ``null`` timeout to the same value."""
+    return args.get("timeout")
+
+
 def pi_tool_executions(
     events: tuple[Mapping[str, Any], ...],
 ) -> tuple[ProbeToolExecution, ...]:
-    """Pair root Pi bash starts and ends by nonempty toolCallId.
+    """Pair root Pi bash starts, updates and ends by nonempty toolCallId.
 
     Any tool execution event carrying ``parentToolCallId`` belongs to a
     subagent. Qualification requires exactly one controlled root execution, so
     such an event is rejected rather than silently discarded.
+
+    ``tool_execution_start``, ``tool_execution_update`` and
+    ``tool_execution_end`` form one ordered root-call state. A streaming update
+    is admitted only while the single started call is still active and only
+    when it repeats the start's exact identity, tool name and controlled
+    arguments. Update payloads never supply success evidence.
     """
     starts: dict[str, Mapping[str, Any]] = {}
     ends: dict[str, Mapping[str, Any]] = {}
@@ -570,26 +605,27 @@ def pi_tool_executions(
                 or event.get("toolName") != "bash"
             ):
                 raise FixtureProbeFailure()
-            args = event.get("args")
-            if not isinstance(args, Mapping) or "command" not in args:
-                raise FixtureProbeFailure()
-            if set(args) - {"command", "timeout"}:
-                raise FixtureProbeFailure()
-            command = args.get("command")
-            if not isinstance(command, str):
-                raise FixtureProbeFailure()
-            if "timeout" in args:
-                timeout = args.get("timeout")
-                # Pi includes the optional tool argument even when the model
-                # omits it (``null``). A present numeric timeout remains
-                # bounded; any other shape is not controlled evidence.
-                if timeout is not None and (
-                    type(timeout) is not int
-                    or timeout <= 0
-                    or timeout > _MAX_PI_TIMEOUT_SECONDS
-                ):
-                    raise FixtureProbeFailure()
             starts[tool_id] = event
+            _pi_tool_arguments(event.get("args"))
+        elif kind == "tool_execution_update":
+            tool_id = event.get("toolCallId")
+            if (
+                not isinstance(tool_id, str)
+                or not tool_id
+                or tool_id not in starts
+                or tool_id in ends
+                or len(starts) != 1
+                or event.get("toolName") != "bash"
+            ):
+                raise FixtureProbeFailure()
+            start = starts[tool_id]
+            start_args = _pi_tool_arguments(start.get("args"))
+            update_args = _pi_tool_arguments(event.get("args"))
+            if (
+                update_args.get("command") != start_args.get("command")
+                or _pi_timeout(update_args) != _pi_timeout(start_args)
+            ):
+                raise FixtureProbeFailure()
         elif kind == "tool_execution_end":
             tool_id = event.get("toolCallId")
             if (
