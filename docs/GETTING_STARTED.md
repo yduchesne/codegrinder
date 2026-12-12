@@ -214,12 +214,21 @@ grind.toml
 .codegrinder/prompts/plan/general.prompt.txt
 .codegrinder/prompts/plan/replan/general.prompt.txt
 .codegrinder/prompts/review/general.prompt.txt
+.codegrinder/prompts/blocker/general.prompt.txt
 ```
 
 Future versions can supply more templates. Initialization preserves the
 packaged relative paths and filenames. Repeating `grind init` after an
 upgrade copies missing guide and template files while retaining existing
 local copies unchanged. The command reports CREATED, COPIED, or PRESERVED.
+
+Keep `.codegrinder/` in source control; it contains project-specific prompt
+templates and the authoring guide, not runtime state. After configuring and
+reviewing the nonsecret inputs, stage them with `git add grind.toml .codegrinder/`
+and commit them alongside your roadmap. Remove any obsolete blanket
+`.codegrinder/` exclusion in your project's ignore rules. Never put
+credentials in committed configuration or prompts; generated plans, logs
+and workflow checkpoints belong in the external state directory.
 
 Edit the generated `grind.toml` and uncomment the roadmap path table.
 The guide is discovered automatically; no guide path is required:
@@ -233,8 +242,9 @@ path = "docs/ROADMAP.v2.md"
 Leave the other generated defaults in place, or customize the agent models,
 attempt limits, logging and authentication settings. Review the seeded
 `.codegrinder/prompts/plan/general.prompt.txt`,
-`.codegrinder/prompts/plan/replan/general.prompt.txt` and
-`.codegrinder/prompts/review/general.prompt.txt` and adapt their supplemental
+`.codegrinder/prompts/plan/replan/general.prompt.txt`,
+`.codegrinder/prompts/review/general.prompt.txt` and
+`.codegrinder/prompts/blocker/general.prompt.txt` and adapt their supplemental
 instructions to this project. Each local copy takes precedence over its
 packaged counterpart, including in cumulative lookup mode.
 An existing configuration is never rewritten by initialization; if it
