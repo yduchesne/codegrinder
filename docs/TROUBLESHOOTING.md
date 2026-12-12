@@ -986,3 +986,29 @@ choose a fallback provider, or grant permission to continue. The command exits s
 report, not when the failed implementation is qualified. Resolve provider
 restrictions through the provider's approved process. Existing recovery
 admission and mandatory qualification remain unchanged.
+
+### Historical closed PRs on a reused branch
+
+Publication selects the latest PR (highest repository-assigned PR number)
+for the branch, independent of the order returned by GitHub. Older closed
+PRs no longer make a newer matching open PR ambiguous. Recorded PR
+numbers, base, head, repository and local verification evidence still
+have to agree. Multiple live PRs, incomplete query results and conflicts
+still stop.
+
+If a fresh, unbound cycle encounters only closed/unmerged history on its
+branch, it may publish a new PR when the old origin branch is absent.
+Codegrinder does not delete or reopen a historical PR, force-push, or
+reuse a previously merged PR. A previously bound publication is never
+silently switched to a different PR.
+
+For an existing initial PUBLISH stop with
+`PUBLISH_PR_IDENTITY_MISMATCH`, no saved PR or publication intent, and
+the old branch already absent, use ordinary `grind run` with the same
+checkout, roadmap and configuration. Recovery checks the original
+failed attempt and unchanged successful VERIFY evidence, confirms that
+the live PR history is exclusively closed/unmerged, and restores PUBLISH.
+All original journals are retained. If evidence or the remote ref
+conflicts, reconciliation is still required. Review and CI remain
+mandatory for the new published HEAD; this does not resolve any separate
+provider restriction.

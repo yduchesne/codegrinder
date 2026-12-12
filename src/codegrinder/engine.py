@@ -1714,6 +1714,12 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             # is never proof of absence; an existing PR must match saved identity.
             repository = publication.origin_repository(wt, git)
             existing = publication.lookup_pr(wt, branch, repository, run)
+            before_push = publication.remote_head(wt, branch, git)
+            if (number is None and prior_head is None and url is None and before_push is None
+                    and publication.closed_history_reusable(existing, branch=branch, base=base)):
+                # A fresh, unbound cycle may reuse the branch name after
+                # an exclusively closed/unmerged history and deleted ref.
+                existing = None
             if existing is not None:
                 publication.check_identity(existing, sha=parent, branch=branch, base=base,
                                            number=number, url=url)
@@ -1723,7 +1729,6 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                 number, url = existing["number"], existing["url"]
             elif number is not None:
                 raise publication.PublicationError("PUBLISH_CONFIRMATION_UNAVAILABLE")
-            before_push = publication.remote_head(wt, branch, git)
             if before_push is not None and before_push != parent:
                 raise publication.PublicationError(
                     f"PUBLISH_REMOTE_HEAD_MISMATCH: expected_head={parent} observed_head={before_push}")
@@ -1763,7 +1768,8 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                     f"PUBLISH_REMOTE_HEAD_MISMATCH: expected_head={sha} observed_head={remote}")
             if existing is None:
                 # Recheck after the push, in case a PR appeared meanwhile.
-                existing = publication.lookup_pr(wt, branch, repository, run)
+                existing = publication.lookup_pr(wt, branch, repository, run,
+                                                 ignore_closed_history=True)
                 if existing is not None:
                     publication.check_identity(existing, sha=sha, branch=branch, base=base,
                                                number=number, url=url)

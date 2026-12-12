@@ -15,7 +15,7 @@ from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
 from .recovery import (
     preflight_retry_candidate, process_status, publication_recovery_candidate,
-    verification_retry_candidate,
+    verification_retry_candidate, initial_publication_retry_candidate,
 )
 from .selection import is_completed, roadmap_hold_reason
 from .step_results import StepResult
@@ -267,6 +267,11 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "Reconcile the failed merge request against the original qualified HEAD and live GitHub PR. "
                             "Correct repository merge settings or permissions if needed; continue the same roadmap.",
                             pid, stage, "PENDING (run must verify merge qualification and failed attempt evidence)")
+    if initial_publication_retry_candidate(entry):
+        return RecoveryHint("run", "PUBLISH_RECONCILIATION_PENDING",
+                            "Normal run can retry initial publication if the exact verified candidate is intact, "
+                            "the previous PR history is exclusively closed/unmerged and the remote branch is absent.",
+                            pid, stage, "PENDING (live publication reconciliation required)")
     if publication_recovery_candidate(entry):
         return RecoveryHint("run", "PUBLISH_RECONCILIATION_PENDING",
                             "Resolve the publication confirmation issue; normal run verifies the existing publication.",

@@ -24,7 +24,7 @@ from .preflight import preflight_failure_reason, safe_preflight_code
 from .selection import roadmap_hold_reason
 from .recovery import (
     RecoveryError, preflight_retry_candidate, process_status, validate_attempt, worktree_snapshot,
-    verification_retry_candidate, publication_recovery_candidate,
+    verification_retry_candidate, publication_recovery_candidate, initial_publication_retry_candidate,
 )
 
 
@@ -254,6 +254,49 @@ class RecoveryCoordinator:
                 refuse("RECOVERY_PUBLISH_STOP_UNPROVEN")
         elif ent["stage"] != "PUBLISH" or ent.get("stopped_reason") is not None:
             refuse("RECOVERY_PUBLISH_STOP_UNPROVEN")
+        if initial_publication_retry_candidate(ent):
+            # The former lookup rejected historical CLOSED rows before
+            # staging or pushing. Re-admit only the exact verified candidate
+            # and only if the live branch is absent and its PR history is
+            # exclusively closed/unmerged. The normal PUBLISH owns all
+            # mutations and repeats identity/scope checks.
+            from .engine import git, run
+            try:
+                wt = self.c.wt(pid)
+                branch = self.c._branch(pid)
+                base = self.c.config["base_branch"]
+                if (wt.resolve() != wt or not (wt / ".git").exists()
+                        or git(wt, "branch", "--show-current") != branch):
+                    raise publication.PublicationError("PUBLISH_WORKTREE_INVALID")
+                verify_id, baseline = publication.verified_baseline(self.c, pr, record)
+                if worktree_snapshot(wt, git) != baseline:
+                    raise publication.PublicationError("PUBLISH_VERIFIED_CANDIDATE_CHANGED")
+                repository = publication.origin_repository(wt, git)
+                observed = publication.lookup_pr(wt, branch, repository, run)
+                if (not publication.closed_history_reusable(observed, branch=branch, base=base)
+                        or publication.remote_head(wt, branch, git) is not None):
+                    raise publication.PublicationError("PUBLISH_CLOSED_HISTORY_CONFLICT")
+                if worktree_snapshot(wt, git) != baseline:
+                    raise publication.PublicationError("PUBLISH_VERIFIED_CANDIDATE_CHANGED")
+            except (publication.PublicationError, RecoveryError, PromptArtifactError,
+                    OSError, ValueError, TypeError, KeyError, StopWorkflow, subprocess.TimeoutExpired) as exc:
+                code = str(exc).split(":", 1)[0]
+                if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code):
+                    code = "PUBLISH_EVIDENCE_UNAVAILABLE"
+                refuse("RECOVERY_" + code)
+            ent["initial_publication_reconciliation"] = {
+                "attempt_id": attempt_id, "verify_attempt": verify_id,
+                "prior_closed_pr": observed["number"], "branch": branch, "base": base,
+            }
+            if ent["stage"] == "STOPPED":
+                ent.pop("stopped_reason", None)
+                self.c.transition(pid, "PUBLISH", f"RECOVERY_PUBLISH_CLOSED_HISTORY: {attempt_id}")
+            else:
+                self.c.save()
+            self.c._failed_attempt_retries[pid] = attempt_id
+            self.c.logs.emit("RECOVERY_PUBLISH_CLOSED_HISTORY", pr_id=pid, step="publish",
+                             state="PUBLISH", disposition="SUCCEEDED")
+            return
         try:
             info, sha = self.confirmed_publication(pr, record)
         except (publication.PublicationError, RecoveryError, PromptArtifactError,
