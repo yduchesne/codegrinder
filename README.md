@@ -758,3 +758,14 @@ array with unique IDs, severity, category, certainty, evidence references
 and recommended resolution. A provider notice or model assessment is not
 proof of the precise trigger or affected scope.
 See [diagnostic recovery](docs/TROUBLESHOOTING.md#diagnose-a-failed-coding-invocation).
+
+
+### Reconcile a conflicting published PR
+
+If the configured base advances and GitHub reports a conflict, preserve the
+existing worktree and PR. After stopping the runner, use
+`grind resume --pr PR_ID --reconcile-base` with optional `--prompt` or
+`--prompt-file`. The command prepares a three-way merge, allocates a corrective
+plan, runs coding and all independent gates, publishes a two-parent commit
+without rewriting branch history, and continues the roadmap according to
+the existing merge policy. See [reconciliation recovery](docs/TROUBLESHOOTING.md#reconcile-a-published-pr-with-an-advanced-base-branch).

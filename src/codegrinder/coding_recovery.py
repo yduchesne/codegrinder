@@ -112,7 +112,8 @@ def _check_inputs(orch: Any, pid: str, entry: dict, manifest: dict, revision: in
 
 
 def _worktree(orch: Any, pr: dict, entry: dict) -> dict:
-    from .engine import git, modified_paths, validate_paths
+    from .engine import git, validate_paths
+    from . import base_reconciliation
 
     pid = pr["id"]
     record = entry["execution"]
@@ -128,9 +129,10 @@ def _worktree(orch: Any, pr: dict, entry: dict) -> dict:
     current = worktree_snapshot(wt, git)
     if current["head"] != baseline["head"]:
         raise ValueError("CODING_RECOVERY_HEAD_CHANGED")
-    paths = modified_paths(wt, orch.config["base_branch"])
+    paths = base_reconciliation.modified_paths(orch, pid, wt)
     # A staged rename can otherwise conceal a deletion outside Allowed Paths.
-    paths.update(filter(None, git(wt, "diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")))
+    if base_reconciliation.KEY not in entry:
+        paths.update(filter(None, git(wt, "diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")))
     validate_paths(paths, pr["allowed_paths"])
     _validate_publication(orch, pid, entry, "REPLAN" if record["stage"] == "CODE_FIXUP" else "PLAN",
                           current["head"])

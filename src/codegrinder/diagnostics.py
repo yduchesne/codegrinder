@@ -464,6 +464,14 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig, state_dir: Path |
     for key, label in (("blocked_reason", "Blocked reason"), ("stopped_reason", "Stopped reason")):
         if key in entry:
             lines.append(f"  {label}: {_error_code(entry[key])}")
+    reconciliation = entry.get("base_reconciliation")
+    if isinstance(reconciliation, dict):
+        lines.append(f"  Base reconciliation: {safe_text(reconciliation.get('phase'))} (saved; not reverified)")
+        lines.append(f"    Source attempt: {safe_text(reconciliation.get('source_attempt_id'))}")
+        lines.append("    Receipt: artifacts/<worktree label>/base-reconciliations/<source attempt>.json (private)")
+    history = entry.get("base_reconciliation_history")
+    if isinstance(history, list) and history:
+        lines.append(f"  Published base reconciliations: {len(history)} (saved; not reverified)")
     backoff = entry.get("provider_backoff")
     if isinstance(backoff, dict):
         lines.append(f"  Provider backoff status: {safe_text(backoff.get('status'))}")

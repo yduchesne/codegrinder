@@ -138,7 +138,8 @@ def _review_response(orch: Any, pid: str, source: dict) -> tuple[Path, bytes]:
 
 def validate_review_source(orch: Any, pid: str, source: dict, *, blocker_suffix: bool = False) -> None:
     """Read-only proof of a STOP on the exact still-published candidate."""
-    from .engine import git, modified_paths, validate_paths
+    from .engine import git, validate_paths
+    from . import base_reconciliation
     from .hosted_ci import _identity
 
     pr = selected_pr(orch.config, orch.state, pid)
@@ -180,7 +181,7 @@ def validate_review_source(orch: Any, pid: str, source: dict, *, blocker_suffix:
             or wt.resolve() != wt or not (wt / ".git").exists()
             or worktree_snapshot(wt, git) != baseline):
         raise ResumeError("REVIEW_BLOCKER_WORKTREE_CHANGED")
-    validate_paths(modified_paths(wt, orch.config["base_branch"]), pr["allowed_paths"])
+    validate_paths(base_reconciliation.modified_paths(orch, pid, wt), pr["allowed_paths"])
     _identity(orch, pid, wt)
     orch._active_plan(pid)
     orch._review_coding_report(pid)

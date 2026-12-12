@@ -159,7 +159,8 @@ def validate_failed_invocation(orch: Any, pid: str, step: str) -> dict:
 
 def admit(orch: Any, pr: dict) -> bool:
     """Authorize a fresh invocation without modifying the immutable failed audit."""
-    from .engine import git, modified_paths, validate_paths, validate_plan
+    from .engine import git, validate_paths, validate_plan
+    from . import base_reconciliation
 
     pid = pr["id"]
     entry = orch.entry(pid)
@@ -179,7 +180,7 @@ def admit(orch: Any, pr: dict) -> bool:
             or worktree_snapshot(wt, git) != baseline
             or (stage in ("PLAN", "REVIEW") and baseline.get("dirty") is not False)):
         raise ValueError("PROTOCOL_RETRY_WORKTREE_CHANGED")
-    validate_paths(modified_paths(wt, orch.config["base_branch"]), pr["allowed_paths"])
+    validate_paths(base_reconciliation.modified_paths(orch, pid, wt), pr["allowed_paths"])
     if stage == "BLOCKER":
         context, source = blocker_handler.validate_active_source(orch, pid)
         if record.get("blocker_source") != context or baseline != source.get("baseline"):
