@@ -36,6 +36,7 @@ from typing import TypeGuard
 
 from .atomic_store import _atomic_bytes, _json_bytes
 from . import runner_lock
+from .interfaces import CodingPreSpawnFailure
 from .fixture_attestation import (
     AttestationError,
     BindingRequest,
@@ -2651,11 +2652,9 @@ class FixtureSession:
 
     @staticmethod
     def _pre_spawn_launch_failure(exc: BaseException) -> bool:
-        text = str(exc)
-        return text.startswith((
-            "CODEX_CODING_LAUNCH_FAILED", "PI_LAUNCH_FAILED",
-            "CODEX_CODING_ENVIRONMENT_INVALID", "PI_ENVIRONMENT_INVALID",
-        ))
+        # Only the adapter's typed pre-spawn marker is proof. Exception text,
+        # causes and arbitrary attributes are never phase evidence.
+        return isinstance(exc, CodingPreSpawnFailure)
 
     def run_coding(
         self,

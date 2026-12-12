@@ -14,8 +14,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ..interfaces import (
-    AgentExecutionError, CodingProgress, CodingResult, CodingTask, FixtureQualificationTask,
-    PreflightTask, PreflightResult, ProviderDiagnosticError, ProviderDiagnosticTask,
+    AgentExecutionError, CodingPreSpawnFailure, CodingProgress, CodingResult, CodingTask,
+    FixtureQualificationTask, PreflightTask, PreflightResult, ProviderDiagnosticError,
+    ProviderDiagnosticTask,
 )
 from ..coding_reports import CodingReportError, extract_final_report, persist_report, report_path
 from ..authentication import AuthTarget, auth_code, pi_event_auth_code, runtime_failure, wait_with_health
@@ -70,6 +71,10 @@ def classify_provider_error(value: object) -> str | None:
 
 class PiAdapterError(AgentExecutionError):
     pass
+
+
+class PiPreSpawnError(PiAdapterError, CodingPreSpawnFailure):
+    """A Pi coding launch failed before any child process was created."""
 
 
 class PiCompletionError(PiAdapterError):
@@ -366,7 +371,7 @@ class PiAdapter:
         if environment is None:
             return None
         if not isinstance(environment, dict):
-            raise PiAdapterError("PI_ENVIRONMENT_INVALID")
+            raise PiPreSpawnError("PI_ENVIRONMENT_INVALID")
         return dict(environment)
 
     def qualify_fixture(self, task: FixtureQualificationTask) -> None:
@@ -416,11 +421,13 @@ class PiAdapter:
         args = self._coding_argv(session_dir)
         environment = self._environment(task.environment)
         payload = verified_prompt(task.prompt, task.prompt_input).encode("utf-8")
+        process = None
         try:
             # Pi reads non-TTY stdin in JSON mode. A private temporary file
             # supplies the verified bytes without ARG_MAX limits, process-list
             # exposure, or a pipe writer that can deadlock before stdout drains.
-            with tempfile.TemporaryFile(mode="w+b", dir=task.artifacts) as input_file:
+            input_file = tempfile.TemporaryFile(mode="w+b", dir=task.artifacts)
+            try:
                 input_file.write(payload)
                 input_file.seek(0)
                 process = await asyncio.create_subprocess_exec(
@@ -428,14 +435,34 @@ class PiAdapter:
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                     start_new_session=True, env=environment,
                 )
+            except OSError as exc:
+                raise PiPreSpawnError("PI_LAUNCH_FAILED") from exc
+            finally:
+                if process is None:
+                    try:
+                        input_file.close()
+                    except OSError:
+                        pass
         except OSError as exc:
-            raise PiAdapterError("PI_LAUNCH_FAILED") from exc
+            raise PiPreSpawnError("PI_LAUNCH_FAILED") from exc
         try:
-            if task.on_process_started is not None and type(process.pid) is int:
+            if task.on_process_started is not None:
+                if type(process.pid) is not int or process.pid <= 0:
+                    raise PiAdapterError("PI_PROCESS_ID_INVALID")
                 task.on_process_started(process.pid)
         except BaseException:
+            try:
+                input_file.close()
+            except OSError:
+                pass
             await _terminate_process(process)
             raise
+        try:
+            input_file.close()
+        except OSError as exc:
+            # The child already exists, so this is never pre-spawn evidence.
+            await _terminate_process(process)
+            raise PiAdapterError("PI_INPUT_FILE_CLOSE_FAILED") from exc
         stdout_stream, stderr_stream = process.stdout, process.stderr
         if stdout_stream is None or stderr_stream is None:
             await _terminate_process(process)

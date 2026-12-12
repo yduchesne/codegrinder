@@ -14,8 +14,8 @@ from dataclasses import asdict, dataclass
 
 from ..coding_reports import CodingReportError, persist_report, report_path
 from ..interfaces import (
-    AgentExecutionError, CodingProgress, CodingResult, CodingTask, FixtureQualificationTask,
-    PreflightResult, PreflightTask, ProviderDiagnosticTask,
+    AgentExecutionError, CodingPreSpawnFailure, CodingProgress, CodingResult, CodingTask,
+    FixtureQualificationTask, PreflightResult, PreflightTask, ProviderDiagnosticTask,
 )
 from ..authentication import AuthTarget, runtime_failure, wait_with_health
 from ..prompt_artifacts import verified_prompt
@@ -29,6 +29,10 @@ from .pi import _private_binary, _terminate_process
 
 class CodexCodingError(AgentExecutionError):
     """A Codex coding invocation has no trustworthy terminal result."""
+
+
+class CodexPreSpawnError(CodexCodingError, CodingPreSpawnFailure):
+    """A Codex coding launch failed before any child process was created."""
 
 
 @dataclass(frozen=True)
@@ -66,7 +70,7 @@ class CodexCodingAdapter:
         if environment is None:
             return None
         if not isinstance(environment, dict):
-            raise CodexCodingError("CODEX_CODING_ENVIRONMENT_INVALID")
+            raise CodexPreSpawnError("CODEX_CODING_ENVIRONMENT_INVALID")
         return dict(environment)
 
     def qualify_fixture(self, task: FixtureQualificationTask) -> None:
@@ -110,7 +114,7 @@ class CodexCodingAdapter:
                 env=environment,
             )
         except OSError as exc:
-            raise CodexCodingError("CODEX_CODING_LAUNCH_FAILED") from exc
+            raise CodexPreSpawnError("CODEX_CODING_LAUNCH_FAILED") from exc
         try:
             if task.on_process_started is not None:
                 if type(process.pid) is not int or process.pid <= 0:

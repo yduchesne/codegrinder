@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -18,8 +19,9 @@ from pathlib import Path
 import pytest
 
 from codegrinder import engine
-from codegrinder.adapters.codex_coding import CodexCodingAdapter
-from codegrinder.adapters.pi import PiAdapter
+from codegrinder.adapters import pi as pi_module
+from codegrinder.adapters.codex_coding import CodexCodingAdapter, CodexPreSpawnError
+from codegrinder.adapters.pi import PiAdapter, PiAdapterError, PiPreSpawnError
 from codegrinder.adapters.native_probe import (
     FixtureProbeFailure,
     _MAX_STREAM_BYTES,
@@ -60,11 +62,13 @@ from codegrinder.interfaces import (
     FIXTURE_PROBE_COMMAND,
     FIXTURE_PROBE_MARKER_ENV,
     FIXTURE_PROBE_URL_ENV,
+    CodingPreSpawnFailure,
     CodingResult,
     CodingTask,
     FixtureQualificationTask,
     PreflightResult,
 )
+from codegrinder.recovery import process_status
 
 from fixture_podman_support import make_repo
 
@@ -1025,6 +1029,137 @@ else:
     path.chmod(0o755)
 
 
+def _fake_pi_close_fault_cli(
+    path: Path, *, endpoint: str, ambient: dict[str, str],
+) -> None:
+    """Pi-shaped CLI: probe normally, then hold a real coding child open."""
+    expected = {
+        "FIXTURE_ENDPOINT": endpoint,
+        "FIXTURE_REGION": ambient["FIXTURE_REGION"],
+        "FIXTURE_ACCESS_KEY": ambient["FIXTURE_ACCESS_KEY"],
+        "FIXTURE_SECRET_KEY": ambient["FIXTURE_SECRET_KEY"],
+    }
+    template = r'''#!__PYTHON__
+import json, os, time, urllib.parse, urllib.request
+from codegrinder.interfaces import (
+    FIXTURE_PROBE_COMMAND, FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV,
+)
+expected = __EXPECTED__
+all_names = [*expected, "FIXTURE_BUCKET"]
+probe_controls = [FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV]
+probe_receipt_path = os.environ["CG_TEST_PROBE_RECEIPT"]
+child_receipt_path = os.environ["CG_TEST_CHILD_RECEIPT"]
+if FIXTURE_PROBE_MARKER_ENV in os.environ:
+    sys_stdin = __import__("sys").stdin
+    sys_stdin.buffer.read()
+    marker = os.environ[FIXTURE_PROBE_MARKER_ENV]
+    url = os.environ[FIXTURE_PROBE_URL_ENV]
+    try:
+        status = urllib.request.urlopen(url, timeout=5).status
+        result = "RESULT:" + marker + ":" + str(status)
+    except Exception:
+        status = None
+        result = "RESULT:" + marker + ":FAILED"
+    with open(probe_receipt_path, "w", encoding="utf-8") as handle:
+        json.dump({
+            "phase": "probe",
+            "request_path": urllib.parse.urlsplit(url).path,
+            "status": status,
+            "fixture_exports_absent": {
+                name: name not in os.environ for name in all_names
+            },
+            "probe_controls_present": {
+                name: name in os.environ for name in probe_controls
+            },
+        }, handle, sort_keys=True)
+    print(json.dumps({"type": "session", "id": "probe-session"}))
+    print(json.dumps({"type": "tool_execution_start", "toolCallId": "call-1",
+                      "toolName": "bash",
+                      "args": {"command": FIXTURE_PROBE_COMMAND,
+                               "timeout": 30}}))
+    print(json.dumps({"type": "tool_execution_end", "toolCallId": "call-1",
+                      "toolName": "bash", "isError": False,
+                      "result": {"content": [{"type": "text",
+                                              "text": result}]}}))
+    print(json.dumps({"type": "message_end", "message": {
+        "role": "assistant", "stopReason": "stop",
+        "provider": "test-provider", "model": "test-model",
+        "content": [{"type": "text", "text": result}]}}))
+    print(json.dumps({"type": "agent_settled", "aborted": False}))
+    raise SystemExit(0)
+with open(child_receipt_path, "w", encoding="utf-8") as handle:
+    json.dump({
+        "phase": "coding",
+        "pid": os.getpid(),
+        "pgrp": os.getpgrp(),
+        "export_present": {name: name in os.environ for name in all_names},
+        "export_equal": {
+            name: os.environ.get(name) == value
+            for name, value in expected.items()
+        },
+        "ambient_equal": os.environ.get("UNRELATED_SENTINEL") == "unrelated-sentinel",
+        "probe_controls_absent": {
+            name: name not in os.environ for name in probe_controls
+        },
+        "undeclared_fixture_names": sorted(
+            name for name in os.environ
+            if name.startswith("FIXTURE_") and name not in all_names
+        ),
+        "bucket": os.environ.get("FIXTURE_BUCKET"),
+    }, handle, sort_keys=True)
+# The parent injects the close fault before this process can exit naturally.
+time.sleep(60)
+'''
+    script = template.replace("__PYTHON__", sys.executable).replace(
+        "__EXPECTED__", repr(expected)
+    )
+    path.write_text(script)
+    path.chmod(0o755)
+
+
+class _InjectedCloseFault:
+    """Wrap a real temporary file and fail only on its post-spawn close."""
+
+    def __init__(self, real, before_fault):
+        self._real = real
+        self._before_fault = before_fault
+        self._faulted = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def close(self):
+        if not self._faulted:
+            self._faulted = True
+            self._before_fault()
+            self._real.close()
+            raise OSError("injected input-file close failure")
+        self._real.close()
+
+
+def _install_close_fault(monkeypatch, before_fault) -> None:
+    original = pi_module.tempfile.TemporaryFile
+
+    def temporary_file(*args, **kwargs):
+        return _InjectedCloseFault(original(*args, **kwargs), before_fault)
+
+    monkeypatch.setattr(pi_module.tempfile, "TemporaryFile", temporary_file)
+
+
+def _wait_for_receipt(path: Path, timeout: float = 5.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert path.exists(), f"missing real child receipt: {path}"
+    return json.loads(path.read_text())
+
+
 @pytest.mark.parametrize(("adapter_factory", "writer", "argv0", "modes"), [
     (lambda executable: CodexCodingAdapter(executable=executable), _fake_codex_cli, "codex",
      ("ok", "no-tool", "wrong-url", "wrong-marker", "unrelated-token", "failed")),
@@ -1234,6 +1369,334 @@ _F2_ADAPTERS = [
     (lambda executable: PiAdapter(provider="test-provider", model="test-model",
                                   executable=executable), "pi"),
 ]
+
+
+@pytest.mark.parametrize(("adapter_factory", "error_type", "expected"), [
+    (lambda executable: CodexCodingAdapter(executable=executable),
+     CodexPreSpawnError, "CODEX_CODING_LAUNCH_FAILED"),
+    (lambda executable: PiAdapter(
+        provider="test-provider", model="test-model", executable=executable,
+    ), PiPreSpawnError, "PI_LAUNCH_FAILED"),
+])
+def test_coding_adapters_type_real_pre_spawn_spawn_failures_without_child(
+    tmp_path, adapter_factory, error_type, expected,
+):
+    receipt = tmp_path / "never-started.json"
+    adapter = adapter_factory(str(tmp_path / "missing-native-executable"))
+    task = CodingTask(
+        worktree=tmp_path, pr_id="P1", phase="code", prompt="implement",
+        artifacts=tmp_path / "artifacts", state_dir=tmp_path / "state",
+        fixup_number=0, timeout_seconds=5,
+        environment={"PATH": "/usr/bin", _CHILD_RECEIPT_ENV: str(receipt)},
+    )
+    with pytest.raises(error_type, match=expected) as caught:
+        adapter.execute(task)
+    assert isinstance(caught.value, CodingPreSpawnFailure)
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize(("adapter_factory", "module", "error_type", "expected"), [
+    (lambda: CodexCodingAdapter(executable="codex"),
+     "codegrinder.adapters.codex_coding", CodexPreSpawnError,
+     "CODEX_CODING_ENVIRONMENT_INVALID"),
+    (lambda: PiAdapter(provider="test-provider", model="test-model"),
+     "codegrinder.adapters.pi", PiPreSpawnError, "PI_ENVIRONMENT_INVALID"),
+])
+def test_coding_adapters_type_invalid_environment_before_spawn(
+    tmp_path, monkeypatch, adapter_factory, module, error_type, expected,
+):
+    spawned: list[object] = []
+
+    async def spawn(*args, **kwargs):
+        spawned.append((args, kwargs))
+        raise AssertionError("invalid environment must not spawn")
+
+    monkeypatch.setattr(module + ".asyncio.create_subprocess_exec", spawn)
+    task = CodingTask(
+        worktree=tmp_path, pr_id="P1", phase="code", prompt="implement",
+        artifacts=tmp_path / "artifacts", state_dir=tmp_path / "state",
+        fixup_number=0, timeout_seconds=5, environment=[],
+    )
+    with pytest.raises(error_type, match=expected) as caught:
+        adapter_factory().execute(task)
+    assert isinstance(caught.value, CodingPreSpawnFailure)
+    assert spawned == []
+
+
+@pytest.mark.parametrize("failure", ["create", "write", "seek"])
+def test_pi_pre_spawn_input_file_faults_are_typed_without_child(
+    tmp_path, monkeypatch, failure,
+):
+    receipt = tmp_path / "never-started.json"
+    executable = tmp_path / "pi-would-run"
+    executable.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, os, pathlib\n"
+        f"pathlib.Path({str(receipt)!r}).write_text(json.dumps({{'pid': os.getpid()}}))\n"
+    )
+    executable.chmod(0o755)
+    spawned: list[object] = []
+
+    async def spawn(*args, **kwargs):
+        spawned.append((args, kwargs))
+        raise AssertionError("pre-spawn file fault must not spawn")
+
+    monkeypatch.setattr(pi_module.asyncio, "create_subprocess_exec", spawn)
+    original = pi_module.tempfile.TemporaryFile
+
+    if failure == "create":
+        def temporary_file(*args, **kwargs):
+            raise OSError("injected create failure")
+    else:
+        class FaultyFile:
+            def __init__(self, real):
+                self._real = real
+
+            def write(self, data):
+                if failure == "write":
+                    raise OSError("injected write failure")
+                return self._real.write(data)
+
+            def seek(self, *args):
+                if failure == "seek":
+                    raise OSError("injected seek failure")
+                return self._real.seek(*args)
+
+            def close(self):
+                return self._real.close()
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        def temporary_file(*args, **kwargs):
+            return FaultyFile(original(*args, **kwargs))
+
+    monkeypatch.setattr(pi_module.tempfile, "TemporaryFile", temporary_file)
+    adapter = PiAdapter(
+        provider="test-provider", model="test-model", executable=str(executable),
+    )
+    task = CodingTask(
+        worktree=tmp_path, pr_id="P1", phase="code", prompt="implement",
+        artifacts=tmp_path / "artifacts", state_dir=tmp_path / "state",
+        fixup_number=0, timeout_seconds=5,
+        environment={"PATH": "/usr/bin", _CHILD_RECEIPT_ENV: str(receipt)},
+    )
+    with pytest.raises(PiPreSpawnError, match="PI_LAUNCH_FAILED") as caught:
+        adapter.execute(task)
+    assert isinstance(caught.value, CodingPreSpawnFailure)
+    assert spawned == []
+    assert not receipt.exists()
+
+
+def test_pi_callback_oserror_is_post_spawn_and_terminates_real_child(
+    tmp_path, monkeypatch,
+):
+    receipt = tmp_path / "callback-child.json"
+    executable = tmp_path / "pi-callback-child"
+    executable.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, os, pathlib, time\n"
+        f"pathlib.Path({str(receipt)!r}).write_text(json.dumps({{'pid': os.getpid()}}))\n"
+        "time.sleep(60)\n"
+    )
+    executable.chmod(0o755)
+    callbacks: list[int] = []
+    child_pid = None
+
+    def started(pid):
+        nonlocal child_pid
+        child_pid = _wait_for_receipt(receipt)["pid"]
+        assert pid == child_pid
+        callbacks.append(pid)
+        raise OSError("injected callback failure")
+
+    adapter = PiAdapter(
+        provider="test-provider", model="test-model", executable=str(executable),
+    )
+    task = CodingTask(
+        worktree=tmp_path, pr_id="P1", phase="code", prompt="implement",
+        artifacts=tmp_path / "artifacts", state_dir=tmp_path / "state",
+        fixup_number=0, timeout_seconds=5,
+        environment={"PATH": "/usr/bin"}, on_process_started=started,
+    )
+    try:
+        with pytest.raises(OSError, match="injected callback failure") as caught:
+            adapter.execute(task)
+        assert not isinstance(caught.value, CodingPreSpawnFailure)
+        assert callbacks == [child_pid]
+        with pytest.raises(ProcessLookupError):
+            os.killpg(child_pid, 0)
+    finally:
+        if child_pid is not None:
+            try:
+                os.killpg(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_pi_invalid_pid_is_post_spawn_without_identity(tmp_path, monkeypatch):
+    class InvalidPidProcess:
+        pid = 0
+        stdout = object()
+        stderr = object()
+        returncode = None
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            return self.returncode
+
+    process = InvalidPidProcess()
+    callbacks: list[int] = []
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr(pi_module.asyncio, "create_subprocess_exec", spawn)
+    adapter = PiAdapter(provider="test-provider", model="test-model")
+    task = CodingTask(
+        worktree=tmp_path, pr_id="P1", phase="code", prompt="implement",
+        artifacts=tmp_path / "artifacts", state_dir=tmp_path / "state",
+        fixup_number=0, timeout_seconds=5, on_process_started=callbacks.append,
+    )
+    with pytest.raises(PiAdapterError, match="PI_PROCESS_ID_INVALID") as caught:
+        adapter.execute(task)
+    assert not isinstance(caught.value, CodingPreSpawnFailure)
+    assert callbacks == []
+    assert process.returncode == -15
+
+
+def test_pi_post_spawn_stream_failure_is_not_pre_spawn(tmp_path, monkeypatch):
+    class StreamlessProcess:
+        pid = 4242
+        stdout = None
+        stderr = None
+        returncode = None
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            return self.returncode
+
+    process = StreamlessProcess()
+    callbacks: list[int] = []
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    async def terminate(candidate):
+        candidate.terminate()
+
+    monkeypatch.setattr(pi_module.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(pi_module, "_terminate_process", terminate)
+    adapter = PiAdapter(provider="test-provider", model="test-model")
+    task = CodingTask(
+        worktree=tmp_path, pr_id="P1", phase="code", prompt="implement",
+        artifacts=tmp_path / "artifacts", state_dir=tmp_path / "state",
+        fixup_number=0, timeout_seconds=5, on_process_started=callbacks.append,
+    )
+    with pytest.raises(PiAdapterError, match="PI_MISSING_OUTPUT_STREAM") as caught:
+        adapter.execute(task)
+    assert not isinstance(caught.value, CodingPreSpawnFailure)
+    assert callbacks == [4242]
+    assert process.returncode == -15
+
+
+@pytest.mark.parametrize(("stage", "kind"), [("CODE", "code"), ("CODE_FIXUP", "fixup")])
+def test_engine_pi_close_failure_after_spawn_requires_observed_exit(
+    tmp_path, monkeypatch, stage, kind,
+):
+    """A real Pi child is journaled before its input-file close can fail.
+
+    The close fault is injected only after the child receipt exists. The
+    adapter must have invoked the engine callback (saving LAUNCHED identity)
+    before the failure, and the session may clean only after an independent
+    observation of that identity's exit.
+    """
+    with HealthServer() as health:
+        probe_receipt = tmp_path / f"close-{kind}-probe.json"
+        child_receipt = tmp_path / f"close-{kind}-child.json"
+        ambient = {
+            **_ambient(health.endpoint),
+            _PROBE_RECEIPT_ENV: str(probe_receipt),
+            _CHILD_RECEIPT_ENV: str(child_receipt),
+        }
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        cli = tmp_path / f"pi-close-{kind}"
+        _fake_pi_close_fault_cli(cli, endpoint=health.endpoint, ambient=ambient)
+        adapter = PiAdapter(
+            provider="test-provider", model="test-model", executable=str(cli),
+        )
+        orchestrator = _orchestrator(
+            tmp_path, gitrepo, _spec(), runtime, adapter, fixtures=True,
+        )
+        orchestrator.context = replace(
+            orchestrator.context,
+            coding_settings=CodingSettings(backoff=BackoffSettings(enabled=False)),
+        )
+        orchestrator._begin_attempt("P1", stage)
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        captured: dict[str, object] = {}
+
+        def before_fault():
+            child = _wait_for_receipt(child_receipt)
+            execution = orchestrator.entry("P1")["execution"]
+            admissions = [
+                item for item in orchestrator.entry("P1").get("step_attempt_admissions", [])
+                if item.get("attempt_id") == execution["id"]
+            ]
+            captured.update(
+                child=child,
+                launch_state=execution["launch_state"],
+                process=execution["process"],
+                admissions=len(admissions),
+            )
+
+        _install_close_fault(monkeypatch, before_fault)
+        with engine.single_runner(tmp_path / "state"):
+            with pytest.raises(PiAdapterError, match="PI_INPUT_FILE_CLOSE_FAILED") as caught:
+                orchestrator._coding(gitrepo.root, "P1", kind, "implement")
+
+        assert not isinstance(caught.value, CodingPreSpawnFailure)
+        child = captured["child"]
+        assert captured["launch_state"] == "LAUNCHED"
+        assert captured["process"]["pid"] == child["pid"]
+        assert captured["admissions"] == 1
+        entry = orchestrator.entry("P1")
+        execution = entry["execution"]
+        attempt_id = execution["id"]
+        assert entry["step_attempt_counts"]["code"] == 1
+        assert len([
+            item for item in entry["step_attempt_admissions"]
+            if item["attempt_id"] == attempt_id
+        ]) == 1
+        assert execution["launch_state"] == "LAUNCHED"
+        assert execution["process"]["pid"] == child["pid"]
+        assert execution["result"] is None
+        assert "coding_results" not in entry
+        assert probe_receipt.exists()
+        assert json.loads(probe_receipt.read_text())["status"] == 200
+        operation = FixtureStore(tmp_path / "state").read_operation(attempt_id)
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert operation["error"]["code"] == "FIXTURE_WORKLOAD_LAUNCH_FAILED"
+        assert operation["workload"]["launched"] is True
+        assert operation["workload"]["process"]["pid"] == child["pid"]
+        assert process_status(operation["workload"]["process"]) == "EXITED"
+        report = report_path(
+            orchestrator.artifact("P1"), phase=kind,
+            fixup_number=entry["fixups"], attempt_id=attempt_id,
+        )
+        assert not report.exists()
 
 
 @pytest.mark.parametrize(("adapter_factory", "adapter_name"), _F2_ADAPTERS)

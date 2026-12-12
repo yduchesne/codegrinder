@@ -57,6 +57,15 @@ class AgentExecutionError(RuntimeError):
     provider_failure: str | None = None
 
 
+class CodingPreSpawnFailure(AgentExecutionError):
+    """Typed proof that a coding adapter failed before creating its child.
+
+    Only an adapter may raise this marker after directly observing that no
+    subprocess object exists. Cleanup must never infer this phase from message
+    text or another exception attribute.
+    """
+
+
 class ProviderDiagnosticError(AgentExecutionError):
     """A failed advisory invocation, with a non-sensitive diagnostic code."""
 
