@@ -1,9 +1,10 @@
-"""Non-destructive project initialization, without agents, Git or network."""
+"""Non-destructive project initialization and versioned seed-file policy."""
 from __future__ import annotations
 
 import contextlib
 import io
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -75,6 +76,47 @@ class TestInitialization(unittest.TestCase):
         self.assertIsNone(config.roadmap_path)
         self.assertIsNone(config.guide_path)
         self.assertEqual(target / ".codegrinder/prompts", config.prompt_directory)
+
+    def test_seeded_project_inputs_are_not_gitignored(self):
+        # Use a disposable Git repository with the shipped ignore rules;
+        # --no-index also detects exclusions for already tracked paths.
+        repository = Path(__file__).resolve().parents[1]
+        target = self.root / "versioned-project"
+        initialize_project(target)
+        (target / ".gitignore").write_bytes((repository / ".gitignore").read_bytes())
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-c", f"core.excludesFile={os.devnull}", *args],
+                cwd=target, env=env, capture_output=True, text=True, check=False,
+            )
+
+        created = git("init", "--quiet", "--template=")
+        self.assertEqual(0, created.returncode, created.stderr)
+        prompt_root = target / ".codegrinder/prompts"
+        seeds = ["grind.toml", *sorted(
+            path.relative_to(target).as_posix()
+            for path in prompt_root.rglob("*") if path.is_file()
+        )]
+        self.assertGreater(len(seeds), 1)
+        visible = git("check-ignore", "--no-index", "--", *seeds)
+        self.assertEqual(1, visible.returncode, visible.stdout + visible.stderr)
+        staged = git("add", "--", *seeds)
+        self.assertEqual(0, staged.returncode, staged.stderr)
+        indexed = git("ls-files")
+        self.assertEqual(0, indexed.returncode, indexed.stderr)
+        self.assertEqual(set(seeds), set(indexed.stdout.splitlines()))
+
+        # Preserve the existing protection for runtime output and secrets,
+        # even inside the now-trackable project directory.
+        private = ["codegrinder-state/state.json", ".local-state/state.json",
+                   ".codegrinder/prompts/.env", ".codegrinder/prompts/private.key",
+                   ".codegrinder/prompts/run.log"]
+        ignored = git("check-ignore", "--no-index", "--", *private)
+        self.assertEqual(0, ignored.returncode, ignored.stderr)
+        self.assertEqual(set(private), set(ignored.stdout.splitlines()))
 
     def test_target_paths_and_idempotent_preservation(self):
         target = self.root / "nested" / "my project"

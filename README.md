@@ -114,7 +114,9 @@ authentication, a roadmap, or an authoring guide.
         │   ├── general.prompt.txt
         │   └── replan/
         │       └── general.prompt.txt
-        └── review/
+        ├── review/
+        │   └── general.prompt.txt
+        └── blocker/
             └── general.prompt.txt
 ```
 
@@ -123,7 +125,12 @@ defaults; the example roadmap and authoring guide paths are commented out
 until you configure them. Only the roadmap path must be supplied. The packaged
 planning authoring guide and supported supplemental templates are copied
 byte-for-byte, preserving their relative paths and filenames.
-The copies become project-local overrides.
+The copies become project-local overrides. Review and commit the nonsecret
+`grind.toml` and `.codegrinder/` directory to source control alongside the
+roadmap so the project's instructions are reproducible. Do not ignore the
+entire `.codegrinder/` directory or store credentials there. Runtime state,
+worktrees, session traces and logs remain outside the checkout in the
+per-workflow XDG state directory.
 
 Initialization creates missing directories and files only. Existing
 regular files (including customized guides, prompts, and even invalid TOML)

@@ -157,6 +157,12 @@ The packaged `pr_planning_authoring_guide.md` and all supported packaged
 relative directories, filenames and bytes. Empty or unsupported template directories are not copied. Existing
 regular files are preserved, including customized authoring guides,
 custom prompts and existing TOML.
+Commit the nonsecret `grind.toml` and `.codegrinder/` directory with the
+project's roadmap. The local guide and supplemental templates deliberately
+override packaged defaults; they are versioned project inputs, not
+generated runtime state. Remove any obsolete blanket ignore rule for
+`.codegrinder/`. Keep credentials out of these files and keep generated
+workflow state, worktrees and logs in the external state directory.
 Initialization does not parse, merge or repair an existing configuration.
 Even if it specifies an alternate prompt directory, initialization always
 seeds the default project-local directory. An explicit `--conf` is not
