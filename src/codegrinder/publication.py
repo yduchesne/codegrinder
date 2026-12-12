@@ -95,9 +95,15 @@ def origin_repository(wt: Path, git_fn: Callable) -> str:
     return origin
 
 
-def lookup_pr(wt: Path, branch: str, repository: str, run_fn: Callable) -> dict | None:
-    # An unsuccessful view is NOT evidence of absence. Only an explicitly
-    # successful, unambiguous list query may authorize initial PR creation.
+def lookup_pr(wt: Path, branch: str, repository: str, run_fn: Callable, *,
+              ignore_closed_history: bool = False) -> dict | None:
+    """Select the latest PR by repository-assigned number, not response order.
+
+    Closed historical rows do not hide a newer open PR. Multiple live PRs
+    or a truncated result remain unsafe. Only a fresh publication may
+    disregard an entirely closed, unmerged history.
+    """
+    # An unsuccessful list is NOT evidence of absence.
     result = run_fn(["gh", "pr", "list", "--repo", repository, "--state", "all", "--head", branch,
                      "--json", FIELDS, "--limit", "100"], wt, timeout=30, check=False)
     if result.returncode:
@@ -108,23 +114,47 @@ def lookup_pr(wt: Path, branch: str, repository: str, run_fn: Callable) -> dict 
         raise PublicationError("PUBLISH_PR_RESPONSE_INVALID") from exc
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise PublicationError("PUBLISH_PR_RESPONSE_INVALID")
-    if len(rows) > 1:
+    # A full page may hide an older live or merged PR. Refuse rather
+    # than treating a partial history as a definitive absence.
+    if len(rows) >= 100:
         raise PublicationError("PUBLISH_PR_AMBIGUOUS")
     if not rows:
         return None
-    row = rows[0]
-    if (type(row.get("number")) is not int or row["number"] < 1
-            or not isinstance(row.get("url"), str) or not row["url"].startswith("https://")
-            or not sha_valid(row.get("headRefOid"))
-            or not isinstance(row.get("baseRefName"), str)
-            or not isinstance(row.get("headRefName"), str)
-            or row.get("state") not in ("OPEN", "CLOSED", "MERGED")
-            or type(row.get("isCrossRepository")) is not bool):
-        raise PublicationError("PUBLISH_PR_RESPONSE_INVALID")
-    expected_url = f"https://{repository}/pull/{row['number']}"
-    if row["url"].lower() != expected_url.lower():
-        raise PublicationError("PUBLISH_PR_REPOSITORY_MISMATCH")
-    return row
+    numbers: set[int] = set()
+    for row in rows:
+        if (type(row.get("number")) is not int or row["number"] < 1
+                or row["number"] in numbers
+                or not isinstance(row.get("url"), str) or not row["url"].startswith("https://")
+                or not sha_valid(row.get("headRefOid"))
+                or not isinstance(row.get("baseRefName"), str)
+                or not isinstance(row.get("headRefName"), str)
+                or row.get("state") not in ("OPEN", "CLOSED", "MERGED")
+                or type(row.get("isCrossRepository")) is not bool):
+            raise PublicationError("PUBLISH_PR_RESPONSE_INVALID")
+        numbers.add(row["number"])
+        expected_url = f"https://{repository}/pull/{row['number']}"
+        if row["url"].lower() != expected_url.lower():
+            raise PublicationError("PUBLISH_PR_REPOSITORY_MISMATCH")
+    latest = max(rows, key=lambda row: row["number"])
+    opened = [row for row in rows if row["state"] == "OPEN"]
+    if len(opened) > 1 or (opened and latest["state"] != "OPEN"):
+        raise PublicationError("PUBLISH_PR_AMBIGUOUS")
+    if latest["state"] == "CLOSED":
+        # Do not create a duplicate of previously merged work, or infer
+        # ownership of a fork's closed PR from a matching branch name.
+        if any(row["state"] != "CLOSED" or row["isCrossRepository"]
+               or row["headRefName"] != branch for row in rows):
+            raise PublicationError("PUBLISH_PR_AMBIGUOUS")
+        if ignore_closed_history:
+            return None
+    return latest
+
+
+def closed_history_reusable(info: dict | None, *, branch: str, base: str) -> bool:
+    """The latest row represents exclusively closed same-repo history."""
+    return bool(info is not None and info["state"] == "CLOSED"
+                and info["headRefName"] == branch and info["baseRefName"] == base
+                and not info["isCrossRepository"])
 
 
 def check_identity(info: dict, *, sha: str, branch: str, base: str,
@@ -156,7 +186,8 @@ def confirm(wt: Path, *, sha: str, branch: str, base: str,
         if remote != sha:
             raise PublicationError(f"PUBLISH_REMOTE_HEAD_MISMATCH: expected_head={sha} observed_head={_token(remote)}")
         try:
-            observed = lookup_pr(wt, branch, repository, run_fn)
+            observed = lookup_pr(wt, branch, repository, run_fn,
+                                 ignore_closed_history=number is None and prior_head is None)
         except (subprocess.TimeoutExpired, OSError):
             observed = None
         except PublicationError as exc:
