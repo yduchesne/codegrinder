@@ -102,9 +102,10 @@ class TestCodexCoding(unittest.TestCase):
             attempt_id="PR-1-00000001",
         )
 
-    def invoke(self, process: Process):
+    def invoke(self, process: Process, *, environment=None):
         async def spawn(*args, **kwargs):
             self.assertEqual("codex", args[0])
+            self.assertEqual(environment, kwargs["env"])
             self.assertEqual("exec", args[1])
             self.assertIn("--json", args)
             self.assertIn("--ephemeral", args)
@@ -119,6 +120,20 @@ class TestCodexCoding(unittest.TestCase):
             side_effect=spawn,
         ):
             return self.adapter.execute(self.task)
+
+    def test_coding_environment_is_exact_and_not_in_argv_or_result(self):
+        environment = {"PATH": "/usr/bin", "FIXTURE_SENTINEL": "secret-fixture-value"}
+        self.task = CodingTask(
+            self.root, "PR-1", "code", "Follow the frozen plan; do not reveal secrets.",
+            self.root / "artifacts", self.root / "state", 0, 5,
+            self.progress.append, "PR-1-00000001", environment=environment,
+        )
+        source = successful_stream()
+        result = self.invoke(Process(source), environment=environment)
+        self.assertEqual("COMPLETED", result.status)
+        self.assertNotIn("secret-fixture-value", " ".join(source.decode().split()))
+        self.assertNotIn("secret-fixture-value", json.dumps(result.__dict__))
+        self.assertNotIn("secret-fixture-value", Path(result.progress_path).read_text())
 
     def test_terminal_jsonl_result_report_and_private_provenance(self):
         source = successful_stream()

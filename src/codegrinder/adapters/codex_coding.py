@@ -14,12 +14,16 @@ from dataclasses import asdict, dataclass
 
 from ..coding_reports import CodingReportError, persist_report, report_path
 from ..interfaces import (
-    AgentExecutionError, CodingProgress, CodingResult, CodingTask, PreflightResult, PreflightTask,
-    ProviderDiagnosticTask,
+    AgentExecutionError, CodingProgress, CodingResult, CodingTask, FixtureQualificationTask,
+    PreflightResult, PreflightTask, ProviderDiagnosticTask,
 )
 from ..authentication import AuthTarget, runtime_failure, wait_with_health
 from ..prompt_artifacts import verified_prompt
 from .codex import CodexAdapter
+from .native_probe import (
+    FixtureProbeFailure, parse_probe_stream, probe_environment, probe_prompt,
+    run_probe_process, validate_codex_probe,
+)
 from .pi import _private_binary, _terminate_process
 
 
@@ -49,6 +53,35 @@ class CodexCodingAdapter:
     def assess_provider_notice(self, task: ProviderDiagnosticTask) -> object:
         return CodexAdapter(self.model, self.reasoning_effort, self.executable).assess_provider_notice(task)
 
+    def _argv(self) -> list[str]:
+        return [
+            self.executable, "exec", "--json", "--ephemeral",
+            "--sandbox", "workspace-write",
+            "--model", self.model,
+            "-c", f"model_reasoning_effort={self.reasoning_effort}", "-",
+        ]
+
+    @staticmethod
+    def _environment(environment: object | None) -> dict[str, str] | None:
+        if environment is None:
+            return None
+        if not isinstance(environment, dict):
+            raise CodexCodingError("CODEX_CODING_ENVIRONMENT_INVALID")
+        return dict(environment)
+
+    def qualify_fixture(self, task: FixtureQualificationTask) -> None:
+        """Prove the selected Codex workspace-write boundary can reach a fixture."""
+        if not isinstance(task, FixtureQualificationTask):
+            raise FixtureProbeFailure()
+        base = task.environment if task.environment is not None else os.environ
+        environment = probe_environment(base, task.marker, task.url)
+        output = run_probe_process(
+            self._argv(), cwd=task.worktree, input_text=probe_prompt(),
+            environment=environment, timeout_seconds=task.timeout_seconds,
+        )
+        events = parse_probe_stream(output)
+        validate_codex_probe(events, task.marker)
+
     def execute(self, task: CodingTask) -> CodingResult:
         return asyncio.run(self.execute_async(task))
 
@@ -67,17 +100,14 @@ class CodexCodingAdapter:
             task.artifacts, phase=task.phase,
             fixup_number=task.fixup_number, attempt_id=task.attempt_id,
         )
-        args = [
-            self.executable, "exec", "--json", "--ephemeral",
-            "--sandbox", "workspace-write",
-            "--model", self.model,
-            "-c", f"model_reasoning_effort={self.reasoning_effort}", "-",
-        ]
+        args = self._argv()
+        environment = self._environment(task.environment)
         try:
             process = await asyncio.create_subprocess_exec(
                 *args, cwd=str(task.worktree),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, start_new_session=True,
+                env=environment,
             )
         except OSError as exc:
             raise CodexCodingError("CODEX_CODING_LAUNCH_FAILED") from exc

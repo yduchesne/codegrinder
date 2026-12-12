@@ -14,12 +14,16 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ..interfaces import (
-    AgentExecutionError, CodingProgress, CodingResult, CodingTask, PreflightTask, PreflightResult,
-    ProviderDiagnosticError, ProviderDiagnosticTask,
+    AgentExecutionError, CodingProgress, CodingResult, CodingTask, FixtureQualificationTask,
+    PreflightTask, PreflightResult, ProviderDiagnosticError, ProviderDiagnosticTask,
 )
 from ..coding_reports import CodingReportError, extract_final_report, persist_report, report_path
 from ..authentication import AuthTarget, auth_code, pi_event_auth_code, runtime_failure, wait_with_health
 from ..prompt_artifacts import read_snapshot, verified_prompt
+from .native_probe import (
+    FixtureProbeFailure, parse_probe_stream, probe_environment, probe_prompt,
+    run_probe_process, validate_pi_probe,
+)
 
 
 def classify_provider_error(value: object) -> str | None:
@@ -350,6 +354,45 @@ class PiAdapter:
         except (PiAdapterError, ValueError, UnicodeError, RecursionError) as exc:
             raise ProviderDiagnosticError("PROVIDER_ASSESSMENT_INVALID") from exc
 
+    def _coding_argv(self, session_dir: Path) -> list[str]:
+        return [
+            self.executable, "--mode", "json", "--provider", self.provider,
+            "--model", self.model, "--thinking", self.reasoning_effort,
+            "--session-dir", str(session_dir),
+        ]
+
+    @staticmethod
+    def _environment(environment: object | None) -> dict[str, str] | None:
+        if environment is None:
+            return None
+        if not isinstance(environment, dict):
+            raise PiAdapterError("PI_ENVIRONMENT_INVALID")
+        return dict(environment)
+
+    def qualify_fixture(self, task: FixtureQualificationTask) -> None:
+        """Prove the selected Pi JSON launch boundary can reach a fixture."""
+        if not isinstance(task, FixtureQualificationTask):
+            raise FixtureProbeFailure()
+        session_dir = task.state_dir / "pi-qualification"
+        session_dir.mkdir(parents=True, exist_ok=True)
+        base = task.environment if task.environment is not None else os.environ
+        environment = probe_environment(base, task.marker, task.url)
+        output = run_probe_process(
+            self._coding_argv(session_dir), cwd=task.worktree, input_text=probe_prompt(),
+            environment=environment, timeout_seconds=task.timeout_seconds,
+        )
+        events = parse_probe_stream(output)
+        validate_pi_probe(events, task.marker)
+        completion = PiCompletion(
+            expected_provider=self.provider, expected_model=self.model,
+        )
+        try:
+            for event in events:
+                completion.observe(dict(event))
+            completion.finish()
+        except PiCompletionError:
+            raise FixtureProbeFailure() from None
+
     def execute(self, task: CodingTask) -> CodingResult:
         """Sync compatibility wrapper; async hosts should await execute_async()."""
         return asyncio.run(self.execute_async(task))
@@ -370,11 +413,8 @@ class PiAdapter:
             task.artifacts, phase=task.phase,
             fixup_number=task.fixup_number, attempt_id=task.attempt_id,
         )
-        args = [
-            self.executable, "--mode", "json", "--provider", self.provider,
-            "--model", self.model, "--thinking", self.reasoning_effort,
-            "--session-dir", str(session_dir),
-        ]
+        args = self._coding_argv(session_dir)
+        environment = self._environment(task.environment)
         payload = verified_prompt(task.prompt, task.prompt_input).encode("utf-8")
         try:
             # Pi reads non-TTY stdin in JSON mode. A private temporary file
@@ -386,7 +426,7 @@ class PiAdapter:
                 process = await asyncio.create_subprocess_exec(
                     *args, cwd=str(task.worktree), stdin=input_file,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
+                    start_new_session=True, env=environment,
                 )
         except OSError as exc:
             raise PiAdapterError("PI_LAUNCH_FAILED") from exc

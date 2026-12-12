@@ -97,15 +97,25 @@ class TestPiStream(unittest.TestCase):
         )
         self.adapter = PiAdapter(provider="test-provider", model="test-model")
 
-    def invoke(self, fake: FakeProcess):
+    def invoke(self, fake: FakeProcess, *, environment=None):
         async def spawn(*args, **kwargs):
             self.assertEqual("pi", args[0])
+            self.assertEqual(environment, kwargs["env"])
             self.assertIn("test-model", args)
             self.assertNotIn(self.task.prompt, args)
             self.assertEqual(self.task.prompt.encode("utf-8"), kwargs["stdin"].read())
             return fake
         with patch("codegrinder.adapters.pi.asyncio.create_subprocess_exec", side_effect=spawn):
             return self.adapter.execute(self.task)
+
+    def test_fixture_environment_is_exact_and_not_in_argv_or_result(self):
+        environment = {"PATH": "/usr/bin", "FIXTURE_SENTINEL": "secret-fixture-value"}
+        self.task = replace(self.task, environment=environment)
+        result = self.invoke(FakeProcess(good_events()), environment=environment)
+        self.assertEqual("COMPLETED", result.status)
+        self.assertNotIn("secret-fixture-value", json.dumps(result.__dict__))
+        self.assertNotIn("secret-fixture-value", Path(result.stdout_path).read_text())
+        self.assertNotIn("secret-fixture-value", Path(result.progress_path).read_text())
 
     def test_streamed_progress_result_and_private_logs(self):
         output = good_events()

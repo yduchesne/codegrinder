@@ -20,7 +20,6 @@ from codegrinder import engine, fixture_attestation, fixture_lifecycle, fixture_
 from codegrinder.fixture_lifecycle import (
     SCHEMA_V1,
     SCHEMA_V2,
-    FixtureExecutionError,
     FixtureLifecycleError,
     FixtureManager,
     FixturePhase,
@@ -1728,7 +1727,7 @@ def test_e4_probe_only_parses_but_cannot_reach_a_workload(env, tmp_path):
         records=[{"schema": SCHEMA_V2, "isolation": {"mode": "probe-only"}}],
         connections=(FixtureConnection({}),),
     )
-    with pytest.raises(FixtureExecutionError, match="FIXTURE_ADMISSION_FAILED"):
+    with pytest.raises(FixturePreparationError, match="FIXTURE_ADMISSION_FAILED"):
         session.run_workload(
             qualify=lambda connections: callbacks.append("qualify"),
             admit=lambda: callbacks.append("admit"),

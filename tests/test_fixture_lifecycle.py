@@ -6020,3 +6020,107 @@ def test_second_marker_directory_fsync_failure_retains_unproven_scratch(
         assert second_path.stat().st_ino == before_inode
         assert sorted((path.name, path.read_bytes()) for path in second_path.iterdir()) == before_bytes
         assert env.ledger == []
+
+
+# ---------------------------------------------------------------------------
+# FIXTURE-04 coding bridge: blocking child identity and cleanup authority
+# ---------------------------------------------------------------------------
+
+
+def test_fixture_coding_bridge_success_cleans_after_proven_exit(env):
+    callbacks: list[str] = []
+    result = object()
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+
+        def execute(started):
+            child = subprocess.Popen(["true"], start_new_session=True)
+            started(child.pid)
+            child.wait()
+            callbacks.append("execute")
+            return result
+
+        outcome = session.run_coding(
+            qualify=lambda connections: callbacks.append("qualify"),
+            admit=lambda: callbacks.append("admit"),
+            execute=execute,
+            quiesce=lambda identity, timeout: callbacks.append("quiesce"),
+        )
+    assert outcome.result is result
+    assert callbacks == ["qualify", "admit", "execute", "quiesce"]
+    assert len(env.compose.calls("destroy")) == 1
+    operation = read_operation(env, "D04-F-001-CODE")
+    assert operation["phase"] == FixturePhase.CLEANED.value
+    assert operation["workload"]["launched"] is True
+
+
+def test_fixture_coding_bridge_pre_spawn_failure_cleans_ready_resources(env):
+    class LaunchFailure(RuntimeError):
+        pass
+
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        with pytest.raises(LaunchFailure, match="PI_LAUNCH_FAILED"):
+            session.run_coding(
+                qualify=lambda connections: None,
+                admit=lambda: None,
+                execute=lambda started: (_ for _ in ()).throw(
+                    LaunchFailure("PI_LAUNCH_FAILED")
+                ),
+            )
+    operation = read_operation(env, "D04-F-001-CODE")
+    assert operation["phase"] == FixturePhase.CLEANED.value
+    assert operation["workload"] == {"launched": False, "process": None}
+    assert len(env.compose.calls("destroy")) == 1
+
+
+def test_fixture_coding_bridge_post_spawn_exit_cleans_then_reraises(env):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+
+        def execute(started):
+            child = subprocess.Popen(["true"], start_new_session=True)
+            started(child.pid)
+            child.wait()
+            raise RuntimeError("adapter failed after exit")
+
+        with pytest.raises(RuntimeError, match="adapter failed after exit"):
+            session.run_coding(
+                qualify=lambda connections: None, admit=lambda: None, execute=execute,
+            )
+    assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.CLEANED.value
+    assert len(env.compose.calls("destroy")) == 1
+
+
+@pytest.mark.parametrize("mode", ["survivor", "unknown"])
+def test_fixture_coding_bridge_surviving_descendant_or_unknown_identity_retains(env, mode):
+    with engine.single_runner(env.state):
+        session = prepare(
+            manager_for(env), env, operation_id=f"D04-F-{mode}-CODE",
+            specs={"container": owned_spec()},
+        )
+        children: list[subprocess.Popen] = []
+
+        def execute(started):
+            if mode == "unknown":
+                raise RuntimeError("failed before identity")
+            child = subprocess.Popen(
+                ["sh", "-c", "sleep 30 & exit 0"], start_new_session=True,
+            )
+            children.append(child)
+            started(child.pid)
+            child.wait()
+            raise RuntimeError("failed with survivor")
+
+        with pytest.raises((FixtureExecutionError, RuntimeError)):
+            session.run_coding(
+                qualify=lambda connections: None, admit=lambda: None, execute=execute,
+            )
+        operation = read_operation(env, f"D04-F-{mode}-CODE")
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+        assert env.compose.calls("destroy") == []
+        for child in children:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass

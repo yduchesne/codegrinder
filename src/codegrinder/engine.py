@@ -30,6 +30,12 @@ from . import config_history
 from .pr_identifiers import pr_identifier_key
 from .authoring_guides import guide_changed, resolve_authoring_guide, saved_guide, saved_guide_valid
 from .run_logging import WorkflowEventLogger, safe_error_code
+from .fixture_coding import (
+    FixtureCodingError, FixtureRuntime, build_fixture_child_environment,
+    fixture_health_urls, plan_fixture_exports,
+    preparation_failure_evidence, redacted_operation_record,
+)
+from .adapters.native_probe import marker_is_valid
 from .interfaces import (
     AgentExecutionError,
     PlanningStep,
@@ -40,6 +46,7 @@ from .interfaces import (
     CodingTask,
     CodingResult,
     CodingProgress,
+    FixtureQualificationTask,
     WorkflowContext,
     PreflightTask,
     PreflightResult,
@@ -338,7 +345,8 @@ class DefaultOrchestrator:
                  reviewer: ReviewStep | None = None,
                  blocker: BlockerStep | None = None,
                  selector: PRSelector | None = None,
-                 authentication: AuthenticationMonitor | None = None):
+                 authentication: AuthenticationMonitor | None = None,
+                 fixture_runtime: FixtureRuntime | None = None):
         repo, roadmap, state_dir, guide = (
             context.repo, context.roadmap, context.state_dir, context.guide
         )
@@ -346,6 +354,7 @@ class DefaultOrchestrator:
         if not convergence.valid_threshold(context.reassessment_after_cycles):
             raise StopWorkflow("CONFIG_INVALID: convergence reassessment threshold must be an integer 0..100")
         self.authentication = authentication
+        self.fixture_runtime = fixture_runtime
         self._failed_attempt_retries: dict[str, str] = {}
         self.attempt_limits = dict(context.attempt_limits or DEFAULT_MAX_ATTEMPTS)
         self.blocker = blocker
@@ -411,7 +420,9 @@ class DefaultOrchestrator:
         validate_roadmap(self.config)
         # FIXTURE-01 parses declarations but cannot run them. Never silently
         # execute a roadmap with fixture requirements before integration.
-        if context.fixture_specs or any("fixtures" in pr for pr in self.config["prs"]):
+        if fixture_runtime is None and (
+            context.fixture_specs or any("fixtures" in pr for pr in self.config["prs"])
+        ):
             raise StopWorkflow("FIXTURE_EXECUTION_UNAVAILABLE: fixture declarations are not executable until fixture lifecycle integration is complete")
         self.hash = hashlib.sha256(roadmap_bytes).hexdigest()
         self.definition_hash = roadmap_definition_sha256(self.config)
@@ -1016,6 +1027,25 @@ class DefaultOrchestrator:
                 raise StopWorkflow(str(exc)) from exc
             self._update_attempt(pid, baseline=baseline, worktree=str(wt))
 
+    def _require_unchanged_fixture_baseline(self, pid: str, wt: Path) -> None:
+        """Refuse fixture admission unless the saved worktree baseline is exact."""
+        record = self.entry(pid).get("execution")
+        baseline = record.get("baseline") if isinstance(record, dict) else None
+        if not isinstance(baseline, dict):
+            raise FixtureCodingError(
+                "FIXTURE_QUALIFICATION_FAILED: saved worktree baseline is unavailable"
+            )
+        try:
+            current = worktree_snapshot(wt, git)
+        except RecoveryError:
+            raise FixtureCodingError(
+                "FIXTURE_QUALIFICATION_FAILED: worktree baseline cannot be read"
+            ) from None
+        if current != baseline:
+            raise FixtureCodingError(
+                "FIXTURE_QUALIFICATION_FAILED: worktree baseline changed"
+            )
+
     def _coding_started(self, pid: str, process_pid: int) -> None:
         record = self.entry(pid).get("execution")
         if isinstance(record, dict) and record.get("status") == "RUNNING":
@@ -1125,10 +1155,226 @@ class DefaultOrchestrator:
                        duration_ms=int((time.monotonic()-started)*1000))
         return result
 
+    def _fixture_requirements(self, pid: str) -> list[str]:
+        for pr in self.config["prs"]:
+            if pr["id"] == pid:
+                value = pr.get("fixtures", [])
+                return value if isinstance(value, list) else []
+        return []
+
+    def _validate_coding_result(
+        self, pid: str, kind: str, attempt_id: str, selected: dict | None,
+        result: object,
+    ) -> CodingResult:
+        if not isinstance(result, CodingResult):
+            raise StopWorkflow("CODING_RESULT_INVALID: adapter did not return CodingResult")
+        if (result.status != "COMPLETED" or result.exit_code != 0
+                or result.pr_id != pid or result.phase != kind
+                or result.event_count < 1 or (
+                    bool(attempt_id) and result.attempt_id != attempt_id
+                )):
+            raise StopWorkflow("CODING_RESULT_INVALID: failed or inconsistent terminal result")
+        if selected is not None and (
+            result.adapter != selected["adapter"] or
+            result.model != selected["model"]
+        ):
+            raise StopWorkflow("CODING_RESULT_ADAPTER_MISMATCH")
+        verified_report(
+            result, self.artifact(pid), pr_id=pid, phase=kind,
+            fixup_number=self.entry(pid)["fixups"], attempt_id=attempt_id,
+        )
+        return result
+
+    def _record_fixture_failure(self, pid: str, exc: BaseException, session: object | None) -> None:
+        fixture = redacted_operation_record(session)
+        if fixture is not None:
+            try:
+                self._update_attempt(pid, fixture_operation=fixture)
+            except StopWorkflow:
+                pass
+        evidence = preparation_failure_evidence(exc)
+        if evidence is None or evidence.get("cleanup_phase") != "CLEANED":
+            return
+        operation_id = evidence.get("operation_id")
+        if not isinstance(operation_id, str):
+            return
+        entry = self.entry(pid)
+        admissions = entry.get("step_attempt_admissions", [])
+        record = entry.get("execution")
+        attempt_id = record.get("id") if isinstance(record, dict) else None
+        if attempt_id != operation_id:
+            return
+        if any(isinstance(item, dict) and item.get("attempt_id") == attempt_id
+               for item in admissions):
+            return
+        try:
+            self._update_attempt(pid, fixture_pre_admission_failure={
+                "operation_id": operation_id,
+                "cleanup_phase": "CLEANED",
+                "code": evidence.get("code"),
+            })
+        except StopWorkflow:
+            pass
+
+    def _coding_with_fixtures(
+        self, wt: Path, pid: str, kind: str, prompt: str, *,
+        requirements: list[str], sources: list[dict] | None = None,
+    ) -> CodingResult:
+        runtime = self.fixture_runtime
+        if runtime is None:
+            raise StopWorkflow(
+                "FIXTURE_EXECUTION_UNAVAILABLE: fixture declarations are not executable "
+                "until fixture lifecycle integration is complete"
+            )
+        stage = "CODE" if kind == "code" else "CODE_FIXUP"
+        attempt = self.entry(pid).get("execution")
+        if not isinstance(attempt, dict) or attempt.get("status") != "RUNNING":
+            raise StopWorkflow("FIXTURE_ATTEMPT_REQUIRED: fixture coding requires a journaled Step Attempt")
+        attempt_id = attempt.get("id")
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise StopWorkflow("FIXTURE_ATTEMPT_REQUIRED: fixture coding requires a Step Attempt identity")
+        coder, selected, matched = self.coder, None, None
+        if self.routing_active:
+            coder, selected, matched = self._selected_adapter(pid, "code")
+        if coder is None:
+            raise StopWorkflow("AGENT_NOT_CONFIGURED: code")
+        qualify_fixture = getattr(coder, "qualify_fixture", None)
+        if not callable(qualify_fixture):
+            raise StopWorkflow("FIXTURE_QUALIFICATION_FAILED: selected adapter has no native probe")
+        if self.routing_active or (
+            self.context.coding_settings.backoff.enabled and provider_backoff.supports(coder)
+        ):
+            self._preflight_selected("code", coder)
+        # Spend no fixture resource before the code budget is still available.
+        self._check_attempt_budget(pid, "code")
+        specs = self.context.fixture_specs or {}
+        if not isinstance(specs, dict):
+            raise StopWorkflow("FIXTURE_CONFIG_INVALID: fixture specs are invalid")
+        ambient = dict(runtime.ambient())
+        try:
+            plan_fixture_exports(requirements, specs, ambient)
+        except FixtureCodingError:
+            raise
+        item = self._persist_step_prompt(pid, kind, coder, selected, prompt, sources)
+        started = time.monotonic()
+        session = None
+        try:
+            selection = runtime.source_selector(self.repo, self.config["base_branch"])
+            session = runtime.manager.prepare_v2(
+                operation_id=attempt_id,
+                pr_id=pid,
+                stage=stage,
+                fixture_ids=requirements,
+                specs=specs,
+                selection=selection,
+                attestor=runtime.attestor,
+                allocator=runtime.allocator,
+                ambient=ambient,
+            )
+            captured: dict[str, dict[str, str]] = {}
+
+            def qualify(connections: tuple) -> None:
+                environment = build_fixture_child_environment(
+                    requirements, specs, connections, ambient,
+                )
+                targets = fixture_health_urls(requirements, specs, connections)
+                blocked: set[str] = set()
+                for fixture_id in requirements:
+                    selected_spec = specs[fixture_id]
+                    blocked.update(selected_spec.exports)
+                    declared = selected_spec.settings.get("environment")
+                    if isinstance(declared, (list, tuple)):
+                        blocked.update(name for name in declared if isinstance(name, str))
+                probe_base = {
+                    name: value for name, value in ambient.items() if name not in blocked
+                }
+                marker = runtime.marker_factory()
+                if not marker_is_valid(marker):
+                    raise FixtureCodingError(
+                        "FIXTURE_QUALIFICATION_FAILED: probe marker is invalid"
+                    )
+                for url in targets:
+                    qualify_fixture(FixtureQualificationTask(
+                        worktree=wt, state_dir=self.state_dir, url=url, marker=marker,
+                        timeout_seconds=min(self.config["command_timeout_seconds"], 90),
+                        environment=probe_base,
+                    ))
+                    self._require_unchanged_fixture_baseline(pid, wt)
+                captured["environment"] = environment
+
+            def admit() -> None:
+                self._require_unchanged_fixture_baseline(pid, wt)
+                self._admit_agent_attempt(
+                    pid, "code", selected=selected, matched_threshold=matched,
+                )
+
+            self.logs.emit("STEP_START", pr_id=pid, step=kind,
+                           state=self.entry(pid)["stage"], disposition="STARTED")
+
+            def execute(started_callback) -> CodingResult:
+                environment = captured.get("environment")
+                if not isinstance(environment, dict):
+                    raise FixtureCodingError(
+                        "FIXTURE_QUALIFICATION_FAILED: coding environment is not qualified"
+                    )
+                self._update_attempt(pid, launch_state="LAUNCHING")
+                return coder.execute(CodingTask(
+                    worktree=wt, pr_id=pid, phase=kind, prompt=prompt,
+                    artifacts=self.artifact(pid), state_dir=self.state_dir,
+                    fixup_number=self.entry(pid)["fixups"],
+                    timeout_seconds=self.config["command_timeout_seconds"],
+                    on_progress=lambda event: self._coding_progress(pid, kind, event),
+                    attempt_id=attempt_id,
+                    on_process_started=started_callback,
+                    prompt_input=item, environment=environment,
+                    **self._health_options(pid, coder),
+                ))
+
+            outcome = session.run_coding(
+                qualify=qualify,
+                admit=admit,
+                execute=execute,
+                on_process_started=lambda child: self._coding_started(pid, child),
+            )
+            result = self._validate_coding_result(pid, kind, attempt_id, selected, outcome.result)
+            ent = self.entry(pid)
+            ent.pop("provider_backoff", None)
+            ent["latest_coding_attempt"] = attempt_id
+            ent.setdefault("coding_results", []).append(asdict(result))
+            self._update_attempt(
+                pid, result=asdict(result),
+                fixture_operation=outcome.redacted,
+            )
+        except Exception as exc:
+            self._record_fixture_failure(pid, exc, session)
+            self.logs.emit("STEP_FINISH", pr_id=pid, step=kind,
+                           state=self.entry(pid)["stage"], disposition="FAILED",
+                           level="ERROR", duration_ms=int((time.monotonic()-started)*1000),
+                           error_code=safe_error_code(exc))
+            raise
+        except BaseException as exc:
+            self._record_fixture_failure(pid, exc, session)
+            raise
+        self.logs.emit("STEP_FINISH", pr_id=pid, step=kind,
+                       state=self.entry(pid)["stage"], disposition="SUCCEEDED",
+                       duration_ms=int((time.monotonic()-started)*1000))
+        return result
+
+    def _coding_progress(self, pid: str, kind: str, event: CodingProgress) -> None:
+        if not isinstance(event, CodingProgress) or event.pr_id != pid or event.phase != kind:
+            raise StopWorkflow("CODING_PROGRESS_INVALID")
+        self.logs.emit("CODING_PROGRESS", pr_id=pid, step=kind,
+                       state=self.entry(pid)["stage"], disposition=event.event_type)
+
     def _coding(self, wt: Path, pid: str, kind: str, prompt: str, *,
                 sources: list[dict] | None = None) -> CodingResult:
         if self.coder is None:
             raise StopWorkflow("AGENT_NOT_CONFIGURED: code")
+        requirements = self._fixture_requirements(pid)
+        if requirements:
+            return self._coding_with_fixtures(
+                wt, pid, kind, prompt, requirements=requirements, sources=sources,
+            )
 
         def progress(event: CodingProgress) -> None:
             if not isinstance(event, CodingProgress) or event.pr_id != pid or event.phase != kind:

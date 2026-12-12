@@ -38,6 +38,7 @@ testpaths = ["tests"]
 addopts = "-ra --strict-markers --cov=codegrinder --cov-report=term-missing --cov-report=xml --cov-fail-under=85"
 markers = [
     "fixture_runtime: requires rootless Podman 4.9.3 and the pinned RustFS image; run through scripts/test-fixtures.sh",
+    "native_fixture_cli: requires authenticated installed Codex and Pi CLIs plus the fixture runtime; run through scripts/qualify-native-coding-fixtures.sh",
 ]
 
 [tool.coverage.run]

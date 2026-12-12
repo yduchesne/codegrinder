@@ -1,0 +1,1336 @@
+"""Deterministic FIXTURE-04 native-coding boundary tests.
+
+The provider, manager, session, journal and real child-process identity are
+real. Only the model adapter is a deterministic local process. Actual installed
+CLI qualification lives in ``test_fixture_native_cli.py``.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from codegrinder import engine
+from codegrinder.adapters.codex_coding import CodexCodingAdapter
+from codegrinder.adapters.pi import PiAdapter
+from codegrinder.adapters.native_probe import (
+    FixtureProbeFailure,
+    parse_probe_stream,
+    probe_environment,
+    run_probe_process,
+    validate_codex_probe,
+    validate_pi_probe,
+)
+from codegrinder.coding_reports import persist_report, report_path
+from codegrinder.fixture_coding import (
+    FixtureCodingError,
+    FixtureRuntime,
+    build_fixture_child_environment,
+    cleaned_pre_admission_retry,
+    fixture_health_urls,
+    plan_fixture_exports,
+    select_trusted_base,
+    validate_fixture_connections,
+)
+from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
+from codegrinder.fixture_lifecycle import (
+    FixtureManager,
+    FixturePhase,
+    FixturePreparationError,
+    FixtureRegistry,
+    FixtureStore,
+)
+from codegrinder.fixture_provider import (
+    FixtureConnection,
+    FixtureHandle,
+    FixtureOwnership,
+)
+from codegrinder.fixture_spec import parse_fixture_specs
+from codegrinder.interfaces import (
+    FIXTURE_PROBE_COMMAND,
+    FIXTURE_PROBE_MARKER_ENV,
+    FIXTURE_PROBE_URL_ENV,
+    CodingResult,
+    CodingTask,
+    FixtureQualificationTask,
+    PreflightResult,
+)
+
+from fixture_podman_support import make_repo
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _spec(fixture_id: str = "rustfs", *, exports: dict | None = None,
+          env: str = "FIXTURE_ENDPOINT") -> object:
+    definition = {
+        "provider": "external",
+        "startup_timeout_seconds": 60,
+        "settings": {
+            "environment": ["FIXTURE_ENDPOINT", "FIXTURE_REGION",
+                            "FIXTURE_ACCESS_KEY", "FIXTURE_SECRET_KEY"],
+            "isolation": {"mode": "s3-bucket", "namespace_export": "FIXTURE_BUCKET"},
+        },
+        "readiness": {
+            "type": "s3", "health_path": "/health",
+            "endpoint": "${env.FIXTURE_ENDPOINT}",
+            "region": "${env.FIXTURE_REGION}",
+            "access_key": "${env.FIXTURE_ACCESS_KEY}",
+            "secret_key": "${env.FIXTURE_SECRET_KEY}",
+        },
+        "exports": exports or {
+            "FIXTURE_ENDPOINT": "${env.FIXTURE_ENDPOINT}",
+            "FIXTURE_REGION": "${env.FIXTURE_REGION}",
+            "FIXTURE_BUCKET": "${namespace}",
+            "FIXTURE_ACCESS_KEY": "${env.FIXTURE_ACCESS_KEY}",
+            "FIXTURE_SECRET_KEY": "${env.FIXTURE_SECRET_KEY}",
+        },
+    }
+    return parse_fixture_specs({fixture_id: definition})[fixture_id]
+
+
+def _ambient(endpoint: str) -> dict[str, str]:
+    return {
+        "FIXTURE_ENDPOINT": endpoint,
+        "FIXTURE_REGION": "us-east-1",
+        "FIXTURE_ACCESS_KEY": "ambient-access-sentinel",
+        "FIXTURE_SECRET_KEY": "ambient-secret-sentinel",
+        "UNRELATED_SENTINEL": "unrelated-sentinel",
+    }
+
+
+class HealthServer:
+    def __init__(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.requests: list[tuple[str, str]] = []
+        requests = self.requests
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return None
+
+            def do_GET(self):  # noqa: N802 - stdlib hook
+                requests.append((self.path, self.headers.get("Host", "")))
+                body = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    @property
+    def endpoint(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+class FakeExternalProvider:
+    def __init__(self):
+        self.calls: list[tuple] = []
+        self.fail_validate: Exception | None = None
+
+    def validate(self, spec):
+        self.calls.append(("validate", spec.fixture_id))
+        if self.fail_validate is not None:
+            raise self.fail_validate
+
+    def provision(self, spec, context):
+        self.calls.append(("provision", spec.fixture_id, context.instance_id))
+        return FixtureHandle(
+            spec.fixture_id, spec.provider, context.instance_id,
+            FixtureOwnership.EXTERNAL, ("resource-" + context.instance_id,),
+        )
+
+    def await_ready(self, handle, context):
+        self.calls.append(("ready", handle.fixture_id))
+        assert context.resolved_inputs is not None
+        return FixtureConnection(context.resolved_inputs.exports)
+
+    def inspect(self, spec, context):
+        return "ABSENT"
+
+    def destroy(self, spec, context):
+        self.calls.append(("destroy", spec.fixture_id))
+
+
+class RecordingCoder:
+    supports_provider_backoff = False
+
+    def __init__(self, *, qualify: bool = True, fail_execute: Exception | None = None):
+        self.tasks: list[CodingTask] = []
+        self.qualifications: list[FixtureQualificationTask] = []
+        self.qualify = qualify
+        self.fail_execute = fail_execute
+        self.child_pids: list[int] = []
+
+    def identity(self) -> dict[str, str]:
+        return {"adapter": "pi", "provider": "test-provider", "model": "test-model",
+                "reasoning_effort": "high"}
+
+    def preflight(self, task):
+        return PreflightResult.passed()
+
+    def qualify_fixture(self, task: FixtureQualificationTask) -> None:
+        self.qualifications.append(task)
+        if not self.qualify:
+            raise FixtureProbeFailure()
+        import urllib.request
+
+        assert urllib.request.urlopen(task.url, timeout=5).status == 200
+
+    def execute(self, task: CodingTask) -> CodingResult:
+        self.tasks.append(task)
+        child = subprocess.Popen(["true"], start_new_session=True)
+        self.child_pids.append(child.pid)
+        if task.on_process_started is not None:
+            task.on_process_started(child.pid)
+        child.wait()
+        if self.fail_execute is not None:
+            raise self.fail_execute
+        final = report_path(
+            task.artifacts, phase=task.phase,
+            fixup_number=task.fixup_number, attempt_id=task.attempt_id,
+        )
+        digest = persist_report(final, "fixture coding report")
+        return CodingResult(
+            pr_id=task.pr_id, phase=task.phase, adapter="pi", model="test-model",
+            status="COMPLETED", exit_code=0, duration_seconds=0.1,
+            event_count=1, tool_calls=1, failed_tools=0, session_id=None,
+            stdout_path=str(task.artifacts / "stdout"), stderr_path=str(task.artifacts / "stderr"),
+            progress_path=str(task.artifacts / "progress"),
+            attempt_id=task.attempt_id, final_report_path=str(final),
+            final_report_sha256=digest,
+        )
+
+
+def _runtime(tmp_path: Path, gitrepo, provider: FakeExternalProvider, ambient: dict[str, str]):
+    state = tmp_path / "state"
+    registry = FixtureRegistry({"external": provider}, v2_only={"external"})
+    manager = FixtureManager(state_dir=state, registry=registry)
+    return FixtureRuntime(
+        manager=manager,
+        attestor=RestrictedComposeCompiler(),
+        allocator=TrustedBindingAllocator(lambda variables: [45000 + index for index in range(len(variables))]),
+        source_selector=lambda _repo, _base: gitrepo.selection(),
+        ambient=lambda: dict(ambient),
+        marker_factory=lambda: "fixture-marker-sentinel",
+    )
+
+
+ROADMAP = """# Fixture roadmap
+
+version: 2
+roadmap-revision: v1
+base-branch: main
+command-timeout-seconds: 60
+merge-mode: manual
+required-checks:
+- tests
+
+## P1: Fixture coding
+
+### Goal
+Prove native fixture coding.
+
+### Dependencies
+- none
+
+### Acceptance
+- Coding exports are validated.
+
+### Allowed Paths
+- src/**
+
+{fixtures}### Checks
+- true
+"""
+
+
+def _orchestrator(tmp_path: Path, gitrepo, spec, runtime, coder, *, fixtures: bool):
+    guide = tmp_path / "guide.md"
+    guide.write_text("# Guide\n")
+    roadmap = tmp_path / "roadmap.md"
+    roadmap.write_text(ROADMAP.format(fixtures="### Fixtures\n- rustfs\n\n" if fixtures else ""))
+    context = engine.WorkflowContext(
+        gitrepo.root, roadmap, tmp_path / "state", guide=guide,
+        fixture_specs={"rustfs": spec} if fixtures else {},
+    )
+    return engine.DefaultOrchestrator(context, coder=coder, fixture_runtime=runtime)
+
+
+# ---------------------------------------------------------------------------
+# T2: environment validation before provisioning
+# ---------------------------------------------------------------------------
+
+
+def test_exports_reject_reserved_duplicates_and_ambient_collisions():
+    ambient = {"PATH": "/usr/bin", "FIXTURE_ENDPOINT": "http://ambient"}
+    reserved = parse_fixture_specs({"unsafe": {
+        "provider": "external",
+        "settings": {"environment": ["PATH"]},
+        "readiness": {"type": "http", "endpoint": "${env.PATH}"},
+        "exports": {"PATH": "${env.PATH}"},
+    }})["unsafe"]
+    with pytest.raises(FixtureCodingError, match="reserved"):
+        plan_fixture_exports(["unsafe"], {"unsafe": reserved}, ambient)
+    duplicate = _spec()
+    other = _spec("other")
+    with pytest.raises(FixtureCodingError, match="collide"):
+        plan_fixture_exports(["rustfs", "other"], {"rustfs": duplicate, "other": other},
+                             _ambient("http://127.0.0.1:1"))
+    with pytest.raises(FixtureCodingError, match="override ambient"):
+        plan_fixture_exports(
+            ["rustfs"], {"rustfs": duplicate}, {**ambient, "FIXTURE_BUCKET": "cg-ambient"},
+        )
+
+
+def test_external_ambient_equality_exception_and_namespace_are_exact(tmp_path):
+    spec = _spec()
+    ambient = _ambient("http://127.0.0.1:1")
+    provider = FakeExternalProvider()
+    gitrepo = make_repo(tmp_path)
+    runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+    with engine.single_runner(tmp_path / "state"):
+        session = runtime.manager.prepare_v2(
+            operation_id="OP-EQUAL", pr_id="P1", stage="CODE",
+            fixture_ids=["rustfs"], specs={"rustfs": spec},
+            selection=gitrepo.selection(), ambient=ambient,
+        )
+        origins = validate_fixture_connections(
+            ["rustfs"], {"rustfs": spec}, session.connections, ambient,
+        )
+        assert {origin.name for origin in origins} == set(spec.exports)
+        environment = build_fixture_child_environment(
+            ["rustfs"], {"rustfs": spec}, session.connections, ambient,
+        )
+        assert environment["FIXTURE_ENDPOINT"] == ambient["FIXTURE_ENDPOINT"]
+        assert environment["UNRELATED_SENTINEL"] == "unrelated-sentinel"
+        assert environment["FIXTURE_BUCKET"] == session.connections[0].environment["FIXTURE_BUCKET"]
+        # An altered value is not the declared ambient input.
+        altered = FixtureConnection(dict(session.connections[0].environment,
+                                         FIXTURE_ENDPOINT="http://altered"))
+        with pytest.raises(FixtureCodingError, match="does not match"):
+            validate_fixture_connections(["rustfs"], {"rustfs": spec}, [altered], ambient)
+        # The allocated namespace may never be supplied by ambient input.
+        namespace = session.connections[0].environment["FIXTURE_BUCKET"]
+        with pytest.raises(FixtureCodingError, match="collide|override ambient"):
+            plan_fixture_exports(
+                ["rustfs"], {"rustfs": spec}, {**ambient, "FIXTURE_BUCKET": namespace},
+            )
+        session.abort()
+
+
+def test_health_url_is_derived_only_from_validated_exports():
+    spec = _spec()
+    endpoint = "http://127.0.0.1:49321"
+    connection = FixtureConnection({
+        "FIXTURE_ENDPOINT": endpoint,
+        "FIXTURE_REGION": "us-east-1",
+        "FIXTURE_BUCKET": "cg-abc",
+        "FIXTURE_ACCESS_KEY": "access-secret",
+        "FIXTURE_SECRET_KEY": "secret-value",
+    })
+    assert fixture_health_urls(["rustfs"], {"rustfs": spec}, [connection]) == (
+        endpoint + "/health",
+    )
+    missing = FixtureConnection({
+        "FIXTURE_REGION": "us-east-1", "FIXTURE_BUCKET": "cg-abc",
+        "FIXTURE_ACCESS_KEY": "a", "FIXTURE_SECRET_KEY": "s",
+    })
+    with pytest.raises(FixtureCodingError, match="EXPORT_MISMATCH"):
+        fixture_health_urls(["rustfs"], {"rustfs": spec}, [missing])
+
+
+# ---------------------------------------------------------------------------
+# T3: trusted base selection
+# ---------------------------------------------------------------------------
+
+
+def _git_outputs(root: Path, common: Path, local: str, remote: list[str]):
+    def run(_root: Path, args: list[str]) -> bytes:
+        if args[:2] == ["rev-parse", "--show-toplevel"]:
+            return (str(root) + "\n").encode()
+        if args[:2] == ["rev-parse", "--git-common-dir"]:
+            return (str(common) + "\n").encode()
+        if args[:2] == ["rev-parse", "--verify"]:
+            return (local + "\n").encode()
+        if args[:3] == ["ls-remote", "--exit-code", "origin"]:
+            return ("\n".join(remote) + ("\n" if remote else "")).encode()
+        raise AssertionError(args)
+
+    return run
+
+
+def test_trusted_base_requires_exact_remote_match(tmp_path, monkeypatch):
+    import codegrinder.fixture_coding as module
+    monkeypatch.setattr(module, "validate_selection", lambda selection: selection)
+    root = tmp_path / "repo"
+    root.mkdir()
+    common = root / ".git"
+    common.mkdir()
+    local = "a" * 40
+    selector = select_trusted_base(
+        root, "main", run_git=_git_outputs(root, common, local, [local + "\trefs/heads/main"]),
+    )
+    assert selector.commit == local
+    assert selector.repository_root == root.resolve()
+    for remote in ([], ["b" * 40 + "\trefs/heads/main"],
+                   [local + "\trefs/heads/other"]):
+        with pytest.raises(FixtureCodingError, match="SOURCE_INVALID"):
+            select_trusted_base(root, "main", run_git=_git_outputs(root, common, local, remote))
+
+
+def test_trusted_base_real_git_uses_fetched_origin_not_candidate_head(tmp_path):
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+    repo = make_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo.root), "remote", "add", "origin", str(remote)], check=True)
+    subprocess.run(["git", "-C", str(repo.root), "push", "-q", "origin", "HEAD:main"], check=True)
+    subprocess.run(["git", "-C", str(repo.root), "fetch", "-q", "origin"], check=True)
+    selection = select_trusted_base(repo.root, "main")
+    assert selection.commit == subprocess.run(
+        ["git", "-C", str(repo.root), "rev-parse", "origin/main"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    # A candidate-only commit does not change the confirmed base selection.
+    (repo.root / "candidate-only").write_text("candidate")
+    subprocess.run(["git", "-C", str(repo.root), "add", "candidate-only"], check=True)
+    subprocess.run(["git", "-C", str(repo.root), "commit", "-qm", "candidate"], check=True)
+    assert select_trusted_base(repo.root, "main").commit == selection.commit
+
+
+# ---------------------------------------------------------------------------
+# T5/T6/T8/T11: engine-native path, delivery and cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_engine_fixture_coding_delivers_exact_environment_and_cleans(tmp_path):
+    with HealthServer() as health:
+        ambient = _ambient(health.endpoint)
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        coder = RecordingCoder()
+        spec = _spec()
+        orchestrator = _orchestrator(tmp_path, gitrepo, spec, runtime, coder, fixtures=True)
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        with engine.single_runner(tmp_path / "state"):
+            result = orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+        assert result.status == "COMPLETED"
+        assert provider.calls[0][0] == "validate"
+        assert provider.calls[-1][0] == "ready"
+        task = coder.tasks[0]
+        assert task.environment is not None
+        assert task.environment["FIXTURE_SECRET_KEY"] == ambient["FIXTURE_SECRET_KEY"]
+        assert task.environment["UNRELATED_SENTINEL"] == "unrelated-sentinel"
+        assert "FIXTURE_SECRET_KEY" not in " ".join(task.prompt.split())
+        execution = orchestrator.entry("P1")["execution"]
+        assert execution["fixture_operation"]["phase"] == FixturePhase.CLEANED.value
+        assert execution["fixture_operation"]["operation_id"] == execution["id"]
+        assert execution["fixture_operation"]["source_revision"] == gitrepo.selection().commit
+        serialized = json.dumps(execution["fixture_operation"])
+        assert ambient["FIXTURE_SECRET_KEY"] not in serialized
+        assert ambient["FIXTURE_ACCESS_KEY"] not in serialized
+        assert orchestrator.entry("P1")["step_attempt_counts"]["code"] == 1
+        assert len([item for item in orchestrator.entry("P1")["step_attempt_admissions"]
+                    if item["attempt_id"] == execution["id"]]) == 1
+        assert health.requests and health.requests[0][0] == "/health"
+        assert coder.qualifications and coder.qualifications[0].marker == "fixture-marker-sentinel"
+        probe_environment = coder.qualifications[0].environment
+        assert probe_environment is not None
+        assert ambient["FIXTURE_SECRET_KEY"] not in probe_environment.values()
+        assert ambient["FIXTURE_ACCESS_KEY"] not in probe_environment.values()
+        assert probe_environment["UNRELATED_SENTINEL"] == "unrelated-sentinel"
+
+
+def test_fixture_free_coding_has_no_preparation_or_exports(tmp_path):
+    provider = FakeExternalProvider()
+    gitrepo = make_repo(tmp_path)
+    runtime = _runtime(tmp_path, gitrepo, provider, _ambient("http://127.0.0.1:1"))
+    coder = RecordingCoder()
+    orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, coder, fixtures=False)
+    orchestrator._begin_attempt("P1", "CODE")
+    with engine.single_runner(tmp_path / "state"):
+        result = orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+    assert result.status == "COMPLETED"
+    assert provider.calls == []
+    assert coder.tasks[0].environment is None
+    assert "fixture_operation" not in orchestrator.entry("P1")["execution"]
+
+
+def test_qualification_failure_is_cleaned_before_admission_and_budget(tmp_path):
+    with HealthServer() as health:
+        ambient = _ambient(health.endpoint)
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        coder = RecordingCoder(qualify=False)
+        orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True)
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        with engine.single_runner(tmp_path / "state"):
+            with pytest.raises(Exception, match="FIXTURE_QUALIFICATION_FAILED"):
+                orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+        entry = orchestrator.entry("P1")
+        assert entry["step_attempt_counts"]["code"] == 0
+        assert entry["step_attempt_admissions"] == []
+        assert coder.tasks == []
+        execution = entry["execution"]
+        assert execution["fixture_pre_admission_failure"]["cleanup_phase"] == "CLEANED"
+        operation = FixtureStore(tmp_path / "state").read_operation(execution["id"])
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert execution["fixture_operation"]["phase"] == FixturePhase.CLEANED.value
+
+
+@pytest.mark.parametrize("failure", ["environment", "url", "marker"])
+def test_engine_post_prepare_failures_clean_and_never_admit(tmp_path, monkeypatch, failure):
+    with HealthServer() as health:
+        ambient = _ambient(health.endpoint)
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        if failure == "marker":
+            runtime = replace(runtime, marker_factory=lambda: "bad\nmarker")
+        coder = RecordingCoder()
+        orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True)
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        if failure == "environment":
+            monkeypatch.setattr(
+                engine, "build_fixture_child_environment",
+                lambda *_args: (_ for _ in ()).throw(
+                    RuntimeError("secret caller environment text")
+                ),
+            )
+        elif failure == "url":
+            monkeypatch.setattr(
+                engine, "fixture_health_urls",
+                lambda *_args: (_ for _ in ()).throw(
+                    FixtureCodingError("FIXTURE_EXPORT_MISMATCH: bad health URL")
+                ),
+            )
+        expected = (
+            "FIXTURE_EXPORT_MISMATCH" if failure == "url"
+            else "FIXTURE_QUALIFICATION_FAILED"
+        )
+        with engine.single_runner(tmp_path / "state"):
+            with pytest.raises(FixturePreparationError, match=expected):
+                orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+        entry = orchestrator.entry("P1")
+        assert entry["step_attempt_counts"]["code"] == 0
+        assert entry["step_attempt_admissions"] == []
+        assert coder.tasks == []
+        execution = entry["execution"]
+        assert execution["fixture_pre_admission_failure"]["cleanup_phase"] == "CLEANED"
+        operation = FixtureStore(tmp_path / "state").read_operation(execution["id"])
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert "secret caller" not in json.dumps(entry)
+
+
+def test_engine_absent_or_changed_baseline_refuses_before_admission(tmp_path):
+    for mutate in (False, True):
+        case = tmp_path / f"case-{mutate}"
+        case.mkdir()
+        with HealthServer() as health:
+            ambient = _ambient(health.endpoint)
+            provider = FakeExternalProvider()
+            gitrepo = make_repo(case)
+            runtime = _runtime(case, gitrepo, provider, ambient)
+            coder = RecordingCoder()
+            orchestrator = _orchestrator(
+                case, gitrepo, _spec(), runtime, coder, fixtures=True,
+            )
+            orchestrator._begin_attempt("P1", "CODE")
+            if mutate:
+                orchestrator._capture_baseline("P1", gitrepo.root)
+                original = coder.qualify_fixture
+
+                def mutating(task, original=original):
+                    original(task)
+                    (gitrepo.root / "changed-after-probe").write_text("changed")
+
+                coder.qualify_fixture = mutating
+            with engine.single_runner(case / "state"):
+                with pytest.raises(
+                    FixturePreparationError, match="FIXTURE_QUALIFICATION_FAILED"
+                ):
+                    orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+            entry = orchestrator.entry("P1")
+            assert entry["step_attempt_counts"]["code"] == 0
+            assert entry["step_attempt_admissions"] == []
+            assert coder.tasks == []
+            execution = entry["execution"]
+            assert execution["fixture_pre_admission_failure"]["cleanup_phase"] == "CLEANED"
+            assert FixtureStore(
+                case / "state"
+            ).read_operation(execution["id"])["phase"] == FixturePhase.CLEANED.value
+
+
+def test_pre_admission_retry_requires_clean_unchanged_operation():
+    attempt = {
+        "id": "P1-00000001", "pr_id": "P1", "stage": "CODE", "status": "FAILED",
+        "launch_state": "NOT_STARTED", "process": None, "result": None,
+        "fixture_pre_admission_failure": {"operation_id": "P1-00000001",
+                                          "cleanup_phase": "CLEANED", "code": "X"},
+    }
+    operation = {
+        "operation_id": "P1-00000001", "pr_id": "P1", "stage": "CODE",
+        "phase": "CLEANED", "workload": {"launched": False, "process": None},
+    }
+    assert cleaned_pre_admission_retry(
+        operation=operation, attempt=attempt, admissions=[], worktree_unchanged=True,
+    )
+    assert not cleaned_pre_admission_retry(
+        operation={**operation, "phase": "UNCERTAIN"}, attempt=attempt,
+        admissions=[], worktree_unchanged=True,
+    )
+    assert not cleaned_pre_admission_retry(
+        operation=operation, attempt=attempt, admissions=[{"attempt_id": "P1-00000001"}],
+        worktree_unchanged=True,
+    )
+    assert not cleaned_pre_admission_retry(
+        operation=operation, attempt={**attempt, "process": {"pid": 1}},
+        admissions=[], worktree_unchanged=True,
+    )
+    assert not cleaned_pre_admission_retry(
+        operation=operation, attempt=attempt, admissions=[], worktree_unchanged=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic native adapter probes (T8)
+# ---------------------------------------------------------------------------
+
+
+def _fake_codex_cli(path: Path, *, mode: str) -> None:
+    script = f"""#!/usr/bin/env python3
+import json, os, urllib.request
+from codegrinder.interfaces import FIXTURE_PROBE_COMMAND
+mode = {mode!r}
+marker = os.environ["CODEGRINDER_FIXTURE_PROBE_MARKER"]
+url = os.environ["CODEGRINDER_FIXTURE_PROBE_URL"]
+command = FIXTURE_PROBE_COMMAND
+if mode == "wrong-url":
+    url = "http://127.0.0.1:1/health"
+try:
+    status = urllib.request.urlopen(url, timeout=5).status
+    result = "RESULT:" + marker + ":" + str(status)
+except Exception:
+    result = "RESULT:" + marker + ":FAILED"
+print(json.dumps({{"type": "thread.started", "thread_id": "probe-thread"}}))
+print(json.dumps({{"type": "turn.started"}}))
+if mode != "no-tool":
+    print(json.dumps({{"type": "item.started", "item": {{
+        "id": "probe-1", "type": "command_execution", "command": command}}}}))
+    exit_code = 1 if mode == "failed" else 0
+    status_value = "failed" if mode == "failed" else "completed"
+    output = result if mode != "wrong-marker" else "RESULT:wrong:" + str(status)
+    if mode == "unrelated-token":
+        output = ""
+    print(json.dumps({{"type": "item.completed", "item": {{
+        "id": "probe-1", "type": "command_execution", "status": status_value,
+        "exit_code": exit_code, "output": output}}}}))
+    if mode == "unrelated-token":
+        print(json.dumps({{"type": "unrelated", "payload": result}}))
+text = result if mode != "wrong-marker" else "RESULT:wrong:" + str(status)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": text}}}}))
+print(json.dumps({{"type": "turn.completed", "usage": {{}}}}))
+"""
+    path.write_text(script)
+    path.chmod(0o755)
+
+
+def _fake_pi_cli(path: Path, *, mode: str) -> None:
+    script = f"""#!/usr/bin/env python3
+import json, os, urllib.request
+from codegrinder.interfaces import FIXTURE_PROBE_COMMAND
+mode = {mode!r}
+marker = os.environ["CODEGRINDER_FIXTURE_PROBE_MARKER"]
+url = os.environ["CODEGRINDER_FIXTURE_PROBE_URL"]
+command = FIXTURE_PROBE_COMMAND
+if mode == "wrong-url":
+    url = "http://127.0.0.1:1/health"
+try:
+    status = urllib.request.urlopen(url, timeout=5).status
+    result = "RESULT:" + marker + ":" + str(status)
+except Exception:
+    result = "RESULT:" + marker + ":FAILED"
+print(json.dumps({{"type": "session", "id": "probe-session"}}))
+if mode != "no-tool":
+    print(json.dumps({{"type": "tool_execution_start", "toolCallId": "call-1",
+                       "toolName": "bash", "args": {{"command": command, "timeout": 30}}}}))
+    output = result if mode != "wrong-marker" else "RESULT:wrong:" + str(status)
+    if mode == "unrelated-token":
+        output = ""
+    print(json.dumps({{"type": "tool_execution_end", "toolCallId": "call-1",
+                       "toolName": "bash", "isError": mode == "failed",
+                       "result": {{"content": [{{"type": "text", "text": output}}]}}}}))
+    if mode == "unrelated-token":
+        print(json.dumps({{"type": "unrelated", "payload": result}}))
+text = result if mode != "wrong-marker" else "RESULT:wrong:" + str(status)
+print(json.dumps({{"type": "message_end", "message": {{
+    "role": "assistant", "stopReason": "stop", "provider": "test-provider",
+    "model": "test-model", "content": [{{"type": "text", "text": text}}]}}}}))
+print(json.dumps({{"type": "agent_settled", "aborted": False}}))
+"""
+    path.write_text(script)
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize(("adapter_factory", "writer", "argv0"), [
+    (lambda executable: CodexCodingAdapter(executable=executable), _fake_codex_cli, "codex"),
+    (lambda executable: PiAdapter(provider="test-provider", model="test-model",
+                                  executable=executable), _fake_pi_cli, "pi"),
+])
+def test_native_probe_positive_and_negative_controls(tmp_path, adapter_factory, writer, argv0):
+    with HealthServer() as health:
+        for mode in ("ok", "no-tool", "wrong-url", "wrong-marker",
+                     "unrelated-token", "failed"):
+            cli = tmp_path / f"{argv0}-{mode}"
+            writer(cli, mode=mode)
+            adapter = adapter_factory(str(cli))
+            task = FixtureQualificationTask(
+                worktree=tmp_path, state_dir=tmp_path / "state",
+                url=health.endpoint + "/health", marker="marker-" + mode,
+                timeout_seconds=20,
+            )
+            if mode == "ok":
+                adapter.qualify_fixture(task)
+            else:
+                with pytest.raises(FixtureProbeFailure):
+                    adapter.qualify_fixture(task)
+        assert health.requests
+
+
+def _codex_probe_events(marker: str, overrides=None):
+    token = f"RESULT:{marker}:200"
+    start = {
+        "type": "item.started",
+        "item": {"id": "probe-1", "type": "command_execution",
+                 "command": FIXTURE_PROBE_COMMAND},
+    }
+    completed = {
+        "type": "item.completed",
+        "item": {"id": "probe-1", "type": "command_execution",
+                 "status": "completed", "exit_code": 0,
+                 "output": token + "\n"},
+    }
+    final = {
+        "type": "item.completed",
+        "item": {"type": "agent_message", "text": token},
+    }
+    events = [
+        {"type": "thread.started", "thread_id": "probe"},
+        {"type": "turn.started"},
+        start,
+        completed,
+        final,
+        {"type": "turn.completed", "usage": {}},
+    ]
+    for index, replacement in (overrides or {}).items():
+        events[index] = replacement
+    return events
+
+
+def _pi_probe_events(marker: str, overrides=None):
+    token = f"RESULT:{marker}:200"
+    events = [
+        {"type": "session", "id": "probe"},
+        {"type": "tool_execution_start", "toolCallId": "call-1",
+         "toolName": "bash",
+         "args": {"command": FIXTURE_PROBE_COMMAND, "timeout": 30}},
+        {"type": "tool_execution_end", "toolCallId": "call-1",
+         "toolName": "bash", "isError": False,
+         "result": {"content": [{"type": "text", "text": token + "\n"}]}},
+        {"type": "message_end", "message": {
+            "role": "assistant", "content": [{"type": "text", "text": token}],
+        }},
+        {"type": "agent_settled", "aborted": False},
+    ]
+    for index, replacement in (overrides or {}).items():
+        events[index] = replacement
+    return events
+
+
+def test_native_probes_reject_unbound_altered_and_malformed_evidence():
+    marker = "structured-marker"
+    token = f"RESULT:{marker}:200"
+    validate_codex_probe(tuple(_codex_probe_events(marker)), marker)
+    validate_pi_probe(tuple(_pi_probe_events(marker)), marker)
+
+    codex_negative = [
+        _codex_probe_events(marker, {2: {
+            "type": "item.started",
+            "item": {"id": "probe-1", "type": "command_execution",
+                     "command": FIXTURE_PROBE_COMMAND + " extra"},
+        }}),
+        _codex_probe_events(marker, {3: {
+            "type": "item.completed",
+            "item": {"id": "other", "type": "command_execution",
+                     "status": "completed", "exit_code": 0,
+                     "output": token},
+        }}),
+        _codex_probe_events(marker, {3: {
+            "type": "item.completed",
+            "item": {"id": "probe-1", "type": "command_execution",
+                     "status": "failed", "exit_code": 1,
+                     "output": token},
+        }}),
+        _codex_probe_events(marker, {3: {
+            "type": "item.completed",
+            "item": {"id": "probe-1", "type": "command_execution",
+                     "status": "completed", "exit_code": 0, "output": ""},
+        }, 2: {"type": "unrelated", "payload": token}}),
+        _codex_probe_events(marker)[:2] + [
+            {"type": "item.completed",
+             "item": {"type": "agent_message", "text": token}},
+            {"type": "turn.completed", "usage": {}},
+        ],
+        _codex_probe_events(marker)[:3] + [
+            {"type": "item.started",
+             "item": {"id": "extra", "type": "command_execution",
+                      "command": FIXTURE_PROBE_COMMAND}},
+            _codex_probe_events(marker)[3],
+            _codex_probe_events(marker)[4],
+            {"type": "turn.completed", "usage": {}},
+        ],
+    ]
+    for events in codex_negative:
+        with pytest.raises(FixtureProbeFailure):
+            validate_codex_probe(tuple(events), marker)
+    with pytest.raises(FixtureProbeFailure):
+        parse_probe_stream('{"type": "item.completed"\n')
+
+    pi_negative = [
+        _pi_probe_events(marker, {1: {
+            "type": "tool_execution_start", "toolCallId": "call-1",
+            "toolName": "bash",
+            "args": {"command": FIXTURE_PROBE_COMMAND, "timeout": 30,
+                     "workdir": "/tmp"},
+        }}),
+        _pi_probe_events(marker, {2: {
+            "type": "tool_execution_end", "toolCallId": "other",
+            "toolName": "bash", "isError": False,
+            "result": {"content": [{"type": "text", "text": token}]},
+        }}),
+        _pi_probe_events(marker, {2: {
+            "type": "tool_execution_end", "toolCallId": "call-1",
+            "toolName": "bash", "isError": True,
+            "result": {"content": [{"type": "text", "text": token}]},
+        }}),
+        _pi_probe_events(marker, {3: {
+            "type": "message_end", "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "prose " + token}],
+            },
+        }}),
+        _pi_probe_events(marker, {4: {"type": "agent_settled", "aborted": True}}),
+    ]
+    for events in pi_negative:
+        with pytest.raises(FixtureProbeFailure):
+            validate_pi_probe(tuple(events), marker)
+
+
+def test_native_probes_reject_early_fenced_and_subagent_evidence():
+    marker = "structured-marker"
+    token = f"RESULT:{marker}:200"
+
+    # A final answer before the tool completes is not qualification evidence.
+    codex_early = _codex_probe_events(marker)
+    codex_early.insert(3, {
+        "type": "item.completed",
+        "item": {"type": "agent_message", "text": token},
+    })
+    with pytest.raises(FixtureProbeFailure):
+        validate_codex_probe(tuple(codex_early), marker)
+    # A Markdown fence around the result line is extra prose, not an exact line.
+    with pytest.raises(FixtureProbeFailure):
+        validate_codex_probe(tuple(_codex_probe_events(marker, {4: {
+            "type": "item.completed",
+            "item": {"type": "agent_message", "text": f"```\n{token}\n```"},
+        }})), marker)
+    # A different tool execution type is rejected even if it succeeds.
+    with pytest.raises(FixtureProbeFailure):
+        validate_codex_probe(tuple(_codex_probe_events(marker, {4: {
+            "type": "item.completed",
+            "item": {"type": "agent_message", "text": token},
+        }})[:4] + [
+            {"type": "item.started", "item": {
+                "id": "file-1", "type": "file_change", "path": "x",
+            }},
+        ] + _codex_probe_events(marker)[4:]), marker)
+
+    # Pi: a subagent may not supply the root execution evidence.
+    subagent_only = _pi_probe_events(marker)
+    subagent_only[1] = dict(subagent_only[1], parentToolCallId="root-call")
+    subagent_only[2] = dict(subagent_only[2], parentToolCallId="root-call")
+    with pytest.raises(FixtureProbeFailure):
+        validate_pi_probe(tuple(subagent_only), marker)
+    # Pi: final answer before the tool completes and a fenced answer are refused.
+    pi_early = _pi_probe_events(marker)
+    pi_early.insert(2, {
+        "type": "message_end", "message": {
+            "role": "assistant", "content": [{"type": "text", "text": token}],
+        },
+    })
+    with pytest.raises(FixtureProbeFailure):
+        validate_pi_probe(tuple(pi_early), marker)
+    with pytest.raises(FixtureProbeFailure):
+        validate_pi_probe(tuple(_pi_probe_events(marker, {3: {
+            "type": "message_end", "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": f"```\n{token}\n```"}],
+            },
+        }})), marker)
+    # Pi: settlement must be the successful final root event.
+    with pytest.raises(FixtureProbeFailure):
+        validate_pi_probe(tuple(_pi_probe_events(marker)[:-1]), marker)
+
+
+def test_probe_process_reports_quiescence_and_terminates_on_timeout(tmp_path):
+    marker_file = tmp_path / "probe-pid"
+    sleeper = (
+        "import os, subprocess, sys, time; "
+        "open(sys.argv[1], 'w').write(str(os.getpid())); "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        "time.sleep(30)"
+    )
+    environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    try:
+        with pytest.raises(FixtureProbeFailure) as timeout:
+            run_probe_process(
+                [sys.executable, "-c", sleeper, str(marker_file)],
+                cwd=tmp_path, input_text="", environment=environment,
+                timeout_seconds=1,
+            )
+        assert timeout.value.code == "FIXTURE_TIMEOUT"
+        assert timeout.value.quiescent is True
+        pid = int(marker_file.read_text())
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pid, 0)
+    finally:
+        if marker_file.exists():
+            try:
+                os.killpg(int(marker_file.read_text()), 9)
+            except (ProcessLookupError, ValueError):
+                pass
+
+    # A direct child that returns while a descendant survives is not quiescent.
+    lingering_file = tmp_path / "lingering-pid"
+    linger = (
+        "import os, subprocess, sys; "
+        "open(sys.argv[1], 'w').write(str(os.getpid())); "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+    )
+    try:
+        with pytest.raises(FixtureProbeFailure) as unknown:
+            run_probe_process(
+                [sys.executable, "-c", linger, str(lingering_file)],
+                cwd=tmp_path, input_text="", environment=environment,
+                timeout_seconds=10,
+            )
+        assert unknown.value.code == "FIXTURE_WORKLOAD_UNKNOWN"
+        assert unknown.value.quiescent is False
+    finally:
+        if lingering_file.exists():
+            try:
+                os.killpg(int(lingering_file.read_text()), 9)
+            except (ProcessLookupError, ValueError):
+                pass
+
+
+def test_unknown_probe_process_retains_uncertain_without_cleanup_or_retry(tmp_path):
+    with HealthServer() as health:
+        ambient = _ambient(health.endpoint)
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        coder = RecordingCoder()
+
+        def unknown_probe(_task):
+            raise FixtureProbeFailure("FIXTURE_WORKLOAD_UNKNOWN", quiescent=False)
+
+        coder.qualify_fixture = unknown_probe
+        orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True)
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        with engine.single_runner(tmp_path / "state"):
+            with pytest.raises(FixturePreparationError, match="FIXTURE_WORKLOAD_UNKNOWN"):
+                orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+        entry = orchestrator.entry("P1")
+        assert entry["step_attempt_counts"]["code"] == 0
+        assert entry["step_attempt_admissions"] == []
+        assert coder.tasks == []
+        execution = entry["execution"]
+        assert "fixture_pre_admission_failure" not in execution
+        assert ("destroy", "rustfs") not in provider.calls
+        operation = FixtureStore(tmp_path / "state").read_operation(execution["id"])
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+        assert operation["error"]["code"] == "FIXTURE_WORKLOAD_UNKNOWN"
+        assert not cleaned_pre_admission_retry(
+            operation=operation, attempt=execution, admissions=[],
+            worktree_unchanged=True,
+        )
+
+
+def test_fixture_probe_command_rejects_redirect_before_following():
+    import http.server
+    import threading
+
+    requests: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return None
+
+        def do_GET(self):  # noqa: N802 - stdlib hook
+            requests.append(self.path)
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/health")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+        environment = {
+            **os.environ,
+            FIXTURE_PROBE_MARKER_ENV: "redirect-marker",
+            FIXTURE_PROBE_URL_ENV: endpoint + "/redirect",
+        }
+        redirected = subprocess.run(
+            ["bash", "-lc", FIXTURE_PROBE_COMMAND], env=environment,
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        assert redirected.returncode != 0
+        assert "RESULT:redirect-marker:200" not in redirected.stdout
+        assert requests == ["/redirect"]
+        environment[FIXTURE_PROBE_URL_ENV] = endpoint + "/health"
+        exact = subprocess.run(
+            ["bash", "-lc", FIXTURE_PROBE_COMMAND], env=environment,
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        assert exact.returncode == 0, exact.stderr
+        assert exact.stdout.strip() == "RESULT:redirect-marker:200"
+        assert requests == ["/redirect", "/health"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_adapter_environment_is_passed_and_not_in_argv(tmp_path):
+    environment = {"PATH": os.environ["PATH"], "FIXTURE_SENTINEL": "secret-value"}
+    task = CodingTask(
+        tmp_path, "P1", "code", "prompt", tmp_path / "artifacts",
+        tmp_path / "state", 0, 5, environment=environment,
+    )
+    adapter = PiAdapter(provider="test-provider", model="test-model",
+                        executable="/bin/false")
+    with pytest.raises(Exception):
+        adapter.execute(task)
+    # The production argv builder never embeds environment values.
+    assert all("secret-value" not in argument for argument in adapter._coding_argv(tmp_path))
+    codex = CodexCodingAdapter(executable="/bin/false")
+    assert all("secret-value" not in argument for argument in codex._argv())
+    assert probe_environment({"BASE": "1"}, "m", "http://u")[
+        "CODEGRINDER_FIXTURE_PROBE_MARKER"
+    ] == "m"
+
+
+def test_engine_pre_admission_failure_allows_one_locked_retry(tmp_path):
+    from codegrinder.recovery_runner import RecoveryCoordinator
+
+    with HealthServer() as health:
+        ambient = _ambient(health.endpoint)
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        coder = RecordingCoder(qualify=False)
+        orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True)
+        worktree = orchestrator.wt("P1")
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        worktree.symlink_to(gitrepo.root, target_is_directory=True)
+        orchestrator.transition("P1", "CODE", "test")
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", worktree)
+        with engine.single_runner(tmp_path / "state"):
+            with pytest.raises(Exception, match="FIXTURE_QUALIFICATION_FAILED"):
+                orchestrator._coding(worktree, "P1", "code", "implement")
+            orchestrator._record_step_result(
+                "P1", stage="CODE", execution_status="FAILED",
+                failure_category="CONFIGURATION", error_code="FIXTURE_QUALIFICATION_FAILED",
+            )
+            orchestrator._finish_attempt("P1", "FAILED", "FIXTURE_QUALIFICATION_FAILED")
+            first = orchestrator.entry("P1")["execution"]["id"]
+            assert orchestrator.entry("P1")["step_attempt_counts"]["code"] == 0
+            RecoveryCoordinator(orchestrator).reconcile()
+            assert orchestrator._failed_attempt_retries["P1"] == first
+            orchestrator._begin_attempt("P1", "CODE")
+            second = orchestrator.entry("P1")["execution"]["id"]
+            assert second != first
+            assert orchestrator.entry("P1")["step_attempt_counts"]["code"] == 0
+            assert any(item.get("attempt_id") == first for item in
+                       orchestrator.entry("P1").get("step_results", []))
+
+
+def test_export_validation_rejects_malformed_selection_and_connections(tmp_path):
+    spec = _spec()
+    with pytest.raises(FixtureCodingError, match="ordered list"):
+        plan_fixture_exports("rustfs", {"rustfs": spec}, {})
+    with pytest.raises(FixtureCodingError, match="specs must be a mapping"):
+        plan_fixture_exports(["rustfs"], [], {})
+    with pytest.raises(FixtureCodingError, match="identity is invalid"):
+        plan_fixture_exports(["", "rustfs"], {"rustfs": spec}, {})
+    with pytest.raises(FixtureCodingError, match="definition is missing"):
+        plan_fixture_exports(["missing"], {"rustfs": spec}, {})
+    with pytest.raises(FixtureCodingError, match="connection count"):
+        validate_fixture_connections(["rustfs"], {"rustfs": spec}, [], {})
+    with pytest.raises(FixtureCodingError, match="connection is invalid"):
+        validate_fixture_connections(["rustfs"], {"rustfs": spec}, [object()], {})
+    with pytest.raises(FixtureCodingError, match="exports are incomplete"):
+        validate_fixture_connections(
+            ["rustfs"], {"rustfs": spec},
+            [FixtureConnection({"FIXTURE_ENDPOINT": "http://ok"})], {},
+        )
+    with pytest.raises(FixtureCodingError, match="export is invalid"):
+        validate_fixture_connections(
+            ["rustfs"], {"rustfs": spec},
+            [FixtureConnection(dict(spec.exports, FIXTURE_REGION=""))], {},
+        )
+
+
+def test_health_urls_reject_invalid_shapes():
+    spec = _spec()
+    connection = FixtureConnection({
+        "FIXTURE_ENDPOINT": "http://127.0.0.1:1", "FIXTURE_REGION": "r",
+        "FIXTURE_BUCKET": "b", "FIXTURE_ACCESS_KEY": "a", "FIXTURE_SECRET_KEY": "s",
+    })
+    with pytest.raises(FixtureCodingError, match="connection count"):
+        fixture_health_urls([], {}, [connection])
+    with pytest.raises(FixtureCodingError, match="definition is missing"):
+        fixture_health_urls(["missing"], {}, [connection])
+    http_spec = parse_fixture_specs({"http": {
+        "provider": "external", "settings": {"environment": ["URL"]},
+        "readiness": {"type": "http", "endpoint": "${env.URL}"},
+    }})["http"]
+    with pytest.raises(FixtureCodingError, match="no health endpoint"):
+        fixture_health_urls(["http"], {"http": http_spec},
+                            [FixtureConnection({"URL": "http://x"})])
+    bad_reference = parse_fixture_specs({"bad": {
+        "provider": "external",
+        "settings": {"environment": ["URL", "REGION", "AK", "SK"]},
+        "readiness": {
+            "type": "s3", "endpoint": "${env.URL}", "region": "${env.REGION}",
+            "access_key": "${env.AK}", "secret_key": "${env.SK}",
+        },
+        "exports": {
+            "OTHER_URL": "literal", "REGION": "${env.REGION}",
+            "AK": "${env.AK}", "SK": "${env.SK}",
+        },
+    }})["bad"]
+    with pytest.raises(FixtureCodingError, match="endpoint is not exported"):
+        fixture_health_urls(["bad"], {"bad": bad_reference}, [connection])
+    for endpoint in ("ftp://127.0.0.1:1", "http://127.0.0.1:1\n"):
+        bad = FixtureConnection(dict(connection.environment, FIXTURE_ENDPOINT=endpoint))
+        with pytest.raises(FixtureCodingError, match="endpoint is invalid"):
+            fixture_health_urls(["rustfs"], {"rustfs": spec}, [bad])
+    bad_spec = _spec()
+    object.__setattr__(bad_spec, "readiness", {**bad_spec.readiness, "health_path": "//bad"})
+    with pytest.raises(FixtureCodingError, match="health path is invalid"):
+        fixture_health_urls(["rustfs"], {"rustfs": bad_spec}, [connection])
+
+
+def test_trusted_base_rejects_malformed_evidence(tmp_path, monkeypatch):
+    import codegrinder.fixture_coding as module
+    from codegrinder.fixture_source import FixtureSourceError
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    common = root / ".git"
+    common.mkdir()
+    local = "a" * 40
+    with pytest.raises(FixtureCodingError, match="base branch"):
+        select_trusted_base(root, "", run_git=_git_outputs(root, common, local, []))
+    with pytest.raises(FixtureCodingError, match="unavailable"):
+        select_trusted_base(tmp_path / "missing", "main")
+    with pytest.raises(FixtureCodingError, match="top level"):
+        select_trusted_base(
+            root, "main",
+            run_git=_git_outputs(tmp_path / "other", common, local,
+                                 [local + "\trefs/heads/main"]),
+        )
+
+    def malformed(_root, _args):
+        raise UnicodeError("bad")
+
+    with pytest.raises(FixtureCodingError, match="unavailable"):
+        select_trusted_base(root, "main", run_git=malformed)
+
+    def source_error(_root, _args):
+        raise FixtureSourceError("FIXTURE_SOURCE_INVALID", "rejected")
+
+    with pytest.raises(FixtureCodingError, match="rejected"):
+        select_trusted_base(root, "main", run_git=source_error)
+    with pytest.raises(FixtureCodingError, match="malformed"):
+        select_trusted_base(
+            root, "main",
+            run_git=_git_outputs(root, common, local, [local + "\trefs/heads/other"]),
+        )
+    monkeypatch.setattr(module, "validate_selection", lambda _s: (_ for _ in ()).throw(
+        FixtureSourceError("FIXTURE_SOURCE_INVALID", "selection rejected")
+    ))
+    with pytest.raises(FixtureCodingError, match="selection rejected"):
+        select_trusted_base(
+            root, "main",
+            run_git=_git_outputs(root, common, local, [local + "\trefs/heads/main"]),
+        )
+
+
+def test_runtime_and_redaction_helpers_reject_invalid_inputs(tmp_path):
+    from codegrinder.fixture_coding import (
+        preparation_failure_evidence,
+        redacted_operation_record,
+    )
+    from codegrinder.fixture_source import TrustedSourceSelection
+
+    with pytest.raises(FixtureCodingError, match="FixtureManager"):
+        FixtureRuntime(manager=object(), attestor=object(), allocator=object())
+    provider = FakeExternalProvider()
+    gitrepo = make_repo(tmp_path)
+    runtime = _runtime(tmp_path, gitrepo, provider, _ambient("http://x"))
+    with pytest.raises(FixtureCodingError, match="topology attestor"):
+        FixtureRuntime(manager=runtime.manager, attestor=object(), allocator=runtime.allocator)
+    with pytest.raises(FixtureCodingError, match="binding allocator"):
+        FixtureRuntime(manager=runtime.manager, attestor=runtime.attestor, allocator=object())
+    with pytest.raises(FixtureCodingError, match="source selector"):
+        FixtureRuntime(manager=runtime.manager, attestor=runtime.attestor,
+                       allocator=runtime.allocator, source_selector=None)
+    with pytest.raises(FixtureCodingError, match="ambient snapshot"):
+        FixtureRuntime(manager=runtime.manager, attestor=runtime.attestor,
+                       allocator=runtime.allocator, ambient=None)
+    with pytest.raises(FixtureCodingError, match="marker factory"):
+        FixtureRuntime(manager=runtime.manager, attestor=runtime.attestor,
+                       allocator=runtime.allocator, marker_factory=None)
+    assert redacted_operation_record(object()) is None
+
+    class Broken:
+        def redacted(self):
+            raise RuntimeError("private")
+
+    assert redacted_operation_record(Broken()) is None
+    assert redacted_operation_record(type("S", (), {"redacted": lambda self: []})()) is None
+    assert preparation_failure_evidence(RuntimeError("not fixture")) is None
+    selection = TrustedSourceSelection(gitrepo.root, gitrepo.root / ".git",
+                                       gitrepo.selection().commit)
+    assert selection.commit in repr(selection)
+
+
+def test_cleaned_retry_rejects_every_unproven_field():
+    base_attempt = {
+        "id": "P1-1", "pr_id": "P1", "stage": "CODE", "status": "FAILED",
+        "launch_state": "NOT_STARTED", "process": None, "result": None,
+        "fixture_pre_admission_failure": {"cleanup_phase": "CLEANED"},
+    }
+    base_operation = {
+        "operation_id": "P1-1", "pr_id": "P1", "stage": "CODE", "phase": "CLEANED",
+        "workload": {"launched": False, "process": None},
+    }
+    assert cleaned_pre_admission_retry(
+        operation=base_operation, attempt=base_attempt, admissions=[],
+        worktree_unchanged=True,
+    )
+    for attempt, operation in (
+        ({"id": "P1-1"}, base_operation),
+        ({**base_attempt, "fixture_pre_admission_failure": {"cleanup_phase": "UNCERTAIN"}},
+         base_operation),
+        ({**base_attempt, "status": "RUNNING"}, base_operation),
+        ({**base_attempt, "stage": "PLAN"}, base_operation),
+        ({**base_attempt, "launch_state": "LAUNCHED"}, base_operation),
+        ({**base_attempt, "result": {}}, base_operation),
+        ({**base_attempt, "id": None}, base_operation),
+        (base_attempt, object()),
+        (base_attempt, {**base_operation, "operation_id": "other"}),
+        (base_attempt, {**base_operation, "phase": "UNCERTAIN"}),
+        (base_attempt, {**base_operation, "workload": {"launched": True, "process": {}}}),
+        (base_attempt, {**base_operation, "pr_id": "other"}),
+        (base_attempt, {**base_operation, "stage": "CODE_FIXUP"}),
+    ):
+        assert not cleaned_pre_admission_retry(
+            operation=operation, attempt=attempt, admissions=[], worktree_unchanged=True,
+        )
+
+
+def test_engine_rejects_unsafe_exports_before_provider_effects(tmp_path):
+    unsafe = parse_fixture_specs({"rustfs": {
+        "provider": "external",
+        "settings": {"environment": ["PATH"]},
+        "readiness": {"type": "http", "endpoint": "${env.PATH}"},
+        "exports": {"PATH": "${env.PATH}"},
+    }})["rustfs"]
+    provider = FakeExternalProvider()
+    gitrepo = make_repo(tmp_path)
+    runtime = _runtime(tmp_path, gitrepo, provider, {"PATH": "/usr/bin"})
+    coder = RecordingCoder()
+    orchestrator = _orchestrator(tmp_path, gitrepo, unsafe, runtime, coder, fixtures=True)
+    orchestrator.transition("P1", "CODE", "test")
+    orchestrator._begin_attempt("P1", "CODE")
+    with engine.single_runner(tmp_path / "state"):
+        with pytest.raises(FixtureCodingError, match="reserved"):
+            orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+    assert provider.calls == []
+    assert coder.tasks == []
+    assert orchestrator.entry("P1")["step_attempt_counts"]["code"] == 0
+    assert orchestrator.entry("P1")["step_attempt_admissions"] == []
+
+
+def test_engine_rejects_untrusted_base_before_provider_effects(tmp_path):
+    provider = FakeExternalProvider()
+    gitrepo = make_repo(tmp_path)
+    runtime = _runtime(tmp_path, gitrepo, provider, _ambient("http://127.0.0.1:1"))
+    runtime = FixtureRuntime(
+        manager=runtime.manager, attestor=runtime.attestor, allocator=runtime.allocator,
+        source_selector=lambda _repo, _base: (_ for _ in ()).throw(
+            FixtureCodingError("FIXTURE_SOURCE_INVALID: base is not confirmed")
+        ),
+        ambient=runtime.ambient, marker_factory=runtime.marker_factory,
+    )
+    coder = RecordingCoder()
+    orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True)
+    orchestrator.transition("P1", "CODE", "test")
+    orchestrator._begin_attempt("P1", "CODE")
+    with engine.single_runner(tmp_path / "state"):
+        with pytest.raises(FixtureCodingError, match="not confirmed"):
+            orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+    assert provider.calls == []
+    assert coder.tasks == []
+    assert orchestrator.entry("P1")["step_attempt_counts"]["code"] == 0

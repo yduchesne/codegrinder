@@ -731,6 +731,79 @@ borrowed external recovery releases only local scratch and never reprobes,
 creates, deletes or reuses its namespace. Public fixture execution remains
 unavailable.
 
+
+### Native coding fixture boundary (FIXTURE-04)
+
+FIXTURE-04 adds an internal-only seam between the existing fixture lifecycle
+and the selected native coding adapter. It is available only when a fixture
+runtime is explicitly injected into `DefaultOrchestrator`; the CLI never
+supplies one and fixture-enabled public `run`/`resume` still refuse with
+`FIXTURE_EXECUTION_UNAVAILABLE`.
+
+For a fixture-requiring `CODE` or `CODE_FIXUP` Step Attempt the engine selects
+and preflights the routed adapter, checks the remaining code budget, validates
+the declared export names and builds a detached environment plan before any
+provider effect. It then proves the trusted base with read-only Git operations:
+the local fetched `origin/<base-branch>` commit must equal the remotely
+confirmed base ref and be a full commit object in the trusted repository. The
+candidate HEAD, branch label and candidate Compose bytes are not authority.
+`FixtureManager.prepare_v2` receives that single pinned selection, the existing
+attestor and allocator, and the roadmap requirement order. Each attempt uses a
+distinct operation ID equal to its existing Step Attempt ID, so a repeated
+operation refuses rather than being adopted.
+
+Before admission, the selected adapter launches a separate, bounded,
+non-secret probe through the same coding CLI policy and environment
+construction. The probe gets a random marker and the validated consumer health
+URL derived from the selected S3 connection, never fixture credential exports.
+Codex uses `exec --json --ephemeral --sandbox workspace-write`; Pi uses its JSON
+launch mode, provider/model/thinking and private session directory. One
+structured tool execution must pair the exact controlled command with its
+completion, a successful exit and the exact marker/HTTP-status result line.
+Codex pairs the nonempty `item.started`/`item.completed` command ID; Pi pairs
+the nonempty `toolCallId` of a `bash` start/end; subagent tool events are not
+root evidence. The final assistant text must also be exactly that single line,
+with no Markdown fence or extra prose. Model prose, an arbitrary or unrelated
+event field, host readiness, a missing/duplicate/extra tool execution, a
+different URL, redirect, timeout or a denied socket is a qualification
+failure. The probe runs in a private process group; a failed or timed-out probe
+is cleaned only after that group is proven absent, while a live or unknown
+descendant retains `UNCERTAIN` evidence and forbids cleanup or ordinary retry.
+Immediately before admission the saved worktree baseline must still match
+exactly. No
+sandbox/approval policy is changed and no Podman socket or unrestricted network
+access is enabled. Codex workspace-write network access remains operator
+configuration.
+
+Only exact manager-validated exports enter the coding child environment. A
+reserved or duplicate name, an unresolved definition, an ambient collision
+without the single declared external equality exception, or an incomplete
+connection refuses before coding admission. Environment values are not placed
+in argv, prompts, `CodingResult`, ordinary journals, logs or diagnostics.
+Fixture-free coding and all read-only stages and helpers keep their previous
+behavior.
+
+The blocking adapter call is bridged through the lifecycle session's
+qualify -> admit -> `LAUNCHING` -> quiesce -> cleanup order. The child PID is
+captured immediately by the adapter start callback and converted to the
+existing boot/start identity; the engine admission callback is invoked from
+that same notification. A typed pre-spawn launch failure may clean READY
+resources. A post-spawn exception is cleaned only after bounded quiescence and
+a proven `EXITED` process identity. A missing identity, live descendant or
+unknown process retains `UNCERTAIN`/`CLEANUP_PENDING` evidence and never
+performs a destructive guess. The original coding failure is re-raised after a
+safe cleanup, and cleanup never forges a successful `CodingResult` or authorizes
+the `VERIFY` transition. Existing coding-result and final-report validation
+still gates that transition.
+
+A safely `CLEANED` pre-admission preparation or qualification failure consumes
+no code attempt budget. On a later ordinary locked run, recovery may permit one
+new Step Attempt only when there is no admission, result or process, the
+worktree matches its recorded baseline, and the fixture operation is `CLEANED`.
+Launch uncertainty, unknown cleanup, a changed definition or published work
+does not qualify. Independent `VERIFY` fixture provisioning is FIXTURE-04-B;
+cross-stage interruption and correction recovery is FIXTURE-04-C.
+
 ## Read-only diagnostic collection
 
 The recovery guidance module (`recovery_guidance.py`) classifies saved checkpoint candidates using the existing recovery/admission predicates. Both execution refusals and the prominent `grind explain` recovery section use it. The renderer never edits state, acquires a workflow lock, executes agents, or substitutes for live recovery checks. The state-only view remains independent of the roadmap and guide; the overview also checks pinned input consistency. Only a supported candidate gets a command; manual reconciliation or waiting is explicit otherwise. Explicit CLI input/merge-policy flags are presentation context, not part of the execution identity.

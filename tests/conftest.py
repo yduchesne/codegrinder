@@ -6,12 +6,17 @@ import os
 import pytest
 
 _RUNTIME_ENV = "CODEGRINDER_FIXTURE_RUNTIME"
+_NATIVE_CLI_ENV = "CODEGRINDER_NATIVE_CLI"
 
 
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers",
         "fixture_runtime: requires a real rootless Podman runtime and the pinned RustFS image",
+    )
+    config.addinivalue_line(
+        "markers",
+        "native_fixture_cli: requires authenticated installed Codex and Pi CLIs and the fixture runtime",
     )
 
 
@@ -21,11 +26,16 @@ def pytest_collection_modifyitems(
     # The real-runtime cases are a mandatory, separately gated check. The
     # ordinary unit suite must stay runnable without a container runtime, but
     # scripts/test-fixtures.sh sets this variable and rejects any skip.
-    if os.environ.get(_RUNTIME_ENV) == "1":
-        return
-    skip = pytest.mark.skip(
+    runtime_enabled = os.environ.get(_RUNTIME_ENV) == "1"
+    native_cli_enabled = os.environ.get(_NATIVE_CLI_ENV) == "1"
+    runtime_skip = pytest.mark.skip(
         reason="real fixture runtime gate runs through scripts/test-fixtures.sh"
     )
+    native_skip = pytest.mark.skip(
+        reason="actual native CLI gate runs through scripts/qualify-native-coding-fixtures.sh"
+    )
     for item in items:
-        if item.get_closest_marker("fixture_runtime") is not None:
-            item.add_marker(skip)
+        if not runtime_enabled and item.get_closest_marker("fixture_runtime") is not None:
+            item.add_marker(runtime_skip)
+        if not native_cli_enabled and item.get_closest_marker("native_fixture_cli") is not None:
+            item.add_marker(native_skip)
