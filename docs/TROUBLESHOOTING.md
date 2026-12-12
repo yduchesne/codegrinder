@@ -177,6 +177,7 @@ one of these outcomes.
 | `PI_INCOMPLETE: RETRY_FAILED` | Pi ended its retry sequence unsuccessfully. Raw provider details stay in private artifacts. |
 | `PI_INCOMPLETE: RETRY_OR_RUN_PENDING` | Older versions also reported exhausted retries this way. Codegrinder must establish that the process exited. |
 | `CODING_REPORT_EMPTY` from Pi or `CODEX_CODING_REPORT_MISSING` from Codex | The agent did not return a usable final report. Local edits may still exist. |
+| `PI_TIMEOUT` or `CODEX_CODING_TIMEOUT` | The local coding deadline expired. The agent may have left partial implementation edits. |
 
 Under the runner lock, Codegrinder verifies the failed attempt, process
 exit, recorded agent identity, prompt, plan, feedback, branch, HEAD,
@@ -191,6 +192,41 @@ attempt-based routing still applies. If a budget is exhausted, increase
 the affected step's `max_attempts` within the supported limits and run again.
 A repeated coding failure stops for another operator restart. There is no
 automatic provider switch based on the error.
+
+#### Resume after a coding deadline expires
+
+CODE and CODE_FIXUP default to a four-hour (14,400-second) deadline for
+either coding adapter. Older checkpoints may have used the roadmap's
+command timeout; no historic attempt is reclassified or rewritten.
+A local timeout is not evidence of a transient provider outage and does
+not start provider backoff. Check the retained failure using
+`grind diagnose --pr PR_ID --local-only`. If a longer deadline is
+appropriate, edit the existing `[steps.code]` table in the original
+configuration (or the selected `--conf` file):
+
+```toml
+[steps.code]
+timeout_seconds = 28800
+```
+
+This example sets eight hours. Omission uses 14,400 seconds; accepted
+overrides are integers from 1 through 86,400 seconds. Do not duplicate
+the table or edit the pinned roadmap just to change coding timeouts.
+After the runner exits, use:
+
+```bash
+grind explain -c state -d
+grind run
+```
+
+Use the same configuration and roadmap overrides, if any. For
+`CODING_RECOVERY_PENDING`, Codegrinder verifies the failed attempt,
+process/group exit, existing branch/PR, plan, feedback, allowed paths
+and budgets before starting a new attempt. Unchanged work uses the
+existing plan; in-scope partial edits enter REPLAN. A surviving or
+uncertain process, altered HEAD, contradictory evidence or scope
+violation still prevents recovery. No failed attempt is accepted
+as a successful coding report or bypasses VERIFY/REVIEW/CI.
 
 If you see `RECOVERY_CODING_RETRY_REFUSED`, preserve the evidence. Inspect
 `grind explain -c state -d`, the reported conflict and the PR worktree.

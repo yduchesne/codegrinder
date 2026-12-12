@@ -20,6 +20,8 @@ _STOPS = {
     "PiCompletionError: PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL": ("pi", "PI_INCOMPLETE"),
     "PiAdapterError: CODING_REPORT_EMPTY": ("pi", "CODING_REPORT_EMPTY"),
     "CodexCodingError: CODEX_CODING_REPORT_MISSING": ("codex", "CODEX_CODING_REPORT_MISSING"),
+    "PiAdapterError: PI_TIMEOUT": ("pi", "PI_TIMEOUT"),
+    "CodexCodingError: CODEX_CODING_TIMEOUT": ("codex", "CODEX_CODING_TIMEOUT"),
 }
 
 
@@ -41,6 +43,10 @@ def _candidate(entry: dict, stops: dict) -> bool:
             and (entry.get("stage") == "STOPPED" or isinstance(pending, dict))
             and isinstance(reason, str) and reason in stops
             and record.get("reason_code") == stops[reason][1]
+            # An orchestrator deadline is distinct from a provider outage or
+            # terminal policy rejection. Do not reinterpret contradictory evidence.
+            and (record.get("reason_code") not in ("PI_TIMEOUT", "CODEX_CODING_TIMEOUT")
+                 or record.get("provider_failure") is None)
             and (reason != "PiCompletionError: PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL"
                  or isinstance(record.get("provider_failure"), dict)
                  and record["provider_failure"].get("stop_reason") == reason

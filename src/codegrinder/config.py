@@ -21,7 +21,7 @@ from .config_identity import definition_sha256, legacy_prefix_hashes
 from .convergence import DEFAULT_THRESHOLD, valid_threshold
 from .run_logging import LoggingSettings
 from .authentication import AuthenticationSettings
-from .coding_settings import BackoffSettings, CodingSettings
+from .coding_settings import BackoffSettings, CodingSettings, DEFAULT_CODING_TIMEOUT_SECONDS
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, PROMPT_LOOKUP_MODES
 
 DEFAULT_MAX_ATTEMPTS = {"plan": 3, "code": 3, "review": 3}
@@ -212,15 +212,20 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         supplied = steps.get(phase, {})
         if not isinstance(supplied, dict):
             raise ConfigurationError(f"CONFIG_INVALID: steps.{phase} must be a TOML table")
-        if phase == "code" and "backoff" in supplied:
+        if phase == "code":
             supplied = dict(supplied)
-            backoff = supplied.pop("backoff")
+            backoff = supplied.pop("backoff", {})
+            timeout = supplied.pop("timeout_seconds", DEFAULT_CODING_TIMEOUT_SECONDS)
             if not isinstance(backoff, dict):
                 raise ConfigurationError("CONFIG_INVALID: steps.code.backoff must be a TOML table")
             try:
-                coding_settings = CodingSettings(BackoffSettings(**backoff))
+                backoff_settings = BackoffSettings(**backoff)
             except (TypeError, ValueError) as exc:
                 raise ConfigurationError(f"CONFIG_INVALID: steps.code.backoff: {exc}") from exc
+            try:
+                coding_settings = CodingSettings(backoff_settings, timeout_seconds=timeout)
+            except ValueError as exc:
+                raise ConfigurationError(f"CONFIG_INVALID: {exc}") from exc
         if "thinking" in supplied:
             raise ConfigurationError(
                 "CONFIG_DEPRECATED_THINKING: steps.code.thinking is no longer supported; "

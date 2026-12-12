@@ -132,8 +132,18 @@ def validate_failed_invocation(orch: Any, pid: str, step: str) -> dict:
     result = StepResult(**record["step_result"])
     raw = record["step_result"]
     results = entry.get("step_results")
+    # Only the two exact local coding deadlines use this environmental
+    # exception. Historical Codex timeout journals were classified PROTOCOL;
+    # never rewrite them. Read-only retries and all other failures retain
+    # the original protocol-only admission requirement.
+    categories = {"PROTOCOL"}
+    if step == "code" and stage in ("CODE", "CODE_FIXUP"):
+        if code == "PI_TIMEOUT":
+            categories = {"ENVIRONMENT"}
+        elif code == "CODEX_CODING_TIMEOUT":
+            categories.add("ENVIRONMENT")
     if (result.attempt_id != aid or result.stage != stage or result.step != step
-            or result.execution_status != "FAILED" or result.failure_category != "PROTOCOL"
+            or result.execution_status != "FAILED" or result.failure_category not in categories
             or result.error_code != code or entry.get("last_step_result") != raw
             or not isinstance(results, list) or any(not isinstance(r, dict) for r in results)
             or [r for r in results if r.get("attempt_id") == aid] != [raw]):

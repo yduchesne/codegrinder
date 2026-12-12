@@ -1466,6 +1466,29 @@ The existing roadmap `required-checks` names are used at `WAIT_CI` after indepen
 Change `max_attempts` in the existing TOML between invocations, including alongside other operational configuration changes. The allowed range remains 1–100; lowering a limit never removes consumed attempts or makes an already exhausted step eligible. Old attempt records retain their original limit, ordinal and journal; the workflow records the limit history separately. If the CLI is budget-blocked, its Recovery section gives all required minimum new values and an executable `grind run --pr ID` command with the current explicit options. New correction feedback is pinned before budget checking; successful locked reconciliation continues the same PR rather than consuming another review attempt. A legacy checkpoint without sufficient identity or feedback evidence fails closed.
 
 
+### Coding invocation timeout
+
+The timeout for each CODE or CODE_FIXUP invocation is an operational
+coding setting, independent of the adapter/model and attempt-routing
+schedule. It defaults to **14,400 seconds (four hours)** when omitted,
+including when no TOML file is present. Set an explicit integer from
+1 through 86,400 seconds in the existing `[steps.code]` table:
+
+```toml
+[steps.code]
+timeout_seconds = 14400
+```
+
+It applies to Pi and Codex coding, including adapter overrides, not
+PLAN, REPLAN, REVIEW, BLOCKER, preflight or deterministic verification
+checks. Those keep their existing deadlines, including the roadmap
+`command-timeout-seconds`. A coding timeout is not a provider outage.
+After stopping the runner, you may change this setting for future
+coding attempts without changing the pinned roadmap. The effective
+deadline is retained in each new coding attempt journal; old journals
+remain unchanged. `grind explain -c config -d` reports the effective
+coding timeout. See [timeout recovery](TROUBLESHOOTING.md#resume-after-a-coding-deadline-expires).
+
 ### Coding provider outage backoff
 
 The orchestrator can wait for transient model-provider failures during CODE

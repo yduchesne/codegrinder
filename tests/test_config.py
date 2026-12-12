@@ -12,6 +12,7 @@ class TestConfig(unittest.TestCase):
             c = load_config(cwd=Path(d))
             self.assertIsNone(c.source)
             self.assertIsNone(c.sha256)
+            self.assertEqual(14400, c.coding_settings.timeout_seconds)
             plan, code, review = c.adapters()
             self.assertEqual("gpt-6-sol", plan.identity()["model"])
             self.assertEqual("deepseek-flash", code.identity()["model"])
@@ -34,6 +35,29 @@ class TestConfig(unittest.TestCase):
             c = load_config(custom, cwd=Path(d))
             self.assertEqual(custom.resolve(), c.source)
             self.assertEqual("gpt-6-sol", c.plan["model"])
+
+    def test_coding_timeout_configuration(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "grind.toml"
+            for timeout in (1, 14400, 28800, 86400):
+                path.write_text(f"[steps.code]\ntimeout_seconds = {timeout}\n"
+                                "[steps.code.backoff]\nenabled = false\n")
+                config = load_config(cwd=root)
+                self.assertEqual(timeout, config.coding_settings.timeout_seconds)
+                self.assertFalse(config.coding_settings.backoff.enabled)
+                self.assertNotIn("timeout_seconds", config.code)
+                self.assertNotIn("timeout_seconds", config.attempt_routes["code"]["default"])
+            path.write_text("[steps.code]\nmax_attempts = 5\n")
+            self.assertEqual(14400, load_config(cwd=root).coding_settings.timeout_seconds)
+            for value in ("0", "-1", "86401", "true", "1.5", '"14400"'):
+                with self.subTest(value=value):
+                    path.write_text(f"[steps.code]\ntimeout_seconds = {value}\n")
+                    with self.assertRaisesRegex(ConfigurationError, "steps.code.timeout_seconds"):
+                        load_config(cwd=root)
+            path.write_text("[steps.plan]\ntimeout_seconds = 14400\n")
+            with self.assertRaises(ConfigurationError):
+                load_config(cwd=root)
 
     def test_explicit_missing_rejected(self):
         with tempfile.TemporaryDirectory() as d:
