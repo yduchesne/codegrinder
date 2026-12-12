@@ -439,7 +439,8 @@ def publication_candidate(record: object) -> bool:
 def _commit_identity(wt: Path, intent: dict) -> None:
     from .engine import git
     sha, tree, parent, target = (intent.get(k) for k in ("head", "tree", "previous_head", "merge_parent"))
-    if (not all(publication.sha_valid(v) for v in (sha, tree, parent, target))
+    if (not publication.sha_valid(sha) or not publication.sha_valid(tree)
+            or not publication.sha_valid(parent) or not publication.sha_valid(target)
             or git(wt, "rev-parse", f"{sha}^{{tree}}") != tree
             or git(wt, "rev-list", "--parents", "-n", "1", sha).split() != [sha, parent, target]):
         _fail("COMMIT_IDENTITY_INVALID")
