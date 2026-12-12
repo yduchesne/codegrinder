@@ -219,3 +219,129 @@ def test_cli_uses_existing_prompt_options_and_exact_selection(case, monkeypatch,
     assert cli.main(["resume", "--reconcile-base", "--roadmap", str(case.context.roadmap)]) == 2
     assert cli.main(args + ["--ci"]) == 2
     assert cli.main(args + ["--decomposition-file", str(prompt)]) == 2
+
+
+def test_reconciliation_rejects_invalid_source_checkpoint(case, monkeypatch):
+    worker, _, wt, old, _ = prepare(case, monkeypatch)
+    entry = worker.entry(PID)
+    audit = worker._attempt_path(PID, entry["execution"]["id"])
+    audit_before = audit.read_bytes()
+    snapshot = worktree_snapshot(wt, engine.git)
+
+    def changed_entry(**changes):
+        return {**entry, **changes}
+
+    def changed_record(**changes):
+        return changed_entry(execution={**entry["execution"], **changes})
+
+    for invalid, reason in (
+        (changed_record(recovery={"decision": "MANUAL_REQUIRED"}), "CHECKPOINT_INVALID"),
+        (changed_record(merge_intent={}), "CHECKPOINT_INVALID"),
+        (changed_entry(merge_requested=True), "CHECKPOINT_INVALID"),
+        (changed_record(process=None, launch_state="LAUNCHED"), "WORKER_UNPROVEN"),
+        (changed_record(unexpected_field=True), "AUDIT_MISMATCH"),
+        (changed_entry(last_step_result=None), "SOURCE_RESULT_INVALID"),
+        (changed_entry(published_head="invalid"), "HEAD_CHANGED"),
+        (changed_entry(fixups=-1), "PLAN_INVALID"),
+    ):
+        with pytest.raises(engine.StopWorkflow, match=f"BASE_RECONCILIATION_{reason}"):
+            base_reconciliation._source(worker, PID, invalid)
+
+    assert audit.read_bytes() == audit_before
+    assert worktree_snapshot(wt, engine.git) == snapshot
+    assert publication.remote_head(wt, worker._branch(PID), engine.git) == old
+    assert base_reconciliation.KEY not in entry
+
+
+def test_reconciliation_refuses_pending_or_unavailable_live_merge(case, monkeypatch):
+    worker, pr, wt, old, _ = prepare(case, monkeypatch)
+    run = engine.run
+    info = {
+        "number": 173, "url": URL, "state": "OPEN",
+        "headRefName": worker._branch(PID), "headRefOid": old,
+        "baseRefName": "main", "isCrossRepository": False,
+    }
+    snapshot = worktree_snapshot(wt, engine.git)
+    counts = dict(worker.entry(PID)["step_attempt_counts"])
+
+    for response, returncode, reason in (
+        ({**info, "autoMergeRequest": {"enabledAt": "then"}}, 0, "MERGE_PENDING"),
+        (info, 0, "PR_INVALID"),
+        ([], 0, "PR_INVALID"),
+        ({}, 1, "PR_UNAVAILABLE"),
+        ({**info, "headRefOid": "0" * 40, "autoMergeRequest": None}, 0, "MERGE_PENDING"),
+    ):
+        def command(args, cwd, **kwargs):
+            if args[:3] == ["gh", "pr", "view"] and "autoMergeRequest" in args[-1]:
+                return completed(args, json.dumps(response), returncode)
+            return run(args, cwd, **kwargs)
+
+        with engine.single_runner(worker.state_dir), patch.object(engine, "run", side_effect=command):
+            with pytest.raises(ValueError, match=f"BASE_RECONCILIATION_{reason}"):
+                base_reconciliation.admit(worker, pr, None)
+
+        assert base_reconciliation.KEY not in worker.entry(PID)
+        assert worker.entry(PID)["step_attempt_counts"] == counts
+        assert worktree_snapshot(wt, engine.git) == snapshot
+        assert publication.remote_head(wt, worker._branch(PID), engine.git) == old
+
+
+def test_reconciliation_refuses_an_existing_git_operation(case, monkeypatch):
+    worker, pr, wt, old, target = prepare(case, monkeypatch)
+    snapshot = worktree_snapshot(wt, engine.git)
+    operation = wt / engine.git(wt, "rev-parse", "--git-path", "MERGE_HEAD")
+    operation.write_text(target + "\n")
+    try:
+        with engine.single_runner(worker.state_dir):
+            with pytest.raises(engine.StopWorkflow, match="BASE_RECONCILIATION_GIT_OPERATION_ACTIVE"):
+                base_reconciliation.admit(worker, pr, None)
+        assert operation.read_text() == target + "\n"
+        assert base_reconciliation.KEY not in worker.entry(PID)
+        assert publication.remote_head(wt, worker._branch(PID), engine.git) == old
+    finally:
+        operation.unlink()
+    assert worktree_snapshot(wt, engine.git) == snapshot
+
+
+def test_preparation_recovery_preserves_intervening_edits(case, monkeypatch):
+    worker, pr, wt, old, _ = prepare(case, monkeypatch)
+    counts = dict(worker.entry(PID)["step_attempt_counts"])
+    with engine.single_runner(worker.state_dir), patch.object(
+        base_reconciliation, "prepare_pending", side_effect=KeyboardInterrupt
+    ), pytest.raises(KeyboardInterrupt):
+        base_reconciliation.admit(worker, pr, None)
+
+    (wt / "src/file.py").write_text("operator edit after admission\n")
+    snapshot = worktree_snapshot(wt, engine.git)
+    fresh = case.worker()
+    with engine.single_runner(fresh.state_dir):
+        with pytest.raises(engine.StopWorkflow, match="BASE_RECONCILIATION_PREPARATION_UNCERTAIN"):
+            base_reconciliation.prepare_pending(fresh, PID)
+
+    assert fresh.entry(PID)[base_reconciliation.KEY]["phase"] == "PREPARED"
+    assert fresh.entry(PID)["step_attempt_counts"] == counts
+    assert worktree_snapshot(wt, engine.git) == snapshot
+    assert publication.remote_head(wt, fresh._branch(PID), engine.git) == old
+
+
+def test_active_candidate_requires_resolved_diff_and_pinned_feedback(case, monkeypatch):
+    worker, pr, wt, old, target = prepare(case, monkeypatch)
+    with engine.single_runner(worker.state_dir):
+        base_reconciliation.admit(worker, pr, None)
+        path = wt / "src/file.py"
+        assert "<<<<<<<" in path.read_text()
+        assert not base_reconciliation.diff_valid(wt, target)
+        with pytest.raises(engine.StopWorkflow, match="BASE_RECONCILIATION_UNRESOLVED_OR_INVALID_DIFF"):
+            base_reconciliation.check_candidate(worker, PID, wt, resolved=True)
+
+        path.write_text("published\nbase contract\n")
+        assert base_reconciliation.diff_valid(wt, target)
+        assert base_reconciliation.check_candidate(worker, PID, wt, resolved=True)["target"] == target
+        snapshot = worktree_snapshot(wt, engine.git)
+        with patch.object(worker, "_load_feedback", return_value={}):
+            with pytest.raises(engine.StopWorkflow, match="BASE_RECONCILIATION_FEEDBACK_CHANGED"):
+                base_reconciliation.check_candidate(worker, PID, wt, resolved=True)
+
+    assert worktree_snapshot(wt, engine.git) == snapshot
+    assert engine.git(wt, "rev-parse", "HEAD") == old
+    assert publication.remote_head(wt, worker._branch(PID), engine.git) == old
