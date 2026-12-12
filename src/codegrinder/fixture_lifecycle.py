@@ -1530,6 +1530,18 @@ def _recorded_error(code: str, phase: str) -> dict:
     return {"code": code, "phase": phase}
 
 
+def _qualification_failure_code(exc: BaseException) -> str:
+    """Preserve an existing safe lifecycle code; never persist caller text."""
+    code: object
+    if isinstance(exc, FixtureLifecycleError):
+        code = exc.code
+    else:
+        code = getattr(exc, "code", None)
+    if isinstance(code, str) and code in _SAFE_ERROR_CODES:
+        return code
+    return "FIXTURE_QUALIFICATION_FAILED"
+
+
 _LARGEST_ERROR = _recorded_error(
     max(_SAFE_ERROR_CODES, key=len), max(FixturePhase, key=lambda phase: len(phase.value)).value
 )
@@ -2446,6 +2458,12 @@ class FixtureSession:
             ):
                 raise FixtureExecutionError("FIXTURE_EXPORT_MISMATCH", **self._error_fields())
 
+    def _verify_admissible(self) -> None:
+        """One guarded pre-admission check shared by both workload entry points."""
+        if any(self._probe_only(record) for record in self._records):
+            raise FixtureExecutionError("FIXTURE_ADMISSION_FAILED", **self._error_fields())
+        self._verify_connection_namespaces()
+
     def _quiesce_and_clean(
         self,
         *,
@@ -2496,6 +2514,34 @@ class FixtureSession:
             )
         return error
 
+    def _qualification_failure(self, exc: BaseException) -> None:
+        """Clean a proven-owned fresh READY session before any admission.
+
+        A native probe may report a private process group that is not proven
+        absent. In that case the existing UNCERTAIN retention path is used:
+        no provider cleanup and no CLEANED retry evidence is emitted.
+        """
+        if self._operation is not None:
+            self._verify_ready_after_callback()
+        if getattr(exc, "quiescent", None) is False:
+            error = _recorded_error("FIXTURE_WORKLOAD_UNKNOWN", self._phase())
+            if self._operation is not None:
+                _mark_operation_uncertain(
+                    self._store, self._operation, self._records,
+                    error["code"], error["phase"],
+                )
+            raise self._preparation_failure(error, None) from None
+        error = self._record_error(_qualification_failure_code(exc), self._phase())
+        report = None
+        if self._operation is not None:
+            report = _cleanup_operation(
+                store=self._store, registry=self._registry, operation=self._operation,
+                instances=self._records, workload_cleared=True, error=error,
+            )
+        if report is not None and not report.cleaned:
+            raise FixtureCleanupError("FIXTURE_CLEANUP_INCOMPLETE", **self._error_fields()) from None
+        raise self._preparation_failure(error, report) from None
+
     def _preparation_failure(
         self, error: dict, report: _CleanupReport | None
     ) -> FixturePreparationError:
@@ -2525,13 +2571,11 @@ class FixtureSession:
         observe: Callable[[object], object] = process_status,
     ) -> FixtureWorkloadOutcome:
         """Qualify, admit once and run one workload boundary, then clean up."""
-        if any(self._probe_only(record) for record in self._records):
-            raise FixtureExecutionError("FIXTURE_ADMISSION_FAILED", **self._error_fields())
         if self._operation is not None:
             self._verify_session_ready()
             self._used = True
-        self._verify_connection_namespaces()
         try:
+            self._verify_admissible()
             qualify(self._connections)
         except KeyboardInterrupt:
             if self._operation is not None:
@@ -2542,17 +2586,8 @@ class FixtureSession:
                     error=self._record_error("FIXTURE_INTERRUPTED", self._phase()),
                 )
             raise
-        except BaseException:
-            if self._operation is not None:
-                self._verify_ready_after_callback()
-            error = self._record_error("FIXTURE_QUALIFICATION_FAILED", self._phase())
-            report = None
-            if self._operation is not None:
-                report = _cleanup_operation(
-                    store=self._store, registry=self._registry, operation=self._operation,
-                    instances=self._records, workload_cleared=True, error=error,
-                )
-            raise self._preparation_failure(error, report) from None
+        except BaseException as exc:
+            self._qualification_failure(exc)
         if self._operation is not None:
             self._verify_ready_after_callback()
         try:
@@ -2640,13 +2675,11 @@ class FixtureSession:
         proven exited process group; unknown or surviving identity retains the
         operation as uncertain. The original coding exception is re-raised.
         """
-        if any(self._probe_only(record) for record in self._records):
-            raise FixtureExecutionError("FIXTURE_ADMISSION_FAILED", **self._error_fields())
         if self._operation is not None:
             self._verify_session_ready()
             self._used = True
-        self._verify_connection_namespaces()
         try:
+            self._verify_admissible()
             qualify(self._connections)
         except KeyboardInterrupt:
             if self._operation is not None:
@@ -2657,17 +2690,8 @@ class FixtureSession:
                     error=self._record_error("FIXTURE_INTERRUPTED", self._phase()),
                 )
             raise
-        except BaseException:
-            if self._operation is not None:
-                self._verify_ready_after_callback()
-            error = self._record_error("FIXTURE_QUALIFICATION_FAILED", self._phase())
-            report = None
-            if self._operation is not None:
-                report = _cleanup_operation(
-                    store=self._store, registry=self._registry, operation=self._operation,
-                    instances=self._records, workload_cleared=True, error=error,
-                )
-            raise self._preparation_failure(error, report) from None
+        except BaseException as exc:
+            self._qualification_failure(exc)
         if self._operation is not None:
             self._verify_ready_after_callback()
         try:

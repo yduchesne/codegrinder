@@ -21,8 +21,8 @@ from ..coding_reports import CodingReportError, extract_final_report, persist_re
 from ..authentication import AuthTarget, auth_code, pi_event_auth_code, runtime_failure, wait_with_health
 from ..prompt_artifacts import read_snapshot, verified_prompt
 from .native_probe import (
-    FixtureProbeFailure, final_message_has_result, is_controlled_tool_event,
-    probe_environment, probe_prompt, tool_event_has_result,
+    FixtureProbeFailure, parse_probe_stream, probe_environment, probe_prompt,
+    run_probe_process, validate_pi_probe,
 )
 
 
@@ -377,44 +377,21 @@ class PiAdapter:
         session_dir.mkdir(parents=True, exist_ok=True)
         base = task.environment if task.environment is not None else os.environ
         environment = probe_environment(base, task.marker, task.url)
+        output = run_probe_process(
+            self._coding_argv(session_dir), cwd=task.worktree, input_text=probe_prompt(),
+            environment=environment, timeout_seconds=task.timeout_seconds,
+        )
+        events = parse_probe_stream(output)
+        validate_pi_probe(events, task.marker)
+        completion = PiCompletion(
+            expected_provider=self.provider, expected_model=self.model,
+        )
         try:
-            completed = subprocess.run(
-                self._coding_argv(session_dir), cwd=str(task.worktree),
-                input=probe_prompt(), text=True, capture_output=True, encoding="utf-8",
-                timeout=max(1, task.timeout_seconds), check=False, env=environment,
-            )
-        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            for event in events:
+                completion.observe(dict(event))
+            completion.finish()
+        except PiCompletionError:
             raise FixtureProbeFailure() from None
-        if completed.returncode != 0:
-            raise FixtureProbeFailure()
-        events: list[object] = []
-        final: str | None = None
-        try:
-            for line in completed.stdout.split("\n"):
-                if not line.strip():
-                    continue
-                event = json.loads(line)
-                if not isinstance(event, dict):
-                    raise ValueError
-                events.append(event)
-                message = event.get("message")
-                if (event.get("type") == "message_end" and isinstance(message, dict)
-                        and message.get("role") == "assistant"):
-                    content = message.get("content")
-                    if isinstance(content, list):
-                        final = "\n".join(
-                            item["text"] for item in content
-                            if isinstance(item, dict) and item.get("type") == "text"
-                            and isinstance(item.get("text"), str)
-                        )
-        except (TypeError, ValueError):
-            raise FixtureProbeFailure() from None
-        if not any(is_controlled_tool_event(event) for event in events):
-            raise FixtureProbeFailure()
-        if not tool_event_has_result(events, task.marker):
-            raise FixtureProbeFailure()
-        if final is None or not final_message_has_result(final, task.marker):
-            raise FixtureProbeFailure()
 
     def execute(self, task: CodingTask) -> CodingResult:
         """Sync compatibility wrapper; async hosts should await execute_async()."""

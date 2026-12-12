@@ -561,8 +561,9 @@ base differs from the confirmed remote ref or is not a full trusted commit),
 `FIXTURE_CONFIG_INVALID` (missing/duplicate definition, reserved or colliding
 export name, or an ambient override outside the one declared external equality
 exception), `FIXTURE_EXPORT_MISMATCH` (an incomplete or altered connection) and
-`FIXTURE_QUALIFICATION_FAILED` (no controlled tool-event marker plus successful
-HTTP health result through the selected Codex/Pi policy). Public fixture-enabled
+`FIXTURE_QUALIFICATION_FAILED` (no single paired execution of the exact
+controlled command with its successful HTTP-200 result through the selected
+Codex/Pi policy, or a changed/absent worktree baseline). Public fixture-enabled
 `run`/`resume` still reports `FIXTURE_EXECUTION_UNAVAILABLE`; that is expected
 until a later public-admission PR.
 
@@ -573,7 +574,9 @@ failure that reached `CLEANED` leaves the code attempt counter unchanged and
 may be retried by a later ordinary locked run only if the worktree baseline is
 unchanged and there is no admission, result or process. A retained
 `UNCERTAIN`/`CLEANUP_PENDING` operation or a surviving child forbids retry and
-destructive guessing; preserve the journal and reconcile it explicitly.
+destructive guessing; preserve the journal and reconcile it explicitly. This
+includes a native probe process group that cannot be proven absent after a
+timeout or CLI return.
 
 ## Official external CLI reference
 

@@ -163,12 +163,23 @@ allocated namespace never takes this exception.
 The selected native CLI must first pass a bounded, non-secret probe through the
 same Codex `workspace-write` or Pi JSON launch policy. The probe receives a
 random marker and the validated consumer health URL, but no fixture credential
-exports. Host readiness alone does not admit coding. Only after a controlled
-tool event and an independently parsed marker/HTTP-success result does the
-engine admit the code budget once and launch the coding child with a detached
-copy of the parent environment plus the exact validated exports. Planning,
-review, blocker, hosted waits, authentication, Git/GitHub helpers and
-fixture-free coding receive no fixture environment.
+exports. Host readiness alone does not admit coding. The probe must show one
+paired structured tool execution of the exact controlled command, a successful
+exit and the exact marker/HTTP-200 result line, followed by that same single
+line (no Markdown fence or extra prose) in the final assistant text. Codex
+pairs command start/completion item IDs; Pi pairs `toolCallId` for a `bash`
+start/end. Subagent tool events are never root qualification evidence.
+Redirects, altered or extra commands, missing/duplicate IDs, failed tools,
+early or prose-only tokens and malformed or oversized JSONL are refused. The
+native probe runs in a private process group; a timeout or returned CLI is
+classified cleanly only after the group is proven absent. A live or unknown
+probe descendant retains `UNCERTAIN` evidence and prevents cleanup or ordinary
+retry. The saved worktree baseline must also remain unchanged immediately
+before admission. Only then does the engine admit the
+code budget once and launch the coding child with a detached copy of the parent
+environment plus the exact validated exports. Planning, review, blocker,
+hosted waits, authentication, Git/GitHub helpers and fixture-free coding
+receive no fixture environment.
 
 A safely cleaned pre-admission preparation or qualification failure leaves the
 code attempt counter unchanged. The failed attempt journal is preserved. A

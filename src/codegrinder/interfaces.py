@@ -196,8 +196,12 @@ FIXTURE_PROBE_MARKER_ENV = "CODEGRINDER_FIXTURE_PROBE_MARKER"
 FIXTURE_PROBE_URL_ENV = "CODEGRINDER_FIXTURE_PROBE_URL"
 FIXTURE_PROBE_COMMAND = (
     "python3 -c 'import os, urllib.request; "
-    'print("RESULT:" + os.environ["CODEGRINDER_FIXTURE_PROBE_MARKER"] + ":" + '
-    'str(urllib.request.urlopen(os.environ["CODEGRINDER_FIXTURE_PROBE_URL"], timeout=5).status))\''
+    'u=os.environ["CODEGRINDER_FIXTURE_PROBE_URL"]; '
+    'n=type("N",(urllib.request.HTTPRedirectHandler,),{"redirect_request":'
+    'lambda s,*a:(_ for _ in ()).throw(RuntimeError("redirect refused"))}); '
+    'r=urllib.request.build_opener(n).open(urllib.request.Request(u),timeout=5); '
+    'assert r.geturl()==u and r.status==200; '
+    'print("RESULT:"+os.environ["CODEGRINDER_FIXTURE_PROBE_MARKER"]+":"+str(r.status))\''
 )
 
 

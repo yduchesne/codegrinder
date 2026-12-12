@@ -9,7 +9,6 @@ import asyncio
 import json
 import os
 import re
-import subprocess
 import time
 from dataclasses import asdict, dataclass
 
@@ -22,8 +21,8 @@ from ..authentication import AuthTarget, runtime_failure, wait_with_health
 from ..prompt_artifacts import verified_prompt
 from .codex import CodexAdapter
 from .native_probe import (
-    FixtureProbeFailure, final_message_has_result, is_controlled_tool_event,
-    probe_environment, probe_prompt, tool_event_has_result,
+    FixtureProbeFailure, parse_probe_stream, probe_environment, probe_prompt,
+    run_probe_process, validate_codex_probe,
 )
 from .pi import _private_binary, _terminate_process
 
@@ -76,39 +75,12 @@ class CodexCodingAdapter:
             raise FixtureProbeFailure()
         base = task.environment if task.environment is not None else os.environ
         environment = probe_environment(base, task.marker, task.url)
-        try:
-            completed = subprocess.run(
-                self._argv(), cwd=str(task.worktree), input=probe_prompt(), text=True,
-                capture_output=True, encoding="utf-8", timeout=max(1, task.timeout_seconds), check=False,
-                env=environment,
-            )
-        except (OSError, subprocess.TimeoutExpired, UnicodeError):
-            raise FixtureProbeFailure() from None
-        if completed.returncode != 0:
-            raise FixtureProbeFailure()
-        events: list[object] = []
-        final: str | None = None
-        try:
-            for line in completed.stdout.split("\n"):
-                if not line.strip():
-                    continue
-                event = json.loads(line)
-                if not isinstance(event, dict):
-                    raise ValueError
-                events.append(event)
-                item = event.get("item")
-                if (event.get("type") == "item.completed" and isinstance(item, dict)
-                        and item.get("type") == "agent_message"
-                        and isinstance(item.get("text"), str)):
-                    final = item["text"]
-        except (TypeError, ValueError):
-            raise FixtureProbeFailure() from None
-        if not any(is_controlled_tool_event(event) for event in events):
-            raise FixtureProbeFailure()
-        if not tool_event_has_result(events, task.marker):
-            raise FixtureProbeFailure()
-        if final is None or not final_message_has_result(final.strip(), task.marker):
-            raise FixtureProbeFailure()
+        output = run_probe_process(
+            self._argv(), cwd=task.worktree, input_text=probe_prompt(),
+            environment=environment, timeout_seconds=task.timeout_seconds,
+        )
+        events = parse_probe_stream(output)
+        validate_codex_probe(events, task.marker)
 
     def execute(self, task: CodingTask) -> CodingResult:
         return asyncio.run(self.execute_async(task))

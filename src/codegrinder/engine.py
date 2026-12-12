@@ -35,6 +35,7 @@ from .fixture_coding import (
     fixture_health_urls, plan_fixture_exports,
     preparation_failure_evidence, redacted_operation_record,
 )
+from .adapters.native_probe import marker_is_valid
 from .interfaces import (
     AgentExecutionError,
     PlanningStep,
@@ -1025,6 +1026,25 @@ class DefaultOrchestrator:
                 raise StopWorkflow(str(exc)) from exc
             self._update_attempt(pid, baseline=baseline, worktree=str(wt))
 
+    def _require_unchanged_fixture_baseline(self, pid: str, wt: Path) -> None:
+        """Refuse fixture admission unless the saved worktree baseline is exact."""
+        record = self.entry(pid).get("execution")
+        baseline = record.get("baseline") if isinstance(record, dict) else None
+        if not isinstance(baseline, dict):
+            raise FixtureCodingError(
+                "FIXTURE_QUALIFICATION_FAILED: saved worktree baseline is unavailable"
+            )
+        try:
+            current = worktree_snapshot(wt, git)
+        except RecoveryError:
+            raise FixtureCodingError(
+                "FIXTURE_QUALIFICATION_FAILED: worktree baseline cannot be read"
+            ) from None
+        if current != baseline:
+            raise FixtureCodingError(
+                "FIXTURE_QUALIFICATION_FAILED: worktree baseline changed"
+            )
+
     def _coding_started(self, pid: str, process_pid: int) -> None:
         record = self.entry(pid).get("execution")
         if isinstance(record, dict) and record.get("status") == "RUNNING":
@@ -1250,32 +1270,39 @@ class DefaultOrchestrator:
                 allocator=runtime.allocator,
                 ambient=ambient,
             )
-            environment = build_fixture_child_environment(
-                requirements, specs, session.connections, ambient,
-            )
-            fixture_health_urls(requirements, specs, session.connections)
-            blocked: set[str] = set()
-            for fixture_id in requirements:
-                selected_spec = specs[fixture_id]
-                blocked.update(selected_spec.exports)
-                declared = selected_spec.settings.get("environment")
-                if isinstance(declared, (list, tuple)):
-                    blocked.update(name for name in declared if isinstance(name, str))
-            probe_base = {name: value for name, value in ambient.items() if name not in blocked}
-            marker = runtime.marker_factory()
-            if not isinstance(marker, str) or not marker:
-                raise FixtureCodingError("FIXTURE_QUALIFICATION_FAILED: probe marker is invalid")
+            captured: dict[str, dict[str, str]] = {}
 
             def qualify(connections: tuple) -> None:
+                environment = build_fixture_child_environment(
+                    requirements, specs, connections, ambient,
+                )
                 targets = fixture_health_urls(requirements, specs, connections)
+                blocked: set[str] = set()
+                for fixture_id in requirements:
+                    selected_spec = specs[fixture_id]
+                    blocked.update(selected_spec.exports)
+                    declared = selected_spec.settings.get("environment")
+                    if isinstance(declared, (list, tuple)):
+                        blocked.update(name for name in declared if isinstance(name, str))
+                probe_base = {
+                    name: value for name, value in ambient.items() if name not in blocked
+                }
+                marker = runtime.marker_factory()
+                if not marker_is_valid(marker):
+                    raise FixtureCodingError(
+                        "FIXTURE_QUALIFICATION_FAILED: probe marker is invalid"
+                    )
                 for url in targets:
                     qualify_fixture(FixtureQualificationTask(
                         worktree=wt, state_dir=self.state_dir, url=url, marker=marker,
                         timeout_seconds=min(self.config["command_timeout_seconds"], 90),
                         environment=probe_base,
                     ))
+                    self._require_unchanged_fixture_baseline(pid, wt)
+                captured["environment"] = environment
 
             def admit() -> None:
+                self._require_unchanged_fixture_baseline(pid, wt)
                 self._admit_agent_attempt(
                     pid, "code", selected=selected, matched_threshold=matched,
                 )
@@ -1284,6 +1311,11 @@ class DefaultOrchestrator:
                            state=self.entry(pid)["stage"], disposition="STARTED")
 
             def execute(started_callback) -> CodingResult:
+                environment = captured.get("environment")
+                if not isinstance(environment, dict):
+                    raise FixtureCodingError(
+                        "FIXTURE_QUALIFICATION_FAILED: coding environment is not qualified"
+                    )
                 self._update_attempt(pid, launch_state="LAUNCHING")
                 return coder.execute(CodingTask(
                     worktree=wt, pr_id=pid, phase=kind, prompt=prompt,
