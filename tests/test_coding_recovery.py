@@ -32,6 +32,8 @@ EMPTY = "PiAdapterError: CODING_REPORT_EMPTY"
 CODEX_EMPTY = "CodexCodingError: CODEX_CODING_REPORT_MISSING"
 CODEX_TURN_FAILED = "CodexCodingError: CODEX_CODING_TURN_FAILED"
 ABORTED = "PiCompletionError: PI_INCOMPLETE: ABORTED"
+PI_TIMEOUT = "PiAdapterError: PI_TIMEOUT"
+CODEX_TIMEOUT = "CodexCodingError: CODEX_CODING_TIMEOUT"
 
 
 class Scenario:
@@ -95,19 +97,24 @@ class Scenario:
         self.workers.append(worker)
         return worker
 
-    def script_agent(self, events, edit=""):
+    def script_agent(self, events, edit="", *, pause=0):
         self.script.write_text(
             f"#!{sys.executable}\n"
-            "import sys\nfrom pathlib import Path\nsys.stdin.read()\n"
+            "import sys, time\nfrom pathlib import Path\nsys.stdin.read()\n"
             "Path('src').mkdir(exist_ok=True)\n"
             f"edit = {edit!r}\nif edit:\n    with Path('src/file.py').open('a') as f:\n        f.write(edit)\n"
-            f"sys.stdout.buffer.write({events!r})\n"
+            f"sys.stdout.buffer.write({events!r})\nsys.stdout.buffer.flush()\n"
+            f"time.sleep({pause!r})\n"
         )
         self.script.chmod(0o700)
 
     def stop(self, reason=FAILED, *, published=False, partial=False,
              failure_message="The turn was interrupted before completion"):
-        if reason in (CODEX_EMPTY, CODEX_TURN_FAILED):
+        if reason in (PI_TIMEOUT, CODEX_TIMEOUT):
+            self.context = replace(self.context, coding_settings=replace(
+                self.context.coding_settings, timeout_seconds=2,
+            ))
+        if reason in (CODEX_EMPTY, CODEX_TURN_FAILED, CODEX_TIMEOUT):
             self.coder = CodexCodingAdapter(executable=str(self.script))
             success = successful_stream()
         else:
@@ -130,9 +137,12 @@ class Scenario:
                       + event({"type": "turn.failed", "error": {"message": failure_message}}))
         elif reason == ABORTED:
             events = line({"type": "agent_settled", "aborted": True})
+        elif reason in (PI_TIMEOUT, CODEX_TIMEOUT):
+            events = b""
         else:
             events = failed_retry_events()
-        self.script_agent(events, "partial\n" if partial else "")
+        self.script_agent(events, "partial\n" if partial else "",
+                          pause=60 if reason in (PI_TIMEOUT, CODEX_TIMEOUT) else 0)
         if reason == LEGACY:
             # Reproduce the old adapter's exception without editing any checkpoint.
             with patch.object(PiCompletion, "finish", side_effect=PiCompletionError("RETRY_OR_RUN_PENDING")):
@@ -165,6 +175,7 @@ def scenario(tmp_path, monkeypatch):
 def test_run_continues_same_pr(scenario, reason, published, partial):
     before = scenario.stop(reason, published=published, partial=partial)
     old_audit = scenario.audit.read_bytes()
+    assert json.loads(old_audit)["coding_timeout_seconds"] == 14400
     old_plan = before["active_plan"]
     hint = recovery_guidance.entry_hint(PID, before)
     assert hint.code == "CODING_RECOVERY_PENDING"
@@ -193,6 +204,102 @@ def test_run_continues_same_pr(scenario, reason, published, partial):
     assert (scenario.wt / "src/file.py").read_text().splitlines() == expected
     if published:
         assert engine.git(scenario.wt, "rev-parse", "HEAD^") == before["published_head"]
+
+
+@pytest.mark.parametrize("reason,published,partial,legacy", [
+    (PI_TIMEOUT, True, True, True),
+    (PI_TIMEOUT, False, False, False),
+    (CODEX_TIMEOUT, True, True, False),
+    (CODEX_TIMEOUT, False, False, True),
+])
+def test_coding_deadline_recovers_with_new_timeout(scenario, reason, published, partial, legacy):
+    # Exercise the real adapter timeout against a disposable child process.
+    # Older journals lacked the deadline field; Codex used PROTOCOL.
+    update_attempt = engine.DefaultOrchestrator._update_attempt
+    execution_error = engine.execution_error
+
+    def update_without_deadline(self, pid, **fields):
+        if legacy:
+            fields.pop("coding_timeout_seconds", None)
+        return update_attempt(self, pid, **fields)
+
+    def historical_classification(exc):
+        if legacy and str(exc) == "CODEX_CODING_TIMEOUT":
+            return "PROTOCOL", "CODEX_CODING_TIMEOUT"
+        return execution_error(exc)
+
+    with (patch.object(engine.DefaultOrchestrator, "_update_attempt", update_without_deadline),
+          patch.object(engine, "execution_error", side_effect=historical_classification)):
+        before = scenario.stop(reason, published=published, partial=partial)
+    old = before["execution"]
+    expected_category = "PROTOCOL" if legacy and reason == CODEX_TIMEOUT else "ENVIRONMENT"
+    assert old["step_result"]["failure_category"] == expected_category
+    if legacy:
+        assert "coding_timeout_seconds" not in old
+    else:
+        assert old["coding_timeout_seconds"] == 2
+    audit = scenario.audit.read_bytes()
+    hint = recovery_guidance.entry_hint(PID, before)
+    assert hint.code == "CODING_RECOVERY_PENDING"
+    assert "steps.code.timeout_seconds" in hint.message
+    assert hint.command() == "grind run"
+    roadmap = scenario.context.roadmap.read_bytes()
+    # New deadline applies only to the new invocation. Preserve old inputs.
+    scenario.context = replace(scenario.context, coding_settings=replace(
+        scenario.context.coding_settings, timeout_seconds=30,
+    ))
+    again = scenario.worker()
+    seen = []
+    execute = scenario.coder.execute
+
+    def capture(task):
+        seen.append(task.timeout_seconds)
+        return execute(task)
+
+    with patch.object(type(scenario.coder), "execute", side_effect=capture):
+        assert again.run() == 0
+    assert seen == [30]
+    after = again.entry(PID)
+    assert after["stage"] == "DONE"
+    assert after["pr_number"] == 173
+    assert after["step_attempt_counts"]["code"] == before["step_attempt_counts"]["code"] + 1
+    assert after["fixups"] == before["fixups"] + int(partial)
+    assert "provider_backoff" not in after
+    assert scenario.audit.read_bytes() == audit
+    assert scenario.context.roadmap.read_bytes() == roadmap
+    assert all(task.timeout_seconds == again.config["command_timeout_seconds"]
+               for task in scenario.planner.calls + scenario.reviewer.calls)
+    expected = (["published"] if published else []) + (["partial"] if partial else []) + ["finished"]
+    assert (scenario.wt / "src/file.py").read_text().splitlines() == expected
+    new_coding = json.loads(again._attempt_path(PID, after["latest_coding_attempt"]).read_text())
+    assert new_coding["coding_timeout_seconds"] == 30
+    assert after["latest_coding_attempt"] != old["id"]
+
+
+@pytest.mark.parametrize("problem", ["active", "scope", "category", "provider"])
+def test_timeout_recovery_refuses_unproven_evidence(scenario, problem):
+    before = scenario.stop(PI_TIMEOUT, published=True, partial=True)
+    worker = scenario.workers[-1]
+    record = before["execution"]
+    if problem == "active":
+        record["process"] = process_identity(os.getpid())
+        worker._save_attempt(PID)
+    elif problem == "scope":
+        (scenario.wt / "unauthorized").write_text("preserve")
+    elif problem == "category":
+        record["step_result"]["failure_category"] = "PROTOCOL"
+        before["last_step_result"] = record["step_result"].copy()
+        before["step_results"][-1] = record["step_result"].copy()
+        worker._save_attempt(PID)
+    else:
+        record["provider_failure"] = {"code": "PROVIDER_TIMEOUT"}
+        worker._save_attempt(PID)
+    audit = scenario.audit.read_bytes()
+    again = scenario.worker()
+    assert again.run() == 2
+    assert again.entry(PID)["stage"] == "STOPPED"
+    assert again.entry(PID)["step_attempt_counts"] == before["step_attempt_counts"]
+    assert scenario.audit.read_bytes() == audit
 
 
 @pytest.mark.parametrize("problem", [

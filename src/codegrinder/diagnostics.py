@@ -313,6 +313,7 @@ def _configuration_summary(snapshot: DiagnosticSnapshot, *, details: bool, overv
             f"  Roadmap: {_path_label(snapshot.roadmap)}",
             f"  TOML merge mode override: {config.merge_mode or 'N/A (inherit roadmap)'}",
             f"  Convergence reassessment after cycles: {config.reassessment_after_cycles or 'disabled'}",
+            f"  Coding timeout: {config.coding_settings.timeout_seconds}s (CODE and CODE_FIXUP)",
             f"  Coding provider backoff: {'enabled (supporting adapters)' if config.coding_settings.backoff.enabled else 'disabled'}",
             f"    Initial delay: {config.coding_settings.backoff.initial_delay_seconds}s; multiplier: {config.coding_settings.backoff.multiplier}",
             f"    Maximum delay: {config.coding_settings.backoff.max_delay_seconds}s; window: {config.coding_settings.backoff.max_elapsed_seconds}s; jitter: {config.coding_settings.backoff.jitter}",

@@ -239,9 +239,14 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "The same PR will replan; no unchanged coding replay or automatic failover.",
                             pid, stage, "PENDING (explicit corrected planning handoff; live admission required)")
     if coding_recovery.candidate(entry):
-        return RecoveryHint("run", "CODING_RECOVERY_PENDING",
-                            "After resolving the coding failure, run again. Preserve the worktree and state. "
-                            "Codegrinder retries coding against the same plan or replans partial edits.",
+        message = ("After resolving the coding failure, run again. Preserve the worktree and state. "
+                   "Codegrinder retries coding against the same plan or replans partial edits.")
+        if isinstance(record, dict) and record.get("reason_code") in ("PI_TIMEOUT", "CODEX_CODING_TIMEOUT"):
+            message = ("The coding invocation exceeded its local deadline. Inspect the retained failure; "
+                       "if needed increase steps.code.timeout_seconds in grind.toml (or your --conf file), "
+                       "then run again. Keep the pinned roadmap, worktree and state. "
+                       "Codegrinder retries the same plan or replans partial edits; no provider failover.")
+        return RecoveryHint("run", "CODING_RECOVERY_PENDING", message,
                             pid, stage, "PENDING (run must verify the failed coding attempt, PR and worktree)")
     if protocol_retry.candidate(entry):
         return RecoveryHint("run", "PROTOCOL_RETRY_PENDING",

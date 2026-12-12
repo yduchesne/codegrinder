@@ -505,6 +505,7 @@ class DefaultOrchestrator:
             "definition_sha256": context.configuration_definition_sha256,
             "definition_data": context.configuration_definition_data,
             "reassessment_after_cycles": context.reassessment_after_cycles,
+            "coding_timeout_seconds": context.coding_settings.timeout_seconds,
             "authoring_guide": guide_revision,
         }
         self.configuration_revision, configuration_changed = config_history.remember(
@@ -1158,11 +1159,14 @@ class DefaultOrchestrator:
                     provider_backoff.failure_evidence(self, pid, coder, code, f"{type(exc).__name__}: {exc}")
                 raise
         item = self._persist_step_prompt(pid, kind, coder, selected, prompt, sources)
+        timeout = self.context.coding_settings.timeout_seconds
         self._admit_agent_attempt(
             pid, "code", selected=selected, matched_threshold=matched,
         )
         if attempt_id:
-            self._update_attempt(pid, launch_state="LAUNCHING")
+            # Record the actual deadline before launch. Later TOML edits affect
+            # only future coding attempts, not this attempt's evidence.
+            self._update_attempt(pid, launch_state="LAUNCHING", coding_timeout_seconds=timeout)
         self.logs.emit("STEP_START", pr_id=pid, step=kind,
                        state=self.entry(pid)["stage"], disposition="STARTED")
         started = time.monotonic()
@@ -1171,7 +1175,7 @@ class DefaultOrchestrator:
                 worktree=wt, pr_id=pid, phase=kind, prompt=prompt,
                 artifacts=self.artifact(pid), state_dir=self.state_dir,
                 fixup_number=self.entry(pid)["fixups"],
-                timeout_seconds=self.config["command_timeout_seconds"],
+                timeout_seconds=timeout,
                 on_progress=progress, attempt_id=attempt_id,
                 on_process_started=callback, prompt_input=item, **self._health_options(pid, coder),
             ))

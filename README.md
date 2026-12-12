@@ -674,6 +674,12 @@ and [recovery](docs/TROUBLESHOOTING.md#recover-from-a-coding-provider-outage).
 
 ### Continue after a coding failure
 
+CODE and CODE_FIXUP use a four-hour deadline by default (14,400 seconds).
+Set `timeout_seconds` in the existing `[steps.code]` table to override it
+without changing the pinned roadmap. Local Pi/Codex coding timeouts
+are eligible for the same evidence-checked continuation below; see
+[timeout recovery](docs/TROUBLESHOOTING.md#resume-after-a-coding-deadline-expires).
+
 When `grind explain` shows `CODING_RECOVERY_PENDING`, keep the worktree
 and run `grind run` from the same checkout once the coding service is
 available. Codegrinder checks the saved attempt and existing PR, then
