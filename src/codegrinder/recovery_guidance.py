@@ -10,7 +10,7 @@ import re
 import shlex
 
 from .hosted_ci import failed_poll_code, resume_candidate as ci_resume_candidate
-from . import budget_recovery, coding_recovery, merge_execution, protocol_retry, provider_backoff
+from . import base_reconciliation, budget_recovery, coding_recovery, merge_execution, protocol_retry, provider_backoff
 from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
 from .recovery import (
@@ -41,12 +41,14 @@ class RecoveryHint:
             args = ["grind", "run"]
         elif self.action == "budget" and self.pid is not None:
             args = ["grind", "run", "--pr", self.pid]
-        elif self.action in ("plan", "ci", "amend", "coding") and self.pid is not None:
+        elif self.action in ("plan", "ci", "amend", "coding", "base") and self.pid is not None:
             args = ["grind", "resume", "--pr", self.pid]
             if self.action in ("plan", "coding"):
                 args.extend(["--prompt-file", "correction.md"])
             elif self.action == "ci":
                 args.append("--ci")
+            elif self.action == "base":
+                args.append("--reconcile-base")
         else:
             return None
         return shlex.join([*args, *options])
@@ -209,6 +211,21 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "The operator-approved decomposition is admitted. Reconcile the pinned planning base "
                             "and continue the same roadmap; preserve the original worktree and attempt journals.",
                             pid, stage, "PENDING (live base and original resume evidence required)")
+    ref = entry.get(base_reconciliation.KEY)
+    if isinstance(ref, dict) and ref.get("phase") == "PREPARED":
+        return RecoveryHint("run", "BASE_RECONCILIATION_PREPARED",
+                            "Continue the admitted base reconciliation without resetting the worktree.",
+                            pid, stage, "PENDING (pinned base and candidate must be revalidated)")
+    if base_reconciliation.candidate(entry):
+        return RecoveryHint("base", base_reconciliation.STOP,
+                            "The published PR conflicts with its base. Stop the runner and reconcile the same "
+                            "PR; optional --prompt or --prompt-file supplies planning instructions.",
+                            pid, stage, "PENDING (live branch, process, PR and budget checks required)")
+    if base_reconciliation.publication_candidate(record) and isinstance(ref, dict):
+        if isinstance(record, dict) and record.get("status") == "FAILED":
+            return RecoveryHint("run", "BASE_RECONCILIATION_PUBLICATION_PENDING",
+                                "Reconcile the exact journaled merge commit and existing PR; do not push manually.",
+                                pid, stage, "PENDING (live publication evidence required)")
     if planning_resume_candidate(entry):
         return RecoveryHint("plan", "PLANNING_BLOCKED",
                             "Resolve the planning blocker, create correction.md with supplemental instructions, "
@@ -348,12 +365,13 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
             elif pr.get("status") == "DONE" and not is_completed(entry.get("stage")):
                 hints[pid] = manual("MERGE_UNVERIFIED", "Reconcile the declared completion with GitHub.", pid)
     # A live or unreconciled worker anywhere in the workflow takes precedence.
-    attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci", "budget", "coding")
+    attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci", "budget", "coding", "base")
                  or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING",
                                "PUBLISH_RECONCILIATION_PENDING", "MERGE_RECONCILIATION_PENDING",
                                "PROTOCOL_RETRY_PENDING", "CODING_RECOVERY_PENDING",
                                "PROVIDER_BACKOFF_PENDING", "PROVIDER_BACKOFF_EXHAUSTED", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
-                               "WAIT_CI", "WAIT_MERGE", "ROADMAP_DECOMPOSITION_REFRESH_PENDING")]
+                               "WAIT_CI", "WAIT_MERGE", "ROADMAP_DECOMPOSITION_REFRESH_PENDING",
+                               "BASE_RECONCILIATION_PREPARED", "BASE_RECONCILIATION_PUBLICATION_PENDING")]
     if len(attention) > 1:
         hint = manual("MULTIPLE_CHECKPOINTS",
                       "Multiple unfinished checkpoints need attention; inspect the detailed state before selecting a PR.")
@@ -439,6 +457,14 @@ def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryH
     ):
         return replace(hint, message="Increase max_attempts for the exhausted step in the TOML configuration "
                        "before retrying. The failed coding attempt and partial edits are retained.")
+    if code == "MAX_ATTEMPTS_REACHED" and (requested == "base" or hint.code == "BASE_RECONCILIATION_PREPARED"):
+        return replace(hint, message="Increase max_attempts for the exhausted step and retry the same command; "
+                       "the original worktree and attempts are retained.")
+    if code == "BASE_RECONCILIATION_ALREADY_ADMITTED_USE_RUN":
+        return replace(hint, action="run", message="The base reconciliation is already admitted; continue with grind run.")
+    if code.startswith("BASE_RECONCILIATION_") and code != base_reconciliation.STOP:
+        return manual(code, "Reconcile the reported base/PR/worktree evidence; do not reset or force-push.",
+                      hint.pid, hint.stage)
     if code.startswith("BUDGET_RECOVERY_"):
         return manual(code, "Budget recovery evidence could not be verified; reconcile the reported cause.", hint.pid, hint.stage)
     if code.startswith("RECOVERY_") and code != "RECOVERY_REQUIRED":
@@ -449,7 +475,7 @@ def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryH
             requested = "coding"
         if code in ("RESUME_OTHER_PR_ACTIVE", "CI_RESUME_OTHER_PR_ACTIVE"):
             return replace(hint, message="Another PR requires attention before this continuation. " + hint.message)
-        if hint.action != requested and hint.action in ("plan", "ci", "run", "wait", "budget", "coding"):
+        if hint.action != requested and hint.action in ("plan", "ci", "run", "wait", "budget", "coding", "base"):
             return replace(hint, message="The requested resume mode does not match the saved checkpoint. " + hint.message)
         if code.startswith(("RESUME_", "CI_RESUME_", "PROMPT_", "PUBLISH_", "SCOPE_", "MAX_ATTEMPTS_")):
             return manual(code, "The requested continuation was refused. Resolve the reported cause before retrying.",

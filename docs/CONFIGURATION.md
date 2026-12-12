@@ -1554,3 +1554,17 @@ evidence. This applies both to ordinary recovery and to a terminal coding stop
 that has been explicitly admitted into corrected planning. A configuration edit
 alone never authorizes a retry of an unclassified failed turn. See
 [terminal coding recovery](TROUBLESHOOTING.md#recover-a-terminal-coding-turn-with-corrected-planning-instructions).
+
+
+### Base-branch reconciliation
+
+Use `grind resume --pr PR_ID --reconcile-base` to integrate the configured
+base branch into a clean published PR checkpoint. The usual optional
+`--prompt CONTENT` or `--prompt-file PATH` supplies reconciliation instructions
+to REPLAN. This mode is incompatible with `--ci` and `--decomposition-file`.
+It preserves the roadmap, PR, branch, prior attempts and current merge-mode
+policy, and requires a fresh coding report, VERIFY, independent REVIEW and
+hosted CI qualification for the new candidate. After admission, ordinary
+`grind run` continues the saved reconciliation. See
+[base-branch reconciliation](TROUBLESHOOTING.md#reconcile-a-published-pr-with-an-advanced-base-branch)
+for supported starting checkpoints and refusal conditions.

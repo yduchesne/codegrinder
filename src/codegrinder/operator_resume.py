@@ -251,7 +251,8 @@ def validate_blocked_source(orch: Any, pid: str, record: dict, *, blocker_suffix
     The source remains the immutable planning attempt, not the handler's
     verdict. Later admissions may only be blocker attempts for this source.
     """
-    from .engine import git, modified_paths, validate_paths
+    from .engine import git, validate_paths
+    from . import base_reconciliation
 
     pr = selected_pr(orch.config, orch.state, pid)
     if any(item["pr_id"] != pid for item in selection_conflicts(orch.config, orch.state, pid)):
@@ -299,7 +300,7 @@ def validate_blocked_source(orch: Any, pid: str, record: dict, *, blocker_suffix
             or not snapshot_matches(orch, pid, record, worktree_snapshot(wt, git))
             or (stage == "PLAN" and baseline.get("dirty") is not False)):
         raise ResumeError("RESUME_WORKTREE_CHANGED")
-    validate_paths(modified_paths(wt, orch.config["base_branch"]), pr["allowed_paths"])
+    validate_paths(base_reconciliation.modified_paths(orch, pid, wt), pr["allowed_paths"])
     if stage == "PLAN":
         if entry.get("fixups") != 0 or entry.get("active_plan") or entry.get("active_feedback"):
             raise ResumeError("RESUME_PLAN_STATE_INVALID")

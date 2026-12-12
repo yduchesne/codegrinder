@@ -1012,3 +1012,53 @@ All original journals are retained. If evidence or the remote ref
 conflicts, reconciliation is still required. Review and CI remain
 mandatory for the new published HEAD; this does not resolve any separate
 provider restriction.
+
+
+### Reconcile a published PR with an advanced base branch
+
+When GitHub reports a conflict at WAIT_MERGE, Codegrinder stops with
+`BASE_RECONCILIATION_REQUIRED`. Stop an older runner that is still waiting
+for mergeability with Ctrl+C. Do not resolve the conflict in GitHub's editor,
+rebase the published branch, force-push, reset the worktree or edit state.json.
+From the original checkout, using the same configuration and roadmap:
+
+```bash
+grind resume --pr PR_ID --reconcile-base
+grind resume --pr PR_ID --reconcile-base --prompt "Preserve both the feature and the new base contract."
+grind resume --pr PR_ID --reconcile-base --prompt-file reconciliation.md
+```
+
+Choose one invocation. The optional existing prompt flags are mutually
+exclusive; they provide bounded UTF-8 instructions for the corrective planner.
+They do not authorize scope expansion, changing the roadmap or skipping checks.
+The explicit PR must be the next incomplete roadmap PR. An already admitted
+reconciliation is restarted with ordinary `grind run`, not with another prompt.
+
+The supported starting point is a clean, journaled, still-open published
+candidate at REVIEW, WAIT_CI after independent review PASS, WAIT_MERGE, or
+a recorded base-conflict stop. Finish any outstanding rejected review,
+partial coding work or other recovery first. Dirty worktrees, unproven
+workers, another active PR, conflicting publication identity, unresolved
+merge requests, and rewritten base history are refused without discarding
+edits. A local read-only `grind explain -c state -d` identifies the receipt
+and current checkpoint. Reconciliation requires Git's `merge-tree --write-tree`
+support (Git 2.38+); unsupported merge output fails closed.
+
+Codegrinder fetches and pins the exact new base, retains the old published
+HEAD, and prepares a three-way merge candidate. It starts one ordinary
+Correction Cycle: REPLAN, CODE_FIXUP, VERIFY, PUBLISH, REVIEW, WAIT_CI,
+WAIT_MERGE. It validates changes relative to the pinned base so inherited
+base-only paths are not mistaken for unauthorized coding edits. All
+conflicts and subsequent edits must respect Allowed Paths. The verified
+candidate is published as a new two-parent commit on the same branch and
+PR; no history rewrite. Previous qualification is retained as historical
+evidence, not accepted for the new SHA. All normal local checks, independent
+agent review and hosted CI apply. With auto merge, successful qualification
+merges and continues the roadmap without another human approval; manual
+merge mode and GitHub branch protections still apply.
+
+If interrupted after admission, run `grind run`. Exact pre/post preparation
+evidence and journaled publication intent permit restart; an ambiguous
+partially applied tree or changed ref requires investigation, never a reset.
+Attempt limits still apply. If a later base advance causes another conflict,
+qualify the current candidate first, then explicitly reconcile again.
