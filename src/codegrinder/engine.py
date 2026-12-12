@@ -1273,6 +1273,8 @@ class DefaultOrchestrator:
             captured: dict[str, dict[str, str]] = {}
 
             def qualify(connections: tuple) -> None:
+                self.logs.emit("STEP_START", pr_id=pid, step=kind,
+                               state=self.entry(pid)["stage"], disposition="STARTED")
                 environment = build_fixture_child_environment(
                     requirements, specs, connections, ambient,
                 )
@@ -1306,9 +1308,6 @@ class DefaultOrchestrator:
                 self._admit_agent_attempt(
                     pid, "code", selected=selected, matched_threshold=matched,
                 )
-
-            self.logs.emit("STEP_START", pr_id=pid, step=kind,
-                           state=self.entry(pid)["stage"], disposition="STARTED")
 
             def execute(started_callback) -> CodingResult:
                 environment = captured.get("environment")

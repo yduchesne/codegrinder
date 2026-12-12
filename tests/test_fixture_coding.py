@@ -31,6 +31,7 @@ from codegrinder.adapters.native_probe import (
     validate_pi_probe,
 )
 from codegrinder.coding_reports import persist_report, report_path
+from codegrinder.coding_settings import BackoffSettings, CodingSettings
 from codegrinder.fixture_coding import (
     FixtureCodingError,
     FixtureRuntime,
@@ -591,6 +592,146 @@ def test_engine_post_prepare_failures_clean_and_never_admit(tmp_path, monkeypatc
         assert "secret caller" not in json.dumps(entry)
 
 
+@pytest.mark.parametrize(("stage", "kind"), [("CODE", "code"), ("CODE_FIXUP", "fixup")])
+def test_engine_step_start_failure_after_ready_is_cleaned_before_admission(
+    tmp_path, monkeypatch, stage, kind,
+):
+    """A STEP_START emission failure is owned by the READY session.
+
+    The logger observes the exact intended boundary: the operation is READY,
+    nothing has been admitted, and no qualifier or coding task exists. After
+    repair the failure is cleaned before admission and a normal locked retry
+    remains possible.
+    """
+    from codegrinder.recovery_runner import RecoveryCoordinator
+
+    sentinel = "private-logger-sentinel-5f7a"
+    raised_at_start = {"value": False}
+
+    class InjectedLoggingFailure(RuntimeError):
+        pass
+
+    with HealthServer() as health:
+        ambient = _ambient(health.endpoint)
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        coder = RecordingCoder()
+        orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True)
+        worktree = orchestrator.wt("P1")
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        worktree.symlink_to(gitrepo.root, target_is_directory=True)
+        orchestrator.transition("P1", stage, "test")
+        orchestrator._begin_attempt("P1", stage)
+        orchestrator._capture_baseline("P1", worktree)
+        original = orchestrator.logs.emit
+
+        def emit(event, **fields):
+            if event == "STEP_START" and not raised_at_start["value"]:
+                execution = orchestrator.entry("P1")["execution"]
+                operation = FixtureStore(tmp_path / "state").read_operation(execution["id"])
+                assert operation["phase"] == FixturePhase.READY.value
+                assert execution["launch_state"] == "NOT_STARTED"
+                assert execution["process"] is None
+                assert orchestrator.entry("P1")["step_attempt_admissions"] == []
+                raised_at_start["value"] = True
+                raise InjectedLoggingFailure(sentinel)
+            return original(event, **fields)
+
+        monkeypatch.setattr(orchestrator.logs, "emit", emit)
+        with engine.single_runner(tmp_path / "state"):
+            with pytest.raises(
+                FixturePreparationError, match="FIXTURE_QUALIFICATION_FAILED"
+            ):
+                orchestrator._coding(worktree, "P1", kind, "implement")
+            assert raised_at_start["value"]
+            entry = orchestrator.entry("P1")
+            execution = entry["execution"]
+            attempt_id = execution["id"]
+            assert entry["step_attempt_counts"]["code"] == 0
+            assert entry["step_attempt_admissions"] == []
+            assert coder.qualifications == []
+            assert coder.tasks == []
+            assert coder.child_pids == []
+            assert [call[0] for call in provider.calls] == [
+                "validate", "provision", "ready",
+            ]
+            assert execution["status"] == "RUNNING"
+            assert execution["launch_state"] == "NOT_STARTED"
+            assert execution["process"] is None
+            assert execution["result"] is None
+            marker = execution["fixture_pre_admission_failure"]
+            assert marker["operation_id"] == attempt_id
+            assert marker["cleanup_phase"] == "CLEANED"
+            assert marker["code"] == "FIXTURE_QUALIFICATION_FAILED"
+            operation = FixtureStore(tmp_path / "state").read_operation(attempt_id)
+            assert operation["phase"] == FixturePhase.CLEANED.value
+            assert operation["error"]["code"] == "FIXTURE_QUALIFICATION_FAILED"
+            assert operation["workload"] == {"launched": False, "process": None}
+            serialized = json.dumps(entry)
+            assert sentinel not in serialized
+            assert ambient["FIXTURE_SECRET_KEY"] not in serialized
+            assert ambient["FIXTURE_ACCESS_KEY"] not in serialized
+            state_text = (tmp_path / "state" / "state.json").read_text()
+            log_text = "".join(
+                path.read_text() for path in (tmp_path / "state" / "logs").rglob("*.log")
+            )
+            for text in (state_text, log_text):
+                assert sentinel not in text
+                assert ambient["FIXTURE_SECRET_KEY"] not in text
+                assert ambient["FIXTURE_ACCESS_KEY"] not in text
+
+            # Preserve the failed journal and permit exactly the existing
+            # single locked retry after the attempt is finalized unchanged.
+            orchestrator._record_step_result(
+                "P1", stage=stage, execution_status="FAILED",
+                failure_category="CONFIGURATION",
+                error_code="FIXTURE_QUALIFICATION_FAILED",
+            )
+            orchestrator._finish_attempt("P1", "FAILED", "FIXTURE_QUALIFICATION_FAILED")
+            audit = json.loads(orchestrator._attempt_path("P1", attempt_id).read_text())
+            assert audit["fixture_pre_admission_failure"] == marker
+            RecoveryCoordinator(orchestrator).reconcile()
+            assert orchestrator._failed_attempt_retries["P1"] == attempt_id
+            orchestrator._begin_attempt("P1", stage)
+            second = orchestrator.entry("P1")["execution"]["id"]
+            assert second != attempt_id
+            assert orchestrator.entry("P1")["step_attempt_counts"]["code"] == 0
+            assert any(
+                item.get("attempt_id") == attempt_id
+                for item in orchestrator.entry("P1").get("step_results", [])
+            )
+
+
+@pytest.mark.parametrize(("stage", "kind"), [("CODE", "code"), ("CODE_FIXUP", "fixup")])
+def test_engine_step_start_control_admits_executes_and_cleans(tmp_path, stage, kind):
+    with HealthServer() as health:
+        ambient = _ambient(health.endpoint)
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        coder = RecordingCoder()
+        orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True)
+        orchestrator._begin_attempt("P1", stage)
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        with engine.single_runner(tmp_path / "state"):
+            result = orchestrator._coding(gitrepo.root, "P1", kind, "implement")
+        assert result.status == "COMPLETED"
+        assert len(coder.qualifications) == 1
+        assert len(coder.tasks) == 1
+        assert coder.tasks[0].phase == kind
+        entry = orchestrator.entry("P1")
+        attempt_id = entry["execution"]["id"]
+        assert entry["step_attempt_counts"]["code"] == 1
+        assert len([
+            item for item in entry["step_attempt_admissions"]
+            if item["attempt_id"] == attempt_id
+        ]) == 1
+        operation = FixtureStore(tmp_path / "state").read_operation(attempt_id)
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert entry["execution"]["fixture_operation"]["phase"] == FixturePhase.CLEANED.value
+
+
 def test_engine_absent_or_changed_baseline_refuses_before_admission(tmp_path):
     for mutate in (False, True):
         case = tmp_path / f"case-{mutate}"
@@ -760,6 +901,126 @@ print(json.dumps({{"type": "message_end", "message": {{
     "model": "test-model", "content": [{{"type": "text", "text": text}}]}}}}))
 print(json.dumps({{"type": "agent_settled", "aborted": False}}))
 """
+    path.write_text(script)
+    path.chmod(0o755)
+
+
+_PROBE_RECEIPT_ENV = "CG_TEST_PROBE_RECEIPT"
+_CHILD_RECEIPT_ENV = "CG_TEST_CHILD_RECEIPT"
+
+
+def _fake_native_coding_cli(
+    path: Path, *, adapter: str, endpoint: str, ambient: dict[str, str],
+) -> None:
+    """One real executable with adapter-specific probe and coding branches."""
+    expected = {
+        "FIXTURE_ENDPOINT": endpoint,
+        "FIXTURE_REGION": ambient["FIXTURE_REGION"],
+        "FIXTURE_ACCESS_KEY": ambient["FIXTURE_ACCESS_KEY"],
+        "FIXTURE_SECRET_KEY": ambient["FIXTURE_SECRET_KEY"],
+    }
+    template = r'''#!__PYTHON__
+import json, os, sys, urllib.parse, urllib.request
+from codegrinder.interfaces import (
+    FIXTURE_PROBE_COMMAND, FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV,
+)
+adapter = __ADAPTER__
+expected = __EXPECTED__
+all_names = [*expected, "FIXTURE_BUCKET"]
+probe_controls = [FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV]
+sys.stdin.buffer.read()
+probe_receipt_path = os.environ["CG_TEST_PROBE_RECEIPT"]
+child_receipt_path = os.environ["CG_TEST_CHILD_RECEIPT"]
+if FIXTURE_PROBE_MARKER_ENV in os.environ:
+    marker = os.environ[FIXTURE_PROBE_MARKER_ENV]
+    url = os.environ[FIXTURE_PROBE_URL_ENV]
+    try:
+        status = urllib.request.urlopen(url, timeout=5).status
+        result = "RESULT:" + marker + ":" + str(status)
+    except Exception:
+        status = None
+        result = "RESULT:" + marker + ":FAILED"
+    with open(probe_receipt_path, "w", encoding="utf-8") as handle:
+        json.dump({
+            "phase": "probe",
+            "request_path": urllib.parse.urlsplit(url).path,
+            "status": status,
+            "fixture_exports_absent": {
+                name: name not in os.environ for name in all_names
+            },
+            "probe_controls_present": {
+                name: name in os.environ for name in probe_controls
+            },
+        }, handle, sort_keys=True)
+    if adapter == "codex":
+        print(json.dumps({"type": "thread.started", "thread_id": "probe-thread"}))
+        print(json.dumps({"type": "turn.started"}))
+        print(json.dumps({"type": "item.started", "item": {
+            "id": "probe-1", "type": "command_execution",
+            "command": FIXTURE_PROBE_COMMAND}}))
+        print(json.dumps({"type": "item.completed", "item": {
+            "id": "probe-1", "type": "command_execution",
+            "status": "completed", "exit_code": 0, "output": result}}))
+        print(json.dumps({"type": "item.completed", "item": {
+            "type": "agent_message", "text": result}}))
+        print(json.dumps({"type": "turn.completed", "usage": {}}))
+    else:
+        print(json.dumps({"type": "session", "id": "probe-session"}))
+        print(json.dumps({"type": "tool_execution_start", "toolCallId": "call-1",
+                          "toolName": "bash",
+                          "args": {"command": FIXTURE_PROBE_COMMAND,
+                                   "timeout": 30}}))
+        print(json.dumps({"type": "tool_execution_end", "toolCallId": "call-1",
+                          "toolName": "bash", "isError": False,
+                          "result": {"content": [{"type": "text",
+                                                  "text": result}]}}))
+        print(json.dumps({"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "stop",
+            "provider": "test-provider", "model": "test-model",
+            "content": [{"type": "text", "text": result}]}}))
+        print(json.dumps({"type": "agent_settled", "aborted": False}))
+    raise SystemExit(0)
+with open(child_receipt_path, "w", encoding="utf-8") as handle:
+    json.dump({
+        "phase": "coding",
+        "pid": os.getpid(),
+        "export_present": {name: name in os.environ for name in all_names},
+        "export_equal": {
+            name: os.environ.get(name) == value
+            for name, value in expected.items()
+        },
+        "ambient_equal": os.environ.get("UNRELATED_SENTINEL") == "unrelated-sentinel",
+        "probe_controls_absent": {
+            name: name not in os.environ for name in probe_controls
+        },
+        "undeclared_fixture_names": sorted(
+            name for name in os.environ
+            if name.startswith("FIXTURE_") and name not in all_names
+        ),
+        "bucket": os.environ.get("FIXTURE_BUCKET"),
+        "probe_receipt_present": os.path.exists(probe_receipt_path),
+    }, handle, sort_keys=True)
+if "FIXTURE_BUCKET" not in os.environ:
+    raise SystemExit(23)
+if adapter == "codex":
+    print(json.dumps({"type": "thread.started", "thread_id": "coding-thread"}))
+    print(json.dumps({"type": "turn.started"}))
+    print(json.dumps({"type": "item.completed", "item": {
+        "type": "agent_message", "text": "Fixture coding completed."}}))
+    print(json.dumps({"type": "turn.completed", "usage": {}}))
+else:
+    print(json.dumps({"type": "session", "id": "coding-session"}))
+    print(json.dumps({"type": "message_end", "message": {
+        "role": "assistant", "stopReason": "stop",
+        "provider": "test-provider", "model": "test-model",
+        "content": [{"type": "text", "text": "Fixture coding completed."}]}}))
+    print(json.dumps({"type": "agent_settled", "aborted": False}))
+'''
+    script = (
+        template.replace("__PYTHON__", sys.executable)
+        .replace("__ADAPTER__", repr(adapter))
+        .replace("__EXPECTED__", repr(expected))
+    )
     path.write_text(script)
     path.chmod(0o755)
 
@@ -966,6 +1227,188 @@ def test_engine_admits_matching_root_update_stream_once(tmp_path, stage, kind):
         assert [call[0] for call in provider.calls] == [
             "validate", "provision", "ready",
         ]
+
+
+_F2_ADAPTERS = [
+    (lambda executable: CodexCodingAdapter(executable=executable), "codex"),
+    (lambda executable: PiAdapter(provider="test-provider", model="test-model",
+                                  executable=executable), "pi"),
+]
+
+
+@pytest.mark.parametrize(("adapter_factory", "adapter_name"), _F2_ADAPTERS)
+@pytest.mark.parametrize(("stage", "kind"), [("CODE", "code"), ("CODE_FIXUP", "fixup")])
+def test_engine_real_native_coding_child_receives_validated_exports(
+    tmp_path, adapter_factory, adapter_name, stage, kind,
+):
+    """Production adapters launch a real coding child with only validated exports."""
+    with HealthServer() as health:
+        probe_receipt = tmp_path / f"{adapter_name}-{kind}-probe.json"
+        child_receipt = tmp_path / f"{adapter_name}-{kind}-child.json"
+        ambient = {
+            **_ambient(health.endpoint),
+            _PROBE_RECEIPT_ENV: str(probe_receipt),
+            _CHILD_RECEIPT_ENV: str(child_receipt),
+        }
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        cli = tmp_path / f"{adapter_name}-{kind}-native"
+        _fake_native_coding_cli(
+            cli, adapter=adapter_name, endpoint=health.endpoint, ambient=ambient,
+        )
+        adapter = adapter_factory(str(cli))
+        orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, adapter, fixtures=True)
+        orchestrator.context = replace(
+            orchestrator.context,
+            coding_settings=CodingSettings(backoff=BackoffSettings(enabled=False)),
+        )
+        orchestrator._begin_attempt("P1", stage)
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        with engine.single_runner(tmp_path / "state"):
+            result = orchestrator._coding(gitrepo.root, "P1", kind, "implement")
+
+        assert result.status == "COMPLETED"
+        entry = orchestrator.entry("P1")
+        execution = entry["execution"]
+        attempt_id = execution["id"]
+        assert result.attempt_id == attempt_id
+        assert entry["step_attempt_counts"]["code"] == 1
+        assert len([
+            item for item in entry["step_attempt_admissions"]
+            if item["attempt_id"] == attempt_id
+        ]) == 1
+        operation = FixtureStore(tmp_path / "state").read_operation(attempt_id)
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert operation["error"] is None
+        assert operation["workload"]["launched"] is True
+        instance_id = operation["instance_ids"][0]
+        namespace = FixtureStore(tmp_path / "state").read_instance(instance_id)["namespace"]
+        assert execution["fixture_operation"]["phase"] == FixturePhase.CLEANED.value
+
+        probe = json.loads(probe_receipt.read_text())
+        child = json.loads(child_receipt.read_text())
+        assert probe["phase"] == "probe"
+        assert probe["request_path"] == "/health"
+        assert probe["status"] == 200
+        assert all(probe["fixture_exports_absent"].values())
+        assert all(probe["probe_controls_present"].values())
+        assert child["phase"] == "coding"
+        assert child["probe_receipt_present"] is True
+        assert all(child["export_present"].values())
+        assert all(child["export_equal"].values())
+        assert child["ambient_equal"] is True
+        assert all(child["probe_controls_absent"].values())
+        assert child["undeclared_fixture_names"] == []
+        assert child["bucket"] == namespace
+        assert [path for path, _host in health.requests] == ["/health"]
+        assert execution["process"]["pid"] == child["pid"]
+        assert operation["workload"]["process"]["pid"] == child["pid"]
+        assert Path(result.final_report_path).read_text() == "Fixture coding completed."
+        serialized_result = json.dumps(result.__dict__)
+        ordinary = [
+            json.dumps(entry), serialized_result,
+            Path(result.final_report_path).read_text(),
+            Path(result.progress_path).read_text(),
+            (tmp_path / "state" / "state.json").read_text(),
+            "".join(
+                path.read_text() for path in (tmp_path / "state" / "logs").rglob("*.log")
+            ),
+        ]
+        for text in ordinary:
+            assert ambient["FIXTURE_SECRET_KEY"] not in text
+            assert ambient["FIXTURE_ACCESS_KEY"] not in text
+
+
+@pytest.mark.parametrize(("adapter_factory", "adapter_name"), _F2_ADAPTERS)
+@pytest.mark.parametrize(("stage", "kind"), [("CODE", "code"), ("CODE_FIXUP", "fixup")])
+def test_engine_real_child_detects_dropped_export_after_successful_probe(
+    tmp_path, monkeypatch, adapter_factory, adapter_name, stage, kind,
+):
+    """The coding child itself proves a validated export was dropped.
+
+    Only the adapter's coding environment conversion is mutated; the probe,
+    probe environment and process creation remain production paths. The probe
+    succeeds, the child records the missing bucket and exits with a distinct
+    controlled status, and cleanup follows the proven child exit.
+    """
+    with HealthServer() as health:
+        probe_receipt = tmp_path / f"{adapter_name}-{kind}-negative-probe.json"
+        child_receipt = tmp_path / f"{adapter_name}-{kind}-negative-child.json"
+        ambient = {
+            **_ambient(health.endpoint),
+            _PROBE_RECEIPT_ENV: str(probe_receipt),
+            _CHILD_RECEIPT_ENV: str(child_receipt),
+        }
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        cli = tmp_path / f"{adapter_name}-{kind}-negative-native"
+        _fake_native_coding_cli(
+            cli, adapter=adapter_name, endpoint=health.endpoint, ambient=ambient,
+        )
+        adapter = adapter_factory(str(cli))
+        original_environment = type(adapter)._environment
+
+        def drop_bucket(environment):
+            converted = original_environment(environment)
+            if isinstance(converted, dict):
+                converted.pop("FIXTURE_BUCKET", None)
+            return converted
+
+        monkeypatch.setattr(
+            type(adapter), "_environment", staticmethod(drop_bucket),
+        )
+        orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, adapter, fixtures=True)
+        orchestrator.context = replace(
+            orchestrator.context,
+            coding_settings=CodingSettings(backoff=BackoffSettings(enabled=False)),
+        )
+        orchestrator._begin_attempt("P1", stage)
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        with engine.single_runner(tmp_path / "state"):
+            with pytest.raises(Exception) as raised:
+                orchestrator._coding(gitrepo.root, "P1", kind, "implement")
+        assert "(23)" in str(raised.value)
+
+        entry = orchestrator.entry("P1")
+        execution = entry["execution"]
+        attempt_id = execution["id"]
+        assert entry["step_attempt_counts"]["code"] == 1
+        assert len([
+            item for item in entry["step_attempt_admissions"]
+            if item["attempt_id"] == attempt_id
+        ]) == 1
+        assert "fixture_pre_admission_failure" not in execution
+        assert execution["launch_state"] == "LAUNCHED"
+        assert execution.get("result") is None
+        assert "coding_results" not in entry
+
+        probe = json.loads(probe_receipt.read_text())
+        child = json.loads(child_receipt.read_text())
+        assert probe["phase"] == "probe"
+        assert probe["request_path"] == "/health"
+        assert probe["status"] == 200
+        assert all(probe["fixture_exports_absent"].values())
+        assert child["phase"] == "coding"
+        assert child["probe_receipt_present"] is True
+        assert [name for name, present in child["export_present"].items() if not present] == [
+            "FIXTURE_BUCKET"
+        ]
+        assert all(child["export_equal"].values())
+        assert child["ambient_equal"] is True
+        assert child["bucket"] is None
+        assert execution["process"]["pid"] == child["pid"]
+        report = report_path(
+            orchestrator.artifact("P1"), phase=kind,
+            fixup_number=entry["fixups"], attempt_id=attempt_id,
+        )
+        assert not report.exists()
+        operation = FixtureStore(tmp_path / "state").read_operation(attempt_id)
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert operation["error"]["code"] == "FIXTURE_WORKLOAD_LAUNCH_FAILED"
+        assert operation["workload"]["launched"] is True
+        assert operation["workload"]["process"]["pid"] == child["pid"]
 
 
 def _codex_probe_events(marker: str, overrides=None):
