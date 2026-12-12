@@ -36,6 +36,7 @@ from .fixture_source import (
     validate_selection,
 )
 from .fixture_spec import FixtureSpec
+from .interfaces import FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV
 
 # Environment names that must never be supplied by a fixture declaration. The
 # table is intentionally enumerated instead of heuristic: a new runtime-control
@@ -46,6 +47,7 @@ _RESERVED_EXACT = frozenset({
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "no_proxy", "ftp_proxy",
+    FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV,
 })
 _RESERVED_PREFIXES = (
     "XDG_", "GIT_", "GH_", "GITHUB_", "PYTHON", "UV_", "CODEX_", "PI_",

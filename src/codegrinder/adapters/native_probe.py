@@ -8,16 +8,18 @@ text and unpaired fields never qualify.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import selectors
 import shlex
 import signal
 import subprocess
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import IO, Any
 
 from ..recovery import process_identity, process_status
 
@@ -34,6 +36,10 @@ _MAX_RESULT_BYTES = 64 * 1024
 _MAX_PI_TIMEOUT_SECONDS = 3600
 _MARKER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _CODEX_TOOL_TYPES = frozenset({"command_execution", "file_change", "mcp_tool_call"})
+_PI_TOOL_EVENT_TYPES = frozenset({
+    "tool_execution_start", "tool_execution_end", "tool_execution_update",
+})
+_PIPE_READ_BYTES = 64 * 1024
 
 
 class FixtureProbeFailure(RuntimeError):
@@ -83,7 +89,7 @@ def _signal_group(pid: int, signum: int) -> None:
         pass
 
 
-def _terminate_probe_group(process: subprocess.Popen[str], identity: object) -> bool:
+def _terminate_probe_group(process: subprocess.Popen[bytes], identity: object) -> bool:
     """Terminate, reap and prove the entire probe process group absent."""
     _signal_group(process.pid, signal.SIGTERM)
     try:
@@ -100,6 +106,135 @@ def _terminate_probe_group(process: subprocess.Popen[str], identity: object) -> 
     return _prove_group_exited(identity, grace=2.0)
 
 
+class _ProbeDeadline(Exception):
+    """Internal pump signal: the deadline expired before all streams settled."""
+
+
+class _ProbeStreamLimit(Exception):
+    """Internal pump signal: one captured stream exceeded its fixed cap."""
+
+
+class _ProbeCaptureIO(Exception):
+    """Internal pump signal: a pipe failed outside normal EOF/EPIPE handling."""
+
+
+def _close_pipe(pipe: IO[bytes] | None) -> None:
+    if pipe is None:
+        return
+    try:
+        pipe.close()
+    except OSError:
+        pass
+
+
+def _pump_probe_pipes(
+    process: subprocess.Popen[bytes], input_bytes: bytes, timeout_seconds: int
+) -> bytes:
+    """Deadline-bound concurrent pump retaining at most the fixed stdout cap.
+
+    Both output pipes are drained in fixed-size reads and counted before any
+    byte is kept. stdin is fed nonblocking and closed as soon as the controlled
+    prompt is accepted. The caller owns process/group termination on failure.
+    """
+    selector = selectors.DefaultSelector()
+    stdout = bytearray()
+    stdout_bytes = 0
+    stderr_bytes = 0
+    pending = input_bytes
+    offset = 0
+    stdin_pipe = process.stdin
+    stdout_pipe = process.stdout
+    stderr_pipe = process.stderr
+    if stdin_pipe is None or stdout_pipe is None or stderr_pipe is None:
+        raise _ProbeCaptureIO()
+    deadline = time.monotonic() + max(1, timeout_seconds)
+    try:
+        os.set_blocking(stdout_pipe.fileno(), False)
+        os.set_blocking(stderr_pipe.fileno(), False)
+        selector.register(stdout_pipe, selectors.EVENT_READ, "stdout")
+        selector.register(stderr_pipe, selectors.EVENT_READ, "stderr")
+        if pending:
+            os.set_blocking(stdin_pipe.fileno(), False)
+            selector.register(stdin_pipe, selectors.EVENT_WRITE, "stdin")
+        else:
+            _close_pipe(stdin_pipe)
+            stdin_pipe = None
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _ProbeDeadline()
+            ready = selector.select(remaining)
+            if not ready:
+                raise _ProbeDeadline()
+            for key, _mask in ready:
+                if key.data == "stdin":
+                    try:
+                        written = os.write(
+                            key.fd, pending[offset:offset + _PIPE_READ_BYTES]
+                        )
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        selector.unregister(key.fileobj)
+                        _close_pipe(stdin_pipe)
+                        stdin_pipe = None
+                        continue
+                    except OSError as exc:
+                        if exc.errno != errno.EPIPE:
+                            raise _ProbeCaptureIO() from None
+                        selector.unregister(key.fileobj)
+                        _close_pipe(stdin_pipe)
+                        stdin_pipe = None
+                        continue
+                    offset += written
+                    if offset >= len(pending):
+                        selector.unregister(key.fileobj)
+                        _close_pipe(stdin_pipe)
+                        stdin_pipe = None
+                    continue
+                try:
+                    chunk = os.read(key.fd, _PIPE_READ_BYTES)
+                except BlockingIOError:
+                    continue
+                except OSError as exc:
+                    if exc.errno != errno.EINTR:
+                        raise _ProbeCaptureIO() from None
+                    continue
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    if key.data == "stdout":
+                        _close_pipe(stdout_pipe)
+                        stdout_pipe = None
+                    else:
+                        _close_pipe(stderr_pipe)
+                        stderr_pipe = None
+                    continue
+                if key.data == "stdout":
+                    if stdout_bytes + len(chunk) > _MAX_STREAM_BYTES:
+                        raise _ProbeStreamLimit()
+                    stdout.extend(chunk)
+                    stdout_bytes += len(chunk)
+                else:
+                    if stderr_bytes + len(chunk) > _MAX_STREAM_BYTES:
+                        raise _ProbeStreamLimit()
+                    stderr_bytes += len(chunk)
+        # All pipes reached EOF. The direct child must also have exited or the
+        # deadline governs the remaining wait.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _ProbeDeadline()
+        try:
+            process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            raise _ProbeDeadline() from None
+        return bytes(stdout)
+    finally:
+        selector.close()
+        _close_pipe(stdin_pipe)
+        _close_pipe(stdout_pipe)
+        _close_pipe(stderr_pipe)
+
+
 def run_probe_process(
     argv: list[str],
     *,
@@ -111,18 +246,19 @@ def run_probe_process(
     """Run one bounded native probe and return output only after group exit.
 
     The probe owns a fresh private process session/group. No output, marker,
-    URL or credential is persisted. A timeout, cancellation or I/O failure
-    terminates and reaps the group before classifying it.
+    URL or credential is persisted. stdout and stderr are bounded while they
+    are captured, never after an unbounded read. A timeout, cancellation, I/O
+    failure or stream overflow terminates and reaps the group before
+    classifying it.
     """
     try:
+        input_bytes = input_text.encode("utf-8")
         process = subprocess.Popen(
             argv,
             cwd=str(cwd),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
             env=dict(environment),
             start_new_session=True,
             close_fds=True,
@@ -132,12 +268,16 @@ def run_probe_process(
         raise FixtureProbeFailure(quiescent=True) from None
     identity = process_identity(process.pid)
     try:
-        stdout, _stderr = process.communicate(
-            input_text, timeout=max(1, timeout_seconds)
-        )
-    except subprocess.TimeoutExpired:
+        stdout = _pump_probe_pipes(process, input_bytes, timeout_seconds)
+    except _ProbeDeadline:
         quiescent = _terminate_probe_group(process, identity)
         raise FixtureProbeFailure("FIXTURE_TIMEOUT", quiescent=quiescent) from None
+    except _ProbeStreamLimit:
+        quiescent = _terminate_probe_group(process, identity)
+        raise FixtureProbeFailure(quiescent=quiescent) from None
+    except _ProbeCaptureIO:
+        quiescent = _terminate_probe_group(process, identity)
+        raise FixtureProbeFailure(quiescent=quiescent) from None
     except KeyboardInterrupt:
         # Preserve cancellation semantics only when the process group is
         # proven absent; otherwise the session must retain UNCERTAIN evidence.
@@ -153,7 +293,10 @@ def run_probe_process(
         raise FixtureProbeFailure(quiescent=quiescent)
     if not quiescent:
         raise FixtureProbeFailure("FIXTURE_WORKLOAD_UNKNOWN", quiescent=False)
-    return stdout
+    try:
+        return stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        raise FixtureProbeFailure(quiescent=quiescent) from None
 
 
 def probe_environment(
@@ -405,15 +548,18 @@ def pi_tool_executions(
 ) -> tuple[ProbeToolExecution, ...]:
     """Pair root Pi bash starts and ends by nonempty toolCallId.
 
-    Events carrying ``parentToolCallId`` belong to a subagent and are never
-    qualification evidence for the root invocation.
+    Any tool execution event carrying ``parentToolCallId`` belongs to a
+    subagent. Qualification requires exactly one controlled root execution, so
+    such an event is rejected rather than silently discarded.
     """
     starts: dict[str, Mapping[str, Any]] = {}
     ends: dict[str, Mapping[str, Any]] = {}
     for event in events:
+        kind = event.get("type")
+        if kind in _PI_TOOL_EVENT_TYPES and event.get("parentToolCallId") is not None:
+            raise FixtureProbeFailure()
         if event.get("parentToolCallId") is not None:
             continue
-        kind = event.get("type")
         if kind == "tool_execution_start":
             tool_id = event.get("toolCallId")
             if (
@@ -434,7 +580,10 @@ def pi_tool_executions(
                 raise FixtureProbeFailure()
             if "timeout" in args:
                 timeout = args.get("timeout")
-                if (
+                # Pi includes the optional tool argument even when the model
+                # omits it (``null``). A present numeric timeout remains
+                # bounded; any other shape is not controlled evidence.
+                if timeout is not None and (
                     type(timeout) is not int
                     or timeout <= 0
                     or timeout > _MAX_PI_TIMEOUT_SECONDS

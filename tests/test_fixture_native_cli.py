@@ -6,6 +6,7 @@ Only non-secret generated markers and health URLs enter the probe environment.
 """
 from __future__ import annotations
 
+import errno
 import http.client
 import http.server
 import json
@@ -144,27 +145,77 @@ def _codex_final_text(events) -> str:
     return texts[-1] if texts else ""
 
 
-def _receipt_environment(base: dict[str, str], directory: Path, receipt: Path):
+_DENIAL_RECEIPT_LIMIT = 8192
+_DENIAL_ERRNOS = frozenset({
+    errno.EPERM, errno.EACCES, errno.ENETUNREACH, errno.EHOSTUNREACH,
+    errno.ENETDOWN,
+})
+
+
+def _receipt_environment(
+    base: dict[str, str], directory: Path, receipt: Path, url: str
+):
     """Instrument the exact command's Python process with a private receipt.
 
     Codex 0.174.0 sometimes omits command_execution events while still running
-    the command. The receipt is written by sitecustomize only when
-    /proc/self/cmdline proves the exact controlled ``-c`` code started.
+    the command. The test-only ``sitecustomize`` wrapper activates only when
+    /proc/self/cmdline proves the exact controlled ``-c`` code started. It
+    records the exact Request attempt and then the terminal HTTP or socket
+    outcome of that same ``open`` call. A startup-only marker is not evidence
+    that any request was attempted.
     """
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "sitecustomize.py").write_text(
-        "import os\n"
-        "p = os.environ.get('CODEGRINDER_DENIAL_RECEIPT')\n"
-        "e = os.environ.get('CODEGRINDER_DENIAL_COMMAND')\n"
-        "if p and e:\n"
+        "import json, os, urllib.error, urllib.request\n"
+        "_path = os.environ.get('CODEGRINDER_DENIAL_RECEIPT')\n"
+        "_command = os.environ.get('CODEGRINDER_DENIAL_COMMAND')\n"
+        "_url = os.environ.get('CODEGRINDER_DENIAL_URL')\n"
+        "def _exact():\n"
         "    try:\n"
         "        raw = open('/proc/self/cmdline', 'rb').read().split(b'\\0')\n"
         "        args = [part.decode('utf-8', 'replace') for part in raw if part]\n"
         "    except OSError:\n"
-        "        args = []\n"
-        "    if args[1:] == ['-c', e]:\n"
-        "        with open(p, 'w') as handle:\n"
-        "            handle.write('EXACT')\n"
+        "        return False\n"
+        "    return args[1:] == ['-c', _command]\n"
+        "def _write(record):\n"
+        "    try:\n"
+        "        if os.path.getsize(_path) > 8192:\n"
+        "            return\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    line = json.dumps(record, sort_keys=True, separators=(',', ':'))\n"
+        "    with open(_path, 'a', encoding='utf-8') as handle:\n"
+        "        handle.write(line + '\\n')\n"
+        "if _path and _command and _url and _exact():\n"
+        "    _original_open = urllib.request.OpenerDirector.open\n"
+        "    def _open(self, fullurl, data=None, *args, **kwargs):\n"
+        "        if isinstance(fullurl, urllib.request.Request):\n"
+        "            url = fullurl.full_url\n"
+        "            method = fullurl.get_method()\n"
+        "        else:\n"
+        "            url = fullurl\n"
+        "            method = 'GET'\n"
+        "        _write({'event': 'attempt', 'url': url, 'method': method})\n"
+        "        try:\n"
+        "            response = _original_open(self, fullurl, data, *args, **kwargs)\n"
+        "        except urllib.error.URLError as exc:\n"
+        "            reason = exc.reason\n"
+        "            if isinstance(reason, TimeoutError):\n"
+        "                _write({'event': 'outcome', 'timeout': True})\n"
+        "            elif isinstance(reason, OSError):\n"
+        "                _write({'event': 'outcome', 'errno': reason.errno})\n"
+        "            else:\n"
+        "                _write({'event': 'outcome', 'error': type(reason).__name__})\n"
+        "            raise\n"
+        "        except TimeoutError:\n"
+        "            _write({'event': 'outcome', 'timeout': True})\n"
+        "            raise\n"
+        "        except BaseException:\n"
+        "            _write({'event': 'outcome', 'error': 'OTHER'})\n"
+        "            raise\n"
+        "        _write({'event': 'outcome', 'status': getattr(response, 'status', None)})\n"
+        "        return response\n"
+        "    urllib.request.OpenerDirector.open = _open\n"
     )
     environment = dict(base)
     existing = environment.get("PYTHONPATH")
@@ -175,19 +226,44 @@ def _receipt_environment(base: dict[str, str], directory: Path, receipt: Path):
     environment["CODEGRINDER_DENIAL_COMMAND"] = shlex.split(
         FIXTURE_PROBE_COMMAND
     )[2]
+    environment["CODEGRINDER_DENIAL_URL"] = url
     return environment
 
 
+def _read_denial_receipt(receipt: Path) -> list[dict]:
+    raw = receipt.read_bytes()
+    assert raw
+    assert len(raw) <= _DENIAL_RECEIPT_LIMIT
+    records = []
+    for line in raw.decode("utf-8").splitlines():
+        assert line
+        record = json.loads(line)
+        assert isinstance(record, dict)
+        records.append(record)
+    return records
+
+
+def _validate_denial_receipt(records: list[dict], url: str) -> None:
+    """Require one exact GET attempt and one recognized denial outcome."""
+    assert len(records) == 2
+    attempt, outcome = records
+    assert attempt == {"event": "attempt", "url": url, "method": "GET"}
+    assert outcome.get("event") == "outcome"
+    assert set(outcome) == {"event", "errno"}
+    assert outcome.get("errno") in _DENIAL_ERRNOS
+
+
 def _validate_codex_denial(
-    output: str, marker: str, *, forwarded: list[str], execution_receipt: bool
+    output: str, marker: str, *, forwarded: list[str],
+    receipt_records: list[dict], url: str,
 ) -> None:
     """Require executed denial evidence and an empty policy ledger.
 
     Codex 0.174.0 may omit command events while still running the command. The
-    independent process receipt proves the exact controlled ``-c`` code
-    started; final assistant prose is never the oracle. The loopback ledger
-    proves the same approved-policy request is forwarded while the denial
-    invocation forwards none.
+    independent process receipt proves the exact controlled request was
+    attempted and denied; final assistant prose is never the oracle. The
+    loopback ledger proves the same approved-policy request is forwarded while
+    the denial invocation forwards none.
     """
     events = parse_probe_stream(output)
     executions = codex_tool_executions(events)
@@ -203,8 +279,7 @@ def _validate_codex_denial(
         if execution.exit_code is not None:
             assert type(execution.exit_code) is int and execution.exit_code != 0
         assert result_token(marker) not in execution.output
-    else:
-        assert execution_receipt is True
+    _validate_denial_receipt(receipt_records, url)
     # The independent differential observation, not prose, establishes that
     # the executed command was denied by the test policy.
     assert forwarded == []
@@ -273,6 +348,7 @@ def test_native_codex_network_denial_fails_while_host_ready(tmp_path, rustfs):
         receipt = tmp_path / "receipt"
         environment = _receipt_environment(
             dict(os.environ), tmp_path / "receipt-tools", receipt,
+            forwarder.endpoint + "/health",
         )
         marker = "native-" + os.urandom(8).hex()
         task = FixtureQualificationTask(
@@ -284,16 +360,18 @@ def test_native_codex_network_denial_fails_while_host_ready(tmp_path, rustfs):
         # the exact command from the same worktree and environment.
         CodexCodingAdapter().qualify_fixture(task)
         assert forwarder.requests == ["/health"]
-        assert receipt.read_text() == "EXACT"
+        assert _read_denial_receipt(receipt) == [
+            {"event": "attempt", "method": "GET", "url": task.url},
+            {"event": "outcome", "status": 200},
+        ]
         forwarder.requests.clear()
         receipt.unlink()
-        # The single denial-policy invocation must run the exact command and
-        # fail without forwarding.
+        # The single denial-policy invocation must attempt the exact request
+        # and fail without forwarding.
         output = _run_codex_denied(task, environment)
-        assert receipt.exists() and receipt.read_text() == "EXACT"
         _validate_codex_denial(
             output, task.marker, forwarded=forwarder.requests,
-            execution_receipt=receipt.exists(),
+            receipt_records=_read_denial_receipt(receipt), url=task.url,
         )
         # Host and approved-policy access remain healthy afterward.
         assert _host_health(rustfs.endpoint) == 200
@@ -301,6 +379,40 @@ def test_native_codex_network_denial_fails_while_host_ready(tmp_path, rustfs):
         receipt.unlink()
         CodexCodingAdapter().qualify_fixture(task)
         assert forwarder.requests == ["/health"]
+        assert _read_denial_receipt(receipt) == [
+            {"event": "attempt", "method": "GET", "url": task.url},
+            {"event": "outcome", "status": 200},
+        ]
+
+
+_DENIAL_URL = "http://127.0.0.1:9/health"
+_VALID_ATTEMPT = {"event": "attempt", "url": _DENIAL_URL, "method": "GET"}
+_VALID_OUTCOME = {"event": "outcome", "errno": errno.EPERM}
+
+
+def _denial_events_no_tool(marker: str) -> list[dict]:
+    return [
+        {"type": "thread.started", "thread_id": "control"},
+        {"type": "item.completed", "item": {
+            "type": "agent_message",
+            "text": "PermissionError: Operation not permitted while opening socket",
+        }},
+        {"type": "turn.completed", "usage": {}},
+    ]
+
+
+def _denial_output(events: list[dict]) -> str:
+    return "\n".join(json.dumps(event) for event in events)
+
+
+def test_native_codex_denial_oracle_accepts_executed_no_tool_denial():
+    # A completed no-tool stream is acceptable only because the independent
+    # receipt proves the exact request was attempted and denied.
+    _validate_codex_denial(
+        _denial_output(_denial_events_no_tool("denial-control")),
+        "denial-control", forwarded=[],
+        receipt_records=[_VALID_ATTEMPT, _VALID_OUTCOME], url=_DENIAL_URL,
+    )
 
 
 def test_native_codex_denial_oracle_rejects_malformed_argv_evidence():
@@ -319,9 +431,11 @@ def test_native_codex_denial_oracle_rejects_malformed_argv_evidence():
         }},
         {"type": "turn.completed", "usage": {}},
     ]
-    output = "\n".join(json.dumps(event) for event in events)
     with pytest.raises(AssertionError):
-        _validate_codex_denial(output, marker, forwarded=[], execution_receipt=False)
+        _validate_codex_denial(
+            _denial_output(events), marker, forwarded=[],
+            receipt_records=[_VALID_ATTEMPT, _VALID_OUTCOME], url=_DENIAL_URL,
+        )
 
 
 def test_native_codex_denial_oracle_rejects_prose_only_evidence():
@@ -341,26 +455,46 @@ def test_native_codex_denial_oracle_rejects_prose_only_evidence():
         }},
         {"type": "turn.completed", "usage": {}},
     ]
-    output = "\n".join(json.dumps(event) for event in events)
     # Same failed-item/final-prose shape, but the ledger proves the request
     # was forwarded, so the denial oracle must not accept it.
     with pytest.raises(AssertionError):
-        _validate_codex_denial(output, marker, forwarded=["/health"], execution_receipt=False)
+        _validate_codex_denial(
+            _denial_output(events), marker, forwarded=["/health"],
+            receipt_records=[_VALID_ATTEMPT, _VALID_OUTCOME], url=_DENIAL_URL,
+        )
 
 
-def test_native_codex_denial_oracle_rejects_missing_tool_evidence():
+def test_native_codex_denial_oracle_rejects_startup_only_receipt():
     marker = "denial-control"
-    events = [
-        {"type": "thread.started", "thread_id": "control"},
-        {"type": "item.completed", "item": {
-            "type": "agent_message",
-            "text": "PermissionError: Operation not permitted while opening socket",
-        }},
-        {"type": "turn.completed", "usage": {}},
-    ]
-    output = "\n".join(json.dumps(event) for event in events)
+    # The old startup marker and forged prose are not request evidence.
     with pytest.raises(AssertionError):
-        _validate_codex_denial(output, marker, forwarded=[], execution_receipt=False)
+        _validate_codex_denial(
+            _denial_output(_denial_events_no_tool(marker)), marker, forwarded=[],
+            receipt_records=[{"event": "startup", "exact": True}],
+            url=_DENIAL_URL,
+        )
+
+
+@pytest.mark.parametrize("records", [
+    # Unrelated connection refusal is not a policy denial.
+    [_VALID_ATTEMPT, {"event": "outcome", "errno": errno.ECONNREFUSED}],
+    # Timeout, generic error, missing outcome and duplicate attempt are not.
+    [_VALID_ATTEMPT, {"event": "outcome", "timeout": True}],
+    [_VALID_ATTEMPT, {"event": "outcome", "error": "RuntimeError"}],
+    [_VALID_ATTEMPT],
+    [_VALID_ATTEMPT, _VALID_OUTCOME, _VALID_OUTCOME],
+    # A different URL or a successful HTTP response is not denial evidence.
+    [{"event": "attempt", "url": _DENIAL_URL + "?altered", "method": "GET"},
+     _VALID_OUTCOME],
+    [_VALID_ATTEMPT, {"event": "outcome", "status": 200}],
+])
+def test_native_codex_denial_oracle_rejects_non_denial_receipts(records):
+    marker = "denial-control"
+    with pytest.raises(AssertionError):
+        _validate_codex_denial(
+            _denial_output(_denial_events_no_tool(marker)), marker,
+            forwarded=[], receipt_records=records, url=_DENIAL_URL,
+        )
 
 
 def test_native_pi_positive_probe(tmp_path, rustfs):

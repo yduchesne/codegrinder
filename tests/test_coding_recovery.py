@@ -98,10 +98,14 @@ class Scenario:
     def script_agent(self, events, edit=""):
         self.script.write_text(
             f"#!{sys.executable}\n"
-            "import sys\nfrom pathlib import Path\nsys.stdin.read()\n"
+            "import sys, time\nfrom pathlib import Path\nsys.stdin.read()\n"
             "Path('src').mkdir(exist_ok=True)\n"
             f"edit = {edit!r}\nif edit:\n    with Path('src/file.py').open('a') as f:\n        f.write(edit)\n"
             f"sys.stdout.buffer.write({events!r})\n"
+            "sys.stdout.buffer.flush()\n"
+            # Keep the real child alive long enough for the launch callback to
+            # capture its boot/start identity even under coverage/CPU load.
+            "time.sleep(0.25)\n"
         )
         self.script.chmod(0o700)
 

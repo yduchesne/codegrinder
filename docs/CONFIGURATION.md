@@ -154,8 +154,9 @@ operation keyed by its existing Step Attempt ID and fresh instance identities.
 Declared export names are validated before provisioning. Duplicate names,
 missing definitions, reserved process/runtime names and ambient collisions are
 refused. Reserved names include `PATH`, `HOME`, `SHELL`, `TMPDIR`, `XDG_*`,
-`GIT_*`, `GH_*`, `PYTHON*`, `UV_*`, `CODEX_*`, `PI_*`, `LD_*`, `DYLD_*` and
-standard proxy variables. One narrow exception exists for a validated
+`GIT_*`, `GH_*`, `PYTHON*`, `UV_*`, `CODEX_*`, `PI_*`, `LD_*`, `DYLD_*`,
+standard proxy variables and the two internal
+`CODEGRINDER_FIXTURE_PROBE_*` controls. One narrow exception exists for a validated
 `external` declaration that explicitly names the same ambient input: the
 returned export must be byte-for-byte equal to the captured input. The
 allocated namespace never takes this exception.
@@ -168,11 +169,13 @@ paired structured tool execution of the exact controlled command, a successful
 exit and the exact marker/HTTP-200 result line, followed by that same single
 line (no Markdown fence or extra prose) in the final assistant text. Codex
 pairs command start/completion item IDs; Pi pairs `toolCallId` for a `bash`
-start/end. Subagent tool events are never root qualification evidence.
-Redirects, altered or extra commands, missing/duplicate IDs, failed tools,
-early or prose-only tokens and malformed or oversized JSONL are refused. The
-native probe runs in a private process group; a timeout or returned CLI is
-classified cleanly only after the group is proven absent. A live or unknown
+start/end. Any subagent tool event is refused, never treated as root
+qualification evidence. Redirects, altered or extra commands,
+missing/duplicate IDs, failed tools, early or prose-only tokens and malformed
+or oversized JSONL are refused. Stdout and stderr are byte-bounded while they
+are captured, before JSONL parsing. The native probe runs in a private process
+group; a timeout or returned CLI is classified cleanly only after the group is
+proven absent. A live or unknown
 probe descendant retains `UNCERTAIN` evidence and prevents cleanup or ordinary
 retry. The saved worktree baseline must also remain unchanged immediately
 before admission. Only then does the engine admit the

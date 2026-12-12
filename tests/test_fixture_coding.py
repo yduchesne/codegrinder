@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from codegrinder.adapters.codex_coding import CodexCodingAdapter
 from codegrinder.adapters.pi import PiAdapter
 from codegrinder.adapters.native_probe import (
     FixtureProbeFailure,
+    _MAX_STREAM_BYTES,
     parse_probe_stream,
     probe_environment,
     run_probe_process,
@@ -304,6 +306,42 @@ def test_exports_reject_reserved_duplicates_and_ambient_collisions():
         )
 
 
+def test_probe_control_exports_are_reserved_before_any_effect(tmp_path):
+    for name in (FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV):
+        work = tmp_path / name
+        work.mkdir()
+        base = _spec()
+        spec = replace(
+            base,
+            settings={
+                **base.settings,
+                "environment": [*base.settings["environment"], name],
+            },
+            exports={**base.exports, name: "${env.FIXTURE_ENDPOINT}"},
+        )
+        ambient = {**_ambient("http://127.0.0.1:1"), name: "http://127.0.0.1:1"}
+        with pytest.raises(FixtureCodingError, match="reserved"):
+            plan_fixture_exports(["rustfs"], {"rustfs": spec}, ambient)
+
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(work)
+        runtime = _runtime(work, gitrepo, provider, ambient)
+        coder = RecordingCoder()
+        orchestrator = _orchestrator(
+            work, gitrepo, spec, runtime, coder, fixtures=True,
+        )
+        orchestrator.transition("P1", "CODE", "test")
+        orchestrator._begin_attempt("P1", "CODE")
+        with engine.single_runner(work / "state"):
+            with pytest.raises(FixtureCodingError, match="reserved"):
+                orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+        assert provider.calls == []
+        assert coder.qualifications == []
+        assert coder.tasks == []
+        assert orchestrator.entry("P1")["step_attempt_counts"]["code"] == 0
+        assert orchestrator.entry("P1")["step_attempt_admissions"] == []
+
+
 def test_external_ambient_equality_exception_and_namespace_are_exact(tmp_path):
     spec = _spec()
     ambient = _ambient("http://127.0.0.1:1")
@@ -413,10 +451,14 @@ def test_trusted_base_real_git_uses_fetched_origin_not_candidate_head(tmp_path):
         capture_output=True, text=True, check=True,
     ).stdout.strip()
     # A candidate-only commit does not change the confirmed base selection.
+    # Use the deterministic test identity supplied by GitRepo, not ambient
+    # developer/CI Git configuration.
     (repo.root / "candidate-only").write_text("candidate")
-    subprocess.run(["git", "-C", str(repo.root), "add", "candidate-only"], check=True)
-    subprocess.run(["git", "-C", str(repo.root), "commit", "-qm", "candidate"], check=True)
-    assert select_trusted_base(repo.root, "main").commit == selection.commit
+    candidate = repo.commit("candidate")
+    fetched_base = repo.git("rev-parse", "origin/main").decode().strip()
+    assert candidate != fetched_base
+    assert selection.commit == fetched_base
+    assert select_trusted_base(repo.root, "main").commit == fetched_base
 
 
 # ---------------------------------------------------------------------------
@@ -680,6 +722,16 @@ print(json.dumps({{"type": "session", "id": "probe-session"}}))
 if mode != "no-tool":
     print(json.dumps({{"type": "tool_execution_start", "toolCallId": "call-1",
                        "toolName": "bash", "args": {{"command": command, "timeout": 30}}}}))
+    if mode == "child-tool":
+        child = {{"toolCallId": "child-1", "parentToolCallId": "call-1",
+                  "toolName": "bash"}}
+        print(json.dumps({{**child, "type": "tool_execution_start",
+                           "args": {{"command": "echo child"}}}}))
+        print(json.dumps({{**child, "type": "tool_execution_update",
+                           "args": {{"command": "echo child"}}}}))
+        print(json.dumps({{**child, "type": "tool_execution_end", "isError": False,
+                           "result": {{"content": [{{"type": "text",
+                                                   "text": "child"}}]}}}}))
     output = result if mode != "wrong-marker" else "RESULT:wrong:" + str(status)
     if mode == "unrelated-token":
         output = ""
@@ -721,6 +773,43 @@ def test_native_probe_positive_and_negative_controls(tmp_path, adapter_factory, 
                 with pytest.raises(FixtureProbeFailure):
                     adapter.qualify_fixture(task)
         assert health.requests
+
+
+def test_pi_adapter_and_engine_reject_subagent_tool_before_admission(tmp_path):
+    with HealthServer() as health:
+        ambient = _ambient(health.endpoint)
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        cli = tmp_path / "pi-child-tool"
+        _fake_pi_cli(cli, mode="child-tool")
+        adapter = PiAdapter(
+            provider="test-provider", model="test-model", executable=str(cli),
+        )
+        direct = FixtureQualificationTask(
+            worktree=tmp_path, state_dir=tmp_path / "direct",
+            url=health.endpoint + "/health", marker="child-marker",
+            timeout_seconds=20,
+        )
+        with pytest.raises(FixtureProbeFailure):
+            adapter.qualify_fixture(direct)
+        assert health.requests
+
+        coder = RecordingCoder()
+        coder.qualify_fixture = adapter.qualify_fixture
+        orchestrator = _orchestrator(
+            tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True,
+        )
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        with engine.single_runner(tmp_path / "state"):
+            with pytest.raises(
+                FixturePreparationError, match="FIXTURE_QUALIFICATION_FAILED"
+            ):
+                orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+        assert coder.tasks == []
+        assert orchestrator.entry("P1")["step_attempt_counts"]["code"] == 0
+        assert orchestrator.entry("P1")["step_attempt_admissions"] == []
 
 
 def _codex_probe_events(marker: str, overrides=None):
@@ -778,6 +867,13 @@ def test_native_probes_reject_unbound_altered_and_malformed_evidence():
     token = f"RESULT:{marker}:200"
     validate_codex_probe(tuple(_codex_probe_events(marker)), marker)
     validate_pi_probe(tuple(_pi_probe_events(marker)), marker)
+    # Pi includes the optional timeout key with a null value when the model
+    # omits it; that remains the exact controlled command.
+    validate_pi_probe(tuple(_pi_probe_events(marker, {1: {
+        "type": "tool_execution_start", "toolCallId": "call-1",
+        "toolName": "bash",
+        "args": {"command": FIXTURE_PROBE_COMMAND, "timeout": None},
+    }})), marker)
 
     codex_negative = [
         _codex_probe_events(marker, {2: {
@@ -839,6 +935,21 @@ def test_native_probes_reject_unbound_altered_and_malformed_evidence():
             "toolName": "bash", "isError": True,
             "result": {"content": [{"type": "text", "text": token}]},
         }}),
+        _pi_probe_events(marker, {1: {
+            "type": "tool_execution_start", "toolCallId": "call-1",
+            "toolName": "bash",
+            "args": {"command": FIXTURE_PROBE_COMMAND, "timeout": 0},
+        }}),
+        _pi_probe_events(marker, {1: {
+            "type": "tool_execution_start", "toolCallId": "call-1",
+            "toolName": "bash",
+            "args": {"command": FIXTURE_PROBE_COMMAND, "timeout": 3601},
+        }}),
+        _pi_probe_events(marker, {1: {
+            "type": "tool_execution_start", "toolCallId": "call-1",
+            "toolName": "bash",
+            "args": {"command": FIXTURE_PROBE_COMMAND, "timeout": "30"},
+        }}),
         _pi_probe_events(marker, {3: {
             "type": "message_end", "message": {
                 "role": "assistant",
@@ -887,6 +998,23 @@ def test_native_probes_reject_early_fenced_and_subagent_evidence():
     subagent_only[2] = dict(subagent_only[2], parentToolCallId="root-call")
     with pytest.raises(FixtureProbeFailure):
         validate_pi_probe(tuple(subagent_only), marker)
+    # Pi: any subagent tool start/end/update is extra execution, not evidence.
+    root = _pi_probe_events(marker)
+    child_events = (
+        {"type": "tool_execution_start", "toolCallId": "child-1",
+         "parentToolCallId": "call-1", "toolName": "bash",
+         "args": {"command": "echo child"}},
+        {"type": "tool_execution_update", "toolCallId": "child-1",
+         "parentToolCallId": "call-1", "toolName": "bash",
+         "args": {"command": "echo child"}},
+        {"type": "tool_execution_end", "toolCallId": "child-1",
+         "parentToolCallId": "call-1", "toolName": "bash",
+         "isError": False,
+         "result": {"content": [{"type": "text", "text": "child"}]}},
+    )
+    for child in child_events:
+        with pytest.raises(FixtureProbeFailure):
+            validate_pi_probe(tuple(root[:2] + [child] + root[2:]), marker)
     # Pi: final answer before the tool completes and a fenced answer are refused.
     pi_early = _pi_probe_events(marker)
     pi_early.insert(2, {
@@ -959,6 +1087,132 @@ def test_probe_process_reports_quiescence_and_terminates_on_timeout(tmp_path):
                 os.killpg(int(lingering_file.read_text()), 9)
             except (ProcessLookupError, ValueError):
                 pass
+
+
+def _stream_writer_script(stream: str, total: int, pid_file: str) -> list[str]:
+    script = (
+        "import os, sys, time; "
+        f"stream = sys.{stream}.buffer; "
+        f"open({pid_file!r}, 'w').write(str(os.getpid())); "
+        f"total = {total}; "
+        "chunk = b'x' * 65536; "
+        "left = total\n"
+        "while left > 0:\n"
+        "    part = chunk[:min(left, len(chunk))]\n"
+        "    stream.write(part); stream.flush(); left -= len(part)\n"
+        "open(" + repr(pid_file) + " + '.done', 'w').write('done')\n"
+        "time.sleep(30)\n"
+    )
+    return [sys.executable, "-c", script]
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_probe_process_accepts_each_stream_exactly_at_byte_cap(tmp_path, stream):
+    pid_file = str(tmp_path / f"{stream}-cap-pid")
+    script = (
+        "import os, sys; "
+        f"stream = sys.{stream}.buffer; "
+        f"open({pid_file!r}, 'w').write(str(os.getpid())); "
+        f"stream.write(b'x' * {_MAX_STREAM_BYTES}); stream.flush(); "
+        f"open({pid_file!r} + '.done', 'w').write('done')"
+    )
+    output = run_probe_process(
+        [sys.executable, "-c", script], cwd=tmp_path, input_text="",
+        environment={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        timeout_seconds=60,
+    )
+    if stream == "stdout":
+        assert len(output.encode("utf-8")) == _MAX_STREAM_BYTES
+    else:
+        assert output == ""
+    assert Path(pid_file + ".done").read_text() == "done"
+    with pytest.raises(ProcessLookupError):
+        os.killpg(int(Path(pid_file).read_text()), 0)
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_probe_process_rejects_each_stream_one_byte_over_cap_while_alive(
+    tmp_path, stream
+):
+    pid_file = str(tmp_path / f"{stream}-overflow-pid")
+    argv = _stream_writer_script(stream, _MAX_STREAM_BYTES + 1, pid_file)
+    started = time.monotonic()
+    try:
+        with pytest.raises(FixtureProbeFailure) as overflow:
+            run_probe_process(
+                argv, cwd=tmp_path, input_text="",
+                environment={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                timeout_seconds=30,
+            )
+        elapsed = time.monotonic() - started
+        assert overflow.value.code == "FIXTURE_QUALIFICATION_FAILED"
+        assert overflow.value.quiescent is True
+        # A post-communicate length check would not report this before the
+        # producer's own 30-second lifetime elapsed.
+        assert elapsed < 20
+        assert Path(pid_file).exists()
+        with pytest.raises(ProcessLookupError):
+            os.killpg(int(Path(pid_file).read_text()), 0)
+    finally:
+        if Path(pid_file).exists():
+            try:
+                os.killpg(int(Path(pid_file).read_text()), 9)
+            except (ProcessLookupError, ValueError):
+                pass
+
+
+def test_probe_process_deadline_bounds_a_blocked_stdin_write(tmp_path):
+    script = "import time; time.sleep(30)"
+    with pytest.raises(FixtureProbeFailure) as timeout:
+        run_probe_process(
+            [sys.executable, "-c", script], cwd=tmp_path,
+            input_text="x" * (2 * 1024 * 1024),
+            environment={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            timeout_seconds=1,
+        )
+    assert timeout.value.code == "FIXTURE_TIMEOUT"
+    assert timeout.value.quiescent is True
+
+
+def test_probe_process_overflow_is_uncertain_when_absence_is_unproven(
+    tmp_path, monkeypatch
+):
+    import codegrinder.adapters.native_probe as native_probe
+
+    pid_file = str(tmp_path / "uncertain-overflow-pid")
+    argv = _stream_writer_script("stdout", _MAX_STREAM_BYTES + 1, pid_file)
+    monkeypatch.setattr(
+        native_probe, "_prove_group_exited", lambda identity, grace=0: False,
+    )
+    try:
+        with pytest.raises(FixtureProbeFailure) as overflow:
+            run_probe_process(
+                argv, cwd=tmp_path, input_text="",
+                environment={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                timeout_seconds=30,
+            )
+        assert overflow.value.code == "FIXTURE_QUALIFICATION_FAILED"
+        assert overflow.value.quiescent is False
+    finally:
+        if Path(pid_file).exists():
+            try:
+                os.killpg(int(Path(pid_file).read_text()), 9)
+            except (ProcessLookupError, ValueError):
+                pass
+
+
+def test_probe_process_feeds_bounded_stdin_and_closes_it(tmp_path):
+    script = (
+        "import sys; data = sys.stdin.buffer.read(); "
+        "sys.stdout.buffer.write(data); sys.stdout.buffer.flush()"
+    )
+    prompt = "controlled prompt\n" * 4096
+    output = run_probe_process(
+        [sys.executable, "-c", script], cwd=tmp_path, input_text=prompt,
+        environment={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        timeout_seconds=20,
+    )
+    assert output == prompt
 
 
 def test_unknown_probe_process_retains_uncertain_without_cleanup_or_retry(tmp_path):

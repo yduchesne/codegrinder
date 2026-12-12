@@ -761,14 +761,16 @@ launch mode, provider/model/thinking and private session directory. One
 structured tool execution must pair the exact controlled command with its
 completion, a successful exit and the exact marker/HTTP-status result line.
 Codex pairs the nonempty `item.started`/`item.completed` command ID; Pi pairs
-the nonempty `toolCallId` of a `bash` start/end; subagent tool events are not
-root evidence. The final assistant text must also be exactly that single line,
-with no Markdown fence or extra prose. Model prose, an arbitrary or unrelated
-event field, host readiness, a missing/duplicate/extra tool execution, a
-different URL, redirect, timeout or a denied socket is a qualification
-failure. The probe runs in a private process group; a failed or timed-out probe
-is cleaned only after that group is proven absent, while a live or unknown
-descendant retains `UNCERTAIN` evidence and forbids cleanup or ordinary retry.
+the nonempty `toolCallId` of a `bash` start/end; any subagent tool event is
+refused rather than treated as root evidence. The final assistant text must
+also be exactly that single line, with no Markdown fence or extra prose. Model
+prose, an arbitrary or unrelated event field, host readiness, a
+missing/duplicate/extra tool execution, a different URL, redirect, timeout or
+a denied socket is a qualification failure. Both captured streams are
+byte-bounded while they are read, before JSONL parsing. The probe runs in a
+private process group; a failed or timed-out probe is cleaned only after that
+group is proven absent, while a live or unknown descendant retains
+`UNCERTAIN` evidence and forbids cleanup or ordinary retry.
 Immediately before admission the saved worktree baseline must still match
 exactly. No
 sandbox/approval policy is changed and no Podman socket or unrestricted network
