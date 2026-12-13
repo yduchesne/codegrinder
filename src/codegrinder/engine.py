@@ -28,6 +28,7 @@ from .merge_policy import resolve_merge_policy
 from .config_identity import historical_limits
 from . import config_history
 from .pr_identifiers import pr_identifier_key
+from .pr_history import PRHistoryError, latest_pr
 from .authoring_guides import guide_changed, resolve_authoring_guide, saved_guide, saved_guide_valid
 from .run_logging import WorkflowEventLogger, safe_error_code
 from .interfaces import (
@@ -2244,7 +2245,7 @@ Original guide sources in priority order:
             raise StopWorkflow(str(exc)) from exc
 
     def _verified_merge(self, pr: dict) -> dict:
-        """Look up one exact, merged GitHub PR for the deterministic branch."""
+        """Verify the latest PR for the deterministic branch, not closed history."""
         pid = pr["id"]
         branch = self._branch(pid)
         completed = run([
@@ -2256,13 +2257,21 @@ Original guide sources in priority order:
             results = json.loads(completed.stdout)
         except (TypeError, ValueError) as exc:
             raise StopWorkflow(f"MERGE_EVIDENCE_INVALID: {pid}") from exc
-        if not isinstance(results, list):
+        if not isinstance(results, list) or any(not isinstance(item, dict) for item in results):
             raise StopWorkflow(f"MERGE_EVIDENCE_INVALID: {pid}")
-        matches = [item for item in results if isinstance(item, dict)
-                   and item.get("headRefName") == branch]
-        if len(matches) != 1:
-            raise StopWorkflow(f"MERGE_EVIDENCE_AMBIGUOUS_OR_MISSING: {pid}: {len(matches)}")
-        evidence = matches[0]
+        # A full query can hide additional rows even if fewer match the exact
+        # branch locally. Do not infer completion from a truncated response.
+        if len(results) >= 100:
+            raise StopWorkflow(f"MERGE_EVIDENCE_AMBIGUOUS_OR_MISSING: {pid}: {len(results)}")
+        matches = [item for item in results if item.get("headRefName") == branch]
+        try:
+            evidence = latest_pr(matches)
+        except PRHistoryError as exc:
+            if str(exc) == "INVALID":
+                raise StopWorkflow(f"MERGE_EVIDENCE_INVALID: {pid}") from exc
+            raise StopWorkflow(f"MERGE_EVIDENCE_AMBIGUOUS_OR_MISSING: {pid}: {len(matches)}") from exc
+        if evidence is None:
+            raise StopWorkflow(f"MERGE_EVIDENCE_AMBIGUOUS_OR_MISSING: {pid}: 0")
         commit = evidence.get("mergeCommit")
         if (evidence.get("state") != "MERGED" or not evidence.get("mergedAt")
                 or not isinstance(commit, dict) or not commit.get("oid")

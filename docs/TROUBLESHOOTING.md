@@ -1062,3 +1062,22 @@ evidence and journaled publication intent permit restart; an ambiguous
 partially applied tree or changed ref requires investigation, never a reset.
 Attempt limits still apply. If a later base advance causes another conflict,
 qualify the current candidate first, then explicitly reconcile again.
+
+### Restart after a completed PR has historical closed predecessors
+
+At startup, Codegrinder revalidates completed PRs before continuing a
+dependent PR, including a saved `WAIT_CI` checkpoint. Publication and
+completion reconciliation select the latest matching PR by GitHub PR
+number. An older closed, unmerged PR on the same branch does not obscure
+a newer merged PR. The latest PR must itself be merged to the configured
+base, with valid merge evidence matching any recorded PR number, URL,
+merge commit and accepted HEAD. Codegrinder does not fall back to an older
+merged PR if the latest is not merged, replace conflicting recorded
+evidence, or accept ambiguous live/truncated history.
+
+For a previously affected `MERGE_EVIDENCE_AMBIGUOUS_OR_MISSING` restart,
+upgrade Codegrinder and execute ordinary `grind run` from the same
+checkout with the same roadmap and configuration. The dependent PR's
+saved checkpoint, worktree, attempt counts and CI/review gates are
+unchanged. If a genuine identity conflict remains, stop and reconcile
+that conflict rather than editing state or using `--force`.

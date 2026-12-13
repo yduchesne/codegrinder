@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from .prompt_artifacts import read_snapshot
 from .recovery import changed_snapshot, worktree_snapshot
 from .step_results import StepResult
+from .pr_history import PRHistoryError, latest_pr
 
 CONFIRM_ATTEMPTS = 6
 CONFIRM_DELAY_SECONDS = 2
@@ -135,10 +136,13 @@ def lookup_pr(wt: Path, branch: str, repository: str, run_fn: Callable, *,
         expected_url = f"https://{repository}/pull/{row['number']}"
         if row["url"].lower() != expected_url.lower():
             raise PublicationError("PUBLISH_PR_REPOSITORY_MISMATCH")
-    latest = max(rows, key=lambda row: row["number"])
-    opened = [row for row in rows if row["state"] == "OPEN"]
-    if len(opened) > 1 or (opened and latest["state"] != "OPEN"):
-        raise PublicationError("PUBLISH_PR_AMBIGUOUS")
+    try:
+        latest = latest_pr(rows)
+    except PRHistoryError as exc:
+        code = "PUBLISH_PR_AMBIGUOUS" if str(exc) == "AMBIGUOUS" else "PUBLISH_PR_RESPONSE_INVALID"
+        raise PublicationError(code) from exc
+    if latest is None:
+        return None
     if latest["state"] == "CLOSED":
         # Do not create a duplicate of previously merged work, or infer
         # ownership of a fork's closed PR from a matching branch name.

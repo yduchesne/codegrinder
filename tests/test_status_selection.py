@@ -302,7 +302,15 @@ class TestOrchestrator(unittest.TestCase):
         pr = worker.config["prs"][0]
         cases = [
             ([], "MERGE_EVIDENCE_AMBIGUOUS_OR_MISSING"),
-            ([merged_evidence(), merged_evidence(number=13)], "MERGE_EVIDENCE_AMBIGUOUS_OR_MISSING"),
+            ([merged_evidence(), dict(merged_evidence(number=13), state="OPEN")], "PR_NOT_VERIFIED_MERGED"),
+            ([dict(merged_evidence(), state="OPEN"), merged_evidence(number=13)],
+             "MERGE_EVIDENCE_AMBIGUOUS_OR_MISSING"),
+            ([merged_evidence(), merged_evidence()], "MERGE_EVIDENCE_INVALID"),
+            ([merged_evidence(), dict(merged_evidence(number=13), number=True)], "MERGE_EVIDENCE_INVALID"),
+            ([merged_evidence(), dict(merged_evidence(number=13), state="CLOSED")], "PR_NOT_VERIFIED_MERGED"),
+            ([merged_evidence(), dict(merged_evidence(number=13), baseRefName="develop")],
+             "PR_MERGED_TO_WRONG_BASE"),
+            ([merged_evidence(number=i + 1) for i in range(100)], "MERGE_EVIDENCE_AMBIGUOUS_OR_MISSING"),
             ([dict(merged_evidence(), state="OPEN")], "PR_NOT_VERIFIED_MERGED"),
             ([dict(merged_evidence(), mergedAt=None)], "PR_NOT_VERIFIED_MERGED"),
             ([dict(merged_evidence(), baseRefName="develop")], "PR_MERGED_TO_WRONG_BASE"),
@@ -315,6 +323,51 @@ class TestOrchestrator(unittest.TestCase):
                  )):
                 with self.assertRaisesRegex(engine.StopWorkflow, message):
                     worker._verified_merge(pr)
+
+    def test_merge_lookup_selects_latest_regardless_of_order(self):
+        worker = self.make_orchestrator()
+        pr = worker.config["prs"][0]
+        latest = merged_evidence(number=13)
+        for older in (dict(merged_evidence(), state="CLOSED", mergedAt=None, mergeCommit=None),
+                      merged_evidence()):
+            for rows in ([older, latest], [latest, older]):
+                with patch.object(engine, "run", return_value=subprocess.CompletedProcess(
+                        [], 0, json.dumps(rows), "")):
+                    self.assertEqual(latest, worker._verified_merge(pr))
+
+    def test_restart_reconciles_completed_dependency_with_closed_predecessor(self):
+        worker = self.make_orchestrator()
+        latest = merged_evidence(number=13)
+        older = dict(merged_evidence(), state="CLOSED", mergedAt=None, mergeCommit=None)
+        worker.entry("PR-001").update(
+            stage="DONE", pr_number=13, pr_url=latest["url"],
+            merged_at=latest["mergedAt"], merge_commit=latest["mergeCommit"]["oid"],
+            accepted_head=latest["headRefOid"],
+        )
+        worker.entry("PR-002").update(stage="WAIT_CI", pr_number=14, fixups=1,
+                                      published_head="published-PR-002")
+        worker.save()
+        resumed = self.make_orchestrator()
+        before = json.loads(json.dumps(resumed.entry("PR-002")))
+        with patch.object(engine, "run", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps([older, latest]), "")):
+            resumed.reconcile_completed()
+        self.assertEqual("DONE", resumed.entry("PR-001")["stage"])
+        self.assertEqual(13, resumed.entry("PR-001")["pr_number"])
+        self.assertEqual(before, resumed.entry("PR-002"))
+        self.assertEqual("PR-002", resumed.next_pr()["id"])
+
+    def test_latest_merge_never_replaces_pinned_identity(self):
+        worker = self.make_orchestrator()
+        old, latest = merged_evidence(), merged_evidence(number=13)
+        worker.entry("PR-001").update(stage="DONE", pr_number=old["number"],
+                                      pr_url=old["url"], merge_commit=old["mergeCommit"]["oid"])
+        worker.save()
+        with patch.object(engine, "run", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps([old, latest]), "")):
+            with self.assertRaisesRegex(engine.StopWorkflow, "MERGE_EVIDENCE_CONFLICT: PR-001: pr_number"):
+                worker.reconcile_completed()
+        self.assertEqual(old["number"], worker.entry("PR-001")["pr_number"])
 
     def test_merge_lookup_checks_exact_branch_and_json(self):
         worker = self.make_orchestrator()
