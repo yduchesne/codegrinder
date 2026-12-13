@@ -17,11 +17,15 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import types
 
 import pytest
 
 from codegrinder import engine, fixture_lifecycle, runner_lock
+from codegrinder.adapters import pi as pi_module
+from codegrinder.adapters.codex_coding import CodexPreSpawnError
+from codegrinder.adapters.pi import PiAdapter, PiAdapterError, PiPreSpawnError
 from codegrinder.atomic_store import _json_bytes, atomic_json
 from codegrinder.fixture_lifecycle import (
     SCHEMA,
@@ -47,6 +51,8 @@ from codegrinder.fixture_provider import (
     FixtureStatus,
 )
 from codegrinder.fixture_spec import FixtureSpec, parse_fixture_specs
+from codegrinder.interfaces import CodingTask
+from codegrinder.recovery import process_status
 
 SECRET = "fixture-" + "sentinel-" + "9f3a7c"
 BOOT_ID = "12345678-1234-4234-8234-123456789abc"
@@ -6020,3 +6026,309 @@ def test_second_marker_directory_fsync_failure_retains_unproven_scratch(
         assert second_path.stat().st_ino == before_inode
         assert sorted((path.name, path.read_bytes()) for path in second_path.iterdir()) == before_bytes
         assert env.ledger == []
+
+
+# ---------------------------------------------------------------------------
+# FIXTURE-04 coding bridge: blocking child identity and cleanup authority
+# ---------------------------------------------------------------------------
+
+
+def test_fixture_coding_bridge_success_cleans_after_proven_exit(env):
+    callbacks: list[str] = []
+    result = object()
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+
+        def execute(started):
+            child = subprocess.Popen(["true"], start_new_session=True)
+            started(child.pid)
+            child.wait()
+            callbacks.append("execute")
+            return result
+
+        outcome = session.run_coding(
+            qualify=lambda connections: callbacks.append("qualify"),
+            admit=lambda: callbacks.append("admit"),
+            execute=execute,
+            quiesce=lambda identity, timeout: callbacks.append("quiesce"),
+        )
+    assert outcome.result is result
+    assert callbacks == ["qualify", "admit", "execute", "quiesce"]
+    assert len(env.compose.calls("destroy")) == 1
+    operation = read_operation(env, "D04-F-001-CODE")
+    assert operation["phase"] == FixturePhase.CLEANED.value
+    assert operation["workload"]["launched"] is True
+
+
+@pytest.mark.parametrize("text", [
+    "PI_LAUNCH_FAILED",
+    "PI_ENVIRONMENT_INVALID",
+    "CODEX_CODING_LAUNCH_FAILED",
+    "CODEX_CODING_ENVIRONMENT_INVALID",
+])
+def test_fixture_coding_bridge_untyped_launch_text_retains_without_cleanup(env, text):
+    class LaunchFailure(RuntimeError):
+        pass
+
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        with pytest.raises(LaunchFailure, match=text):
+            session.run_coding(
+                qualify=lambda connections: None,
+                admit=lambda: None,
+                execute=lambda started: (_ for _ in ()).throw(LaunchFailure(text)),
+            )
+    operation = read_operation(env, "D04-F-001-CODE")
+    assert operation["phase"] == FixturePhase.UNCERTAIN.value
+    assert operation["workload"] == {"launched": False, "process": None}
+    assert env.compose.calls("destroy") == []
+
+
+def test_fixture_coding_bridge_real_pi_close_failure_destroys_after_exited_observation(
+    env, monkeypatch,
+):
+    """The post-spawn close fault cleans only after the saved group is EXITED."""
+    receipt = env.tmp_path / "pi-close-child.json"
+    executable = env.tmp_path / "pi-close-child"
+    executable.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, os, pathlib, time\n"
+        f"pathlib.Path({str(receipt)!r}).write_text(json.dumps({{'pid': os.getpid()}}))\n"
+        "time.sleep(60)\n"
+    )
+    executable.chmod(0o755)
+    original = pi_module.tempfile.TemporaryFile
+    captured: dict[str, int] = {}
+
+    class CloseFault:
+        def __init__(self, real):
+            self._real = real
+            self._faulted = False
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def close(self):
+            if self._faulted:
+                return self._real.close()
+            self._faulted = True
+            deadline = time.monotonic() + 5
+            while not receipt.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert receipt.exists()
+            captured["pid"] = json.loads(receipt.read_text())["pid"]
+            self._real.close()
+            raise OSError("injected input-file close failure")
+
+    def temporary_file(*args, **kwargs):
+        return CloseFault(original(*args, **kwargs))
+
+    monkeypatch.setattr(pi_module.tempfile, "TemporaryFile", temporary_file)
+    sequence: list[tuple[str, object]] = []
+
+    def observe(identity):
+        status = process_status(identity)
+        sequence.append(("observed", status))
+        return status
+
+    original_destroy = env.compose.destroy
+
+    def destroy(spec, context):
+        pid = captured.get("pid")
+        live = False
+        if pid is not None:
+            try:
+                os.killpg(pid, 0)
+                live = True
+            except ProcessLookupError:
+                live = False
+        sequence.append(("destroy", live))
+        return original_destroy(spec, context)
+
+    env.compose.destroy = destroy
+    adapter = PiAdapter(
+        provider="test-provider", model="test-model", executable=str(executable),
+    )
+    task = CodingTask(
+        worktree=env.tmp_path, pr_id="D04-F", phase="code", prompt="implement",
+        artifacts=env.tmp_path / "artifacts", state_dir=env.state,
+        fixup_number=0, timeout_seconds=20, environment={"PATH": "/usr/bin"},
+    )
+    try:
+        with engine.single_runner(env.state):
+            session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+            with pytest.raises(PiAdapterError, match="PI_INPUT_FILE_CLOSE_FAILED"):
+                session.run_coding(
+                    qualify=lambda connections: None,
+                    admit=lambda: None,
+                    execute=lambda started: adapter.execute(
+                        CodingTask(
+                            worktree=task.worktree, pr_id=task.pr_id, phase=task.phase,
+                            prompt=task.prompt, artifacts=task.artifacts,
+                            state_dir=task.state_dir, fixup_number=task.fixup_number,
+                            timeout_seconds=task.timeout_seconds,
+                            environment=task.environment,
+                            on_process_started=started,
+                        )
+                    ),
+                    observe=observe,
+                )
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert operation["error"]["code"] == "FIXTURE_WORKLOAD_LAUNCH_FAILED"
+        assert operation["workload"]["launched"] is True
+        assert operation["workload"]["process"]["pid"] == captured["pid"]
+        assert sequence == [("observed", "EXITED"), ("destroy", False)]
+        assert len(env.compose.calls("destroy")) == 1
+    finally:
+        pid = captured.get("pid")
+        if pid is not None:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.parametrize(("error_type", "text"), [
+    (PiPreSpawnError, "PI_LAUNCH_FAILED"),
+    (PiPreSpawnError, "PI_ENVIRONMENT_INVALID"),
+    (CodexPreSpawnError, "CODEX_CODING_LAUNCH_FAILED"),
+    (CodexPreSpawnError, "CODEX_CODING_ENVIRONMENT_INVALID"),
+])
+def test_fixture_coding_bridge_typed_pre_spawn_failure_cleans_ready_resources(
+    env, error_type, text,
+):
+    admissions: list[bool] = []
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        with pytest.raises(error_type, match=text):
+            session.run_coding(
+                qualify=lambda connections: None,
+                admit=lambda: admissions.append(True),
+                execute=lambda started: (_ for _ in ()).throw(error_type(text)),
+            )
+    operation = read_operation(env, "D04-F-001-CODE")
+    assert operation["phase"] == FixturePhase.CLEANED.value
+    assert operation["workload"] == {"launched": False, "process": None}
+    assert len(env.compose.calls("destroy")) == 1
+    assert admissions == [True]
+
+
+def test_fixture_coding_bridge_unknown_observation_retains_without_cleanup(env):
+    children: list[subprocess.Popen] = []
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+
+        def execute(started):
+            child = subprocess.Popen(["true"], start_new_session=True)
+            children.append(child)
+            started(child.pid)
+            child.wait()
+            raise RuntimeError("failed after an unobservable exit")
+
+        with pytest.raises(FixtureExecutionError, match="FIXTURE_WORKLOAD_UNKNOWN"):
+            session.run_coding(
+                qualify=lambda connections: None,
+                admit=lambda: None,
+                execute=execute,
+                observe=lambda identity: "UNKNOWN",
+            )
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+        assert operation["error"]["code"] == "FIXTURE_WORKLOAD_UNKNOWN"
+        assert env.compose.calls("destroy") == []
+        assert operation["workload"]["launched"] is True
+
+
+def test_fixture_coding_bridge_real_active_process_retains_without_cleanup(env):
+    """A live saved identity is retained; helper return is never exit proof."""
+    children: list[subprocess.Popen] = []
+    try:
+        with engine.single_runner(env.state):
+            session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+
+            def execute(started):
+                child = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(60)"],
+                    start_new_session=True,
+                )
+                children.append(child)
+                started(child.pid)
+                raise RuntimeError("failed while the child survives")
+
+            with pytest.raises(
+                FixtureExecutionError, match="FIXTURE_WORKLOAD_ACTIVE"
+            ) as caught:
+                session.run_coding(
+                    qualify=lambda connections: None,
+                    admit=lambda: None,
+                    execute=execute,
+                )
+            assert isinstance(caught.value.__cause__, RuntimeError)
+            operation = read_operation(env, "D04-F-001-CODE")
+            assert operation["phase"] == FixturePhase.UNCERTAIN.value
+            assert operation["error"]["code"] == "FIXTURE_WORKLOAD_ACTIVE"
+            assert env.compose.calls("destroy") == []
+            assert operation["workload"]["launched"] is True
+            assert operation["workload"]["process"]["pid"] == children[0].pid
+            assert process_status(operation["workload"]["process"]) == "ACTIVE"
+    finally:
+        for child in children:
+            if child.returncode is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+
+
+def test_fixture_coding_bridge_post_spawn_exit_cleans_then_reraises(env):
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+
+        def execute(started):
+            child = subprocess.Popen(["true"], start_new_session=True)
+            started(child.pid)
+            child.wait()
+            raise RuntimeError("adapter failed after exit")
+
+        with pytest.raises(RuntimeError, match="adapter failed after exit"):
+            session.run_coding(
+                qualify=lambda connections: None, admit=lambda: None, execute=execute,
+            )
+    assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.CLEANED.value
+    assert len(env.compose.calls("destroy")) == 1
+
+
+@pytest.mark.parametrize("mode", ["survivor", "unknown"])
+def test_fixture_coding_bridge_surviving_descendant_or_unknown_identity_retains(env, mode):
+    with engine.single_runner(env.state):
+        session = prepare(
+            manager_for(env), env, operation_id=f"D04-F-{mode}-CODE",
+            specs={"container": owned_spec()},
+        )
+        children: list[subprocess.Popen] = []
+
+        def execute(started):
+            if mode == "unknown":
+                raise RuntimeError("failed before identity")
+            child = subprocess.Popen(
+                ["sh", "-c", "sleep 30 & exit 0"], start_new_session=True,
+            )
+            children.append(child)
+            started(child.pid)
+            child.wait()
+            raise RuntimeError("failed with survivor")
+
+        with pytest.raises((FixtureExecutionError, RuntimeError)):
+            session.run_coding(
+                qualify=lambda connections: None, admit=lambda: None, execute=execute,
+            )
+        operation = read_operation(env, f"D04-F-{mode}-CODE")
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+        assert env.compose.calls("destroy") == []
+        for child in children:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass

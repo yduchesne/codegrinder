@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
 from codegrinder import engine, fixture_lifecycle
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
@@ -561,6 +561,8 @@ class IndependentS3:
         if response.status != 200:
             raise AssertionError(f"ListBuckets failed with HTTP {response.status}")
         root = ET.fromstring(response.body)
+        if root.tag.rsplit("}", 1)[-1] != "ListAllMyBucketsResult":
+            raise ValueError("ListBuckets returned an unexpected XML document")
         names = []
         for element in root.iter():
             if element.tag.endswith("}Name") or element.tag == "Name":
@@ -783,6 +785,29 @@ class HarnessRustFS:
         podman("start", self.container)
         self.started = True
         self.wait_health()
+        self.wait_s3_ready()
+
+    def wait_s3_ready(
+        self, timeout: float = 60.0, *,
+        clock: Callable[[], float] | None = None,
+        pause: Callable[[float], None] | None = None,
+    ) -> None:
+        """Wait for the disposable service's authenticated S3 API to respond."""
+        now = clock or time.monotonic
+        sleep = pause or time.sleep
+        deadline = now() + timeout
+        client = IndependentS3(
+            self.endpoint, "us-east-1", self.access_key, self.secret_key
+        )
+        while True:
+            try:
+                client.list_buckets()
+                return
+            except (AssertionError, OSError):
+                remaining = deadline - now()
+                if remaining <= 0:
+                    raise AssertionError("harness RustFS S3 did not become ready") from None
+                sleep(min(0.5, remaining))
 
     def wait_health(self, timeout: float = 60.0) -> None:
         deadline = time.monotonic() + timeout
