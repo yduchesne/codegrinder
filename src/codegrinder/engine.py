@@ -2782,7 +2782,8 @@ Original guide sources in priority order:
                     # stopped attempt and existing publication are proven.
                     selected_pr(self.config, self.state, pr_id, check_dependencies=False)
                     self._check_authentication((GITHUB,), refresh=False, force=True)
-                    if amendment is not None and amendment.decomposition is not None:
+                    if amendment is not None and (amendment.decomposition is not None
+                                                  or amendment.qualification is not None):
                         approval = amendment.supplemental_prompt()
                         resume_prompt = (approval if resume_prompt is None else
                                          approval + b"\n\nAdditional operator instructions:\n" + resume_prompt)
@@ -2805,12 +2806,12 @@ Original guide sources in priority order:
                         # Recheck admissibility immediately before the shared
                         # atomic state save; no agent sees uncommitted pins.
                         def accept_amendment(record: dict) -> None:
-                            if amendment.decomposition is None:
+                            if amendment.decomposition is None and amendment.qualification is None:
                                 roadmap_amendment.compatible_changes(
                                     amendment.old_config, self.config, self.state, pr_id,
                                 )
-                            # commit() revalidates decomposition and pins the
-                            # approved base refresh in the same admission save.
+                            # commit() revalidates initial-PLAN contract changes and
+                            # pins the approved base refresh in the same admission save.
                             validate_paths(modified_paths(self.wt(pr_id), self.config["base_branch"]),
                                            old_pr["allowed_paths"])
                             roadmap_amendment.commit(self, amendment, record)

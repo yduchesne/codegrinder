@@ -290,7 +290,8 @@ For concrete examples see the
 [fixture roadmap](roadmap/fixtures/ROADMAP.md) and
 [fixture runtime prerequisites](INSTALLATION.md#fixture-runtime-qualification).
 To update an existing workflow, follow the
-[future-check amendment procedure](#add-future-qualification-checks-between-pr-cycles).
+[future-check amendment procedure](#add-future-qualification-checks-between-pr-cycles)
+or the [blocked initial PLAN procedure](#add-qualification-checks-after-a-blocked-initial-plan).
 For nonzero results, use
 [host-only verification troubleshooting](TROUBLESHOOTING.md#host-only-verification-failures).
 
@@ -489,8 +490,59 @@ bytes in the current fetched origin base are required before the new pins
 are saved. Any active or stopped PR cycle precludes this procedure. It
 does not repair dependencies, authorize arbitrary local changes or
 automatically migrate an active PR's qualification. If the next PR has
-already started, stop and use a separately authorized reconciliation;
-do not edit state hashes.
+stopped in its initial PLAN before coding, use the explicit procedure
+below. Other started PRs remain ineligible; do not edit state hashes.
+
+### Add qualification checks after a blocked initial PLAN
+
+If a stale local roadmap caused the initial PLAN to block after a newer
+qualification contract was merged into the configured base, do not
+discard the PR Cycle. Codegrinder can admit the new contract through
+explicit planning resume, including a finalized PLAN BLOCKER deferral,
+provided no approved plan, coding, correction, review or publication
+exists. All predecessors must form a verified completed prefix and
+later PRs must be untouched.
+
+Merge the reviewed roadmap amendment into the configured base. From the
+original checkout, with the runner stopped, pull that base and upgrade
+the installed CLI. For example, with `main` and a main-tracking install:
+
+```bash
+git pull --ff-only origin main
+uv tool install --reinstall --refresh --python 3.14 \
+  "git+https://github.com/yduchesne/codegrinder.git@main"
+grind explain -c state -d
+grind resume --pr PR_ID
+```
+
+Retain the original `--conf`, `--roadmap`, and other needed overrides.
+The operator explicitly authorizes the reviewed change by resuming.
+No supplemental prompt or decomposition manifest is required; optional
+`--prompt` or `--prompt-file` instructions are appended to the generated
+approval context.
+
+The active PR and any changed future PRs may add checks in the existing
+ordered list, mark an existing unmarked command `host-only:`, and append
+acceptance criteria. Existing commands must remain in relative order,
+with unchanged underlying commands; host-only checks cannot become
+agent-owned. Acceptance items cannot be removed or reordered. This
+special procedure does not change PR IDs/order, goals, dependencies,
+allowed paths, fixture declarations or shared execution metadata.
+It does not authorize changing a PR that has begun coding.
+
+Codegrinder verifies the old saved roadmap snapshot, the stopped
+attempt and blocker decision, absence of publication, the completed
+merge evidence and the exact reviewed amended roadmap on the remotely
+confirmed base. It pins the updated definition and a clean planning
+worktree fast-forward receipt atomically with resume admission. The
+next PLAN uses the pinned base, including when the worktree already
+contains that base. Historical attempts and budgets remain intact.
+If interrupted after admission, use ordinary `grind run` with the
+original options; never reset or manually move the managed branch.
+
+A missing snapshot, divergent or dirty worktree, nonadditive contract
+change, or incomplete evidence fails closed. See
+[troubleshooting](TROUBLESHOOTING.md#recover-a-blocked-initial-plan-with-new-qualification-checks).
 
 ### Amend a roadmap after a planning blocker
 
@@ -506,7 +558,9 @@ Outside the completed-prefix future-check procedure above, only explicit
 PLAN/REPLAN resume, including a finalized BLOCKER deferral, can admit a changed definition. Under the ordinary additive amendment policy,
 existing allowed paths must be retained in
 their original order; the stopped PR's goal, title, dependencies, acceptance
-and checks cannot change. Existing later PRs with no saved cycle and no
+and checks cannot change under the ordinary scope-amendment policy.
+The separate initial PLAN qualification procedure above permits only
+its narrowly defined additive check and acceptance changes. Existing later PRs with no saved cycle and no
 completion declaration may be edited, provided the full roadmap still
 validates. Future-only edits still require a supplemental prompt for the
 blocked PR. Changes to earlier or started PRs, shared execution metadata,

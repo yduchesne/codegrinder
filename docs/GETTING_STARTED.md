@@ -209,7 +209,9 @@ not authorize.
 
 For an existing Workflow, first read the
 [future-check amendment procedure](ROADMAP.md#add-future-qualification-checks-between-pr-cycles).
-Do not edit the current PR's pinned checks or apply the change in a
+If initial planning already stopped without implementation, use the
+[blocked initial PLAN qualification amendment](ROADMAP.md#add-qualification-checks-after-a-blocked-initial-plan).
+Do not manually edit the current PR's pinned checks or apply the change in a
 Codegrinder-managed worktree. See also the
 [host prerequisites](INSTALLATION.md#host-only-qualification-prerequisites).
 

@@ -90,7 +90,7 @@ def roadmap_amendment_hint(hint: RecoveryHint) -> RecoveryHint:
     if hint.action != "plan" or hint.pid is None:
         return manual("ROADMAP_CHANGED", "Restore pinned inputs or reconcile the roadmap before continuing.")
     return replace(hint, action="amend", code="ROADMAP_AMENDMENT_PENDING",
-                   message="If the roadmap now contains an authorized additive scope correction, explicitly resume "
+                   message="If the roadmap now contains an authorized additive scope correction or initial PLAN qualification amendment, explicitly resume "
                            "the stopped PR. Codegrinder must prove the prior definition and accept only compatible edits; "
                            "add --prompt-file correction.md if additional instructions are needed. "
                            "For a blocked initial PLAN split, supply an approved --decomposition-file JSON manifest.",
@@ -208,7 +208,7 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "N/A (completed)")
     if stage == "PLAN" and entry.get("decomposition_refresh") is not None:
         return RecoveryHint("run", "ROADMAP_DECOMPOSITION_REFRESH_PENDING",
-                            "The operator-approved decomposition is admitted. Reconcile the pinned planning base "
+                            "The operator-approved initial PLAN amendment is admitted. Reconcile the pinned planning base "
                             "and continue the same roadmap; preserve the original worktree and attempt journals.",
                             pid, stage, "PENDING (live base and original resume evidence required)")
     ref = entry.get(base_reconciliation.KEY)

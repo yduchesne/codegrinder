@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from codegrinder import engine, roadmap_decomposition as split, recovery_guidance
+from codegrinder import engine, roadmap_amendment as amend, roadmap_decomposition as split, recovery_guidance
 from codegrinder.interfaces import PreflightResult, WorkflowContext
 from codegrinder.roadmap import parse_roadmap, roadmap_definition_sha256
 
@@ -384,3 +384,133 @@ def test_refresh_rejects_dirty_and_divergent_worktree(tmp_path):
     finally:
         for worker in scenario.workers:
             worker.logs.close()
+
+
+QUALIFIED = OLD.replace(
+    "- bash scripts/runtime.sh",
+    "- host-only: bash scripts/runtime.sh\n- host-only: bash scripts/qualify.sh",
+).replace(
+    "- Qualify the real provider.",
+    "- Qualify the real provider.\n- Pass the new host gate.",
+)
+
+
+@pytest.mark.parametrize("already_on_new_base,after_refresh", [(False, False), (False, True), (True, False)])
+def test_initial_plan_check_resume(tmp_path, already_on_new_base, after_refresh):
+    """Exercise the real Git/state/PLAN/BLOCKER boundary with no live agents."""
+    scenario = Scenario(tmp_path, blocker=True)
+    try:
+        def merge_roadmap():
+            scenario.roadmap.write_text(QUALIFIED)
+            scenario.git(scenario.repo, "add", "roadmap.md")
+            scenario.git(scenario.repo, "commit", "-m", "Reviewed host qualification")
+            scenario.git(scenario.repo, "push", "origin", "main")
+            scenario.target = scenario.git(scenario.repo, "rev-parse", "HEAD")
+
+        with (engine.single_runner(scenario.state),
+              patch.object(engine, "process_identity", return_value={"pid": 123, "boot_id": "test", "start_ticks": "1"}),
+              patch("codegrinder.operator_resume.process_status", return_value="EXITED"),
+              patch("codegrinder.blocker_handler.process_status", return_value="EXITED"),
+              patch("codegrinder.publication.origin_repository", return_value="github.com/test/project"),
+              patch("codegrinder.publication.lookup_pr", return_value=None)):
+            if already_on_new_base:
+                # Reproduce a stale roadmap in the primary checkout even
+                # though the managed branch already sees the amended base.
+                merge_roadmap()
+                scenario.git(scenario.wt, "merge", "--ff-only", scenario.target)
+                scenario.roadmap.write_text(OLD)
+            assert scenario.worker.process(follow=False) == 2
+            entry = scenario.worker.entry(PID)
+            assert entry["stage"] == "STOPPED"
+            assert entry["step_attempt_counts"]["code"] == 0
+            counts = dict(entry["step_attempt_counts"])
+            old_pin = scenario.worker.state["roadmap_definition_sha256"]
+            audits = {p: p.read_bytes() for p in (scenario.state / "attempts" / PID).glob("*.json")}
+            if already_on_new_base:
+                scenario.roadmap.write_text(QUALIFIED)
+            else:
+                merge_roadmap()
+            with pytest.raises(engine.StopWorkflow, match="ROADMAP_CHANGED"):
+                scenario.new_worker()
+            worker = engine.DefaultOrchestrator(
+                WorkflowContext(scenario.repo, scenario.roadmap, scenario.state, scenario.guide,
+                                roadmap_resume_pr=PID),
+                planner=scenario.planner, coder=scenario.coder, reviewer=scenario.reviewer,
+                blocker=scenario.blocker,
+            )
+            scenario.workers.append(worker)
+            assert worker.state["roadmap_definition_sha256"] == old_pin
+            assert worker.pending_roadmap_amendment.qualification is not None
+            original_head = scenario.git(scenario.wt, "rev-parse", "HEAD")
+            with patch.object(worker, "process", return_value=0):
+                assert worker.resume(pr_id=PID) == 0
+            assert worker.entry(PID)["stage"] == "PLAN"
+            assert worker.entry(PID)["step_attempt_counts"] == counts
+            assert worker.state["roadmap_amendment_history"][-1]["kind"] == "initial_plan_checks"
+            assert worker.state["roadmap_definition_sha256"] == roadmap_definition_sha256(parse_roadmap(QUALIFIED))
+            assert scenario.git(scenario.wt, "rev-parse", "HEAD") == original_head
+            if after_refresh:
+                worker = scenario.new_worker()
+                split.refresh_pending(worker, PID)
+                assert scenario.git(scenario.wt, "rev-parse", "HEAD") == scenario.target
+                worker.logs.close()
+
+            def ready(task):
+                assert scenario.git(task.worktree, "rev-parse", "HEAD") == scenario.target
+                assert (task.worktree / "roadmap.md").read_text() == QUALIFIED
+                assert "explicitly approved additive verification changes" in task.prompt
+                assert "host-only: bash scripts/qualify.sh" in task.prompt
+                return scenario.respond(task, {"status": "READY", "blocker": "", "plan_markdown": PLAN})
+
+            worker = scenario.new_worker()
+            scenario.planner.execute.side_effect = ready
+            assert worker.advance(worker.config["prs"][0])
+            assert worker.entry(PID)["stage"] == "CODE"
+            assert worker.entry(PID)["execution"]["baseline"]["head"] == scenario.target
+            assert worker.entry(PID)["step_attempt_counts"]["plan"] == counts["plan"] + 1
+            assert "decomposition_refresh" not in worker.entry(PID)
+            assert all(p.read_bytes() == data for p, data in audits.items())
+            scenario.coder.execute.assert_not_called()
+    finally:
+        for worker in scenario.workers:
+            worker.logs.close()
+
+
+def test_initial_plan_check_amendment_rejects_nonadditive_changes():
+    old, new = parse_roadmap(OLD), parse_roadmap(QUALIFIED)
+    state = {"prs": {PID: stopped()}}
+    future, manifest = amend.initial_check_changes(old, new, state, PID)
+    assert future == {"PR-002": ["checks"]}
+    assert json.loads(manifest)["changes"][PID]["added_acceptance"] == ["Pass the new host gate."]
+    for change, code in (
+        (lambda n: n["prs"][0]["checks"].pop(0), "REMOVED_OR_REORDERED"),
+        (lambda n: n["prs"][0]["checks"].reverse(), "REMOVED_OR_REORDERED"),
+        (lambda n: n["prs"][0]["acceptance"].pop(0), "NOT_ADDITIVE"),
+        (lambda n: n["prs"][0]["allowed_paths"].append("other/**"), "NOT_ADDITIVE"),
+        (lambda n: n["prs"][0].update(goal="Change the goal"), "NOT_ADDITIVE"),
+        (lambda n: n["prs"][1].update(goal="Unrelated future change"), "NOT_ADDITIVE"),
+        (lambda n: n["prs"].reverse(), "PR_ORDER_CHANGED"),
+        (lambda n: n.update(command_timeout_seconds=99), "SHARED_CONTRACT_CHANGED"),
+    ):
+        invalid = copy.deepcopy(new)
+        change(invalid)
+        with pytest.raises(amend.RoadmapAmendmentError, match=code):
+            amend.initial_check_changes(old, invalid, state, PID)
+    previously_host = copy.deepcopy(old)
+    previously_host["prs"][0]["checks"][0] = "host-only: python -m pytest"
+    with pytest.raises(amend.RoadmapAmendmentError, match="REMOVED_OR_REORDERED"):
+        amend.initial_check_changes(previously_host, new, state, PID)
+    for key, value in (
+        ("fixups", 1),
+        ("published_head", HEAD),
+        ("active_plan", "plan.md"),
+        ("step_attempt_counts", {"plan": 1, "code": 1, "review": 0}),
+    ):
+        invalid = copy.deepcopy(state)
+        invalid["prs"][PID][key] = value
+        with pytest.raises(split.DecompositionError, match="INITIAL_PLAN_REQUIRED"):
+            amend.initial_check_changes(old, new, invalid, PID)
+    invalid = copy.deepcopy(state)
+    invalid["prs"]["PR-002"] = {"stage": "PLAN"}
+    with pytest.raises(amend.RoadmapAmendmentError, match="REQUIRE_COMPLETED_PREFIX"):
+        amend.initial_check_changes(old, new, invalid, PID)

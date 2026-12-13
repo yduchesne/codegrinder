@@ -1,4 +1,4 @@
-"""Operator-approved decomposition of a blocked, unpublished initial PLAN.
+"""Operator-approved decomposition and qualification refresh of an initial PLAN.
 
 The manifest is an explicit scope transfer, not an agent-generated decision.
 Historical contracts, attempt journals and original baselines remain immutable.
@@ -235,7 +235,8 @@ def _prove_ancestry(wt: Path, ancestor: str, descendant: str) -> None:
         raise _error("NON_FAST_FORWARD")
 
 
-def prepare_refresh(orch: Any, pid: str, record: dict, raw: bytes, manifest: bytes) -> dict:
+def prepare_refresh(orch: Any, pid: str, record: dict, raw: bytes, manifest: bytes, *,
+                    required_ancestors: tuple[str, ...] = ()) -> dict:
     """Read-only proof plus immutable receipt; no branch change before admission."""
     from .engine import git
 
@@ -248,6 +249,10 @@ def prepare_refresh(orch: Any, pid: str, record: dict, raw: bytes, manifest: byt
         raise _error("BASELINE_INVALID")
     target = _current_base(orch, wt)
     _prove_ancestry(wt, baseline["head"], target)
+    for ancestor in required_ancestors:
+        if not publication.sha_valid(ancestor):
+            raise _error("COMPLETED_MERGE_INVALID")
+        _prove_ancestry(wt, ancestor, target)
     if _blob(orch, target) != raw:
         raise _error("COMMITTED_ROADMAP_MISMATCH")
     # Original live resume admission proves the branch is unpublished and no

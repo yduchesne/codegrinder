@@ -71,6 +71,9 @@ modified definition resume. The documented completed-prefix future-check
 admission may pin reviewed additive checks for untouched pending PRs
 only after independently proving old snapshots and live merge evidence;
 no active or historical contract may be changed by that mechanism.
+The separate explicit initial PLAN qualification amendment is restricted
+to reviewed additive checks/acceptance before approved planning, coding,
+correction or publication; it reuses the pinned planning-base refresh.
 
 ## Host-only roadmap checks
 

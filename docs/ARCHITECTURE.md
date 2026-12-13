@@ -339,7 +339,9 @@ The ordinary additive amendment policy retains shared execution metadata and PR 
 permits ordered additive scope changes only on the stopped PR, and allows
 edits to later untouched PR definitions without completion declarations.
 The full parser still validates dependencies. All earlier/started and
-active non-scope contracts remain immutable. Forced selection and CI resume
+active non-scope contracts remain immutable under that ordinary policy.
+The separate initial-PLAN qualification amendment below permits only
+additive verification changes before implementation. Forced selection and CI resume
 cannot admit a changed definition; ordinary run only admits the narrow
 completed-prefix future-check amendment described below.
 
@@ -376,9 +378,35 @@ atomic state save. No old journal is rewritten. Direct processing,
 explicit selection/resume, changed active PRs and missing evidence
 cannot admit these changes.
 
+#### Additive qualification amendment during blocked initial PLAN
+
+Explicit planning resume may also admit a reviewed verification-only
+change to the stopped, unpublished initial PLAN and untouched suffix.
+The stricter pre-implementation boundary used for decomposition rejects
+approved plans, correction or coding admissions, review/publication,
+and any noncompleted predecessor. Require the original pinned snapshot,
+unchanged ordered PR IDs, shared contract, scope, goals and dependencies.
+Retain exact underlying commands in order, allow unmarked-to-host-only
+ownership changes and new commands, and append acceptance without
+changing existing items.
+
+The generated approval records old/new semantic hashes, completed
+prefix and exact per-PR check and acceptance deltas. Live resume
+validation, GitHub completion reconciliation, the runner lock, exact
+roadmap bytes on the remotely confirmed base, and ancestry of each
+completed merge are required. Reuse the immutable planning refresh
+receipt and recovery protocol below (the internal field remains
+`decomposition_refresh` for compatibility). Record
+`kind: initial_plan_checks` in `roadmap_amendment_history`, and pin the
+new definition and refresh receipt in the same atomic save as resume.
+The next PLAN must use the proven clean target; a worktree already at
+that target is accepted without moving it. If interrupted before the
+new attempt is admitted, ordinary run revalidates and consumes the
+same receipt. No old attempt, completion or budget is rewritten.
+
 #### Initial PLAN decomposition
 
-`roadmap_decomposition.py` extends only explicit initial-PLAN resume using
+The decomposition policy extends explicit initial-PLAN resume using
 `--decomposition-file`. A bounded, strict JSON manifest binds the old/new
 definition digests and covers all original suffix PRs with ordered groups.
 The earlier completed prefix is immutable; every retained original ID
