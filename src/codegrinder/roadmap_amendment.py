@@ -280,7 +280,7 @@ def prepare(orch: Any, pid: str, raw: bytes, *, decomposition: bytes | None = No
             if proof != "snapshot":
                 raise RoadmapAmendmentError("ROADMAP_INITIAL_CHECKS_PRIOR_SNAPSHOT_REQUIRED")
             future, qualification = initial_check_changes(old, orch.config, orch.state, pid)
-            additions = []
+            additions: list[str] = []
         else:
             additions, future = compatible_changes(old, orch.config, orch.state, pid)
     else:
