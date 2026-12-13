@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from .prompt_artifacts import read_snapshot
 from .recovery import changed_snapshot, worktree_snapshot
 from .step_results import StepResult
+from .roadmap import check_command, is_host_only_check
 from .pr_history import PRHistoryError, latest_pr
 
 CONFIRM_ATTEMPTS = 6
@@ -261,14 +262,19 @@ def verified_baseline(orch, pr: dict, record: dict) -> tuple[str, dict]:
         raise PublicationError("PUBLISH_VERIFY_NOT_LATEST")
     if int(verify_id.rsplit("-", 1)[1]) >= int(record["id"].rsplit("-", 1)[1]):
         raise PublicationError("PUBLISH_VERIFY_ORDER_INVALID")
+    if entry.get("latest_verify_attempt") is None and any(is_host_only_check(item) for item in pr["checks"]):
+        raise PublicationError("PUBLISH_CHECK_EVIDENCE_INVALID")
     if entry.get("latest_verify_attempt") is not None:
-        for n, command in enumerate(pr["checks"]):
+        for n, declaration in enumerate(pr["checks"]):
+            command = check_command(declaration)
+            scope = "host-only" if is_host_only_check(declaration) else None
             path = orch.artifact(pid) / f"verify-{verify_id}" / f"check-{n}.json"
             if path.resolve() != path:
                 raise PublicationError("PUBLISH_CHECK_EVIDENCE_INVALID")
             metadata = json.loads(read_snapshot(path, limit=_MAX_AUDIT_BYTES))
             if (not isinstance(metadata, dict) or metadata.get("index") != n
-                    or metadata.get("command") != command or type(metadata.get("exit_code")) is not int
+                    or metadata.get("command") != command or metadata.get("execution_scope") != scope
+                    or type(metadata.get("exit_code")) is not int
                     or metadata["exit_code"] != 0 or metadata.get("classification") != "PASS"):
                 raise PublicationError("PUBLISH_CHECK_EVIDENCE_INVALID")
     return verify_id, record["baseline"]

@@ -379,3 +379,41 @@ class TestPublication(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_host_only_verify_records_scope_and_publication_requires_it(self):
+        self.pr["checks"] = ["test -s src/file.py", "host-only: test -s docs/testing.md"]
+        verify = self.worker._begin_attempt(self.pid, "VERIFY")
+        self.worker._capture_baseline(self.pid, self.wt)
+        self.worker.verify(self.pr, self.wt)
+        self.worker._finish_attempt(self.pid, "SUCCEEDED")
+        record = self.worker._begin_attempt(self.pid, "PUBLISH")
+        self.worker._capture_baseline(self.pid, self.wt)
+        self.assertEqual(verify["id"], publication.verified_baseline(self.worker, self.pr, record)[0])
+        path = self.worker._check_output_base(self.pid, 1, verify["id"]).with_suffix(".json")
+        metadata = json.loads(path.read_text())
+        self.assertEqual("test -s docs/testing.md", metadata["command"])
+        self.assertEqual("host-only", metadata.pop("execution_scope"))
+        engine.atomic_json(path, metadata)
+        with self.assertRaisesRegex(publication.PublicationError, "PUBLISH_CHECK_EVIDENCE_INVALID"):
+            publication.verified_baseline(self.worker, self.pr, record)
+
+    def test_failed_host_only_gate_is_not_skipped(self):
+        self.pr["checks"] = ["test -s src/file.py", "host-only: false"]
+        verify = self.worker._begin_attempt(self.pid, "VERIFY")
+        self.worker._capture_baseline(self.pid, self.wt)
+        with self.assertRaisesRegex(engine.StepExecutionError, "VERIFY_CHECK_UNCLASSIFIED"):
+            self.worker.verify(self.pr, self.wt)
+        self.assertEqual("VERIFY", self.worker.entry(self.pid)["stage"])
+        path = self.worker._check_output_base(self.pid, 1, verify["id"]).with_suffix(".json")
+        metadata = json.loads(path.read_text())
+        self.assertEqual(1, metadata["exit_code"])
+        self.assertEqual("host-only", metadata["execution_scope"])
+
+    def test_coding_prompt_separates_host_checks(self):
+        self.pr["checks"] = ["test -s src/file.py", "host-only: test -s docs/testing.md"]
+        with patch.object(self.worker, "_active_plan", return_value=("plan.md", "approved plan")):
+            prompt = self.worker.coding_prompt(self.pr, False)
+        agent, host = prompt.split("HOST-ONLY ROADMAP CHECKS (mandatory at VERIFY; do not execute as coder):", 1)
+        self.assertIn('"test -s src/file.py"', agent)
+        self.assertNotIn('"test -s docs/testing.md"', agent)
+        self.assertIn('"test -s docs/testing.md"', host)

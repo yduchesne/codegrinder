@@ -23,7 +23,10 @@ from typing import Callable
 
 from .atomic_store import atomic_json
 from . import runner_lock
-from .roadmap import parse_roadmap, roadmap_definition_sha256, roadmap_input_status, legacy_roadmap_definitions
+from .roadmap import (
+    parse_roadmap, roadmap_definition_sha256, roadmap_input_status, legacy_roadmap_definitions,
+    check_command, is_host_only_check, validate_check_commands,
+)
 from .merge_policy import resolve_merge_policy
 from .config_identity import historical_limits
 from . import config_history
@@ -166,6 +169,10 @@ def validate_roadmap(config: dict):
                 raise StopWorkflow(f"ROADMAP_INVALID: duplicate fixture identifiers for {pid}")
         if not pr["acceptance"] or not pr["allowed_paths"] or not pr["checks"]:
             raise StopWorkflow(f"ROADMAP_INVALID: acceptance, allowed_paths, checks required for {pid}")
+        try:
+            validate_check_commands(pr["checks"])
+        except ValueError as exc:
+            raise StopWorkflow(f"ROADMAP_INVALID: {pid}: {exc}") from exc
         if any(dep not in ids for dep in pr["depends_on"]):
             raise StopWorkflow(f"ROADMAP_INVALID: dependencies must refer to earlier roadmap PRs: {pid}")
         if any(p.startswith("/") or ".." in Path(p).parts for p in pr["allowed_paths"]):
@@ -425,6 +432,7 @@ class DefaultOrchestrator:
             *guide_selection.manifest(),
         ]
         self.pending_roadmap_amendment: roadmap_amendment.Amendment | None = None
+        self.pending_future_checks: roadmap_amendment.FutureChecksAmendment | None = None
         previous_configuration = None
         if checkpoint is not None:
             self.state = checkpoint
@@ -442,8 +450,13 @@ class DefaultOrchestrator:
                     "ROADMAP_CHANGED: legacy checkpoint requires the original exact roadmap bytes "
                     "before migration; restore them or explicitly reconcile"
                 )
-            elif input_status in {"DEFINITION_CHANGED", "INVALID"}:
-                raise StopWorkflow("ROADMAP_CHANGED: use explicit grind resume for a compatible blocked-planning amendment")
+            elif input_status == "DEFINITION_CHANGED":
+                try:
+                    self.pending_future_checks = roadmap_amendment.prepare_future_checks(self, roadmap_bytes)
+                except roadmap_amendment.RoadmapAmendmentError as exc:
+                    raise StopWorkflow(f"ROADMAP_CHANGED: {exc}; use explicit resume for a compatible blocked-planning amendment") from exc
+            elif input_status == "INVALID":
+                raise StopWorkflow("ROADMAP_CHANGED: invalid saved definition pin")
             if context.roadmap_decomposition is not None and self.pending_roadmap_amendment is None:
                 raise StopWorkflow("ROADMAP_DECOMPOSITION_NO_CHANGE: if already admitted, use grind run")
             if not saved_guide_valid(self.state):
@@ -488,7 +501,7 @@ class DefaultOrchestrator:
                                 "to_sha256": self.hash})
                 self.state["roadmap_sha256"] = self.hash
             # Migrate compatible legacy pins, without changing execution evidence.
-            if self.pending_roadmap_amendment is None:
+            if self.pending_roadmap_amendment is None and self.pending_future_checks is None:
                 self.state["roadmap_definition_sha256"] = self.definition_hash
         else:
             if context.roadmap_decomposition is not None:
@@ -547,7 +560,7 @@ class DefaultOrchestrator:
         self.state["guide_explicit"] = guide_selection.explicit
         self.state["guide_snapshot"] = guide_revision["snapshot"]
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        if self.pending_roadmap_amendment is None:
+        if self.pending_roadmap_amendment is None and self.pending_future_checks is None:
             roadmap_amendment.preserve_snapshot(self.state_dir, roadmap_bytes)
         self.logs = WorkflowEventLogger(self.state_dir, context.logging)
         self.logs.emit("WORKFLOW_INITIALIZED", state="INITIALIZED", disposition="SUCCEEDED")
@@ -1269,11 +1282,17 @@ dependency-ordered decomposition and return BLOCKED; do not change the roadmap.
 Produce a complete autonomous low-reasoning-agent implementation plan with sections EXACTLY:
 ## Scope, ## Steps, ## Tests, ## Decision Matrix, ## Stop Conditions.
 Decision matrix must have predetermined conditions, actions and stop cases. No discretionary design left to coder.
-The PR definition's checks are mandatory local coding-agent gates AND independent
-orchestrator VERIFY gates. Plan exact commands, prerequisites, service setup,
-feature configurations, and a same-invocation repair/test/coverage loop.
+Unmarked PR definition checks are mandatory coding-agent gates AND independent
+orchestrator VERIFY gates. Checks explicitly prefixed "host-only: " are mandatory
+orchestrator VERIFY gates only; plan their exact command, host prerequisites,
+required cases and retained evidence. Agents implement these gates but must not
+execute them, claim their results or change sandbox/approval policy. If an
+essential host gate is not operator-authorized in the roadmap, request an
+amendment rather than inventing a host command.
+Plan exact commands, prerequisites, service setup, feature configurations and a
+same-invocation repair/test/coverage loop for agent-owned checks.
 Authorize meaningful tests and narrow corrections within the approved design
-and allowed paths until every mandatory local check passes. Insufficient coverage,
+and allowed paths until every agent-owned mandatory check passes. Insufficient coverage,
 ordinary build/lint/test failures, and missing but provisionable fixtures are
 AUTO-RESOLVE/CONTINUE, not terminal handoffs. Never weaken checks or lower floors.
 Only evidenced genuine blockers or external execution limits permit incomplete
@@ -1496,11 +1515,17 @@ Write a complete REVISED FIXUP PLAN with exactly these headings:
 ## Scope, ## Steps, ## Tests, ## Decision Matrix, ## Stop Conditions.
 The plan must specify precise repairs, objective validation, predetermined
 choices, and explicit STOP cases. Include every mandatory local roadmap check
-and its prerequisites, and authorize the same-invocation correction loop:
-diagnose and fix ordinary build/lint/test failures and add meaningful tests
-until coverage meets its configured floor. All mandatory checks must pass
-on the final candidate before normal coding handoff. Independent VERIFY repeats
-them; publication, hosted CI, review and merge remain orchestrator-owned.
+and its prerequisites. For unmarked checks authorize the same-invocation
+correction loop: diagnose and fix ordinary build/lint/test failures and add
+meaningful tests until coverage meets its configured floor. All unmarked checks
+must pass on the final candidate before normal coding handoff. Explicit
+"host-only: " checks are mandatory at independent VERIFY only; the agent
+implements and inspects them, does not run them or claim they passed, and hands
+off with those gates pending. Use the retained VERIFY evidence for any failure.
+Never relax sandbox/approval policy or treat missing infrastructure as a source
+defect. Request operator authorization for a missing host check, not arbitrary
+host execution. Independent VERIFY executes all checks; publication, hosted CI,
+review and merge remain orchestrator-owned.
 This core local-check contract takes precedence over guidance to avoid
 duplicating the orchestrator's local verification.
 If findings are contradictory or the
@@ -1554,11 +1579,15 @@ Original guide sources in priority order:
 Do NOT invent alternate architecture, relax tests, edit the plan, create commits, push, merge, or operate on other PRs.
 {convergence.ORACLE_CONTRACT}
 MANDATORY LOCAL CHECK CONTRACT (applies to CODE and CODE_FIXUP):
-The exact ordered roadmap Checks below are authoritative, even if the plan or
-supplemental prompts omit them or reserve them for VERIFY. Run them in this
-worktree with the prescribed toolchain, features and required service setup.
+The exact ordered unmarked roadmap Checks below are authoritative, even if the
+plan or supplemental prompts omit them or reserve them for VERIFY. Run them in
+this worktree with the prescribed toolchain, features and required service setup.
+Explicit host-only checks are mandatory orchestrator VERIFY gates. Implement and
+inspect those gates, but do not run them from the coding agent, claim they passed,
+or alter sandbox/approval policy to perform them. Report them as pending VERIFY
+at a normal handoff after completing all agent-owned work.
 Use focused checks during implementation; on a ready candidate execute every
-mandatory check. If a command fails, diagnose its real cause and continue within
+mandatory agent-owned check. If a command fails, diagnose its real cause and continue within
 this SAME coding invocation. Ordinary compile, formatting, lint, test and
 coverage failures are not hard stops. Fix narrow defects within the approved
 design and add meaningful positive, negative and boundary tests for uncovered
@@ -1566,7 +1595,7 @@ behavior until the configured coverage threshold is met. Use the relevant
 coverage report and provision documented required test infrastructure where
 authorized. Never lower thresholds, waive checks, add unjustified exclusions,
 weaken assertions or substitute a different command. Re-run affected checks
-after changes; obtain a passing result for every mandatory check on the final
+after changes; obtain a passing result for every mandatory agent-owned check on the final
 candidate. Do not exit merely to report a failed check or unfinished work.
 Only an evidenced genuine blocker outside the authorized design/paths, an
 unavailable indispensable prerequisite after authorized remediation, or an actual
@@ -1601,9 +1630,13 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                           + utf8(self._read_handoff(
                               pid, observations.name, role="current_feedback", sources=sources,
                           )))
+        agent_checks = [check_command(item) for item in pr["checks"] if not is_host_only_check(item)]
+        host_checks = [check_command(item) for item in pr["checks"] if is_host_only_check(item)]
         baseline = (f"You are the CODING WORKER for {pid}.\n{directive}\n"
                     f"ALLOWED PATHS:\n{json.dumps(pr['allowed_paths'])}\n"
-                    f"MANDATORY ROADMAP CHECKS (ordered, exact commands):\n{json.dumps(pr['checks'], indent=2)}\n"
+                    f"MANDATORY ROADMAP CHECKS (ordered, exact commands):\n{json.dumps(agent_checks, indent=2)}\n"
+                    f"HOST-ONLY ROADMAP CHECKS (mandatory at VERIFY; do not execute as coder):\n"
+                    f"{json.dumps(host_checks, indent=2)}\n"
                     f"FROZEN PLAN ({plan_name}):\n{plan}")
         return self._with_prompts(
             baseline, step="code", state="CODE_FIXUP" if fixup else "CODE", pid=pid, sources=sources,
@@ -1641,8 +1674,10 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
         attempt_id = (record["id"] if isinstance(record, dict) and record.get("status") == "RUNNING"
                       and record.get("stage") == "VERIFY" else None)
         failed = []
-        for n, check in enumerate(pr["checks"]):
+        for n, declaration in enumerate(pr["checks"]):
             # Commands are trusted operator configuration, never model-generated.
+            check = check_command(declaration)
+            host_only = is_host_only_check(declaration)
             base = self._check_output_base(pid, n, attempt_id)
             metadata_path = base.with_suffix(".json")
             stdout_path = base.with_suffix(".stdout")
@@ -1654,6 +1689,7 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                 # Do not put shell arguments or subprocess output in lifecycle logs.
                 atomic_json(metadata_path, {
                     "index": n, "command": check, "exit_code": rc,
+                    **({"execution_scope": "host-only"} if host_only else {}),
                     "classification": classification, "reason": code,
                     "stdout_path": str(stdout_path), "stderr_path": str(stderr_path),
                 })
@@ -1870,11 +1906,14 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
         plan_name, plan = self._active_plan(pid, sources)
         coding_report = self._review_coding_report(pid, sources)
         check_evidence = []
-        for n, cmd in enumerate(pr["checks"]):
+        for n, declaration in enumerate(pr["checks"]):
+            cmd = check_command(declaration)
             base = self._check_output_base(pid, n, self.entry(pid).get("latest_verify_attempt"))
             log = base.with_suffix(".stderr")
             out = base.with_suffix(".stdout")
             evidence = {"command": cmd}
+            if is_host_only_check(declaration):
+                evidence["execution_scope"] = "host-only"
             for role, path, tail_size in (("stderr", log, 1000), ("stdout", out, 1500)):
                 if path.exists() or path.is_symlink():
                     log_bytes = read_snapshot(path, limit=MAX_CHECK_LOG_BYTES)
@@ -2438,6 +2477,14 @@ Original guide sources in priority order:
         self.logs.emit("WORKFLOW_START", state="PREFLIGHT", disposition="STARTED")
         try:
             try:
+                if self.pending_future_checks is not None:
+                    if pr_id is not None or force or planning or resume_hosted_ci or reconcile_base:
+                        raise StopWorkflow("ROADMAP_CHANGED: use ordinary grind run to admit future checks between PR cycles")
+                    runner_lock.require(self.state_dir)
+                    self._check_authentication((GITHUB,), refresh=False, force=True)
+                    roadmap_amendment.admit_future_checks(self, self.pending_future_checks)
+                    self.pending_future_checks = None
+                    self.logs.emit("ROADMAP_FUTURE_CHECKS_ACCEPTED", state="PREFLIGHT", disposition="SUCCEEDED")
                 if reconcile_base:
                     assert pr_id is not None
                     runner_lock.require(self.state_dir)
@@ -2583,6 +2630,8 @@ Original guide sources in priority order:
 
     def process(self, *, once=False, follow=False, wait_seconds=30,
                 max_wait_minutes=None, selected_pr_id: str | None = None):
+        if self.pending_future_checks is not None:
+            raise StopWorkflow("ROADMAP_CHANGED: future checks require ordinary run admission")
         self.recover_interrupted()  # also enforced for direct engine callers
         # A new operator invocation may open another bounded window after
         # exhaustion. Never reset it inside the same process loop.

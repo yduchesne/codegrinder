@@ -215,7 +215,9 @@ Markdown sections. Use their exact titles.
 | `### Dependencies` | A bullet list of earlier PR IDs required before this work may begin. Use `- none` when there are no dependencies. |
 | `### Acceptance` | Nonempty bullet list of concrete, independently verifiable success criteria. |
 | `### Allowed Paths` | Nonempty bullet list of relative file paths or path patterns defining the permitted changes. |
-| `### Checks` | Nonempty, ordered bullet list of trusted local shell commands. Every command must pass before a normal coding handoff, and the orchestrator independently executes the same commands in `VERIFY`. |
+| `### Checks` | Nonempty, ordered bullet list of trusted local shell commands. Unmarked commands must pass before normal coding handoff; explicit `host-only: <command>` entries are orchestrator-only. All commands must pass in independent `VERIFY`. |
+
+A `host-only: ` prefix is an execution-scope marker, not shell syntax. For example, `- host-only: bash scripts/qualify-native-coding-fixtures.sh` runs only during orchestrator-owned VERIFY in its managed worktree; the marker is removed before execution. The agent implements the gate and reports it pending, not passed. All checks retain their original order, private result artifacts, timeout, failure classification and publication requirement. Existing unmarked commands retain their original behavior. Missing prerequisites fail closed. Only the trusted roadmap author may declare host-only commands; a plan or review cannot add one or relax the sandbox. Do not run credential-dependent host checks in hosted CI merely because they are mandatory local checks.
 
 Checks must be deterministic, repeatable on the same candidate, and fail with meaningful diagnostics and nonzero status. Include the actual toolchain, features, prerequisites and required test/coverage topology (using owned fixture setup/cleanup where needed). Do not include credentials in shell commands; exact commands and output are retained in private verification artifacts. A coverage floor is a requirement, not a hint. The coding agent must add meaningful tests or correct ordinary defects within the authorized design and paths, without returning merely to report a shortfall. Only the orchestrator owns publication, hosted CI coordination, independent review and merge.
 
@@ -400,6 +402,32 @@ identifier, title, goal, dependencies, acceptance criteria, paths,
 checks, fixture requirements, order, or shared execution metadata requires explicit
 reconciliation; adding or removing PRs also changes the definition.
 
+### Add future qualification checks between PR cycles
+
+After the current PR has merged and the runner has exited, but **before the
+next PR starts**, merge the reviewed roadmap amendment and pull the base
+in the original checkout. Upgrade Codegrinder to a version supporting this
+procedure and run ordinary `grind run`. Preserve the original roadmap path
+and state directory.
+
+```bash
+git pull --ff-only origin main
+grind run
+```
+
+This narrow reconciliation admits ordered additive checks and appended
+acceptance criteria only on untouched pending PRs. Existing checks cannot
+be removed or reordered; unmarked commands may be made host-only, never
+the reverse. Earlier contracts, shared metadata, PR identifiers/order and
+all attempt history stay unchanged. The exact prior snapshot, a completed
+local prefix, matching live GitHub merge evidence and the amended roadmap
+bytes in the current fetched origin base are required before the new pins
+are saved. Any active or stopped PR cycle precludes this procedure. It
+does not repair dependencies, authorize arbitrary local changes or
+automatically migrate an active PR's qualification. If the next PR has
+already started, stop and use a separately authorized reconciliation;
+do not edit state hashes.
+
 ### Amend a roadmap after a planning blocker
 
 Stop the runner, authorize the roadmap change in the original checkout
@@ -410,8 +438,8 @@ No extra flag or correction file is required when the amendment
 adds allowed paths to the stopped PR. Optional supplemental instructions
 may still be supplied.
 
-Only explicit PLAN/REPLAN resume, including a finalized BLOCKER deferral,
-can admit a changed definition. Under the ordinary additive amendment policy,
+Outside the completed-prefix future-check procedure below, only explicit
+PLAN/REPLAN resume, including a finalized BLOCKER deferral, can admit a changed definition. Under the ordinary additive amendment policy,
 existing allowed paths must be retained in
 their original order; the stopped PR's goal, title, dependencies, acceptance
 and checks cannot change. Existing later PRs with no saved cycle and no

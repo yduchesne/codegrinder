@@ -181,3 +181,20 @@ class TestMarkdownRoadmap(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_host_only_check_marker_and_definition_pin(self):
+        from codegrinder.roadmap import check_command, is_host_only_check
+
+        raw = SAMPLE.read_text()
+        old = parse_roadmap(raw)
+        new = parse_roadmap(raw.replace("- REPLACE_WITH_REAL_TEST_COMMAND",
+                                        "- host-only: bash scripts/qualify.sh", 1))
+        validate_roadmap(new)
+        item = new["prs"][0]["checks"][0]
+        self.assertTrue(is_host_only_check(item))
+        self.assertEqual("bash scripts/qualify.sh", check_command(item))
+        self.assertNotEqual(roadmap_definition_sha256(old), roadmap_definition_sha256(new))
+        for invalid in ("host-only:", "host-only:missing-space", "host-only: host-only: true",
+                        "true\n- host-only: true"):
+            with self.subTest(invalid=invalid), self.assertRaises(RoadmapFormatError):
+                parse_roadmap(raw.replace("- REPLACE_WITH_REAL_TEST_COMMAND", "- " + invalid, 1))

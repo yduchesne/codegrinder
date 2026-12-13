@@ -101,3 +101,36 @@ class TestRoadmapAmendment(unittest.TestCase):
             snapshot.write_bytes(b"tampered")
             with self.assertRaisesRegex(amend.RoadmapAmendmentError, "DIGEST_MISMATCH"):
                 amend.prepare(orch, PID, current)
+
+    def test_future_checks_requires_completed_prefix_and_preserves_prior_contract(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            raw = SAMPLE.read_bytes()
+            self.state = {
+                "roadmap_sha256": amend.preserve_snapshot(root, raw),
+                "roadmap_definition_sha256": roadmap_definition_sha256(self.old),
+                "prs": {PID: {"stage": "DONE", "pr_number": 1, "pr_url": "https://example.invalid/pull/1",
+                              "merged_at": "then", "merge_commit": "a" * 40}},
+            }
+            new = copy.deepcopy(self.old)
+            future = new["prs"][1]
+            future["checks"].append("host-only: bash scripts/qualify.sh")
+            future["acceptance"].append("The host qualification gate passes.")
+            orch = SimpleNamespace(state=self.state, config=new, state_dir=root)
+            candidate = amend.prepare_future_checks(orch, b"new roadmap")
+            self.assertEqual((PID,), candidate.completed)
+            self.assertEqual((future["id"],), candidate.future)
+            self.assertEqual(raw, candidate.prior_raw)
+            self.assertEqual(roadmap_definition_sha256(self.old), self.state["roadmap_definition_sha256"])
+            for stage in ("VERIFY", "STOPPED"):
+                self.state["prs"][PID]["stage"] = stage
+                with self.assertRaisesRegex(amend.RoadmapAmendmentError, "REQUIRE_COMPLETED_PREFIX"):
+                    amend.prepare_future_checks(orch, b"new roadmap")
+            self.state["prs"][PID]["stage"] = "DONE"
+            new["prs"][0]["checks"].append("false")
+            with self.assertRaisesRegex(amend.RoadmapAmendmentError, "STARTED_PR_CHANGED"):
+                amend.prepare_future_checks(orch, b"new roadmap")
+            new["prs"][0]["checks"].pop()
+            future["checks"].pop(0)
+            with self.assertRaisesRegex(amend.RoadmapAmendmentError, "REMOVED_OR_REORDERED"):
+                amend.prepare_future_checks(orch, b"new roadmap")

@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1] / "docs" / "roadmap" / "fixtures"
 
 def test_fixture_r2_decomposition_manifest():
     old = parse_roadmap((ROOT / "ROADMAP.fixtures-r1.md").read_text(encoding="utf-8"))
-    new = parse_roadmap((ROOT / "ROADMAP.md").read_text(encoding="utf-8"))
+    new = parse_roadmap((ROOT / "ROADMAP.fixtures-r2.md").read_text(encoding="utf-8"))
     validate_roadmap(old)
     validate_roadmap(new)
     # Model the initial PLAN/OPERATOR_REQUIRED boundary. This is not an
@@ -49,4 +49,24 @@ def test_fixture_r2_decomposition_manifest():
     )
     assert all(("bash scripts/test-fixtures.sh" in p["checks"]) == (i >= 5)
                for i, p in enumerate(new["prs"]))
+    assert new["required_checks"] == old["required_checks"] == ["quality"]
+
+
+def test_future_fixture_checks_preserve_active_contract_and_accumulate():
+    old = parse_roadmap((ROOT / "ROADMAP.fixtures-r2.md").read_text(encoding="utf-8"))
+    new = parse_roadmap((ROOT / "ROADMAP.md").read_text(encoding="utf-8"))
+    validate_roadmap(new)
+    assert [p["id"] for p in old["prs"]] == [p["id"] for p in new["prs"]]
+    assert new["prs"][:8] == old["prs"][:8]
+    for before, after in zip(old["prs"][8:], new["prs"][8:], strict=True):
+        assert after["checks"] == before["checks"][:3] + [
+            "host-only: bash scripts/test-fixtures.sh",
+            "host-only: bash scripts/qualify-native-coding-fixtures.sh",
+            "host-only: bash scripts/qualify-fixtures-e2e.sh",
+            "git diff --check",
+        ]
+        assert after["acceptance"][:len(before["acceptance"])] == before["acceptance"]
+        assert {k: v for k, v in before.items() if k not in {"acceptance", "checks"}} == {
+            k: v for k, v in after.items() if k not in {"acceptance", "checks"}
+        }
     assert new["required_checks"] == old["required_checks"] == ["quality"]
