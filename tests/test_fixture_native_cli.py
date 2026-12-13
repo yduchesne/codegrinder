@@ -12,8 +12,10 @@ import http.server
 import json
 import os
 import shlex
+import socket
 import subprocess
 import threading
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -33,9 +35,7 @@ from codegrinder.adapters.pi import PiAdapter
 from codegrinder.interfaces import FIXTURE_PROBE_COMMAND, FixtureQualificationTask
 
 from fixture_podman_support import make_repo
-from fixture_runtime_support import HarnessRustFS, assert_runtime, free_port
-
-pytestmark = pytest.mark.native_fixture_cli
+from fixture_runtime_support import HarnessRustFS, assert_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -71,6 +71,7 @@ def _host_health(endpoint: str) -> int:
 def _base_without_marker(base, marker, url):
     environment = probe_environment(base, marker, url)
     environment.pop("CODEGRINDER_FIXTURE_PROBE_MARKER", None)
+    assert "CODEGRINDER_FIXTURE_PROBE_MARKER" not in environment
     return environment
 
 
@@ -230,7 +231,7 @@ def _receipt_environment(
     return environment
 
 
-def _read_denial_receipt(receipt: Path) -> list[dict]:
+def _read_request_receipt(receipt: Path) -> list[dict]:
     raw = receipt.read_bytes()
     assert raw
     assert len(raw) <= _DENIAL_RECEIPT_LIMIT
@@ -241,6 +242,14 @@ def _read_denial_receipt(receipt: Path) -> list[dict]:
         assert isinstance(record, dict)
         records.append(record)
     return records
+
+
+def _validate_request_receipt(records: list[dict], url: str, outcome: dict) -> None:
+    """Require the exact controlled GET and its one terminal outcome."""
+    assert records == [
+        {"event": "attempt", "url": url, "method": "GET"},
+        {"event": "outcome", **outcome},
+    ]
 
 
 def _validate_denial_receipt(records: list[dict], url: str) -> None:
@@ -323,6 +332,7 @@ def rustfs():
         harness.cleanup()
 
 
+@pytest.mark.native_fixture_cli
 def test_native_codex_positive_probe(tmp_path, rustfs, capsys):
     _required_cli("codex")
     with _forwarding_health(rustfs.endpoint) as forwarder:
@@ -333,14 +343,23 @@ def test_native_codex_positive_probe(tmp_path, rustfs, capsys):
     print("codex", subprocess.run(["codex", "--version"], capture_output=True, text=True).stdout.strip())
 
 
+@pytest.mark.native_fixture_cli
 def test_native_codex_missing_marker_fails_while_host_ready(tmp_path, rustfs):
-    task = _task(make_repo(tmp_path).root, rustfs.endpoint + "/health")
-    with patch("codegrinder.adapters.codex_coding.probe_environment", _base_without_marker):
-        with pytest.raises(FixtureProbeFailure):
-            CodexCodingAdapter().qualify_fixture(task)
+    with _forwarding_health(rustfs.endpoint) as forwarder:
+        task = _task(make_repo(tmp_path).root, forwarder.endpoint + "/health")
+        receipt = tmp_path / "receipt"
+        task = replace(task, environment=_receipt_environment(
+            dict(os.environ), tmp_path / "receipt-tools", receipt, task.url,
+        ))
+        with patch("codegrinder.adapters.codex_coding.probe_environment", _base_without_marker):
+            with pytest.raises(FixtureProbeFailure):
+                CodexCodingAdapter().qualify_fixture(task)
+        assert forwarder.requests == ["/health"]
+        _validate_request_receipt(_read_request_receipt(receipt), task.url, {"status": 200})
     assert _host_health(rustfs.endpoint) == 200
 
 
+@pytest.mark.native_fixture_cli
 def test_native_codex_network_denial_fails_while_host_ready(tmp_path, rustfs):
     with _forwarding_health(rustfs.endpoint) as forwarder:
         assert _host_health(rustfs.endpoint) == 200
@@ -360,7 +379,7 @@ def test_native_codex_network_denial_fails_while_host_ready(tmp_path, rustfs):
         # the exact command from the same worktree and environment.
         CodexCodingAdapter().qualify_fixture(task)
         assert forwarder.requests == ["/health"]
-        assert _read_denial_receipt(receipt) == [
+        assert _read_request_receipt(receipt) == [
             {"event": "attempt", "method": "GET", "url": task.url},
             {"event": "outcome", "status": 200},
         ]
@@ -371,7 +390,7 @@ def test_native_codex_network_denial_fails_while_host_ready(tmp_path, rustfs):
         output = _run_codex_denied(task, environment)
         _validate_codex_denial(
             output, task.marker, forwarded=forwarder.requests,
-            receipt_records=_read_denial_receipt(receipt), url=task.url,
+            receipt_records=_read_request_receipt(receipt), url=task.url,
         )
         # Host and approved-policy access remain healthy afterward.
         assert _host_health(rustfs.endpoint) == 200
@@ -379,7 +398,7 @@ def test_native_codex_network_denial_fails_while_host_ready(tmp_path, rustfs):
         receipt.unlink()
         CodexCodingAdapter().qualify_fixture(task)
         assert forwarder.requests == ["/health"]
-        assert _read_denial_receipt(receipt) == [
+        assert _read_request_receipt(receipt) == [
             {"event": "attempt", "method": "GET", "url": task.url},
             {"event": "outcome", "status": 200},
         ]
@@ -497,24 +516,70 @@ def test_native_codex_denial_oracle_rejects_non_denial_receipts(records):
         )
 
 
+@pytest.mark.native_fixture_cli
 def test_native_pi_positive_probe(tmp_path, rustfs):
     _required_cli("pi")
-    task = _task(tmp_path, rustfs.endpoint + "/health")
-    PiAdapter().qualify_fixture(task)
+    with _forwarding_health(rustfs.endpoint) as forwarder:
+        task = _task(tmp_path, forwarder.endpoint + "/health")
+        PiAdapter().qualify_fixture(task)
+        assert forwarder.requests == ["/health"]
     assert _host_health(rustfs.endpoint) == 200
     print("pi", subprocess.run(["pi", "--version"], capture_output=True, text=True).stdout.strip())
 
 
+@pytest.mark.native_fixture_cli
 def test_native_pi_missing_marker_fails_while_host_ready(tmp_path, rustfs):
-    task = _task(tmp_path, rustfs.endpoint + "/health")
-    with patch("codegrinder.adapters.pi.probe_environment", _base_without_marker):
+    with _forwarding_health(rustfs.endpoint) as forwarder:
+        task = _task(tmp_path, forwarder.endpoint + "/health")
+        receipt = tmp_path / "receipt"
+        task = replace(task, environment=_receipt_environment(
+            dict(os.environ), tmp_path / "receipt-tools", receipt, task.url,
+        ))
+        with patch("codegrinder.adapters.pi.probe_environment", _base_without_marker):
+            with pytest.raises(FixtureProbeFailure):
+                PiAdapter().qualify_fixture(task)
+        assert forwarder.requests == ["/health"]
+        _validate_request_receipt(_read_request_receipt(receipt), task.url, {"status": 200})
+    assert _host_health(rustfs.endpoint) == 200
+
+
+@pytest.mark.native_fixture_cli
+def test_native_pi_closed_port_fails_while_host_ready(tmp_path, rustfs):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_port:
+        closed_port.bind(("127.0.0.1", 0))
+        task = _task(tmp_path, f"http://127.0.0.1:{closed_port.getsockname()[1]}/health")
+        receipt = tmp_path / "receipt"
+        task = replace(task, environment=_receipt_environment(
+            dict(os.environ), tmp_path / "receipt-tools", receipt, task.url,
+        ))
         with pytest.raises(FixtureProbeFailure):
             PiAdapter().qualify_fixture(task)
+        _validate_request_receipt(
+            _read_request_receipt(receipt), task.url, {"errno": errno.ECONNREFUSED},
+        )
     assert _host_health(rustfs.endpoint) == 200
 
 
-def test_native_pi_closed_port_fails_while_host_ready(tmp_path, rustfs):
-    task = _task(tmp_path, f"http://127.0.0.1:{free_port()}/health")
-    with pytest.raises(FixtureProbeFailure):
-        PiAdapter().qualify_fixture(task)
-    assert _host_health(rustfs.endpoint) == 200
+def test_native_pi_closed_port_receipt_oracle_accepts_exact_refusal():
+    _validate_request_receipt(
+        [_VALID_ATTEMPT, {"event": "outcome", "errno": errno.ECONNREFUSED}],
+        _DENIAL_URL, {"errno": errno.ECONNREFUSED},
+    )
+
+
+@pytest.mark.parametrize("records", [
+    [{"event": "startup", "exact": True}],
+    [{"event": "attempt", "url": _DENIAL_URL + "?altered", "method": "GET"},
+     {"event": "outcome", "errno": errno.ECONNREFUSED}],
+    [{"event": "attempt", "url": _DENIAL_URL, "method": "POST"},
+     {"event": "outcome", "errno": errno.ECONNREFUSED}],
+    [_VALID_ATTEMPT],
+    [_VALID_ATTEMPT, {"event": "outcome", "errno": errno.ECONNREFUSED},
+     {"event": "outcome", "errno": errno.ECONNREFUSED}],
+    [_VALID_ATTEMPT, {"event": "outcome", "status": 200}],
+    [_VALID_ATTEMPT, {"event": "outcome", "timeout": True}],
+    [_VALID_ATTEMPT, {"event": "outcome", "errno": errno.EPERM}],
+])
+def test_native_pi_closed_port_receipt_oracle_rejects_wrong_boundary(records):
+    with pytest.raises(AssertionError):
+        _validate_request_receipt(records, _DENIAL_URL, {"errno": errno.ECONNREFUSED})

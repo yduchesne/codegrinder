@@ -496,6 +496,132 @@ def test_harness_partial_creation_cleans_only_proved_resources(
             raise AssertionError(command)
 
 
+def test_harness_start_waits_for_authenticated_s3_after_http_health(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    events: list[str] = []
+    monkeypatch.setattr(
+        support.HarnessRustFS, "wait_health",
+        lambda self, timeout=60.0: events.append("health"),
+    )
+    harness = support.HarnessRustFS()
+
+    class DelayedS3:
+        def __init__(self, endpoint, region, access_key, secret_key):
+            assert (endpoint, region, access_key, secret_key) == (
+                harness.endpoint, "us-east-1", harness.access_key, harness.secret_key
+            )
+
+        def list_buckets(self):
+            events.append("list")
+            if events.count("list") == 1:
+                raise AssertionError("ListBuckets failed with HTTP 503")
+            return ()
+
+    monkeypatch.setattr(support, "IndependentS3", DelayedS3)
+    monkeypatch.setattr(support.time, "sleep", lambda seconds: events.append("pause"))
+
+    try:
+        harness.start()
+        assert events == ["health", "list", "pause", "list"]
+        assert harness.started
+        assert {proof.kind for proof in harness.proofs} == {
+            "container", "network", "volume"
+        }
+        assert _destructive(runtime) == []
+    finally:
+        harness.cleanup()
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+
+
+def test_harness_s3_readiness_expires_without_admission_or_unproved_cleanup(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    events: list[str] = []
+    monkeypatch.setattr(
+        support.HarnessRustFS, "wait_health",
+        lambda self, timeout=60.0: events.append("health"),
+    )
+    harness = support.HarnessRustFS()
+    tick = [0.0]
+
+    class UnreadyS3:
+        def __init__(self, endpoint, region, access_key, secret_key):
+            assert (endpoint, region, access_key, secret_key) == (
+                harness.endpoint, "us-east-1", harness.access_key, harness.secret_key
+            )
+
+        def list_buckets(self):
+            events.append("list")
+            raise OSError("temporary transport failure")
+
+    def pause(seconds):
+        assert 0 < seconds <= 0.5
+        tick[0] += seconds
+        events.append("pause")
+
+    original_wait = support.HarnessRustFS.wait_s3_ready
+    monkeypatch.setattr(support, "IndependentS3", UnreadyS3)
+    monkeypatch.setattr(
+        support.HarnessRustFS, "wait_s3_ready",
+        lambda self: original_wait(
+            self, timeout=1.0, clock=lambda: tick[0], pause=pause
+        ),
+    )
+
+    with pytest.raises(AssertionError, match="harness RustFS S3 did not become ready"):
+        harness.start()
+    assert events == ["health", "list", "pause", "list", "pause", "list"]
+    assert tick[0] == 1.0
+    assert harness.started
+    assert len(harness.proofs) == 3
+    assert _destructive(runtime) == []
+    harness.cleanup()
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "error"),
+    [
+        (503, b"", "ListBuckets failed with HTTP 503"),
+        (200, b"<broken", "unclosed token"),
+        (200, b"<Health/>", "unexpected XML document"),
+    ],
+)
+def test_independent_s3_requires_http_200_list_buckets_xml(
+    monkeypatch, status, body, error,
+):
+    client = support.IndependentS3("http://127.0.0.1:1", "us-east-1", "a", "b")
+    requests = []
+
+    def response(method, path):
+        requests.append((method, path))
+        return support.S3Response(status, body)
+
+    monkeypatch.setattr(client, "request", response)
+    with pytest.raises((AssertionError, ValueError, support.ET.ParseError), match=error):
+        client.list_buckets()
+    assert requests == [("GET", "/")]
+
+
+def test_independent_s3_accepts_parsed_list_buckets_document(monkeypatch):
+    client = support.IndependentS3("http://127.0.0.1:1", "us-east-1", "a", "b")
+    requests = []
+
+    def response(method, path):
+        requests.append((method, path))
+        return support.S3Response(
+            200,
+            b'<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            b"<Buckets><Bucket><Name>cg-present</Name></Bucket></Buckets>"
+            b"</ListAllMyBucketsResult>",
+        )
+
+    monkeypatch.setattr(client, "request", response)
+    assert client.list_buckets() == ("cg-present",)
+    assert requests == [("GET", "/")]
+
+
 def test_harness_failed_stop_retains_credentials_until_exact_retry(monkeypatch):
     runtime = FakeRuntime()
     _install(monkeypatch, runtime)
