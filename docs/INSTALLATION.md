@@ -171,6 +171,14 @@ Prerequisites are deliberately narrow and fail closed:
 - the exact local image
   `docker.io/rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`.
 
+Hosted quality uses the Ubuntu 24.04 runner's signed
+`/etc/apt/sources.list.d/ubuntu.sources` for both package-index refresh and
+installation. Unrelated preconfigured third-party repositories are not
+consulted for this step, and the runner's source files are not modified.
+A missing Ubuntu source file, failed index refresh, unavailable exact
+Podman package, or runtime version mismatch fails the job; retries are
+bounded and signature validation remains enabled.
+
 The script never pulls a mutable tag, never runs privileged containers and
 never uses a remote Podman socket. If the pinned image is absent, acquire only
 that digest:
