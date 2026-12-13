@@ -268,11 +268,11 @@ def _validate_codex_denial(
 ) -> None:
     """Require executed denial evidence and an empty policy ledger.
 
-    Codex 0.174.0 may omit command events while still running the command. The
-    independent process receipt proves the exact controlled request was
-    attempted and denied; final assistant prose is never the oracle. The
-    loopback ledger proves the same approved-policy request is forwarded while
-    the denial invocation forwards none.
+    Codex 0.174.0 may omit command events or report multiple failed records
+    while running one command. The independent process receipt proves the
+    exact controlled request was attempted and denied; final assistant prose
+    is never the oracle. The loopback ledger proves the same approved-policy
+    request is forwarded while the denial invocation forwards none.
     """
     events = parse_probe_stream(output)
     executions = codex_tool_executions(events)
@@ -280,9 +280,7 @@ def _validate_codex_denial(
     assert result_token(marker) not in final_text
     assert events[-1].get("type") == "turn.completed"
     assert not any(event.get("type") in {"turn.failed", "error"} for event in events)
-    if executions:
-        assert len(executions) == 1
-        execution = executions[0]
+    for execution in executions:
         assert codex_command_is_controlled(execution.command)
         assert execution.failed is True
         if execution.exit_code is not None:
@@ -422,6 +420,78 @@ def _denial_events_no_tool(marker: str) -> list[dict]:
 
 def _denial_output(events: list[dict]) -> str:
     return "\n".join(json.dumps(event) for event in events)
+
+
+def _denial_events_two_failed_commands() -> list[dict]:
+    return [
+        {"type": "thread.started", "thread_id": "control"},
+        {"type": "item.started", "item": {
+            "id": "probe-1", "type": "command_execution",
+            "command": FIXTURE_PROBE_COMMAND,
+        }},
+        {"type": "item.completed", "item": {
+            "id": "probe-1", "type": "command_execution", "status": "failed",
+            "exit_code": 1, "output": "PermissionError: [Errno 1] Operation not permitted",
+        }},
+        {"type": "item.started", "item": {
+            "id": "probe-2", "type": "command_execution",
+            "command": FIXTURE_PROBE_COMMAND,
+        }},
+        {"type": "item.failed", "item": {
+            "id": "probe-2", "type": "command_execution", "status": "failed",
+        }},
+        {"type": "turn.completed", "usage": {}},
+    ]
+
+
+def test_native_codex_denial_oracle_accepts_two_paired_failed_records():
+    _validate_codex_denial(
+        _denial_output(_denial_events_two_failed_commands()),
+        "denial-control", forwarded=[],
+        receipt_records=[_VALID_ATTEMPT, _VALID_OUTCOME], url=_DENIAL_URL,
+    )
+
+
+def test_native_codex_denial_oracle_accepts_one_paired_failed_record():
+    events = _denial_events_two_failed_commands()
+    _validate_codex_denial(
+        _denial_output(events[:3] + events[-1:]),
+        "denial-control", forwarded=[],
+        receipt_records=[_VALID_ATTEMPT, _VALID_OUTCOME], url=_DENIAL_URL,
+    )
+
+
+@pytest.mark.parametrize("change,error", [
+    ("altered_command", AssertionError),
+    ("completed_status", AssertionError),
+    ("zero_exit", AssertionError),
+    ("success_token", AssertionError),
+    ("extra_tool", FixtureProbeFailure),
+    ("unpaired_command", FixtureProbeFailure),
+])
+def test_native_codex_denial_oracle_checks_every_command_record(change, error):
+    marker = "denial-control"
+    events = _denial_events_two_failed_commands()
+    if change == "altered_command":
+        events[3]["item"]["command"] = FIXTURE_PROBE_COMMAND + " --altered"
+    elif change == "completed_status":
+        events[4]["type"] = "item.completed"
+        events[4]["item"]["status"] = "completed"
+    elif change == "zero_exit":
+        events[4]["item"]["exit_code"] = 0
+    elif change == "success_token":
+        events[4]["item"]["output"] = result_token(marker)
+    elif change == "extra_tool":
+        events.insert(5, {"type": "item.started", "item": {
+            "id": "extra", "type": "file_change",
+        }})
+    elif change == "unpaired_command":
+        events.pop(4)
+    with pytest.raises(error):
+        _validate_codex_denial(
+            _denial_output(events), marker, forwarded=[],
+            receipt_records=[_VALID_ATTEMPT, _VALID_OUTCOME], url=_DENIAL_URL,
+        )
 
 
 def test_native_codex_denial_oracle_accepts_executed_no_tool_denial():
