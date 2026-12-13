@@ -304,15 +304,16 @@ def parse_roadmap(text: str) -> dict:
                 raise _invalid(raw.number, f"{pid}: invalid dependency id {dep!r}: {exc}") from exc
             if dep not in earlier_ids:
                 raise _invalid(raw.number, f"{pid}: dependencies must refer to earlier roadmap PRs exactly: {dep!r}")
+        checks = _items(fields["Checks"], f"{pid} Checks", at=field_at["Checks"])
         item = {
             "id": pid, "title": match["title"], "goal": goal,
             "depends_on": deps,
             "acceptance": _items(fields["Acceptance"], f"{pid} Acceptance", at=field_at["Acceptance"]),
             "allowed_paths": _items(fields["Allowed Paths"], f"{pid} Allowed Paths", at=field_at["Allowed Paths"]),
-            "checks": _items(fields["Checks"], f"{pid} Checks", at=field_at["Checks"]),
+            "checks": checks,
         }
         try:
-            validate_check_commands(item["checks"])
+            validate_check_commands(checks)
         except ValueError as exc:
             raise _invalid(field_at["Checks"], f"{pid}: {exc}") from exc
         if "Fixtures" in fields:
