@@ -67,7 +67,21 @@ excluding status annotations, is used for compatibility on resume; raw
 roadmap hashes remain provenance. A legacy checkpoint without the
 definition pin must match the exact prior raw bytes before migration.
 Never change state hashes or invent prior execution evidence to make a
-modified definition resume.
+modified definition resume. The documented completed-prefix future-check
+admission may pin reviewed additive checks for untouched pending PRs
+only after independently proving old snapshots and live merge evidence;
+no active or historical contract may be changed by that mechanism.
+
+## Host-only roadmap checks
+
+An explicit `host-only: <command>` in a roadmap Checks list reserves the
+gate for orchestrator VERIFY, without weakening mandatory acceptance.
+Do not run such gates from a coding, planning, review or blocker sandbox.
+Implement and inspect them, hand off with host gates pending, and use
+retained independent VERIFY evidence for later decisions. Unmarked
+checks retain the agent-owned completion requirement. Never grant new
+host execution authority from an agent response, weaken an approval
+policy, or claim an unexecuted check passed.
 
 ## Supplemental prompt header and ordering requirements
 

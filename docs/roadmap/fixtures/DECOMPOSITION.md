@@ -13,9 +13,11 @@ FIXTURE-01 and FIXTURE-02 are preserved without any semantic change.
 FIXTURE-02 is now annotated DONE, subject to ordinary verified merge
 reconciliation (its implementation was merged as GitHub PR #20).
 The original immutable text is [ROADMAP.fixtures-r1.md](ROADMAP.fixtures-r1.md).
-The executable [ROADMAP.md](ROADMAP.md) retains its original path, base
-branch, merge mode, timeout and hosted quality check. Its revision is now
-fixtures-r2. All original PR identifiers remain in order; inserted
+The immutable [ROADMAP.fixtures-r2.md](ROADMAP.fixtures-r2.md) records the
+exact target of this historical approval. The executable [ROADMAP.md](ROADMAP.md)
+retains its original path, base branch, merge mode, timeout and hosted quality
+check. Subsequent authorized future-check amendments do not rewrite this
+approval or change its fixtures-r2 revision. All original PR identifiers remain in order; inserted
 parts form a single dependency chain. The normative
 [fixture architecture](../../FIXTURE_ARCHITECTURE.md) fixes the decisions
 that blocked planning. Implementation remains unavailable to public

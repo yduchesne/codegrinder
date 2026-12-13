@@ -16,7 +16,12 @@ evidence on the expected prflow/FIXTURE-01 branch before selecting FIXTURE-02.
 The roadmap and architecture are operator-owned. All remaining implementation
 PRs treat them as binding, not candidate-editable. Use the installed native
 CLI to orchestrate, and the locked candidate development environment for tests.
-No self-hosted fixture execution is required to develop this feature.
+The approved local host must run declared host-only checks at VERIFY; agents must
+implement their gates but not run them inside their own sandbox. From FIXTURE-04-B,
+retain the runtime, installed native CLI and cumulative end-to-end gates. The
+latter is introduced by FIXTURE-04-B. Keep hosted CI credential-free. The active
+FIXTURE-04 contract is unchanged; apply the future-check amendment only between
+PR cycles after FIXTURE-04 is merged and before FIXTURE-04-B starts.
 This roadmap is separate from the sandbox roadmap; complete native fixture
 qualification (FIXTURE-06-B) before integrating the subsystem in sandbox S07/S08.
 The approved fixtures-r1 decomposition and its acceptance transfer are recorded
@@ -421,6 +426,8 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - Run the actual mandatory ordered check commands with scoped fixture exports; preserve coverage thresholds, failure classifications, independent review/hosted CI and existing check ordering. Prove no cross-stage secret leakage and no fixtures in stages that do not require them.
 - Qualify success, failed and unavailable verification prerequisites, occupied namespace, wrong credentials and cleanup propagation with real service and process evidence; preserve existing fixture-free semantics.
 
+- Introduce `scripts/qualify-fixtures-e2e.sh` as a mandatory local host gate using the locked candidate and actual ordered VERIFY subprocess commands. Cover independently provisioned real services, successful checks, missing prerequisites, occupied namespaces, wrong credentials and cleanup failure. Require explicit mandatory case IDs, bounded execution, fail-closed collection (no skips/xfails or empty success), private redacted evidence and nonzero failure propagation. Keep the existing runtime and installed Codex/Pi gates mandatory; do not claim they alone qualify VERIFY integration.
+
 ### Allowed Paths
 - src/**
 - tests/**
@@ -447,7 +454,9 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - uv sync --locked --group dev
 - uv run --no-sync pre-commit run --all-files
 - uv run --no-sync pytest
-- bash scripts/test-fixtures.sh
+- host-only: bash scripts/test-fixtures.sh
+- host-only: bash scripts/qualify-native-coding-fixtures.sh
+- host-only: bash scripts/qualify-fixtures-e2e.sh
 - git diff --check
 
 ## FIXTURE-04-C: Reconcile native workflow fixture lifecycle on interruption
@@ -468,6 +477,8 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - Test interruption and cancellation before and after workload admission, live or unknown process identity, partial provisioning, failed verification, missing handles, cleanup failure and changed configuration. Reconcile or refuse before new effects; no double admission, double workload or foreign deletion.
 - Exercise normal and corrective coding/VERIFY cycles, multiple fixtures, host-to-workload readiness and absence of secret propagation to unrelated stages; retain all fixture-free, review, CI, coverage and recovery gates.
 
+- Extend `scripts/qualify-fixtures-e2e.sh` with real normal and corrective workflows, multiple fixtures, cancellation and interruption/recovery at the specified durable boundaries; retain every prior mandatory case. No agent sandbox or mocked result substitutes for required real-process evidence.
+
 ### Allowed Paths
 - src/**
 - tests/**
@@ -494,7 +505,9 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - uv sync --locked --group dev
 - uv run --no-sync pre-commit run --all-files
 - uv run --no-sync pytest
-- bash scripts/test-fixtures.sh
+- host-only: bash scripts/test-fixtures.sh
+- host-only: bash scripts/qualify-native-coding-fixtures.sh
+- host-only: bash scripts/qualify-fixtures-e2e.sh
 - git diff --check
 
 ## FIXTURE-05: Persist additive workflow fixture selection
@@ -515,6 +528,8 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - Extend the ordinary additive stopped PLAN/REPLAN amendment path for added fixture requirements while preserving existing ordered IDs, earlier/started contracts, scope and snapshots. Preserve decomposition restrictions and prior admissions, plan/feedback and budgets. No unapproved transfer or definition-pin rewrite.
 - Test CLI parsing/help, effective selection, restart/crash and failure paths, retained overrides in runnable recovery hints and fixture-free state compatibility. Public fixture-enabled execution remains disabled.
 
+- Retain all three host gates and their previously established required cases; add deterministic selection and persistence regression tests to the ordinary suite.
+
 ### Allowed Paths
 - src/**
 - tests/**
@@ -541,7 +556,9 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - uv sync --locked --group dev
 - uv run --no-sync pre-commit run --all-files
 - uv run --no-sync pytest
-- bash scripts/test-fixtures.sh
+- host-only: bash scripts/test-fixtures.sh
+- host-only: bash scripts/qualify-native-coding-fixtures.sh
+- host-only: bash scripts/qualify-fixtures-e2e.sh
 - git diff --check
 
 ## FIXTURE-05-B: Implement standalone fixture lifecycle commands
@@ -562,6 +579,8 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - Persist and reconcile standalone identities/locks, prove ownership before mutation and enforce cross-workflow noninterference, partial/multi-fixture failure cleanup and no implicit VERIFY reuse. Probe-only external definitions may be checked, never started/stopped.
 - Qualify CLI help, real-runtime lifecycle and recovery, actionable runnable hints, redacted status and failure propagation. Keep mutating/runtime fixture commands behind the qualification admission gate until FIXTURE-06-B; list may expose static declarations.
 
+- Extend `scripts/qualify-fixtures-e2e.sh` with real standalone check/start/stop/status and workflow noninterference, including partial failure and recovery. Exercise the guarded internal lifecycle while public runtime admission remains disabled; retain prior cases.
+
 ### Allowed Paths
 - src/**
 - tests/**
@@ -588,7 +607,9 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - uv sync --locked --group dev
 - uv run --no-sync pre-commit run --all-files
 - uv run --no-sync pytest
-- bash scripts/test-fixtures.sh
+- host-only: bash scripts/test-fixtures.sh
+- host-only: bash scripts/qualify-native-coding-fixtures.sh
+- host-only: bash scripts/qualify-fixtures-e2e.sh
 - git diff --check
 
 ## FIXTURE-06: Expose redacted fixture diagnostics and complete operator documentation
@@ -609,6 +630,8 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - Test missing/malformed/mixed-version journals, failed readiness/cleanup, incomplete inputs and secret sentinels; list/explain do not execute agents or providers and status reports bounded live evidence only when explicitly invoked.
 - Document trusted Compose subset, external isolation limits, mandatory runtime prerequisites, config/CLI/recovery, no implicit VERIFY reuse, native workload and remaining sandbox limitations. Do not claim unperformed Quervant pilot or enable public fixture execution.
 
+- Retain the runtime, installed-CLI and accumulated end-to-end host gates without weakening qualification; document host prerequisites and exact commands, and keep hosted quality free of model credentials.
+
 ### Allowed Paths
 - src/**
 - tests/**
@@ -635,7 +658,9 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - uv sync --locked --group dev
 - uv run --no-sync pre-commit run --all-files
 - uv run --no-sync pytest
-- bash scripts/test-fixtures.sh
+- host-only: bash scripts/test-fixtures.sh
+- host-only: bash scripts/qualify-native-coding-fixtures.sh
+- host-only: bash scripts/qualify-fixtures-e2e.sh
 - git diff --check
 
 ## FIXTURE-06-B: Qualify end-to-end fixture execution and enable public admission
@@ -656,6 +681,8 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - All mandatory real-runtime, hosted quality, local verification, packaging, coverage and security gates pass without missing infrastructure or skip-success. Confirm actual native limitations, do not claim an unperformed live Quervant pilot, and retain explicit sandbox S07/S08 integration requirements.
 - Enable public workflow fixture and standalone runtime admission only after all preceding PRs and final qualification are satisfied; enforce provider, stage, provenance, isolation, ownership and recovery guards at the public boundary. Unsupported configurations fail closed without a runtime fallback.
 
+- Complete `scripts/qualify-fixtures-e2e.sh` with end-to-end real installed Codex/Pi workflows, independent VERIFY, owned and borrowed services, selection, standalone noninterference, cancellation and recovery, positive and negative controls. All accumulated mandatory cases must collect and pass on the final candidate before enabling public admission. Hosted CI retains the credential-free runtime gate; local host gates do not run in hosted CI.
+
 ### Allowed Paths
 - src/**
 - tests/**
@@ -682,5 +709,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - uv sync --locked --group dev
 - uv run --no-sync pre-commit run --all-files
 - uv run --no-sync pytest
-- bash scripts/test-fixtures.sh
+- host-only: bash scripts/test-fixtures.sh
+- host-only: bash scripts/qualify-native-coding-fixtures.sh
+- host-only: bash scripts/qualify-fixtures-e2e.sh
 - git diff --check

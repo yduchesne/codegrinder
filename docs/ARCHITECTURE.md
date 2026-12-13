@@ -252,9 +252,9 @@ records**, not proof of a newly reverified GitHub merge or agent execution.
 
 ### Deterministic verification: no automatic blaming of the code
 
-The core PLAN and REPLAN prompts require a test strategy for every mandatory local roadmap check, with exact commands, topology and a decision matrix authorizing ordinary repairs and additional meaningful coverage tests. CODE and CODE_FIXUP receive the exact ordered commands directly from the pinned roadmap, independent of the frozen plan or supplemental prompts. The coding agent must obtain passing checks on the final candidate before a normal handoff; a coverage shortfall is a reason to keep working in the same invocation, not to stop. This is an agent instruction, not proof that the agent complied.
+The core PLAN and REPLAN prompts require a test strategy for every mandatory local roadmap check, with exact commands, topology and a decision matrix authorizing ordinary repairs and additional meaningful coverage tests. CODE and CODE_FIXUP receive separate ordered lists from the pinned roadmap, independent of the frozen plan or supplemental prompts. Unmarked checks must pass before normal coding handoff; a coverage shortfall is a reason to keep working, not to stop. Explicit `host-only: <command>` checks remain mandatory but are reserved for orchestrator VERIFY. Agents implement them and report them pending, not passed; no policy or sandbox expansion is authorized. This is an agent instruction, not proof of compliance.
 
-`VERIFY` independently executes the same trusted roadmap check commands under `bash -lc`. A coding report never substitutes for this gate.
+`VERIFY` independently executes all trusted roadmap check commands under `bash -lc` in original order, stripping only the explicit host-only marker. The unchanged declaration is part of the semantic roadmap pin. Host-only check metadata also records its execution scope; publication requires a matching passing attempt-scoped artifact for each such gate. Legacy unmarked check metadata remains compatible. A coding report never substitutes for this gate.
 A nonzero exit code **alone** cannot prove a test failed. The check classifier
 first recognizes known infrastructure problems (e.g. missing executables,
 shell exit codes 126/127, process termination, `ENOSPC`/disk full, permissions
@@ -339,8 +339,9 @@ The ordinary additive amendment policy retains shared execution metadata and PR 
 permits ordered additive scope changes only on the stopped PR, and allows
 edits to later untouched PR definitions without completion declarations.
 The full parser still validates dependencies. All earlier/started and
-active non-scope contracts remain immutable. Ordinary run, forced
-selection and CI resume cannot admit a changed definition.
+active non-scope contracts remain immutable. Forced selection and CI resume
+cannot admit a changed definition; ordinary run only admits the narrow
+completed-prefix future-check amendment described below.
 
 During construction the amendment is only a candidate; saved definition
 pins remain old. Normal live planning-resume checks prove the immutable
@@ -358,6 +359,22 @@ A missing prompt is replaced with deterministic instructions for
 an additive active-scope correction or an explicitly approved decomposition.
 An interrupted, already-admitted resume can reuse its pinned prompt.
 No amendment permits bypassing verification or review.
+
+#### Future qualification checks at a completed-prefix boundary
+
+A normal run may admit a reviewed, additive change to checks (including
+explicit host-only ownership) and appended acceptance criteria for
+untouched pending PRs only. All saved entries must form a completed
+prefix, without a running attempt. The prior immutable snapshot must
+prove the old definition; preserve the shared contract, IDs/order and
+all completed contracts. Before scheduling, under the runner lock, prove
+the exact amended bytes at the current fetched origin base, verify each
+completed PR's saved GitHub merge evidence and ancestry, and recheck the
+input. Record both raw/semantic pins and the completed/future IDs in
+`roadmap_future_check_history` and the raw input history in the same
+atomic state save. No old journal is rewritten. Direct processing,
+explicit selection/resume, changed active PRs and missing evidence
+cannot admit these changes.
 
 #### Initial PLAN decomposition
 

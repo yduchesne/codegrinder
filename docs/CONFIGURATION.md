@@ -835,6 +835,34 @@ authoritative user-facing reference for roadmap organization, Markdown
 syntax, PR identifiers, required PR fields, status aliases and how
 Codegrinder determines the next PR.
 
+### Host-only verification ownership
+
+Declare host-owned acceptance commands in the PR's roadmap `### Checks`
+list with the exact prefix `host-only: `. For example:
+
+```markdown
+- host-only: bash scripts/qualify-integration.sh
+```
+
+This is roadmap syntax, not a TOML option, shell prefix or hosted
+`required-checks` entry. The orchestrator removes the marker and runs the
+underlying command in the managed worktree during VERIFY, under the
+runner's account and the roadmap's existing `command-timeout-seconds`.
+All unmarked checks remain coding-agent completion requirements and
+independent VERIFY checks. The entire list remains mandatory and ordered.
+
+The operator must provide the approved host prerequisites. There is no
+automatic privilege escalation, provider-policy exception, dynamic
+agent-to-host execution API, or automatic provisioning of arbitrary
+prerequisites. Scripts should emit clear non-secret diagnostics and
+fail nonzero on missing infrastructure, skipped mandatory cases or
+actual test failures. Do not include credentials in command strings or
+copy host credentials to hosted CI.
+
+See [Host-only verification checks](ROADMAP.md#host-only-verification-checks),
+[Host-only qualification prerequisites](INSTALLATION.md#host-only-qualification-prerequisites),
+and [Host-only verification failures](TROUBLESHOOTING.md#host-only-verification-failures).
+
 ### Status edits and workflow fingerprints
 
 See [Maintain the roadmap throughout the product version](ROADMAP.md#maintain-the-roadmap-throughout-the-product-version)

@@ -269,7 +269,7 @@ directory.
 
 ### Resume after a completed verification-command failure
 
-Run `grind explain -c state -d` and check for a `VERIFY_RETRY_PENDING` candidate in the roadmap diagnostics. After correcting the environment or upgrading Codegrinder's classifier, execute ordinary `grind run` from the same checkout with the same pinned inputs. The locked recovery checks the old failed attempt, completed coding journal/report, plan and worktree fingerprint, plus admission history. Legacy `STOPPED` checkpoints with `VERIFY_CHECK_UNCLASSIFIED` are eligible. A completed-command `VERIFY_ENVIRONMENT_FAILURE` is eligible only with a recorded ordinary nonzero exit status, not signal/timeout termination. Legacy environment failures without a saved exit code and runner/timeout failures require separate reconciliation. The old failed verdict is never reclassified from saved logs alone. The orchestrator executes the checks again on the existing candidate; a newly recognized coverage failure triggers REPLAN with concrete feedback, and the corrective agent must pass all mandatory local checks in the same invocation. No prior code or planning is discarded. A persistent ambiguous failure stops again rather than looping automatically. Holds and inconsistent evidence still block recovery.
+Run `grind explain -c state -d` and check for a `VERIFY_RETRY_PENDING` candidate in the roadmap diagnostics. After correcting the environment or upgrading Codegrinder's classifier, execute ordinary `grind run` from the same checkout with the same pinned inputs. The locked recovery checks the old failed attempt, completed coding journal/report, plan and worktree fingerprint, plus admission history. Legacy `STOPPED` checkpoints with `VERIFY_CHECK_UNCLASSIFIED` are eligible. A completed-command `VERIFY_ENVIRONMENT_FAILURE` is eligible only with a recorded ordinary nonzero exit status, not signal/timeout termination. Legacy environment failures without a saved exit code and runner/timeout failures require separate reconciliation. The old failed verdict is never reclassified from saved logs alone. The orchestrator executes the checks again on the existing candidate; a newly recognized coverage failure triggers REPLAN with concrete feedback, and the corrective agent must pass all unmarked mandatory local checks in the same invocation; declared host-only checks run again during independent VERIFY. No prior code or planning is discarded. A persistent ambiguous failure stops again rather than looping automatically. Holds and inconsistent evidence still block recovery.
 
 Each new verification attempt retains `check-N.json` (exact command, exit code, classification and output paths), `check-N.stdout` and `check-N.stderr` in its own `artifacts/<PR-ID>/verify-<attempt-id>/` directory. For a runner failure, an exit status or output file may not exist. The diagnostic names the check and the relevant paths; keep credentials out of roadmap commands and redact sensitive output before sharing. Older `check-N.*` files are preserved. `grind explain` does not run checks or certify recovery readiness.
 
@@ -548,6 +548,65 @@ workflow locks and can conflict; running two independent `grind run`
 instances is not safely supported just because their lock files differ.
 See [Architecture: Concurrency](ARCHITECTURE.md#concurrency-running-several-grind-instances)
 and [Restart and crash recovery](ARCHITECTURE.md#restart-and-crash-recovery).
+
+## Host-only verification failures
+
+A `host-only: <command>` check runs under the orchestrator's account on
+the local host during VERIFY. It is not an agent-sandbox command and
+does not run as a new GitHub Actions job. Its failure blocks publication
+just like any other mandatory check. Use the retained CHECK_FINISH
+event and the exact check-artifact paths in the VERIFY diagnostic.
+
+1. From the original repository checkout (not the managed worktree),
+   run `grind explain -c state -d`. Confirm the state path, PR, stage and
+   verification attempt. Do not start a second runner.
+2. Inspect the diagnostic's `check-N.json`, `check-N.stdout`, and
+   `check-N.stderr` files under that attempt's private artifact
+   directory. N is the zero-based position in the full roadmap Checks
+   list. For a host-only check, JSON records the underlying command
+   without the prefix and `"execution_scope": "host-only"`, along
+   with the exit code, classification and reason. Treat all output as
+   potentially sensitive and do not post unredacted logs.
+3. Diagnose the real failure. For
+   `VERIFY_ENVIRONMENT_FAILURE` (e.g. a read-only runtime directory or
+   an unavailable required tool), restore authorized host prerequisites.
+   For `VERIFY_CHECK_UNCLASSIFIED`, inspect the actual output; an
+   unexplained nonzero status does not establish a source defect.
+   Recognized negative test evidence enters REPLAN automatically; the
+   revised plan must address the defect, while VERIFY owns the gate.
+4. If the diagnostic reports `VERIFY_RETRY_PENDING` after a completed
+   command failure, correct the environment and run ordinary
+   `grind run` from the original checkout, retaining the original
+   configuration options. See
+   [completed verification-command recovery](#resume-after-a-completed-verification-command-failure)
+   for the live eligibility checks and the distinction from timeouts
+   and interrupted commands. Do not force a retry when recovery refuses.
+
+Never weaken a gate, switch to privileged containers, relax agent
+network or approval policy, or use fabricated/skip-success evidence.
+A manual diagnostic run can help find the cause but does not replace
+the orchestrator's recorded passing verification. After a candidate
+change, rerun qualification through VERIFY.
+
+If the gate is missing from an active PR's roadmap contract, adding a
+host-only declaration is a semantic amendment, not a recovery flag.
+Preserve the current contract and follow the documented
+[roadmap amendment procedures](ROADMAP.md#maintain-the-roadmap-throughout-the-product-version)
+or obtain a separately authorized change.
+
+### Refused future-check amendment
+
+The completed-prefix procedure is for a reviewed roadmap update before
+the next PR starts. For `ROADMAP_FUTURE_CHECKS_REQUIRE_COMPLETED_PREFIX`,
+finish the active cycle under its original pinned roadmap before
+applying the update; do not mark it complete manually. For
+`ROADMAP_FUTURE_CHECKS_PULL_REVIEWED_BASE_REQUIRED`, verify the reviewed
+change is merged into the configured base, then fetch/pull it in the
+original checkout. For a missing/corrupt prior snapshot or changed
+merge evidence, preserve the state and reconcile the actual evidence
+rather than editing fingerprints. Check the other refusal details
+and `grind explain -c state -d`. See the
+[complete procedure](ROADMAP.md#add-future-qualification-checks-between-pr-cycles).
 
 ## Real fixture runtime gate failures
 

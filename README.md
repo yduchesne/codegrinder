@@ -58,7 +58,7 @@ your first real PR. For failures, use
 
 - [Getting started](docs/GETTING_STARTED.md) — practical, complete first-PR walkthrough and official CLI references
 - [Installation](docs/INSTALLATION.md) — `uv` installation plus each external CLI's installation, authentication, upgrades and uninstall
-- [Roadmaps](docs/ROADMAP.md) — product-version planning, planned PR identifiers, status annotations, execution order and the roadmap format
+- [Roadmaps](docs/ROADMAP.md) — product-version planning, PR identifiers, execution order and the roadmap format, including [host-only verification](docs/ROADMAP.md#host-only-verification-checks)
 - [Diagnostics](docs/DIAGNOSTICS.md) — workflow overview, diagnostic categories, detailed inspection and troubleshooting commands
 - [Configuration](docs/CONFIGURATION.md) — `grind.toml`, models, providers, defaults, paths, overrides and logging
 - [Troubleshooting](docs/TROUBLESHOOTING.md) — authentication, models, verification failures, recovery and concurrency
@@ -299,8 +299,8 @@ execution definition still requires explicit state reconciliation.
 
 1. Select or resume the **next unfinished PR** in roadmap order, after verifying completion evidence and dependencies; prepare or reuse its isolated Git worktree.
 2. **Plan** using Codex in a read-only sandbox, with the frozen detailed plan authoring guide; validate schema and required plan headings.
-3. **Code** using the selected coding adapter, restricted by a plan, allowed paths, and a decision matrix. Execute every mandatory local roadmap check, diagnose failures, and repair code or add meaningful tests until all checks (including coverage floors) pass within the same coding invocation. The coding agent cannot create the PR or merge it.
-4. **Verify** independently: enforce changed-file scope and rerun every configured deterministic test command. A recognized coverage failure triggers a corrective plan; unknown failures stop with precise check diagnostics.
+3. **Code** using the selected coding adapter, restricted by a plan, allowed paths, and a decision matrix. Execute every unmarked local roadmap check, diagnose failures, and repair code or add meaningful tests until all agent-owned checks (including coverage floors) pass within the same coding invocation. Implement explicit `host-only:` gates, but leave their execution to independent VERIFY. The coding agent cannot create the PR or merge it.
+4. **Verify** independently: enforce changed-file scope and run every configured deterministic check in roadmap order, including mandatory host-only gates. A recognized coverage failure triggers a corrective plan; environmental or unknown failures stop with precise check diagnostics.
 5. **Publish** the branch/PR via GitHub CLI and independently **review** at the frozen commit SHA using Codex.
 6. **Fix up** via the selected coding adapter when necessary, within a limited budget; apply the same mandatory local-check contract and independently repeat verification and review.
 7. **Wait for merge** and required checks. Only GitHub-confirmed merges advance the roadmap.
@@ -308,6 +308,33 @@ execution definition still requires explicit state reconciliation.
 The run is pinned to the parsed roadmap execution definition. TOML configuration and the effective authoring guide are operational: stop the runner, change supported agent models, reasoning effort, adapters, routes, limits or the authoring guide, and run or resume normally. Each invocation freezes the current valid guide for future agent attempts. Configuration revisions, guide changes and per-attempt identities are recorded for audit, not used as a workflow-wide authorization gate. Previous attempts, plans, verification and review evidence remain intact. See [configuration changes](docs/CONFIGURATION.md#change-configuration-during-a-workflow). Runtime state, plans, session traces, and logs reside outside the checkout under `${XDG_STATE_HOME:-~/.local/state}/codegrinder/<stable-repo-roadmap-id>/`. A lock blocks concurrent execution of the same workflow.
 
 The roadmap supplies the default `merge-mode` and required CI checks. Optional `[workflow].merge_mode` in TOML overrides the default; `grind run --merge-mode manual|auto` has highest precedence. Effective `auto` prefers a direct squash merge, using GitHub auto-merge only when needed and enabled, after accepted review and passing required checks; effective `manual` makes no merge request. GitHub protection/approval rules remain authoritative, and both modes advance only after **GitHub confirms the merge**. Switch policy between invocations without resetting the workflow. Manual mode does not cancel an already enabled auto-merge; cancel it explicitly with `gh pr merge PR_NUMBER --disable-auto` if desired. See [Getting started: run or resume the next PR Cycle](docs/GETTING_STARTED.md#6-run-or-resume-the-next-pr-cycle) and [Merge policy](docs/CONFIGURATION.md#merge-policy-automatic-first-manual-second).
+
+### Host-only verification
+
+Declare checks that need the orchestrator's local host capabilities in the
+roadmap, rather than requiring a coding agent to run them inside its sandbox.
+For example, in a project that implements the indicated integration script:
+
+```markdown
+### Checks
+- uv run --no-sync pytest
+- host-only: bash scripts/qualify-integration.sh
+- git diff --check
+```
+
+The unmarked commands must pass in the coding invocation. The host-only
+command is left pending at coding handoff. VERIFY runs all three in order
+before publication; the command is mandatory and its result is retained
+with the attempt evidence. Required hosted GitHub checks remain separate.
+No new CLI flag or TOML setting is needed.
+
+This is an execution-ownership contract, not a new security sandbox.
+Authorize only trusted commands and scripts on an appropriately isolated
+runner. A plan or review cannot grant additional host-command authority.
+See [roadmap syntax](docs/ROADMAP.md#host-only-verification-checks),
+[host prerequisites](docs/INSTALLATION.md#host-only-qualification-prerequisites),
+[recovery](docs/TROUBLESHOOTING.md#host-only-verification-failures), and
+[adding future checks to an existing workflow](docs/ROADMAP.md#add-future-qualification-checks-between-pr-cycles).
 
 ## Safety and limitations
 

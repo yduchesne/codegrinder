@@ -140,6 +140,30 @@ def _items(lines: list[_Line], label: str, *, at: int, allow_none: bool = False)
     return items
 
 
+HOST_ONLY_PREFIX = "host-only:"
+
+
+def is_host_only_check(declaration: str) -> bool:
+    """The operator's exact marker, never inferred from an agent's plan."""
+    return declaration.startswith(HOST_ONLY_PREFIX)
+
+
+def check_command(declaration: str) -> str:
+    """Decode a single ordered check without changing legacy definition pins."""
+    if not is_host_only_check(declaration):
+        return declaration
+    command = declaration.removeprefix(HOST_ONLY_PREFIX)
+    if not command.startswith(" ") or not command.strip() or is_host_only_check(command.strip()):
+        raise ValueError("host-only: requires one nonempty shell command")
+    return command.strip()
+
+
+def validate_check_commands(declarations: list[str]) -> None:
+    commands = [check_command(declaration) for declaration in declarations]
+    if len(commands) != len(set(commands)):
+        raise ValueError("Checks contains duplicate effective commands")
+
+
 def _required_int(meta: dict[str, str], key: str, number: int) -> int:
     value = meta.get(key, "")
     if not re.fullmatch(r"[1-9][0-9]*", value):
@@ -280,13 +304,18 @@ def parse_roadmap(text: str) -> dict:
                 raise _invalid(raw.number, f"{pid}: invalid dependency id {dep!r}: {exc}") from exc
             if dep not in earlier_ids:
                 raise _invalid(raw.number, f"{pid}: dependencies must refer to earlier roadmap PRs exactly: {dep!r}")
+        checks = _items(fields["Checks"], f"{pid} Checks", at=field_at["Checks"])
         item = {
             "id": pid, "title": match["title"], "goal": goal,
             "depends_on": deps,
             "acceptance": _items(fields["Acceptance"], f"{pid} Acceptance", at=field_at["Acceptance"]),
             "allowed_paths": _items(fields["Allowed Paths"], f"{pid} Allowed Paths", at=field_at["Allowed Paths"]),
-            "checks": _items(fields["Checks"], f"{pid} Checks", at=field_at["Checks"]),
+            "checks": checks,
         }
+        try:
+            validate_check_commands(checks)
+        except ValueError as exc:
+            raise _invalid(field_at["Checks"], f"{pid}: {exc}") from exc
         if "Fixtures" in fields:
             fixtures = _items(fields["Fixtures"], f"{pid} Fixtures", at=field_at["Fixtures"])
             for fixture, raw in zip(fixtures, (x for x in fields["Fixtures"] if x.text.strip()), strict=True):
