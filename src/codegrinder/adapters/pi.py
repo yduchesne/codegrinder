@@ -14,12 +14,17 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ..interfaces import (
-    AgentExecutionError, CodingProgress, CodingResult, CodingTask, PreflightTask, PreflightResult,
-    ProviderDiagnosticError, ProviderDiagnosticTask,
+    AgentExecutionError, CodingPreSpawnFailure, CodingProgress, CodingResult, CodingTask,
+    FixtureQualificationTask, PreflightTask, PreflightResult, ProviderDiagnosticError,
+    ProviderDiagnosticTask,
 )
 from ..coding_reports import CodingReportError, extract_final_report, persist_report, report_path
 from ..authentication import AuthTarget, auth_code, pi_event_auth_code, runtime_failure, wait_with_health
 from ..prompt_artifacts import read_snapshot, verified_prompt
+from .native_probe import (
+    FixtureProbeFailure, parse_probe_stream, probe_environment, probe_prompt,
+    run_probe_process, validate_pi_probe,
+)
 
 
 def classify_provider_error(value: object) -> str | None:
@@ -66,6 +71,10 @@ def classify_provider_error(value: object) -> str | None:
 
 class PiAdapterError(AgentExecutionError):
     pass
+
+
+class PiPreSpawnError(PiAdapterError, CodingPreSpawnFailure):
+    """A Pi coding launch failed before any child process was created."""
 
 
 class PiCompletionError(PiAdapterError):
@@ -350,6 +359,45 @@ class PiAdapter:
         except (PiAdapterError, ValueError, UnicodeError, RecursionError) as exc:
             raise ProviderDiagnosticError("PROVIDER_ASSESSMENT_INVALID") from exc
 
+    def _coding_argv(self, session_dir: Path) -> list[str]:
+        return [
+            self.executable, "--mode", "json", "--provider", self.provider,
+            "--model", self.model, "--thinking", self.reasoning_effort,
+            "--session-dir", str(session_dir),
+        ]
+
+    @staticmethod
+    def _environment(environment: object | None) -> dict[str, str] | None:
+        if environment is None:
+            return None
+        if not isinstance(environment, dict):
+            raise PiPreSpawnError("PI_ENVIRONMENT_INVALID")
+        return dict(environment)
+
+    def qualify_fixture(self, task: FixtureQualificationTask) -> None:
+        """Prove the selected Pi JSON launch boundary can reach a fixture."""
+        if not isinstance(task, FixtureQualificationTask):
+            raise FixtureProbeFailure()
+        session_dir = task.state_dir / "pi-qualification"
+        session_dir.mkdir(parents=True, exist_ok=True)
+        base = task.environment if task.environment is not None else os.environ
+        environment = probe_environment(base, task.marker, task.url)
+        output = run_probe_process(
+            self._coding_argv(session_dir), cwd=task.worktree, input_text=probe_prompt(),
+            environment=environment, timeout_seconds=task.timeout_seconds,
+        )
+        events = parse_probe_stream(output)
+        validate_pi_probe(events, task.marker)
+        completion = PiCompletion(
+            expected_provider=self.provider, expected_model=self.model,
+        )
+        try:
+            for event in events:
+                completion.observe(dict(event))
+            completion.finish()
+        except PiCompletionError:
+            raise FixtureProbeFailure() from None
+
     def execute(self, task: CodingTask) -> CodingResult:
         """Sync compatibility wrapper; async hosts should await execute_async()."""
         return asyncio.run(self.execute_async(task))
@@ -370,32 +418,51 @@ class PiAdapter:
             task.artifacts, phase=task.phase,
             fixup_number=task.fixup_number, attempt_id=task.attempt_id,
         )
-        args = [
-            self.executable, "--mode", "json", "--provider", self.provider,
-            "--model", self.model, "--thinking", self.reasoning_effort,
-            "--session-dir", str(session_dir),
-        ]
+        args = self._coding_argv(session_dir)
+        environment = self._environment(task.environment)
         payload = verified_prompt(task.prompt, task.prompt_input).encode("utf-8")
+        process = None
         try:
             # Pi reads non-TTY stdin in JSON mode. A private temporary file
             # supplies the verified bytes without ARG_MAX limits, process-list
             # exposure, or a pipe writer that can deadlock before stdout drains.
-            with tempfile.TemporaryFile(mode="w+b", dir=task.artifacts) as input_file:
+            input_file = tempfile.TemporaryFile(mode="w+b", dir=task.artifacts)
+            try:
                 input_file.write(payload)
                 input_file.seek(0)
                 process = await asyncio.create_subprocess_exec(
                     *args, cwd=str(task.worktree), stdin=input_file,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
+                    start_new_session=True, env=environment,
                 )
+            except OSError as exc:
+                raise PiPreSpawnError("PI_LAUNCH_FAILED") from exc
+            finally:
+                if process is None:
+                    try:
+                        input_file.close()
+                    except OSError:
+                        pass
         except OSError as exc:
-            raise PiAdapterError("PI_LAUNCH_FAILED") from exc
+            raise PiPreSpawnError("PI_LAUNCH_FAILED") from exc
         try:
-            if task.on_process_started is not None and type(process.pid) is int:
+            if task.on_process_started is not None:
+                if type(process.pid) is not int or process.pid <= 0:
+                    raise PiAdapterError("PI_PROCESS_ID_INVALID")
                 task.on_process_started(process.pid)
         except BaseException:
+            try:
+                input_file.close()
+            except OSError:
+                pass
             await _terminate_process(process)
             raise
+        try:
+            input_file.close()
+        except OSError as exc:
+            # The child already exists, so this is never pre-spawn evidence.
+            await _terminate_process(process)
+            raise PiAdapterError("PI_INPUT_FILE_CLOSE_FAILED") from exc
         stdout_stream, stderr_stream = process.stdout, process.stderr
         if stdout_stream is None or stderr_stream is None:
             await _terminate_process(process)
@@ -605,4 +672,10 @@ async def _terminate_process(process) -> None:
                 process.kill()
         except ProcessLookupError:
             pass
-        await process.wait()
+        try:
+            # KILL delivery is not proof of process-group exit. Bound this
+            # final reap as well; the fixture session still decides cleanup
+            # from its saved identity and independent observation.
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except TimeoutError:
+            return

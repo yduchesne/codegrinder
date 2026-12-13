@@ -195,6 +195,18 @@ evidence. Observed limits are the single supported Podman version and pinned
 image above; a missing runtime, image, case, credential file or typed identity
 proof fails closed rather than being skipped.
 
+### Native coding fixture boundary (internal)
+
+FIXTURE-04's internal native coding boundary is not a public CLI feature. It is
+exercised deterministically in the ordinary test suite and, for local feature
+acceptance, through the installed Codex and Pi CLIs. Those local probes require
+an authenticated selected model, the installed `codex`/`pi` binaries and the
+operator's approved Codex workspace-write network configuration. They use a
+random non-secret marker and a fixture health URL only; no fixture credential is
+given to the probe. Missing authentication, CLI, model, policy, Podman or the
+pinned image fails the qualification rather than being skipped, and hosted CI
+does not claim those actual-CLI observations.
+
 ## Host-only qualification prerequisites
 
 A roadmap entry prefixed with `host-only: ` uses the existing local
@@ -209,8 +221,8 @@ For the fixture roadmap, the ordinary runtime gate above remains a
 credential-free test executed locally and in hosted quality. From
 FIXTURE-04-B onward the roadmap additionally requires the installed
 Codex/Pi qualification gate and a cumulative end-to-end host gate.
-The former is an implementation deliverable of FIXTURE-04; the latter
-is introduced by FIXTURE-04-B and extended in later PRs. Do not assume
+The former was introduced by FIXTURE-04; the latter is introduced by
+FIXTURE-04-B and extended in later PRs. Do not assume
 a script is present on an earlier release or base.
 
 The native CLI gate requires the same pinned Podman/RustFS prerequisites,

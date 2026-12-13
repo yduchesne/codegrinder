@@ -4,8 +4,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import signal
 import subprocess
 import sys
+import time
 from dataclasses import replace
 import tempfile
 import unittest
@@ -97,15 +100,25 @@ class TestPiStream(unittest.TestCase):
         )
         self.adapter = PiAdapter(provider="test-provider", model="test-model")
 
-    def invoke(self, fake: FakeProcess):
+    def invoke(self, fake: FakeProcess, *, environment=None):
         async def spawn(*args, **kwargs):
             self.assertEqual("pi", args[0])
+            self.assertEqual(environment, kwargs["env"])
             self.assertIn("test-model", args)
             self.assertNotIn(self.task.prompt, args)
             self.assertEqual(self.task.prompt.encode("utf-8"), kwargs["stdin"].read())
             return fake
         with patch("codegrinder.adapters.pi.asyncio.create_subprocess_exec", side_effect=spawn):
             return self.adapter.execute(self.task)
+
+    def test_fixture_environment_is_exact_and_not_in_argv_or_result(self):
+        environment = {"PATH": "/usr/bin", "FIXTURE_SENTINEL": "secret-fixture-value"}
+        self.task = replace(self.task, environment=environment)
+        result = self.invoke(FakeProcess(good_events()), environment=environment)
+        self.assertEqual("COMPLETED", result.status)
+        self.assertNotIn("secret-fixture-value", json.dumps(result.__dict__))
+        self.assertNotIn("secret-fixture-value", Path(result.stdout_path).read_text())
+        self.assertNotIn("secret-fixture-value", Path(result.progress_path).read_text())
 
     def test_streamed_progress_result_and_private_logs(self):
         output = good_events()
@@ -383,6 +396,152 @@ class TestPiStream(unittest.TestCase):
             self.invoke(fake)
         self.assertTrue(fake.terminated)
         self.assertFalse((self.task.artifacts / "code-0.result.json").exists())
+
+    def test_terminate_process_bounds_a_pending_wait_after_kill(self):
+        """The shared helper reaches KILL, re-enters wait and then returns.
+
+        KILL delivery is not proof that the awaited child completed. The final
+        wait must therefore have its own deadline instead of blocking forever.
+        """
+        from codegrinder.adapters import pi as pi_module
+
+        events: list[tuple[str, object, float]] = []
+
+        class PendingProcess:
+            pid = 765432
+            returncode = None
+
+            def __init__(self):
+                self.waits = 0
+
+            async def wait(self):
+                self.waits += 1
+                events.append(("wait", self.waits, time.monotonic()))
+                await asyncio.Event().wait()
+
+        process = PendingProcess()
+        signals: list[int] = []
+
+        def signal_group(pgid, signum):
+            self.assertEqual(process.pid, pgid)
+            signals.append(signum)
+            events.append(("signal", signum, time.monotonic()))
+
+        async def exercise():
+            await asyncio.wait_for(pi_module._terminate_process(process), timeout=12)
+
+        with patch("codegrinder.adapters.pi.os.killpg", side_effect=signal_group):
+            asyncio.run(exercise())
+            returned = time.monotonic()
+
+        self.assertEqual(
+            [event[0] for event in events], ["signal", "wait", "signal", "wait"]
+        )
+        self.assertEqual([signal.SIGTERM, signal.SIGKILL], signals)
+        self.assertEqual(2, process.waits)
+        self.assertIsNone(process.returncode)
+        killed_at, second_wait_at = events[2][2], events[3][2]
+        self.assertGreaterEqual(killed_at - events[1][2], 4.5)
+        self.assertLess(killed_at - events[1][2], 6.0)
+        self.assertGreaterEqual(second_wait_at, killed_at)
+        self.assertGreaterEqual(returned - second_wait_at, 4.5)
+        self.assertLess(returned - second_wait_at, 6.0)
+
+    def test_terminate_process_reaps_real_children_after_term_and_kill(self):
+        from codegrinder.adapters import pi as pi_module
+
+        async def exercise():
+            children = []
+            try:
+                responsive = await asyncio.create_subprocess_exec(
+                    sys.executable, "-c", "import time; time.sleep(60)",
+                    start_new_session=True,
+                )
+                children.append(responsive)
+                await pi_module._terminate_process(responsive)
+                self.assertEqual(-signal.SIGTERM, responsive.returncode)
+
+                stubborn = await asyncio.create_subprocess_exec(
+                    sys.executable, "-c",
+                    "import pathlib, signal, sys, time; "
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    "pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(60)",
+                    str(self.root / "stubborn-ready"),
+                    start_new_session=True,
+                )
+                children.append(stubborn)
+                deadline = time.monotonic() + 5
+                while not (self.root / "stubborn-ready").exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    await asyncio.sleep(0.01)
+                started = time.monotonic()
+                await pi_module._terminate_process(stubborn)
+                elapsed = time.monotonic() - started
+                self.assertEqual(-signal.SIGKILL, stubborn.returncode)
+                self.assertGreaterEqual(elapsed, 4.5)
+                self.assertLess(elapsed, 7.0)
+            finally:
+                for child in children:
+                    if child.returncode is None:
+                        try:
+                            os.killpg(child.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        await child.wait()
+
+        asyncio.run(exercise())
+
+    def test_post_spawn_pi_failure_with_pending_post_kill_wait_is_bounded(self):
+        class PendingAfterKill:
+            pid = 765433
+            stdout = None
+            stderr = None
+            returncode = None
+
+            def __init__(self):
+                self.waits = 0
+
+            async def wait(self):
+                self.waits += 1
+                if self.waits == 1:
+                    raise TimeoutError
+                await asyncio.Event().wait()
+
+        process = PendingAfterKill()
+        callbacks: list[int] = []
+        signals: list[int] = []
+        self.task = CodingTask(
+            worktree=self.root, pr_id="PR-1", phase="code", prompt="implement",
+            artifacts=self.root / "artifacts", state_dir=self.root / "state",
+            fixup_number=0, timeout_seconds=5, on_process_started=callbacks.append,
+        )
+
+        async def spawn(*args, **kwargs):
+            return process
+
+        def signal_group(pgid, signum):
+            self.assertEqual(process.pid, pgid)
+            signals.append(signum)
+
+        async def exercise():
+            await asyncio.wait_for(self.adapter.execute_async(self.task), timeout=7)
+
+        with (
+            patch(
+                "codegrinder.adapters.pi.asyncio.create_subprocess_exec",
+                side_effect=spawn,
+            ),
+            patch("codegrinder.adapters.pi.os.killpg", side_effect=signal_group),
+        ):
+            with self.assertRaisesRegex(PiAdapterError, "PI_MISSING_OUTPUT_STREAM"):
+                asyncio.run(exercise())
+
+        self.assertEqual(2, process.waits)
+        self.assertEqual([signal.SIGTERM, signal.SIGKILL], signals)
+        self.assertEqual([process.pid], callbacks)
+        self.assertIsNone(process.returncode)
+        self.assertFalse((self.task.artifacts / "code-0.result.json").exists())
+        self.assertFalse((self.task.artifacts / "code-0.report.md").exists())
 
 
 if __name__ == "__main__":
