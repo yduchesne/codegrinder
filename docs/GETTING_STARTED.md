@@ -166,7 +166,7 @@ EOF
 
 **Before execution**, replace `REPLACE_WITH_REAL_GITHUB_CHECK_NAME`
 with the exact name of a **real, required CI check** that reports on PRs
-in your target repository. The `Checks` shell command is mandatory for both the coding agent's completion and the independent orchestrator `VERIFY` stage. The agent fixes ordinary failures and insufficient coverage inside the same invocation before handing off. `required-checks` is a **GitHub check name**, not a shell command.
+in your target repository. The unmarked `Checks` shell command in this example is mandatory for both the coding agent's completion and the independent orchestrator `VERIFY` stage. The agent fixes ordinary failures and insufficient coverage inside the same invocation before handing off. `required-checks` is a **GitHub check name**, not a shell command.
 The example does not create a GitHub Actions workflow. If the repository
 doesn't have the required CI, configure one first or choose another repository
 for the pilot. Do **not** put a fabricated name or weaken an existing gate
@@ -180,6 +180,38 @@ where you can adapt it to the repository's actual architecture, conventions,
 test policy and acceptance gates. Existing customized guides are preserved.
 See [authoring guide lookup](CONFIGURATION.md#authoring-guide-lookup)
 for automatic selection, cumulative mode and optional explicit overrides.
+
+### Optional: add host-only qualification
+
+For a PR that needs a local service, installed agent CLI, device, or
+benchmark host unavailable inside the coding sandbox, put the exact
+approved command in the roadmap's existing Checks list:
+
+```markdown
+### Checks
+- uv run --no-sync pytest
+- host-only: bash scripts/qualify-integration.sh
+- git diff --check
+```
+
+These are illustrative commands: use your project's actual test suite
+and qualification script. The script may be a deliverable of the same
+PR. Include its implementation and tests in Allowed Paths and describe
+the required real cases and host prerequisites in Acceptance.
+
+The coding agent implements the script and completes its own checks.
+It reports the host-only gate as pending, not passed. Codegrinder then
+runs the entire ordered list in the managed worktree during VERIFY.
+A failed or unavailable gate prevents publication; a passing coding
+report or GitHub CI run cannot replace it. Do not ask agents to change
+sandbox permissions or execute a new host command that the roadmap does
+not authorize.
+
+For an existing Workflow, first read the
+[future-check amendment procedure](ROADMAP.md#add-future-qualification-checks-between-pr-cycles).
+Do not edit the current PR's pinned checks or apply the change in a
+Codegrinder-managed worktree. See also the
+[host prerequisites](INSTALLATION.md#host-only-qualification-prerequisites).
 
 **Baseline visibility:** Codegrinder creates its PR worktree from
 `origin/main` (or the roadmap's configured base branch), not from

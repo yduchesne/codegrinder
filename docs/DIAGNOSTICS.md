@@ -169,6 +169,30 @@ command. Fixture-enabled run/resume still fail closed with
 fixture connection environment or credential value when fixture inspection
 is added by a later PR.
 
+## Inspect host-only verification evidence
+
+The `host-only: ` marker appears in the roadmap definition; it is not a
+new diagnostic category. Use `grind explain -c roadmap -d` and
+`grind explain -c state -d` from the original checkout to identify the
+configured roadmap and saved attempt. Explain is read-only: it cannot
+prove a host prerequisite, run a check, or admit an amended definition.
+
+For actual execution, use the CHECK_START and CHECK_FINISH events and
+the paths reported by VERIFY. Attempt-scoped evidence under
+`artifacts/<PR-ID>/verify-<attempt-id>/` includes the numbered check's
+`.json`, `.stdout`, and `.stderr` files. Indexes refer to the complete
+ordered roadmap Checks list. The metadata for a host-only check records
+its exact underlying command and `execution_scope: host-only`, plus
+the exit status and classification. The logs and metadata are private;
+explain does not dump their contents. For actionable recovery, see
+[host-only verification failures](TROUBLESHOOTING.md#host-only-verification-failures).
+
+An accepted future-check amendment logs
+`ROADMAP_FUTURE_CHECKS_ACCEPTED`. The private
+`roadmap_future_check_history` records old/new raw and definition
+fingerprints, the verified base and the completed and changed future PRs.
+That history is not an authorization to bypass future live checks.
+
 ## Troubleshooting
 
 | Question | Command |

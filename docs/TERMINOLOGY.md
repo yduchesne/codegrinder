@@ -65,6 +65,16 @@ functional verdict and does not prove a remote operation completed.
 | `BLOCKED` | Stage reached when an agent-step `max_attempts` budget is exhausted; no further Correction Cycle is authorized until a compatible increase and verified recovery |
 | `FIXUP` | **Legacy-only** stage, rejected on resume; not a supported new-workflow path |
 
+**Host-only check**: an operator-authorized roadmap Checks entry with
+the explicit `host-only: <command>` marker. The gate is implemented and
+inspected by agents but executed by the orchestrator during independent
+VERIFY, with mandatory passing attempt-scoped evidence before
+publication. Unlike an unmarked local check, it is not a coding-agent
+completion gate. Unlike a hosted CI check, it executes on the local
+runner before publication. The marker specifies execution ownership,
+not an operating-system sandbox or additional privileges. See
+[Host-only verification checks](ROADMAP.md#host-only-verification-checks).
+
 **Transition**: the orchestrator's recorded movement from one stage to
 another, with a timestamp and reason. A stage can be revisited (for
 example `VERIFY` after `CODE_FIXUP`), so a stage is **not** itself a

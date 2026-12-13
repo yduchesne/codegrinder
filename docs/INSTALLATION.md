@@ -195,6 +195,46 @@ evidence. Observed limits are the single supported Podman version and pinned
 image above; a missing runtime, image, case, credential file or typed identity
 proof fails closed rather than being skipped.
 
+## Host-only qualification prerequisites
+
+A roadmap entry prefixed with `host-only: ` uses the existing local
+VERIFY runner. The runner must already have the tools, authorized
+access, compatible runtime and test resources required by that command.
+The feature does not install arbitrary host dependencies, create a new
+sandbox, elevate privileges or change a model provider's approval
+policy. Use a dedicated, least-privilege host and approved credentials.
+The candidate scripts run with that user's host permissions.
+
+For the fixture roadmap, the ordinary runtime gate above remains a
+credential-free test executed locally and in hosted quality. From
+FIXTURE-04-B onward the roadmap additionally requires the installed
+Codex/Pi qualification gate and a cumulative end-to-end host gate.
+The former is an implementation deliverable of FIXTURE-04; the latter
+is introduced by FIXTURE-04-B and extended in later PRs. Do not assume
+a script is present on an earlier release or base.
+
+The native CLI gate requires the same pinned Podman/RustFS prerequisites,
+a writable rootless runtime directory and UID/GID mappings, installed
+authenticated Codex and Pi CLIs, the required selected model access, and
+approved Codex workspace-write networking. Check these prerequisites as
+the ordinary runner user outside the agent sandbox; do not elevate to
+root or weaken policy. For example, the FIXTURE-04 native gate checks:
+
+```bash
+podman --version
+podman info --format '{{.Host.Security.Rootless}}'
+codex login status
+pi auth check --provider deepseek --model deepseek-flash --json
+```
+
+Keep authentication output private. The scripts themselves must check
+their complete prerequisites and mandatory cases. Actual verification
+runs from the managed candidate worktree with the locked candidate
+dependencies; do not manually run commands against the primary
+checkout and present the results as candidate qualification.
+No model credentials are required by the hosted quality job. See
+[host-only verification failures](TROUBLESHOOTING.md#host-only-verification-failures).
+
 ## Upgrade, switch revisions, and uninstall
 
 To refresh an installation that follows the moving `main` branch:
