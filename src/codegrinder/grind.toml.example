@@ -55,6 +55,9 @@ model = "deepseek-flash"
 reasoning_effort = "high"
 max_attempts = 3
 
+# Coding invocation deadline (seconds); default 14400 = four hours.
+# timeout_seconds = 14400
+
 # Optional ONE-BASED attempt routing: use Codex for coding attempts 2 and 3.
 # Uncomment the following 5 lines to enable:
 # [[steps.code.overrides]]

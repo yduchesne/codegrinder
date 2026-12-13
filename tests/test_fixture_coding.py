@@ -20,7 +20,7 @@ import pytest
 
 from codegrinder import engine
 from codegrinder.adapters import pi as pi_module
-from codegrinder.adapters.codex_coding import CodexCodingAdapter, CodexPreSpawnError
+from codegrinder.adapters.codex_coding import CodexCodingAdapter, CodexCodingError, CodexPreSpawnError
 from codegrinder.adapters.pi import PiAdapter, PiAdapterError, PiPreSpawnError
 from codegrinder.adapters.native_probe import (
     FixtureProbeFailure,
@@ -472,6 +472,34 @@ def test_trusted_base_real_git_uses_fetched_origin_not_candidate_head(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_fixture_coding_uses_and_journals_configured_deadline(tmp_path):
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, _ambient(health.endpoint))
+        coder = RecordingCoder()
+        orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True)
+        orchestrator.context = replace(
+            orchestrator.context,
+            coding_settings=CodingSettings(
+                backoff=BackoffSettings(enabled=False), timeout_seconds=7,
+            ),
+        )
+        assert orchestrator.config["command_timeout_seconds"] == 60
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        with engine.single_runner(tmp_path / "state"):
+            result = orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+        execution = orchestrator.entry("P1")["execution"]
+        assert result.status == "COMPLETED"
+        assert len(coder.qualifications) == 1
+        assert [path for path, _host in health.requests] == ["/health"]
+        assert orchestrator.entry("P1")["step_attempt_counts"]["code"] == 1
+        assert len(orchestrator.entry("P1")["step_attempt_admissions"]) == 1
+        assert coder.tasks[0].timeout_seconds == 7
+        assert execution["coding_timeout_seconds"] == 7
+
+
 def test_engine_fixture_coding_delivers_exact_environment_and_cleans(tmp_path):
     with HealthServer() as health:
         ambient = _ambient(health.endpoint)
@@ -915,6 +943,7 @@ _CHILD_RECEIPT_ENV = "CG_TEST_CHILD_RECEIPT"
 
 def _fake_native_coding_cli(
     path: Path, *, adapter: str, endpoint: str, ambient: dict[str, str],
+    coding_hold_seconds: int = 0,
 ) -> None:
     """One real executable with adapter-specific probe and coding branches."""
     expected = {
@@ -924,7 +953,7 @@ def _fake_native_coding_cli(
         "FIXTURE_SECRET_KEY": ambient["FIXTURE_SECRET_KEY"],
     }
     template = r'''#!__PYTHON__
-import json, os, sys, urllib.parse, urllib.request
+import json, os, sys, time, urllib.parse, urllib.request
 from codegrinder.interfaces import (
     FIXTURE_PROBE_COMMAND, FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV,
 )
@@ -1006,6 +1035,7 @@ with open(child_receipt_path, "w", encoding="utf-8") as handle:
     }, handle, sort_keys=True)
 if "FIXTURE_BUCKET" not in os.environ:
     raise SystemExit(23)
+time.sleep(__CODING_HOLD__)
 if adapter == "codex":
     print(json.dumps({"type": "thread.started", "thread_id": "coding-thread"}))
     print(json.dumps({"type": "turn.started"}))
@@ -1024,6 +1054,7 @@ else:
         template.replace("__PYTHON__", sys.executable)
         .replace("__ADAPTER__", repr(adapter))
         .replace("__EXPECTED__", repr(expected))
+        .replace("__CODING_HOLD__", repr(coding_hold_seconds))
     )
     path.write_text(script)
     path.chmod(0o755)
@@ -1697,6 +1728,77 @@ def test_engine_pi_close_failure_after_spawn_requires_observed_exit(
             fixup_number=entry["fixups"], attempt_id=attempt_id,
         )
         assert not report.exists()
+
+
+@pytest.mark.parametrize(("adapter_factory", "adapter_name"), _F2_ADAPTERS)
+@pytest.mark.parametrize(("stage", "kind"), [("CODE", "code"), ("CODE_FIXUP", "fixup")])
+def test_engine_real_native_child_obeys_coding_deadline(
+    tmp_path, adapter_factory, adapter_name, stage, kind,
+):
+    with HealthServer() as health:
+        probe_receipt = tmp_path / f"{adapter_name}-{kind}-probe.json"
+        child_receipt = tmp_path / f"{adapter_name}-{kind}-child.json"
+        ambient = {
+            **_ambient(health.endpoint),
+            _PROBE_RECEIPT_ENV: str(probe_receipt),
+            _CHILD_RECEIPT_ENV: str(child_receipt),
+        }
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        cli = tmp_path / f"{adapter_name}-{kind}-deadline"
+        _fake_native_coding_cli(
+            cli, adapter=adapter_name, endpoint=health.endpoint,
+            ambient=ambient, coding_hold_seconds=60,
+        )
+        orchestrator = _orchestrator(
+            tmp_path, gitrepo, _spec(), runtime, adapter_factory(str(cli)), fixtures=True,
+        )
+        orchestrator.context = replace(
+            orchestrator.context,
+            coding_settings=CodingSettings(
+                backoff=BackoffSettings(enabled=False), timeout_seconds=2,
+            ),
+        )
+        orchestrator._begin_attempt("P1", stage)
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        child = None
+        try:
+            error_type = CodexCodingError if adapter_name == "codex" else PiAdapterError
+            error_code = "CODEX_CODING_TIMEOUT" if adapter_name == "codex" else "PI_TIMEOUT"
+            with engine.single_runner(tmp_path / "state"):
+                with pytest.raises(error_type, match=error_code):
+                    orchestrator._coding(gitrepo.root, "P1", kind, "implement")
+            child = _wait_for_receipt(child_receipt)
+            entry = orchestrator.entry("P1")
+            execution = entry["execution"]
+            attempt_id = execution["id"]
+            assert json.loads(probe_receipt.read_text())["status"] == 200
+            assert [path for path, _host in health.requests] == ["/health"]
+            assert entry["step_attempt_counts"]["code"] == 1
+            assert len([item for item in entry["step_attempt_admissions"]
+                        if item["attempt_id"] == attempt_id]) == 1
+            assert execution["coding_timeout_seconds"] == 2
+            assert execution["launch_state"] == "LAUNCHED"
+            assert execution["process"]["pid"] == child["pid"]
+            assert execution["result"] is None
+            assert "coding_results" not in entry
+            assert "provider_backoff" not in entry
+            operation = FixtureStore(tmp_path / "state").read_operation(attempt_id)
+            assert process_status(operation["workload"]["process"]) == "EXITED"
+            assert operation["phase"] == FixturePhase.CLEANED.value
+            assert operation["error"]["code"] == "FIXTURE_WORKLOAD_LAUNCH_FAILED"
+            assert not report_path(
+                orchestrator.artifact("P1"), phase=kind,
+                fixup_number=entry["fixups"], attempt_id=attempt_id,
+            ).exists()
+        finally:
+            if child is None and child_receipt.exists():
+                child = json.loads(child_receipt.read_text())
+            if child is not None:
+                identity = orchestrator.entry("P1")["execution"].get("process")
+                if identity and process_status(identity) == "ACTIVE":
+                    os.killpg(child["pid"], signal.SIGKILL)
 
 
 @pytest.mark.parametrize(("adapter_factory", "adapter_name"), _F2_ADAPTERS)
@@ -2383,6 +2485,61 @@ def test_probe_process_feeds_bounded_stdin_and_closes_it(tmp_path):
         timeout_seconds=20,
     )
     assert output == prompt
+
+
+@pytest.mark.parametrize(("argv", "prompt"), [
+    ([sys.executable, "-c", "import sys; sys.exit(23)"], "probe"),
+    ([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\xff')"], "probe"),
+    (["/no-such-codegrinder-probe-executable"], "probe"),
+    ([sys.executable, "-c", "pass"], "\ud800"),
+])
+def test_probe_process_rejects_nonzero_malformed_and_unlaunched_children(
+    tmp_path, argv, prompt,
+):
+    with pytest.raises(FixtureProbeFailure) as failure:
+        run_probe_process(
+            argv, cwd=tmp_path, input_text=prompt,
+            environment={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            timeout_seconds=5,
+        )
+    assert failure.value.quiescent is True
+
+
+def test_probe_process_capture_failure_reaps_real_child(tmp_path, monkeypatch):
+    import codegrinder.adapters.native_probe as native_probe
+
+    pid_file = tmp_path / "probe-pid"
+    script = (
+        "import os, sys, time; "
+        "open(sys.argv[1], 'w').write(str(os.getpid())); "
+        "time.sleep(30)"
+    )
+    original = native_probe._pump_probe_pipes
+
+    def fail_after_child_receipt(process, input_bytes, timeout_seconds):
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert pid_file.exists()
+        raise native_probe._ProbeCaptureIO()
+
+    monkeypatch.setattr(native_probe, "_pump_probe_pipes", fail_after_child_receipt)
+    try:
+        with pytest.raises(FixtureProbeFailure) as failure:
+            run_probe_process(
+                [sys.executable, "-c", script, str(pid_file)], cwd=tmp_path,
+                input_text="probe", environment=dict(os.environ), timeout_seconds=5,
+            )
+        assert failure.value.quiescent is True
+        with pytest.raises(ProcessLookupError):
+            os.killpg(int(pid_file.read_text()), 0)
+    finally:
+        monkeypatch.setattr(native_probe, "_pump_probe_pipes", original)
+        if pid_file.exists():
+            try:
+                os.killpg(int(pid_file.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def test_unknown_probe_process_retains_uncertain_without_cleanup_or_retry(tmp_path):

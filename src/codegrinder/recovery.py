@@ -169,7 +169,22 @@ PUBLISH_RECOVERY_CODES = frozenset({
 })
 
 
+def initial_publication_retry_candidate(entry: dict) -> bool:
+    """Only an unbound initial publication stopped before any commit/push intent."""
+    record = entry.get("execution")
+    return (
+        isinstance(record, dict) and record.get("status") == "FAILED"
+        and record.get("stage") == "PUBLISH"
+        and record.get("reason_code") == "PUBLISH_PR_IDENTITY_MISMATCH"
+        and "publication" not in record
+        and all(entry.get(key) is None for key in ("pr_number", "pr_url", "published_head"))
+        and entry.get("stage") in ("STOPPED", "PUBLISH")
+    )
+
+
 def publication_recovery_candidate(entry: dict) -> bool:
+    if initial_publication_retry_candidate(entry):
+        return True
     record = entry.get("execution")
     return (
         isinstance(record, dict) and record.get("status") == "FAILED"

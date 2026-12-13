@@ -313,6 +313,7 @@ def _configuration_summary(snapshot: DiagnosticSnapshot, *, details: bool, overv
             f"  Roadmap: {_path_label(snapshot.roadmap)}",
             f"  TOML merge mode override: {config.merge_mode or 'N/A (inherit roadmap)'}",
             f"  Convergence reassessment after cycles: {config.reassessment_after_cycles or 'disabled'}",
+            f"  Coding timeout: {config.coding_settings.timeout_seconds}s (CODE and CODE_FIXUP)",
             f"  Coding provider backoff: {'enabled (supporting adapters)' if config.coding_settings.backoff.enabled else 'disabled'}",
             f"    Initial delay: {config.coding_settings.backoff.initial_delay_seconds}s; multiplier: {config.coding_settings.backoff.multiplier}",
             f"    Maximum delay: {config.coding_settings.backoff.max_delay_seconds}s; window: {config.coding_settings.backoff.max_elapsed_seconds}s; jitter: {config.coding_settings.backoff.jitter}",
@@ -463,6 +464,14 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig, state_dir: Path |
     for key, label in (("blocked_reason", "Blocked reason"), ("stopped_reason", "Stopped reason")):
         if key in entry:
             lines.append(f"  {label}: {_error_code(entry[key])}")
+    reconciliation = entry.get("base_reconciliation")
+    if isinstance(reconciliation, dict):
+        lines.append(f"  Base reconciliation: {safe_text(reconciliation.get('phase'))} (saved; not reverified)")
+        lines.append(f"    Source attempt: {safe_text(reconciliation.get('source_attempt_id'))}")
+        lines.append("    Receipt: artifacts/<worktree label>/base-reconciliations/<source attempt>.json (private)")
+    history = entry.get("base_reconciliation_history")
+    if isinstance(history, list) and history:
+        lines.append(f"  Published base reconciliations: {len(history)} (saved; not reverified)")
     backoff = entry.get("provider_backoff")
     if isinstance(backoff, dict):
         lines.append(f"  Provider backoff status: {safe_text(backoff.get('status'))}")

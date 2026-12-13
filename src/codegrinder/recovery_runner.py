@@ -14,7 +14,7 @@ from typing import Any, NoReturn
 
 from .interfaces import CodingResult
 from . import (
-    blocker_handler, coding_recovery, config_history, hosted_ci, merge_execution,
+    base_reconciliation, blocker_handler, coding_recovery, config_history, hosted_ci, merge_execution,
     parallel_review, protocol_retry, provider_backoff, publication,
 )
 from .coding_reports import CodingReportError, verified_report
@@ -25,7 +25,7 @@ from .preflight import preflight_failure_reason, safe_preflight_code
 from .selection import roadmap_hold_reason
 from .recovery import (
     RecoveryError, preflight_retry_candidate, process_status, validate_attempt, worktree_snapshot,
-    verification_retry_candidate, publication_recovery_candidate,
+    verification_retry_candidate, publication_recovery_candidate, initial_publication_retry_candidate,
 )
 
 
@@ -167,6 +167,8 @@ class RecoveryCoordinator:
         pid = pr["id"]
         ent = self.c.entry(pid)
         wt = self.c.wt(pid)
+        if base_reconciliation.publication_candidate(record):
+            return base_reconciliation.complete_publication(self.c, pr, record)
         sha, previous = publication.prove_publication(self.c, pr, record, git_fn=git)
         validate_paths(modified_paths(wt, self.c.config["base_branch"]), pr["allowed_paths"])
         intent = record.get("publication") or {}
@@ -199,6 +201,7 @@ class RecoveryCoordinator:
                 code = "PUBLISH_EVIDENCE_UNAVAILABLE"
             self.block(pid, "RECOVERY_" + code)
         ent.update({"pr_number": info["number"], "pr_url": info["url"], "published_head": sha})
+        base_reconciliation.finish(self.c, pid, sha)
         if ent["stage"] != "REVIEW":
             ent.pop("hosted_ci", None)
             ent.pop("review_observation", None)
@@ -255,6 +258,49 @@ class RecoveryCoordinator:
                 refuse("RECOVERY_PUBLISH_STOP_UNPROVEN")
         elif ent["stage"] != "PUBLISH" or ent.get("stopped_reason") is not None:
             refuse("RECOVERY_PUBLISH_STOP_UNPROVEN")
+        if initial_publication_retry_candidate(ent):
+            # The former lookup rejected historical CLOSED rows before
+            # staging or pushing. Re-admit only the exact verified candidate
+            # and only if the live branch is absent and its PR history is
+            # exclusively closed/unmerged. The normal PUBLISH owns all
+            # mutations and repeats identity/scope checks.
+            from .engine import git, run
+            try:
+                wt = self.c.wt(pid)
+                branch = self.c._branch(pid)
+                base = self.c.config["base_branch"]
+                if (wt.resolve() != wt or not (wt / ".git").exists()
+                        or git(wt, "branch", "--show-current") != branch):
+                    raise publication.PublicationError("PUBLISH_WORKTREE_INVALID")
+                verify_id, baseline = publication.verified_baseline(self.c, pr, record)
+                if worktree_snapshot(wt, git) != baseline:
+                    raise publication.PublicationError("PUBLISH_VERIFIED_CANDIDATE_CHANGED")
+                repository = publication.origin_repository(wt, git)
+                observed = publication.lookup_pr(wt, branch, repository, run)
+                if (not publication.closed_history_reusable(observed, branch=branch, base=base)
+                        or publication.remote_head(wt, branch, git) is not None):
+                    raise publication.PublicationError("PUBLISH_CLOSED_HISTORY_CONFLICT")
+                if worktree_snapshot(wt, git) != baseline:
+                    raise publication.PublicationError("PUBLISH_VERIFIED_CANDIDATE_CHANGED")
+            except (publication.PublicationError, RecoveryError, PromptArtifactError,
+                    OSError, ValueError, TypeError, KeyError, StopWorkflow, subprocess.TimeoutExpired) as exc:
+                code = str(exc).split(":", 1)[0]
+                if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code):
+                    code = "PUBLISH_EVIDENCE_UNAVAILABLE"
+                refuse("RECOVERY_" + code)
+            ent["initial_publication_reconciliation"] = {
+                "attempt_id": attempt_id, "verify_attempt": verify_id,
+                "prior_closed_pr": observed["number"], "branch": branch, "base": base,
+            }
+            if ent["stage"] == "STOPPED":
+                ent.pop("stopped_reason", None)
+                self.c.transition(pid, "PUBLISH", f"RECOVERY_PUBLISH_CLOSED_HISTORY: {attempt_id}")
+            else:
+                self.c.save()
+            self.c._failed_attempt_retries[pid] = attempt_id
+            self.c.logs.emit("RECOVERY_PUBLISH_CLOSED_HISTORY", pr_id=pid, step="publish",
+                             state="PUBLISH", disposition="SUCCEEDED")
+            return
         try:
             info, sha = self.confirmed_publication(pr, record)
         except (publication.PublicationError, RecoveryError, PromptArtifactError,
@@ -270,6 +316,7 @@ class RecoveryCoordinator:
             "head": sha, "pr_number": info["number"], "verify_attempt": ent.get("latest_verify_attempt"),
         }
         ent.update({"pr_number": info["number"], "pr_url": info["url"], "published_head": sha})
+        base_reconciliation.finish(self.c, pid, sha)
         ent.pop("stopped_reason", None)
         ent.pop("hosted_ci", None)
         ent.pop("review_observation", None)
@@ -302,11 +349,11 @@ class RecoveryCoordinator:
             ):
                 self.block(pid, "RECOVERY_TRANSITION_WORKTREE_CHANGED")
             if previous in {"CODE", "CODE_FIXUP"}:
-                from .engine import modified_paths, validate_paths, StopWorkflow
+                from .engine import validate_paths, StopWorkflow
                 pr = next(item for item in self.c.config["prs"] if item["id"] == pid)
                 try:
                     validate_paths(
-                        modified_paths(self.c.wt(pid), self.c.config["base_branch"]),
+                        base_reconciliation.modified_paths(self.c, pid, self.c.wt(pid)),
                         pr["allowed_paths"],
                     )
                 except StopWorkflow:
@@ -379,7 +426,7 @@ class RecoveryCoordinator:
         self.resolved(pid, "COMMITTED_TRANSITION_RECONCILED", retry=False)
 
     def _same_stage(self, pr: dict, record: dict) -> None:
-        from .engine import modified_paths, validate_paths, StopWorkflow
+        from .engine import validate_paths, StopWorkflow
         pid = pr["id"]
         original = record["stage"]
         baseline = record.get("baseline")
@@ -398,7 +445,7 @@ class RecoveryCoordinator:
                     self.block(pid, "RECOVERY_CODING_HEAD_CHANGED")
                 try:
                     validate_paths(
-                        modified_paths(self.c.wt(pid), self.c.config["base_branch"]),
+                        base_reconciliation.modified_paths(self.c, pid, self.c.wt(pid)),
                         pr["allowed_paths"],
                     )
                 except StopWorkflow:
@@ -423,7 +470,7 @@ class RecoveryCoordinator:
                 self.block(pid, "RECOVERY_CODING_OUTCOME_UNKNOWN")
             try:
                 validate_paths(
-                    modified_paths(self.c.wt(pid), self.c.config["base_branch"]),
+                    base_reconciliation.modified_paths(self.c, pid, self.c.wt(pid)),
                     pr["allowed_paths"],
                 )
             except StopWorkflow:
@@ -464,6 +511,18 @@ class RecoveryCoordinator:
             self.resolved(pid, "SAFE_STEP_RETRY", retry=True)
             return
         if original == "PUBLISH":
+            if (base_reconciliation.KEY in self.c.entry(pid) and record.get("publication") is None):
+                # The verified index is already staged; no commit/ref/push can
+                # have occurred before the reconciliation publication intent.
+                if current != baseline:
+                    self.block(pid, "RECOVERY_BASE_RECONCILIATION_CANDIDATE_CHANGED")
+                try:
+                    publication.verified_baseline(self.c, pr, record)
+                    base_reconciliation.check_candidate(self.c, pid, self.c.wt(pid), resolved=True)
+                except (ValueError, OSError, RuntimeError, StopWorkflow):
+                    self.block(pid, "RECOVERY_BASE_RECONCILIATION_VERIFY_INVALID")
+                self.resolved(pid, "BASE_RECONCILIATION_PUBLISH_RETRY", retry=True)
+                return
             self.reconcile_publish(pid)
             self.resolved(pid, "PUBLISHED_PR_RECONCILED", retry=False)
             return
@@ -791,6 +850,15 @@ class RecoveryCoordinator:
             pid = pr["id"]
             ent = self.c.state["prs"].get(pid, {})
             record = ent.get("execution")
+            ref = ent.get(base_reconciliation.KEY)
+            if isinstance(ref, dict) and ref.get("phase") == "PREPARED":
+                base_reconciliation.prepare_pending(self.c, pid)
+                continue
+            if (base_reconciliation.publication_candidate(record)
+                    and record.get("status") == "FAILED" and ent.get(base_reconciliation.KEY) is not None):
+                if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
+                    self.recover_failed_publication(pr, record)
+                continue
             if record is None and ent.get("stage") in {
                 "CODE", "CODE_FIXUP", "VERIFY", "PUBLISH", "WAIT_CI", "REVIEW", "REPLAN", "BLOCKER",
             }:

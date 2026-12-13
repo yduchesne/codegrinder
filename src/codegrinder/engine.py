@@ -62,7 +62,7 @@ from .selection_override import (
 from .recovery import RecoveryError, process_identity, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
 from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, pending_prompt, validate_resume
-from . import roadmap_amendment, roadmap_decomposition
+from . import roadmap_amendment, roadmap_decomposition, base_reconciliation
 from . import (
     blocker_handler, budget_recovery, coding_recovery, convergence, hosted_ci, merge_execution, parallel_review,
     protocol_retry, provider_backoff, recovery_guidance,
@@ -516,6 +516,7 @@ class DefaultOrchestrator:
             "definition_sha256": context.configuration_definition_sha256,
             "definition_data": context.configuration_definition_data,
             "reassessment_after_cycles": context.reassessment_after_cycles,
+            "coding_timeout_seconds": context.coding_settings.timeout_seconds,
             "authoring_guide": guide_revision,
         }
         self.configuration_revision, configuration_changed = config_history.remember(
@@ -1217,7 +1218,7 @@ class DefaultOrchestrator:
 
     def _coding_with_fixtures(
         self, wt: Path, pid: str, kind: str, prompt: str, *,
-        requirements: list[str], sources: list[dict] | None = None,
+        requirements: list[str], timeout: int, sources: list[dict] | None = None,
     ) -> CodingResult:
         runtime = self.fixture_runtime
         if runtime is None:
@@ -1315,12 +1316,12 @@ class DefaultOrchestrator:
                     raise FixtureCodingError(
                         "FIXTURE_QUALIFICATION_FAILED: coding environment is not qualified"
                     )
-                self._update_attempt(pid, launch_state="LAUNCHING")
+                self._update_attempt(pid, launch_state="LAUNCHING", coding_timeout_seconds=timeout)
                 return coder.execute(CodingTask(
                     worktree=wt, pr_id=pid, phase=kind, prompt=prompt,
                     artifacts=self.artifact(pid), state_dir=self.state_dir,
                     fixup_number=self.entry(pid)["fixups"],
-                    timeout_seconds=self.config["command_timeout_seconds"],
+                    timeout_seconds=timeout,
                     on_progress=lambda event: self._coding_progress(pid, kind, event),
                     attempt_id=attempt_id,
                     on_process_started=started_callback,
@@ -1368,10 +1369,11 @@ class DefaultOrchestrator:
                 sources: list[dict] | None = None) -> CodingResult:
         if self.coder is None:
             raise StopWorkflow("AGENT_NOT_CONFIGURED: code")
+        timeout = self.context.coding_settings.timeout_seconds
         requirements = self._fixture_requirements(pid)
         if requirements:
             return self._coding_with_fixtures(
-                wt, pid, kind, prompt, requirements=requirements, sources=sources,
+                wt, pid, kind, prompt, requirements=requirements, timeout=timeout, sources=sources,
             )
 
         def progress(event: CodingProgress) -> None:
@@ -1407,7 +1409,9 @@ class DefaultOrchestrator:
             pid, "code", selected=selected, matched_threshold=matched,
         )
         if attempt_id:
-            self._update_attempt(pid, launch_state="LAUNCHING")
+            # Record the actual deadline before launch. Later TOML edits affect
+            # only future coding attempts, not this attempt's evidence.
+            self._update_attempt(pid, launch_state="LAUNCHING", coding_timeout_seconds=timeout)
         self.logs.emit("STEP_START", pr_id=pid, step=kind,
                        state=self.entry(pid)["stage"], disposition="STARTED")
         started = time.monotonic()
@@ -1416,7 +1420,7 @@ class DefaultOrchestrator:
                 worktree=wt, pr_id=pid, phase=kind, prompt=prompt,
                 artifacts=self.artifact(pid), state_dir=self.state_dir,
                 fixup_number=self.entry(pid)["fixups"],
-                timeout_seconds=self.config["command_timeout_seconds"],
+                timeout_seconds=timeout,
                 on_progress=progress, attempt_id=attempt_id,
                 on_process_started=callback, prompt_input=item, **self._health_options(pid, coder),
             ))
@@ -1695,7 +1699,16 @@ Base branch: {self.config['base_branch']}."""
         if reassess:
             self.logs.emit("CONVERGENCE_REASSESSMENT", pr_id=pid, step="replan",
                            state="REPLAN", disposition="REQUIRED", correction_cycle=revision)
+        merge_context = base_reconciliation.active(self, pid)
+        merge_notice = ""
+        if merge_context is not None:
+            merge_notice = ("BASE RECONCILIATION: the worktree contains a prepared three-way merge tree. "
+                            "HEAD is still the previous published candidate. Preserve the pinned base's changes "
+                            "and resolve all conflicts within the PR scope; do not change Git refs or commit. "
+                            "Inspect the pinned base and the original plan/feedback, not only the old HEAD. "
+                            "A revised plan must address the reconciliation and every inherited obligation.\n")
         prompt = f"""You are the PLANNER for CORRECTION CYCLE {revision} of PR {pid}.
+{merge_notice}
 You are NOT the coding agent. Examine the actual repository/worktree, the previous
 frozen plan, compact prior-feedback index and CURRENT REVIEW/TEST OBSERVATIONS.
 Historical feedback, plans and proposals are pinned under {self.artifact(pid)}.
@@ -1764,9 +1777,11 @@ Original guide sources in priority order:
         )
         try:
             markdown = validate_plan(result)
-            if (feedback.get("source") == "operator_coding_recovery"
+            if (feedback.get("source") in ("operator_coding_recovery", "base_reconciliation")
                     and markdown.strip() == previous_plan.strip()):
-                raise PlanningBlocked("PLANNING_BLOCKED: operator coding recovery requires a revised plan")
+                raise PlanningBlocked("PLANNING_BLOCKED: operator coding recovery requires a revised plan"
+                                      if feedback.get("source") == "operator_coding_recovery"
+                                      else "PLANNING_BLOCKED: base reconciliation requires a revised plan")
         except PlanningBlocked as exc:
             blocker_handler.record_planning_block(self, pid, "REPLAN", str(exc))
             raise
@@ -1811,6 +1826,12 @@ Leave changed files in this worktree. End with a nonempty final text report,
 even when no additional edits were needed. Report exact commands and results
 (including achieved coverage where applicable). Codegrinder independently
 executes VERIFY, then owns commits, pushes, review coordination and merge."""
+        merge_context = base_reconciliation.active(self, pid)
+        if merge_context is not None:
+            directive += ("\nThe worktree is a prepared three-way merge against pinned base "
+                          + merge_context["target"] + ". HEAD is still the old published commit. "
+                          "Resolve every conflict and preserve base-only files exactly; do not merge, "
+                          "rebase, reset or move refs. Codegrinder owns the final two-parent commit.")
         if fixup:
             if plan_name != f"plan-fixup-{self.entry(pid)['fixups']}.md":
                 raise StopWorkflow("FIXUP_PLAN_NOT_APPROVED")
@@ -1846,10 +1867,19 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
 
     def verify(self, pr: dict, wt: Path):
         pid = pr["id"]
-        changed = modified_paths(wt, self.config["base_branch"])
+        merge_context = base_reconciliation.check_candidate(self, pid, wt)
+        changed = base_reconciliation.modified_paths(self, pid, wt)
         validate_paths(changed, pr["allowed_paths"])
         if not changed:
             raise StopWorkflow("NO_CHANGE: PR branch has no changes")
+        if merge_context is not None and not base_reconciliation.diff_valid(wt, merge_context["target"]):
+            self._record_step_result(pid, stage="VERIFY", outcome="NEGATIVE", verdict="CHECKS_FAILED")
+            self._start_replan(pid, source="deterministic_checks",
+                               summary="Reconciled candidate has unresolved conflict markers or invalid diff",
+                               findings=[{"id": "BASE-DIFF", "severity": "high", "file": "<repository>",
+                                          "description": "git diff --check against the pinned base failed.",
+                                          "required_fix": "Resolve all conflict markers and invalid diff hunks; preserve both sides."}])
+            return
         ent = self.entry(pid)
         record = ent.get("execution")
         attempt_id = (record["id"] if isinstance(record, dict) and record.get("status") == "RUNNING"
@@ -1930,6 +1960,9 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
 
     def publish(self, pr: dict, wt: Path, branch: str):
         pid = pr["id"]
+        if base_reconciliation.KEY in self.entry(pid):
+            base_reconciliation.publish(self, pr, wt)
+            return
         base = self.config["base_branch"]
         ent = self.entry(pid)
         record = ent.get("execution")
@@ -1955,6 +1988,12 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             # is never proof of absence; an existing PR must match saved identity.
             repository = publication.origin_repository(wt, git)
             existing = publication.lookup_pr(wt, branch, repository, run)
+            before_push = publication.remote_head(wt, branch, git)
+            if (number is None and prior_head is None and url is None and before_push is None
+                    and publication.closed_history_reusable(existing, branch=branch, base=base)):
+                # A fresh, unbound cycle may reuse the branch name after
+                # an exclusively closed/unmerged history and deleted ref.
+                existing = None
             if existing is not None:
                 publication.check_identity(existing, sha=parent, branch=branch, base=base,
                                            number=number, url=url)
@@ -1964,7 +2003,6 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                 number, url = existing["number"], existing["url"]
             elif number is not None:
                 raise publication.PublicationError("PUBLISH_CONFIRMATION_UNAVAILABLE")
-            before_push = publication.remote_head(wt, branch, git)
             if before_push is not None and before_push != parent:
                 raise publication.PublicationError(
                     f"PUBLISH_REMOTE_HEAD_MISMATCH: expected_head={parent} observed_head={before_push}")
@@ -2004,7 +2042,8 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                     f"PUBLISH_REMOTE_HEAD_MISMATCH: expected_head={sha} observed_head={remote}")
             if existing is None:
                 # Recheck after the push, in case a PR appeared meanwhile.
-                existing = publication.lookup_pr(wt, branch, repository, run)
+                existing = publication.lookup_pr(wt, branch, repository, run,
+                                                 ignore_closed_history=True)
                 if existing is not None:
                     publication.check_identity(existing, sha=sha, branch=branch, base=base,
                                                number=number, url=url)
@@ -2098,8 +2137,10 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             hosted_ci._identity(self, pid, wt)
         revision = self.entry(pid)["fixups"] + 1
         history = self._feedback_history(pid, revision - 1, sources)
+        reconciliation_notice = base_reconciliation.review_context(self, pid, wt, sources)
         review_plan_path = self.artifact(pid) / f"review-plan-{revision}.md"
         prompt = f"""You are an INDEPENDENT READ-ONLY REVIEWER of PR {pid}, SHA {before}.
+{reconciliation_notice}
 {convergence.REVIEW_CONTRACT}
 {convergence.DEFECT_CLASS_CONTRACT}
 {convergence.ORACLE_CONTRACT}
@@ -2217,6 +2258,10 @@ Original guide sources in priority order:
         info = merge_execution.read_pr(self, pid, wt, repo)
         if info["state"] == "MERGED":
             return merge_execution.complete(self, pid, info)
+        if (info.get("mergeable") == "CONFLICTING" or info.get("mergeStateStatus") == "DIRTY") and (
+            info.get("autoMergeRequest") is None and not ent.get("merge_requested")
+        ):
+            raise OutcomeBlocked(base_reconciliation.STOP)
         checks_command = ["gh", "pr", "checks", str(ent["pr_number"]),
                           "--json", "name,bucket,link"]
         if repo is not None:
@@ -2300,6 +2345,9 @@ Original guide sources in priority order:
             sources = []
             prompt = self.coding_prompt(pr, True, sources=sources)
             self._coding(wt, pid, "fixup", prompt, sources=sources)
+            if base_reconciliation.KEY in self.entry(pid):
+                base_reconciliation.check_candidate(self, pid, wt)
+                validate_paths(base_reconciliation.modified_paths(self, pid, wt), pr["allowed_paths"])
             self.transition(pid, "VERIFY")
         elif stage == "FIXUP":
             # Older persisted FIXUP states invoked the coding agent directly.
@@ -2339,6 +2387,11 @@ Original guide sources in priority order:
                 return True
             check_pending_resume(self, pid)
             blocker_handler.check_pending_planning(self, pid)
+        if base_reconciliation.KEY in self.entry(pid):
+            base_reconciliation.check_candidate(self, pid, self.wt(pid))
+            validate_paths(base_reconciliation.modified_paths(self, pid, self.wt(pid)), pr["allowed_paths"])
+            if stage == "VERIFY":
+                base_reconciliation.stage_for_verify(self, pid, self.wt(pid))
         self._stage_authentication(pid, stage)
         self._begin_attempt(pid, stage)
         try:
@@ -2369,6 +2422,7 @@ Original guide sources in priority order:
             if self.entry(pid)["execution"].get("step_result") is None:
                 verdict = (
                     "MAX_ATTEMPTS_REACHED" if isinstance(exc, AttemptBudgetBlocked) else
+                    base_reconciliation.STOP if str(exc) == base_reconciliation.STOP else
                     "REQUIRED_CI_FAILED" if stage == "WAIT_MERGE" else "BLOCKED"
                 )
                 self._record_step_result(
@@ -2591,11 +2645,18 @@ Original guide sources in priority order:
         """Re-enter hosted qualification after an explicitly authorized stop."""
         return self.run(pr_id=pr_id, resume_hosted_ci=True)
 
+    def resume_base(self, *, pr_id: str, prompt: bytes | None = None) -> int:
+        """Integrate a newer base into the same published PR, then continue."""
+        return self.run(pr_id=pr_id, resume_prompt=prompt, reconcile_base=True)
+
     def run(self, *, pr_id: str | None = None, force: bool = False,
             resume_prompt: bytes | None = None, resume_hosted_ci: bool = False,
-            resume_planning: bool = False) -> int:
+            resume_planning: bool = False, reconcile_base: bool = False) -> int:
         """Preflight, optional explicit selection/supersession/continuation, then run."""
-        planning = resume_planning or resume_prompt is not None
+        planning = resume_planning or (resume_prompt is not None and not reconcile_base)
+        if reconcile_base and (pr_id is None or force or planning or resume_hosted_ci
+                               or self.context.roadmap_decomposition is not None):
+            raise StopWorkflow("BASE_RECONCILIATION_SELECTION_INVALID")
         if resume_hosted_ci and (pr_id is None or force or planning):
             raise StopWorkflow("RESUME_SELECTION_INVALID")
         if planning and (pr_id is None or force):
@@ -2613,7 +2674,29 @@ Original guide sources in priority order:
         self.logs.emit("WORKFLOW_START", state="PREFLIGHT", disposition="STARTED")
         try:
             try:
-                if resume_hosted_ci:
+                if reconcile_base:
+                    assert pr_id is not None
+                    runner_lock.require(self.state_dir)
+                    pr = selected_pr(self.config, self.state, pr_id, check_dependencies=False)
+                    conflicts = selection_conflicts(self.config, self.state, pr_id)
+                    if any(c["pr_id"] != pr_id for c in conflicts):
+                        raise StopWorkflow("BASE_RECONCILIATION_OTHER_PR_ACTIVE")
+                    checkpoint = self.state["prs"].get(pr_id, {})
+                    if base_reconciliation.KEY in checkpoint:
+                        raise StopWorkflow("BASE_RECONCILIATION_ALREADY_ADMITTED_USE_RUN")
+                    if not base_reconciliation.eligible_stage(checkpoint):
+                        raise StopWorkflow("BASE_RECONCILIATION_CHECKPOINT_INVALID")
+                    self._check_authentication((GITHUB,), refresh=False, force=True)
+                    self.recover_interrupted()
+                    self._check_authentication(self._auth_targets(), refresh=True, force=True)
+                    self.preflight()
+                    self.reconcile_completed()
+                    pr = selected_pr(self.config, self.state, pr_id)
+                    following = self.next_pr()
+                    if following is None or following["id"] != pr_id:
+                        raise StopWorkflow("BASE_RECONCILIATION_NOT_NEXT_PR")
+                    base_reconciliation.admit(self, pr, resume_prompt)
+                elif resume_hosted_ci:
                     assert pr_id is not None
                     self._check_authentication((GITHUB,), refresh=False, force=True)
                     hosted_ci.validate_resume(self, pr_id)
@@ -2683,7 +2766,7 @@ Original guide sources in priority order:
                     self.recover_interrupted()
                     self._check_initial_roadmap_hold()
                     hint = recovery_guidance.workflow_hint(self.state, self.config["prs"])
-                    if hint.action in ("plan", "ci", "coding"):
+                    if hint.action in ("plan", "ci", "coding", "base"):
                         raise StopWorkflow("OPERATOR_RESUME_REQUIRED: saved workflow needs explicit continuation")
                     self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()
@@ -2714,11 +2797,11 @@ Original guide sources in priority order:
                                error_code=safe_error_code(exc))
                 print(f"STOP: {exc}", file=sys.stderr)
                 self._print_recovery(pr_id, error=exc,
-                                     requested="ci" if resume_hosted_ci else "plan" if planning else "run")
+                                     requested="base" if reconcile_base else "ci" if resume_hosted_ci else "plan" if planning else "run")
                 return 2
             if self.state.pop("authentication_suspension", None) is not None:
                 self.save()
-            if pr_id is None:
+            if pr_id is None or reconcile_base:
                 result = self.process(follow=True, max_wait_minutes=None)
             else:
                 result = self.process(follow=True, max_wait_minutes=None, selected_pr_id=pr_id)

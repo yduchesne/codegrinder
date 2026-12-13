@@ -114,7 +114,9 @@ authentication, a roadmap, or an authoring guide.
         │   ├── general.prompt.txt
         │   └── replan/
         │       └── general.prompt.txt
-        └── review/
+        ├── review/
+        │   └── general.prompt.txt
+        └── blocker/
             └── general.prompt.txt
 ```
 
@@ -123,7 +125,12 @@ defaults; the example roadmap and authoring guide paths are commented out
 until you configure them. Only the roadmap path must be supplied. The packaged
 planning authoring guide and supported supplemental templates are copied
 byte-for-byte, preserving their relative paths and filenames.
-The copies become project-local overrides.
+The copies become project-local overrides. Review and commit the nonsecret
+`grind.toml` and `.codegrinder/` directory to source control alongside the
+roadmap so the project's instructions are reproducible. Do not ignore the
+entire `.codegrinder/` directory or store credentials there. Runtime state,
+worktrees, session traces and logs remain outside the checkout in the
+per-workflow XDG state directory.
 
 Initialization creates missing directories and files only. Existing
 regular files (including customized guides, prompts, and even invalid TOML)
@@ -674,6 +681,12 @@ and [recovery](docs/TROUBLESHOOTING.md#recover-from-a-coding-provider-outage).
 
 ### Continue after a coding failure
 
+CODE and CODE_FIXUP use a four-hour deadline by default (14,400 seconds).
+Set `timeout_seconds` in the existing `[steps.code]` table to override it
+without changing the pinned roadmap. Local Pi/Codex coding timeouts
+are eligible for the same evidence-checked continuation below; see
+[timeout recovery](docs/TROUBLESHOOTING.md#resume-after-a-coding-deadline-expires).
+
 When `grind explain` shows `CODING_RECOVERY_PENDING`, keep the worktree
 and run `grind run` from the same checkout once the coding service is
 available. Codegrinder checks the saved attempt and existing PR, then
@@ -745,3 +758,14 @@ array with unique IDs, severity, category, certainty, evidence references
 and recommended resolution. A provider notice or model assessment is not
 proof of the precise trigger or affected scope.
 See [diagnostic recovery](docs/TROUBLESHOOTING.md#diagnose-a-failed-coding-invocation).
+
+
+### Reconcile a conflicting published PR
+
+If the configured base advances and GitHub reports a conflict, preserve the
+existing worktree and PR. After stopping the runner, use
+`grind resume --pr PR_ID --reconcile-base` with optional `--prompt` or
+`--prompt-file`. The command prepares a three-way merge, allocates a corrective
+plan, runs coding and all independent gates, publishes a two-parent commit
+without rewriting branch history, and continues the roadmap according to
+the existing merge policy. See [reconciliation recovery](docs/TROUBLESHOOTING.md#reconcile-a-published-pr-with-an-advanced-base-branch).

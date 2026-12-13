@@ -20,6 +20,8 @@ _STOPS = {
     "PiCompletionError: PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL": ("pi", "PI_INCOMPLETE"),
     "PiAdapterError: CODING_REPORT_EMPTY": ("pi", "CODING_REPORT_EMPTY"),
     "CodexCodingError: CODEX_CODING_REPORT_MISSING": ("codex", "CODEX_CODING_REPORT_MISSING"),
+    "PiAdapterError: PI_TIMEOUT": ("pi", "PI_TIMEOUT"),
+    "CodexCodingError: CODEX_CODING_TIMEOUT": ("codex", "CODEX_CODING_TIMEOUT"),
 }
 
 
@@ -41,6 +43,10 @@ def _candidate(entry: dict, stops: dict) -> bool:
             and (entry.get("stage") == "STOPPED" or isinstance(pending, dict))
             and isinstance(reason, str) and reason in stops
             and record.get("reason_code") == stops[reason][1]
+            # An orchestrator deadline is distinct from a provider outage or
+            # terminal policy rejection. Do not reinterpret contradictory evidence.
+            and (record.get("reason_code") not in ("PI_TIMEOUT", "CODEX_CODING_TIMEOUT")
+                 or record.get("provider_failure") is None)
             and (reason != "PiCompletionError: PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL"
                  or isinstance(record.get("provider_failure"), dict)
                  and record["provider_failure"].get("stop_reason") == reason
@@ -106,7 +112,8 @@ def _check_inputs(orch: Any, pid: str, entry: dict, manifest: dict, revision: in
 
 
 def _worktree(orch: Any, pr: dict, entry: dict) -> dict:
-    from .engine import git, modified_paths, validate_paths
+    from .engine import git, validate_paths
+    from . import base_reconciliation
 
     pid = pr["id"]
     record = entry["execution"]
@@ -122,9 +129,10 @@ def _worktree(orch: Any, pr: dict, entry: dict) -> dict:
     current = worktree_snapshot(wt, git)
     if current["head"] != baseline["head"]:
         raise ValueError("CODING_RECOVERY_HEAD_CHANGED")
-    paths = modified_paths(wt, orch.config["base_branch"])
+    paths = base_reconciliation.modified_paths(orch, pid, wt)
     # A staged rename can otherwise conceal a deletion outside Allowed Paths.
-    paths.update(filter(None, git(wt, "diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")))
+    if base_reconciliation.KEY not in entry:
+        paths.update(filter(None, git(wt, "diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")))
     validate_paths(paths, pr["allowed_paths"])
     _validate_publication(orch, pid, entry, "REPLAN" if record["stage"] == "CODE_FIXUP" else "PLAN",
                           current["head"])

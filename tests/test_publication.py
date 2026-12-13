@@ -292,6 +292,81 @@ class TestPublication(unittest.TestCase):
                 self.assertEqual(publication.CONFIRM_ATTEMPTS - 1, delay.call_count)
                 self.assertTrue(all(command[:3] == ["gh", "pr", "list"] for command in calls))
 
+    def test_latest_pr_selection_ignores_older_closed_history(self):
+        closed = self.row(number=154, url=URL.replace("155", "154"), state="CLOSED",
+                          headRefOid="a" * 40)
+        opened = self.row()
+        for rows in ([closed, opened], [opened, closed]):
+            def lookup(command, _cwd, **kwargs):
+                return subprocess.CompletedProcess(command, 0, json.dumps(rows), "")
+            self.assertEqual(opened, publication.lookup_pr(
+                self.wt, BRANCH, "github.com/example/repository", lookup))
+            self.assertEqual(opened, publication.lookup_pr(
+                self.wt, BRANCH, "github.com/example/repository", lookup, ignore_closed_history=True))
+
+    def test_closed_history_is_not_an_open_pr_or_merged_history(self):
+        closed = self.row(state="CLOSED")
+        older = self.row(number=154, url=URL.replace("155", "154"), state="CLOSED")
+        def lookup(command, _cwd, **kwargs):
+            return subprocess.CompletedProcess(command, 0, json.dumps([older, closed]), "")
+        self.assertEqual(closed, publication.lookup_pr(
+            self.wt, BRANCH, "github.com/example/repository", lookup))
+        self.assertIsNone(publication.lookup_pr(
+            self.wt, BRANCH, "github.com/example/repository", lookup, ignore_closed_history=True))
+        for state in ("MERGED", "OPEN"):
+            older["state"] = state
+            with self.assertRaisesRegex(publication.PublicationError, "PUBLISH_PR_AMBIGUOUS"):
+                publication.lookup_pr(self.wt, BRANCH, "github.com/example/repository", lookup,
+                                      ignore_closed_history=True)
+
+    def test_closed_history_initial_publication_recovery_preserves_verified_candidate(self):
+        # Model a new cycle with no recorded PR identity, but a closed
+        # predecessor PR on the same branch and no live origin ref.
+        ent = self.worker.entry(self.pid)
+        for key in ("pr_number", "pr_url", "published_head"):
+            ent.pop(key)
+        old_head = self.previous
+        self.previous = None
+        self.remote = None
+        verify = self.verify_record()
+        rec = self.worker._begin_attempt(self.pid, "PUBLISH")
+        self.worker._capture_baseline(self.pid, self.wt)
+        reason = "PUBLISH_PR_IDENTITY_MISMATCH"
+        self.worker._record_step_result(self.pid, execution_status="FAILED",
+                                        failure_category="PROTOCOL", error_code=reason)
+        self.worker._finish_attempt(self.pid, "FAILED", reason)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.worker.stop(self.pid, "StopWorkflow: " + reason)
+        old_audit = self.worker._attempt_path(self.pid, rec["id"]).read_bytes()
+        closed = self.row(number=154, url=URL.replace("155", "154"), state="CLOSED", headRefOid=old_head)
+        created = []
+        def github(command, _cwd, **kwargs):
+            if command[:3] == ["gh", "pr", "create"]:
+                created.append(self.remote)
+                return subprocess.CompletedProcess(command, 0, "", "")
+            self.assertEqual(["gh", "pr", "list"], command[:3])
+            rows = [closed]
+            if created:
+                rows.append(self.row(headRefOid=self.remote))
+            return subprocess.CompletedProcess(command, 0, json.dumps(rows), "")
+        resumed = self.resume()
+        self.recover(resumed, github)
+        self.assertEqual("PUBLISH", resumed.entry(self.pid)["stage"])
+        self.assertEqual(verify["id"], resumed.entry(self.pid)["latest_verify_attempt"])
+        self.assertEqual([], self.pushes)
+        self.assertEqual([], created)
+        self.assertEqual(old_audit, self.worker._attempt_path(self.pid, rec["id"]).read_bytes())
+        self.worker = resumed
+        with (patch.object(engine, "git", side_effect=self.git_boundary),
+              patch.object(engine, "run", side_effect=self.only_gh(github)),
+              patch("codegrinder.publication.sleep")):
+            self.assertTrue(resumed.advance(self.pr))
+        self.assertEqual("REVIEW", resumed.entry(self.pid)["stage"])
+        self.assertEqual(155, resumed.entry(self.pid)["pr_number"])
+        self.assertEqual(self.pushes, created)
+        self.assertEqual(1, len(created))
+        self.assertEqual(old_audit, self.worker._attempt_path(self.pid, rec["id"]).read_bytes())
+
     def test_reconstruct_legacy_all_staged_and_refuse_wrong_parent(self):
         REAL_GIT(self.wt, "add", "--all")
         baseline = worktree_snapshot(self.wt, REAL_GIT)

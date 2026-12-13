@@ -83,6 +83,8 @@ def parser() -> argparse.ArgumentParser:
     supplemental.add_argument("--prompt-file", type=Path, metavar="PATH", help="UTF-8 file with supplemental instructions")
     supplemental.add_argument("--ci", action="store_true",
                               help="Reconcile an eligible REVIEW_STOP or CI stop and wait for hosted CI again")
+    resume.add_argument("--reconcile-base", action="store_true",
+                        help="Integrate the current base into the existing published PR; optional --prompt or --prompt-file")
     resume.add_argument("--decomposition-file", type=Path, metavar="PATH",
                         help="Approve a blocked initial PLAN roadmap decomposition using a JSON transfer manifest")
     resume.add_argument("--merge-mode", choices=MERGE_MODES, help="Override merge policy for this invocation")
@@ -187,6 +189,11 @@ def main(argv: list[str] | None = None) -> int:
             recovery_options = tuple(options)
         if args.command == "run" and args.force and args.pr is None:
             raise ConfigurationError("FORCE_REQUIRES_PR: -f/--force requires --pr")
+        if args.command == "resume" and args.reconcile_base and (
+            args.pr is None or args.ci or args.decomposition_file is not None
+        ):
+            raise ConfigurationError("BASE_RECONCILIATION_SELECTION_INVALID: use --pr PR_ID; "
+                                     "incompatible with --ci and --decomposition-file")
         configuration = load_config(supplied_configs[0] if supplied_configs else None)
         configured_limits = configuration.attempt_limits
         if args.command == "auth":
@@ -265,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
                 coding_settings=configuration.coding_settings,
                 configuration_merge_mode=configuration.merge_mode, cli_merge_mode=args.merge_mode,
                 recovery_cli_options=recovery_options,
-                roadmap_resume_pr=args.pr if args.command == "resume" and not args.ci else None,
+                roadmap_resume_pr=args.pr if args.command == "resume" and not args.ci and not args.reconcile_base else None,
                 roadmap_decomposition=decomposition,
             )
             orchestrator: Orchestrator = DefaultOrchestrator(
@@ -273,6 +280,8 @@ def main(argv: list[str] | None = None) -> int:
                 blocker=configuration.blocker_adapter(),
                 authentication=AuthenticationMonitor(repo, configuration.authentication),
             )
+            if args.command == "resume" and args.reconcile_base:
+                return orchestrator.resume_base(pr_id=args.pr, prompt=supplemental_input)
             if args.command == "resume" and args.ci:
                 return orchestrator.resume_ci(pr_id=args.pr)
             if args.command == "resume":
@@ -286,7 +295,8 @@ def main(argv: list[str] | None = None) -> int:
             state, status = _read_state(state_dir)
             hint = (manual("INVALID_STATE", "Saved state is unreadable; reconcile it.")
                     if status.startswith("INVALID") else workflow_hint(state, requested_pr=args.pr, attempt_limits=configured_limits))
-            requested = "ci" if args.command == "resume" and args.ci else "plan" if args.command == "resume" else "run"
+            requested = ("base" if args.command == "resume" and args.reconcile_base else
+                         "ci" if args.command == "resume" and args.ci else "plan" if args.command == "resume" else "run")
             hint = rejected_command(hint, safe_error_code(exc), requested)
             if state_dir is None and hint.action == "run" and safe_error_code(exc) != "FORCE_REQUIRES_PR":
                 hint = manual(safe_error_code(exc), "Correct the reported error and inspect the workflow before restarting.")

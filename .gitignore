@@ -59,13 +59,12 @@ Desktop.ini
 # Local test / notebook artifacts
 .ipynb_checkpoints/
 
-# Codegrinder workspace, state and local execution artifacts
-.codegrinder/
+# Local Codegrinder execution state (normally outside the checkout).
 codegrinder-state/
-*.egg-info/
 
-# Per-project grind.toml is intentionally NOT ignored: it only contains
-# nonsecret adapter/model selections and may be committed for reproducibility.
+# Per-project grind.toml and .codegrinder/prompts/ are intentionally tracked:
+# configuration, authoring guides and supplemental prompts are project inputs,
+# not runtime state. Never commit secrets in these files.
 
 # Reproducibly generated SBOMs and local scan outputs (CI uploads artifacts)
 .artifacts/

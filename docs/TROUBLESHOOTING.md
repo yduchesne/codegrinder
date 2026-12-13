@@ -177,6 +177,7 @@ one of these outcomes.
 | `PI_INCOMPLETE: RETRY_FAILED` | Pi ended its retry sequence unsuccessfully. Raw provider details stay in private artifacts. |
 | `PI_INCOMPLETE: RETRY_OR_RUN_PENDING` | Older versions also reported exhausted retries this way. Codegrinder must establish that the process exited. |
 | `CODING_REPORT_EMPTY` from Pi or `CODEX_CODING_REPORT_MISSING` from Codex | The agent did not return a usable final report. Local edits may still exist. |
+| `PI_TIMEOUT` or `CODEX_CODING_TIMEOUT` | The local coding deadline expired. The agent may have left partial implementation edits. |
 
 Under the runner lock, Codegrinder verifies the failed attempt, process
 exit, recorded agent identity, prompt, plan, feedback, branch, HEAD,
@@ -191,6 +192,41 @@ attempt-based routing still applies. If a budget is exhausted, increase
 the affected step's `max_attempts` within the supported limits and run again.
 A repeated coding failure stops for another operator restart. There is no
 automatic provider switch based on the error.
+
+#### Resume after a coding deadline expires
+
+CODE and CODE_FIXUP default to a four-hour (14,400-second) deadline for
+either coding adapter. Older checkpoints may have used the roadmap's
+command timeout; no historic attempt is reclassified or rewritten.
+A local timeout is not evidence of a transient provider outage and does
+not start provider backoff. Check the retained failure using
+`grind diagnose --pr PR_ID --local-only`. If a longer deadline is
+appropriate, edit the existing `[steps.code]` table in the original
+configuration (or the selected `--conf` file):
+
+```toml
+[steps.code]
+timeout_seconds = 28800
+```
+
+This example sets eight hours. Omission uses 14,400 seconds; accepted
+overrides are integers from 1 through 86,400 seconds. Do not duplicate
+the table or edit the pinned roadmap just to change coding timeouts.
+After the runner exits, use:
+
+```bash
+grind explain -c state -d
+grind run
+```
+
+Use the same configuration and roadmap overrides, if any. For
+`CODING_RECOVERY_PENDING`, Codegrinder verifies the failed attempt,
+process/group exit, existing branch/PR, plan, feedback, allowed paths
+and budgets before starting a new attempt. Unchanged work uses the
+existing plan; in-scope partial edits enter REPLAN. A surviving or
+uncertain process, altered HEAD, contradictory evidence or scope
+violation still prevents recovery. No failed attempt is accepted
+as a successful coding report or bypasses VERIFY/REVIEW/CI.
 
 If you see `RECOVERY_CODING_RETRY_REFUSED`, preserve the evidence. Inspect
 `grind explain -c state -d`, the reported conflict and the PR worktree.
@@ -976,3 +1012,79 @@ choose a fallback provider, or grant permission to continue. The command exits s
 report, not when the failed implementation is qualified. Resolve provider
 restrictions through the provider's approved process. Existing recovery
 admission and mandatory qualification remain unchanged.
+
+### Historical closed PRs on a reused branch
+
+Publication selects the latest PR (highest repository-assigned PR number)
+for the branch, independent of the order returned by GitHub. Older closed
+PRs no longer make a newer matching open PR ambiguous. Recorded PR
+numbers, base, head, repository and local verification evidence still
+have to agree. Multiple live PRs, incomplete query results and conflicts
+still stop.
+
+If a fresh, unbound cycle encounters only closed/unmerged history on its
+branch, it may publish a new PR when the old origin branch is absent.
+Codegrinder does not delete or reopen a historical PR, force-push, or
+reuse a previously merged PR. A previously bound publication is never
+silently switched to a different PR.
+
+For an existing initial PUBLISH stop with
+`PUBLISH_PR_IDENTITY_MISMATCH`, no saved PR or publication intent, and
+the old branch already absent, use ordinary `grind run` with the same
+checkout, roadmap and configuration. Recovery checks the original
+failed attempt and unchanged successful VERIFY evidence, confirms that
+the live PR history is exclusively closed/unmerged, and restores PUBLISH.
+All original journals are retained. If evidence or the remote ref
+conflicts, reconciliation is still required. Review and CI remain
+mandatory for the new published HEAD; this does not resolve any separate
+provider restriction.
+
+
+### Reconcile a published PR with an advanced base branch
+
+When GitHub reports a conflict at WAIT_MERGE, Codegrinder stops with
+`BASE_RECONCILIATION_REQUIRED`. Stop an older runner that is still waiting
+for mergeability with Ctrl+C. Do not resolve the conflict in GitHub's editor,
+rebase the published branch, force-push, reset the worktree or edit state.json.
+From the original checkout, using the same configuration and roadmap:
+
+```bash
+grind resume --pr PR_ID --reconcile-base
+grind resume --pr PR_ID --reconcile-base --prompt "Preserve both the feature and the new base contract."
+grind resume --pr PR_ID --reconcile-base --prompt-file reconciliation.md
+```
+
+Choose one invocation. The optional existing prompt flags are mutually
+exclusive; they provide bounded UTF-8 instructions for the corrective planner.
+They do not authorize scope expansion, changing the roadmap or skipping checks.
+The explicit PR must be the next incomplete roadmap PR. An already admitted
+reconciliation is restarted with ordinary `grind run`, not with another prompt.
+
+The supported starting point is a clean, journaled, still-open published
+candidate at REVIEW, WAIT_CI after independent review PASS, WAIT_MERGE, or
+a recorded base-conflict stop. Finish any outstanding rejected review,
+partial coding work or other recovery first. Dirty worktrees, unproven
+workers, another active PR, conflicting publication identity, unresolved
+merge requests, and rewritten base history are refused without discarding
+edits. A local read-only `grind explain -c state -d` identifies the receipt
+and current checkpoint. Reconciliation requires Git's `merge-tree --write-tree`
+support (Git 2.38+); unsupported merge output fails closed.
+
+Codegrinder fetches and pins the exact new base, retains the old published
+HEAD, and prepares a three-way merge candidate. It starts one ordinary
+Correction Cycle: REPLAN, CODE_FIXUP, VERIFY, PUBLISH, REVIEW, WAIT_CI,
+WAIT_MERGE. It validates changes relative to the pinned base so inherited
+base-only paths are not mistaken for unauthorized coding edits. All
+conflicts and subsequent edits must respect Allowed Paths. The verified
+candidate is published as a new two-parent commit on the same branch and
+PR; no history rewrite. Previous qualification is retained as historical
+evidence, not accepted for the new SHA. All normal local checks, independent
+agent review and hosted CI apply. With auto merge, successful qualification
+merges and continues the roadmap without another human approval; manual
+merge mode and GitHub branch protections still apply.
+
+If interrupted after admission, run `grind run`. Exact pre/post preparation
+evidence and journaled publication intent permit restart; an ambiguous
+partially applied tree or changed ref requires investigation, never a reset.
+Attempt limits still apply. If a later base advance causes another conflict,
+qualify the current candidate first, then explicitly reconcile again.

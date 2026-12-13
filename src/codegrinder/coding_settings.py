@@ -4,6 +4,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
+DEFAULT_CODING_TIMEOUT_SECONDS = 14400
+
+
 @dataclass(frozen=True)
 class BackoffSettings:
     enabled: bool = True
@@ -28,4 +31,9 @@ class BackoffSettings:
 @dataclass(frozen=True)
 class CodingSettings:
     backoff: BackoffSettings = field(default_factory=BackoffSettings)
+    timeout_seconds: int = DEFAULT_CODING_TIMEOUT_SECONDS
+
+    def __post_init__(self) -> None:
+        if type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= 86400:
+            raise ValueError("steps.code.timeout_seconds must be an integer 1..86400")
 

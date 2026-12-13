@@ -124,7 +124,8 @@ def _validate_counts(orch: Any, pid: str, entry: dict, stop: BudgetStop, record:
 
 
 def _validate(orch: Any, pid: str, stop: BudgetStop, *, saved: dict | None = None) -> tuple[dict, dict, str]:
-    from .engine import git, modified_paths, validate_paths
+    from .engine import git, validate_paths
+    from . import base_reconciliation
     from .operator_resume import _validate_publication
 
     pr = selected_pr(orch.config, orch.state, pid)
@@ -162,7 +163,7 @@ def _validate(orch: Any, pid: str, stop: BudgetStop, *, saved: dict | None = Non
             or (stop.stage in ("PLAN", "REVIEW", "WAIT_CI") and baseline.get("dirty") is not False)):
         raise ValueError("BUDGET_RECOVERY_WORKTREE_CHANGED")
     head = baseline["head"]
-    validate_paths(modified_paths(wt, orch.config["base_branch"]), pr["allowed_paths"])
+    validate_paths(base_reconciliation.modified_paths(orch, pid, wt), pr["allowed_paths"])
     # Existing published candidates must still be the same open PR and remote
     # HEAD; unpublished work must not have acquired a remote identity.
     _validate_publication(orch, pid, entry, "REPLAN" if entry.get("published_head") else "PLAN", head)

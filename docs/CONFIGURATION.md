@@ -215,6 +215,12 @@ The packaged `pr_planning_authoring_guide.md` and all supported packaged
 relative directories, filenames and bytes. Empty or unsupported template directories are not copied. Existing
 regular files are preserved, including customized authoring guides,
 custom prompts and existing TOML.
+Commit the nonsecret `grind.toml` and `.codegrinder/` directory with the
+project's roadmap. The local guide and supplemental templates deliberately
+override packaged defaults; they are versioned project inputs, not
+generated runtime state. Remove any obsolete blanket ignore rule for
+`.codegrinder/`. Keep credentials out of these files and keep generated
+workflow state, worktrees and logs in the external state directory.
 Initialization does not parse, merge or repair an existing configuration.
 Even if it specifies an alternate prompt directory, initialization always
 seeds the default project-local directory. An explicit `--conf` is not
@@ -1524,6 +1530,29 @@ The existing roadmap `required-checks` names are used at `WAIT_CI` after indepen
 Change `max_attempts` in the existing TOML between invocations, including alongside other operational configuration changes. The allowed range remains 1–100; lowering a limit never removes consumed attempts or makes an already exhausted step eligible. Old attempt records retain their original limit, ordinal and journal; the workflow records the limit history separately. If the CLI is budget-blocked, its Recovery section gives all required minimum new values and an executable `grind run --pr ID` command with the current explicit options. New correction feedback is pinned before budget checking; successful locked reconciliation continues the same PR rather than consuming another review attempt. A legacy checkpoint without sufficient identity or feedback evidence fails closed.
 
 
+### Coding invocation timeout
+
+The timeout for each CODE or CODE_FIXUP invocation is an operational
+coding setting, independent of the adapter/model and attempt-routing
+schedule. It defaults to **14,400 seconds (four hours)** when omitted,
+including when no TOML file is present. Set an explicit integer from
+1 through 86,400 seconds in the existing `[steps.code]` table:
+
+```toml
+[steps.code]
+timeout_seconds = 14400
+```
+
+It applies to Pi and Codex coding, including adapter overrides, not
+PLAN, REPLAN, REVIEW, BLOCKER, preflight or deterministic verification
+checks. Those keep their existing deadlines, including the roadmap
+`command-timeout-seconds`. A coding timeout is not a provider outage.
+After stopping the runner, you may change this setting for future
+coding attempts without changing the pinned roadmap. The effective
+deadline is retained in each new coding attempt journal; old journals
+remain unchanged. `grind explain -c config -d` reports the effective
+coding timeout. See [timeout recovery](TROUBLESHOOTING.md#resume-after-a-coding-deadline-expires).
+
 ### Coding provider outage backoff
 
 The orchestrator can wait for transient model-provider failures during CODE
@@ -1583,3 +1612,17 @@ evidence. This applies both to ordinary recovery and to a terminal coding stop
 that has been explicitly admitted into corrected planning. A configuration edit
 alone never authorizes a retry of an unclassified failed turn. See
 [terminal coding recovery](TROUBLESHOOTING.md#recover-a-terminal-coding-turn-with-corrected-planning-instructions).
+
+
+### Base-branch reconciliation
+
+Use `grind resume --pr PR_ID --reconcile-base` to integrate the configured
+base branch into a clean published PR checkpoint. The usual optional
+`--prompt CONTENT` or `--prompt-file PATH` supplies reconciliation instructions
+to REPLAN. This mode is incompatible with `--ci` and `--decomposition-file`.
+It preserves the roadmap, PR, branch, prior attempts and current merge-mode
+policy, and requires a fresh coding report, VERIFY, independent REVIEW and
+hosted CI qualification for the new candidate. After admission, ordinary
+`grind run` continues the saved reconciliation. See
+[base-branch reconciliation](TROUBLESHOOTING.md#reconcile-a-published-pr-with-an-advanced-base-branch)
+for supported starting checkpoints and refusal conditions.

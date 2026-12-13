@@ -1456,3 +1456,40 @@ new `CI_CHECK_IDENTITY_UNVERIFIED` failure can enter existing explicit CI resume
 only through the audited failed-poll recovery path. Prior attempt records and
 review verdicts are preserved, and continuation is revalidated after interruption.
 Codegrinder's own quality workflow triggers on pull requests and pushes to main.
+
+
+## Published base reconciliation
+
+The explicit `resume --reconcile-base` operation owns a private, pinned
+receipt under the workflow runner lock. The receipt binds the source
+attempt/audit, exact published HEAD and existing open PR, original
+worktree snapshot, newer base SHA, merge base, prepared merge tree and
+conflict paths, roadmap definition and optional operator instructions.
+PREPARED is durable before applying the tree; only the original snapshot or
+the exact prepared index/worktree may be reconciled. ACTIVE and the new
+Correction Cycle are saved together. Earlier review/CI pointers are removed
+from active authorization, while the receipt and original attempt journals
+retain historical evidence.
+
+The existing HEAD remains unchanged while REPLAN and CODE_FIXUP address
+the prepared tree. Scope checks use the pinned target rather than the
+old merge base for staged and working changes; untracked paths are checked
+separately. Before VERIFY, stage the resolved candidate. VERIFY rejects
+remaining conflict markers or invalid diff hunks and runs every required
+local check; the resulting staged baseline is immutable for PUBLISH.
+PUBLISH creates an unattached commit object with the verified tree and
+exact ordered parents (old HEAD, pinned target), journals the intended
+commit and checks its tree/parents before a compare-and-swap local ref
+update and ordinary fast-forward push. The existing PR identity is
+reconfirmed before the push and at completion. Interrupted publication
+may reconcile only that exact intent, not repeat an arbitrary merge.
+Git commit-tree is used for the pinned commit object; the explicit
+mandatory verification, security and hosted gates remain authoritative.
+
+On confirmed publication, archive the receipt reference and enter REVIEW.
+Fresh independent review and hosted CI bind the new HEAD; the merge policy
+is unchanged. A future conflicting base advance requires a new explicit
+reconciliation. This initial implementation requires a clean published
+checkpoint; a dirty or unsafe checkpoint remains preserved for ordinary
+recovery before reconciliation. No automatic adoption of externally
+rebased/pushed work, force-push, reset or roadmap amendment is authorized.
