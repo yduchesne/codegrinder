@@ -210,7 +210,8 @@ def _feedback(value: dict) -> list[dict]:
             "including non-text/deletion choices. Do not discard either side wholesale. "
             "Do not commit, rebase, merge, reset, push, or change Git refs. "
             "Do not edit paths outside Allowed Paths; base-only paths must remain identical to the target. "
-            "Remove all conflict markers, run the mandatory checks, retain a valid coding report. "
+            "Remove all conflict markers, run mandatory agent-owned checks, retain a valid coding report. "
+            "Leave explicitly declared host-only checks to independent orchestrator VERIFY. "
             "If scope or architecture is incompatible, return BLOCKED. "
             "Prior review and CI qualification are historical only. "
             + json.dumps({k: value[k] for k in ("head", "target", "merge_base", "tree", "conflicts")}, ensure_ascii=True)

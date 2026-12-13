@@ -14,7 +14,7 @@ from .prompt_artifacts import MAX_INPUT_BYTES, read_snapshot, utf8, write_once
 from .roadmap import (
     legacy_roadmap_definitions, parse_roadmap, roadmap_definition_sha256, check_command, is_host_only_check,
 )
-from .selection import is_completed
+from .selection import HOLD_STATUSES, is_completed
 
 _SHA = re.compile(r"[a-f0-9]{64}")
 
@@ -259,7 +259,9 @@ def prepare_future_checks(orch: Any, raw: bytes) -> FutureChecksAmendment:
     completed = tuple(ids[:len(entries)])
     if (not completed or set(completed) != set(entries)
             or any(not is_completed(entry.get("stage"))
-                   or not all(entry.get(key) for key in ("pr_number", "pr_url", "merged_at", "merge_commit"))
+                   or type(entry.get("pr_number")) is not int or entry["pr_number"] < 1
+                   or any(not isinstance(entry.get(key), str) or not entry[key]
+                          for key in ("pr_url", "merged_at", "merge_commit"))
                    or (isinstance(entry.get("execution"), dict)
                        and entry["execution"].get("status") == "RUNNING")
                    for entry in entries.values())):
@@ -279,7 +281,7 @@ def prepare_future_checks(orch: Any, raw: bytes) -> FutureChecksAmendment:
         pid = before["id"]
         a, b = _semantic_pr(before), _semantic_pr(after)
         if pid in entries:
-            if a != b:
+            if a != b or after.get("status") in HOLD_STATUSES:
                 raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_STARTED_PR_CHANGED: " + pid)
             continue
         if before.get("status") not in (None, "PENDING") or after.get("status") not in (None, "PENDING"):
@@ -309,6 +311,7 @@ def admit_future_checks(orch: Any, amendment: FutureChecksAmendment) -> None:
 
     runner_lock.require(orch.state_dir)
     if (read_snapshot(orch.roadmap) != amendment.current_raw
+            or _parse(amendment.current_raw) != orch.config
             or prepare_future_checks(orch, amendment.current_raw) != amendment):
         raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_CHANGED_DURING_ADMISSION")
     base = orch.config["base_branch"]
@@ -333,7 +336,8 @@ def admit_future_checks(orch: Any, amendment: FutureChecksAmendment) -> None:
         raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_CHANGED_DURING_ADMISSION")
     history = orch.state.get("roadmap_future_check_history", [])
     inputs = orch.state.get("roadmap_input_history", [])
-    if not isinstance(history, list) or not isinstance(inputs, list):
+    if (not isinstance(history, list) or any(not isinstance(event, dict) for event in history)
+            or not isinstance(inputs, list) or any(not isinstance(event, dict) for event in inputs)):
         raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_HISTORY_INVALID")
     old_raw = preserve_snapshot(orch.state_dir, amendment.prior_raw)
     new_raw = preserve_snapshot(orch.state_dir, amendment.current_raw)

@@ -377,9 +377,6 @@ class TestPublication(unittest.TestCase):
             publication.prove_legacy_commit(self.wt, dict(baseline, head="a" * 40), head, REAL_GIT)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
     def test_host_only_verify_records_scope_and_publication_requires_it(self):
         self.pr["checks"] = ["test -s src/file.py", "host-only: test -s docs/testing.md"]
         verify = self.worker._begin_attempt(self.pid, "VERIFY")
@@ -417,3 +414,6 @@ if __name__ == "__main__":
         self.assertIn('"test -s src/file.py"', agent)
         self.assertNotIn('"test -s docs/testing.md"', agent)
         self.assertIn('"test -s docs/testing.md"', host)
+
+if __name__ == "__main__":
+    unittest.main()

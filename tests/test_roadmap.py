@@ -179,9 +179,6 @@ class TestMarkdownRoadmap(unittest.TestCase):
                 self.assertNotEqual(baseline, roadmap_definition_sha256(parse_roadmap(text)))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
     def test_host_only_check_marker_and_definition_pin(self):
         from codegrinder.roadmap import check_command, is_host_only_check
 
@@ -198,3 +195,6 @@ if __name__ == "__main__":
                         "true\n- host-only: true"):
             with self.subTest(invalid=invalid), self.assertRaises(RoadmapFormatError):
                 parse_roadmap(raw.replace("- REPLACE_WITH_REAL_TEST_COMMAND", "- " + invalid, 1))
+
+if __name__ == "__main__":
+    unittest.main()

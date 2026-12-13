@@ -8,8 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from codegrinder import roadmap_amendment as amend
+from codegrinder import engine, roadmap_amendment as amend
 from codegrinder.operator_resume import planning_resume_candidate
 from codegrinder.roadmap import parse_roadmap, roadmap_definition_sha256
 
@@ -112,12 +113,15 @@ class TestRoadmapAmendment(unittest.TestCase):
                 "prs": {PID: {"stage": "DONE", "pr_number": 1, "pr_url": "https://example.invalid/pull/1",
                               "merged_at": "then", "merge_commit": "a" * 40}},
             }
-            new = copy.deepcopy(self.old)
+            prefix, suffix = raw.decode().split("## PR-002:", 1)
+            suffix = suffix.replace("- REPLACE_WITH_REAL_TEST_COMMAND",
+                                    "- REPLACE_WITH_REAL_TEST_COMMAND\n- host-only: bash scripts/qualify.sh")
+            suffix = suffix.replace("### Allowed Paths", "- The host qualification gate passes.\n\n### Allowed Paths")
+            current = (prefix + "## PR-002:" + suffix).encode()
+            new = parse_roadmap(current.decode())
             future = new["prs"][1]
-            future["checks"].append("host-only: bash scripts/qualify.sh")
-            future["acceptance"].append("The host qualification gate passes.")
             orch = SimpleNamespace(state=self.state, config=new, state_dir=root)
-            candidate = amend.prepare_future_checks(orch, b"new roadmap")
+            candidate = amend.prepare_future_checks(orch, current)
             self.assertEqual((PID,), candidate.completed)
             self.assertEqual((future["id"],), candidate.future)
             self.assertEqual(raw, candidate.prior_raw)
@@ -125,12 +129,84 @@ class TestRoadmapAmendment(unittest.TestCase):
             for stage in ("VERIFY", "STOPPED"):
                 self.state["prs"][PID]["stage"] = stage
                 with self.assertRaisesRegex(amend.RoadmapAmendmentError, "REQUIRE_COMPLETED_PREFIX"):
-                    amend.prepare_future_checks(orch, b"new roadmap")
+                    amend.prepare_future_checks(orch, current)
             self.state["prs"][PID]["stage"] = "DONE"
             new["prs"][0]["checks"].append("false")
             with self.assertRaisesRegex(amend.RoadmapAmendmentError, "STARTED_PR_CHANGED"):
-                amend.prepare_future_checks(orch, b"new roadmap")
+                amend.prepare_future_checks(orch, current)
             new["prs"][0]["checks"].pop()
             future["checks"].pop(0)
             with self.assertRaisesRegex(amend.RoadmapAmendmentError, "REMOVED_OR_REORDERED"):
-                amend.prepare_future_checks(orch, b"new roadmap")
+                amend.prepare_future_checks(orch, current)
+
+    def test_ordinary_run_admits_reviewed_future_checks_after_merge(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            repo, origin, state_dir = root / "repo", root / "origin.git", root / "state"
+            repo.mkdir()
+            engine.git(root, "init", "--bare", str(origin))
+            engine.git(repo, "init", "-b", "main")
+            engine.git(repo, "config", "user.name", "Test")
+            engine.git(repo, "config", "user.email", "test@example.invalid")
+            engine.git(repo, "config", "commit.gpgsign", "false")
+            engine.git(repo, "remote", "add", "origin", str(origin))
+            roadmap = repo / "roadmap.md"
+            raw = SAMPLE.read_bytes()
+            roadmap.write_bytes(raw)
+            engine.git(repo, "add", "roadmap.md")
+            engine.git(repo, "commit", "-m", "Original roadmap")
+            engine.git(repo, "push", "-u", "origin", "main")
+            merge = engine.git(repo, "rev-parse", "HEAD")
+            guide = root / "guide.md"
+            guide.write_text("Test guide")
+
+            worker = engine.Controller(repo, roadmap, state_dir, guide)
+            evidence = {"number": 1, "url": "https://example.invalid/pull/1", "mergedAt": "then",
+                        "mergeCommit": {"oid": merge}, "headRefOid": merge}
+            worker.entry(PID).update(stage="DONE", pr_number=1, pr_url=evidence["url"],
+                                     merged_at="then", merge_commit=merge, accepted_head=merge)
+            worker.save()
+            old_entry = copy.deepcopy(worker.entry(PID))
+            old_pin = worker.state["roadmap_definition_sha256"]
+            worker.logs.close()
+
+            prefix, suffix = raw.decode().split("## PR-002:", 1)
+            current = (prefix + "## PR-002:" + suffix.replace(
+                "- REPLACE_WITH_REAL_TEST_COMMAND",
+                "- REPLACE_WITH_REAL_TEST_COMMAND\n- host-only: bash scripts/qualify.sh",
+            )).encode()
+            roadmap.write_bytes(current)
+            engine.git(repo, "add", "roadmap.md")
+            engine.git(repo, "commit", "-m", "Reviewed future host checks")
+            engine.git(repo, "push", "origin", "main")
+            target = engine.git(repo, "rev-parse", "HEAD")
+
+            with engine.single_runner(state_dir):
+                fresh = engine.Controller(repo, roadmap, state_dir, guide)
+                self.addCleanup(fresh.logs.close)
+                self.assertIsNotNone(fresh.pending_future_checks)
+                self.assertEqual(old_pin, fresh.state["roadmap_definition_sha256"])
+                with self.assertRaisesRegex(engine.StopWorkflow, "future checks require ordinary run"):
+                    fresh.process()
+                self.assertEqual(2, fresh.run(pr_id="PR-002"))
+                self.assertEqual(old_pin, fresh.state["roadmap_definition_sha256"])
+                with patch.object(fresh, "_verified_merge", return_value={**evidence, "number": 2}), \
+                     patch.object(fresh, "process") as process:
+                    self.assertEqual(2, fresh.run())
+                    process.assert_not_called()
+                self.assertEqual(old_pin, fresh.state["roadmap_definition_sha256"])
+                self.assertNotIn("roadmap_future_check_history", fresh.state)
+
+                with patch.object(fresh, "_verified_merge", return_value=evidence), \
+                     patch.object(fresh, "preflight"), patch.object(fresh, "process", return_value=0) as process:
+                    self.assertEqual(0, fresh.run())
+                    process.assert_called_once()
+                self.assertIsNone(fresh.pending_future_checks)
+                self.assertEqual(old_entry, fresh.entry(PID))
+                self.assertEqual(fresh.definition_hash, fresh.state["roadmap_definition_sha256"])
+                self.assertEqual(target, fresh.state["roadmap_future_check_history"][0]["base"])
+                self.assertEqual(["PR-002"], fresh.state["roadmap_future_check_history"][0]["future"])
+                self.assertEqual(current, (state_dir / "roadmap-snapshots" /
+                                          (fresh.state["roadmap_sha256"] + ".md")).read_bytes())
+                self.assertNotIn("PR-002", fresh.state["prs"])
+                self.assertEqual("PR-002", fresh.next_pr()["id"])

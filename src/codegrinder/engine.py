@@ -1958,6 +1958,10 @@ or local tests passed despite defects. Hosted CI scheduling and
 merge authorization are orchestrator-owned. Hosted CI normally runs concurrently with
 this review; a missing, pending, or rerunning hosted result is NOT a review finding or STOP.
 Do not wait for CI, cancel runs, or attempt to perform final hosted qualification.
+Explicit host-only checks are orchestrator-owned. Inspect their implementation
+and retained VERIFY evidence; do not execute the gates from the reviewer
+sandbox or infer a pass from a coding report. If the roadmap omits an essential
+host check, identify the exact missing operator authorization.
 Assess the implementation and local evidence, including whether mandatory hosted checks
 actually cover the requirements. A genuine unsupported acceptance requirement is still a
 finding or blocker. PASS is independent source/local-evidence review for the frozen HEAD,
