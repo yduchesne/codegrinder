@@ -29,8 +29,22 @@ jobs:
       - name: Install exact rootless Podman runtime for fixture qualification
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends --allow-downgrades \
+          # Only Ubuntu's signed sources are needed. Hosted runner images also
+          # ship unrelated third-party repositories whose outages must not
+          # prevent installation of the pinned fixture runtime.
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [[ ! -s "$ubuntu_sources" ]]; then
+            echo "Required Ubuntu apt source file is missing: $ubuntu_sources" >&2
+            exit 1
+          fi
+          apt_options=(
+            -o "Dir::Etc::sourcelist=$ubuntu_sources"
+            -o Dir::Etc::sourceparts=-
+            -o Acquire::Retries=3
+          )
+          sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any \
+            -o APT::Get::List-Cleanup=0 update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends --allow-downgrades \
             podman=4.9.3+ds1-1ubuntu0.2 crun uidmap slirp4netns fuse-overlayfs
           test "$(podman --version)" = "podman version 4.9.3"
           if ! grep -q "^$(id -un):" /etc/subuid; then
