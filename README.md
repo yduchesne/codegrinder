@@ -334,7 +334,8 @@ runner. A plan or review cannot grant additional host-command authority.
 See [roadmap syntax](docs/ROADMAP.md#host-only-verification-checks),
 [host prerequisites](docs/INSTALLATION.md#host-only-qualification-prerequisites),
 [recovery](docs/TROUBLESHOOTING.md#host-only-verification-failures), and
-[adding future checks to an existing workflow](docs/ROADMAP.md#add-future-qualification-checks-between-pr-cycles).
+[adding future checks to an existing workflow](docs/ROADMAP.md#add-future-qualification-checks-between-pr-cycles),
+and [admitting checks after blocked initial PLAN](docs/ROADMAP.md#add-qualification-checks-after-a-blocked-initial-plan).
 
 ## Safety and limitations
 

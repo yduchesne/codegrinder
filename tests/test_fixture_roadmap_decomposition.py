@@ -1,6 +1,11 @@
 """The checked-in fixture decomposition must satisfy the production amendment validator."""
+import copy
+import json
 from pathlib import Path
 
+import pytest
+
+from codegrinder import roadmap_amendment as amend
 from codegrinder.engine import validate_roadmap
 from codegrinder.roadmap import parse_roadmap, roadmap_definition_sha256
 from codegrinder.roadmap_decomposition import validate
@@ -70,3 +75,42 @@ def test_future_fixture_checks_preserve_active_contract_and_accumulate():
             k: v for k, v in after.items() if k not in {"acceptance", "checks"}
         }
     assert new["required_checks"] == old["required_checks"] == ["quality"]
+
+
+def test_fixture_04_b_stopped_initial_plan_admits_exact_reviewed_gate_delta():
+    """Model the real fixture roadmap change at the pre-coding checkpoint."""
+    old = parse_roadmap((ROOT / "ROADMAP.fixtures-r2.md").read_text(encoding="utf-8"))
+    new = parse_roadmap((ROOT / "ROADMAP.md").read_text(encoding="utf-8"))
+    pid = "FIXTURE-04-B"
+    state = {"prs": {
+        pr["id"]: {"stage": "DONE", "merged_at": "fixture-test", "merge_commit": "a" * 40,
+                   "pr_number": index + 1, "pr_url": "https://example.invalid/pr/" + str(index + 1)}
+        for index, pr in enumerate(old["prs"][:8])
+    }}
+    state["prs"][pid] = {
+        "stage": "STOPPED", "stopped_reason": "PLANNING_BLOCKED: stale roadmap",
+        "fixups": 0,
+        "step_attempt_counts": {"plan": 1, "code": 0, "review": 0, "blocker": 1},
+        "step_attempt_admissions": [{"stage": "PLAN"}, {"stage": "BLOCKER"}],
+        "history": [{"from": "PLAN", "to": "BLOCKER"}, {"from": "BLOCKER", "to": "STOPPED"}],
+        "step_results": [{"stage": "PLAN"}, {"stage": "BLOCKER"}],
+        "execution": {"stage": "BLOCKER", "status": "SUCCEEDED", "step_result": {
+            "execution_status": "SUCCEEDED", "functional_outcome": "BLOCKED", "verdict": "OPERATOR_REQUIRED",
+        }},
+        "active_blocker": {"source_stage": "PLAN"},
+    }
+    saved = copy.deepcopy(state)
+    future, manifest = amend.initial_check_changes(old, new, state, pid)
+    assert set(future) == {pr["id"] for pr in new["prs"][9:]}
+    approval = json.loads(manifest)
+    assert approval["completed_prefix"] == [pr["id"] for pr in old["prs"][:8]]
+    assert approval["changes"][pid]["new_checks"] == new["prs"][8]["checks"]
+    assert state == saved
+    invalid = copy.deepcopy(new)
+    invalid["prs"][7]["checks"].append("false")
+    with pytest.raises(amend.RoadmapAmendmentError, match="COMPLETED_PREFIX_CHANGED"):
+        amend.initial_check_changes(old, invalid, state, pid)
+    invalid = copy.deepcopy(state)
+    invalid["prs"]["FIXTURE-04"]["stage"] = "WAIT_MERGE"
+    with pytest.raises(amend.RoadmapAmendmentError, match="COMPLETED_PREFIX_CHANGED"):
+        amend.initial_check_changes(old, new, invalid, pid)

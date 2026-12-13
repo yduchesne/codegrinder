@@ -1063,7 +1063,11 @@ If the blocker required additional allowed paths, amend the roadmap in
 a separate operator-approved change, pull it into the original checkout,
 and use `grind resume --pr PR_ID` without a prompt. Codegrinder verifies
 the amendment and supplies deterministic supplemental context; future-only
-edits still require a prompt. A blocked, unpublished initial PLAN can instead
+edits still require a prompt. A blocked initial PLAN without implementation
+or publication can also explicitly resume against reviewed additive check
+and acceptance changes, with optional supplemental instructions. See
+[initial PLAN qualification amendments](ROADMAP.md#add-qualification-checks-after-a-blocked-initial-plan).
+A blocked, unpublished initial PLAN can instead
 admit a structured operator-approved split using `--decomposition-file PATH`,
 with optional supplemental instructions. See the [decomposition manifest
 and compatibility rules](ROADMAP.md#decompose-a-blocked-initial-plan).

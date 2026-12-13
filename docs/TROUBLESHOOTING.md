@@ -450,7 +450,8 @@ The resume command accepts an optional `--pr` and at most one of
 unique eligible stopped checkpoint; it never silently switches modes
 or falls back to ordinary run.
 A prompt is required for a fresh blocked-planning continuation unless
-an admissible active scope amendment provides the context. Use the mode
+an admissible active scope or initial PLAN qualification amendment (or
+approved decomposition) provides the context. Use the mode
 shown by the recovery hint. For `--prompt-file`, create the file with
 supplemental instructions and substitute its path if necessary. The hint includes
 explicit overrides supplied to the current invocation; if you originally used other
@@ -594,12 +595,40 @@ Preserve the current contract and follow the documented
 [roadmap amendment procedures](ROADMAP.md#maintain-the-roadmap-throughout-the-product-version)
 or obtain a separately authorized change.
 
+### Recover a blocked initial PLAN with new qualification checks
+
+A runner started from an older primary checkout may pin old checks
+while the managed worktree is created from a newer base. A planner can
+correctly stop because the two definitions differ. If the current PR
+has stopped in initial PLAN (possibly through BLOCKER), without any
+approved plan, code, review, correction or publication, use the reviewed
+[initial PLAN qualification amendment](ROADMAP.md#add-qualification-checks-after-a-blocked-initial-plan)
+rather than resetting state.
+
+After merging the reviewed roadmap and installing a CLI that supports
+the amendment, pull the configured base in the original checkout and run
+`grind resume --pr PR_ID`, retaining the original configuration options.
+A supplemental prompt is optional. The new PLAN is admitted only after
+the old snapshot, attempt, completed prefix, clean worktree and current
+remote base are proven. If a `ROADMAP_DECOMPOSITION_REFRESH_PENDING`
+hint appears, it also covers this kind of admitted initial PLAN refresh:
+use ordinary `grind run` with the same options. Do not manually move the
+managed worktree or edit fingerprints.
+
+`ROADMAP_INITIAL_CHECKS_*` refusals mean the reviewed change, completed
+prefix or prior snapshot does not meet the narrow admission contract.
+A `ROADMAP_DECOMPOSITION_INITIAL_PLAN_REQUIRED` refusal indicates that
+the pre-implementation boundary could not be established. Preserve
+the stopped workflow; do not remove required checks or fabricate evidence
+to force admission.
+
 ### Refused future-check amendment
 
 The completed-prefix procedure is for a reviewed roadmap update before
 the next PR starts. For `ROADMAP_FUTURE_CHECKS_REQUIRE_COMPLETED_PREFIX`,
-finish the active cycle under its original pinned roadmap before
-applying the update; do not mark it complete manually. For
+use the blocked initial PLAN amendment above if eligible; otherwise
+finish or separately reconcile the active cycle under its original
+pinned contract before applying the update. Do not mark it complete manually. For
 `ROADMAP_FUTURE_CHECKS_PULL_REVIEWED_BASE_REQUIRED`, verify the reviewed
 change is merged into the configured base, then fetch/pull it in the
 original checkout. For a missing/corrupt prior snapshot or changed
