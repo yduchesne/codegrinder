@@ -672,4 +672,10 @@ async def _terminate_process(process) -> None:
                 process.kill()
         except ProcessLookupError:
             pass
-        await process.wait()
+        try:
+            # KILL delivery is not proof of process-group exit. Bound this
+            # final reap as well; the fixture session still decides cleanup
+            # from its saved identity and independent observation.
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except TimeoutError:
+            return

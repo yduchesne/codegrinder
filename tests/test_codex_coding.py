@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -312,6 +313,60 @@ class TestCodexCoding(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reject progress"):
             self.invoke(p2)
         self.assertTrue(p2.terminated)
+
+    def test_post_spawn_failure_with_pending_post_kill_wait_is_bounded(self):
+        """Codex uses the shared helper and never treats KILL as exit proof."""
+        class PendingAfterKill:
+            pid = 765434
+            stdin = None
+            stdout = None
+            stderr = None
+            returncode = None
+
+            def __init__(self):
+                self.waits = 0
+
+            async def wait(self):
+                self.waits += 1
+                if self.waits == 1:
+                    raise TimeoutError
+                await asyncio.Event().wait()
+
+        process = PendingAfterKill()
+        callbacks: list[int] = []
+        signals: list[int] = []
+        self.task = CodingTask(
+            worktree=self.root, pr_id="PR-1", phase="code", prompt="implement",
+            artifacts=self.root / "artifacts", state_dir=self.root / "state",
+            fixup_number=0, timeout_seconds=5, on_process_started=callbacks.append,
+        )
+
+        async def spawn(*args, **kwargs):
+            return process
+
+        def signal_group(pgid, signum):
+            self.assertEqual(process.pid, pgid)
+            signals.append(signum)
+
+        async def exercise():
+            await asyncio.wait_for(self.adapter.execute_async(self.task), timeout=7)
+
+        with (
+            patch(
+                "codegrinder.adapters.codex_coding.asyncio.create_subprocess_exec",
+                side_effect=spawn,
+            ),
+            patch("codegrinder.adapters.pi.os.killpg", side_effect=signal_group),
+        ):
+            with self.assertRaisesRegex(CodexCodingError, "CODEX_CODING_STREAMS_MISSING"):
+                asyncio.run(exercise())
+
+        self.assertEqual(2, process.waits)
+        self.assertEqual([signal.SIGTERM, signal.SIGKILL], signals)
+        self.assertEqual([process.pid], callbacks)
+        self.assertIsNone(process.returncode)
+        self.assertFalse((self.task.artifacts / "code-0.result.json").exists())
+        self.assertFalse((self.task.artifacts / "code-0.report.md").exists())
 
     def test_unsupported_effort_never_starts_a_coding_process(self):
         with self.assertRaisesRegex(ValueError, "CODEX_REASONING_EFFORT_INVALID.*'low'.*'xhigh'"):

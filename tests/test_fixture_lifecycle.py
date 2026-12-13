@@ -6240,6 +6240,48 @@ def test_fixture_coding_bridge_unknown_observation_retains_without_cleanup(env):
         assert operation["workload"]["launched"] is True
 
 
+def test_fixture_coding_bridge_real_active_process_retains_without_cleanup(env):
+    """A live saved identity is retained; helper return is never exit proof."""
+    children: list[subprocess.Popen] = []
+    try:
+        with engine.single_runner(env.state):
+            session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+
+            def execute(started):
+                child = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(60)"],
+                    start_new_session=True,
+                )
+                children.append(child)
+                started(child.pid)
+                raise RuntimeError("failed while the child survives")
+
+            with pytest.raises(
+                FixtureExecutionError, match="FIXTURE_WORKLOAD_ACTIVE"
+            ) as caught:
+                session.run_coding(
+                    qualify=lambda connections: None,
+                    admit=lambda: None,
+                    execute=execute,
+                )
+            assert isinstance(caught.value.__cause__, RuntimeError)
+            operation = read_operation(env, "D04-F-001-CODE")
+            assert operation["phase"] == FixturePhase.UNCERTAIN.value
+            assert operation["error"]["code"] == "FIXTURE_WORKLOAD_ACTIVE"
+            assert env.compose.calls("destroy") == []
+            assert operation["workload"]["launched"] is True
+            assert operation["workload"]["process"]["pid"] == children[0].pid
+            assert process_status(operation["workload"]["process"]) == "ACTIVE"
+    finally:
+        for child in children:
+            if child.returncode is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+
+
 def test_fixture_coding_bridge_post_spawn_exit_cleans_then_reraises(env):
     with engine.single_runner(env.state):
         session = prepare(manager_for(env), env, specs={"container": owned_spec()})
