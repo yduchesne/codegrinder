@@ -874,8 +874,90 @@ no code attempt budget. On a later ordinary locked run, recovery may permit one
 new Step Attempt only when there is no admission, result or process, the
 worktree matches its recorded baseline, and the fixture operation is `CLEANED`.
 Launch uncertainty, unknown cleanup, a changed definition or published work
-does not qualify. Independent `VERIFY` fixture provisioning is FIXTURE-04-B;
-cross-stage interruption and correction recovery is FIXTURE-04-C.
+does not qualify. Cross-stage interruption and correction recovery remains
+FIXTURE-04-C.
+
+### Independent fixture-aware VERIFY (FIXTURE-04-B)
+
+FIXTURE-04-B adds the corresponding internal-only seam for an independent
+`VERIFY` Step Attempt. It is available only when a fixture runtime is
+explicitly injected into `DefaultOrchestrator`; the CLI still does not supply
+one, so public fixture-enabled `run`/`resume` continue to refuse with
+`FIXTURE_EXECUTION_UNAVAILABLE`. A PR with an empty fixture requirement keeps
+the existing direct check loop unchanged.
+
+For a fixture-requiring `VERIFY` attempt the engine selects only the pinned PR
+`### Fixtures` list, snapshots ambient input once, validates definitions and
+export names, and proves the same trusted base as the coding boundary. The
+fixture operation ID is the journaled VERIFY Step Attempt ID, with new instance
+IDs and fresh owned resources or a newly proven isolated borrowed namespace.
+The preceding coding operation, its connections, environment and process are
+never reused or adopted.
+
+One `FixtureSession.run_workload` covers the whole ordered check list. Its
+qualification callback validates the exact returned connections and namespace,
+builds the detached check environment, and runs the existing bounded
+`FIXTURE_PROBE_COMMAND` once per derived health URL under `bash -lc`. The probe
+group receives a fresh marker but no fixture export values, and must print the
+exact marker/HTTP-200 result after its process group is proven absent. The saved
+candidate baseline is rechecked before admission. The admit callback records
+only non-secret readiness and launch state; no coding-agent attempt budget is
+spent.
+
+The engine then launches one supervised process group for the pinned check
+commands. New attempts write internal manifest version 2, which contains only
+indexes, commands, execution scope, timeout and artifact paths; fixture
+connection values reach the child solely through its detached environment. The
+probe environment and worker base environment omit any inherited
+`CODEGRINDER_CHECK_ARTIFACT_DIR`. For each v2 check the worker creates a
+private `check-N-artifacts` directory through the shared check-artifact utility
+before launch, overrides `CODEGRINDER_CHECK_ARTIFACT_DIR` only in that check
+subprocess, and after the actual exit reads the utility's validated protocol
+fields. The child runs the commands in roadmap order under `bash -lc`, with the
+configured per-command timeout and the existing authentication-health cadence.
+It writes bounded, redacted per-check stdout, stderr, exit status, classification
+and reason to the existing private
+`verify-<attempt>/check-N.{json,stdout,stderr}` locations. For completed v2
+commands the metadata also records the deterministic `artifact_dir` and the
+validated non-secret `check_protocol` (status, report and digest, or an absent
+or invalid marker); arbitrary auxiliary files are never copied.
+
+Recognized negative checks continue in order; a runner, environment or
+unclassified result stops the sequence. A create failure prevents that check's
+launch and fails the attempt, and a runner failure remains `ENVIRONMENT`.
+Missing, malformed, duplicate or incomplete child records are an execution
+failure, never a pass. After the child quiesces, the parent independently
+recomputes each deterministic artifact path, protocol fields and report digest;
+missing, changed, mismatched or unsafe evidence is rejected before any pass.
+For completed v2 checks the parent classifies `VALID`/`INVALID` reports through
+the shared check-artifact protocol and `ABSENT` reports through the existing
+legacy classifier, then requires the worker's recorded classification and reason
+to agree; a valid report can alter classification but never turns a nonzero exit
+into `PASS`, and an invalid zero-exit report is `UNKNOWN` and stops. Existing
+v1 fixture manifests and artifacts remain readable without rewriting old files;
+new attempts never emit v1. The parent validates every record before emitting
+the existing `CHECK_START`/`CHECK_FINISH` events, findings and
+`execution_scope` metadata, includes validated artifact fields in findings and
+review evidence, and reapplies exact-value redaction before any output can
+reach feedback or logs.
+
+Quiescence waits under the command deadlines, terminates the child process
+group on timeout or cancellation, reaps it and requires the saved boot/start
+identity to be `EXITED` before lifecycle cleanup. A live or unknown descendant,
+an invalid launch identity or uncertain cleanup retains the fixture operation
+and fails VERIFY without `CHECKS_PASSED` or publication. After proven cleanup
+the existing negative-check REPLAN transition or positive
+`latest_verify_attempt`/PUBLISH transition applies. A fixture preparation,
+qualification, execution or cleanup failure remains an execution failure, not a
+trustworthy code-quality negative. A later VERIFY retry is a new Step Attempt
+and must reconcile the old operation before new effects; partial artifacts or
+an interrupted child are never replayed as success.
+
+The local end-to-end qualification gate
+`bash scripts/qualify-fixtures-e2e.sh` exercises real rootless Podman/RustFS,
+borrowed namespaces, wrong credentials, occupied namespaces, missing
+prerequisites, cleanup failure and the mandatory-case gate. It is host-only and
+does not add a hosted-CI requirement or change public admission.
 
 ## Read-only diagnostic collection
 

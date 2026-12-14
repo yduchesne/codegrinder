@@ -155,8 +155,10 @@ Declared export names are validated before provisioning. Duplicate names,
 missing definitions, reserved process/runtime names and ambient collisions are
 refused. Reserved names include `PATH`, `HOME`, `SHELL`, `TMPDIR`, `XDG_*`,
 `GIT_*`, `GH_*`, `PYTHON*`, `UV_*`, `CODEX_*`, `PI_*`, `LD_*`, `DYLD_*`,
-standard proxy variables and the two internal
-`CODEGRINDER_FIXTURE_PROBE_*` controls. One narrow exception exists for a validated
+standard proxy variables, the two internal
+`CODEGRINDER_FIXTURE_PROBE_*` controls and the controller-owned
+`CODEGRINDER_CHECK_ARTIFACT_DIR` variable, which is forbidden as a fixture
+declaration export before provisioning. One narrow exception exists for a validated
 `external` declaration that explicitly names the same ambient input: the
 returned export must be byte-for-byte equal to the captured input. The
 allocated namespace never takes this exception.
@@ -189,9 +191,52 @@ code attempt counter unchanged. The failed attempt journal is preserved. A
 later ordinary locked run may create a new Step Attempt only when the fixture
 operation is `CLEANED`, there is no coding admission, result or process, and
 the worktree baseline is unchanged. Changed definitions, uncertain cleanup,
-launch uncertainty and published work never use that retry path. Independent
-fixture provisioning for `VERIFY` and full cross-stage interruption recovery
-remain future work.
+launch uncertainty and published work never use that retry path.
+
+### Internal fixture-aware VERIFY boundary (FIXTURE-04-B)
+
+When the same explicitly injected runtime is present, a fixture-requiring
+`VERIFY` attempt uses the pinned PR `### Fixtures` order and the configured
+definitions. It creates a distinct fixture operation keyed by the VERIFY Step
+Attempt ID and fresh instances or an isolated borrowed namespace; it never
+reuses the coding operation or its connection values. The trusted base,
+export-name, ambient-collision and external-isolation rules are identical to
+the coding boundary. A fixture declaration cannot export the controller-owned
+`CODEGRINDER_CHECK_ARTIFACT_DIR`; that declaration is refused before any
+provider effect.
+
+The existing bounded health probe runs once per validated consumer health URL
+with a fresh marker and a probe environment stripped of fixture exports,
+declared external credential inputs and any inherited
+`CODEGRINDER_CHECK_ARTIFACT_DIR`. The admitted check child receives only the
+validated exports through its detached environment; its own base environment
+also omits that inherited variable, and a fixture probe or worker base never
+inherits it. It is assigned only to each admitted VERIFY check. New attempts use internal manifest version
+2, containing commands, indexes, execution scope and artifact paths, not fixture
+values. Before each v2 check launch the worker creates the deterministic private
+`check-N-artifacts` directory, overrides `CODEGRINDER_CHECK_ARTIFACT_DIR` only
+for that check subprocess, and validates its optional `result.json` through the
+shared check-artifact protocol. Completed check metadata records the validated
+`artifact_dir`, `check_protocol` report and digest alongside the bounded output.
+The parent independently recomputes the path, protocol and digest after child
+quiescence and rejects missing, changed, mismatched or unsafe evidence. A valid
+report may refine classification but never makes a nonzero exit pass; invalid
+zero-exit evidence is `UNKNOWN` and stops. Older v1 fixture manifests remain
+readable for historical evidence without rewriting those files; new attempts
+write v2. Checks run under `bash -lc` in roadmap order with the existing
+`command-timeout-seconds` value and authentication-health cadence. Negative
+checks retain their existing continuation and feedback behavior; runner,
+environment and unclassified failures stop the sequence and fail VERIFY. A
+create failure prevents that check launch and fails the attempt. Fixture values
+are redacted from retained stdout, stderr, findings, logs and journals, and are
+never written to the child manifest.
+
+A cleanup or process-exit uncertainty fails VERIFY without publication and
+retains the operation for reconciliation. A later attempt uses a new Step
+Attempt and does not replay partial artifacts. A PR with no fixture requirement
+continues to use the direct VERIFY loop with unchanged command order, output,
+classifications and coverage floor. No new TOML key is introduced by this
+internal seam, and public fixture-enabled `run`/`resume` remains disabled.
 
 ## Project initialization
 

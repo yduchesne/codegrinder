@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# Host-only real-service qualification for fixture-aware independent VERIFY.
+#
+# This gate is deliberately separate from hosted CI. It requires a non-root
+# rootless Podman runtime, the exact pinned RustFS image, uv with the locked
+# candidate environment, loopback ports and a private writable evidence
+# directory. It never skips an unavailable prerequisite, accepts an empty
+# required-case list, or prints unredacted child output. Raw pytest output and
+# JUnit, plus bounded failed-case diagnostics, remain in a transient private
+# directory; only allowlisted case receipts and a safe summary are retained.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+MAX_GATE_SECONDS=7200
+MAX_OVERRIDE_SECONDS=7100
+MAX_PHASE_SECONDS=30
+MAX_RAW_BYTES=$((16 * 1024 * 1024))
+PODMAN="${CODEGRINDER_PODMAN:-podman}"
+IMAGE="docker.io/rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
+PINNED_DIGEST="sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
+
+required_tests=(
+  "tests/test_fixture_verify_e2e.py::test_e1_owned_verify_order_and_independence"
+  "tests/test_fixture_verify_e2e.py::test_e2_borrowed_fresh_namespace"
+  "tests/test_fixture_verify_e2e.py::test_e3_missing_prerequisite_blocks_checks"
+  "tests/test_fixture_verify_e2e.py::test_e4_occupied_namespace_blocks_checks"
+  "tests/test_fixture_verify_e2e.py::test_e5_wrong_credentials_blocks_checks"
+  "tests/test_fixture_verify_e2e.py::test_e6_cleanup_failure_propagates"
+  "tests/test_fixture_verify_e2e.py::test_e7_gate_rejects_missing_skipped_xfailed_empty"
+)
+
+fail() {
+  echo "FIXTURE VERIFY E2E GATE FAILED: $*" >&2
+  exit 1
+}
+
+if (( ${#required_tests[@]} == 0 )); then
+  fail "no mandatory cases are registered"
+fi
+
+gate_limit="${CODEGRINDER_FIXTURE_VERIFY_E2E_TIMEOUT:-7000}"
+[[ "$gate_limit" =~ ^[1-9][0-9]*$ ]] \
+  || fail "gate timeout must be a positive integer"
+(( gate_limit <= MAX_OVERRIDE_SECONDS )) \
+  || fail "gate timeout must be at most ${MAX_OVERRIDE_SECONDS} seconds"
+(( gate_limit < MAX_GATE_SECONDS )) \
+  || fail "gate timeout must be strictly below ${MAX_GATE_SECONDS} seconds"
+
+gate_deadline=$(( SECONDS + gate_limit ))
+# The command's overall limit is 7200 seconds. Leave bounded room for the
+# pytest process kill grace, reporting and transient-directory cleanup.
+reserved_seconds=$(( MAX_PHASE_SECONDS * 3 ))
+
+remaining_seconds() {
+  local left=$(( gate_deadline - SECONDS ))
+  if (( left <= 0 )); then
+    echo "FIXTURE VERIFY E2E GATE FAILED: overall gate deadline exceeded" >&2
+    return 1
+  fi
+  printf '%s\n' "$left"
+}
+
+run_bounded() {
+  local limit
+  if ! limit="$(remaining_seconds)"; then
+    return 1
+  fi
+  timeout --kill-after=30 "$limit" "$@"
+}
+
+run_bounded_reserved() {
+  local reserve=$1
+  shift
+  local left limit
+  if ! left="$(remaining_seconds)"; then
+    return 1
+  fi
+  if (( left <= reserve )); then
+    echo "FIXTURE VERIFY E2E GATE FAILED: no time remains for reporting" >&2
+    return 1
+  fi
+  limit=$(( left - reserve ))
+  timeout --kill-after=30 "$limit" "$@"
+}
+
+workdir=""
+cleanup() {
+  local status=$?
+  if [[ -n "$workdir" && -e "$workdir" ]]; then
+    if ! timeout --kill-after=5 "$MAX_PHASE_SECONDS" rm -rf -- "$workdir"; then
+      echo "FIXTURE VERIFY E2E GATE FAILED: transient evidence cleanup failed" >&2
+      status=1
+    elif [[ -e "$workdir" ]]; then
+      echo "FIXTURE VERIFY E2E GATE FAILED: transient evidence remains" >&2
+      status=1
+    fi
+  fi
+  trap - EXIT
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+private_evidence() {
+  local target=$1 parent parent_mode
+  if [[ -L "$target" ]]; then
+    fail "the evidence directory must not be a symlink"
+  fi
+  parent="$(dirname "$target")"
+  [[ -d "$parent" && ! -L "$parent" ]] \
+    || fail "the evidence parent directory is unsafe"
+  parent_mode="$(stat -c %a "$parent")" \
+    || fail "the evidence parent directory could not be inspected"
+  [[ "$(stat -c %u "$parent")" == "$(id -u)" \
+     || $(( 8#$parent_mode & 01000 )) -ne 0 ]] \
+    || fail "the evidence parent directory is not runner-owned or sticky"
+  [[ -w "$parent" ]] || fail "the evidence parent directory is not writable"
+  if [[ -e "$target" ]]; then
+    [[ -d "$target" ]] || fail "the evidence target is not a directory"
+    [[ "$(stat -c %u "$target")" == "$(id -u)" ]] \
+      || fail "the evidence directory is not owned by the runner"
+    [[ "$(stat -c %a "$target")" == "700" ]] \
+      || fail "the evidence directory must have mode 0700"
+    [[ -z "$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)" ]] \
+      || fail "the evidence directory must be empty"
+  else
+    mkdir -m 700 -- "$target" || fail "the evidence directory cannot be created"
+  fi
+  chmod 700 "$target" || fail "the evidence directory is not private"
+  [[ -w "$target" ]] || fail "the evidence directory is not writable"
+}
+
+check_private_size() {
+  local path=$1 label=$2 size
+  if [[ ! -e "$path" ]]; then
+    return 0
+  fi
+  size="$(stat -c %s "$path")" || fail "the ${label} size could not be inspected"
+  (( size <= MAX_RAW_BYTES )) || fail "the ${label} exceeds its byte bound"
+}
+
+command -v "$PODMAN" >/dev/null 2>&1 || fail "podman is not installed"
+command -v uv >/dev/null 2>&1 || fail "uv is not installed"
+command -v timeout >/dev/null 2>&1 || fail "timeout is not installed"
+command -v python3 >/dev/null 2>&1 || fail "python3 is not installed"
+[[ "$(id -u)" -ne 0 ]] || fail "the fixture VERIFY end-to-end gate requires a non-root runner"
+
+if ! version="$(run_bounded "$PODMAN" --version)"; then
+  fail "podman version could not be read within the gate deadline"
+fi
+[[ "$version" == "podman version 4.9.3" ]] \
+  || fail "podman 4.9.3 is required, observed: $version"
+
+if ! rootless="$(run_bounded "$PODMAN" info --format '{{.Host.Security.Rootless}}')"; then
+  fail "rootless Podman runtime is unavailable"
+fi
+[[ "$rootless" == "true" ]] || fail "rootless Podman runtime is unavailable"
+
+if ! backend="$(run_bounded "$PODMAN" info --format '{{.Host.NetworkBackend}}')"; then
+  fail "rootless network backend is unavailable"
+fi
+[[ -n "$backend" ]] || fail "rootless network backend is empty"
+
+if ! runtime="$(run_bounded "$PODMAN" info --format '{{.Host.OCIRuntime.Name}}')"; then
+  fail "rootless OCI runtime is unavailable"
+fi
+[[ -n "$runtime" ]] || fail "rootless OCI runtime is empty"
+
+run_bounded "$PODMAN" image exists "$IMAGE" >/dev/null 2>&1 \
+  || fail "pinned RustFS image is unavailable: $IMAGE"
+if ! observed_digest="$(run_bounded "$PODMAN" image inspect --format '{{.Digest}}' "$IMAGE")"; then
+  fail "pinned RustFS image could not be inspected"
+fi
+[[ "$observed_digest" == "$PINNED_DIGEST" ]] \
+  || fail "pinned RustFS image digest does not match: $observed_digest"
+
+run_bounded uv sync --locked --group dev >/dev/null 2>&1 \
+  || fail "the locked candidate environment could not be synchronized"
+run_bounded uv run --no-sync python -c 'import codegrinder, pytest' >/dev/null 2>&1 \
+  || fail "the locked candidate environment cannot import codegrinder and pytest"
+
+if [[ -n "${CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE:-}" ]]; then
+  evidence="$CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE"
+  private_evidence "$evidence"
+else
+  evidence="$(mktemp -d "${TMPDIR:-/tmp}/codegrinder-fixture-verify-e2e.XXXXXX")" \
+    || fail "the evidence directory cannot be allocated"
+  chmod 700 "$evidence" || fail "the evidence directory is not private"
+  [[ -w "$evidence" ]] || fail "the evidence directory is not writable"
+fi
+
+workdir="$(mktemp -d "${TMPDIR:-/tmp}/codegrinder-fixture-verify-e2e-work.XXXXXX")" \
+  || fail "the transient evidence directory cannot be allocated"
+chmod 700 "$workdir" || fail "the transient evidence directory is not private"
+diagnostics="$workdir/diagnostics"
+mkdir -m 700 "$diagnostics" || fail "the diagnostic directory cannot be created"
+log="$workdir/pytest.log"
+junit="$workdir/junit.xml"
+: >"$log"
+chmod 600 "$log"
+
+export CODEGRINDER_FIXTURE_VERIFY_E2E=1
+export PYTHONPATH="$ROOT/scripts${PYTHONPATH:+:$PYTHONPATH}"
+
+gate_args=()
+for nodeid in "${required_tests[@]}"; do
+  gate_args+=("--fixture-required-test" "$nodeid")
+done
+
+set +e
+run_bounded_reserved "$reserved_seconds" uv run --no-sync pytest \
+  -q \
+  -o addopts= \
+  -o junit_logging=no \
+  --show-capture=no \
+  --strict-markers \
+  -m fixture_verify_e2e \
+  -p fixture_gate \
+  -p fixture_e2e_diagnostics \
+  --fixture-diagnostic-dir "$diagnostics" \
+  --junitxml="$junit" \
+  "${gate_args[@]}" \
+  tests/test_fixture_verify_e2e.py >"$log" 2>&1
+status=$?
+set -e
+
+check_private_size "$log" "pytest log"
+check_private_size "$junit" "junit result"
+
+set +e
+timeout --kill-after=5 "$MAX_PHASE_SECONDS" \
+  python3 "$ROOT/scripts/fixture_e2e_report.py" \
+  --diagnostics "$diagnostics" \
+  "$evidence" "$junit" "$status" "${required_tests[@]}"
+result=$?
+set -e
+if (( result != 0 )); then
+  exit "$result"
+fi

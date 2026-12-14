@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import check_artifacts
 from .fixture_lifecycle import (
     FixtureLifecycleError,
     FixtureManager,
@@ -47,7 +48,7 @@ _RESERVED_EXACT = frozenset({
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "no_proxy", "ftp_proxy",
-    FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV,
+    FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV, check_artifacts.ENV,
 })
 _RESERVED_PREFIXES = (
     "XDG_", "GIT_", "GH_", "GITHUB_", "PYTHON", "UV_", "CODEX_", "PI_",
@@ -214,6 +215,7 @@ def build_fixture_child_environment(
             ordered_fixtures.append(fixture_id)
     by_fixture = dict(zip(ordered_fixtures, connections))
     child = dict(environment)
+    child.pop(check_artifacts.ENV, None)
     for origin in origins:
         child[origin.name] = str(by_fixture[origin.fixture_id].environment[origin.name])
     return child

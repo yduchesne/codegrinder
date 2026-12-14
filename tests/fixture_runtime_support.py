@@ -48,13 +48,15 @@ from fixture_podman_support import (
 
 ROOT = Path(__file__).resolve().parents[1]
 PODMAN = os.environ.get("CODEGRINDER_PODMAN", "podman")
+_PODMAN_SECONDS = 300.0
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 S3_NS = "http://s3.amazonaws.com/doc/2006-03-01/"
 
 
 def podman(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [PODMAN, *args], capture_output=True, text=True, check=check
+        [PODMAN, *args], capture_output=True, text=True, check=check,
+        timeout=_PODMAN_SECONDS,
     )
 
 
@@ -589,6 +591,16 @@ def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def unique_ports(count: int) -> list[int]:
+    """Return ``count`` distinct free loopback port candidates."""
+    values: list[int] = []
+    while len(values) < count:
+        candidate = free_port()
+        if candidate not in values:
+            values.append(candidate)
+    return values
 
 
 def held_port() -> tuple[int, socket.socket]:

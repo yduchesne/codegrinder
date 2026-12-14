@@ -778,6 +778,56 @@ destructive guessing; preserve the journal and reconcile it explicitly. This
 includes a native probe process group that cannot be proven absent after a
 timeout or CLI return.
 
+## Fixture-aware VERIFY failures
+
+A fixture-requiring `VERIFY` attempt fails before any check when export
+validation, trusted-base selection, fixture preparation or the bounded health
+probe cannot be proven. Typical redacted codes are `FIXTURE_CONFIG_INVALID`,
+`FIXTURE_EXPORT_MISMATCH`, `FIXTURE_SOURCE_INVALID`,
+`FIXTURE_QUALIFICATION_FAILED` and `FIXTURE_READINESS_FAILED`. The attempt
+journal records a secret-free `fixture_verify_failure` and the fixture
+operation. No check child starts in these cases, so do not treat a missing
+`check-N.json` as a test failure or rerun a check command by hand against
+fixture credentials.
+
+After checks start, `VERIFY_RUNNER_FAILED`,
+`VERIFY_ENVIRONMENT_FAILURE` and `VERIFY_CHECK_UNCLASSIFIED` stop the ordered
+sequence rather than authorizing source edits. Recognized assertion and
+coverage-floor failures retain their existing `CHECKS_FAILED` feedback and
+REPLAN behavior. Inspect the manager-owned fixture operation and the private
+`verify-<attempt>/check-N.{json,stdout,stderr}` evidence. Fixture values are
+redacted there; do not reconstruct or paste a credential to diagnose output.
+
+A timeout, live descendant, missing/incomplete child result or failed cleanup
+retains `QUIESCING`, `CLEANUP_PENDING` or `UNCERTAIN` evidence and forbids
+`CHECKS_PASSED`, publication and blind retry. Reconcile the exact retained
+operation under a later ordinary locked run; a new VERIFY attempt must not
+replay the interrupted child or reinterpret partial artifacts as success.
+`FIXTURE_WORKLOAD_ACTIVE` and `FIXTURE_WORKLOAD_UNKNOWN` require operator
+inspection of the saved process identity before destructive cleanup.
+
+The host-only end-to-end gate is
+`bash scripts/qualify-fixtures-e2e.sh`. A failure there is an environment or
+case-qualification failure, not evidence that the candidate passed. Use its
+printed case IDs and mode-0600 receipts; do not weaken Podman, image,
+credential or sandbox policy to make a case pass. The gate has one overall
+deadline covering prerequisites, pytest, reporting and cleanup. Its default is
+7000 seconds, and `CODEGRINDER_FIXTURE_VERIFY_E2E_TIMEOUT` accepts only an
+integer from 1 through 7100 seconds, reserving bounded time for process kill,
+reporting and cleanup inside the roadmap's 7200-second command timeout. Only
+allowlisted case receipts and a safe summary are retained; raw pytest output,
+raw JUnit failure text and transient diagnostic intermediates are private,
+size-bounded and must not be treated as final evidence. A failed receipt and
+its stdout summary include the pytest phase, allowlisted exception type, a
+literal-free reason, a repository-relative file and line (or labelled fallback),
+and validated fixture phase/error code when available. Missing or malformed
+diagnostics are reported as `DIAGNOSTIC_UNAVAILABLE` and fail the gate. An
+evidence-directory override must already be a real, empty, runner-owned
+mode-0700 directory; symlinks, nonempty targets and unsafe parents are refused
+without deleting prior entries. A per-case `pass` remains visible even when
+another case makes the aggregate pytest process exit nonzero, and the gate
+still fails globally.
+
 ## Official external CLI reference
 
 | Tool | Authoritative upstream reference |
