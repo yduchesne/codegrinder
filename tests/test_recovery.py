@@ -967,9 +967,18 @@ class TestRecovery(unittest.TestCase):
             # silently superseded by a correction for this candidate.
             other = self.worker.entry("PR-002")
             other["stage"] = "STOPPED"
+            # entry() persists newly created checkpoints. Persist the
+            # intentional conflicting fixture and compare against that
+            # exact state, then explicitly restore the original fixture.
+            self.worker.save()
+            conflicting = (self.state / "state.json").read_bytes()
             with self.assertRaisesRegex(ValueError, "RESUME_OTHER_PR_ACTIVE"):
                 verification_recovery.admit(self.worker, pr, correction=b"Repair")
+            self.assertEqual(conflicting, (self.state / "state.json").read_bytes())
+            self.assertEqual("STOPPED", other["stage"])
             del self.worker.state["prs"]["PR-002"]
+            self.worker.save()
+            self.assertEqual(before, (self.state / "state.json").read_bytes())
             entry["stage"] = "VERIFY"
             with self.assertRaisesRegex(ValueError, "RESUME_VERIFY_STOP_INVALID"):
                 verification_recovery.admit(self.worker, pr, correction=b"Repair")
