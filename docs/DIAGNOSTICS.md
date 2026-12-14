@@ -193,6 +193,19 @@ An accepted future-check amendment logs
 fingerprints, the verified base and the completed and changed future PRs.
 That history is not an authorization to bypass future live checks.
 
+## Inspect operator-directed VERIFY recovery
+
+`VERIFY_RETRY_PENDING` continues to recommend ordinary run after repairing
+the environment or diagnosing a completed command failure. For a
+completed unclassified check with recorded exit status, the hint also
+identifies explicit correction with `grind resume --prompt-file correction.md`.
+The operator must establish an implementation defect before choosing this
+alternative. `VERIFY_CORRECTION_ADMITTED` indicates a saved corrective
+planning transition awaiting a new attempt: use ordinary run with the
+original options. The private attempt-specific verification files, pinned
+correction and feedback are retained. Read-only diagnostics do not admit
+a correction or certify the evidence.
+
 ## Troubleshooting
 
 | Question | Command |

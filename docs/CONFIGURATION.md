@@ -1474,6 +1474,13 @@ functional outcome for each stage. A valid `REVIEW: CHANGES_REQUIRED` is
 [Architecture](ARCHITECTURE.md#step-execution-status-versus-functional-outcome)
 for the full transition matrix and durable step-result contract.
 
+For a completed `VERIFY_CHECK_UNCLASSIFIED` stop with an established
+source defect, a separate explicit operator correction can request REPLAN:
+`grind resume --prompt-file correction.md`. This requires live candidate
+and failure-evidence validation; it is not a TOML classification override.
+The original result remains FAILED and all checks must run again after
+coding. See [operator-directed VERIFY recovery](TROUBLESHOOTING.md#correct-an-unclassified-verification-failure).
+
 ## Strictness and predictable errors
 
 Unknown top-level keys or nested configuration keys, unsupported adapters, invalid model/provider ID syntax, invalid reasoning levels, malformed TOML, and invalid logging settings are refused. Explicit `--conf` pointing to a missing file is an error, but a missing **default** `./grind.toml` is allowed. For `run`, a missing roadmap, an unresolved or invalid authoring guide, or a nonexistent explicitly selected path is an error. `explain` is more tolerant about missing optional paths because its job is diagnostics, but it still reports invalid configuration.

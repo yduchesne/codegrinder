@@ -10,7 +10,8 @@ import re
 import shlex
 
 from .hosted_ci import failed_poll_code, resume_candidate as ci_resume_candidate
-from . import base_reconciliation, budget_recovery, coding_recovery, merge_execution, protocol_retry, provider_backoff
+from . import (base_reconciliation, budget_recovery, coding_recovery, merge_execution, protocol_retry, provider_backoff,
+               verification_recovery)
 from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
 from .recovery import (
@@ -275,9 +276,16 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
         return RecoveryHint("run", "PREFLIGHT_RETRY_PENDING",
                             "Correct the reported preflight failure, then retry normal execution.", pid, stage,
                             "PENDING (run must verify unlaunched preflight recovery evidence)")
+    if verification_recovery.KEY in entry:
+        return RecoveryHint("run", "VERIFY_CORRECTION_ADMITTED",
+                            "Continue the admitted corrective plan; Codegrinder revalidates the failed attempt and correction.",
+                            pid, stage, "PENDING (live correction evidence required)")
     if verification_retry_candidate(entry):
-        return RecoveryHint("run", "VERIFY_RETRY_PENDING",
-                            "Correct the verification environment or diagnose the failed check, then retry normal execution.",
+        message = "Correct the verification environment or diagnose the failed check, then retry normal execution."
+        if verification_recovery.operator_candidate(entry):
+            message += (" For an established implementation defect, instead use grind resume --prompt-file correction.md "
+                        "with the original options (and --pr if selection is ambiguous).")
+        return RecoveryHint("run", "VERIFY_RETRY_PENDING", message,
                             pid, stage, "PENDING (run must verify completed-check recovery evidence)")
     if merge_execution.recovery_candidate(entry):
         return RecoveryHint("run", "MERGE_RECONCILIATION_PENDING",
@@ -366,7 +374,7 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
                 hints[pid] = manual("MERGE_UNVERIFIED", "Reconcile the declared completion with GitHub.", pid)
     # A live or unreconciled worker anywhere in the workflow takes precedence.
     attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci", "budget", "coding", "base")
-                 or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING",
+                 or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING", "VERIFY_CORRECTION_ADMITTED",
                                "PUBLISH_RECONCILIATION_PENDING", "MERGE_RECONCILIATION_PENDING",
                                "PROTOCOL_RETRY_PENDING", "CODING_RECOVERY_PENDING",
                                "PROVIDER_BACKOFF_PENDING", "PROVIDER_BACKOFF_EXHAUSTED", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
@@ -418,6 +426,8 @@ def infer_resume_pr(state: dict | None, *, ci: bool = False) -> str:
         hint = entry_hint(pid, entry)
         if hint.action in ("plan", "ci", "coding"):
             candidates.append(hint)
+        elif verification_recovery.operator_candidate(entry):
+            candidates.append(replace(hint, action="coding"))
     if not candidates:
         raise ValueError("RESUME_SELECTION_NONE: no eligible stopped PR; inspect grind explain")
     if len(candidates) != 1:
@@ -449,6 +459,9 @@ def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryH
                         "ATTEMPT_ROUTING_", "DEPENDENCY_", "PR_SELECTION_INVALID", "PR_SELECTION_NOT_FOUND",
                         "PR_DEPENDENCIES_", "PR_ALREADY_COMPLETED", "FORCE_")):
         return manual(code, "Correct the reported inputs or selection. Use grind explain to identify the eligible PR.")
+    if code == "RESUME_VERIFY_CORRECTION_REQUIRED" and hint.code == "VERIFY_RETRY_PENDING":
+        return replace(hint, action="coding", message="Supply correction.md identifying the diagnosed defect; "
+                       "the same candidate will enter corrective planning after live validation.")
     if code == "RESUME_CODING_CORRECTION_REQUIRED" and hint.action == "coding":
         return hint
     if code == "MAX_ATTEMPTS_REACHED" and hint.code in (
