@@ -14,7 +14,7 @@ from codegrinder import blocker_handler as handler, engine, operator_resume, rec
 from codegrinder.config import ConfigurationError, load_config
 from codegrinder.interfaces import CodingResult, PreflightResult
 from codegrinder.coding_reports import persist_report, report_path
-from codegrinder import check_artifacts, verification_recovery
+from codegrinder import check_artifacts, verification_recovery, verification_prompts
 from codegrinder.prompt_artifacts import PromptArtifactError
 
 SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
@@ -221,7 +221,20 @@ class TestBlockerWorkflow(unittest.TestCase):
             before = audit.read_bytes()
             self.assertTrue(handler.schedule(self.worker, PID, verification_recovery.CODE))
             self.assertEqual("BLOCKER", self.entry["stage"])
+            # Use an existing project's override, which knows nothing
+            # about the new result protocol.
+            self.worker.prompt_directory = self.repo / ".codegrinder" / "prompts"
+            template = self.worker.prompt_directory / "blocker" / "general.prompt.txt"
+            template.parent.mkdir(parents=True, exist_ok=True)
+            template.write_text("LOCAL BLOCKER OVERRIDE")
             self.assertTrue(self.worker.advance(self.pr()))
+            prompt = self.blocker.execute.call_args.args[0].prompt
+            self.assertIn("LOCAL BLOCKER OVERRIDE", prompt)
+            self.assertIn(verification_prompts.CONTRACT, prompt)
+            self.assertIn(verification_prompts.READ_ONLY, prompt)
+            self.assertIn(verification_prompts.BLOCKER, prompt)
+            self.assertNotIn(verification_prompts.CODING, prompt)
+            self.assertEqual(1, self.coder.execute.call_count)
             # Reconstruct the controller in the completed-handler crash window.
             self.worker = self.new_worker()
             self.entry = self.worker.entry(PID)
@@ -242,6 +255,11 @@ class TestBlockerWorkflow(unittest.TestCase):
                 task, {"status": "READY", "plan_markdown": PLAN + "\nCorrect the check harness."})
             self.worker.advance(self.pr())
             self.assertEqual("CODE_FIXUP", self.entry["stage"])
+            prompt = self.planner.execute.call_args.args[0].prompt
+            self.assertIn(verification_prompts.CONTRACT, prompt)
+            self.assertIn(verification_prompts.READ_ONLY, prompt)
+            self.assertIn(verification_prompts.PLANNING, prompt)
+            self.assertIn("CURRENT REVIEW/TEST OBSERVATIONS", prompt)
             self.assertNotIn("active_blocker", self.entry)
             self.assertNotIn(handler.VERIFY_REPLAN_KEY, self.entry)
             self.assertEqual(before, audit.read_bytes())

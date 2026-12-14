@@ -1488,6 +1488,25 @@ Auxiliary files are optional untrusted evidence; scripts are responsible for
 sanitizing diagnostic summaries and keeping credentials out of artifacts.
 A declared outcome does not change the roadmap gate or waive any check.
 
+The core agent prompts contain this contract independently of supplemental
+template lookup. PLAN and REPLAN inspect actual checks and specify migration
+for new or repaired in-scope repository-owned qualification scripts,
+including an implicated legacy harness with inadequate diagnostics.
+BLOCKER investigates read-only and may propose such a migration; a VERIFY
+mitigation returns to independent REPLAN. None of these agents writes files,
+modifies workflow state or runs host-only gates. Only CODE/CODE_FIXUP
+implements the approved READY plan, with synthetic ordinary tests for
+directory selection, standalone behavior, private sanitized reports,
+outcome mapping and exit-status consistency. Host-only gates still run
+exclusively during orchestrator VERIFY. When the supplied environment
+variable is present it takes priority over standalone evidence defaults or
+overrides; when absent, preserve supported standalone behavior. Unchanged
+legacy commands need not adopt the protocol. Migration outside allowed
+paths requires operator authorization rather than scope expansion.
+A missing report alone is not proof of an underlying source defect.
+Updated core prompts apply to newly constructed attempts, not previously
+pinned inputs.
+
 For an eligible completed `UNKNOWN` failure, Codegrinder invokes its
 configured/inherited blocker agent read-only. The handler may propose a
 repair (fresh REPLAN, then coding and all mandatory VERIFY checks again)

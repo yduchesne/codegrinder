@@ -316,7 +316,13 @@ Each journaled VERIFY check receives an absolute private
 `artifacts/<PR-ID>/verify-<attempt-id>/check-<index>-artifacts/` (mode 0700).
 A script can save sanitized reports there and optionally produce the
 [versioned check-result protocol](docs/CONFIGURATION.md#check-artifacts-and-result-protocol).
-No files from temporary directories are copied automatically.
+No files from temporary directories are copied automatically. For new or
+repaired in-scope repository-owned qualification scripts, the core PLAN,
+REPLAN and BLOCKER prompts now require the appropriate evidence and result
+protocol migration to be specified in the validated plan. Only CODE or
+CODE_FIXUP implements those changes. The planning and investigation agents
+remain read-only, and existing project prompt overrides cannot suppress
+the core contract. No manual export of the variable is needed.
 
 A completed, unclassified nonzero check can now enter bounded read-only
 BLOCKER investigation. A mitigation creates a fresh REPLAN; a deferral

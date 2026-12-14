@@ -308,6 +308,14 @@ automatic investigation; the ordinary blocker and correction budgets also apply.
 If a budget prevents finalization, increase the relevant limit and rerun.
 Evidence inconsistency or unsupported lifecycle recovery still stops safely.
 
+For a relevant failing qualification script, the core blocker and planning
+prompts explicitly ask the read-only agents to investigate missing evidence
+and specify an in-scope migration to the supplied artifact directory and
+result protocol. A proposed fix still requires a validated REPLAN and is
+implemented only by the coding agent. No operator environment export is
+needed. A protocol migration does not imply the underlying test passed,
+and cannot replace independent qualification.
+
 Every journaled VERIFY check receives an isolated private artifact directory.
 Its absolute path appears in check metadata and failure diagnostics. Check
 scripts should write sanitized auxiliary reports there (not raw secret-bearing
