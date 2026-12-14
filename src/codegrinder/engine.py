@@ -69,7 +69,7 @@ from .operator_resume import admit_resume, append_resume_prompts, check_pending_
 from . import roadmap_amendment, roadmap_decomposition, base_reconciliation
 from . import (
     blocker_handler, budget_recovery, coding_recovery, convergence, hosted_ci, merge_execution, parallel_review,
-    protocol_retry, provider_backoff, recovery_guidance, verification_recovery, check_artifacts,
+    protocol_retry, provider_backoff, recovery_guidance, verification_recovery, check_artifacts, verification_prompts,
 )
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
@@ -1546,6 +1546,7 @@ Resolve relative references against the original guide source directories, not t
 Original guide sources in priority order:
 {self.guide_source_paths}
 Read relevant repository code, architecture docs and CI contracts. Do not change files or git state.
+{verification_prompts.READ_ONLY}
 Assess independent reviewability first: identify distinct contracts, ownership
 and trust boundaries, persistence/recovery obligations and test prerequisites.
 If the work cannot be specified and qualified coherently in one PR, propose a
@@ -1561,6 +1562,8 @@ required cases and retained evidence. Agents implement these gates but must not
 execute them, claim their results or change sandbox/approval policy. If an
 essential host gate is not operator-authorized in the roadmap, request an
 amendment rather than inventing a host command.
+{verification_prompts.CONTRACT}
+{verification_prompts.PLANNING}
 Plan exact commands, prerequisites, service setup, feature configurations and a
 same-invocation repair/test/coverage loop for agent-owned checks.
 Authorize meaningful tests and narrow corrections within the approved design
@@ -1752,8 +1755,9 @@ Base branch: {self.config['base_branch']}."""
         merge_notice = ""
         if merge_context is not None:
             merge_notice = ("BASE RECONCILIATION: the worktree contains a prepared three-way merge tree. "
-                            "HEAD is still the previous published candidate. Preserve the pinned base's changes "
-                            "and resolve all conflicts within the PR scope; do not change Git refs or commit. "
+                            "HEAD is still the previous published candidate. Specify how the coding agent will preserve "
+                            "the pinned base's changes and resolve all conflicts within the PR scope; "
+                            "do not resolve conflicts yourself, change Git refs or commit. "
                             "Inspect the pinned base and the original plan/feedback, not only the old HEAD. "
                             "A revised plan must address the reconciliation and every inherited obligation.\n")
         prompt = f"""You are the PLANNER for CORRECTION CYCLE {revision} of PR {pid}.
@@ -1785,6 +1789,7 @@ and define exact corrective steps. Only your validated revised plan becomes
 the coding authority.
 Do not edit files, change Git state, expand PR scope, invent APIs, relax checks,
 or delegate design decisions to the coding agent.
+{verification_prompts.READ_ONLY}
 Write a complete REVISED FIXUP PLAN with exactly these headings:
 ## Scope, ## Steps, ## Tests, ## Decision Matrix, ## Stop Conditions.
 The plan must specify precise repairs, objective validation, predetermined
@@ -1796,6 +1801,8 @@ must pass on the final candidate before normal coding handoff. Explicit
 "host-only: " checks are mandatory at independent VERIFY only; the agent
 implements and inspects them, does not run them or claim they passed, and hands
 off with those gates pending. Use the retained VERIFY evidence for any failure.
+{verification_prompts.CONTRACT}
+{verification_prompts.PLANNING}
 Never relax sandbox/approval policy or treat missing infrastructure as a source
 defect. Request operator authorization for a missing host check, not arbitrary
 host execution. Independent VERIFY executes all checks; publication, hosted CI,
@@ -1863,6 +1870,8 @@ Explicit host-only checks are mandatory orchestrator VERIFY gates. Implement and
 inspect those gates, but do not run them from the coding agent, claim they passed,
 or alter sandbox/approval policy to perform them. Report them as pending VERIFY
 at a normal handoff after completing all agent-owned work.
+{verification_prompts.CONTRACT}
+{verification_prompts.CODING}
 Use focused checks during implementation; on a ready candidate execute every
 mandatory agent-owned check. If a command fails, diagnose its real cause and continue within
 this SAME coding invocation. Ordinary compile, formatting, lint, test and

@@ -54,6 +54,8 @@ class TestPromptTemplates(unittest.TestCase):
         self.assertIn("/tmp/state/artifacts/BM-01/plan.md", content)
         self.assertIn("/tmp/Guides/authoring guide.md", content)
         self.assertIn("do not create or modify files", content)
+        self.assertIn("CODEGRINDER_CHECK_ARTIFACT_DIR", content)
+        self.assertIn("coding agent", content)
         self.assertNotIn("{{", content)
 
     def test_packaged_replan_prompt_replaces_general_plan_prompt(self):
@@ -69,7 +71,8 @@ class TestPromptTemplates(unittest.TestCase):
         for token in ("plan_markdown", values["PATH_GENERATED_PLAN"],
                       values["PATH_AUTHORING_GUIDE"], "do not create or modify files",
                       "decision matrix", "low-reasoning coding agent",
-                      "the host is idle and ready to run performance benchmarking"):
+                      "the host is idle and ready to run performance benchmarking",
+                      "CODEGRINDER_CHECK_ARTIFACT_DIR", "coding agent"):
             self.assertIn(token, content)
         self.assertNotIn("{{", content)
         self.assertEqual([str(template)], [source["path"] for source in sources])
@@ -83,6 +86,17 @@ class TestPromptTemplates(unittest.TestCase):
                     roots=(self.root, PROMPT_ROOT), lookup=lookup,
                 ))
                 self.assertEqual([str(local)], [source["path"] for source in sources])
+
+
+    def test_packaged_blocker_prompt_preserves_read_only_script_migration(self):
+        content = supplemental_prompt(
+            step="blocker", state="BLOCKER", variables=self.values("blocker", "BLOCKER"),
+        )
+        self.assertIn("CODEGRINDER_CHECK_ARTIFACT_DIR", content)
+        self.assertIn("result.json", content)
+        self.assertIn("Do not edit or implement", content)
+        self.assertIn("REPLAN", content)
+        self.assertIn("coding agent", content)
 
     def test_packaged_general_review_prompt_is_present(self):
         self.assertTrue((PROMPT_ROOT / "review" / "general.prompt.txt").is_file())

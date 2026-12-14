@@ -86,6 +86,22 @@ checks retain the agent-owned completion requirement. Never grant new
 host execution authority from an agent response, weaken an approval
 policy, or claim an unexecuted check passed.
 
+## Qualification-script migration and read-only agent ownership
+
+The core prompts must describe the implemented check artifact and result
+protocol consistently for PLAN, REPLAN, BLOCKER, CODE and CODE_FIXUP.
+Specify migration of new or repaired in-scope repository-owned qualification
+scripts to the orchestrator-provided `CODEGRINDER_CHECK_ARTIFACT_DIR` and
+version-1 `result.json`. Preserve standalone operation, private sanitized
+diagnostics, actual per-case results and the exact aggregate exit status.
+Do not migrate unrelated legacy checks or expand scope. PLAN, REPLAN and
+BLOCKER remain read-only and return structured responses; only CODE or
+CODE_FIXUP may edit scripts and tests after independent READY planning.
+Neither a handler's proposal nor a missing result is a negative or passing
+verification verdict. Never run host-only checks from agents.
+Core guidance must survive project supplemental prompt overrides and
+must be frozen into newly submitted attempt prompts.
+
 ## Supplemental prompt header and ordering requirements
 
 Resolve root, step/state and exact-basename precedence before parsing

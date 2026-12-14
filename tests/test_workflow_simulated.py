@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from codegrinder import engine
+from codegrinder import engine, verification_prompts
 from codegrinder.coding_reports import persist_report, report_path
 from codegrinder.interfaces import CodingResult, CodingTask, StructuredTask, WorkflowContext
 
@@ -520,6 +520,18 @@ class TestSimulatedRoadmap(unittest.TestCase):
         self.assertIn("ILLUSTRATIVE STRUCTURED RESPONSE EXAMPLES — REPLAN", revised)
         self.assertIn("ILLUSTRATIVE STRUCTURED RESPONSE EXAMPLES — REVIEW", self.reviewer.calls[0].prompt)
         self.assertNotIn("ILLUSTRATIVE STRUCTURED RESPONSE EXAMPLES", self.coder.calls[0].prompt)
+        # Project/package supplemental overrides cannot suppress the core
+        # verification script contract or change ownership of file edits.
+        for task in self.planner.calls:
+            self.assertIn(verification_prompts.CONTRACT, task.prompt)
+            self.assertIn(verification_prompts.READ_ONLY, task.prompt)
+            self.assertIn(verification_prompts.PLANNING, task.prompt)
+            self.assertNotIn(verification_prompts.CODING, task.prompt)
+        for task in self.coder.calls:
+            self.assertIn(verification_prompts.CONTRACT, task.prompt)
+            self.assertIn(verification_prompts.CODING, task.prompt)
+            self.assertNotIn(verification_prompts.READ_ONLY, task.prompt)
+        self.assertTrue(any(task.phase == "fixup" for task in self.coder.calls))
 
     def test_cumulative_templates_reach_agent_and_provenance(self):
         from dataclasses import replace
