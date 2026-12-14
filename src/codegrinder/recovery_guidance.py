@@ -11,7 +11,7 @@ import shlex
 
 from .hosted_ci import failed_poll_code, resume_candidate as ci_resume_candidate
 from . import (base_reconciliation, budget_recovery, coding_recovery, merge_execution, protocol_retry, provider_backoff,
-               verification_recovery)
+               verification_recovery, blocker_handler)
 from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
 from .recovery import (
@@ -280,6 +280,15 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
         return RecoveryHint("run", "VERIFY_CORRECTION_ADMITTED",
                             "Continue the admitted corrective plan; Codegrinder revalidates the failed attempt and correction.",
                             pid, stage, "PENDING (live correction evidence required)")
+    if blocker_handler.verify_context(entry):
+        if blocker_handler.verify_deferred(entry):
+            return RecoveryHint("run", "VERIFY_BLOCKER_DEFERRED",
+                                "Inspect the retained BLOCKER decision; fix the environment and run, or use resume with a correction prompt for an implementation defect.",
+                                pid, stage, "PENDING (live source and decision validation required)")
+        if stage in ("BLOCKER", "REPLAN", "VERIFY"):
+            return RecoveryHint("run", "VERIFY_BLOCKER_PENDING",
+                                "Continue the admitted verification investigation or correction; preserve the candidate and artifacts.",
+                                pid, stage, "PENDING (live source and decision validation required)")
     if verification_retry_candidate(entry):
         message = "Correct the verification environment or diagnose the failed check, then retry normal execution."
         if verification_recovery.operator_candidate(entry):
@@ -374,7 +383,7 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
                 hints[pid] = manual("MERGE_UNVERIFIED", "Reconcile the declared completion with GitHub.", pid)
     # A live or unreconciled worker anywhere in the workflow takes precedence.
     attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci", "budget", "coding", "base")
-                 or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING", "VERIFY_CORRECTION_ADMITTED",
+                 or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING", "VERIFY_CORRECTION_ADMITTED", "VERIFY_BLOCKER_PENDING", "VERIFY_BLOCKER_DEFERRED",
                                "PUBLISH_RECONCILIATION_PENDING", "MERGE_RECONCILIATION_PENDING",
                                "PROTOCOL_RETRY_PENDING", "CODING_RECOVERY_PENDING",
                                "PROVIDER_BACKOFF_PENDING", "PROVIDER_BACKOFF_EXHAUSTED", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
@@ -426,7 +435,7 @@ def infer_resume_pr(state: dict | None, *, ci: bool = False) -> str:
         hint = entry_hint(pid, entry)
         if hint.action in ("plan", "ci", "coding"):
             candidates.append(hint)
-        elif verification_recovery.operator_candidate(entry):
+        elif verification_recovery.operator_candidate(entry) or blocker_handler.verify_deferred(entry):
             candidates.append(replace(hint, action="coding"))
     if not candidates:
         raise ValueError("RESUME_SELECTION_NONE: no eligible stopped PR; inspect grind explain")

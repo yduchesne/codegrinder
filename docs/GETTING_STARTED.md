@@ -689,3 +689,12 @@ are `--adapter`, `--provider`, `--model` and `--reasoning-effort`
 the failed attempt's identity. See the troubleshooting guide for examples. It does not retry coding or
 authorize recovery. See
 [diagnose a failed coding invocation](TROUBLESHOOTING.md#diagnose-a-failed-coding-invocation).
+
+## Verification check reports
+
+For journaled VERIFY checks, Codegrinder supplies a private per-check output
+directory through `CODEGRINDER_CHECK_ARTIFACT_DIR` under local state. Use
+the [optional check-result protocol](CONFIGURATION.md#check-artifacts-and-result-protocol)
+in check scripts to distinguish completed test failures from environment
+problems. An eligible unclassified failure may trigger a bounded automatic
+BLOCKER investigation; no mitigation can skip independent verification.

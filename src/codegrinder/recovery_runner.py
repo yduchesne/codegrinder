@@ -567,7 +567,8 @@ class RecoveryCoordinator:
             return
         self.block(pid, "RECOVERY_UNSUPPORTED_STAGE")
 
-    def retry_failed_stage(self, pr: dict, record: dict, *, verify_correction: bool = False) -> None:
+    def retry_failed_stage(self, pr: dict, record: dict, *, verify_correction: bool = False,
+                           verify_source: dict | None = None) -> None:
         """Retry unlaunched preflight or completed nonzero deterministic checks.
 
         The old FAILED result remains historical truth. A crash after the
@@ -585,6 +586,10 @@ class RecoveryCoordinator:
             entry = verification_recovery.source_view(entry)
             if not verification_recovery.operator_candidate(entry):
                 raise StopWorkflow("RESUME_VERIFY_STOP_INVALID")
+        if verify_source is not None:
+            entry = verify_source
+            if not verification_recovery.blocker_source(record) or entry.get("execution") != record:
+                raise StopWorkflow("VERIFY_BLOCKER_SOURCE_INVALID")
         verify_retry = verification_retry_candidate(entry)
         retry_code = record["reason_code"]
         retry_event = "RECOVERY_VERIFY_RETRY" if verify_retry else "RECOVERY_PREFLIGHT_RETRY"
@@ -786,7 +791,7 @@ class RecoveryCoordinator:
                         or [item for item in history_results if item.get("attempt_id") == coding_id]
                             != [coding_audit["step_result"]]):
                     refuse("RECOVERY_VERIFY_CODING_EVIDENCE_INVALID")
-                if verify_correction:
+                if verify_correction or verify_source is not None:
                     self.c._review_coding_report(pid, revision=entry["fixups"])
                 else:
                     self.c._review_coding_report(pid)
@@ -795,8 +800,8 @@ class RecoveryCoordinator:
                 refuse("RECOVERY_VERIFY_CODING_EVIDENCE_INVALID")
             # Never trust old coverage output as a current verdict. Re-run all
             # configured checks on the unchanged candidate under a new attempt.
-        if verify_correction:
-            return  # Read-only proof; the explicit admission owns the transition.
+        if verify_correction or verify_source is not None:
+            return  # Read-only proof; the correction or blocker owns the transition.
         # Restore stage atomically with transition history, retaining the old
         # failed result and journal. No counter, branch or plan is reset.
         if entry["stage"] == "STOPPED":
@@ -896,8 +901,15 @@ class RecoveryCoordinator:
                     except (ValueError, OSError, RuntimeError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
                         raise StopWorkflow(f"RECOVERY_VERIFY_CORRECTION_REFUSED: {pid}: {exc}") from exc
                 continue
+            if blocker_handler.verify_deferred(ent):
+                if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
+                    blocker_handler.retry_deferred_verify(self.c, pid)
+                continue
             if preflight_retry_candidate(ent) or verification_retry_candidate(ent):
                 if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
+                    if (ent.get("stage") == "VERIFY" and verification_recovery.blocker_source(record)
+                            and blocker_handler.schedule(self.c, pid, verification_recovery.CODE)):
+                        continue
                     self.retry_failed_stage(pr, record)
                 continue
             if coding_recovery.candidate(ent) or "pending_coding_recovery" in ent:

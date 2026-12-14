@@ -296,6 +296,26 @@ and the target repository's CI workflow.
 
 ### Correct an unclassified verification failure
 
+For a fresh eligible unclassified VERIFY failure, the configured BLOCKER
+agent investigates the exact retained check evidence before a manual stop.
+The handler can propose an in-scope corrective REPLAN, or return
+`OPERATOR_REQUIRED`. The original failed execution is retained unchanged.
+Inspect the private `blockers/<attempt-id>/decision.json`. After a deferral,
+repair the environment and use ordinary `grind run` to repeat all checks,
+or use `grind resume --prompt-file correction.md` for an established source
+defect. An unchanged candidate and check index receive at most one completed
+automatic investigation; the ordinary blocker and correction budgets also apply.
+If a budget prevents finalization, increase the relevant limit and rerun.
+Evidence inconsistency or unsupported lifecycle recovery still stops safely.
+
+Every journaled VERIFY check receives an isolated private artifact directory.
+Its absolute path appears in check metadata and failure diagnostics. Check
+scripts should write sanitized auxiliary reports there (not raw secret-bearing
+logs) and may use the
+[structured result protocol](CONFIGURATION.md#check-artifacts-and-result-protocol).
+Artifacts from previous attempts are never overwritten.
+
+
 Use this alternative to ordinary verification retry only after diagnosing
 an implementation defect from a completed `VERIFY_CHECK_UNCLASSIFIED`
 check (including a host-only qualification harness). Do not change the

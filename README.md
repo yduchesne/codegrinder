@@ -311,6 +311,19 @@ The roadmap supplies the default `merge-mode` and required CI checks. Optional `
 
 ### Host-only verification
 
+Each journaled VERIFY check receives an absolute private
+`CODEGRINDER_CHECK_ARTIFACT_DIR` beneath the local workflow state directory:
+`artifacts/<PR-ID>/verify-<attempt-id>/check-<index>-artifacts/` (mode 0700).
+A script can save sanitized reports there and optionally produce the
+[versioned check-result protocol](docs/CONFIGURATION.md#check-artifacts-and-result-protocol).
+No files from temporary directories are copied automatically.
+
+A completed, unclassified nonzero check can now enter bounded read-only
+BLOCKER investigation. A mitigation creates a fresh REPLAN; a deferral
+preserves the failed evidence and returns control to the operator. The
+handler never marks the failed check passed.
+
+
 Declare checks that need the orchestrator's local host capabilities in the
 roadmap, rather than requiring a coding agent to run them inside its sandbox.
 For example, in a project that implements the indicated integration script:

@@ -1448,6 +1448,55 @@ Existing code-generated prompts (including scope and safety requirements) are pr
 
 ## Execution errors versus negative verification outcomes
 
+### Check artifacts and result protocol
+
+Before executing a journaled VERIFY command, the orchestrator creates
+`<local-state-dir>/artifacts/<PR-ID>/verify-<attempt-id>/check-<index>-artifacts/`
+with mode 0700. The child receives this absolute directory as
+`CODEGRINDER_CHECK_ARTIFACT_DIR`, overriding any inherited value for that
+child only. Check indices are zero-based. This applies to both ordinary and
+host-only roadmap checks. The path is unique per attempt/check and retained
+until the operator removes state. The controller retains its normal
+`check-N.json`, stdout and stderr beside the directory. It does not copy
+arbitrary files out of /tmp or redact arbitrary child output.
+
+A cooperating check may atomically write a private regular file named
+`result.json` in its artifact directory (mode 0600, at most 16 KiB).
+Exactly these four fields are supported:
+
+```json
+{
+  "version": 1,
+  "outcome": "TEST_FAILURE",
+  "exit_code": 1,
+  "reason_code": "ASSERTION_FAILED"
+}
+```
+
+The declared exit code must match the actual process exit status. The outcome
+is one of `PASS` (zero), `TEST_FAILURE` (ordinary nonzero, directs corrective
+planning), `ENVIRONMENT_FAILURE` (nonzero, stop for environment repair), or
+`UNKNOWN` (ordinary nonzero, eligible for bounded BLOCKER investigation).
+Use a short non-secret uppercase identifier for the reason code (letters,
+digits and underscores, starting with a letter, maximum 80 characters).
+Signal/timeout/command-launch statuses cannot be declared as test failures.
+A missing file retains the legacy classifier. Malformed, contradictory,
+oversized, non-private or linked reports cannot qualify a check; an invalid
+report with exit zero stops, rather than silently qualifying.
+The metadata records the validated report and digest when available.
+Auxiliary files are optional untrusted evidence; scripts are responsible for
+sanitizing diagnostic summaries and keeping credentials out of artifacts.
+A declared outcome does not change the roadmap gate or waive any check.
+
+For an eligible completed `UNKNOWN` failure, Codegrinder invokes its
+configured/inherited blocker agent read-only. The handler may propose a
+repair (fresh REPLAN, then coding and all mandatory VERIFY checks again)
+or defer to the operator. One completed automatic investigation per exact
+candidate fingerprint and check index plus existing per-step budgets bounds
+the loop. Unproven or unresolved fixture/merge lifecycle state is not admitted
+to this automatic recovery path.
+
+
 The roadmap's `Checks` entries are commands run by Codegrinder to validate
 the code. A nonzero command exit is **not automatically** treated as a
 coding defect. The runner classifies recognizable test/assertion/linter
