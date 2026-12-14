@@ -880,8 +880,8 @@ class TestRecovery(unittest.TestCase):
         correction = b"Diagnosed JUnit result matching defect; repair the qualification harness."
         worker = self.resumed()
         with self.verify_correction_context(snapshot):
-            with patch.object(worker, "preflight"), patch.object(worker, "reconcile_completed"), \\
-                 patch.object(worker, "process", return_value=0) as process:
+            with (patch.object(worker, "preflight"), patch.object(worker, "reconcile_completed"),
+                  patch.object(worker, "process", return_value=0) as process):
                 self.assertEqual(0, worker.resume(pr_id=self.pid, prompt=correction))
                 process.assert_called_once()
             entry = worker.entry(self.pid)
