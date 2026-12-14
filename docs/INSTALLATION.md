@@ -238,7 +238,40 @@ a writable rootless runtime directory and UID/GID mappings, installed
 authenticated Codex and Pi CLIs, the required selected model access, and
 approved Codex workspace-write networking. Check these prerequisites as
 the ordinary runner user outside the agent sandbox; do not elevate to
-root or weaken policy. For example, the FIXTURE-04 native gate checks:
+root or weaken policy.
+
+The fixture-aware VERIFY end-to-end gate additionally requires `uv`, the
+locked candidate environment, available loopback ports and a private writable
+evidence directory. It runs only `tests/test_fixture_verify_e2e.py` through
+the mandatory-case gate:
+
+```bash
+bash scripts/qualify-fixtures-e2e.sh
+```
+
+The script fails closed on a missing prerequisite, an empty required-case list,
+a missing node ID, duplicate or malformed result, skip, xfail, error, failure
+or timeout. Its overall deadline includes prerequisite checks, pytest,
+reporting and cleanup. The default is 7000 seconds. An override through
+`CODEGRINDER_FIXTURE_VERIFY_E2E_TIMEOUT` must be an integer from 1 through 7100
+seconds, reserving bounded time for process kill, reporting and cleanup inside
+the roadmap's 7200-second command timeout. It prints case IDs, pass/fail status,
+receipt paths and, for a failed case, a bounded sanitized diagnostic summary:
+pytest phase, allowlisted exception type, literal-free failure reason, a
+repository-relative source file and line (or a labelled fallback location), and
+validated fixture phase/error code when available. Failed mode-0600 receipts
+retain the same allowlisted fields; missing or malformed diagnostics are
+reported as `DIAGNOSTIC_UNAVAILABLE` and fail the gate rather than being
+fabricated. Raw pytest output, raw JUnit failure text and transient diagnostic
+intermediates remain in a private transient directory and are not final
+evidence. Set `CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE` only when a specific
+private evidence directory is required. That override must be a real, empty,
+runner-owned mode-0700 directory; symlinks, nonempty targets and unsafe parents
+are rejected before any receipt is written, and existing case receipts are
+never deleted. These commands must run from the managed candidate worktree with
+the locked dependencies; do not substitute the primary checkout.
+
+For example, the FIXTURE-04 native gate checks:
 
 ```bash
 podman --version

@@ -39,6 +39,7 @@ addopts = "-ra --strict-markers --cov=codegrinder --cov-report=term-missing --co
 markers = [
     "fixture_runtime: requires rootless Podman 4.9.3 and the pinned RustFS image; run through scripts/test-fixtures.sh",
     "native_fixture_cli: requires authenticated installed Codex and Pi CLIs plus the fixture runtime; run through scripts/qualify-native-coding-fixtures.sh",
+    "fixture_verify_e2e: requires rootless Podman 4.9.3, the pinned RustFS image and a working independent S3 oracle; run through scripts/qualify-fixtures-e2e.sh",
 ]
 
 [tool.coverage.run]

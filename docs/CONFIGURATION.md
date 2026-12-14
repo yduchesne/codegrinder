@@ -189,9 +189,36 @@ code attempt counter unchanged. The failed attempt journal is preserved. A
 later ordinary locked run may create a new Step Attempt only when the fixture
 operation is `CLEANED`, there is no coding admission, result or process, and
 the worktree baseline is unchanged. Changed definitions, uncertain cleanup,
-launch uncertainty and published work never use that retry path. Independent
-fixture provisioning for `VERIFY` and full cross-stage interruption recovery
-remain future work.
+launch uncertainty and published work never use that retry path.
+
+### Internal fixture-aware VERIFY boundary (FIXTURE-04-B)
+
+When the same explicitly injected runtime is present, a fixture-requiring
+`VERIFY` attempt uses the pinned PR `### Fixtures` order and the configured
+definitions. It creates a distinct fixture operation keyed by the VERIFY Step
+Attempt ID and fresh instances or an isolated borrowed namespace; it never
+reuses the coding operation or its connection values. The trusted base,
+export-name, ambient-collision and external-isolation rules are identical to
+the coding boundary.
+
+The existing bounded health probe runs once per validated consumer health URL
+with a fresh marker and a probe environment stripped of fixture exports and
+declared external credential inputs. The admitted check child receives only the
+validated exports through its detached environment. Its private manifest
+contains commands, indexes, execution scope and artifact paths, not fixture
+values. Checks run under `bash -lc` in roadmap order with the existing
+`command-timeout-seconds` value and authentication-health cadence. Negative
+checks retain their existing classification and feedback behavior; runner,
+environment and unclassified failures stop the sequence and fail VERIFY.
+Fixture values are redacted from retained stdout, stderr, findings, logs and
+journals, and are never written to the child manifest.
+
+A cleanup or process-exit uncertainty fails VERIFY without publication and
+retains the operation for reconciliation. A later attempt uses a new Step
+Attempt and does not replay partial artifacts. A PR with no fixture requirement
+continues to use the direct VERIFY loop with unchanged command order, output,
+classifications and coverage floor. No new TOML key is introduced by this
+internal seam, and public fixture-enabled `run`/`resume` remains disabled.
 
 ## Project initialization
 
