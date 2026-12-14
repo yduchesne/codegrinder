@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from codegrinder import engine, fixture_coding, fixture_lifecycle
+from codegrinder import check_artifacts, engine, fixture_coding, fixture_lifecycle
 from codegrinder.fixture_compose import TrustedBindingAllocator
 from codegrinder.fixture_lifecycle import FixturePhase, FixtureStore
 from codegrinder.fixture_spec import parse_fixture_specs
@@ -30,6 +30,7 @@ from test_fixture_coding import (
     HealthServer,
     RecordingCoder,
     _ambient,
+    _reserved_artifact_namespace_spec,
     _runtime,
     _spec,
 )
@@ -260,6 +261,55 @@ def test_t2_export_collision_and_missing_definition_prevent_provider_and_checks(
             _verify(missing, gitrepo.root)
         assert provider.calls == []
         assert not marker.exists()
+
+
+@pytest.mark.parametrize("artifact_ambient", [False, True])
+def test_controller_artifact_directory_export_refused_before_verify_effects(
+    tmp_path, monkeypatch, artifact_ambient,
+):
+    _patch_scope(monkeypatch)
+    marker = tmp_path / "controller-artifact-marker"
+    secret = "controller-artifact-verify-secret-sentinel"
+    case = tmp_path / f"reserved-artifact-{artifact_ambient}"
+    case.mkdir()
+    spec = _reserved_artifact_namespace_spec()
+    assert spec.isolation is not None
+    assert spec.isolation.namespace_export == check_artifacts.ENV
+    with HealthServer() as health:
+        ambient = {**_ambient(health.endpoint), "FIXTURE_SECRET_KEY": secret}
+        if artifact_ambient:
+            ambient[check_artifacts.ENV] = str(case / "stale-verify-artifacts")
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(case)
+        runtime = _runtime(case, gitrepo, provider, ambient)
+        orchestrator = _orchestrator(
+            case, gitrepo, spec, runtime, RecordingCoder(),
+            checks=[_check_marker(marker)],
+        )
+        attempt_id = _begin(orchestrator, gitrepo.root)
+        with pytest.raises(engine.StepExecutionError, match="FIXTURE_CONFIG_INVALID") as excinfo:
+            _verify(orchestrator, gitrepo.root)
+    assert excinfo.value.code == "FIXTURE_CONFIG_INVALID"
+    assert excinfo.value.failure_category == "CONFIGURATION"
+    assert "reserved" in str(excinfo.value)
+    assert provider.calls == []
+    assert not marker.exists()
+    assert not list(orchestrator.artifact("P1").rglob("check-0.json"))
+    assert FixtureStore(case / "state").read_operation(attempt_id) is None
+    entry = orchestrator.entry("P1")
+    assert entry["stage"] == "VERIFY"
+    execution = entry["execution"]
+    assert "fixture_operation" not in execution
+    assert "fixture_verify_admission" not in execution
+    assert "fixture_pre_admission_failure" not in execution
+    assert "latest_verify_attempt" not in entry
+    assert not any(
+        item.get("verdict") == "CHECKS_PASSED"
+        for item in entry.get("step_results", [])
+    )
+    assert not any(item.get("to") == "PUBLISH" for item in entry.get("history", []))
+    assert secret not in json.dumps(entry)
+    assert secret not in _state_text(case / "state")
 
 
 def test_t2_selected_definition_id_must_match_before_any_effect(tmp_path, monkeypatch):
@@ -987,6 +1037,37 @@ def test_v2_stale_ambient_directory_is_stripped_from_probe_and_checks(tmp_path, 
         metadata = json.loads((folder / f"check-{index}.json").read_text())
         assert metadata["artifact_dir"] == observed[index]
         assert metadata["check_protocol"] == {"status": "ABSENT"}
+
+
+def test_valid_fixture_verify_child_receives_namespace_and_artifact_directory(
+    tmp_path, monkeypatch,
+):
+    _patch_scope(monkeypatch)
+    observation = tmp_path / "verify-child-environment.json"
+    check = _py(
+        "import json, os, pathlib; "
+        f"pathlib.Path({str(observation)!r}).write_text("
+        "json.dumps({'bucket': os.environ.get('FIXTURE_BUCKET'), "
+        "'artifact_dir': os.environ.get('CODEGRINDER_CHECK_ARTIFACT_DIR'), "
+        "'unrelated': os.environ.get('UNRELATED_SENTINEL')}))"
+    )
+    orchestrator, attempt_id, error, case, _provider = _run_fixture_verify_case(
+        tmp_path, monkeypatch, "valid-namespace-artifact", [check],
+    )
+    assert error is None
+    assert orchestrator.entry("P1")["stage"] == "PUBLISH"
+    observed = json.loads(observation.read_text())
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    _instance_id, namespace = _instance_bucket(case / "state", attempt_id)
+    assert observed == {
+        "bucket": namespace,
+        "artifact_dir": str(folder / "check-0-artifacts"),
+        "unrelated": "unrelated-sentinel",
+    }
+    assert (folder / "check-0-artifacts").is_dir()
+    metadata = json.loads((folder / "check-0.json").read_text())
+    assert metadata["artifact_dir"] == observed["artifact_dir"]
+    assert metadata["check_protocol"] == {"status": "ABSENT"}
 
 
 def test_v2_host_only_metadata_and_credential_redaction(tmp_path, monkeypatch):

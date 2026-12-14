@@ -1306,16 +1306,7 @@ class DefaultOrchestrator:
                 )
                 environment.pop(CHECK_ARTIFACT_ENV, None)
                 targets = fixture_health_urls(requirements, specs, connections)
-                blocked: set[str] = set()
-                for fixture_id in requirements:
-                    selected_spec = specs[fixture_id]
-                    blocked.update(selected_spec.exports)
-                    declared = selected_spec.settings.get("environment")
-                    if isinstance(declared, (list, tuple)):
-                        blocked.update(name for name in declared if isinstance(name, str))
-                probe_base = {
-                    name: value for name, value in ambient.items() if name not in blocked
-                }
+                probe_base = probe_environment_base(requirements, specs, ambient)
                 marker = runtime.marker_factory()
                 if not marker_is_valid(marker):
                     raise FixtureCodingError(

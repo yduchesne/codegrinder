@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from codegrinder import engine
+from codegrinder import check_artifacts, engine
 from codegrinder.adapters import pi as pi_module
 from codegrinder.adapters.codex_coding import CodexCodingAdapter, CodexCodingError, CodexPreSpawnError
 from codegrinder.adapters.pi import PiAdapter, PiAdapterError, PiPreSpawnError
@@ -104,6 +104,37 @@ def _spec(fixture_id: str = "rustfs", *, exports: dict | None = None,
         },
     }
     return parse_fixture_specs({fixture_id: definition})[fixture_id]
+
+
+def _reserved_artifact_namespace_spec():
+    """Parse a valid external S3 declaration claiming the controller-owned name."""
+    definition = {
+        "provider": "external",
+        "startup_timeout_seconds": 60,
+        "settings": {
+            "environment": ["FIXTURE_ENDPOINT", "FIXTURE_REGION",
+                            "FIXTURE_ACCESS_KEY", "FIXTURE_SECRET_KEY"],
+            "isolation": {
+                "mode": "s3-bucket",
+                "namespace_export": check_artifacts.ENV,
+            },
+        },
+        "readiness": {
+            "type": "s3", "health_path": "/health",
+            "endpoint": "${env.FIXTURE_ENDPOINT}",
+            "region": "${env.FIXTURE_REGION}",
+            "access_key": "${env.FIXTURE_ACCESS_KEY}",
+            "secret_key": "${env.FIXTURE_SECRET_KEY}",
+        },
+        "exports": {
+            "FIXTURE_ENDPOINT": "${env.FIXTURE_ENDPOINT}",
+            "FIXTURE_REGION": "${env.FIXTURE_REGION}",
+            check_artifacts.ENV: "${namespace}",
+            "FIXTURE_ACCESS_KEY": "${env.FIXTURE_ACCESS_KEY}",
+            "FIXTURE_SECRET_KEY": "${env.FIXTURE_SECRET_KEY}",
+        },
+    }
+    return parse_fixture_specs({"rustfs": definition})["rustfs"]
 
 
 def _ambient(endpoint: str) -> dict[str, str]:
@@ -310,6 +341,74 @@ def test_exports_reject_reserved_duplicates_and_ambient_collisions():
         plan_fixture_exports(
             ["rustfs"], {"rustfs": duplicate}, {**ambient, "FIXTURE_BUCKET": "cg-ambient"},
         )
+
+
+@pytest.mark.parametrize("artifact_ambient", [None, "stale-artifacts"])
+def test_controller_artifact_directory_export_is_reserved_before_any_effect(
+    tmp_path, artifact_ambient,
+):
+    spec = _reserved_artifact_namespace_spec()
+    assert spec.isolation is not None
+    assert spec.isolation.namespace_export == check_artifacts.ENV
+    assert spec.exports[check_artifacts.ENV] == "${namespace}"
+    ambient = _ambient("http://127.0.0.1:1")
+    if artifact_ambient is not None:
+        ambient[check_artifacts.ENV] = str(tmp_path / artifact_ambient)
+    with pytest.raises(FixtureCodingError, match="reserved") as excinfo:
+        plan_fixture_exports(["rustfs"], {"rustfs": spec}, ambient)
+    assert excinfo.value.code == "FIXTURE_CONFIG_INVALID"
+
+    normal = _spec()
+    origins = plan_fixture_exports(["rustfs"], {"rustfs": normal}, ambient)
+    assert {origin.name for origin in origins} == set(normal.exports)
+    assert normal.isolation is not None
+    assert normal.isolation.namespace_export == "FIXTURE_BUCKET"
+
+
+@pytest.mark.parametrize(("stage", "kind"), [("CODE", "code"), ("CODE_FIXUP", "fixup")])
+def test_controller_artifact_directory_declaration_refused_before_coding_effects(
+    tmp_path, stage, kind,
+):
+    secret = "controller-artifact-coding-secret-sentinel"
+    spec = _reserved_artifact_namespace_spec()
+    ambient = {
+        **_ambient("http://127.0.0.1:1"),
+        "FIXTURE_SECRET_KEY": secret,
+        check_artifacts.ENV: str(tmp_path / "ambient-artifacts"),
+    }
+    provider = FakeExternalProvider()
+    gitrepo = make_repo(tmp_path)
+    runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+    coder = RecordingCoder()
+    orchestrator = _orchestrator(
+        tmp_path, gitrepo, spec, runtime, coder, fixtures=True,
+    )
+    orchestrator.transition("P1", stage, "test")
+    orchestrator._begin_attempt("P1", stage)
+    attempt_id = orchestrator.entry("P1")["execution"]["id"]
+    with engine.single_runner(tmp_path / "state"):
+        with pytest.raises(FixtureCodingError, match="reserved") as excinfo:
+            orchestrator._coding(gitrepo.root, "P1", kind, "implement")
+    assert excinfo.value.code == "FIXTURE_CONFIG_INVALID"
+    assert provider.calls == []
+    assert coder.qualifications == []
+    assert coder.tasks == []
+    entry = orchestrator.entry("P1")
+    assert entry["step_attempt_counts"]["code"] == 0
+    assert entry["step_attempt_admissions"] == []
+    assert FixtureStore(tmp_path / "state").read_operation(attempt_id) is None
+    execution = entry["execution"]
+    assert "fixture_operation" not in execution
+    assert "fixture_pre_admission_failure" not in execution
+    assert "coding_results" not in entry
+    assert secret not in json.dumps(entry)
+    for path in (tmp_path / "state").rglob("*"):
+        if path.is_file():
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+            assert secret not in text
 
 
 def test_probe_control_exports_are_reserved_before_any_effect(tmp_path):
@@ -538,6 +637,42 @@ def test_engine_fixture_coding_delivers_exact_environment_and_cleans(tmp_path):
         assert ambient["FIXTURE_SECRET_KEY"] not in probe_environment.values()
         assert ambient["FIXTURE_ACCESS_KEY"] not in probe_environment.values()
         assert probe_environment["UNRELATED_SENTINEL"] == "unrelated-sentinel"
+
+
+def test_engine_coding_probe_strips_inherited_artifact_directory(tmp_path):
+    stale = str(tmp_path / "stale-coding-artifacts")
+    with HealthServer() as health:
+        ambient = {**_ambient(health.endpoint), check_artifacts.ENV: stale}
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, ambient)
+        coder = RecordingCoder()
+        orchestrator = _orchestrator(
+            tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True,
+        )
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        with engine.single_runner(tmp_path / "state"):
+            result = orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+        assert result.status == "COMPLETED"
+        assert [path for path, _host in health.requests] == ["/health"]
+        assert len(coder.qualifications) == 1
+        assert len(coder.tasks) == 1
+        probe_environment = coder.qualifications[0].environment
+        assert probe_environment is not None
+        assert check_artifacts.ENV not in probe_environment
+        assert probe_environment["UNRELATED_SENTINEL"] == "unrelated-sentinel"
+        assert ambient["FIXTURE_SECRET_KEY"] not in probe_environment.values()
+        assert ambient["FIXTURE_ACCESS_KEY"] not in probe_environment.values()
+        task = coder.tasks[0]
+        assert task.environment is not None
+        assert check_artifacts.ENV not in task.environment
+        assert task.environment["UNRELATED_SENTINEL"] == "unrelated-sentinel"
+        assert task.environment["FIXTURE_BUCKET"]
+        assert stale not in json.dumps(orchestrator.entry("P1"))
+        assert orchestrator.entry("P1")["execution"]["fixture_operation"]["phase"] == (
+            FixturePhase.CLEANED.value
+        )
 
 
 def test_fixture_free_coding_has_no_preparation_or_exports(tmp_path):

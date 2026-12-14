@@ -155,8 +155,10 @@ Declared export names are validated before provisioning. Duplicate names,
 missing definitions, reserved process/runtime names and ambient collisions are
 refused. Reserved names include `PATH`, `HOME`, `SHELL`, `TMPDIR`, `XDG_*`,
 `GIT_*`, `GH_*`, `PYTHON*`, `UV_*`, `CODEX_*`, `PI_*`, `LD_*`, `DYLD_*`,
-standard proxy variables and the two internal
-`CODEGRINDER_FIXTURE_PROBE_*` controls. One narrow exception exists for a validated
+standard proxy variables, the two internal
+`CODEGRINDER_FIXTURE_PROBE_*` controls and the controller-owned
+`CODEGRINDER_CHECK_ARTIFACT_DIR` variable, which is forbidden as a fixture
+declaration export before provisioning. One narrow exception exists for a validated
 `external` declaration that explicitly names the same ambient input: the
 returned export must be byte-for-byte equal to the captured input. The
 allocated namespace never takes this exception.
@@ -199,14 +201,17 @@ definitions. It creates a distinct fixture operation keyed by the VERIFY Step
 Attempt ID and fresh instances or an isolated borrowed namespace; it never
 reuses the coding operation or its connection values. The trusted base,
 export-name, ambient-collision and external-isolation rules are identical to
-the coding boundary.
+the coding boundary. A fixture declaration cannot export the controller-owned
+`CODEGRINDER_CHECK_ARTIFACT_DIR`; that declaration is refused before any
+provider effect.
 
 The existing bounded health probe runs once per validated consumer health URL
 with a fresh marker and a probe environment stripped of fixture exports,
 declared external credential inputs and any inherited
 `CODEGRINDER_CHECK_ARTIFACT_DIR`. The admitted check child receives only the
 validated exports through its detached environment; its own base environment
-also omits that inherited variable. New attempts use internal manifest version
+also omits that inherited variable, and a fixture probe or worker base never
+inherits it. It is assigned only to each admitted VERIFY check. New attempts use internal manifest version
 2, containing commands, indexes, execution scope and artifact paths, not fixture
 values. Before each v2 check launch the worker creates the deterministic private
 `check-N-artifacts` directory, overrides `CODEGRINDER_CHECK_ARTIFACT_DIR` only
