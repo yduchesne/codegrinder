@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +12,9 @@ from unittest.mock import Mock, patch
 
 from codegrinder import blocker_handler as handler, engine, operator_resume, recovery_guidance
 from codegrinder.config import ConfigurationError, load_config
-from codegrinder.interfaces import PreflightResult
+from codegrinder.interfaces import CodingResult, PreflightResult
+from codegrinder.coding_reports import persist_report, report_path
+from codegrinder import check_artifacts, verification_recovery
 from codegrinder.prompt_artifacts import PromptArtifactError
 
 SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
@@ -175,6 +178,118 @@ class TestBlockerWorkflow(unittest.TestCase):
         self.assertEqual("SUCCEEDED", result["status"])
         self.assertTrue(self.worker.advance(self.pr()))
         return result
+
+
+    def prepare_verify_failure(self):
+        self.planner.execute.side_effect = self.ready_plan
+        self.worker.advance(self.pr())
+
+        def code(task):
+            path = report_path(task.artifacts, phase=task.phase,
+                               fixup_number=task.fixup_number, attempt_id=task.attempt_id)
+            digest = persist_report(path, "Implemented candidate.")
+            return CodingResult(task.pr_id, task.phase, "fake", "fake-model", "COMPLETED",
+                                0, 0.0, 4, 1, 0, None, "", "", "", task.attempt_id,
+                                str(path), digest)
+
+        self.coder.execute.side_effect = code
+        self.worker.advance(self.pr())
+        self.paths.return_value = {"src/file.py"}
+
+        def run(args, cwd, **kwargs):
+            base = kwargs["output_base"]
+            directory = Path(kwargs["env"][check_artifacts.ENV])
+            self.assertEqual(check_artifacts.path_for(base), directory)
+            self.assertEqual(0o700, directory.stat().st_mode & 0o777)
+            base.with_suffix(".stdout").write_text("Ambiguous harness report")
+            base.with_suffix(".stderr").write_text("")
+            (directory / "sanitized.json").write_text('{"diagnosis":"unknown"}')
+            return subprocess.CompletedProcess(args, 1, "Ambiguous harness report", "")
+
+        with patch.object(engine, "run", side_effect=run):
+            with self.assertRaisesRegex(engine.StepExecutionError, verification_recovery.CODE):
+                self.worker.advance(self.pr())
+        source = self.entry["execution"].copy()
+        self.assertEqual("FAILED", source["status"])
+        self.assertEqual("VERIFY", self.entry["stage"])
+        return source
+
+    def test_verify_mitigation_allocates_fresh_replan_and_preserves_failure(self):
+        with engine.single_runner(self.state):
+            source = self.prepare_verify_failure()
+            audit = self.worker._attempt_path(PID, source["id"])
+            before = audit.read_bytes()
+            self.assertTrue(handler.schedule(self.worker, PID, verification_recovery.CODE))
+            self.assertEqual("BLOCKER", self.entry["stage"])
+            self.assertTrue(self.worker.advance(self.pr()))
+            # Reconstruct the controller in the completed-handler crash window.
+            self.worker = self.new_worker()
+            self.entry = self.worker.entry(PID)
+            self.worker.recover_interrupted()
+            self.assertTrue(self.worker.advance(self.pr()))
+            self.assertEqual("REPLAN", self.entry["stage"])
+            self.assertEqual(1, self.entry["fixups"])
+            self.assertEqual(1, self.entry["step_attempt_counts"]["blocker"])
+            feedback = self.worker._load_feedback(PID, 1, role="current_feedback")
+            self.assertEqual(handler.VERIFY_REPLAN_SOURCE, feedback["source"])
+            self.assertIn("UNKNOWN", feedback["findings"][0]["description"])
+            self.assertIn(MITIGATION["resolution_prompt"], feedback["findings"][0]["required_fix"])
+            self.assertEqual(before, audit.read_bytes())
+            self.worker = self.new_worker()
+            self.entry = self.worker.entry(PID)
+            self.worker.recover_interrupted()
+            self.planner.execute.side_effect = lambda task: self.response(
+                task, {"status": "READY", "plan_markdown": PLAN + "\nCorrect the check harness."})
+            self.worker.advance(self.pr())
+            self.assertEqual("CODE_FIXUP", self.entry["stage"])
+            self.assertNotIn("active_blocker", self.entry)
+            self.assertNotIn(handler.VERIFY_REPLAN_KEY, self.entry)
+            self.assertEqual(before, audit.read_bytes())
+            self.assertEqual(1, self.coder.execute.call_count)
+
+    def test_verify_deferral_allows_explicit_correction_or_operator_retry(self):
+        with engine.single_runner(self.state):
+            source = self.prepare_verify_failure()
+            self.assertTrue(handler.schedule(self.worker, PID, verification_recovery.CODE))
+            self.blocker.execute.side_effect = self.defer
+            self.execute_handler()
+            self.assertEqual("STOPPED", self.entry["stage"])
+            self.assertTrue(handler.verify_deferred(self.entry))
+            with self.assertRaisesRegex(ValueError, "CORRECTION_REQUIRED"):
+                handler.resume_verify(self.worker, PID, None)
+            handler.resume_verify(self.worker, PID, b"Repair the diagnosed harness defect.")
+            self.assertEqual("REPLAN", self.entry["stage"])
+            self.assertEqual(1, self.entry["fixups"])
+            handler.check_pending_planning(self.worker, PID)
+            self.assertEqual("FAILED", json.loads(self.worker._attempt_path(PID, source["id"]).read_text())["status"])
+
+    def test_verify_blocker_repeated_candidate_stops_and_changed_evidence_refused(self):
+        with engine.single_runner(self.state):
+            source = self.prepare_verify_failure()
+            self.assertTrue(handler.schedule(self.worker, PID, verification_recovery.CODE))
+            check = self.worker.artifact(PID) / f"verify-{source['id']}" / "check-0.stdout"
+            before = check.read_bytes()
+            check.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "EVIDENCE_CHANGED"):
+                self.worker.advance(self.pr())
+            self.blocker.execute.assert_not_called()
+            check.write_bytes(before)
+            self.blocker.execute.side_effect = self.defer
+            self.execute_handler()
+            self.worker.recover_interrupted()
+            self.assertEqual("VERIFY", self.entry["stage"])
+            # A new VERIFY attempt cannot reuse the old handler as a pass.
+            def run(args, cwd, **kwargs):
+                base = kwargs["output_base"]
+                base.with_suffix(".stdout").write_text("Ambiguous harness report")
+                base.with_suffix(".stderr").write_text("")
+                return subprocess.CompletedProcess(args, 1, "Ambiguous harness report", "")
+            with patch.object(engine, "run", side_effect=run):
+                with self.assertRaisesRegex(engine.StepExecutionError, verification_recovery.CODE):
+                    self.worker.advance(self.pr())
+            self.assertFalse(handler.schedule(self.worker, PID, verification_recovery.CODE))
+            self.assertEqual(1, self.blocker.execute.call_count)
+            self.assertEqual(0, self.entry["fixups"])
 
     def test_initial_mitigation_replans_without_operator_or_new_branch(self):
         source = self.prepare_blocked()

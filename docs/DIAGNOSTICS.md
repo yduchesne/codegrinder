@@ -171,6 +171,20 @@ is added by a later PR.
 
 ## Inspect host-only verification evidence
 
+Check metadata includes `artifact_dir` for journaled VERIFY commands and
+`check_protocol` after a completed command. The directory is private,
+attempt-specific and retained; any reports inside it are written by the
+check itself. An absent protocol uses legacy classification, a valid report
+is accompanied by its digest, and an invalid report is not a passing
+qualification. See [configuration](CONFIGURATION.md#check-artifacts-and-result-protocol).
+
+For automatic investigation, inspect `VERIFY_BLOCKER_PENDING` or
+`VERIFY_BLOCKER_DEFERRED`, the original failed attempt and the private
+BLOCKER decision. The handler result is separate from the failed VERIFY
+result; it cannot replace it. A subsequent REPLAN retains the source check
+and handler identity in the corrective feedback.
+
+
 The `host-only: ` marker appears in the roadmap definition; it is not a
 new diagnostic category. Use `grind explain -c roadmap -d` and
 `grind explain -c state -d` from the original checkout to identify the

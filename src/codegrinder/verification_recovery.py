@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from . import base_reconciliation, publication, runner_lock
+from . import base_reconciliation, check_artifacts, publication, runner_lock
 from .operator_resume import _validate_publication, validate_prompt
 from .prompt_artifacts import MAX_CHECK_LOG_BYTES, fingerprint, read_pinned, read_snapshot, write_once
 from .roadmap import check_command, is_host_only_check
@@ -80,6 +80,8 @@ def _evidence(orch: Any, pr: dict, record: dict) -> tuple[dict, dict]:
         "reason": CODE, "stdout_path": str(paths["stdout"]), "stderr_path": str(paths["stderr"]),
         **({"execution_scope": "host-only"} if is_host_only_check(declaration) else {}),
     }
+    if isinstance(meta, dict) and ("artifact_dir" in meta or "check_protocol" in meta):
+        expected.update(check_artifacts.fields(base, record["verify_failure"]["exit_code"]))
     if not isinstance(meta, dict) or meta != expected or type(meta.get("index")) is not int or type(meta.get("exit_code")) is not int:
         raise ValueError("RESUME_VERIFY_CHECK_EVIDENCE_INVALID")
     pins = {"metadata": fingerprint(raw)}
@@ -181,3 +183,80 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None) -> None:
         orch.logs.emit("VERIFY_OPERATOR_CORRECTION_ADMITTED", pr_id=pid, step="verify",
                        state="REPLAN", disposition="SUCCEEDED", error_code=CODE)
     orch._failed_attempt_retries[pid] = record["id"]
+
+
+
+def blocker_source(record: object) -> bool:
+    """Only a journaled completed ordinary nonzero VERIFY execution failure."""
+    return (isinstance(record, dict) and bool(record.get("finished_at"))
+            and operator_candidate({"stage": "STOPPED", "execution": record})
+            and record.get("stage_after") == "VERIFY"
+            and isinstance(record.get("step_result"), dict)
+            and record["step_result"].get("failure_category") == "PROTOCOL")
+
+
+def validate_blocker_source(orch: Any, pr: dict, record: dict, context: dict | None = None) -> dict:
+    """Prove the original failed candidate, permitting only a BLOCKER suffix.
+
+    This never changes the current execution pointer or grants coding authority.
+    """
+    from .engine import git, validate_paths
+    from .recovery_runner import RecoveryCoordinator
+    from .operator_resume import _attempt_id
+
+    runner_lock.require(orch.state_dir)
+    pid = pr["id"]
+    entry = orch.entry(pid)
+    selected_pr(orch.config, orch.state, pid)
+    if (not blocker_source(record) or entry.get("superseded_by")
+            or base_reconciliation.KEY in entry or pr.get("fixtures")
+            or record.get("fixture_operation") is not None
+            or KEY in entry or any(item["pr_id"] != pid for item in selection_conflicts(orch.config, orch.state, pid))
+            or not _attempt_id(pid, record.get("id"))):
+        raise ValueError("VERIFY_BLOCKER_SOURCE_INVALID")
+    source_number = int(record["id"].rsplit("-", 1)[1])
+    current_number = entry.get("attempt_counter")
+    if type(current_number) is not int or not 1 <= source_number <= current_number:
+        raise ValueError("VERIFY_BLOCKER_SOURCE_INVALID")
+    if context is None and (entry.get("stage") != "VERIFY" or entry.get("execution") != record
+                            or source_number != current_number or entry.get("active_blocker") is not None):
+        raise ValueError("VERIFY_BLOCKER_SOURCE_INVALID")
+    # The intervening attempts may only investigate this source. A current
+    # unlaunched preparation can precede binding the handler source.
+    for number in range(source_number + 1, current_number + 1):
+        aid = f"{pid}-{number:08d}"
+        item = publication.read_audit(orch, pid, aid)
+        if (item.get("stage") != "BLOCKER"
+                or item.get("blocker_source") not in (None, context)
+                or (item.get("blocker_source") is None and item.get("launch_state") != "NOT_STARTED")
+                or (number < current_number and item.get("status") not in ("FAILED", "INTERRUPTED"))
+                or (number == current_number and item != entry.get("execution"))):
+            raise ValueError("VERIFY_BLOCKER_SUFFIX_INVALID")
+    results = entry.get("step_results")
+    admissions = entry.get("step_attempt_admissions")
+    if not isinstance(results, list) or not isinstance(admissions, list):
+        raise ValueError("VERIFY_BLOCKER_SUFFIX_INVALID")
+    for values in (results, admissions):
+        for item in values:
+            if (not isinstance(item, dict) or not _attempt_id(pid, item.get("attempt_id"))
+                    or int(item["attempt_id"].rsplit("-", 1)[1]) > current_number
+                    or (int(item["attempt_id"].rsplit("-", 1)[1]) > source_number
+                        and item.get("stage") != "BLOCKER")):
+                raise ValueError("VERIFY_BLOCKER_SUFFIX_INVALID")
+    projected = dict(entry, stage="VERIFY", execution=record, attempt_counter=source_number,
+                     fixups=context["fixups"] if context is not None else entry["fixups"],
+                     last_step_result=record["step_result"])
+    projected.pop("stopped_reason", None)
+    RecoveryCoordinator(orch).retry_failed_stage(pr, record, verify_source=projected)
+    baseline = record["baseline"]
+    wt = orch.wt(pid)
+    if not publication.sha_valid(baseline.get("head")) or git(wt, "ls-files", "--unmerged"):
+        raise ValueError("VERIFY_BLOCKER_BASELINE_INVALID")
+    paths = base_reconciliation.modified_paths(orch, pid, wt)
+    paths.update(filter(None, git(wt, "diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")))
+    validate_paths(paths, pr["allowed_paths"])
+    _validate_publication(orch, pid, entry, "REPLAN", baseline["head"])
+    _, evidence = _evidence(orch, pr, record)
+    if context is not None and context.get("verify_evidence") != evidence:
+        raise ValueError("VERIFY_BLOCKER_EVIDENCE_CHANGED")
+    return evidence

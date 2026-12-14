@@ -1564,3 +1564,19 @@ reconciliation. This initial implementation requires a clean published
 checkpoint; a dirty or unsafe checkpoint remains preserved for ordinary
 recovery before reconciliation. No automatic adoption of externally
 rebased/pushed work, force-push, reset or roadmap amendment is authorized.
+
+## Attempt-scoped verification artifacts and investigation
+
+Each journaled VERIFY command has its own private persistent artifact
+directory, supplied through `CODEGRINDER_CHECK_ARTIFACT_DIR`. Its optional
+versioned result.json is bound to the actual command exit status; absent
+reports retain existing classification and contradictory reports fail
+closed. A completed eligible unclassified VERIFY attempt can be the
+source of a read-only BLOCKER investigation. Admission requires the
+unchanged worktree, frozen plan, valid coding result, exact failed audit,
+pinned check output and live publication evidence. A handler's mitigation
+allocates a new correction revision; deferral permits operator repair and
+retry or explicit corrective planning. The failed attempt remains FAILED,
+and no repair skips independent VERIFY. Existing budgets and candidate/check
+deduplication limit automatic investigations. See
+[configuration](CONFIGURATION.md#check-artifacts-and-result-protocol).

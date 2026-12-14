@@ -69,7 +69,7 @@ from .operator_resume import admit_resume, append_resume_prompts, check_pending_
 from . import roadmap_amendment, roadmap_decomposition, base_reconciliation
 from . import (
     blocker_handler, budget_recovery, coding_recovery, convergence, hosted_ci, merge_execution, parallel_review,
-    protocol_retry, provider_backoff, recovery_guidance, verification_recovery,
+    protocol_retry, provider_backoff, recovery_guidance, verification_recovery, check_artifacts,
 )
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
@@ -78,7 +78,7 @@ from .prompt_artifacts import (
     persist_prompt, read_pinned, read_snapshot, source_entry, utf8, write_once,
 )
 from .coding_reports import verified_report
-from .step_results import StepResult, StepExecutionError, classify_check_failure, execution_error
+from .step_results import StepResult, StepExecutionError, execution_error
 from .structured_examples import append_examples
 from .coverage_checks import line_coverage_failure
 from . import publication
@@ -193,13 +193,14 @@ def validate_roadmap(config: dict):
 
 def run(command: list[str], cwd: Path, *, timeout: int = 1800, stdin: str | None = None,
         output_base: Path | None = None, check: bool = True,
-        on_health_check: Callable[[], None] | None = None, health_interval_seconds: int = 300):
+        on_health_check: Callable[[], None] | None = None, health_interval_seconds: int = 300,
+        env: dict[str, str] | None = None):
     if on_health_check is None:
         result = subprocess.run(command, cwd=str(cwd), input=stdin, text=True,
-                                capture_output=True, timeout=timeout, check=False)
+                                capture_output=True, timeout=timeout, check=False, env=env)
     else:
         process = subprocess.Popen(command, cwd=str(cwd), text=True, stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=env)
         try:
             stdout, stderr = communicate_with_health(
                 process, prompt=stdin, timeout=timeout, callback=on_health_check, interval=health_interval_seconds,
@@ -971,9 +972,21 @@ class DefaultOrchestrator:
                 raise StopWorkflow("RESUME_VERIFY_CORRECTION_STAGE_INVALID")
             pr = selected_pr(self.config, self.state, pid)
             verification_recovery.admit(self, pr)
+        if blocker_handler.verify_context(ent):
+            if stage == "REPLAN":
+                blocker_handler.check_pending_planning(self, pid)
+            elif stage == "VERIFY":
+                blocker_handler.check_pending_verify_retry(self, pid)
+            elif stage == "BLOCKER":
+                blocker_handler.validate_active_source(self, pid)
+            else:
+                raise StopWorkflow("VERIFY_BLOCKER_TRANSITION_INVALID")
         if isinstance(old, dict):
             if old.get("status") == "RUNNING":
                 raise StopWorkflow(f"UNRECONCILED_ATTEMPT: {pid}")
+            if old.get("status") == "FAILED" and old.get("stage") == "VERIFY" and stage == "BLOCKER":
+                if not blocker_handler.verify_context(ent):
+                    raise StopWorkflow("VERIFY_BLOCKER_ADMISSION_REQUIRED")
             if old.get("status") == "FAILED" and (
                 ent.get("stage") == old.get("stage") or "pending_coding_recovery" in ent
                 or (old.get("stage") in ("CODE", "CODE_FIXUP", "VERIFY") and stage == "REPLAN")
@@ -1005,6 +1018,10 @@ class DefaultOrchestrator:
             record["coding_recovery_from"] = ent.pop("pending_coding_recovery")
         if verification_recovery.KEY in ent:
             record["verification_correction_from"] = ent.pop(verification_recovery.KEY)
+        if blocker_handler.VERIFY_REPLAN_KEY in ent:
+            record["verify_blocker_replan"] = ent.pop(blocker_handler.VERIFY_REPLAN_KEY)
+        if stage == "VERIFY" and blocker_handler.verify_context(ent):
+            record["verify_blocker_retry"] = ent.pop("active_blocker")
         if refresh is not None:
             record["decomposition_refresh"] = refresh
             ent.pop("decomposition_refresh")
@@ -1591,7 +1608,8 @@ Base branch: {self.config['base_branch']}."""
     def _start_replan(self, pid: str, *, source: str, findings: list[dict] | None = None,
                       summary: str = "", reviewed_head: str | None = None,
                       review_markdown: str | None = None, ci_observation: dict | None = None,
-                      review_findings: list[dict] | None = None) -> None:
+                      review_findings: list[dict] | None = None,
+                      transition_details: dict | None = None) -> None:
         """Atomically allocate one bounded correction cycle and route to planning.
 
         Feedback is durable and versioned. The stage and cycle counter advance in
@@ -1650,6 +1668,7 @@ Base branch: {self.config['base_branch']}."""
         ent["history"].append({
             "at": utcnow(), "from": ent["stage"], "to": "REPLAN",
             "reason": f"{source}: correction cycle {revision}",
+            **(transition_details or {}),
         })
         ent["stage"] = "REPLAN"
         self.save()
@@ -1813,7 +1832,8 @@ Original guide sources in priority order:
         )
         try:
             markdown = validate_plan(result)
-            if feedback.get("source") == verification_recovery.SOURCE and markdown.strip() == previous_plan.strip():
+            if (feedback.get("source") in (verification_recovery.SOURCE, blocker_handler.VERIFY_REPLAN_SOURCE)
+                    and markdown.strip() == previous_plan.strip()):
                 raise PlanningBlocked("PLANNING_BLOCKED: operator VERIFY recovery requires a revised plan")
             if (feedback.get("source") in ("operator_coding_recovery", "base_reconciliation")
                     and markdown.strip() == previous_plan.strip()):
@@ -1939,6 +1959,7 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             metadata_path = base.with_suffix(".json")
             stdout_path = base.with_suffix(".stdout")
             stderr_path = base.with_suffix(".stderr")
+            artifact_fields: dict = {}
             self.logs.emit("CHECK_START", pr_id=pid, step=f"check-{n}", state="VERIFY",
                            disposition="STARTED")
             def diagnostic(rc: int | None, classification: str, code: str) -> str:
@@ -1949,23 +1970,38 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                     **({"execution_scope": "host-only"} if host_only else {}),
                     "classification": classification, "reason": code,
                     "stdout_path": str(stdout_path), "stderr_path": str(stderr_path),
+                    **artifact_fields,
                 })
                 self.logs.emit("CHECK_FINISH", pr_id=pid, step=f"check-{n}", state="VERIFY",
                                disposition=classification, error_code=code if classification != "PASS" else None,
                                exit_code=rc, level="INFO" if classification == "PASS" else "ERROR")
                 return (f"CHECK-{n} (roadmap Checks[{n}]) exit_code={rc if rc is not None else 'N/A'}; "
                         f"command and result={json.dumps(str(metadata_path))}; "
-                        f"stdout={json.dumps(str(stdout_path))}; stderr={json.dumps(str(stderr_path))}")
+                        f"stdout={json.dumps(str(stdout_path))}; stderr={json.dumps(str(stderr_path))}"
+                        + (f"; artifacts={json.dumps(artifact_fields['artifact_dir'])}" if artifact_fields else ""))
             try:
+                env = None
+                if attempt_id is not None:
+                    directory = check_artifacts.create(base)
+                    artifact_fields = {"artifact_dir": str(directory)}
+                    env = {**os.environ, check_artifacts.ENV: str(directory)}
                 res = run(["bash", "-lc", check], wt, timeout=self.config["command_timeout_seconds"],
-                          check=False, output_base=base, **self._health_options(pid))
-            except (OSError, subprocess.TimeoutExpired) as exc:
+                          check=False, output_base=base, env=env, **self._health_options(pid))
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 detail = diagnostic(None, "ENVIRONMENT", "VERIFY_RUNNER_FAILED")
                 raise StepExecutionError("VERIFY_RUNNER_FAILED", "ENVIRONMENT", detail) from exc
+            if attempt_id is not None:
+                artifact_fields = check_artifacts.fields(base, res.returncode)
+            protocol = artifact_fields.get("check_protocol", {"status": "ABSENT"})
+            classification = check_artifacts.classify(
+                res.returncode, protocol, res.stdout, res.stderr, command=check,
+            )
             if not res.returncode:
+                if classification != "PASS":
+                    detail = diagnostic(0, "UNKNOWN", "VERIFY_CHECK_PROTOCOL_INVALID")
+                    raise StepExecutionError("VERIFY_CHECK_PROTOCOL_INVALID", "PROTOCOL", detail)
                 diagnostic(0, "PASS", "CHECK_PASSED")
                 continue
-            classification = classify_check_failure(res.returncode, res.stdout, res.stderr, command=check)
             coverage = (line_coverage_failure(check, res.returncode, res.stdout, res.stderr)
                         if classification == "NEGATIVE" else None)
             code = {"ENVIRONMENT": "VERIFY_ENVIRONMENT_FAILURE",
@@ -1984,6 +2020,7 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                        "required_fix": "Fix underlying issue without weakening the check; inspect check logs.",
                        "check_index": n, "exit_code": res.returncode, "reason": code,
                        "stdout_path": str(stdout_path), "stderr_path": str(stderr_path),
+                       **artifact_fields,
                        "stdout_tail": res.stdout[-4000:], "stderr_tail": res.stderr[-1500:]}
             if coverage is not None:
                 finding["coverage"] = asdict(coverage)
@@ -2171,6 +2208,15 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             log = base.with_suffix(".stderr")
             out = base.with_suffix(".stdout")
             evidence = {"command": cmd}
+            metadata = base.with_suffix(".json")
+            if metadata.exists():
+                raw = read_snapshot(metadata, limit=1024 * 1024)
+                meta = json.loads(raw)
+                if isinstance(meta, dict) and "artifact_dir" in meta:
+                    if meta["artifact_dir"] != str(check_artifacts.path_for(base)):
+                        raise StopWorkflow("VERIFY_ARTIFACT_PATH_INVALID")
+                    evidence.update({key: meta[key] for key in ("artifact_dir", "check_protocol") if key in meta})
+                    sources.append(source_entry("check_metadata", metadata, raw))
             if is_host_only_check(declaration):
                 evidence["execution_scope"] = "host-only"
             for role, path, tail_size in (("stderr", log, 1000), ("stdout", out, 1500)):
@@ -2778,7 +2824,8 @@ Original guide sources in priority order:
                     self.preflight()
                     self.reconcile_completed()
                     hosted_ci.admit_resume(self, pr_id)
-                elif planning and verification_recovery.operator_candidate(self.state["prs"].get(pr_id, {})):
+                elif planning and (verification_recovery.operator_candidate(self.state["prs"].get(pr_id, {}))
+                                   or blocker_handler.verify_deferred(self.state["prs"].get(pr_id, {}))):
                     assert pr_id is not None
                     if amendment is not None or self.context.roadmap_decomposition is not None:
                         raise StopWorkflow("RESUME_VERIFY_ROADMAP_AMENDMENT_UNSUPPORTED")
@@ -2789,7 +2836,10 @@ Original guide sources in priority order:
                     self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()
                     self.reconcile_completed()
-                    verification_recovery.admit(self, pr, correction=resume_prompt)
+                    if blocker_handler.verify_deferred(self.entry(pr_id)):
+                        blocker_handler.resume_verify(self, pr_id, resume_prompt)
+                    else:
+                        verification_recovery.admit(self, pr, correction=resume_prompt)
                 elif planning and coding_recovery.operator_candidate(self.state["prs"].get(pr_id, {})):
                     assert pr_id is not None
                     if amendment is not None or self.context.roadmap_decomposition is not None:
@@ -2992,8 +3042,15 @@ Original guide sources in priority order:
                 return 2
             except (StopWorkflow, StepExecutionError, AgentExecutionError, publication.PublicationError,
                     RecoveryError, subprocess.TimeoutExpired, OSError, ValueError) as e:
+                if (stage_before == "VERIFY" and isinstance(e, StepExecutionError)
+                        and e.code == verification_recovery.CODE
+                        and blocker_handler.schedule(self, pid, verification_recovery.CODE)):
+                    continue
                 if (self.entry(pid).get("decomposition_refresh") is not None
-                        or verification_recovery.KEY in self.entry(pid)):
+                        or verification_recovery.KEY in self.entry(pid)
+                        or blocker_handler.VERIFY_REPLAN_KEY in self.entry(pid)
+                        or (blocker_handler.verify_context(self.entry(pid))
+                            and str(e).startswith("VERIFY_BLOCKER_BUDGET_EXHAUSTED"))):
                     # Keep admitted initial PLAN refresh or VERIFY correction
                     # pending if evidence fails before the next allocation.
                     print(f"STOP: {e}", file=sys.stderr)
