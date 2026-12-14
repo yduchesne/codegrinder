@@ -955,6 +955,92 @@ class TestRecovery(unittest.TestCase):
             self.assertFalse(verification_recovery.operator_candidate(self.worker.entry(self.pid)))
 
 
+    def test_explicit_verify_correction_requires_lock_and_exclusive_eligible_checkpoint(self):
+        _, snapshot, _ = self.completed_unclassified_verify()
+        pr = self.worker.config["prs"][0]
+        entry = self.worker.entry(self.pid)
+        before = (self.state / "state.json").read_bytes()
+        with self.assertRaisesRegex(ValueError, "RUNNER_LOCK_REQUIRED"):
+            verification_recovery.admit(self.worker, pr, correction=b"Repair")
+        with self.verify_correction_context(snapshot):
+            # An unresolved checkpoint belonging to another PR cannot be
+            # silently superseded by a correction for this candidate.
+            other = self.worker.entry("PR-002")
+            other["stage"] = "STOPPED"
+            with self.assertRaisesRegex(ValueError, "RESUME_OTHER_PR_ACTIVE"):
+                verification_recovery.admit(self.worker, pr, correction=b"Repair")
+            del self.worker.state["prs"]["PR-002"]
+            entry["stage"] = "VERIFY"
+            with self.assertRaisesRegex(ValueError, "RESUME_VERIFY_STOP_INVALID"):
+                verification_recovery.admit(self.worker, pr, correction=b"Repair")
+            entry["stage"] = "STOPPED"
+            pr["fixtures"] = ["borrowed-service"]
+            with self.assertRaisesRegex(ValueError, "LIFECYCLE_UNSUPPORTED"):
+                verification_recovery.admit(self.worker, pr, correction=b"Repair")
+            pr.pop("fixtures")
+            with contextlib.redirect_stderr(io.StringIO()) as output:
+                self.assertEqual(2, self.worker.resume(pr_id=self.pid))
+            self.assertIn("RESUME_VERIFY_CORRECTION_REQUIRED", output.getvalue())
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+        self.assertNotIn(verification_recovery.KEY, entry)
+        self.coder.execute.assert_not_called()
+
+    def test_explicit_verify_correction_refuses_untrusted_check_output(self):
+        _, snapshot, base = self.completed_unclassified_verify()
+        pr = self.worker.config["prs"][0]
+        before = (self.state / "state.json").read_bytes()
+        stdout = base.with_suffix(".stdout")
+        original = stdout.read_bytes()
+        with self.verify_correction_context(snapshot):
+            stdout.unlink()
+            with self.assertRaisesRegex(ValueError, "PROMPT_ARTIFACT_UNREADABLE"):
+                verification_recovery.admit(self.worker, pr, correction=b"Repair")
+            target = self.repo / "unrelated-output"
+            target.write_bytes(original)
+            stdout.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "RESUME_VERIFY_CHECK_PATH_INVALID"):
+                verification_recovery.admit(self.worker, pr, correction=b"Repair")
+            self.assertEqual(original, target.read_bytes())
+            stdout.unlink()
+            stdout.write_bytes(original)
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+        self.assertEqual("STOPPED", self.worker.entry(self.pid)["stage"])
+        self.assertNotIn(verification_recovery.KEY, self.worker.entry(self.pid))
+        self.coder.execute.assert_not_called()
+
+    def test_explicit_verify_correction_rejects_missing_or_duplicate_admission(self):
+        failed, snapshot, _ = self.completed_unclassified_verify()
+        pr = self.worker.config["prs"][0]
+        with self.verify_correction_context(snapshot):
+            with self.assertRaisesRegex(engine.StopWorkflow, "CORRECTION_ADMISSION_REQUIRED"):
+                self.worker._begin_attempt(self.pid, "REPLAN")
+            verification_recovery.admit(self.worker, pr, correction=b"Repair")
+            entry = self.worker.entry(self.pid)
+            receipt = entry[verification_recovery.KEY]
+            before = (self.state / "state.json").read_bytes()
+            with self.assertRaisesRegex(ValueError, "ALREADY_ADMITTED"):
+                verification_recovery.admit(self.worker, pr, correction=b"Different repair")
+            with self.assertRaisesRegex(engine.StopWorkflow, "CORRECTION_STAGE_INVALID"):
+                self.worker._begin_attempt(self.pid, "VERIFY")
+            # The transition must be supported by the exact saved history,
+            # not merely by the current stage and pending receipt.
+            saved_event = dict(entry["history"][-1])
+            entry["history"][-1]["reason"] = "unrelated transition"
+            with self.assertRaisesRegex(ValueError, "CORRECTION_HISTORY_INVALID"):
+                verification_recovery.admit(self.worker, pr)
+            entry["history"][-1] = saved_event
+            self.assertEqual(before, (self.state / "state.json").read_bytes())
+            self.assertEqual(receipt, entry[verification_recovery.KEY])
+            self.assertEqual(1, entry["fixups"])
+            self.assertEqual(failed["id"], entry["execution"]["id"])
+            # Once the authentic history is available the same receipt
+            # remains eligible, without allocating another correction.
+            self.worker.recover_interrupted()
+            self.assertEqual(receipt, entry[verification_recovery.KEY])
+            self.assertEqual(1, entry["fixups"])
+        self.coder.execute.assert_not_called()
+
+
 
 if __name__ == "__main__":
     unittest.main()
