@@ -69,7 +69,7 @@ from .operator_resume import admit_resume, append_resume_prompts, check_pending_
 from . import roadmap_amendment, roadmap_decomposition, base_reconciliation
 from . import (
     blocker_handler, budget_recovery, coding_recovery, convergence, hosted_ci, merge_execution, parallel_review,
-    protocol_retry, provider_backoff, recovery_guidance,
+    protocol_retry, provider_backoff, recovery_guidance, verification_recovery,
 )
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, augment_prompt, prompt_search_roots
@@ -966,13 +966,21 @@ class DefaultOrchestrator:
             if stage != "PLAN":
                 raise StopWorkflow("ROADMAP_DECOMPOSITION_REFRESH_INVALID")
             roadmap_decomposition.refresh_pending(self, pid)
+        if verification_recovery.KEY in ent:
+            if stage != "REPLAN":
+                raise StopWorkflow("RESUME_VERIFY_CORRECTION_STAGE_INVALID")
+            pr = selected_pr(self.config, self.state, pid)
+            verification_recovery.admit(self, pr)
         if isinstance(old, dict):
             if old.get("status") == "RUNNING":
                 raise StopWorkflow(f"UNRECONCILED_ATTEMPT: {pid}")
             if old.get("status") == "FAILED" and (
                 ent.get("stage") == old.get("stage") or "pending_coding_recovery" in ent
-                or (old.get("stage") in ("CODE", "CODE_FIXUP") and stage == "REPLAN")
+                or (old.get("stage") in ("CODE", "CODE_FIXUP", "VERIFY") and stage == "REPLAN")
+                or verification_recovery.KEY in ent
             ):
+                if old.get("stage") == "VERIFY" and stage == "REPLAN" and verification_recovery.KEY not in ent:
+                    raise StopWorkflow("RESUME_VERIFY_CORRECTION_ADMISSION_REQUIRED")
                 # Only a fresh locked reconciliation can authorize replacing
                 # this pointer. The failed attempt's audit file is retained.
                 if self._failed_attempt_retries.pop(pid, None) != old.get("id"):
@@ -995,6 +1003,8 @@ class DefaultOrchestrator:
                 record["protocol_retry_from"] = old["protocol_retry_from"]
         if "pending_coding_recovery" in ent:
             record["coding_recovery_from"] = ent.pop("pending_coding_recovery")
+        if verification_recovery.KEY in ent:
+            record["verification_correction_from"] = ent.pop(verification_recovery.KEY)
         if refresh is not None:
             record["decomposition_refresh"] = refresh
             ent.pop("decomposition_refresh")
@@ -1803,6 +1813,8 @@ Original guide sources in priority order:
         )
         try:
             markdown = validate_plan(result)
+            if feedback.get("source") == verification_recovery.SOURCE and markdown.strip() == previous_plan.strip():
+                raise PlanningBlocked("PLANNING_BLOCKED: operator VERIFY recovery requires a revised plan")
             if (feedback.get("source") in ("operator_coding_recovery", "base_reconciliation")
                     and markdown.strip() == previous_plan.strip()):
                 raise PlanningBlocked("PLANNING_BLOCKED: operator coding recovery requires a revised plan"
@@ -2119,7 +2131,8 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
         self.transition(pid, "REVIEW", "published head " + sha[:12])
         print(f"[{pid}] Publication triggers hosted CI; independent review starts without waiting.")
 
-    def _review_coding_report(self, pid: str, sources: list[dict] | None = None) -> str:
+    def _review_coding_report(self, pid: str, sources: list[dict] | None = None, *,
+                              revision: int | None = None) -> str:
         """Read only the current coding/fixup report, with provenance checks."""
         ent = self.entry(pid)
         items = ent.get("coding_results")
@@ -2129,13 +2142,14 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             result = CodingResult(**items[-1])
         except (ValueError, TypeError) as exc:
             raise StopWorkflow("REVIEW_CODING_RESULT_INVALID") from exc
-        phase = "fixup" if ent["fixups"] else "code"
+        revision = ent["fixups"] if revision is None else revision
+        phase = "fixup" if revision else "code"
         if (not isinstance(result.attempt_id, str) or not result.attempt_id or
                 result.attempt_id != ent.get("latest_coding_attempt")):
             raise StopWorkflow("REVIEW_CODING_ATTEMPT_MISMATCH")
         report = verified_report(
             result, self.artifact(pid), pr_id=pid, phase=phase,
-            fixup_number=ent["fixups"], attempt_id=result.attempt_id or "",
+            fixup_number=revision, attempt_id=result.attempt_id or "",
         )
         if sources is not None:
             sources.append(source_entry("coding_report", Path(result.final_report_path), report.encode("utf-8")))
@@ -2764,6 +2778,18 @@ Original guide sources in priority order:
                     self.preflight()
                     self.reconcile_completed()
                     hosted_ci.admit_resume(self, pr_id)
+                elif planning and verification_recovery.operator_candidate(self.state["prs"].get(pr_id, {})):
+                    assert pr_id is not None
+                    if amendment is not None or self.context.roadmap_decomposition is not None:
+                        raise StopWorkflow("RESUME_VERIFY_ROADMAP_AMENDMENT_UNSUPPORTED")
+                    if resume_prompt is None:
+                        raise StopWorkflow("RESUME_VERIFY_CORRECTION_REQUIRED: supply --prompt or --prompt-file")
+                    pr = selected_pr(self.config, self.state, pr_id, check_dependencies=False)
+                    self._check_authentication((GITHUB,), refresh=False, force=True)
+                    self._check_authentication(self._auth_targets(), refresh=True, force=True)
+                    self.preflight()
+                    self.reconcile_completed()
+                    verification_recovery.admit(self, pr, correction=resume_prompt)
                 elif planning and coding_recovery.operator_candidate(self.state["prs"].get(pr_id, {})):
                     assert pr_id is not None
                     if amendment is not None or self.context.roadmap_decomposition is not None:
@@ -2966,10 +2992,10 @@ Original guide sources in priority order:
                 return 2
             except (StopWorkflow, StepExecutionError, AgentExecutionError, publication.PublicationError,
                     RecoveryError, subprocess.TimeoutExpired, OSError, ValueError) as e:
-                if self.entry(pid).get("decomposition_refresh") is not None:
-                    # Before a new PLAN attempt is allocated, the admitted
-                    # refresh is still pending. Never convert it into an
-                    # unrelated STOPPED checkpoint with a stale source record.
+                if (self.entry(pid).get("decomposition_refresh") is not None
+                        or verification_recovery.KEY in self.entry(pid)):
+                    # Keep admitted initial PLAN refresh or VERIFY correction
+                    # pending if evidence fails before the next allocation.
                     print(f"STOP: {e}", file=sys.stderr)
                     self._print_recovery(pid)
                     return 2

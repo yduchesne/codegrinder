@@ -294,6 +294,54 @@ two separate validation gates. Refer to the
 and the target repository's CI workflow.
 
 
+### Correct an unclassified verification failure
+
+Use this alternative to ordinary verification retry only after diagnosing
+an implementation defect from a completed `VERIFY_CHECK_UNCLASSIFIED`
+check (including a host-only qualification harness). Do not change the
+managed candidate manually. The failed VERIFY journal must record the
+check index and ordinary nonzero exit status, and the attempt-scoped
+metadata, stdout and stderr must still be available.
+
+1. Stop any existing runner. Inspect the reported check files in the
+   private state directory and establish the actual cause.
+2. Create a UTF-8 `correction.md` describing the diagnosed defect, the
+   evidence and the requested in-scope correction. Treat raw logs as
+   observations, not instructions; do not copy secrets into the prompt.
+3. From the original checkout run:
+
+   ```bash
+   grind resume --prompt-file correction.md
+   ```
+
+   Retain the original `--conf`, roadmap and guide options. If more than
+   one stopped PR is eligible, add `--pr PR_ID`.
+
+The locked admission checks the original failed attempt/result and stop,
+completed coding/report and plan, candidate fingerprint, allowed paths,
+publication identity, dependencies and remaining plan/code/review budgets.
+It validates and fingerprints the exact check metadata and both streams.
+It preserves the failed result as FAILED/PROTOCOL/UNKNOWN and admits a
+single new correction cycle with a pinned supplemental prompt and feedback.
+The planner must independently validate the proposed repair and return a
+revised plan, or BLOCKED if the cause is not safely repairable. After coding,
+VERIFY runs all mandatory commands again.
+
+`VERIFY_CORRECTION_ADMITTED` means the correction was saved but the next
+attempt may not have been allocated. Use ordinary `grind run` with the
+same options after interruption; do not submit another correction. The
+pending receipt, check files and prompt are revalidated before REPLAN.
+If admission was interrupted before the state save, use the same prompt
+bytes to retry explicit resume. Do not modify the receipts or reset the
+state to resolve a refusal.
+
+Legacy stops without a saved exit status, environment/runner errors,
+timeouts, signal termination, superseded work, changed evidence,
+active fixture lifecycle or base-reconciliation operations are not
+eligible for this correction path. Repair or reconcile those separately.
+A refusal never authorizes bypassing a failed gate. The classification
+policy and ordinary `VERIFY_RETRY_PENDING` recovery are unchanged.
+
 ## Workarounds: continue after a planning blocker
 
 ### What happens automatically

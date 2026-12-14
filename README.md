@@ -757,6 +757,24 @@ For an existing `REVIEW_STOP` or eligible `WAIT_CI` stop, run `grind resume --pr
 
 When `MAX_ATTEMPTS_REACHED` occurs, read the CLI's recovery recommendation (or run `grind explain`). For an eligible checkpoint it identifies the exhausted `max_attempts` settings and their minimum new values, then gives a complete `grind run --pr …` command with the supplied input and merge-policy options. Increase the indicated limits in `grind.toml` (or your `--conf` file), then execute that command. The same published PR, plans, feedback and consumed attempts are retained. A correction cycle requires a remaining slot in plan, code and review. Limits remain bounded to 1–100; decreases do not reset consumed attempts, and valid model/routing edits affect future attempts only. Ambiguous recovery evidence is still refused. See [Troubleshooting](docs/TROUBLESHOOTING.md#continue-after-attempt-budget-exhaustion).
 
+### Correct an unclassified verification failure
+
+If a completed mandatory VERIFY command stopped with
+`VERIFY_CHECK_UNCLASSIFIED`, inspect its retained diagnostics. Fix a host
+environment problem and use ordinary `grind run`. If the evidence identifies
+an implementation or qualification-harness defect, instead prepare
+`correction.md` explaining the defect and run:
+
+```bash
+grind resume --prompt-file correction.md
+```
+
+Keep the original configuration options and specify `--pr PR_ID` only if
+needed to resolve selection. Codegrinder validates the failed attempt and
+unchanged candidate, then allocates one corrective plan. It never marks the
+failed check passed or waives fresh independent VERIFY. See
+[operator-directed VERIFY recovery](docs/TROUBLESHOOTING.md#correct-an-unclassified-verification-failure).
+
 ### Correct a terminal coding turn
 
 A terminal Codex turn failure requires explicit operator correction, not an

@@ -12,7 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from codegrinder import engine
+from codegrinder import engine, publication, verification_recovery
 from codegrinder.coding_reports import persist_report, report_path
 from codegrinder.interfaces import CodingResult, PreflightResult
 from codegrinder.recovery import process_identity, process_status, worktree_snapshot
@@ -830,6 +830,129 @@ class TestRecovery(unittest.TestCase):
         resumed = self.resumed()
         with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_FAILED_ATTEMPT"):
             resumed.recover_interrupted()
+
+
+
+    def completed_unclassified_verify(self):
+        failed = self.stopped_verification()
+        baseline = dict(EDITED, head="a" * 40)
+        failed["baseline"] = baseline
+        failed["verify_failure"] = {"index": 0, "exit_code": 1, "reason": "VERIFY_CHECK_UNCLASSIFIED"}
+        self.worker._save_attempt(self.pid)
+        pr = self.worker.config["prs"][0]
+        base = self.worker._check_output_base(self.pid, 0, failed["id"])
+        meta = {
+            "index": 0, "command": pr["checks"][0], "exit_code": 1,
+            "classification": "UNKNOWN", "reason": "VERIFY_CHECK_UNCLASSIFIED",
+            "stdout_path": str(base.with_suffix(".stdout")),
+            "stderr_path": str(base.with_suffix(".stderr")),
+        }
+        base.with_suffix(".json").write_text(json.dumps(meta))
+        base.with_suffix(".stdout").write_text("Unclassified test report")
+        base.with_suffix(".stderr").write_text("")
+        return failed, baseline, base
+
+    @contextlib.contextmanager
+    def verify_correction_context(self, snapshot, *, remote=None):
+        def fake_git(_wt, *args):
+            if args == ("branch", "--show-current"):
+                return f"prflow/{self.pid}"
+            if args in (("ls-files", "--unmerged"),
+                        ("diff", "--cached", "--no-renames", "--name-only", "-z")):
+                return ""
+            raise AssertionError(args)
+
+        with (engine.single_runner(self.state),
+              patch.object(engine, "git", side_effect=fake_git),
+              patch.object(engine, "modified_paths", return_value={"src/file.py"}),
+              patch("codegrinder.recovery_runner.worktree_snapshot", return_value=dict(snapshot)),
+              patch.object(publication, "origin_repository", return_value="example.invalid/test/repo"),
+              patch.object(publication, "remote_head", return_value=remote),
+              patch.object(publication, "lookup_pr", return_value=None)):
+            yield
+
+    def test_explicit_verify_correction_preserves_failed_evidence_and_resumes_once(self):
+        failed, snapshot, base = self.completed_unclassified_verify()
+        audit = self.worker._attempt_path(self.pid, failed["id"])
+        original = audit.read_bytes()
+        logs = {p: p.read_bytes() for p in base.parent.iterdir()}
+        counts = dict(self.worker.entry(self.pid)["step_attempt_counts"])
+        correction = b"Diagnosed JUnit result matching defect; repair the qualification harness."
+        worker = self.resumed()
+        with self.verify_correction_context(snapshot):
+            with patch.object(worker, "preflight"), patch.object(worker, "reconcile_completed"), \\
+                 patch.object(worker, "process", return_value=0) as process:
+                self.assertEqual(0, worker.resume(pr_id=self.pid, prompt=correction))
+                process.assert_called_once()
+            entry = worker.entry(self.pid)
+            self.assertEqual("REPLAN", entry["stage"])
+            self.assertEqual("FAILED", entry["last_step_result"]["execution_status"])
+            self.assertEqual(1, entry["fixups"])
+            self.assertEqual(counts, entry["step_attempt_counts"])
+            receipt = entry[verification_recovery.KEY]
+            self.assertEqual(failed["id"], receipt["attempt_id"])
+            feedback = worker._load_feedback(self.pid, 1, role="current_feedback")
+            self.assertEqual(verification_recovery.SOURCE, feedback["source"])
+            self.assertIn(correction.decode(), feedback["findings"][0]["required_fix"])
+            self.assertEqual(original, audit.read_bytes())
+            self.assertEqual(logs, {p: p.read_bytes() for p in base.parent.iterdir()})
+            # Restart after durable admission, before the fresh plan. The
+            # same pinned correction is consumed, never allocated twice.
+            again = self.resumed()
+            again.recover_interrupted()
+            self.assertEqual(receipt, again.entry(self.pid)[verification_recovery.KEY])
+            new = again._begin_attempt(self.pid, "REPLAN")
+            self.assertEqual(receipt, new["verification_correction_from"])
+            self.assertNotEqual(failed["id"], new["id"])
+            self.assertEqual(1, again.entry(self.pid)["fixups"])
+            self.assertEqual(counts, again.entry(self.pid)["step_attempt_counts"])
+            self.assertNotIn(verification_recovery.KEY, again.entry(self.pid))
+            self.assertEqual(original, audit.read_bytes())
+        self.coder.execute.assert_not_called()
+
+    def test_explicit_verify_correction_refuses_missing_prompt_and_changed_evidence(self):
+        failed, snapshot, base = self.completed_unclassified_verify()
+        pr = self.worker.config["prs"][0]
+        before = (self.state / "state.json").read_bytes()
+        with self.verify_correction_context(snapshot):
+            with self.assertRaisesRegex(ValueError, "CORRECTION_REQUIRED"):
+                verification_recovery.admit(self.worker, pr)
+            # No prompt or state write is allowed before live proof.
+            with self.assertRaisesRegex(ValueError, "CORRECTION_UNEXPECTED|CHECK_EVIDENCE_INVALID"):
+                meta = json.loads(base.with_suffix(".json").read_text())
+                base.with_suffix(".json").write_text(json.dumps(dict(meta, exit_code=2)))
+                verification_recovery.admit(self.worker, pr, correction=b"Repair")
+            self.assertEqual(before, (self.state / "state.json").read_bytes())
+            base.with_suffix(".json").write_text(json.dumps(meta))
+        with self.verify_correction_context(dict(snapshot, fingerprint="changed")):
+            with self.assertRaisesRegex(engine.StopWorkflow, "WORKTREE_CHANGED"):
+                verification_recovery.admit(self.worker, pr, correction=b"Repair")
+        with self.verify_correction_context(snapshot, remote="a" * 40):
+            with self.assertRaisesRegex(ValueError, "UNRECORDED_PUBLICATION"):
+                verification_recovery.admit(self.worker, pr, correction=b"Repair")
+        self.assertEqual(before, (self.state / "state.json").read_bytes())
+        with self.verify_correction_context(snapshot):
+            verification_recovery.admit(self.worker, pr, correction=b"Repair")
+            base.with_suffix(".stdout").write_text("Changed evidence")
+            again = self.resumed()
+            with self.assertRaisesRegex(engine.StopWorkflow, "CORRECTION_EVIDENCE_CHANGED"):
+                again.recover_interrupted()
+            self.assertEqual("REPLAN", again.entry(self.pid)["stage"])
+            self.assertEqual(failed["id"], again.entry(self.pid)["execution"]["id"])
+        self.coder.execute.assert_not_called()
+
+    def test_explicit_verify_correction_refuses_budget_exhaustion_and_noncompleted_checks(self):
+        failed, snapshot, _ = self.completed_unclassified_verify()
+        pr = self.worker.config["prs"][0]
+        self.worker.attempt_limits["plan"] = 1
+        with self.verify_correction_context(snapshot):
+            with self.assertRaisesRegex(engine.AttemptBudgetBlocked, "MAX_ATTEMPTS_REACHED"):
+                verification_recovery.admit(self.worker, pr, correction=b"Repair")
+        self.assertEqual("STOPPED", self.worker.entry(self.pid)["stage"])
+        self.assertNotIn(verification_recovery.KEY, self.worker.entry(self.pid))
+        for rc in (0, 124, 126, 127, 137, -9):
+            failed["verify_failure"]["exit_code"] = rc
+            self.assertFalse(verification_recovery.operator_candidate(self.worker.entry(self.pid)))
 
 
 
