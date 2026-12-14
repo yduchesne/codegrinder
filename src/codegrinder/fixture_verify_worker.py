@@ -15,6 +15,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import check_artifacts
 from .atomic_store import _atomic_bytes
 from .coverage_checks import line_coverage_failure
 from .step_results import classify_check_failure
@@ -110,7 +111,11 @@ def _pump(process: subprocess.Popen[bytes], timeout_seconds: int) -> tuple[bytes
     return bytes(stdout), bytes(stderr), timed_out or overflow
 
 
-def _run_check(command: str, cwd: str, timeout_seconds: int) -> tuple[int | None, bytes, bytes, str | None]:
+def _run_check(command: str, cwd: str, timeout_seconds: int, *,
+               artifact_dir: Path | None = None) -> tuple[int | None, bytes, bytes, str | None]:
+    environment = dict(os.environ)
+    if artifact_dir is not None:
+        environment[check_artifacts.ENV] = str(artifact_dir)
     try:
         process = subprocess.Popen(
             ["bash", "-lc", command],
@@ -119,7 +124,7 @@ def _run_check(command: str, cwd: str, timeout_seconds: int) -> tuple[int | None
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             close_fds=True,
-            env=dict(os.environ),
+            env=environment,
         )
     except (OSError, ValueError):
         return None, b"", b"", "VERIFY_RUNNER_FAILED"
@@ -168,12 +173,20 @@ def _decode(value: bytes) -> str:
 
 
 def _classification(command: str, exit_code: int | None, stdout: str, stderr: str,
-                    runner_failure: str | None) -> tuple[str, str]:
+                    runner_failure: str | None, *,
+                    protocol: dict | None = None) -> tuple[str, str]:
     if runner_failure is not None or exit_code is None:
         return "ENVIRONMENT", runner_failure or "VERIFY_RUNNER_FAILED"
-    if exit_code == 0:
+    if protocol is None:
+        if exit_code == 0:
+            return "PASS", "CHECK_PASSED"
+        classification = classify_check_failure(exit_code, stdout, stderr, command=command)
+    else:
+        classification = check_artifacts.classify(
+            exit_code, protocol, stdout, stderr, command=command,
+        )
+    if classification == "PASS":
         return "PASS", "CHECK_PASSED"
-    classification = classify_check_failure(exit_code, stdout, stderr, command=command)
     coverage = (line_coverage_failure(command, exit_code, stdout, stderr)
                 if classification == "NEGATIVE" else None)
     reason = {
@@ -188,6 +201,9 @@ def main() -> int:
     if len(sys.argv) != 2:
         return 2
     manifest = _read_manifest(Path(sys.argv[1]))
+    version = manifest.get("version")
+    if type(version) is not int or version not in (1, 2):
+        return 2
     try:
         checks = manifest["checks"]
         worktree = manifest["worktree"]
@@ -231,13 +247,35 @@ def main() -> int:
         ):
             return 2
         command = item["command"]
-        exit_code, stdout_bytes, stderr_bytes, runner_failure = _run_check(
-            command, worktree, timeout_seconds,
-        )
+        exit_code: int | None
+        stdout_bytes: bytes
+        stderr_bytes: bytes
+        runner_failure: str | None
+        artifact_fields: dict = {}
+        protocol: dict | None = None
+        if version == 2:
+            base = Path(item["metadata_path"]).with_suffix("")
+            try:
+                directory = check_artifacts.create(base)
+            except (OSError, ValueError):
+                exit_code, stdout_bytes, stderr_bytes, runner_failure = (
+                    None, b"", b"", "VERIFY_RUNNER_FAILED",
+                )
+            else:
+                exit_code, stdout_bytes, stderr_bytes, runner_failure = _run_check(
+                    command, worktree, timeout_seconds, artifact_dir=directory,
+                )
+                if runner_failure is None and exit_code is not None:
+                    artifact_fields = check_artifacts.fields(base, exit_code)
+                    protocol = artifact_fields["check_protocol"]
+        else:
+            exit_code, stdout_bytes, stderr_bytes, runner_failure = _run_check(
+                command, worktree, timeout_seconds,
+            )
         stdout = _redact(_decode(stdout_bytes), secrets)
         stderr = _redact(_decode(stderr_bytes), secrets)
         classification, reason = _classification(
-            command, exit_code, stdout, stderr, runner_failure,
+            command, exit_code, stdout, stderr, runner_failure, protocol=protocol,
         )
         try:
             _write(Path(item["stdout_path"]), stdout.encode("utf-8"))
@@ -250,6 +288,7 @@ def main() -> int:
                 "reason": reason,
                 "stdout_path": item["stdout_path"],
                 "stderr_path": item["stderr_path"],
+                **artifact_fields,
             }
             if item["host_only"]:
                 metadata["execution_scope"] = "host-only"

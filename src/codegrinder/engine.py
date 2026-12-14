@@ -85,9 +85,11 @@ from .prompt_artifacts import (
     persist_prompt, read_pinned, read_snapshot, source_entry, utf8, write_once,
 )
 from .coding_reports import verified_report
-from .step_results import StepResult, StepExecutionError, classify_check_failure, execution_error
+from .step_results import StepResult, StepExecutionError, execution_error
 from .structured_examples import append_examples
 from .coverage_checks import line_coverage_failure
+from .step_results import classify_check_failure
+from .check_artifacts import ENV as CHECK_ARTIFACT_ENV, classify as classify_check_protocol
 from . import publication
 from .authentication import (
     AuthTarget, AuthenticationFailure, AuthenticationMonitor, GITHUB, ERROR_CODES,
@@ -1302,6 +1304,7 @@ class DefaultOrchestrator:
                 environment = build_fixture_child_environment(
                     requirements, specs, connections, ambient,
                 )
+                environment.pop(CHECK_ARTIFACT_ENV, None)
                 targets = fixture_health_urls(requirements, specs, connections)
                 blocked: set[str] = set()
                 for fixture_id in requirements:
@@ -1949,7 +1952,7 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
         folder = self._check_output_base(pid, 0, attempt_id).parent
         manifest_path = folder / MANIFEST_NAME
         write_manifest(manifest_path, {
-            "version": 1,
+            "version": 2,
             "pr_id": pid,
             "attempt_id": attempt_id,
             "worktree": str(wt),
@@ -2012,6 +2015,7 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                 environment = build_fixture_child_environment(
                     requirements, specs, connections, ambient,
                 )
+                environment.pop(CHECK_ARTIFACT_ENV, None)
                 targets = fixture_health_urls(requirements, specs, connections)
                 probe_base = probe_environment_base(requirements, specs, ambient)
                 for url in targets:
@@ -2176,27 +2180,57 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             base = self._check_output_base(pid, n, attempt_id)
             self.logs.emit("CHECK_START", pr_id=pid, step=f"check-{n}", state="VERIFY",
                            disposition="STARTED")
-            if artifact.exit_code == 0:
-                classification = "PASS"
-                coverage = None
-                code = "CHECK_PASSED"
-            elif artifact.exit_code is None:
+            artifact_fields: dict = {}
+            if artifact.artifact_dir is not None and artifact.check_protocol is not None:
+                artifact_fields = {
+                    "artifact_dir": str(artifact.artifact_dir),
+                    "check_protocol": artifact.check_protocol,
+                }
+            if artifact.exit_code is None:
                 classification = "ENVIRONMENT"
                 coverage = None
                 code = artifact.reason
             else:
-                classification = classify_check_failure(
-                    artifact.exit_code, artifact.stdout, artifact.stderr,
-                    command=artifact.command,
-                )
-                coverage = (line_coverage_failure(
-                    artifact.command, artifact.exit_code, artifact.stdout, artifact.stderr,
-                ) if classification == "NEGATIVE" else None)
-                code = {"ENVIRONMENT": "VERIFY_ENVIRONMENT_FAILURE",
-                        "UNKNOWN": "VERIFY_CHECK_UNCLASSIFIED",
-                        "NEGATIVE": "COVERAGE_BELOW_THRESHOLD" if coverage else "CHECK_FAILED"}[
-                            classification
-                        ]
+                if artifact.check_protocol is None:
+                    if artifact.exit_code == 0:
+                        classification = "PASS"
+                    else:
+                        classification = classify_check_failure(
+                            artifact.exit_code, artifact.stdout, artifact.stderr,
+                            command=artifact.command,
+                        )
+                else:
+                    status = artifact.check_protocol.get("status")
+                    if status in ("VALID", "INVALID"):
+                        classification = classify_check_protocol(
+                            artifact.exit_code, artifact.check_protocol,
+                            artifact.stdout, artifact.stderr, command=artifact.command,
+                        )
+                    elif status == "ABSENT":
+                        if (artifact.exit_code < 0 or artifact.exit_code >= 128
+                                or artifact.exit_code in (124, 125, 126, 127)):
+                            classification = "ENVIRONMENT"
+                        elif artifact.exit_code == 0:
+                            classification = "PASS"
+                        else:
+                            classification = classify_check_failure(
+                                artifact.exit_code, artifact.stdout, artifact.stderr,
+                                command=artifact.command,
+                            )
+                    else:
+                        classification = "UNKNOWN"
+                if classification == "PASS":
+                    coverage = None
+                    code = "CHECK_PASSED"
+                else:
+                    coverage = (line_coverage_failure(
+                        artifact.command, artifact.exit_code, artifact.stdout, artifact.stderr,
+                    ) if classification == "NEGATIVE" else None)
+                    code = {"ENVIRONMENT": "VERIFY_ENVIRONMENT_FAILURE",
+                            "UNKNOWN": "VERIFY_CHECK_UNCLASSIFIED",
+                            "NEGATIVE": "COVERAGE_BELOW_THRESHOLD" if coverage else "CHECK_FAILED"}[
+                                classification
+                            ]
             if (
                 classification != artifact.classification
                 or code != artifact.reason
@@ -2222,6 +2256,8 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                 f"command and result={json.dumps(str(artifact.metadata_path))}; "
                 f"stdout={json.dumps(str(artifact.stdout_path))}; "
                 f"stderr={json.dumps(str(artifact.stderr_path))}"
+                + (f"; artifacts={json.dumps(artifact_fields['artifact_dir'])}"
+                   if artifact_fields else "")
             )
             if classification == "PASS":
                 continue
@@ -2241,6 +2277,7 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                 "check_index": n, "exit_code": artifact.exit_code, "reason": code,
                 "stdout_path": str(artifact.stdout_path),
                 "stderr_path": str(artifact.stderr_path),
+                **artifact_fields,
                 "stdout_tail": artifact.stdout[-4000:], "stderr_tail": artifact.stderr[-1500:],
             }
             if coverage is not None:

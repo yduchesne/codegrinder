@@ -879,19 +879,41 @@ only non-secret readiness and launch state; no coding-agent attempt budget is
 spent.
 
 The engine then launches one supervised process group for the pinned check
-commands. The private manifest contains only indexes, commands, execution
-scope and artifact paths; fixture connection values reach the child solely
-through its detached environment. The child runs the commands in roadmap order
-under `bash -lc`, with the configured per-command timeout and the existing
-authentication-health cadence. It writes bounded, redacted per-check stdout,
-stderr, exit status and classification to the existing private
-`verify-<attempt>/check-N.{json,stdout,stderr}` locations. Recognized negative
-checks continue in order; a runner, environment or unclassified result stops
-the sequence. Missing, malformed, duplicate or incomplete child records are an
-execution failure, never a pass. The parent validates every record before
-emitting the existing `CHECK_START`/`CHECK_FINISH` events, findings and
-`execution_scope` metadata, and reapplies exact-value redaction before any
-output can reach feedback or logs.
+commands. New attempts write internal manifest version 2, which contains only
+indexes, commands, execution scope, timeout and artifact paths; fixture
+connection values reach the child solely through its detached environment. The
+probe environment and worker base environment omit any inherited
+`CODEGRINDER_CHECK_ARTIFACT_DIR`. For each v2 check the worker creates a
+private `check-N-artifacts` directory through the shared check-artifact utility
+before launch, overrides `CODEGRINDER_CHECK_ARTIFACT_DIR` only in that check
+subprocess, and after the actual exit reads the utility's validated protocol
+fields. The child runs the commands in roadmap order under `bash -lc`, with the
+configured per-command timeout and the existing authentication-health cadence.
+It writes bounded, redacted per-check stdout, stderr, exit status, classification
+and reason to the existing private
+`verify-<attempt>/check-N.{json,stdout,stderr}` locations. For completed v2
+commands the metadata also records the deterministic `artifact_dir` and the
+validated non-secret `check_protocol` (status, report and digest, or an absent
+or invalid marker); arbitrary auxiliary files are never copied.
+
+Recognized negative checks continue in order; a runner, environment or
+unclassified result stops the sequence. A create failure prevents that check's
+launch and fails the attempt, and a runner failure remains `ENVIRONMENT`.
+Missing, malformed, duplicate or incomplete child records are an execution
+failure, never a pass. After the child quiesces, the parent independently
+recomputes each deterministic artifact path, protocol fields and report digest;
+missing, changed, mismatched or unsafe evidence is rejected before any pass.
+For completed v2 checks the parent classifies `VALID`/`INVALID` reports through
+the shared check-artifact protocol and `ABSENT` reports through the existing
+legacy classifier, then requires the worker's recorded classification and reason
+to agree; a valid report can alter classification but never turns a nonzero exit
+into `PASS`, and an invalid zero-exit report is `UNKNOWN` and stops. Existing
+v1 fixture manifests and artifacts remain readable without rewriting old files;
+new attempts never emit v1. The parent validates every record before emitting
+the existing `CHECK_START`/`CHECK_FINISH` events, findings and
+`execution_scope` metadata, includes validated artifact fields in findings and
+review evidence, and reapplies exact-value redaction before any output can
+reach feedback or logs.
 
 Quiescence waits under the command deadlines, terminates the child process
 group on timeout or cancellation, reaps it and requires the saved boot/start

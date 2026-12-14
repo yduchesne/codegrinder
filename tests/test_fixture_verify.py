@@ -662,6 +662,507 @@ def test_t7_fixture_free_verify_pass_negative_environment_and_host_only(
     assert provider.calls == []
 
 
+def _result_report(outcome: str, exit_code: int, reason_code: str = "TEST_OUTCOME") -> dict:
+    return {
+        "version": 1,
+        "outcome": outcome,
+        "exit_code": exit_code,
+        "reason_code": reason_code,
+    }
+
+
+def _result_check(
+    report: dict | None, *, actual_exit: int, mode: int = 0o600,
+    output: str = "opaque diagnostic line\n",
+    stderr: str = "second opaque line\n", after: str = "",
+) -> str:
+    report_code = "None" if report is None else repr(report)
+    lines = [
+        "import json, os, pathlib, sys",
+        "artifact = pathlib.Path(os.environ['CODEGRINDER_CHECK_ARTIFACT_DIR'])",
+        f"report = {report_code}",
+        "if report is not None:",
+        "    tmp = artifact / 'result.tmp'",
+        "    tmp.write_text(json.dumps(report))",
+        f"    tmp.chmod({mode})",
+        "    tmp.replace(artifact / 'result.json')",
+        f"sys.stdout.write({output!r})",
+        f"sys.stderr.write({stderr!r})",
+    ]
+    if after:
+        lines.append(after)
+    lines.append(f"sys.exit({actual_exit})")
+    return _py("exec(" + repr("\n".join(lines)) + ")")
+
+
+def _run_fixture_verify_case(
+    tmp_path: Path, monkeypatch, name: str, checks: list[str], *,
+    ambient_update: dict[str, str] | None = None, timeout: int = 60,
+):
+    _patch_scope(monkeypatch)
+    case = tmp_path / name
+    case.mkdir()
+    error: engine.StepExecutionError | None = None
+    with HealthServer() as health:
+        ambient = _ambient(health.endpoint)
+        ambient.update(ambient_update or {})
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(case)
+        runtime = _runtime(case, gitrepo, provider, ambient)
+        orchestrator = _orchestrator(
+            case, gitrepo, _spec(), runtime, RecordingCoder(),
+            checks=checks, timeout=timeout,
+        )
+        attempt_id = _begin(orchestrator, gitrepo.root)
+        try:
+            _verify(orchestrator, gitrepo.root)
+        except engine.StepExecutionError as exc:
+            error = exc
+        _finish(orchestrator, "FAILED" if error is not None else "SUCCEEDED")
+    return orchestrator, attempt_id, error, case, provider
+
+
+def test_v2_result_protocol_negative_continues_with_validated_evidence(tmp_path, monkeypatch):
+    from codegrinder.step_results import classify_check_failure
+
+    report = _result_report("TEST_FAILURE", 1, "ASSERTION_FAILED")
+    output = "opaque diagnostic line\n"
+    stderr = "second opaque line\n"
+    assert classify_check_failure(1, output, stderr) == "UNKNOWN"
+    marker = tmp_path / "second-check-ran"
+    orchestrator, attempt_id, error, case, provider = _run_fixture_verify_case(
+        tmp_path, monkeypatch, "v2-negative",
+        [
+            _result_check(report, actual_exit=1, output=output, stderr=stderr),
+            _check_marker(marker),
+        ],
+    )
+    assert error is None
+    assert marker.exists()
+    entry = orchestrator.entry("P1")
+    assert entry["stage"] == "REPLAN"
+    assert not any(item.get("verdict") == "CHECKS_PASSED" for item in entry.get("step_results", []))
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    first = json.loads((folder / "check-0.json").read_text())
+    second = json.loads((folder / "check-1.json").read_text())
+    assert (first["classification"], first["reason"], first["exit_code"]) == (
+        "NEGATIVE", "CHECK_FAILED", 1,
+    )
+    assert first["artifact_dir"] == str(folder / "check-0-artifacts")
+    assert first["check_protocol"]["status"] == "VALID"
+    assert first["check_protocol"]["report"] == report
+    assert set(first["check_protocol"]["pin"]) == {"sha256", "size_bytes"}
+    assert second["classification"] == "PASS"
+    assert second["artifact_dir"] == str(folder / "check-1-artifacts")
+    assert second["check_protocol"] == {"status": "ABSENT"}
+    assert first["artifact_dir"] != second["artifact_dir"]
+    assert (folder / "check-0-artifacts").stat().st_mode & 0o077 == 0
+    assert (folder / "check-1-artifacts").stat().st_mode & 0o077 == 0
+    assert (folder / "check-0.stdout").read_text() == output
+    assert (folder / "check-0.stderr").read_text().endswith(stderr)
+    assert not any(item.get("to") == "PUBLISH" for item in entry.get("history", []))
+
+
+def test_v2_absent_report_and_invalid_reports_stop_without_next_launch(tmp_path, monkeypatch):
+    from codegrinder.step_results import classify_check_failure
+
+    output = "opaque diagnostic line\n"
+    stderr = "second opaque line\n"
+    assert classify_check_failure(2, output, stderr) == "UNKNOWN"
+
+    # An absent report retains legacy classification: ambiguous exit 2 is UNKNOWN.
+    marker_absent = tmp_path / "absent-next"
+    orchestrator, attempt_id, error, _case, _provider = _run_fixture_verify_case(
+        tmp_path, monkeypatch, "v2-absent",
+        [
+            _result_check(None, actual_exit=2, output=output, stderr=stderr),
+            _check_marker(marker_absent),
+        ],
+    )
+    assert isinstance(error, engine.StepExecutionError)
+    assert error.code == "VERIFY_CHECK_UNCLASSIFIED"
+    assert error.failure_category == "PROTOCOL"
+    assert not marker_absent.exists()
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    absent = json.loads((folder / "check-0.json").read_text())
+    assert (absent["classification"], absent["reason"]) == (
+        "UNKNOWN", "VERIFY_CHECK_UNCLASSIFIED",
+    )
+    assert absent["check_protocol"] == {"status": "ABSENT"}
+    assert not (folder / "check-1.json").exists()
+    assert orchestrator.entry("P1")["stage"] == "VERIFY"
+    assert "latest_verify_attempt" not in orchestrator.entry("P1")
+
+    # Invalid zero-exit evidence cannot pass and stops before the next check.
+    marker_invalid = tmp_path / "invalid-zero-next"
+    invalid_report = _result_report("TEST_FAILURE", 0, "CONTRADICTORY")
+    orchestrator, attempt_id, error, _case, _provider = _run_fixture_verify_case(
+        tmp_path, monkeypatch, "v2-invalid-zero",
+        [
+            _result_check(invalid_report, actual_exit=0, output="", stderr=""),
+            _check_marker(marker_invalid),
+        ],
+    )
+    assert isinstance(error, engine.StepExecutionError)
+    assert error.code == "VERIFY_CHECK_UNCLASSIFIED"
+    assert "VERIFY_CHECK_PROTOCOL_INVALID" != error.code
+    assert not marker_invalid.exists()
+    entry = orchestrator.entry("P1")
+    assert entry["stage"] == "VERIFY"
+    assert not any(item.get("verdict") == "CHECKS_PASSED" for item in entry.get("step_results", []))
+    assert not any(item.get("to") == "PUBLISH" for item in entry.get("history", []))
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    invalid = json.loads((folder / "check-0.json").read_text())
+    assert (invalid["classification"], invalid["reason"]) == (
+        "UNKNOWN", "VERIFY_CHECK_UNCLASSIFIED",
+    )
+    assert invalid["check_protocol"] == {"status": "INVALID"}
+    assert not (folder / "check-1.json").exists()
+
+    # A declared PASS with a nonzero actual exit remains invalid and cannot pass.
+    marker_mismatch = tmp_path / "mismatch-next"
+    pass_on_nonzero = _result_report("PASS", 0, "ALL_GOOD")
+    orchestrator, attempt_id, error, _case, _provider = _run_fixture_verify_case(
+        tmp_path, monkeypatch, "v2-mismatch",
+        [
+            _result_check(pass_on_nonzero, actual_exit=1, output="", stderr=""),
+            _check_marker(marker_mismatch),
+        ],
+    )
+    assert isinstance(error, engine.StepExecutionError)
+    assert error.code == "VERIFY_CHECK_UNCLASSIFIED"
+    assert not marker_mismatch.exists()
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    mismatch = json.loads((folder / "check-0.json").read_text())
+    assert mismatch["classification"] == "UNKNOWN"
+    assert mismatch["check_protocol"] == {"status": "INVALID"}
+    assert not (folder / "check-1.json").exists()
+
+
+def test_v2_valid_pass_private_path_and_create_failure(tmp_path, monkeypatch):
+    marker = tmp_path / "pass-next"
+    report = _result_report("PASS", 0, "ALL_GOOD")
+    orchestrator, attempt_id, error, _case, _provider = _run_fixture_verify_case(
+        tmp_path, monkeypatch, "v2-pass",
+        [
+            _result_check(report, actual_exit=0, output="", stderr=""),
+            _check_marker(marker),
+        ],
+    )
+    assert error is None
+    assert marker.exists()
+    assert orchestrator.entry("P1")["stage"] == "PUBLISH"
+    assert orchestrator.entry("P1")["latest_verify_attempt"] == attempt_id
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    first = json.loads((folder / "check-0.json").read_text())
+    assert (first["classification"], first["reason"]) == ("PASS", "CHECK_PASSED")
+    assert first["check_protocol"]["status"] == "VALID"
+    assert first["check_protocol"]["report"] == report
+    assert json.loads((folder / "check-1.json").read_text())["classification"] == "PASS"
+
+    # A non-private zero-exit report is invalid evidence and cannot qualify.
+    marker_private = tmp_path / "private-next"
+    orchestrator, attempt_id, error, _case, _provider = _run_fixture_verify_case(
+        tmp_path, monkeypatch, "v2-nonprivate",
+        [
+            _result_check(report, actual_exit=0, mode=0o644, output="", stderr=""),
+            _check_marker(marker_private),
+        ],
+    )
+    assert isinstance(error, engine.StepExecutionError)
+    assert error.code == "VERIFY_CHECK_UNCLASSIFIED"
+    assert not marker_private.exists()
+    assert orchestrator.entry("P1")["stage"] == "VERIFY"
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    unsafe = json.loads((folder / "check-0.json").read_text())
+    assert unsafe["classification"] == "UNKNOWN"
+    assert unsafe["check_protocol"] == {"status": "INVALID"}
+
+    # A pre-existing artifact directory prevents the check launch entirely.
+    marker_create = tmp_path / "create-failed"
+    _patch_scope(monkeypatch)
+    case = tmp_path / "v2-create-failure"
+    case.mkdir()
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(case)
+        runtime = _runtime(case, gitrepo, provider, _ambient(health.endpoint))
+        orchestrator = _orchestrator(
+            case, gitrepo, _spec(), runtime, RecordingCoder(),
+            checks=[_check_marker(marker_create)],
+        )
+        attempt_id = _begin(orchestrator, gitrepo.root)
+        verify_dir = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+        verify_dir.mkdir(mode=0o700)
+        (verify_dir / "check-0-artifacts").mkdir(mode=0o700)
+        with pytest.raises(engine.StepExecutionError, match="VERIFY_RUNNER_FAILED"):
+            _verify(orchestrator, gitrepo.root)
+        _finish(orchestrator, "FAILED")
+    assert not marker_create.exists()
+    stage_entry = orchestrator.entry("P1")
+    assert stage_entry["stage"] == "VERIFY"
+    assert not any(item.get("verdict") == "CHECKS_PASSED"
+                   for item in stage_entry.get("step_results", []))
+    assert not any(item.get("to") == "PUBLISH" for item in stage_entry.get("history", []))
+    failed = json.loads((verify_dir / "check-0.json").read_text())
+    assert (failed["exit_code"], failed["classification"], failed["reason"]) == (
+        None, "ENVIRONMENT", "VERIFY_RUNNER_FAILED",
+    )
+    assert "artifact_dir" not in failed and "check_protocol" not in failed
+
+
+def test_v2_runner_failure_remains_environment_without_next_launch(tmp_path, monkeypatch):
+    marker = tmp_path / "runner-failure-next"
+    overflow = _py("import sys; sys.stdout.write('x' * (4 * 1024 * 1024 + 1))")
+    orchestrator, attempt_id, error, _case, _provider = _run_fixture_verify_case(
+        tmp_path, monkeypatch, "v2-runner-failure",
+        [overflow, _check_marker(marker)],
+    )
+    assert isinstance(error, engine.StepExecutionError)
+    assert error.code == "VERIFY_RUNNER_FAILED"
+    assert error.failure_category == "ENVIRONMENT"
+    assert not marker.exists()
+    entry = orchestrator.entry("P1")
+    assert entry["stage"] == "VERIFY"
+    assert not any(item.get("verdict") == "CHECKS_PASSED"
+                   for item in entry.get("step_results", []))
+    assert not any(item.get("to") == "PUBLISH" for item in entry.get("history", []))
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    metadata = json.loads((folder / "check-0.json").read_text())
+    assert (metadata["exit_code"], metadata["classification"], metadata["reason"]) == (
+        None, "ENVIRONMENT", "VERIFY_RUNNER_FAILED",
+    )
+    assert "artifact_dir" not in metadata and "check_protocol" not in metadata
+    assert not (folder / "check-1.json").exists()
+
+
+def test_v2_stale_ambient_directory_is_stripped_from_probe_and_checks(tmp_path, monkeypatch):
+    from codegrinder.fixture_verify import probe_environment_base
+
+    stale = str(tmp_path / "stale-ambient-artifacts")
+    spec = _spec()
+    probe_base = probe_environment_base(
+        ["rustfs"], {"rustfs": spec},
+        {**_ambient("http://127.0.0.1:1"), "CODEGRINDER_CHECK_ARTIFACT_DIR": stale},
+    )
+    assert "CODEGRINDER_CHECK_ARTIFACT_DIR" not in probe_base
+
+    observations = [tmp_path / "check-zero-artifact-dir", tmp_path / "check-one-artifact-dir"]
+    checks = [
+        _py(
+            "import os, pathlib; "
+            f"pathlib.Path({str(path)!r}).write_text("
+            "os.environ['CODEGRINDER_CHECK_ARTIFACT_DIR'])"
+        )
+        for path in observations
+    ]
+    original_probe = engine.run_probe_process
+    probe_environments: list[dict[str, str]] = []
+
+    def capturing_probe(*args, **kwargs):
+        probe_environments.append(dict(kwargs["environment"]))
+        return original_probe(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "run_probe_process", capturing_probe)
+    orchestrator, attempt_id, error, case, _provider = _run_fixture_verify_case(
+        tmp_path, monkeypatch, "v2-stale-ambient", checks,
+        ambient_update={"CODEGRINDER_CHECK_ARTIFACT_DIR": stale},
+    )
+    assert error is None
+    assert orchestrator.entry("P1")["stage"] == "PUBLISH"
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    observed = [path.read_text() for path in observations]
+    assert observed == [
+        str(folder / "check-0-artifacts"),
+        str(folder / "check-1-artifacts"),
+    ]
+    assert len(set(observed)) == 2
+    assert stale not in observed
+    assert probe_environments
+    for environment in probe_environments:
+        assert "CODEGRINDER_CHECK_ARTIFACT_DIR" not in environment
+        assert "ambient-secret-sentinel" not in environment.values()
+    assert stale not in _state_text(case / "state")
+    for index in (0, 1):
+        metadata = json.loads((folder / f"check-{index}.json").read_text())
+        assert metadata["artifact_dir"] == observed[index]
+        assert metadata["check_protocol"] == {"status": "ABSENT"}
+
+
+def test_v2_host_only_metadata_and_credential_redaction(tmp_path, monkeypatch):
+    sentinel = "fixture-v2-secret-sentinel-93ab"
+    report = _result_report("TEST_FAILURE", 1, "SECRET_CHECK_FAILED")
+    source = "\n".join([
+        "import json, os, pathlib, sys",
+        "artifact = pathlib.Path(os.environ['CODEGRINDER_CHECK_ARTIFACT_DIR'])",
+        f"report = {report!r}",
+        "tmp = artifact / 'result.tmp'",
+        "tmp.write_text(json.dumps(report))",
+        "tmp.chmod(0o600)",
+        "tmp.replace(artifact / 'result.json')",
+        "secret = os.environ['FIXTURE_SECRET_KEY']",
+        "sys.stdout.write('opaque ' + secret + '\\n')",
+        "sys.stderr.write('opaque stderr ' + secret + '\\n')",
+        "sys.exit(1)",
+    ])
+    check = _py("exec(" + repr(source) + ")")
+    orchestrator, attempt_id, error, case, _provider = _run_fixture_verify_case(
+        tmp_path, monkeypatch, "v2-host-only",
+        ["host-only: " + check],
+        ambient_update={"FIXTURE_SECRET_KEY": sentinel},
+    )
+    assert error is None
+    assert orchestrator.entry("P1")["stage"] == "REPLAN"
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    metadata = json.loads((folder / "check-0.json").read_text())
+    assert metadata["execution_scope"] == "host-only"
+    assert metadata["classification"] == "NEGATIVE"
+    assert metadata["artifact_dir"] == str(folder / "check-0-artifacts")
+    assert metadata["check_protocol"]["status"] == "VALID"
+    assert metadata["check_protocol"]["report"] == report
+    assert (folder / "check-0.stdout").read_text() == "opaque [REDACTED]\n"
+    stderr_text = (folder / "check-0.stderr").read_text()
+    assert stderr_text.endswith("opaque stderr [REDACTED]\n")
+    assert sentinel not in stderr_text
+    assert sentinel not in _state_text(case / "state")
+    assert sentinel not in json.dumps(orchestrator.entry("P1"))
+    finding = json.loads((orchestrator.artifact("P1") / "feedback-1.json").read_text())[
+        "findings"
+    ][0]
+    assert finding["artifact_dir"] == metadata["artifact_dir"]
+    assert finding["check_protocol"] == metadata["check_protocol"]
+    assert sentinel not in json.dumps(finding)
+
+
+def test_v2_artifact_reader_rejects_unsafe_or_changed_evidence(tmp_path, monkeypatch):
+    from codegrinder import fixture_verify_worker as worker
+    from codegrinder.fixture_verify import (
+        MANIFEST_NAME, FixtureVerifyError, read_check_artifacts, write_manifest,
+    )
+
+    folder = tmp_path / "verify-P1-00000006"
+    folder.mkdir(mode=0o700)
+    manifest_path = folder / MANIFEST_NAME
+    result_path = folder / "result.json"
+    base = folder / "check-0"
+    artifact_dir = folder / "check-0-artifacts"
+    report = _result_report("PASS", 0, "ALL_GOOD")
+    manifest = {
+        "version": 2,
+        "pr_id": "P1",
+        "attempt_id": "P1-00000006",
+        "worktree": str(tmp_path),
+        "result_path": str(result_path),
+        "timeout_seconds": 20,
+        "redact_names": [],
+        "checks": [{
+            "index": 0,
+            "command": _result_check(report, actual_exit=0, output="", stderr=""),
+            "host_only": False,
+            "metadata_path": str(base.with_suffix(".json")),
+            "stdout_path": str(base.with_suffix(".stdout")),
+            "stderr_path": str(base.with_suffix(".stderr")),
+        }],
+    }
+    write_manifest(manifest_path, manifest)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["fixture_verify_worker", str(manifest_path)],
+    )
+    # The check command reads its artifact directory from the worker environment.
+    assert worker.main() == 0
+    metadata_path = base.with_suffix(".json")
+    report_path = artifact_dir / "result.json"
+    originals = {
+        "metadata": metadata_path.read_text(),
+        "result": result_path.read_text(),
+        "report": report_path.read_text(),
+        "manifest": manifest_path.read_text(),
+    }
+
+    def restore() -> None:
+        metadata_path.write_text(originals["metadata"])
+        result_path.write_text(originals["result"])
+        report_path.write_text(originals["report"])
+        report_path.chmod(0o600)
+        manifest_path.write_text(originals["manifest"])
+
+    artifacts, _summary = read_check_artifacts(manifest_path)
+    assert artifacts[0].artifact_dir == artifact_dir
+    assert artifacts[0].check_protocol is not None
+    assert artifacts[0].check_protocol["status"] == "VALID"
+    assert artifacts[0].check_protocol["report"] == report
+
+    def metadata_with(**changes):
+        value = json.loads(originals["metadata"])
+        value.update(changes)
+        return value
+
+    def metadata_without(key: str):
+        value = json.loads(originals["metadata"])
+        value.pop(key)
+        return value
+
+    # Missing v2 fields and wrong deterministic artifact paths fail closed.
+    cases = [
+        ("missing protocol", metadata_without("check_protocol"), "metadata is inconsistent"),
+        ("missing dir", metadata_without("artifact_dir"), "metadata is inconsistent"),
+        ("wrong dir", metadata_with(artifact_dir=str(folder / "check-1-artifacts")),
+         "artifact path is inconsistent"),
+        ("outside dir", metadata_with(artifact_dir="/etc"), "artifact path is inconsistent"),
+    ]
+    for _label, metadata, match in cases:
+        restore()
+        metadata_path.write_text(json.dumps(metadata))
+        with pytest.raises(FixtureVerifyError, match=match):
+            read_check_artifacts(manifest_path)
+
+    # A report changed after the worker digest was recorded is rejected.
+    restore()
+    changed_report = _result_report("PASS", 0, "CHANGED_LATER")
+    report_path.write_text(json.dumps(changed_report))
+    with pytest.raises(FixtureVerifyError, match="artifact evidence is inconsistent"):
+        read_check_artifacts(manifest_path)
+
+    # A forged recorded digest or outcome also disagrees with recomputation.
+    restore()
+    forged = json.loads(originals["metadata"])
+    forged["check_protocol"]["pin"]["sha256"] = "0" * 64
+    metadata_path.write_text(json.dumps(forged))
+    with pytest.raises(FixtureVerifyError, match="artifact evidence is inconsistent"):
+        read_check_artifacts(manifest_path)
+    restore()
+    forged = json.loads(originals["metadata"])
+    forged["check_protocol"]["report"]["outcome"] = "TEST_FAILURE"
+    metadata_path.write_text(json.dumps(forged))
+    with pytest.raises(FixtureVerifyError, match="artifact evidence is inconsistent"):
+        read_check_artifacts(manifest_path)
+
+    # Non-private or symlinked reports cannot qualify even if metadata claims PASS.
+    restore()
+    report_path.chmod(0o644)
+    with pytest.raises(FixtureVerifyError, match="artifact evidence is inconsistent"):
+        read_check_artifacts(manifest_path)
+    restore()
+    target = tmp_path / "outside-report.json"
+    target.write_text(json.dumps(report))
+    target.chmod(0o600)
+    report_path.unlink()
+    report_path.symlink_to(target)
+    try:
+        with pytest.raises(FixtureVerifyError, match="artifact evidence is inconsistent"):
+            read_check_artifacts(manifest_path)
+    finally:
+        report_path.unlink()
+        restore()
+
+    # Incomplete v2 child results are rejected before any pass is emitted.
+    restore()
+    result_path.write_text(json.dumps({"version": 1, "status": "COMPLETE", "checks": []}))
+    with pytest.raises(FixtureVerifyError, match="incomplete"):
+        read_check_artifacts(manifest_path)
+
+
 def test_fixture_verify_artifact_validation_rejects_incomplete_and_escaped_records(tmp_path):
     from codegrinder.fixture_verify import (
         MANIFEST_NAME, RESULT_NAME, FixtureVerifyError, probe_environment_base,
@@ -725,6 +1226,8 @@ def test_fixture_verify_artifact_validation_rejects_incomplete_and_escaped_recor
     )
     assert summary["status"] == "COMPLETE"
     assert artifacts[0].stdout == "[REDACTED]\n"
+    assert artifacts[0].artifact_dir is None
+    assert artifacts[0].check_protocol is None
     assert (base.with_suffix(".stdout")).read_text() == "[REDACTED]\n"
     from codegrinder.fixture_provider import FixtureConnection
 
@@ -914,7 +1417,7 @@ def test_fixture_verify_artifact_validation_shapes_fail_closed(tmp_path):
     cases = []
     cases.append(("result path", dict(manifest, result_path=str(folder / "other.json")),
                   None, None, "result path"))
-    cases.append(("manifest version", dict(manifest, version=2), None, None, "manifest is malformed"))
+    cases.append(("manifest version", dict(manifest, version=3), None, None, "manifest is malformed"))
     cases.append(("manifest entry", dict(manifest, checks=[{"index": 0}]), None, None,
                   "manifest entry"))
     cases.append(("result version", None, None,

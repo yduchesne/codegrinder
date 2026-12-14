@@ -202,16 +202,29 @@ export-name, ambient-collision and external-isolation rules are identical to
 the coding boundary.
 
 The existing bounded health probe runs once per validated consumer health URL
-with a fresh marker and a probe environment stripped of fixture exports and
-declared external credential inputs. The admitted check child receives only the
-validated exports through its detached environment. Its private manifest
-contains commands, indexes, execution scope and artifact paths, not fixture
-values. Checks run under `bash -lc` in roadmap order with the existing
+with a fresh marker and a probe environment stripped of fixture exports,
+declared external credential inputs and any inherited
+`CODEGRINDER_CHECK_ARTIFACT_DIR`. The admitted check child receives only the
+validated exports through its detached environment; its own base environment
+also omits that inherited variable. New attempts use internal manifest version
+2, containing commands, indexes, execution scope and artifact paths, not fixture
+values. Before each v2 check launch the worker creates the deterministic private
+`check-N-artifacts` directory, overrides `CODEGRINDER_CHECK_ARTIFACT_DIR` only
+for that check subprocess, and validates its optional `result.json` through the
+shared check-artifact protocol. Completed check metadata records the validated
+`artifact_dir`, `check_protocol` report and digest alongside the bounded output.
+The parent independently recomputes the path, protocol and digest after child
+quiescence and rejects missing, changed, mismatched or unsafe evidence. A valid
+report may refine classification but never makes a nonzero exit pass; invalid
+zero-exit evidence is `UNKNOWN` and stops. Older v1 fixture manifests remain
+readable for historical evidence without rewriting those files; new attempts
+write v2. Checks run under `bash -lc` in roadmap order with the existing
 `command-timeout-seconds` value and authentication-health cadence. Negative
-checks retain their existing classification and feedback behavior; runner,
-environment and unclassified failures stop the sequence and fail VERIFY.
-Fixture values are redacted from retained stdout, stderr, findings, logs and
-journals, and are never written to the child manifest.
+checks retain their existing continuation and feedback behavior; runner,
+environment and unclassified failures stop the sequence and fail VERIFY. A
+create failure prevents that check launch and fails the attempt. Fixture values
+are redacted from retained stdout, stderr, findings, logs and journals, and are
+never written to the child manifest.
 
 A cleanup or process-exit uncertainty fails VERIFY without publication and
 retains the operation for reconciliation. A later attempt uses a new Step

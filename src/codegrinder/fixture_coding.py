@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import check_artifacts
 from .fixture_lifecycle import (
     FixtureLifecycleError,
     FixtureManager,
@@ -214,6 +215,7 @@ def build_fixture_child_environment(
             ordered_fixtures.append(fixture_id)
     by_fixture = dict(zip(ordered_fixtures, connections))
     child = dict(environment)
+    child.pop(check_artifacts.ENV, None)
     for origin in origins:
         child[origin.name] = str(by_fixture[origin.fixture_id].environment[origin.name])
     return child

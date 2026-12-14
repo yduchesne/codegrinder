@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomic_store import _atomic_bytes, _json_bytes
+from . import check_artifacts
 from .fixture_lifecycle import FixtureLifecycleError
 from .fixture_provider import FixtureConnection
 from .fixture_spec import FixtureSpec
@@ -30,7 +31,8 @@ from .interfaces import FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV
 
 MANIFEST_NAME = "checks.json"
 RESULT_NAME = "result.json"
-MANIFEST_VERSION = 1
+LEGACY_MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
 RESULT_VERSION = 1
 MAX_CHECK_OUTPUT_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
@@ -62,6 +64,8 @@ class CheckArtifact:
     metadata_path: Path
     stdout_path: Path
     stderr_path: Path
+    artifact_dir: Path | None = None
+    check_protocol: dict | None = None
 
 
 def redact_values(text: object, values: Sequence[str] | Mapping[str, str]) -> str:
@@ -119,7 +123,7 @@ def probe_environment_base(
     ambient: Mapping[str, str],
 ) -> dict[str, str]:
     """Strip fixture exports, declared external inputs and probe controls."""
-    blocked = {FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV}
+    blocked = {FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV, check_artifacts.ENV}
     for fixture_id in _ordered_fixtures(fixture_ids):
         spec = specs.get(fixture_id)
         if not isinstance(spec, FixtureSpec):
@@ -234,8 +238,10 @@ def read_check_artifacts(
     returned redacted output.
     """
     manifest = _read_json(manifest_path, MAX_MANIFEST_BYTES)
+    version = manifest.get("version")
     if (
-        manifest.get("version") != MANIFEST_VERSION
+        type(version) is not int
+        or version not in (LEGACY_MANIFEST_VERSION, MANIFEST_VERSION)
         or not isinstance(manifest.get("pr_id"), str)
         or not isinstance(manifest.get("attempt_id"), str)
         or not isinstance(manifest.get("worktree"), str)
@@ -307,6 +313,9 @@ def read_check_artifacts(
         }
         if expected_item["host_only"]:
             expected_keys.add("execution_scope")
+        completed_v2 = version == MANIFEST_VERSION and record.get("exit_code") is not None
+        if completed_v2:
+            expected_keys.update({"artifact_dir", "check_protocol"})
         if (
             set(metadata) != expected_keys
             or metadata.get("index") != position
@@ -319,6 +328,35 @@ def read_check_artifacts(
             or (expected_item["host_only"] and metadata.get("execution_scope") != "host-only")
         ):
             raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: check metadata is inconsistent")
+        artifact_dir: Path | None = None
+        check_protocol: dict | None = None
+        if version == MANIFEST_VERSION and record.get("exit_code") is None:
+            if (
+                record["classification"] != "ENVIRONMENT"
+                or record["reason"] not in ("VERIFY_RUNNER_FAILED", "VERIFY_ENVIRONMENT_FAILURE")
+            ):
+                raise FixtureVerifyError(
+                    "FIXTURE_VALIDATION_FAILED: runner failure evidence is inconsistent"
+                )
+        if completed_v2:
+            recorded_dir = metadata.get("artifact_dir")
+            recorded_protocol = metadata.get("check_protocol")
+            deterministic = check_artifacts.path_for(metadata_path.with_suffix(""))
+            if (
+                not isinstance(recorded_dir, str)
+                or not isinstance(recorded_protocol, dict)
+                or recorded_dir != str(deterministic)
+            ):
+                raise FixtureVerifyError(
+                    "FIXTURE_VALIDATION_FAILED: check artifact path is inconsistent"
+                )
+            artifact_dir = _private_path(recorded_dir, base=base)
+            recomputed = check_artifacts.result(artifact_dir, record["exit_code"])
+            if recorded_protocol != recomputed:
+                raise FixtureVerifyError(
+                    "FIXTURE_VALIDATION_FAILED: check artifact evidence is inconsistent"
+                )
+            check_protocol = recomputed
         stdout_path = _private_path(expected_item["stdout_path"], base=base)
         stderr_path = _private_path(expected_item["stderr_path"], base=base)
         artifacts.append(CheckArtifact(
@@ -333,6 +371,8 @@ def read_check_artifacts(
             metadata_path=metadata_path,
             stdout_path=stdout_path,
             stderr_path=stderr_path,
+            artifact_dir=artifact_dir,
+            check_protocol=check_protocol,
         ))
     if artifacts and summary["status"] == "FAILED":
         last = artifacts[-1]

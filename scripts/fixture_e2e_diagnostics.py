@@ -311,4 +311,3 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         return
     session.exitstatus = 1
     print("FIXTURE DIAGNOSTICS: DIAGNOSTIC_PRODUCER_FAILED", file=sys.stderr)
-

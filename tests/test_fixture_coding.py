@@ -1185,7 +1185,12 @@ def _install_close_fault(monkeypatch, before_fault) -> None:
 
 def _wait_for_receipt(path: Path, timeout: float = 5.0) -> dict:
     deadline = time.monotonic() + timeout
-    while not path.exists() and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
+        if path.exists():
+            try:
+                return json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError):
+                pass
         time.sleep(0.01)
     assert path.exists(), f"missing real child receipt: {path}"
     return json.loads(path.read_text())
