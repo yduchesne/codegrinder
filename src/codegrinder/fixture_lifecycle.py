@@ -1580,6 +1580,17 @@ def _future_envelope(record: dict, *, instance_ids: Sequence[str] | None = None,
     return future
 
 
+def _observe_workload(observe: Callable[[object], object], identity: object) -> str:
+    """Classify one observation without hiding process interruption as UNKNOWN."""
+    try:
+        status = observe(identity)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:
+        return PROCESS_UNKNOWN
+    return status if status in (PROCESS_ACTIVE, PROCESS_EXITED, PROCESS_UNKNOWN) else PROCESS_UNKNOWN
+
+
 def _provider_call(function: Callable, *args: object, code: str) -> object:
     try:
         return function(*args)
@@ -2417,11 +2428,7 @@ class FixtureSession:
             raise self._stale() from None
 
     def _probe(self, observe: Callable[[object], object], identity: object) -> str:
-        try:
-            status = observe(identity)
-        except BaseException:
-            return PROCESS_UNKNOWN
-        return status if status in (PROCESS_ACTIVE, PROCESS_EXITED, PROCESS_UNKNOWN) else PROCESS_UNKNOWN
+        return _observe_workload(observe, identity)
 
     def _verify_ready_after_callback(self) -> None:
         self._verify_session_ready(after_callback=True)
@@ -2475,19 +2482,22 @@ class FixtureSession:
     ) -> str:
         self._set_phase(FixturePhase.QUIESCING)
         try:
-            # The callback may terminate the workload, but its return value is
-            # never process evidence. Only the original saved identity counts.
-            quiesce(identity, self._workload_timeout())
-        except KeyboardInterrupt:
+            try:
+                # The callback may terminate the workload, but its return value is
+                # never process evidence. Only the original saved identity counts.
+                quiesce(identity, self._workload_timeout())
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException:
+                pass
+            status = self._probe(observe, identity)
+        except (KeyboardInterrupt, SystemExit):
             if self._operation is not None:
                 _mark_operation_uncertain(
                     self._store, self._operation, self._records, "FIXTURE_INTERRUPTED",
                     FixturePhase.QUIESCING.value,
                 )
             raise
-        except BaseException:
-            pass
-        status = self._probe(observe, identity)
         if status != PROCESS_EXITED:
             code = "FIXTURE_WORKLOAD_ACTIVE" if status == PROCESS_ACTIVE else "FIXTURE_WORKLOAD_UNKNOWN"
             if self._operation is not None:
@@ -4062,11 +4072,7 @@ class FixtureRecovery:
         return tuple(results)
 
     def _probe(self, identity: object) -> str:
-        try:
-            status = self.observe(identity)
-        except BaseException:
-            return PROCESS_UNKNOWN
-        return status if status in (PROCESS_ACTIVE, PROCESS_EXITED, PROCESS_UNKNOWN) else PROCESS_UNKNOWN
+        return _observe_workload(self.observe, identity)
 
     def _mark_uncertain(self, operation: dict, code: str) -> None:
         phase = str(operation.get("phase", FixturePhase.UNCERTAIN.value))
@@ -4260,7 +4266,9 @@ class FixtureRecovery:
                         # Never substitute the callback return for the identity
                         # that was durably recorded before the workload ran.
                         quiesce(identity, self._timeout(ordered))
-                    except BaseException:
+                    except (KeyboardInterrupt, SystemExit):
+                        raise
+                    except Exception:
                         return FixtureRecoveryResult(
                             identifier, phase, "FIXTURE_QUIESCE_FAILED", False,
                             retained_instance_ids=tuple(record["instance_id"] for record in ordered),

@@ -90,6 +90,17 @@ REQUIRED_CASES = (
 )
 
 
+_WORKFLOW_CHILD_EXIT_ATTRIBUTE = "workflow_child_exit_code"
+
+
+def _workflow_child_exit_error(code: object) -> AssertionError:
+    """Build a safe H14 assertion carrying only a bounded child return code."""
+    error = AssertionError("workflow child returned an unexpected exit status")
+    if type(code) is int and -255 <= code <= 255:
+        setattr(error, _WORKFLOW_CHILD_EXIT_ATTRIBUTE, code)
+    return error
+
+
 def _external_runtime(case: Path, repo, provider, ambient) -> FixtureRuntime:
     registry = FixtureRegistry({"external": provider}, v2_only={"external"})
     manager = FixtureManager(state_dir=case / "state", registry=registry)
@@ -2720,10 +2731,9 @@ def test_h14_workflow_cancellation_before_and_after_launch(tmp_path, monkeypatch
                 f"{process_status(after_identity)}"
             )
         os.kill(after_child.pid, signal.SIGINT)
-        after_out, after_err = after_child.communicate(timeout=180)
-        assert after_child.returncode == 75, (
-            after_child.returncode, after_out[-1000:], after_err[-2000:],
-        )
+        after_child.communicate(timeout=180)
+        if after_child.returncode != 75:
+            raise _workflow_child_exit_error(after_child.returncode)
         after_state = json.loads(
             (after_case / "state" / "state.json").read_text(encoding="utf-8")
         )

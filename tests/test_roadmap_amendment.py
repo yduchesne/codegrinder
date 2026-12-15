@@ -38,7 +38,7 @@ class TestRoadmapAmendment(unittest.TestCase):
     def test_additive_scope_and_unstarted_future_contract(self):
         future = self.new["prs"][1]
         future["goal"] += " Revised future goal."
-        self.assertEqual((["catalog/codec.py"], {future["id"]: ["goal"]}),
+        self.assertEqual((["catalog/codec.py"], [], {future["id"]: ["goal"]}),
                          amend.compatible_changes(self.old, self.new, self.state, PID))
 
     def test_refuse_contract_removal_shared_changes_and_started_work(self):

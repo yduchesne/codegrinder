@@ -290,6 +290,7 @@ CLI behavior remain unavailable.
 | Term | Definition and boundary |
 | --- | --- |
 | **Fixture requirement** | Exact logical service ID declared by a PR or added by operator CLI selection; distinct from a resource instance. |
+| **Effective fixture selection** | Ordered, stable unique union of the currently pinned roadmap fixture requirements, previously admitted CLI additions for one PR Cycle, and current invocation additions. Persisted per PR Cycle before provider effects and copied into each admitted Step Attempt; distinct from a Fixture instance, Fixture operation and Trusted source selection. |
 | **FixtureSpec** | Immutable, validated non-secret named provider declaration. |
 | **FixtureProvider** | Provider-specific service provisioning, readiness, inspection and owned cleanup contract; not a SandboxProvider. |
 | **FixtureManager** | Orchestrator-owned resolver and lifecycle/recovery coordinator. |

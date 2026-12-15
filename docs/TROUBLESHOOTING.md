@@ -879,6 +879,34 @@ and changed current inputs or missing original pins. A missing, skipped,
 xfailed or malformed mandatory case fails the gate. Public fixture-enabled
 `run`/`resume` remains disabled and reports `FIXTURE_EXECUTION_UNAVAILABLE`.
 
+## Workflow fixture selection and amendment recovery
+
+`grind run --fixtures IDS` and `grind resume --fixtures IDS` accept one
+comma-separated list with surrounding element whitespace trimmed and stable
+deduplication. Invalid, empty, reserved or repeated flags stop with bounded
+`FIXTURE_SELECTION_INVALID` diagnostics before state creation and never echo
+arbitrary input. Effective order is roadmap requirements, prior admitted CLI
+additions for that PR Cycle, then current additions; additions never subtract
+requirements or transfer across PR Cycles. The normalized selection is saved
+under the PR entry before a new attempt or provider effect, and each attempt
+journal records its admitted list. Plain `grind run` after interruption keeps
+admitted additions for the unfinished cycle. Malformed, contradictory or
+displaced saved selection and conflicting fixture claims stop before provider
+or check children; preserve and inspect state rather than guessing IDs.
+Recovery uses the historical attempt/claim list, so a later additive selection
+does not reinterpret an earlier smaller operation.
+
+Explicit stopped PLAN/REPLAN resume (including finalized BLOCKER deferral) can
+atomically add ordered suffix fixture IDs to the roadmap, optionally together
+with appended allowed paths. Removal, reordering, insertion before an existing
+ID, duplicates, earlier/started PR edits and active contract changes are
+refused with old pins unchanged; future-only edits still require a real
+supplemental prompt. Recovery hints are advisory, retain canonical invocation
+overrides including `--fixtures`, and do not authorize execution. Public
+fixture execution remains disabled: valid `--fixtures`, roadmap `### Fixtures`
+or nonempty fixture configuration still fails with
+`FIXTURE_EXECUTION_UNAVAILABLE` before state or fixture effects.
+
 ## Official external CLI reference
 
 | Tool | Authoritative upstream reference |

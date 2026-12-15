@@ -52,6 +52,11 @@ _SKIPPED_TOKENS = {
 }
 
 _STATE: dict[str, object] = {"required": (), "errors": []}
+_H14_CASE_ID = "test_h14_workflow_cancellation_before_and_after_launch"
+_WORKFLOW_CHILD_EXIT_ATTRIBUTE = "workflow_child_exit_code"
+_MIN_RETURN_CODE = -255
+_MAX_RETURN_CODE = 255
+_UNSET = object()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -140,6 +145,25 @@ def _failure_category(exc: BaseException) -> str:
     if isinstance(exc, AssertionError):
         return "ASSERTION_FAILED"
     return "EXCEPTION_RAISED"
+
+
+def _workflow_child_exit_reason(
+    item: pytest.Item, phase: str, exc: BaseException,
+) -> str | None:
+    """Retain only a validated bounded H14 child return code."""
+    if not isinstance(exc, AssertionError) or phase != "call":
+        return None
+    if item.nodeid.rsplit("::", 1)[-1] != _H14_CASE_ID:
+        return None
+    try:
+        code = getattr(exc, _WORKFLOW_CHILD_EXIT_ATTRIBUTE, _UNSET)
+    except Exception:
+        return "ASSERTION_FAILED"
+    if type(code) is not int or not _MIN_RETURN_CODE <= code <= _MAX_RETURN_CODE:
+        return "ASSERTION_FAILED"
+    if code < 0:
+        return f"WORKFLOW_CHILD_EXIT_NEG_{-code}"
+    return f"WORKFLOW_CHILD_EXIT_{code}"
 
 
 def _exception_type(exc: BaseException) -> str:
@@ -237,6 +261,9 @@ def _build_record(
     reason, location, relative, line, frames = _reason_and_location(
         item, exc, excinfo.tb,
     )
+    override = _workflow_child_exit_reason(item, report.when, exc)
+    if override is not None:
+        reason = override
     exception_type = _exception_type(exc)
     fixture_phase, error_code = _lifecycle_evidence(exc, item)
     case_id = report.nodeid.rsplit("::", 1)[-1]

@@ -30,7 +30,7 @@ from .fixture_lifecycle import (
 CLAIM_KEY = "fixture_operation_claim"
 RECOVERY_KEY = "fixture_recovery"
 _MARKER_KEYS = ("fixture_verify_admission", "fixture_pre_admission_failure")
-_IMMUTABLE_EVIDENCE_KEYS = (CLAIM_KEY, *_MARKER_KEYS)
+_IMMUTABLE_EVIDENCE_KEYS = (CLAIM_KEY, *_MARKER_KEYS, "fixture_ids")
 _VALID_PHASES = frozenset(phase.value for phase in FixturePhase)
 _LAUNCH_ORDER = {"NOT_STARTED": 0, "LAUNCHING": 1, "LAUNCHED": 2}
 _ATTEMPT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$")
@@ -221,12 +221,26 @@ def _validate_redacted_operation(
             raise _record_error("workflow fixture evidence conflicts with its allocations")
 
 
+def _validate_attempt_fixture_ids(record: dict, fixture_ids: list[str]) -> None:
+    if "fixture_ids" not in record:
+        return
+    value = record["fixture_ids"]
+    if (
+        not isinstance(value, list)
+        or any(not isinstance(item, str) or not item for item in value)
+        or len(set(value)) != len(value)
+        or value != fixture_ids
+    ):
+        raise _record_error("workflow attempt fixture identifiers conflict with the fixture operation")
+
+
 def _validate_attempt_evidence(
     record: dict,
     operation: dict,
     fixture_ids: list[str],
     pinned_records: list,
 ) -> None:
+    _validate_attempt_fixture_ids(record, fixture_ids)
     if CLAIM_KEY in record:
         _validate_claim(record[CLAIM_KEY], operation, fixture_ids)
     if "fixture_operation" in record:

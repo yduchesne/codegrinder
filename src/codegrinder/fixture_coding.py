@@ -399,13 +399,13 @@ def cleaned_pre_admission_retry(
 
 
 def redacted_operation_record(session: object) -> dict | None:
-    """Return secret-free lifecycle evidence, never raising into a failure path."""
+    """Return secret-free lifecycle evidence, keeping interrupts visible."""
     redacted = getattr(session, "redacted", None)
     if not callable(redacted):
         return None
     try:
         value = redacted()
-    except BaseException:
+    except Exception:
         return None
     return value if isinstance(value, dict) else None
 

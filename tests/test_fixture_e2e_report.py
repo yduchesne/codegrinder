@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -1473,3 +1474,195 @@ def test_gate_script_zero_exit_report_write_failure_is_nonzero_without_report(tm
         assert check_artifacts.result(artifact, 0)["status"] == "ABSENT"
     finally:
         artifact.chmod(0o700)
+
+
+H14_NAME = "test_h14_workflow_cancellation_before_and_after_launch"
+H14_NODE = f"tests/test_fixture_verify_e2e.py::{H14_NAME}"
+
+
+def _raise_h14_workflow_child_attribute(code: object):
+    secret_child_output = "secret-h14-child-output"
+    error = AssertionError(secret_child_output)
+    error.workflow_child_exit_code = code
+    raise error
+
+
+@pytest.mark.parametrize(("code", "expected"), [
+    (0, "WORKFLOW_CHILD_EXIT_0"),
+    (1, "WORKFLOW_CHILD_EXIT_1"),
+    (75, "WORKFLOW_CHILD_EXIT_75"),
+    (255, "WORKFLOW_CHILD_EXIT_255"),
+    (-9, "WORKFLOW_CHILD_EXIT_NEG_9"),
+    (-255, "WORKFLOW_CHILD_EXIT_NEG_255"),
+])
+def test_h14_validated_child_exit_reason_survives_receipt_and_output(
+    tmp_path, capsys, code, expected,
+):
+    source = (
+        f"def {H14_NAME}():\n"
+        "    secret_child_output = 'secret-h14-child-output'\n"
+        "    print(secret_child_output)\n"
+        "    error = AssertionError(secret_child_output)\n"
+        f"    error.workflow_child_exit_code = {code!r}\n"
+        "    raise error\n"
+    )
+    required = [f"test_gate_case.py::{H14_NAME}"]
+    result, junit, diagnostics_dir = _run_plugin(tmp_path, source, [H14_NAME])
+    assert result.returncode != 0
+    assert "secret-h14-child-output" not in result.stdout + result.stderr
+    assert "secret-h14-child-output" not in junit.read_text(encoding="utf-8")
+    record = json.loads(
+        (diagnostics_dir / f"{H14_NAME}.call.json").read_text(encoding="utf-8")
+    )
+    assert record["exception_type"] == "AssertionError"
+    assert record["reason"] == expected
+    assert "secret-h14-child-output" not in json.dumps(record)
+
+    evidence = _protocol_dir(tmp_path, "evidence")
+    work = _protocol_dir(tmp_path, "work")
+    classification = work / "classification.json"
+    report_result = report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), str(result.returncode), *required,
+    ])
+    assert report_result != 0
+    receipt = json.loads((evidence / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["status"] == "fail"
+    assert receipt["diagnostic"]["reason"] == expected
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "outcome": "TEST_FAILURE",
+        "reason_code": "REQUIRED_CASE_ASSERTION_FAILED",
+    }
+    captured = capsys.readouterr()
+    assert f"reason={expected}" in captured.out
+    assert "secret-h14-child-output" not in captured.out
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in evidence.iterdir()
+    )
+    assert "secret-h14-child-output" not in retained
+
+
+@pytest.mark.parametrize("assignment", [
+    "pass",
+    "error.workflow_child_exit_code = 'secret-h14-child-output'",
+    "error.workflow_child_exit_code = '75'",
+    "error.workflow_child_exit_code = 256",
+    "error.workflow_child_exit_code = -256",
+    "error.workflow_child_exit_code = 999999999999",
+    "error.workflow_child_exit_code = -999999999999",
+    "error.workflow_child_exit_code = True",
+    "error.workflow_child_exit_code = 75.0",
+    "error.workflow_child_exit_code = ['secret-h14-child-output']",
+])
+def test_h14_malformed_or_secret_attributes_fall_back_to_generic_reason(
+    tmp_path, assignment,
+):
+    source = (
+        f"def {H14_NAME}():\n"
+        "    secret_child_output = 'secret-h14-child-output'\n"
+        "    print(secret_child_output)\n"
+        "    error = AssertionError(secret_child_output)\n"
+        f"    {assignment}\n"
+        "    raise error\n"
+    )
+    result, junit, diagnostics_dir = _run_plugin(tmp_path, source, [H14_NAME])
+    assert result.returncode != 0
+    assert "secret-h14-child-output" not in result.stdout + result.stderr
+    assert "secret-h14-child-output" not in junit.read_text(encoding="utf-8")
+    record = json.loads(
+        (diagnostics_dir / f"{H14_NAME}.call.json").read_text(encoding="utf-8")
+    )
+    assert record["reason"] == "ASSERTION_FAILED"
+    assert "secret-h14-child-output" not in json.dumps(record)
+
+
+def test_h14_attribute_access_error_falls_back_to_generic_reason(tmp_path):
+    source = (
+        "class SecretAttribute(AssertionError):\n"
+        "    @property\n"
+        "    def workflow_child_exit_code(self):\n"
+        "        raise RuntimeError('secret-h14-child-output')\n"
+        "\n"
+        f"def {H14_NAME}():\n"
+        "    raise SecretAttribute('secret-h14-child-output')\n"
+    )
+    result, junit, diagnostics_dir = _run_plugin(tmp_path, source, [H14_NAME])
+    assert result.returncode != 0
+    record = json.loads(
+        (diagnostics_dir / f"{H14_NAME}.call.json").read_text(encoding="utf-8")
+    )
+    assert record["reason"] == "ASSERTION_FAILED"
+    assert "secret-h14-child-output" not in json.dumps(record)
+    assert "secret-h14-child-output" not in result.stdout + result.stderr
+    assert "secret-h14-child-output" not in junit.read_text(encoding="utf-8")
+
+
+def test_h14_repository_relative_location_and_receipt_retain_only_code(
+    tmp_path, capsys,
+):
+    try:
+        _raise_h14_workflow_child_attribute(75)
+    except AssertionError as caught:
+        error = caught
+    else:  # pragma: no cover - helper always raises
+        raise AssertionError("H14 helper did not raise")
+    item = types.SimpleNamespace(
+        nodeid=H14_NODE,
+        funcargs={},
+        path=ROOT / "tests" / "test_fixture_verify_e2e.py",
+        location=("tests/test_fixture_verify_e2e.py", 0, H14_NAME),
+    )
+    report_object = types.SimpleNamespace(nodeid=H14_NODE, when="call")
+    excinfo = types.SimpleNamespace(value=error, tb=error.__traceback__)
+    record = diagnostics._build_record(item, report_object, excinfo)
+    assert record["reason"] == "WORKFLOW_CHILD_EXIT_75"
+    assert record["location"] == "repository"
+    assert record["file"] == "tests/test_fixture_e2e_report.py"
+    assert record["line"] > 0
+    assert "secret-h14-child-output" not in json.dumps(record)
+
+    evidence = _protocol_dir(tmp_path, "evidence")
+    work = _protocol_dir(tmp_path, "work")
+    diagnostics_dir = tmp_path / "diagnostics"
+    diagnostics_dir.mkdir(mode=0o700, exist_ok=True)
+    diagnostics_dir.chmod(0o700)
+    _write_body(diagnostics_dir, f"{H14_NAME}.call.json", record)
+    junit = tmp_path / "junit.xml"
+    _write_junit(junit, [(H14_NAME, "fail", 1.0)])
+    classification = work / "classification.json"
+    result = report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), "1", H14_NODE,
+    ])
+    assert result == 1
+    receipt = json.loads((evidence / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["reason"] == "WORKFLOW_CHILD_EXIT_75"
+    assert receipt["diagnostic"]["location"] == "repository"
+    assert receipt["diagnostic"]["file"] == "tests/test_fixture_e2e_report.py"
+    assert receipt["diagnostic"]["line"] > 0
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "outcome": "TEST_FAILURE",
+        "reason_code": "REQUIRED_CASE_ASSERTION_FAILED",
+    }
+    captured = capsys.readouterr()
+    assert "reason=WORKFLOW_CHILD_EXIT_75" in captured.out
+    assert "location=repository:tests/test_fixture_e2e_report.py:" in captured.out
+    assert "secret-h14-child-output" not in captured.out
+
+
+def test_h14_child_exit_helper_bounds_the_attribute():
+    from test_fixture_verify_e2e import _workflow_child_exit_error
+
+    for value in (0, 1, 75, 255, -1, -9, -255):
+        error = _workflow_child_exit_error(value)
+        assert isinstance(error, AssertionError)
+        assert error.workflow_child_exit_code == value
+        assert str(error) == "workflow child returned an unexpected exit status"
+    for value in (True, False, 256, -256, 1000000, -1000000, "75", 75.0, None):
+        error = _workflow_child_exit_error(value)
+        assert isinstance(error, AssertionError)
+        assert not hasattr(error, "workflow_child_exit_code")

@@ -269,7 +269,8 @@ def prepare_pending(orch: Any, pid: str) -> None:
                        summary="Reconcile published PR with pinned newer base", reviewed_head=value["head"])
 
 
-def admit(orch: Any, pr: dict, instructions: bytes | None) -> None:
+def admit(orch: Any, pr: dict, instructions: bytes | None, *,
+          on_admit: Any = None) -> None:
     from .engine import git, run, validate_paths, modified_paths
     pid = pr["id"]
     runner_lock.require(orch.state_dir)
@@ -320,6 +321,8 @@ def admit(orch: Any, pr: dict, instructions: bytes | None) -> None:
         _fail("NO_PR_DELTA")
     if worktree_snapshot(wt, git) != baseline or _live_pr(orch, pid, wt, head) != repository:
         _fail("INPUT_CHANGED")
+    if on_admit is not None:
+        on_admit(record)
     value = {
         "pr_id": pid, "source_attempt_id": record["id"], "source_audit": fingerprint(json_bytes(record)),
         "revision": entry["fixups"] + 1, "head": head, "target": target, "tree": merged,

@@ -5,8 +5,11 @@ For contributors self-hosting Codegrinder, the repository's checked-in
 with auto merge and default guide discovery. The preparatory FIXTURE-01
 PR must be merged before running the remaining roadmap. Fixture execution
 itself is not yet enabled for public `run`/`resume`; intermediate workflow
-interruption and correction recovery is exercised through internal seams and
-the host-only qualification gates. See the
+selection, interruption and correction recovery is exercised through internal
+seams and the host-only qualification gates. `grind run --fixtures IDS` and
+`grind resume --fixtures IDS` parse, validate and persist additive selection
+for internal execution, but public invocations with any effective fixture
+requirement still stop with `FIXTURE_EXECUTION_UNAVAILABLE`. See the
 [fixture architecture](FIXTURE_ARCHITECTURE.md) and
 [configuration](CONFIGURATION.md).
 

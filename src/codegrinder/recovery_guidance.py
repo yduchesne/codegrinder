@@ -20,6 +20,7 @@ from .recovery import (
 )
 from .selection import is_completed, roadmap_hold_reason
 from .step_results import StepResult
+from . import fixture_selection
 
 ACTIVE_STAGES = frozenset({
     "PLAN", "CODE", "VERIFY", "PUBLISH", "WAIT_CI", "REVIEW", "REPLAN",
@@ -36,6 +37,8 @@ class RecoveryHint:
     pid: str | None = None
     stage: str | None = None
     eligibility: str = "NO (manual reconciliation required)"
+    fixture_cli_additions: tuple[str, ...] = ()
+    fixture_effective: tuple[str, ...] = ()
 
     def command(self, options: tuple[str, ...] = ()) -> str | None:
         if self.action == "run":
@@ -59,9 +62,14 @@ class RecoveryHint:
         if self.pid is not None:
             lines.append(f"  PR: {self.pid}" + (f" | Stage: {self.stage}" if self.stage else ""))
         lines.append(f"  Next action: {self.message}")
+        if self.fixture_cli_additions:
+            lines.append("  Saved CLI fixture additions: " + ", ".join(self.fixture_cli_additions))
+        if self.fixture_effective:
+            lines.append("  Saved effective fixture requirements: " + ", ".join(self.fixture_effective))
         command = self.command(options)
         if command is not None:
             lines.extend([f"  Recommended command: {command}",
+                          "  Advisory guidance only: live admission, the runner lock and saved evidence checks remain authoritative.",
                           "  Use the original checkout and roadmap; retain necessary CLI overrides. TOML and the selected authoring guide may be updated."])
             if self.action == "run":
                 lines.append("  Normal run reconciles saved work and follows roadmap order; it does not force a restart.")
@@ -139,8 +147,8 @@ def _admitted_ci(entry: dict, record: dict) -> bool:
             and admission.get("reason") == "OPERATOR_RESUME_CI: " + record["id"])
 
 
-def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
-               attempt_limits: dict | None = None) -> RecoveryHint:
+def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
+                attempt_limits: dict | None = None) -> RecoveryHint:
     """Describe a local candidate, never assert that live admission will pass."""
     try:
         validate_pr_identifier(pid)
@@ -353,6 +361,18 @@ def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "PENDING (ordinary run)")
     return RecoveryHint("run", "CHECKPOINT_PENDING", "Continue the saved workflow with normal run after the runner exits.",
                         pid, stage, "PENDING (ordinary run; live reconciliation required)")
+
+
+def entry_hint(pid: str, entry: dict, *, observed: str | None = None,
+               attempt_limits: dict | None = None) -> RecoveryHint:
+    hint = _entry_hint(pid, entry, observed=observed, attempt_limits=attempt_limits)
+    sets = fixture_selection.saved_sets(entry) if isinstance(entry, dict) else ((), ())
+    if sets is None:
+        return hint
+    cli, effective = sets
+    if cli or effective:
+        return replace(hint, fixture_cli_additions=cli, fixture_effective=effective)
+    return hint
 
 
 def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,

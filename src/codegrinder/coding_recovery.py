@@ -139,7 +139,8 @@ def _worktree(orch: Any, pr: dict, entry: dict) -> dict:
     return current
 
 
-def admit(orch: Any, pr: dict, *, correction: bytes | None = None) -> None:
+def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
+          on_admit: Any = None) -> None:
     """Under the runner lock, retain the old journal and admit exactly one continuation."""
     pid = pr["id"]
     entry = orch.entry(pid)
@@ -219,6 +220,8 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None) -> None:
     if entry["fixups"] and entry.get("active_feedback") != f"feedback-{entry['fixups']}.json":
         raise ValueError("CODING_RECOVERY_FEEDBACK_MISMATCH")
     if not resumed:
+        if on_admit is not None:
+            on_admit(record)
         # transition / _start_replan saves this receipt and stage together.
         entry["pending_coding_recovery"] = admission
         entry.pop("stopped_reason")
