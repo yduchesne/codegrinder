@@ -597,7 +597,7 @@ class RecoveryCoordinator:
         self.block(pid, "RECOVERY_UNSUPPORTED_STAGE")
 
     def retry_failed_stage(self, pr: dict, record: dict, *, verify_correction: bool = False,
-                           verify_source: dict | None = None) -> None:
+                           verify_source: dict | None = None, proof_only: bool = False) -> None:
         """Retry unlaunched preflight or completed nonzero deterministic checks.
 
         The old FAILED result remains historical truth. A crash after the
@@ -829,7 +829,7 @@ class RecoveryCoordinator:
                 refuse("RECOVERY_VERIFY_CODING_EVIDENCE_INVALID")
             # Never trust old coverage output as a current verdict. Re-run all
             # configured checks on the unchanged candidate under a new attempt.
-        if verify_correction or verify_source is not None:
+        if verify_correction or verify_source is not None or proof_only:
             return  # Read-only proof; the correction or blocker owns the transition.
         # Restore stage atomically with transition history, retaining the old
         # failed result and journal. No counter, branch or plan is reset.

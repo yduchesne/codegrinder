@@ -55,6 +55,22 @@ class TestAdapterContracts(unittest.TestCase):
             self.assertIn("--ephemeral", invocations[1])
             self.assertIn("read-only", invocations[1])
 
+    def test_codex_preflight_honors_configured_deadline_above_90_seconds(self):
+        from codegrinder.interfaces import PreflightTask
+        with tempfile.TemporaryDirectory() as tmp:
+            task = PreflightTask(Path(tmp), "blocker", 240)
+            responses = [
+                subprocess.CompletedProcess([], 0, "", ""),
+                subprocess.CompletedProcess([], 0, "CODEGRINDER_PREFLIGHT_OK", ""),
+            ]
+            with (
+                patch("codegrinder.adapters.codex.subprocess.run", side_effect=responses) as run,
+                patch("codegrinder.adapters.codex.time.monotonic", side_effect=[100.0, 103.0]),
+            ):
+                self.assertTrue(CodexAdapter().preflight(task).ok)
+            self.assertEqual(20, run.call_args_list[0].kwargs["timeout"])
+            self.assertEqual(237, run.call_args_list[1].kwargs["timeout"])
+
     def test_codex_preflight_fails_closed_without_leaking_auth_output(self):
         from codegrinder.interfaces import PreflightTask
         with tempfile.TemporaryDirectory() as tmp:

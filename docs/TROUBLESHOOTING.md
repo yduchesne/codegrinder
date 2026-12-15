@@ -90,7 +90,7 @@ package never authenticates them.
 | `PI_PROBE_*` | Pi terminal evidence is missing, aborted, invalid, still retrying, or otherwise inconsistent | The suffix identifies the failed completion check; inspect the actual terminal events |
 | `MODEL_THINKING_MISMATCH` | Pi reported a different effective thinking level | Check the reported level and the selected model's reasoning settings |
 | `MODEL_SELECTION_MISMATCH` | Pi responded with a different provider/model than requested | Choose an **exact** available ID; Pi can resolve fuzzy names, but Codegrinder refuses substitutions |
-| `MODEL_PROBE_TIMEOUT` | Model probe timed out after the authentication check | Inspect connectivity/provider availability and system load; do not assume coding failed |
+| `MODEL_PROBE_TIMEOUT` | Model probe timed out after the authentication check | Automatically wait for bounded backoff when enabled; inspect connectivity/provider availability and system load if exhausted; do not assume coding failed |
 | `AUTHENTICATION_CHECK_TIMEOUT` | Authentication subprocess timed out before model probing | Inspect the CLI authentication command separately |
 | `HARNESS_EXECUTION_FAILED` | Agent subprocess could not execute | Check executable permissions, working environment, and OS diagnostics |
 | `PI_INVALID_JSONL`, `PI_INCOMPLETE`, `CODING_REPORT_...` | Agent returned malformed/incomplete terminal evidence | Inspect private attempt artifacts securely, check Pi distribution/version compatibility, and reconcile before retrying |
@@ -98,8 +98,11 @@ package never authenticates them.
 
 ### Retry a failed, unlaunched adapter preflight
 
-A failed routed preflight before agent admission is distinct from a
-failed coding or planning execution. If `grind explain -c state -d`
+A failed model preflight before agent admission is distinct from a
+failed coding or planning execution. A recognized transient failure, including
+`MODEL_PROBE_TIMEOUT`, automatically enters the durable provider backoff
+window at any agent stage when enabled. A non-transient failure or exhausted
+window may still require operator action. If `grind explain -c state -d`
 reports a preflight recovery candidate, correct the indicated problem
 (for a protocol defect, upgrade Codegrinder), retain the pinned config,
 roadmap, guide, worktree and state, and rerun `grind run` without
@@ -1114,12 +1117,17 @@ failure, Codegrinder saves the failed attempt and waits for availability.
 For Pi, its own completed internal retries are evaluated first. The
 orchestrator then logs PROVIDER_BACKOFF_START, PROVIDER_BACKOFF_WAIT and
 PROVIDER_RECOVERED; it does not repeatedly run the full coding agent to
-test service availability. A coding-stage availability probe before launch
-can also enter this recovery path. A failed probe is not a failed coding
-invocation and spends no coding-attempt slot.
+test service availability. A model availability probe before launch in any agent stage can also
+enter this recovery path, on Codex or Pi. A failed probe spends no agent
+attempt slot. For a slow model, independently configure
+`[workflow.preflight].timeout_seconds` (default 90 seconds), rather than
+increasing the coding deadline or attempt budget.
 
-After the provider is available, normal locked recovery checks establish
-the prior process exit, journal, worktree and publication identity. If the
+For an unlaunched preflight, the original stage is restored only after
+normal locked recovery establishes its journal, absence of agent admission,
+unchanged worktree and pinned inputs. For a launched coding failure,
+normal locked recovery checks establish the prior process exit, journal,
+worktree and publication identity. If the
 worktree matches its original baseline, retry the same coding step with
 the approved plan. Otherwise, preserve in-scope partial changes and
 replan. A fresh coding report and all normal gates remain required.
@@ -1138,8 +1146,9 @@ window. When the saved window is exhausted, Codegrinder stops with
 PROVIDER_BACKOFF_EXHAUSTED and retains the exact original failed checkpoint.
 Run again after exhaustion to begin a fresh bounded window; no state
 reset, force, branch replacement, or repeated guide override is necessary.
-If the outage recurs after a successful probe but before a valid coding
-report, the same provider's window is not reset. Existing attempt
+If the outage recurs at the same logical step and identity after a successful
+probe but before a valid coding report or successful new preflight (for
+read-only steps), the saved window is not reset. Existing attempt
 limits still apply. If exhausted, increase the applicable max_attempts
 before retrying.
 

@@ -171,6 +171,43 @@ class TestBlockerWorkflow(unittest.TestCase):
         self.assertEqual("BLOCKER", self.entry["stage"])
         return source
 
+    def test_blocker_model_probe_timeout_recovers_without_new_plan_or_blocker_admission(self):
+        from codegrinder import provider_backoff
+        from codegrinder.coding_settings import BackoffSettings, PreflightSettings
+        from dataclasses import replace
+
+        self.worker.context = replace(
+            self.worker.context,
+            preflight_settings=PreflightSettings(240, BackoffSettings(
+                initial_delay_seconds=2, max_delay_seconds=8, max_elapsed_seconds=30, jitter=False,
+            )),
+        )
+        source = self.prepare_blocked()
+        self.blocker.supports_preflight_backoff = True
+        self.blocker.preflight.side_effect = [
+            PreflightResult.failed("MODEL_PROBE_TIMEOUT"),
+            PreflightResult.passed(), PreflightResult.passed(),
+        ]
+        self.blocker.execute.side_effect = self.defer
+        clock = Mock()
+        now = [1000.0]
+        clock.time.side_effect = clock.monotonic.side_effect = lambda: now[0]
+        def sleep(seconds):
+            now[0] += seconds
+        clock.sleep.side_effect = sleep
+        audit = self.worker._attempt_path(PID, source["id"])
+        original = audit.read_bytes()
+        with patch.object(provider_backoff, "time", clock):
+            self.assertEqual(2, self.worker.process())
+        self.assertEqual(1, self.entry["step_attempt_counts"]["plan"])
+        self.assertEqual(1, self.entry["step_attempt_counts"]["blocker"])
+        self.blocker.execute.assert_called_once()
+        clock.sleep.assert_called_once_with(2.0)
+        self.assertEqual(original, audit.read_bytes())
+        self.assertEqual(3, self.blocker.preflight.call_count)
+        self.assertEqual(240, self.blocker.preflight.call_args.args[0].timeout_seconds)
+        self.assertNotIn("provider_backoff", self.entry)
+
     def execute_handler(self):
         self.assertTrue(self.worker.advance(self.pr()))
         self.assertEqual("BLOCKER", self.entry["stage"])

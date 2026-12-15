@@ -58,3 +58,35 @@ def test_invalid_policy_fails_closed(tmp_path, text):
     (tmp_path / "grind.toml").write_text(text)
     with pytest.raises(ConfigurationError):
         load_config(cwd=tmp_path)
+
+
+def test_preflight_policy_defaults_inherit_and_explicit_override(tmp_path):
+    path = tmp_path / "grind.toml"
+    path.write_text("[steps.code.backoff]\nenabled = false\n")
+    config = load_config(cwd=tmp_path)
+    assert config.preflight_settings.timeout_seconds == 90
+    assert not config.preflight_settings.policy(config.coding_settings.backoff).enabled
+    path.write_text(path.read_text() + "\n[workflow.preflight]\ntimeout_seconds = 240\n"
+                    "[workflow.preflight.backoff]\nmax_elapsed_seconds = 7200\n")
+    updated = load_config(cwd=tmp_path)
+    assert updated.preflight_settings.timeout_seconds == 240
+    assert updated.preflight_settings.policy(updated.coding_settings.backoff).enabled
+    assert updated.preflight_settings.policy(updated.coding_settings.backoff).max_elapsed_seconds == 7200
+    assert updated.coding_settings == config.coding_settings
+    assert updated.attempt_routes == config.attempt_routes
+    assert updated.definition_sha256 != config.definition_sha256
+
+
+@pytest.mark.parametrize("text", [
+    "[workflow.preflight]\ntimeout_seconds = 0",
+    "[workflow.preflight]\ntimeout_seconds = 86401",
+    "[workflow.preflight]\ntimeout_seconds = true",
+    "[workflow.preflight]\nbackoff = false",
+    "[workflow.preflight]\nunknown = 1",
+    "[workflow.preflight.backoff]\ninitial_delay_seconds = 0",
+    "[workflow.preflight.backoff]\nunknown = true",
+])
+def test_invalid_preflight_policy(tmp_path, text):
+    (tmp_path / "grind.toml").write_text(text)
+    with pytest.raises(ConfigurationError, match="workflow.preflight"):
+        load_config(cwd=tmp_path)

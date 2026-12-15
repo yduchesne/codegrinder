@@ -12,7 +12,7 @@ from .run_logging import LoggingSettings
 from .prompt_artifacts import PromptInput
 from .fixture_spec import FixtureSpec
 from .convergence import DEFAULT_THRESHOLD
-from .coding_settings import CodingSettings
+from .coding_settings import PreflightSettings, CodingSettings
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,7 @@ class WorkflowContext:
     reassessment_after_cycles: int = DEFAULT_THRESHOLD
     roadmap_decomposition: bytes | None = None  # explicit, immutable operator approval input
     coding_settings: CodingSettings = field(default_factory=CodingSettings)
+    preflight_settings: PreflightSettings = field(default_factory=PreflightSettings)
 
 
 @runtime_checkable

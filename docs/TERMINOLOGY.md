@@ -146,6 +146,15 @@ not imply failure or completion.
 
 ## Agent configuration terms
 
+**Model preflight**: A bounded authentication and exact selected-model
+readiness probe performed before admission of a Step Attempt. It is
+not an agent execution or a functional verdict and does not increment
+the one-based agent attempt number. A supported transient preflight
+failure can enter **provider backoff**, a durable, elapsed-time-bounded
+wait with exponential retry delays and no automatic provider substitution.
+Normal locked evidence checks still govern continuation.
+
+
 **Reasoning effort** (`reasoning_effort`): Codegrinder's shared,
 vendor-neutral configuration key for how much reasoning an agent is
 requested to perform. It appears in each `[steps.plan]`,

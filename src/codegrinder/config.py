@@ -21,7 +21,7 @@ from .config_identity import definition_sha256, legacy_prefix_hashes
 from .convergence import DEFAULT_THRESHOLD, valid_threshold
 from .run_logging import LoggingSettings
 from .authentication import AuthenticationSettings
-from .coding_settings import BackoffSettings, CodingSettings, DEFAULT_CODING_TIMEOUT_SECONDS
+from .coding_settings import PreflightSettings, BackoffSettings, CodingSettings, DEFAULT_CODING_TIMEOUT_SECONDS
 from .prompt_templates import DEFAULT_PROMPT_DIRECTORY, PROMPT_LOOKUP_MODES
 
 DEFAULT_MAX_ATTEMPTS = {"plan": 3, "code": 3, "review": 3}
@@ -62,6 +62,7 @@ class GrindConfig:
     fixtures: dict[str, FixtureSpec] = field(default_factory=dict)
     reassessment_after_cycles: int = DEFAULT_THRESHOLD
     coding_settings: CodingSettings = field(default_factory=CodingSettings)
+    preflight_settings: PreflightSettings = field(default_factory=PreflightSettings)
 
     def adapters(self) -> tuple[PlanningStep, CodingStep, ReviewStep]:
         """Construct phase adapters; the orchestration engine remains vendor-neutral."""
@@ -115,8 +116,21 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
     except FixtureSpecError as exc:
         raise ConfigurationError(str(exc)) from exc
     workflow = data.get("workflow", {})
-    if not isinstance(workflow, dict) or set(workflow) - {"merge_mode", "convergence"}:
-        raise ConfigurationError("CONFIG_INVALID: workflow must contain only merge_mode and convergence")
+    if not isinstance(workflow, dict) or set(workflow) - {"merge_mode", "convergence", "preflight"}:
+        raise ConfigurationError("CONFIG_INVALID: workflow must contain only merge_mode, convergence and preflight")
+    preflight = workflow.get("preflight", {})
+    if not isinstance(preflight, dict) or set(preflight) - {"timeout_seconds", "backoff"}:
+        raise ConfigurationError("CONFIG_INVALID: workflow.preflight must contain only timeout_seconds and backoff")
+    preflight_backoff = preflight.get("backoff")
+    if preflight_backoff is not None and not isinstance(preflight_backoff, dict):
+        raise ConfigurationError("CONFIG_INVALID: workflow.preflight.backoff must be a TOML table")
+    try:
+        preflight_settings = PreflightSettings(
+            timeout_seconds=preflight.get("timeout_seconds", 90),
+            backoff=None if preflight_backoff is None else BackoffSettings(**preflight_backoff),
+        )
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(f"CONFIG_INVALID: workflow.preflight: {exc}") from exc
     convergence = workflow.get("convergence", {})
     if not isinstance(convergence, dict) or set(convergence) - {"reassessment_after_cycles"}:
         raise ConfigurationError("CONFIG_INVALID: workflow.convergence must contain only reassessment_after_cycles")
@@ -281,5 +295,5 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         merge_mode=merge_mode, definition_sha256=definition,
         legacy_prefix_sha256s=legacy_prefix_hashes(raw, definition), definition_data=data,
         fixtures=fixtures, reassessment_after_cycles=reassessment_after_cycles,
-        coding_settings=coding_settings,
+        coding_settings=coding_settings, preflight_settings=preflight_settings,
     )

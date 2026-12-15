@@ -1,8 +1,8 @@
-"""Orchestrator-owned, durable provider outage recovery for coding stages.
+"""Orchestrator-owned, durable recovery for model probes and coding outages.
 
-A provider probe is not a coding invocation. Failed attempts keep their
-original journals and STOPPED history. Only the existing recovery admission
-may restore the coding stage or allocate a corrective plan.
+A provider probe is not an admitted agent invocation. Failed attempts keep
+their original journals and STOPPED history. Only existing recovery admission
+may restore an agent stage or allocate a corrective plan.
 """
 from __future__ import annotations
 
@@ -21,6 +21,35 @@ from .selection_override import selected_pr, selection_conflicts
 TRANSIENT_CODES = frozenset({"PROVIDER_UNAVAILABLE", "PROVIDER_RATE_LIMITED", "PROVIDER_TIMEOUT",
                              "PROVIDER_CONNECTION_FAILED"})
 CODING_STAGES = frozenset({"CODE", "CODE_FIXUP"})
+AGENT_STEPS = {"PLAN": "plan", "REPLAN": "plan", "CODE": "code",
+               "CODE_FIXUP": "code", "REVIEW": "review", "BLOCKER": "blocker"}
+PREFLIGHT_TRANSIENT_CODES = TRANSIENT_CODES | {"MODEL_PROBE_TIMEOUT"}
+
+
+def supports_preflight(adapter: Any) -> bool:
+    return getattr(adapter, "supports_preflight_backoff", False) is True
+
+
+def preflight_policy(orch: Any) -> BackoffSettings:
+    return orch.context.preflight_settings.policy(orch.context.coding_settings.backoff)
+
+
+def journaled_preflight(orch: Any, adapter: Any) -> bool:
+    # CLI contexts always supply a validated route table (even without
+    # overrides). Preserve startup-only behavior for legacy library
+    # callers that explicitly disabled the existing backoff policy.
+    return supports_preflight(adapter) and (
+        orch.attempt_routes is not None or preflight_policy(orch).enabled
+    )
+
+
+def probe_timeout(orch: Any) -> int:
+    return min(orch.context.preflight_settings.timeout_seconds, orch.config["command_timeout_seconds"])
+
+
+def _policy(orch: Any, record: dict) -> BackoffSettings:
+    return preflight_policy(orch) if record.get("launch_state") == "NOT_STARTED" else orch.context.coding_settings.backoff
+
 
 
 
@@ -43,13 +72,15 @@ def delay_seconds(settings: BackoffSettings, retries: int) -> float:
 
 
 def _metadata(record: object) -> dict | None:
-    if not isinstance(record, dict) or record.get("status") != "FAILED" or record.get("stage") not in CODING_STAGES:
+    if not isinstance(record, dict) or record.get("status") != "FAILED" or record.get("stage") not in AGENT_STEPS:
         return None
     value = record.get("provider_failure")
     if value is None:
         return None
+    allowed = (PREFLIGHT_TRANSIENT_CODES if record.get("launch_state") == "NOT_STARTED"
+               else TRANSIENT_CODES if record["stage"] in CODING_STAGES else frozenset())
     if (not isinstance(value, dict) or set(value) != {"code", "identity", "stop_reason"}
-            or not isinstance(value.get("code"), str) or value["code"] not in TRANSIENT_CODES
+            or not isinstance(value.get("code"), str) or value["code"] not in allowed
             or not isinstance(value.get("identity"), dict) or not value["identity"]
             or any(not isinstance(k, str) or not isinstance(v, str) or not v
                    for k, v in value["identity"].items())
@@ -71,10 +102,10 @@ def _saved(entry: dict) -> tuple[dict, BackoffSettings] | None:
             or set(record) != {"source_attempt", "stage", "identity", "code", "settings", "started_at",
                                "deadline", "next_probe_at", "probes", "status"}
             or record.get("status") not in ("WAITING", "READY", "EXHAUSTED")
-            or record.get("stage") not in CODING_STAGES
+            or record.get("stage") not in AGENT_STEPS
             or not isinstance(record.get("source_attempt"), str)
             or not isinstance(record.get("identity"), dict)
-            or not isinstance(record.get("code"), str) or record["code"] not in TRANSIENT_CODES
+            or not isinstance(record.get("code"), str) or record["code"] not in PREFLIGHT_TRANSIENT_CODES
             or not isinstance(record.get("settings"), dict)
             or set(record["settings"]) != set(asdict(BackoffSettings()))
             or type(record.get("probes")) is not int or record["probes"] < 0
@@ -104,6 +135,18 @@ def failure_evidence(orch: Any, pid: str, adapter: Any, code: str, stop_reason: 
                                                          "stop_reason": stop_reason})
 
 
+def preflight_failure_evidence(orch: Any, pid: str, adapter: Any, code: str, stop_reason: str) -> None:
+    """A transient readiness failure never represents an admitted agent attempt."""
+    entry = orch.entry(pid)
+    record = entry.get("execution")
+    if ((supports_preflight(adapter) or supports(adapter)) and code in PREFLIGHT_TRANSIENT_CODES
+            and entry.get("stage") in AGENT_STEPS and isinstance(record, dict)
+            and record.get("status") == "RUNNING" and record.get("launch_state") == "NOT_STARTED"
+            and record.get("attempt_budget") is None and record.get("process") is None):
+        orch._update_attempt(pid, provider_failure={"code": code, "identity": adapter.identity(),
+                                                     "stop_reason": stop_reason})
+
+
 def _prove(orch: Any, pr: dict) -> tuple[dict, dict]:
     """No probe until the failed journal and absence of surviving work are proven."""
     pid = pr["id"]
@@ -131,6 +174,11 @@ def _prove(orch: Any, pr: dict) -> tuple[dict, dict]:
           or record.get("reason_code") != "ADAPTER_PREFLIGHT_FAILED"
           or record.get("preflight_reason") != info["code"] or record.get("attempt_budget") is not None):
         raise ValueError("RECOVERY_PROVIDER_BACKOFF_LAUNCH_UNPROVEN")
+    if record.get("launch_state") == "NOT_STARTED":
+        # Use the normal recovery proof before even probing. This does not
+        # restore the stage, grant admission or write to the historical audit.
+        from .recovery_runner import RecoveryCoordinator
+        RecoveryCoordinator(orch).retry_failed_stage(pr, record, proof_only=True)
     return record, info
 
 
@@ -162,8 +210,11 @@ def ensure_pending(orch: Any, pr: dict) -> bool:
             raise ValueError("RECOVERY_PROVIDER_BACKOFF_IDENTITY_CHANGED")
         if stage != "STOPPED" and saved[0]["status"] != "READY":
             raise ValueError("RECOVERY_PROVIDER_BACKOFF_STAGE_INVALID")
-        return waiting(entry)
-    settings = orch.context.coding_settings.backoff
+        if waiting(entry):
+            _prove(orch, pr)
+            return True
+        return False
+    settings = _policy(orch, source)
     if not settings.enabled:
         return False
     record, info = _prove(orch, pr)
@@ -171,7 +222,8 @@ def ensure_pending(orch: Any, pr: dict) -> bool:
         raise ValueError("RECOVERY_PROVIDER_BACKOFF_STOP_INVALID")
     if saved is not None and saved[0]["status"] != "READY":
         raise ValueError("RECOVERY_PROVIDER_BACKOFF_SOURCE_CHANGED")
-    if saved is not None and saved[0]["identity"] == info["identity"]:
+    if (saved is not None and saved[0]["identity"] == info["identity"]
+            and AGENT_STEPS[saved[0]["stage"]] == AGENT_STEPS[record["stage"]]):
         old, policy = saved
         value = {**old, "source_attempt": record["id"], "stage": record["stage"], "code": info["code"],
                  "status": "WAITING", "next_probe_at": min(old["deadline"],
@@ -184,7 +236,7 @@ def ensure_pending(orch: Any, pr: dict) -> bool:
         orch.transition(pr["id"], "STOPPED", info["stop_reason"], disposition="FAILED")
     else:
         orch.save()
-    orch.logs.emit("PROVIDER_BACKOFF_START", pr_id=pr["id"], step="code", state="STOPPED",
+    orch.logs.emit("PROVIDER_BACKOFF_START", pr_id=pr["id"], step=AGENT_STEPS[record["stage"]], state="STOPPED",
                    disposition="PENDING", level="WARNING", error_code=info["code"])
     return True
 
@@ -201,20 +253,23 @@ def await_provider(orch: Any, pr: dict, *, restart_exhausted: bool) -> bool:
     if (value["source_attempt"] != record["id"] or value["identity"] != info["identity"]
             or value["stage"] != record["stage"] or entry.get("stopped_reason") != info["stop_reason"]):
         raise ValueError("RECOVERY_PROVIDER_BACKOFF_SOURCE_CHANGED")
-    orch._check_attempt_budget(pid, "code")
-    adapter, _, _ = orch._selected_adapter(pid, "code")
+    step = AGENT_STEPS[record["stage"]]
+    is_preflight = record.get("launch_state") == "NOT_STARTED"
+    orch._check_attempt_budget(pid, step)
+    adapter, _, _ = orch._selected_adapter(pid, step)
     # Respect ordinary one-based routing. Never choose a fallback ourselves.
-    if (not orch.context.coding_settings.backoff.enabled or not supports(adapter)
+    capable = (supports_preflight(adapter) or supports(adapter)) if is_preflight else supports(adapter)
+    if (not _policy(orch, record).enabled or not capable
             or adapter.identity() != value["identity"]):
         value["status"] = "READY"
         orch.save()
-        orch.logs.emit("PROVIDER_BACKOFF_BYPASSED", pr_id=pid, step="code", state="STOPPED",
+        orch.logs.emit("PROVIDER_BACKOFF_BYPASSED", pr_id=pid, step=step, state="STOPPED",
                        disposition="SUCCEEDED")
         return True
     if value["status"] == "EXHAUSTED":
         if not restart_exhausted:
             return False
-        settings = orch.context.coding_settings.backoff
+        settings = _policy(orch, record)
         value = _new_window(settings, record, info)
         entry["provider_backoff"] = value
         orch.save()
@@ -229,12 +284,12 @@ def await_provider(orch: Any, pr: dict, *, restart_exhausted: bool) -> bool:
         if remaining < 1:
             value["status"] = "EXHAUSTED"
             orch.save()
-            orch.logs.emit("PROVIDER_BACKOFF_EXHAUSTED", pr_id=pid, step="code", state="STOPPED",
+            orch.logs.emit("PROVIDER_BACKOFF_EXHAUSTED", pr_id=pid, step=step, state="STOPPED",
                            disposition="FAILED", level="ERROR", error_code=value["code"])
             return False
         wait = min(remaining, max(0.0, value["next_probe_at"] - time.time()))
         if wait > 0:
-            orch.logs.emit("PROVIDER_BACKOFF_WAIT", pr_id=pid, step="code", state="STOPPED",
+            orch.logs.emit("PROVIDER_BACKOFF_WAIT", pr_id=pid, step=step, state="STOPPED",
                            disposition="PENDING", duration_ms=int(wait * 1000), error_code=value["code"])
             time.sleep(wait)
         remaining = min(value["deadline"] - time.time(), deadline - time.monotonic())
@@ -246,7 +301,7 @@ def await_provider(orch: Any, pr: dict, *, restart_exhausted: bool) -> bool:
         value["next_probe_at"] = min(value["deadline"], time.time() + delay_seconds(settings, value["probes"]))
         orch.save()
         result = adapter.preflight(PreflightTask(
-            repo=orch.repo, phase="code", timeout_seconds=min(int(remaining), orch.config["command_timeout_seconds"]),
+            repo=orch.repo, phase=step, timeout_seconds=min(int(remaining), probe_timeout(orch)),
         ))
         if not isinstance(result, PreflightResult):
             raise ValueError("RECOVERY_PROVIDER_BACKOFF_PROBE_INVALID")
@@ -255,14 +310,14 @@ def await_provider(orch: Any, pr: dict, *, restart_exhausted: bool) -> bool:
         if result.ok:
             value["status"] = "READY"
             orch.save()
-            orch.logs.emit("PROVIDER_RECOVERED", pr_id=pid, step="code", state="STOPPED",
+            orch.logs.emit("PROVIDER_RECOVERED", pr_id=pid, step=step, state="STOPPED",
                            disposition="SUCCEEDED")
             return True
         from .preflight import safe_preflight_code, preflight_failure_message
         code = safe_preflight_code(result.code)
         orch._check_preflight_auth_error(adapter.identity(), code)
-        if code not in TRANSIENT_CODES:
-            raise ValueError(preflight_failure_message("code", adapter.identity(), code))
+        if code not in PREFLIGHT_TRANSIENT_CODES:
+            raise ValueError(preflight_failure_message(step, adapter.identity(), code))
         value["code"] = code
         # Measure each delay after the failed probe, not concurrently with it.
         value["next_probe_at"] = min(value["deadline"], time.time() + delay_seconds(settings, value["probes"]))

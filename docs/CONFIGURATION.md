@@ -387,6 +387,8 @@ This is the structure currently accepted by `config.py`. Sections may be omitted
 | `[steps.review].reasoning_effort` | Codex reviewing effort | `high`; same choices as planning |
 | `[steps.blocker].adapter`, `.model`, `.reasoning_effort` | Read-only blocker handler | Inherit effective plan settings when omitted |
 | `[steps.blocker].max_attempts` | Independent handler invocation budget | Inherit plan limit; integer 1–100 |
+| `[workflow.preflight].timeout_seconds` | Total authentication and model readiness probe deadline, also capped by the roadmap command timeout | 90; integer 1–86400 |
+| `[workflow.preflight.backoff]` | Optional independent transient preflight retry policy for all agent stages | Inherit `steps.code.backoff` if omitted |
 | `[[steps.<step>.overrides]]` | Complete adapter configuration applied from a specified attempt | Optional array of tables on `plan`, `code`, `review`, `blocker` |
 | `from_attempt` | First **one-based** attempt using that override | Integer from `1` to that step's `max_attempts`; entries strictly increasing |
 | `[logging].level` | Operational log severity threshold | `INFO` |
@@ -1739,11 +1741,57 @@ deadline is retained in each new coding attempt journal; old journals
 remain unchanged. `grind explain -c config -d` reports the effective
 coding timeout. See [timeout recovery](TROUBLESHOOTING.md#resume-after-a-coding-deadline-expires).
 
+### Model preflight timeout and backoff
+
+The built-in Codex and Pi adapters probe the selected model immediately
+before agent admission, including fixed adapter configurations with no
+attempt overrides. The probe has its own deadline and does not run the
+full agent or consume an agent attempt. Authentication is limited to 20
+seconds within the total probe deadline. The total deadline defaults to
+90 seconds and is additionally bounded by the roadmap's
+`command-timeout-seconds` (and by the remaining outage window for retry
+probes). Configure it separately from the coding deadline:
+
+```toml
+[workflow.preflight]
+timeout_seconds = 240
+
+# Optional. If this table is omitted, inherit the effective steps.code.backoff.
+[workflow.preflight.backoff]
+enabled = true
+initial_delay_seconds = 15
+multiplier = 2.0
+max_delay_seconds = 300
+max_elapsed_seconds = 3600
+jitter = true
+```
+
+The deadline accepts integers 1–86400. The backoff table accepts the same
+keys, bounds, and defaults as the coding backoff below. An explicit table
+is independent of coding backoff; if omitted, the existing coding policy
+controls both, including its enabled flag. The default one-hour window
+covers recognized transient provider failures and `MODEL_PROBE_TIMEOUT`
+in PLAN, REPLAN, CODE, CODE_FIXUP, REVIEW, and BLOCKER.
+Authentication, unsupported models, malformed or unverified responses,
+and unknown failures are not automatically retried. Timeout does not
+prove the provider is down; it is a bounded retry eligibility signal.
+
+An interrupted wait retains its original deadline and next probe time.
+A new run after recorded exhaustion may open a new window. Changing the
+configured model or disabling backoff while stopped uses the ordinary
+unlaunched-attempt recovery checks, never automatic provider fallback.
+A successful probe only permits the usual evidence-checked retry with
+a fresh journal ID; it cannot approve a plan, review or coding result.
+The prior failure journal remains intact, and no agent budget is spent.
+The selected adapter is probed again at the new admission boundary.
+See [troubleshooting](TROUBLESHOOTING.md#recover-from-a-coding-provider-outage).
+
 ### Coding provider outage backoff
 
 The orchestrator can wait for transient model-provider failures during CODE
-and CODE_FIXUP. The Pi adapter supplies the initial supported capability;
-other adapters retain their existing behavior. No provider is selected as
+and CODE_FIXUP. The Pi adapter supports backoff after a launched coding invocation fails;
+other adapters retain their existing coding-execution behavior. All built-in
+adapters support the separate preflight recovery described above. No provider is selected as
 a fallback because of an outage.
 
 All these defaults apply when the table is omitted:
@@ -1760,7 +1808,8 @@ jitter = true
 
 The delay grows exponentially up to max_delay_seconds; equal jitter
 randomizes each delay between half and all of the nominal delay. Set
-enabled = false to retain the ordinary stop/restart behavior. Delays and
+enabled = false to retain the ordinary stop/restart behavior for coding
+execution and, unless explicitly overridden, model preflight. Delays and
 elapsed limits are integer seconds; require 1 <= initial_delay_seconds <=
 max_delay_seconds <= max_elapsed_seconds <= 86400, and a finite multiplier
 greater than 1 and no greater than 10. Boolean values are strict.

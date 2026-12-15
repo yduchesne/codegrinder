@@ -839,3 +839,147 @@ def test_repeated_outage_after_probe_keeps_deadline(scenario, monkeypatch):
     assert after["provider_backoff"]["deadline"] == 1010.0
     assert after["step_attempt_counts"]["code"] == before["step_attempt_counts"]["code"] + 1
     assert clock.now <= 1010.0
+
+
+@pytest.mark.parametrize("stage", ["PLAN", "CODE", "REVIEW", "REPLAN", "CODE_FIXUP"])
+def test_model_probe_timeout_retries_selected_stage_without_agent_admission(scenario, monkeypatch, stage):
+    clock = enable_backoff(scenario, monkeypatch)
+    scenario.planner.supports_preflight_backoff = True
+    scenario.reviewer.supports_preflight_backoff = True
+    scenario.reviewer.first_review_requires_changes = stage in ("REPLAN", "CODE_FIXUP")
+    scenario.script_agent(good_events(scenario.coder.model, scenario.coder.provider), "qualified\n")
+    worker = scenario.worker()
+    failed = []
+    wait_counts = []
+    phase = provider_backoff.AGENT_STEPS[stage]
+    probes = []
+
+    def preflight(task):
+        current = worker.entry(PID)
+        if task.phase == phase and current["stage"] == stage and not failed:
+            failed.append(dict(current["step_attempt_counts"]))
+            return PreflightResult.failed("MODEL_PROBE_TIMEOUT")
+        if current["stage"] == "STOPPED":
+            probes.append(task)
+            wait_counts.append(dict(current["step_attempt_counts"]))
+        return PreflightResult.passed()
+
+    scenario.planner.preflight.side_effect = preflight
+    scenario.reviewer.preflight.side_effect = preflight
+    monkeypatch.setattr(PiAdapter, "preflight", lambda self, task: preflight(task))
+    assert worker.run() == 0
+    entry = worker.entry(PID)
+    assert len(failed) == 1 and wait_counts == failed
+    assert len(probes) == 1 and probes[0].phase == phase
+    assert clock.delays == [2.0]
+    results = [r for r in entry["step_results"] if r["stage"] == stage]
+    failure = next(r for r in results if r["execution_status"] == "FAILED")
+    audit = json.loads(worker._attempt_path(PID, failure["attempt_id"]).read_text())
+    assert audit["launch_state"] == "NOT_STARTED"
+    assert audit["preflight_reason"] == "MODEL_PROBE_TIMEOUT"
+    assert not any(x["attempt_id"] == audit["id"] for x in entry["step_attempt_admissions"])
+    assert "provider_backoff" not in entry
+
+
+def test_plan_probe_interrupt_and_restart_preserves_wait(scenario, monkeypatch):
+    clock = enable_backoff(scenario, monkeypatch)
+    scenario.planner.supports_preflight_backoff = True
+    scenario.reviewer.first_review_requires_changes = False
+    scenario.script_agent(good_events(scenario.coder.model, scenario.coder.provider), "qualified\n")
+    scenario.planner.preflight.return_value = PreflightResult.failed("MODEL_PROBE_TIMEOUT")
+    first = scenario.worker()
+    original_sleep = clock.sleep
+
+    def interrupted(seconds):
+        clock.now += 1
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(clock, "sleep", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            first.process()
+    entry = first.entry(PID)
+    saved = dict(entry["provider_backoff"])
+    failed_audit = first._attempt_path(PID, entry["execution"]["id"])
+    original_audit = failed_audit.read_bytes()
+    assert saved["stage"] == "PLAN"
+    assert entry["step_attempt_counts"]["plan"] == 0
+    assert scenario.planner.calls == []
+    monkeypatch.setattr(clock, "sleep", original_sleep)
+    scenario.planner.preflight.return_value = PreflightResult.passed()
+    second = scenario.worker()
+    assert second.entry(PID)["provider_backoff"] == saved
+    assert second.run() == 0
+    assert clock.delays == [1.0]
+    assert second.entry(PID)["step_attempt_counts"]["plan"] == 1
+    assert failed_audit.read_bytes() == original_audit
+
+
+def test_plan_probe_exhaustion_and_nontransient_failure(scenario, monkeypatch):
+    clock = enable_backoff(scenario, monkeypatch, window=10)
+    scenario.planner.supports_preflight_backoff = True
+    scenario.reviewer.preflight = Mock(return_value=PreflightResult.passed())
+    scenario.planner.preflight.return_value = PreflightResult.failed("MODEL_PROBE_TIMEOUT")
+    first = scenario.worker()
+    assert first.run() == 2
+    entry = first.entry(PID)
+    assert entry["provider_backoff"]["status"] == "EXHAUSTED"
+    assert entry["provider_backoff"]["deadline"] == 1010
+    assert clock.now <= 1010
+    assert entry["step_attempt_counts"]["plan"] == 0
+    assert scenario.planner.calls == []
+    assert recovery_guidance.entry_hint(PID, entry).code == "PROVIDER_BACKOFF_EXHAUSTED"
+    scenario.planner.preflight.return_value = PreflightResult.failed("MODEL_PROBE_UNVERIFIED")
+    second = scenario.worker()
+    calls = scenario.planner.preflight.call_count
+    assert second.run() == 2
+    assert scenario.planner.preflight.call_count == calls + 1
+    assert second.entry(PID)["step_attempt_counts"]["plan"] == 0
+
+
+def test_interrupted_recovery_model_probe_retains_probe_count_and_schedule(scenario, monkeypatch):
+    clock = enable_backoff(scenario, monkeypatch)
+    scenario.planner.supports_preflight_backoff = True
+    scenario.reviewer.preflight = Mock(return_value=PreflightResult.passed())
+    scenario.reviewer.first_review_requires_changes = False
+    scenario.script_agent(good_events(scenario.coder.model, scenario.coder.provider), "qualified\n")
+    scenario.planner.preflight.side_effect = [
+        PreflightResult.failed("MODEL_PROBE_TIMEOUT"), KeyboardInterrupt(),
+    ]
+    first = scenario.worker()
+    with pytest.raises(KeyboardInterrupt):
+        first.process()
+    saved = dict(first.entry(PID)["provider_backoff"])
+    assert saved["probes"] == 1
+    assert saved["next_probe_at"] == 1006
+    assert saved["deadline"] == 1030
+    assert first.entry(PID)["step_attempt_counts"]["plan"] == 0
+    scenario.planner.preflight.side_effect = None
+    scenario.planner.preflight.return_value = PreflightResult.passed()
+    second = scenario.worker()
+    assert second.entry(PID)["provider_backoff"] == saved
+    assert second.run() == 0
+    assert clock.delays == [2.0, 4.0]
+
+
+def test_preflight_wait_refuses_tampered_source_before_new_probe(scenario, monkeypatch):
+    clock = enable_backoff(scenario, monkeypatch)
+    scenario.planner.supports_preflight_backoff = True
+    scenario.reviewer.preflight = Mock(return_value=PreflightResult.passed())
+    scenario.planner.preflight.return_value = PreflightResult.failed("MODEL_PROBE_TIMEOUT")
+    first = scenario.worker()
+    with monkeypatch.context() as patcher:
+        patcher.setattr(clock, "sleep", Mock(side_effect=KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            first.process()
+    entry = first.entry(PID)
+    audit = first._attempt_path(PID, entry["execution"]["id"])
+    record = json.loads(audit.read_text())
+    audit.write_text(json.dumps({**record, "finished_at": "tampered"}))
+    calls = scenario.planner.preflight.call_count
+    second = scenario.worker()
+    assert second.run() == 2
+    assert scenario.planner.preflight.call_count == calls
+    assert second.entry(PID)["stage"] == "STOPPED"
+    assert second.entry(PID)["step_attempt_counts"]["plan"] == 0
+    assert scenario.planner.calls == []

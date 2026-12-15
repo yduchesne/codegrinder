@@ -16,6 +16,18 @@
 # [workflow.convergence]
 # reassessment_after_cycles = 5 # 0 disables; 1..100 triggers at and above this cycle
 
+# Model readiness probe deadline (seconds), capped by roadmap command timeout.
+# [workflow.preflight]
+# timeout_seconds = 90
+# Optional independent preflight policy; omitted inherits steps.code.backoff.
+# [workflow.preflight.backoff]
+# enabled = true
+# initial_delay_seconds = 15
+# multiplier = 2.0
+# max_delay_seconds = 300
+# max_elapsed_seconds = 3600
+# jitter = true
+
 # Supplemental templates: CWD/configured root, workflow state/prompts, package.
 # first stops at the first matching directory; cumulative combines unique filenames.
 # An identical filename always uses the highest-priority applicable copy.
@@ -67,7 +79,7 @@ max_attempts = 3
 # reasoning_effort = "high"
 # A Codex override must NOT contain provider = "deepseek".
 
-# Optional provider outage backoff (currently Pi only). These are defaults.
+# Coding outage backoff (Pi) and inherited model preflight policy. Defaults:
 # [steps.code.backoff]
 # enabled = true
 # initial_delay_seconds = 15
