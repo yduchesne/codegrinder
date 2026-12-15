@@ -238,6 +238,40 @@ continues to use the direct VERIFY loop with unchanged command order, output,
 classifications and coverage floor. No new TOML key is introduced by this
 internal seam, and public fixture-enabled `run`/`resume` remains disabled.
 
+### Internal workflow fixture recovery (FIXTURE-04-C)
+
+FIXTURE-04-C adds no TOML key and still exposes no public fixture execution
+path. When an internal fixture runtime is injected, the existing journal,
+process-identity, attempt-budget and check-artifact contracts govern
+interruption and correction recovery for `CODE`, `CODE_FIXUP` and `VERIFY`.
+Current TOML or candidate Compose bytes are never used to reinterpret an old
+operation: recovery validates the original pinned fixture spec, source commit,
+snapshot, topology/allocation and instance records, and refuses missing or
+conflicting pins instead of adopting current inputs.
+
+Recovery runs under the existing single-runner lock and correlates every v2
+workflow operation to its exact Step Attempt before failed-stage retry,
+correction admission, same-stage recovery or any provider effect. A `READY`
+operation may clean without launching a workload; a `LAUNCHING` operation binds
+only an exact authoritative `LAUNCHED` attempt process identity with agreeing
+audit and fixture pins, and persists that binding before cleanup. `ACTIVE`,
+`QUIESCING` and `CLEANUP_PENDING` clean only from the saved original identity
+after it is proven `EXITED`; live or unknown process identity and untrusted
+ownership stop recovery. Borrowed services are released locally and never
+destroyed.
+
+A cleaned pre-admission coding failure retries without consuming a code slot;
+an admitted but unlaunched attempt keeps its spent slot and any future coding
+uses a new Step Attempt and normal budget check. Fixture cleanup is required
+before a valid coding report may advance to VERIFY or a VERIFY result may
+transition to PUBLISH/REPLAN. VERIFY persists a secret-free pending result with
+artifact digests before cleanup and revalidates it after restart, finalizing
+once; a child that ran without complete valid result proof is never replayed
+or published. A prelaunch VERIFY failure with proven `CLEANED` resources may
+create a new VERIFY attempt and a fresh fixture operation. Credentials remain
+only in transient child environments and never enter workflow state, prompts,
+unrelated stages, logs, feedback or retained diagnostics.
+
 ## Project initialization
 
 ```bash

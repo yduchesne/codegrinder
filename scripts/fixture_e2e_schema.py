@@ -8,6 +8,9 @@ from __future__ import annotations
 
 DIAGNOSTIC_PHASES = ("setup", "call", "teardown")
 DIAGNOSTIC_LOCATIONS = ("repository", "fallback")
+DIAGNOSTIC_CAUSE_KEYS = frozenset({
+    "exception_type", "reason", "location", "file", "line", "frames",
+})
 
 EXCEPTION_TYPES = frozenset({
     "AssertionError",

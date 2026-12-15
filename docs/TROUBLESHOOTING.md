@@ -828,6 +828,57 @@ without deleting prior entries. A per-case `pass` remains visible even when
 another case makes the aggregate pytest process exit nonzero, and the gate
 still fails globally.
 
+## Fixture workflow interruption and correction recovery
+
+An interrupted fixture-requiring `CODE`, `CODE_FIXUP` or `VERIFY` attempt is
+reconciled before another attempt, correction cycle or fixture effect. Recovery
+validates the private v2 fixture journal against the exact Step Attempt, PR,
+stage, ordered fixtures and original source/allocation pins under the
+single-runner lock. Typical fail-closed codes include `FIXTURE_RECORD_INVALID`
+(missing, displaced, duplicate, malformed or conflicting association or pin),
+`FIXTURE_OPERATION_NOT_FOUND` (claimed operation absent), `FIXTURE_WORKLOAD_ACTIVE`
+or `FIXTURE_WORKLOAD_UNKNOWN` (live or unproven saved process identity),
+`FIXTURE_CLEANUP_INCOMPLETE`/`FIXTURE_CLEANUP_UNCERTAIN` (retained resources or
+ownership) and `FIXTURE_RECOVERY_REQUIRED` (unfinished prior operation).
+`RECOVERY_*` wrapper codes indicate that the affected attempt or transition
+refused reconciliation; preserve both attempt and fixture journals.
+
+For `LAUNCHING`, recovery binds a PID only when the matching attempt explicitly
+recorded `LAUNCHED` with the same boot ID, PID and start ticks and the audit and
+fixture pins agree. A missing or conflicting identity, including the
+spawn-to-journal gap, stays `UNKNOWN` and is retained; do not infer exit from a
+PID, kill an unproven group or delete resources by name. Owned cleanup requires
+a proven `EXITED` identity and the original pinned provider evidence; borrowed
+external services are never destroyed. Current TOML edits or changed candidate
+Compose bytes cannot repair a missing original pin or snapshot: recovery either
+uses the retained original pins or refuses. Restore the private lifecycle
+evidence from backup or reconcile manually; never edit protected journals or
+receipts to manufacture `CLEANED`.
+
+A coding attempt advances to `VERIFY` only after its linked fixture operation is
+fully `CLEANED` and a valid completed report is verified. Partial edits without
+a valid report take the interrupted-coding `REPLAN` path; an unchanged launched
+attempt without a report requires manual reconciliation. A cleaned pre-admission
+failure may retry without spending a coding slot, but an admitted unlaunched
+attempt keeps its spent slot and a continuation needs a new Step Attempt and
+budget. A queued/running VERIFY child saves a bounded secret-free pending result
+with artifact digests before cleanup. Recovery revalidates that result, the
+exact attempt/check order, artifact digests, candidate baseline and cleanup,
+then finalizes once. Missing, partial, malformed, altered or contradictory
+result evidence refuses replay and publication; do not rerun checks by hand or
+treat partial `check-N.json` files as a verdict. A prelaunch VERIFY failure with
+proven `CLEANED` resources can use a fresh VERIFY attempt and new fixture
+operation; the old operation is never reused.
+
+The host-only `bash scripts/qualify-fixtures-e2e.sh` gate retains E1-E7 and
+requires H8-H13 for normal two-fixture coding/VERIFY, negative VERIFY through
+REPLAN/CODE_FIXUP/fresh VERIFY, cancellation before and after launch, crash and
+restart at durable boundaries with missing-handle and foreign-resource controls,
+pending-result positive/negative proof versus incomplete or altered evidence,
+and changed current inputs or missing original pins. A missing, skipped,
+xfailed or malformed mandatory case fails the gate. Public fixture-enabled
+`run`/`resume` remains disabled and reports `FIXTURE_EXECUTION_UNAVAILABLE`.
+
 ## Official external CLI reference
 
 | Tool | Authoritative upstream reference |

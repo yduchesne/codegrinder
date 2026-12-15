@@ -142,6 +142,11 @@ def _failure_category(exc: BaseException) -> str:
     return "EXCEPTION_RAISED"
 
 
+def _exception_type(exc: BaseException) -> str:
+    name = type(exc).__name__
+    return name if name in EXCEPTION_TYPES else "OTHER_EXCEPTION"
+
+
 def _fallback_location(item: pytest.Item) -> tuple[str, int]:
     path = Path(str(item.path))
     try:
@@ -163,6 +168,25 @@ def _reason_and_location(
         return reason, "repository", relative, line, frames
     relative, line = _fallback_location(item)
     return _failure_category(exc), "fallback", relative, line, [(relative, line)]
+
+
+def _cause_record(
+    item: pytest.Item, exc: BaseException,
+) -> dict[str, object] | None:
+    cause = getattr(exc, "__cause__", None)
+    if not isinstance(cause, BaseException) or cause is exc:
+        return None
+    reason, location, relative, line, frames = _reason_and_location(
+        item, cause, cause.__traceback__,
+    )
+    return {
+        "exception_type": _exception_type(cause),
+        "reason": reason,
+        "location": location,
+        "file": relative,
+        "line": line,
+        "frames": [{"file": name, "line": number} for name, number in frames],
+    }
 
 
 def _valid_phase(value: object) -> str | None:
@@ -213,9 +237,7 @@ def _build_record(
     reason, location, relative, line, frames = _reason_and_location(
         item, exc, excinfo.tb,
     )
-    exception_type = type(exc).__name__
-    if exception_type not in EXCEPTION_TYPES:
-        exception_type = "OTHER_EXCEPTION"
+    exception_type = _exception_type(exc)
     fixture_phase, error_code = _lifecycle_evidence(exc, item)
     case_id = report.nodeid.rsplit("::", 1)[-1]
     if _CASE_ID.fullmatch(case_id) is None:
@@ -232,6 +254,7 @@ def _build_record(
         "frames": [{"file": name, "line": number} for name, number in frames],
         "fixture_phase": fixture_phase,
         "error_code": error_code,
+        "cause": _cause_record(item, exc),
     }
 
 
@@ -271,7 +294,15 @@ def _safe_summary(record: dict[str, object]) -> str:
         parts.append(f"fixture_phase={record.get('fixture_phase')}")
     if record.get("error_code") is not None:
         parts.append(f"error_code={record.get('error_code')}")
-    return _bounded_text("; ".join(parts), 600)
+    cause = record.get("cause")
+    if isinstance(cause, dict):
+        parts.append(f"cause_exception={cause.get('exception_type')}")
+        parts.append(f"cause_reason={cause.get('reason')}")
+        parts.append(
+            f"cause_location={cause.get('location')}:"
+            f"{cause.get('file')}:{cause.get('line')}"
+        )
+    return _bounded_text("; ".join(parts), 900)
 
 
 def _replace_failed_report(report: pytest.TestReport, text: str) -> None:

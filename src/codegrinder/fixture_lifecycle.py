@@ -4121,6 +4121,15 @@ class FixtureRecovery:
                 identifier, FixturePhase.UNCERTAIN.value, exc.code, False,
                 retained_instance_ids=tuple(operation["instance_ids"]),
             )
+        if operation.get("schema") == SCHEMA_V2:
+            from .fixture_workflow import workflow_attempt_conflict
+
+            conflict = workflow_attempt_conflict(self.store, operation, ordered)
+            if conflict is not None:
+                return FixtureRecoveryResult(
+                    identifier, FixturePhase.UNCERTAIN.value, conflict, False,
+                    retained_instance_ids=tuple(record["instance_id"] for record in ordered),
+                )
         if _unproven_scratch(self.store, ordered):
             if (phase != FixturePhase.UNCERTAIN.value
                 or (operation.get("error") or {}).get("code") != "FIXTURE_RECORD_INVALID"
@@ -4140,10 +4149,36 @@ class FixtureRecovery:
                 identifier, phase, existing, False,
                 retained_instance_ids=tuple(record["instance_id"] for record in ordered),
             )
-        if phase == FixturePhase.LAUNCHING.value:
-            # The launch callback may already have started a process before a
-            # binding could be persisted. Never infer safe cleanup and never
-            # replay the launch; retain the durable pre-binding evidence.
+        if operation.get("schema") == SCHEMA_V2:
+            from .fixture_workflow import (
+                bindable_launch_identity,
+                workflow_attempt_launched,
+            )
+            if phase == FixturePhase.READY.value:
+                if workflow_attempt_launched(self.store, operation, ordered):
+                    return FixtureRecoveryResult(
+                        identifier, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False,
+                        retained_instance_ids=tuple(record["instance_id"] for record in ordered),
+                    )
+            if phase == FixturePhase.LAUNCHING.value:
+                identity = bindable_launch_identity(self.store, operation, ordered)
+                if identity is None:
+                    # The launch callback may already have started a process
+                    # before a matching durable binding existed. Never infer
+                    # safe cleanup and never replay the launch; retain the
+                    # durable pre-binding evidence.
+                    return FixtureRecoveryResult(
+                        identifier, phase, "FIXTURE_WORKLOAD_UNKNOWN", False,
+                        retained_instance_ids=tuple(record["instance_id"] for record in ordered),
+                    )
+                # Persist the exact attempt-backed identity before any
+                # inspection, quiescence or cleanup effect.
+                operation["workload"] = {"launched": True, "process": identity}
+                operation["phase"] = FixturePhase.ACTIVE.value
+                self.store.write_operation(operation)
+                phase = FixturePhase.ACTIVE.value
+                launched = True
+        elif phase == FixturePhase.LAUNCHING.value:
             return FixtureRecoveryResult(
                 identifier, phase, "FIXTURE_WORKLOAD_UNKNOWN", False,
                 retained_instance_ids=tuple(record["instance_id"] for record in ordered),
