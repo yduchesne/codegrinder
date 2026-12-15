@@ -19,7 +19,15 @@ from . import (
 )
 from .coding_reports import CodingReportError, verified_report
 from .fixture_coding import cleaned_pre_admission_retry
-from .step_results import StepResult
+from .fixture_lifecycle import (
+    SCHEMA_V2, FixtureLifecycleError, FixturePhase, FixtureRecovery,
+)
+from .fixture_verify import PENDING_KEY, FixtureVerifyError, classify_check_artifact
+from .fixture_workflow import (
+    CLAIM_KEY, RECOVERY_KEY, audit_is_lag_compatible, correlate_v2_operation,
+    persist_launch_binding, validate_cleaned_operation,
+)
+from .step_results import StepResult, StepExecutionError
 from .prompt_artifacts import PromptArtifactError, read_snapshot, validate_prompt_input
 from .preflight import preflight_failure_reason, safe_preflight_code
 from .selection import roadmap_hold_reason
@@ -27,6 +35,17 @@ from .recovery import (
     RecoveryError, preflight_retry_candidate, process_status, validate_attempt, worktree_snapshot,
     verification_retry_candidate, publication_recovery_candidate, initial_publication_retry_candidate,
 )
+
+
+def _leading_stop_code(reason: object) -> str | None:
+    if not isinstance(reason, str):
+        return None
+    text = reason
+    for prefix in ("StepExecutionError: ", "FixturePreparationError: ", "StopWorkflow: "):
+        if text.startswith(prefix):
+            text = text.removeprefix(prefix)
+    match = re.match(r"^([A-Z][A-Z0-9_]{2,79})(?=[:;\s]|$)", text)
+    return match.group(1) if match else None
 
 
 class RecoveryCoordinator:
@@ -377,6 +396,7 @@ class RecoveryCoordinator:
             ):
                 self.block(pid, "RECOVERY_PLAN_EVIDENCE_INVALID")
         if previous in {"CODE", "CODE_FIXUP"}:
+            self._require_fixture_cleaned(pid, record)
             if stage == "VERIFY":
                 result = self.completed_coding(pid, record)
                 if result is None:
@@ -391,6 +411,11 @@ class RecoveryCoordinator:
                 self.c.save()
             elif not ent.get("active_feedback"):
                 self.block(pid, "RECOVERY_CONTINUATION_FEEDBACK_MISSING")
+        if previous == "VERIFY":
+            pr = next(item for item in self.c.config["prs"] if item["id"] == pid)
+            if self._fixture_verify_linked(pid, pr, record):
+                self._require_fixture_cleaned(pid, record)
+                self._validate_pending_changed_verify(pr, record, ent)
         if previous == "PUBLISH":
             if not ent.get("pr_number") or not ent.get("published_head"):
                 self.block(pid, "RECOVERY_PUBLISH_EVIDENCE_MISSING")
@@ -439,6 +464,7 @@ class RecoveryCoordinator:
         if current["head"] != baseline.get("head") and original != "PUBLISH":
             self.block(pid, "RECOVERY_HEAD_CHANGED")
         if original in {"CODE", "CODE_FIXUP"}:
+            self._require_fixture_cleaned(pid, record)
             result = self.completed_coding(pid, record)
             if result is not None:
                 if current["head"] != baseline.get("head"):
@@ -492,6 +518,9 @@ class RecoveryCoordinator:
             if (current["fingerprint"] != baseline.get("fingerprint")
                     or current["dirty"] != baseline.get("dirty")):
                 self.block(pid, "RECOVERY_WORKTREE_CHANGED")
+            if original == "VERIFY" and self._fixture_verify_linked(pid, pr, record):
+                self._same_stage_verify_fixture(pr, record)
+                return
             if original in {"PLAN", "REVIEW"} and current["dirty"]:
                 self.block(pid, "RECOVERY_READONLY_STEP_DIRTY")
             if record.get("launch_state") in {"LAUNCHING", "LAUNCHED"} and record.get("process") is None:
@@ -811,12 +840,480 @@ class RecoveryCoordinator:
         self.c.logs.emit(retry_event, pr_id=pid, step=stage, state=stage,
                          disposition="SUCCEEDED", error_code=retry_code)
 
+    def _fixture_hard_stop(self, pid: str, code: str) -> NoReturn:
+        from .engine import StopWorkflow
+
+        safe = code if re.fullmatch(r"[A-Z][A-Z0-9_]{2,79}", code) else "FIXTURE_RECORD_INVALID"
+        entry = self.c.state.get("prs", {}).get(pid)
+        record = entry.get("execution") if isinstance(entry, dict) else None
+        if isinstance(record, dict):
+            self.block(pid, safe)
+        raise StopWorkflow(f"{safe}: {pid} requires manual fixture reconciliation")
+
+    def _fixture_pr_for_operation(self, operation: dict) -> str | None:
+        pid = operation.get("pr_id")
+        if isinstance(pid, str) and any(pr["id"] == pid for pr in self.c.config["prs"]):
+            return pid
+        if not isinstance(pid, str):
+            return None
+        for pr in self.c.config["prs"]:
+            entry = self.c.state.get("prs", {}).get(pr["id"], {})
+            execution = entry.get("execution") if isinstance(entry, dict) else None
+            if isinstance(execution, dict) and execution.get("id") == operation.get("operation_id"):
+                return pr["id"]
+        return None
+
+    def _reconcile_workflow_fixtures(self) -> None:
+        """Validate every fixture journal association before any recovery effect."""
+        runtime = getattr(self.c, "fixture_runtime", None)
+        if runtime is None:
+            return
+        store = runtime.manager.store
+        try:
+            operation_paths = store.operation_paths()
+            instance_paths = store.instance_paths()
+        except FixtureLifecycleError as exc:
+            raise self.c_stop(f"RECOVERY_FIXTURE_RECORD_INVALID: {exc.code}") from None
+        if not operation_paths and not instance_paths:
+            return
+        try:
+            from . import runner_lock
+
+            runner_lock.require(self.c.state_dir)
+        except Exception as exc:
+            from .engine import StopWorkflow
+
+            raise StopWorkflow(f"RECOVERY_FIXTURE_LOCK_REQUIRED: {exc}") from None
+        try:
+            scan = FixtureRecovery._scan_journal(store)
+        except FixtureLifecycleError as exc:
+            from .engine import StopWorkflow
+
+            raise StopWorkflow(f"RECOVERY_FIXTURE_RECORD_INVALID: {exc.code}") from None
+        if scan.anomalies or scan.affected:
+            pids: set[str] = set()
+            for result in scan.anomalies:
+                if isinstance(result.operation_id, str):
+                    operation = scan.operations.get(result.operation_id)
+                    if operation is not None:
+                        pid = self._fixture_pr_for_operation(operation)
+                        if pid is not None:
+                            pids.add(pid)
+            for operation_id in scan.affected:
+                operation = scan.operations.get(operation_id)
+                if operation is not None:
+                    pid = self._fixture_pr_for_operation(operation)
+                    if pid is not None:
+                        pids.add(pid)
+                for pr in self.c.config["prs"]:
+                    execution = self.c.state.get("prs", {}).get(pr["id"], {}).get("execution")
+                    if isinstance(execution, dict) and execution.get("id") == operation_id:
+                        pids.add(pr["id"])
+            if pids:
+                self._fixture_hard_stop(sorted(pids)[0], "FIXTURE_RECORD_INVALID")
+            from .engine import StopWorkflow
+
+            raise StopWorkflow(
+                "RECOVERY_FIXTURE_RECORD_INVALID: fixture journal contains a displaced, "
+                "duplicate or malformed claim"
+            )
+
+        correlations: dict[str, dict] = {}
+        loaded_correlations: dict[str, dict] = {}
+        for operation_id in sorted(scan.operations):
+            operation = scan.operations[operation_id]
+            if operation.get("schema") != SCHEMA_V2:
+                continue
+            records = scan.instances.get(operation_id, [])
+            try:
+                correlated = correlate_v2_operation(
+                    store, operation, records, state=self.c.state,
+                )
+            except FixtureLifecycleError as exc:
+                pid = self._fixture_pr_for_operation(operation)
+                if pid is not None:
+                    self._fixture_hard_stop(pid, exc.code)
+                from .engine import StopWorkflow
+
+                raise StopWorkflow(f"RECOVERY_FIXTURE_RECORD_INVALID: {exc.code}") from None
+            assert correlated is not None
+            correlations[operation_id] = correlated[0]
+            loaded_correlations[operation_id] = correlated[1]
+
+        recovery = FixtureRecovery(store=store, registry=runtime.manager.registry)
+        for operation_id in sorted(scan.operations):
+            operation = scan.operations[operation_id]
+            records = scan.instances.get(operation_id, [])
+            if operation.get("schema") == SCHEMA_V2:
+                correlation = correlations[operation_id]
+                # Ready operations must prove no launch; LAUNCHING binds only
+                # exact attempt evidence inside FixtureRecovery.
+                if operation.get("phase") == FixturePhase.READY.value:
+                    attempt = loaded_correlations[operation_id]["attempt"]
+                    if (
+                        attempt.get("launch_state") == "LAUNCHED"
+                        or attempt.get("process") is not None
+                    ):
+                        self._fixture_hard_stop(
+                            correlation["pr_id"], "FIXTURE_RECORD_INVALID"
+                        )
+                if operation.get("phase") == FixturePhase.LAUNCHING.value:
+                    loaded = loaded_correlations[operation_id]
+                    attempt, audit = loaded["attempt"], loaded["audit"]
+                    if (
+                        loaded["from_state"]
+                        and attempt.get("launch_state") == "LAUNCHED"
+                        and attempt.get("process") is not None
+                    ):
+                        if audit is None:
+                            # Missing audit cannot prove the binding; leave
+                            # the operation LAUNCHING so recovery retains UNKNOWN.
+                            pass
+                        elif not audit_is_lag_compatible(audit, attempt):
+                            self._fixture_hard_stop(
+                                correlation["pr_id"], "FIXTURE_RECORD_INVALID"
+                            )
+                        else:
+                            try:
+                                current = store.read_operation(operation_id)
+                                if current is None:
+                                    raise FixtureLifecycleError("FIXTURE_OPERATION_NOT_FOUND")
+                                persist_launch_binding(store, current, attempt["process"])
+                            except FixtureLifecycleError as exc:
+                                self._fixture_hard_stop(correlation["pr_id"], exc.code)
+                try:
+                    results = recovery.reconcile(operation_id=operation_id)
+                except FixtureLifecycleError as exc:
+                    pid = self._fixture_pr_for_operation(operation)
+                    if pid is not None:
+                        self._fixture_hard_stop(pid, exc.code)
+                    from .engine import StopWorkflow
+
+                    raise StopWorkflow(f"RECOVERY_FIXTURE_RECORD_INVALID: {exc.code}") from None
+                result = results[0]
+                if not result.cleaned:
+                    pid = self._fixture_pr_for_operation(operation)
+                    code = result.code or "FIXTURE_RECOVERY_REQUIRED"
+                    if pid is not None:
+                        self._fixture_hard_stop(pid, code)
+                    from .engine import StopWorkflow
+
+                    raise StopWorkflow(f"{code}: fixture operation {operation_id} is unreconciled")
+                try:
+                    current = store.read_operation(operation_id)
+                    if current is None:
+                        raise FixtureLifecycleError("FIXTURE_OPERATION_NOT_FOUND")
+                    validate_cleaned_operation(store, current)
+                    fresh_records = []
+                    for instance_id in current["instance_ids"]:
+                        record = store.read_instance(instance_id)
+                        if record is None:
+                            raise FixtureLifecycleError("FIXTURE_RECORD_INVALID")
+                        fresh_records.append(record)
+                    corroborated = correlate_v2_operation(
+                        store, current, fresh_records, state=self.c.state,
+                    )
+                    assert corroborated is not None
+                    public, _loaded = corroborated
+                except FixtureLifecycleError as exc:
+                    pid = self._fixture_pr_for_operation(operation)
+                    if pid is not None:
+                        self._fixture_hard_stop(pid, exc.code)
+                    from .engine import StopWorkflow
+
+                    raise StopWorkflow(f"RECOVERY_FIXTURE_RECORD_INVALID: {exc.code}") from None
+                attempt = self._fixture_current_attempt(public["pr_id"], operation_id)
+                if isinstance(attempt, dict):
+                    try:
+                        redacted = store.redacted_operation(operation_id)
+                    except FixtureLifecycleError as exc:
+                        self._fixture_hard_stop(public["pr_id"], exc.code)
+                    attempt[RECOVERY_KEY] = {
+                        **public,
+                        "phase": FixturePhase.CLEANED.value,
+                        "disposition": "CLEANED",
+                        "cleaned_instance_ids": list(result.cleaned_instance_ids),
+                        "retained_instance_ids": [],
+                    }
+                    attempt["fixture_operation"] = redacted
+                    try:
+                        self.c._save_attempt(public["pr_id"])
+                    except Exception as exc:
+                        self._fixture_hard_stop(
+                            public["pr_id"],
+                            "FIXTURE_RECORD_INVALID" if not isinstance(exc, FixtureLifecycleError)
+                            else exc.code,
+                        )
+            else:
+                try:
+                    results = recovery.reconcile(operation_id=operation_id)
+                except FixtureLifecycleError as exc:
+                    from .engine import StopWorkflow
+
+                    raise StopWorkflow(f"RECOVERY_FIXTURE_RECORD_INVALID: {exc.code}") from None
+                result = results[0]
+                if not result.cleaned:
+                    pid = self._fixture_pr_for_operation(operation)
+                    code = result.code or "FIXTURE_RECOVERY_REQUIRED"
+                    if pid is not None:
+                        self._fixture_hard_stop(pid, code)
+                    from .engine import StopWorkflow
+
+                    raise StopWorkflow(f"{code}: fixture operation {operation_id} is unreconciled")
+
+    def _fixture_current_attempt(self, pid: str, attempt_id: str) -> dict | None:
+        entry = self.c.state.get("prs", {}).get(pid)
+        if not isinstance(entry, dict):
+            return None
+        record = entry.get("execution")
+        if isinstance(record, dict) and record.get("id") == attempt_id:
+            return record
+        return None
+
+    def c_stop(self, message: str) -> Exception:
+        from .engine import StopWorkflow
+
+        return StopWorkflow(message)
+
+    def _require_fixture_cleaned(self, pid: str, record: dict) -> dict | None:
+        runtime = getattr(self.c, "fixture_runtime", None)
+        if runtime is None:
+            return None
+        attempt_id = record.get("id")
+        if not isinstance(attempt_id, str) or not attempt_id:
+            return None
+        claimed = any(
+            record.get(key) is not None
+            for key in (
+                CLAIM_KEY, "fixture_operation", "fixture_pre_admission_failure",
+                "fixture_verify_failure", "fixture_verify_admission", PENDING_KEY,
+            )
+        )
+        try:
+            operation = self.c._fixture_operation_cleaned(
+                pid, attempt_id, require_claimed=False,
+            )
+        except FixtureLifecycleError as exc:
+            self._fixture_hard_stop(pid, exc.code)
+        if operation is None:
+            if claimed:
+                pre_effect = (
+                    record.get(CLAIM_KEY) is not None
+                    and record.get("launch_state") == "NOT_STARTED"
+                    and record.get("process") is None
+                    and record.get("result") is None
+                    and record.get("fixture_pre_admission_failure") is None
+                    and record.get("fixture_verify_failure") is None
+                    and record.get("fixture_verify_admission") is None
+                    and PENDING_KEY not in record
+                )
+                if not pre_effect:
+                    self._fixture_hard_stop(pid, "FIXTURE_OPERATION_NOT_FOUND")
+            return None
+        return operation
+
+    def _fixture_verify_linked(self, pid: str, pr: dict, record: dict) -> bool:
+        if getattr(self.c, "fixture_runtime", None) is None:
+            return False
+        return bool(
+            pr.get("fixtures")
+            or any(
+                record.get(key) is not None
+                for key in (
+                    CLAIM_KEY, "fixture_operation", "fixture_verify_admission",
+                    "fixture_verify_failure", PENDING_KEY,
+                )
+            )
+        )
+
+    def _validate_pending_changed_verify(self, pr: dict, record: dict, entry: dict) -> None:
+        pid = pr["id"]
+        pending = record.get(PENDING_KEY)
+        if pending is None:
+            self._fixture_hard_stop(pid, "RECOVERY_VERIFY_RESULT_UNPROVEN")
+        try:
+            artifacts, summary = self.c._validate_pending_verify_result(
+                pr, self.c.wt(pid), record, pending,
+            )
+        except (FixtureLifecycleError, FixtureVerifyError) as exc:
+            code = getattr(exc, "code", "FIXTURE_VALIDATION_FAILED")
+            self._fixture_hard_stop(pid, code if isinstance(code, str) else "FIXTURE_VALIDATION_FAILED")
+        classes = [classify_check_artifact(artifact)[0] for artifact in artifacts]
+        if summary.get("status") == "FAILED" or any(
+            item in ("ENVIRONMENT", "UNKNOWN") for item in classes
+        ):
+            self._fixture_hard_stop(pid, "RECOVERY_VERIFY_RESULT_CONFLICT")
+        expected_negative = any(item == "NEGATIVE" for item in classes) or summary.get("status") == "FAILED"
+        result = record.get("step_result")
+        if not isinstance(result, dict):
+            self._fixture_hard_stop(pid, "RECOVERY_STEP_RESULT_INVALID")
+        try:
+            parsed = StepResult(**result)
+        except (TypeError, ValueError):
+            self._fixture_hard_stop(pid, "RECOVERY_STEP_RESULT_INVALID")
+        stage_after = entry.get("stage")
+        if expected_negative:
+            valid = (
+                stage_after == "REPLAN"
+                and parsed.stage == "VERIFY"
+                and parsed.execution_status == "SUCCEEDED"
+                and parsed.functional_outcome == "NEGATIVE"
+                and parsed.verdict == "CHECKS_FAILED"
+            )
+        else:
+            valid = (
+                stage_after == "PUBLISH"
+                and parsed.stage == "VERIFY"
+                and parsed.execution_status == "SUCCEEDED"
+                and parsed.functional_outcome == "POSITIVE"
+                and parsed.verdict == "CHECKS_PASSED"
+            )
+        if not valid:
+            self._fixture_hard_stop(pid, "RECOVERY_VERIFY_RESULT_CONFLICT")
+
+    def _same_stage_verify_fixture(self, pr: dict, record: dict) -> None:
+        pid = pr["id"]
+        operation = self._require_fixture_cleaned(pid, record)
+        process = record.get("process")
+        launched_attempt = record.get("launch_state") == "LAUNCHED" or process is not None
+        op_launched = isinstance(operation, dict) and (
+            (operation.get("workload") or {}).get("launched") is True
+        )
+        if launched_attempt or op_launched:
+            if record.get(PENDING_KEY) is None:
+                self._fixture_hard_stop(pid, "RECOVERY_VERIFY_RESULT_UNPROVEN")
+            try:
+                failed = self.c._recover_verify_pending_result(pr, record)
+            except FixtureVerifyError:
+                self._fixture_hard_stop(pid, "RECOVERY_VERIFY_RESULT_INVALID")
+            except FixtureLifecycleError as exc:
+                self._fixture_hard_stop(pid, exc.code)
+            except StepExecutionError as exc:
+                self.c._record_step_result(
+                    pid, stage="VERIFY", execution_status="FAILED",
+                    failure_category=exc.failure_category, error_code=exc.code,
+                )
+                self.c._finish_attempt(pid, "FAILED", exc.code)
+                self.c.stop(pid, f"StepExecutionError: {exc}")
+                return
+            if record.get("step_result") is not None:
+                self._fixture_hard_stop(pid, "RECOVERY_VERIFY_RESULT_CONFLICT")
+            self.c._finalize_verify(pid, record["id"], failed)
+            self.resolved(pid, "VERIFY_RESULT_RECONCILED", retry=False)
+            return
+        if record.get("launch_state") in {"LAUNCHING", "LAUNCHED"} and process is None:
+            self.resolved(pid, "SAFE_STEP_RETRY", retry=True)
+            return
+        if record.get("launch_state") == "NOT_STARTED" and process is None:
+            self.resolved(pid, "SAFE_STEP_RETRY", retry=True)
+            return
+        self.block(pid, "RECOVERY_AGENT_PROCESS_UNKNOWN")
+
+    def _fixture_verify_prelaunch_retry(self, pid: str, record: dict) -> bool:
+        from .engine import StopWorkflow, git
+
+        runtime = getattr(self.c, "fixture_runtime", None)
+        if runtime is None or record.get("stage") != "VERIFY":
+            return False
+        entry = self.c.entry(pid)
+        if (
+            record.get("status") != "FAILED"
+            or record.get("launch_state") != "NOT_STARTED"
+            or record.get("process") is not None
+            or record.get("result") is not None
+            or record.get("recovery") is not None
+            or not isinstance(record.get("fixture_verify_failure"), dict)
+            or entry.get("published_head") is not None
+            or entry.get("superseded_by") is not None
+        ):
+            return False
+        aid = record.get("id")
+        counter = entry.get("attempt_counter")
+        if (
+            not isinstance(aid, str)
+            or type(counter) is not int
+            or counter < 1
+            or aid != f"{pid}-{counter:08d}"
+            or record.get("pr_id") != pid
+            or record.get("stage_after") != "VERIFY"
+        ):
+            return False
+        history = entry.get("history")
+        if not isinstance(history, list) or any(not isinstance(item, dict) for item in history):
+            return False
+        if entry.get("stage") == "STOPPED":
+            last = history[-1] if history else None
+            reason = entry.get("stopped_reason")
+            if (
+                not isinstance(last, dict)
+                or last.get("from") != "VERIFY"
+                or last.get("to") != "STOPPED"
+                or last.get("reason") != reason
+                or not isinstance(reason, str)
+                or _leading_stop_code(reason) != record.get("reason_code")
+            ):
+                return False
+        elif entry.get("stage") != "VERIFY" or entry.get("stopped_reason") is not None:
+            return False
+        audit = self.c._attempt_path(pid, aid)
+        try:
+            audited = json.loads(read_snapshot(audit, limit=1024 * 1024))
+        except (PromptArtifactError, OSError, ValueError, RuntimeError):
+            return False
+        if audited != record:
+            return False
+        try:
+            result = StepResult(**record["step_result"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        history_results = entry.get("step_results")
+        if (
+            result.stage != "VERIFY"
+            or result.step != "verify"
+            or result.attempt_id != aid
+            or result.execution_status != "FAILED"
+            or result.error_code != record.get("reason_code")
+            or entry.get("last_step_result") != record["step_result"]
+            or not isinstance(history_results, list)
+            or any(not isinstance(item, dict) for item in history_results)
+            or [item for item in history_results if item.get("attempt_id") == aid]
+                != [record["step_result"]]
+        ):
+            return False
+        failure = record.get("fixture_verify_failure")
+        if not isinstance(failure, dict) or failure.get("operation_id") not in (None, aid):
+            return False
+        # Require the linked operation (if any) to be fully cleaned.
+        self._require_fixture_cleaned(pid, record)
+        baseline = record.get("baseline")
+        wt = self.c.wt(pid)
+        if not isinstance(baseline, dict) or record.get("worktree") != str(wt):
+            return False
+        try:
+            if wt.resolve() != wt or not (wt / ".git").exists():
+                return False
+            if git(wt, "branch", "--show-current") != self.c._branch(pid):
+                return False
+            if worktree_snapshot(wt, git) != baseline:
+                return False
+        except (RecoveryError, OSError, ValueError, StopWorkflow):
+            return False
+        if entry.get("stage") == "STOPPED":
+            entry.pop("stopped_reason", None)
+            self.c.transition(pid, "VERIFY", f"RECOVERY_VERIFY_PRELAUNCH_RETRY: {aid}")
+        self.c._failed_attempt_retries[pid] = aid
+        self.c.logs.emit("RECOVERY_VERIFY_PRELAUNCH_RETRY", pr_id=pid, step="verify",
+                         state="VERIFY", disposition="SUCCEEDED")
+        return True
+
     def _fixture_pre_admission_retry(self, pid: str, record: dict) -> bool:
         """Allow a normal locked retry only after a CLEANED fixture preparation.
 
         No admission, result, process or worktree change may exist. A changed
         definition, unknown cleanup or published work never takes this path.
         """
+        from .engine import git
+
         runtime = getattr(self.c, "fixture_runtime", None)
         if runtime is None:
             return False
@@ -824,21 +1321,56 @@ class RecoveryCoordinator:
         if (entry.get("published_head") is not None or entry.get("pending_coding_recovery") is not None
                 or entry.get("superseded_by") is not None):
             return False
+        if record.get("status") != "FAILED" or record.get("recovery") is not None:
+            return False
         marker = record.get("fixture_pre_admission_failure")
         if not isinstance(marker, dict):
             return False
         operation_id = marker.get("operation_id")
-        if not isinstance(operation_id, str):
+        if not isinstance(operation_id, str) or operation_id != record.get("id"):
             return False
+        if record.get("stage") not in ("CODE", "CODE_FIXUP"):
+            return False
+        if entry.get("stage") == "STOPPED":
+            history = entry.get("history")
+            last = history[-1] if isinstance(history, list) and history else None
+            reason = entry.get("stopped_reason")
+            if (
+                not isinstance(last, dict)
+                or last.get("from") != record.get("stage")
+                or last.get("to") != "STOPPED"
+                or last.get("reason") != reason
+                or not isinstance(reason, str)
+                or _leading_stop_code(reason) != record.get("reason_code")
+            ):
+                return False
+        elif entry.get("stage") != record.get("stage") or entry.get("stopped_reason") is not None:
+            return False
+        store = runtime.manager.store
         try:
-            operation = runtime.manager.store.read_operation(operation_id)
+            operation = store.read_operation(operation_id)
+            if operation is None:
+                return False
+            records = []
+            for instance_id in operation.get("instance_ids", []):
+                item = store.read_instance(instance_id)
+                if item is None:
+                    return False
+                records.append(item)
+            if operation.get("schema") == SCHEMA_V2:
+                correlated = correlate_v2_operation(
+                    store, operation, records, state=self.c.state,
+                )
+                if correlated is None:
+                    return False
+                validate_cleaned_operation(store, operation)
+            elif operation.get("phase") != FixturePhase.CLEANED.value:
+                return False
         except (OSError, ValueError, RuntimeError):
             return False
         baseline = record.get("baseline")
         if not isinstance(baseline, dict):
             return False
-        from .engine import git
-
         try:
             current = worktree_snapshot(self.c.wt(pid), git)
         except (RecoveryError, OSError, ValueError):
@@ -853,6 +1385,10 @@ class RecoveryCoordinator:
             worktree_unchanged=current == baseline,
         ):
             return False
+        if entry.get("stage") == "STOPPED":
+            entry.pop("stopped_reason", None)
+            self.c.transition(pid, record["stage"],
+                              f"FIXTURE_PRE_ADMISSION_RETRY: {record['id']}")
         self.c._failed_attempt_retries[pid] = record["id"]
         self.c.logs.emit("FIXTURE_PRE_ADMISSION_RETRY", pr_id=pid, step=record.get("stage", ""),
                          state=entry.get("stage", ""), disposition="SUCCEEDED")
@@ -860,6 +1396,7 @@ class RecoveryCoordinator:
 
     def reconcile(self) -> None:
         """No agent is invoked until all RUNNING attempts have been resolved."""
+        self._reconcile_workflow_fixtures()
         for pr in self.c.config["prs"]:
             pid = pr["id"]
             ent = self.c.state["prs"].get(pid, {})
@@ -938,9 +1475,11 @@ class RecoveryCoordinator:
             if hosted_ci.retry_authorized_poll(self.c, pr, record):
                 continue
             if isinstance(record, dict) and record.get("status") == "FAILED":
+                if self._fixture_pre_admission_retry(pid, record):
+                    continue
+                if self._fixture_verify_prelaunch_retry(pid, record):
+                    continue
                 if ent.get("stage") == record.get("stage"):
-                    if self._fixture_pre_admission_retry(pid, record):
-                        continue
                     from .engine import StopWorkflow
                     raise StopWorkflow(f"RECOVERY_FAILED_ATTEMPT_REQUIRES_RECONCILIATION: {pid}")
             if not isinstance(record, dict) or record.get("status") != "RUNNING":

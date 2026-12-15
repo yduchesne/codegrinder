@@ -1,0 +1,899 @@
+"""Deterministic workflow interruption, correction and cleanup recovery tests.
+
+The fixture manager/provider/publication/attempt journals, real Git worktree,
+real check child processes and durable private artifacts are production code.
+Only external fixture services and model adapters are small deterministic
+test doubles; real Podman/RustFS qualification is the separate host gate.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from codegrinder import engine, fixture_lifecycle
+from codegrinder.fixture_lifecycle import FixturePhase, FixtureStore
+from codegrinder.fixture_verify import PENDING_KEY
+from codegrinder.recovery import process_identity, process_status
+from codegrinder.recovery_runner import RecoveryCoordinator
+
+from fixture_podman_support import GitRepo, make_repo
+from test_fixture_coding import (
+    FakeExternalProvider, HealthServer, RecordingCoder, _PROBE_RECEIPT_ENV,
+    _CHILD_RECEIPT_ENV, _ambient, _fake_native_coding_cli, _runtime, _spec,
+)
+from codegrinder.adapters.pi import PiAdapter
+from codegrinder.coding_settings import BackoffSettings, CodingSettings
+from dataclasses import replace
+from test_fixture_verify import (
+    _begin, _finish, _orchestrator, _patch_scope, _py, _verify,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+CHILD = Path(__file__).resolve().parent / "fixture_workflow_child.py"
+
+
+def _reconcile(orchestrator):
+    with engine.single_runner(orchestrator.state_dir):
+        RecoveryCoordinator(orchestrator).reconcile()
+
+
+def _state_text(state: Path) -> str:
+    parts = []
+    for path in state.rglob("*"):
+        if path.is_file():
+            try:
+                parts.append(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError):
+                continue
+    return "\n".join(parts)
+
+
+def _write_worktree(repo_root: Path, state: Path, pid: str) -> Path:
+    wt = state / "worktrees" / pid
+    if not wt.exists():
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "add", "-q",
+             "-b", f"prflow/{pid}", str(wt)],
+            check=True, capture_output=True,
+        )
+    return wt
+
+
+def _run_child(case: Path, endpoint: str, checks: list[str], stage: str, fault: str):
+    environment = dict(os.environ)
+    tests = str(ROOT / "tests")
+    environment["PYTHONPATH"] = tests + (
+        os.pathsep + environment["PYTHONPATH"] if environment.get("PYTHONPATH") else ""
+    )
+    return subprocess.run(
+        [sys.executable, str(CHILD), "--case", str(case), "--endpoint", endpoint,
+         "--checks", json.dumps(checks), "--stage", stage, "--fault", fault],
+        cwd=ROOT, env=environment, capture_output=True, text=True, timeout=120,
+    )
+
+
+def _setup_case(tmp_path: Path, monkeypatch, checks: list[str], *, stage="VERIFY"):
+    _patch_scope(monkeypatch)
+    case = tmp_path / "case"
+    case.mkdir()
+    repo = make_repo(case)
+    return case, repo
+
+
+def _fresh(case: Path, repo, provider):
+    gitrepo = GitRepo(repo.root)
+    runtime = _runtime(case, gitrepo, provider, _ambient("http://127.0.0.1:1"))
+    return _orchestrator(case, gitrepo, _spec(), runtime, RecordingCoder(), checks=[]), runtime
+
+
+def _prepare_ready_operation(orchestrator, runtime, repo, pid: str, stage: str):
+    record = orchestrator.entry(pid)["execution"]
+    attempt_id = record["id"]
+    orchestrator._record_fixture_claim(
+        pid, attempt_id, stage, ["rustfs"], repo.selection(),
+    )
+    return runtime.manager.prepare_v2(
+        operation_id=attempt_id,
+        pr_id=pid,
+        stage=stage,
+        fixture_ids=["rustfs"],
+        specs={"rustfs": _spec()},
+        selection=repo.selection(),
+        attestor=runtime.attestor,
+        allocator=runtime.allocator,
+        ambient=_ambient("http://127.0.0.1:1"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# T1: exact workflow/fixture correlation before provider effects
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mutation", [
+    "wrong_pr", "wrong_stage", "wrong_attempt", "duplicate_operation",
+    "changed_spec_pin", "missing_instance",
+])
+def test_t1_correlation_rejection_has_no_provider_effect(tmp_path, monkeypatch, mutation):
+    _patch_scope(monkeypatch)
+    check = _py("print('ok')")
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        case = tmp_path / mutation
+        case.mkdir()
+        repo = make_repo(case)
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        orchestrator = _orchestrator(case, repo, _spec(), runtime, RecordingCoder(), checks=[check])
+        attempt_id = _begin(orchestrator, repo.root)
+        _verify(orchestrator, repo.root)
+        _finish(orchestrator)
+        store = FixtureStore(case / "state")
+        operation = store.read_operation(attempt_id)
+        assert operation is not None and operation["phase"] == FixturePhase.CLEANED.value
+        instance_id = operation["instance_ids"][0]
+        instance = store.read_instance(instance_id)
+        assert instance is not None
+        provider.calls.clear()
+
+        with engine.single_runner(case / "state"):
+            if mutation == "wrong_pr":
+                store.write_operation({**operation, "pr_id": "OTHER"})
+            elif mutation == "wrong_stage":
+                store.write_operation({**operation, "stage": "CODE_FIXUP"})
+            elif mutation == "wrong_attempt":
+                # A copied record under another canonical path is an orphan/duplicate claim.
+                other = dict(operation, operation_id="P1-00000099")
+                path = store.operation_path(other["operation_id"])
+                path.write_text(json.dumps(other, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+                os.chmod(path, 0o600)
+            elif mutation == "duplicate_operation":
+                duplicate = store.operations / "duplicate.json"
+                duplicate.write_text(json.dumps(operation, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+                os.chmod(duplicate, 0o600)
+            elif mutation == "changed_spec_pin":
+                store.write_instance({**instance, "spec_sha256": "0" * 64})
+            elif mutation == "missing_instance":
+                store.instance_path(instance_id).unlink()
+
+        with pytest.raises(engine.StopWorkflow):
+            _reconcile(orchestrator)
+        assert provider.calls == []
+        # No new attempt or check marker was launched.
+        assert orchestrator.entry("P1")["attempt_counter"] == 1
+        folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+        assert sorted(path.name for path in folder.glob("check-*.json")) == ["check-0.json"]
+
+
+def test_t1_clean_operation_with_contradictory_scratch_or_cleanup_is_rejected(tmp_path, monkeypatch):
+    _patch_scope(monkeypatch)
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        orchestrator = _orchestrator(case, repo, _spec(), runtime, RecordingCoder(),
+                                     checks=[_py("print('ok')")])
+        attempt_id = _begin(orchestrator, repo.root)
+        _verify(orchestrator, repo.root)
+        _finish(orchestrator)
+        store = FixtureStore(case / "state")
+        operation = store.read_operation(attempt_id)
+        instance = store.read_instance(operation["instance_ids"][0])
+        provider.calls.clear()
+        # Contradictory operation cleanup disposition while the journal says CLEANED.
+        with engine.single_runner(case / "state"):
+            store.write_operation({
+                **operation,
+                "cleanup": {"cleaned_instance_ids": [], "retained_instance_ids": [instance["instance_id"]]},
+            })
+        with pytest.raises(engine.StopWorkflow):
+            _reconcile(orchestrator)
+        assert provider.calls == []
+        assert store.read_operation(attempt_id)["phase"] == FixturePhase.CLEANED.value
+
+
+def test_t1_current_config_change_uses_original_pins_without_new_provider_effects(tmp_path, monkeypatch):
+    _patch_scope(monkeypatch)
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        orchestrator = _orchestrator(case, repo, _spec(), runtime, RecordingCoder(),
+                                     checks=[_py("print('ok')")])
+        wt = _write_worktree(repo.root, case / "state", "P1")
+        orchestrator.transition("P1", "CODE", "test")
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", wt)
+        attempt_id = orchestrator.entry("P1")["execution"]["id"]
+        with engine.single_runner(case / "state"):
+            session = _prepare_ready_operation(orchestrator, runtime, repo, "P1", "CODE")
+            assert session.operation_id == attempt_id
+        operation = FixtureStore(case / "state").read_operation(attempt_id)
+        assert operation["phase"] == FixturePhase.READY.value
+        provider.calls.clear()
+        # Current configuration changes after the operation was journaled.
+        from dataclasses import replace
+        changed = replace(_spec(), exports={**_spec().exports, "NEW_FIXTURE_EXPORT": "${namespace}"})
+        orchestrator.context = engine.WorkflowContext(
+            repo.root, case / "roadmap.md", case / "state", guide=case / "guide.md",
+            fixture_specs={"rustfs": changed},
+        )
+        # Recovery uses the original pinned spec; borrowed cleanup only releases
+        # scratch and never provisions the changed declaration.
+        _reconcile(orchestrator)
+        assert FixtureStore(case / "state").read_operation(attempt_id)["phase"] == FixturePhase.CLEANED.value
+        assert provider.calls == []
+        assert orchestrator.entry("P1")["execution"]["fixture_recovery"]["phase"] == "CLEANED"
+
+
+# ---------------------------------------------------------------------------
+# T2: launch windows bind only exact durable identity; never replay
+# ---------------------------------------------------------------------------
+
+
+def _launching_case(tmp_path, monkeypatch, *, attempt_launch="LAUNCHED", process_alive=False,
+                    audit_override=None):
+    _patch_scope(monkeypatch)
+    health = HealthServer()
+    health.__enter__()
+    provider = FakeExternalProvider()
+    case = tmp_path / "case"
+    case.mkdir()
+    repo = make_repo(case)
+    runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+    orchestrator = _orchestrator(case, repo, _spec(), runtime, RecordingCoder(),
+                                 checks=[_py("print('ok')")])
+    wt = _write_worktree(repo.root, case / "state", "P1")
+    orchestrator.transition("P1", "CODE", "test")
+    orchestrator._begin_attempt("P1", "CODE")
+    orchestrator._capture_baseline("P1", wt)
+    attempt_id = orchestrator.entry("P1")["execution"]["id"]
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)" if process_alive else "pass"],
+        start_new_session=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    identity = process_identity(child.pid)
+    if not process_alive:
+        child.wait(timeout=10)
+    with engine.single_runner(case / "state"):
+        session = _prepare_ready_operation(orchestrator, runtime, repo, "P1", "CODE")
+        store = FixtureStore(case / "state")
+        operation = store.read_operation(attempt_id)
+        store.write_operation({**operation, "phase": FixturePhase.LAUNCHING.value})
+    if attempt_launch == "LAUNCHED":
+        orchestrator._update_attempt("P1", launch_state="LAUNCHED", process=identity)
+    elif attempt_launch == "LAUNCHING":
+        orchestrator._update_attempt("P1", launch_state="LAUNCHING", process=None)
+    if audit_override is not None:
+        audit = json.loads(orchestrator._attempt_path("P1", attempt_id).read_text())
+        audit.update(audit_override)
+        orchestrator._attempt_path("P1", attempt_id).write_text(json.dumps(audit, sort_keys=True))
+    provider.calls.clear()
+    return (case, repo, orchestrator, runtime, provider, attempt_id, identity,
+            session, health, child)
+
+
+def test_t2_launching_binds_exact_attempt_identity_and_cleans_before_outcome(tmp_path, monkeypatch):
+    case, repo, orchestrator, runtime, provider, attempt_id, identity, _session, health, child = _launching_case(
+        tmp_path, monkeypatch, attempt_launch="LAUNCHED", process_alive=False,
+    )
+    try:
+        with pytest.raises(engine.StopWorkflow, match="RECOVERY_CODING_OUTCOME_UNKNOWN"):
+            _reconcile(orchestrator)
+    finally:
+        health.__exit__(None, None, None)
+    store = FixtureStore(case / "state")
+    operation = store.read_operation(attempt_id)
+    assert operation["phase"] == FixturePhase.CLEANED.value
+    assert operation["workload"] == {"launched": True, "process": identity}
+    assert process_status(identity) == "EXITED"
+    assert provider.calls == []
+    execution = orchestrator.entry("P1")["execution"]
+    assert execution["fixture_operation"]["phase"] == FixturePhase.CLEANED.value
+    assert execution["fixture_recovery"]["operation_id"] == attempt_id
+    assert orchestrator.entry("P1")["step_attempt_counts"]["code"] == 0
+
+
+@pytest.mark.parametrize("attempt_launch,audit_override,expected", [
+    ("LAUNCHING", None, "FIXTURE_WORKLOAD_UNKNOWN"),
+    ("LAUNCHED", {"process": {"pid": 1, "boot_id": "00000000-0000-0000-0000-000000000000",
+                              "start_ticks": "1"}}, "FIXTURE_RECORD_INVALID"),
+])
+def test_t2_unproven_or_conflicting_launch_identity_is_retained_without_effect(
+    tmp_path, monkeypatch, attempt_launch, audit_override, expected,
+):
+    case, repo, orchestrator, runtime, provider, attempt_id, identity, _session, health, child = _launching_case(
+        tmp_path, monkeypatch, attempt_launch=attempt_launch,
+        process_alive=False, audit_override=audit_override,
+    )
+    try:
+        with pytest.raises(engine.StopWorkflow, match=expected):
+            _reconcile(orchestrator)
+    finally:
+        health.__exit__(None, None, None)
+    operation = FixtureStore(case / "state").read_operation(attempt_id)
+    assert operation["phase"] == FixturePhase.LAUNCHING.value
+    assert operation["workload"] == {"launched": False, "process": None}
+    assert provider.calls == []
+
+
+def test_t2_active_process_retains_uncertain_and_never_destroys(tmp_path, monkeypatch):
+    case, repo, orchestrator, runtime, provider, attempt_id, identity, _session, health, child = _launching_case(
+        tmp_path, monkeypatch, attempt_launch="LAUNCHED", process_alive=True,
+    )
+    try:
+        with pytest.raises(engine.StopWorkflow, match="FIXTURE_WORKLOAD_ACTIVE"):
+            _reconcile(orchestrator)
+        operation = FixtureStore(case / "state").read_operation(attempt_id)
+        assert operation["phase"] == FixturePhase.ACTIVE.value
+        assert operation["workload"]["process"] == identity
+        assert process_status(identity) == "ACTIVE"
+        assert provider.calls == []
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+        health.__exit__(None, None, None)
+
+
+def test_t2_ready_operation_contradicting_attempt_launch_is_rejected(tmp_path, monkeypatch):
+    _patch_scope(monkeypatch)
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        orchestrator = _orchestrator(case, repo, _spec(), runtime, RecordingCoder(),
+                                     checks=[_py("print('ok')")])
+        wt = _write_worktree(repo.root, case / "state", "P1")
+        orchestrator.transition("P1", "VERIFY", "test")
+        orchestrator._begin_attempt("P1", "VERIFY")
+        orchestrator._capture_baseline("P1", wt)
+        attempt_id = orchestrator.entry("P1")["execution"]["id"]
+        child = subprocess.Popen(["true"], start_new_session=True)
+        identity = process_identity(child.pid)
+        child.wait(timeout=10)
+        with engine.single_runner(case / "state"):
+            _prepare_ready_operation(orchestrator, runtime, repo, "P1", "VERIFY")
+        orchestrator._update_attempt("P1", launch_state="LAUNCHED", process=identity)
+        provider.calls.clear()
+        with pytest.raises(engine.StopWorkflow, match="FIXTURE_RECORD_INVALID"):
+            _reconcile(orchestrator)
+        operation = FixtureStore(case / "state").read_operation(attempt_id)
+        assert operation["phase"] == FixturePhase.READY.value
+        assert provider.calls == []
+
+
+# ---------------------------------------------------------------------------
+# T4/T5: pending VERIFY result recovery, no replay, correction preservation
+# ---------------------------------------------------------------------------
+
+
+def _crash_verify(tmp_path, checks, fault="after_pending_before_cleanup"):
+    with HealthServer() as health:
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        completed = _run_child(case, health.endpoint, checks, "VERIFY", fault)
+        assert completed.returncode == 73, (completed.returncode, completed.stdout, completed.stderr)
+        return case, repo, health
+
+
+def test_t4_positive_pending_result_finalizes_once_after_cleanup(tmp_path, monkeypatch):
+    _patch_scope(monkeypatch)
+    marker = tmp_path / "child-invocations"
+    check = _py(
+        "import pathlib; "
+        f"p=pathlib.Path({str(marker)!r}); "
+        "p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1'); "
+        "print('ok')"
+    )
+    with HealthServer() as health:
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        completed = _run_child(case, health.endpoint, [check], "VERIFY",
+                               "after_pending_before_cleanup")
+        assert completed.returncode == 73, (completed.returncode, completed.stdout, completed.stderr)
+        store = FixtureStore(case / "state")
+        state = json.loads((case / "state" / "state.json").read_text())
+        rec = state["prs"]["P1"]["execution"]
+        attempt_id = rec["id"]
+        assert rec[PENDING_KEY]["checks"][0]["classification"] == "PASS"
+        assert store.read_operation(attempt_id)["phase"] == FixturePhase.QUIESCING.value
+        assert marker.read_text() == "1"
+        provider = FakeExternalProvider()
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        fresh = _orchestrator(case, repo, _spec(), runtime, RecordingCoder(), checks=[check])
+        _reconcile(fresh)
+        entry = fresh.entry("P1")
+        assert entry["stage"] == "PUBLISH"
+        assert entry["latest_verify_attempt"] == attempt_id
+        assert entry["execution"]["status"] == "RECOVERED"
+        assert entry["execution"]["fixture_recovery"]["disposition"] == "CLEANED"
+        assert store.read_operation(attempt_id)["phase"] == FixturePhase.CLEANED.value
+        assert marker.read_text() == "1"
+        assert provider.calls == []
+        # A second reconciliation must not re-run or double-finalize.
+        _reconcile(fresh)
+        assert fresh.entry("P1")["stage"] == "PUBLISH"
+        assert marker.read_text() == "1"
+
+
+def test_t4_negative_pending_result_preserves_feedback_and_correction_history(tmp_path, monkeypatch):
+    _patch_scope(monkeypatch)
+    marker = tmp_path / "child-invocations"
+    negative = _py(
+        "import pathlib, sys; "
+        f"p=pathlib.Path({str(marker)!r}); "
+        "p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1'); "
+        "sys.stderr.write('AssertionError: expected failure\\n'); sys.exit(1)"
+    )
+    with HealthServer() as health:
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        completed = _run_child(case, health.endpoint, [negative], "VERIFY",
+                               "after_pending_before_cleanup")
+        assert completed.returncode == 73
+        store = FixtureStore(case / "state")
+        state = json.loads((case / "state" / "state.json").read_text())
+        rec = state["prs"]["P1"]["execution"]
+        attempt_id = rec["id"]
+        feedback = case / "state" / "artifacts" / "P1" / "plan.md"
+        feedback.parent.mkdir(parents=True, exist_ok=True)
+        plan_bytes = b"# Plan\n## Scope\nold plan bytes preserved\n"
+        feedback.write_bytes(plan_bytes)
+        pins_before = dict(state["prs"]["P1"].get("handoff_artifacts", {}))
+        provider = FakeExternalProvider()
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        fresh = _orchestrator(case, repo, _spec(), runtime, RecordingCoder(), checks=[negative])
+        _reconcile(fresh)
+        entry = fresh.entry("P1")
+        assert entry["stage"] == "REPLAN"
+        assert entry["fixups"] == 1
+        assert entry["active_feedback"] == "feedback-1.json"
+        loaded = json.loads((case / "state" / "artifacts" / "P1" / "feedback-1.json").read_text())
+        assert loaded["source"] == "deterministic_checks"
+        assert loaded["previous_plan"] == "plan.md"
+        assert loaded["findings"][0]["id"] == "CHECK-0"
+        assert "AssertionError" in loaded["findings"][0]["stderr_tail"]
+        assert entry["execution"]["step_result"]["verdict"] == "CHECKS_FAILED"
+        assert store.read_operation(attempt_id)["phase"] == FixturePhase.CLEANED.value
+        assert marker.read_text() == "1"
+        assert feedback.read_bytes() == plan_bytes
+        assert entry.get("handoff_artifacts", {}).get("plan.md") == pins_before.get("plan.md")
+        assert provider.calls == []
+
+
+@pytest.mark.parametrize("tamper", ["missing_pending", "altered_artifact", "altered_metadata",
+                                   "altered_result", "missing_manifest"])
+def test_t4_unproven_or_altered_result_never_replays_or_publishes(tmp_path, monkeypatch, tamper):
+    _patch_scope(monkeypatch)
+    marker = tmp_path / "child-invocations"
+    check = _py(
+        "import pathlib; "
+        f"p=pathlib.Path({str(marker)!r}); "
+        "p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1'); "
+        "print('ok')"
+    )
+    with HealthServer() as health:
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        completed = _run_child(case, health.endpoint, [check], "VERIFY",
+                               "after_pending_before_cleanup")
+        assert completed.returncode == 73
+        state_file = case / "state" / "state.json"
+        state = json.loads(state_file.read_text())
+        rec = state["prs"]["P1"]["execution"]
+        attempt_id = rec["id"]
+        folder = case / "state" / "artifacts" / "P1" / f"verify-{attempt_id}"
+        if tamper == "missing_pending":
+            rec.pop(PENDING_KEY)
+            state_file.write_text(json.dumps(state, sort_keys=True, indent=2) + "\n")
+            audit_path = case / "state" / "attempts" / "P1" / f"{attempt_id}.json"
+            audit = json.loads(audit_path.read_text())
+            audit.pop(PENDING_KEY)
+            audit_path.write_text(json.dumps(audit, sort_keys=True, indent=2) + "\n")
+        elif tamper == "altered_artifact":
+            (folder / "check-0.stdout").write_text("changed\n")
+        elif tamper == "altered_metadata":
+            metadata = json.loads((folder / "check-0.json").read_text())
+            metadata["classification"] = "NEGATIVE"
+            (folder / "check-0.json").write_text(json.dumps(metadata, sort_keys=True, indent=2))
+        elif tamper == "altered_result":
+            result = json.loads((folder / "result.json").read_text())
+            result["checks"][0]["reason"] = "CHECK_FAILED"
+            (folder / "result.json").write_text(json.dumps(result, sort_keys=True, indent=2))
+        elif tamper == "missing_manifest":
+            (folder / "checks.json").unlink()
+        provider = FakeExternalProvider()
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        fresh = _orchestrator(case, repo, _spec(), runtime, RecordingCoder(), checks=[check])
+        with pytest.raises(engine.StopWorkflow):
+            _reconcile(fresh)
+        entry = fresh.entry("P1")
+        assert entry["stage"] == "VERIFY"
+        assert not any(
+            item.get("verdict") == "CHECKS_PASSED" for item in entry.get("step_results", [])
+        )
+        assert all(item.get("to") != "PUBLISH" for item in entry.get("history", []))
+        assert marker.read_text() == "1"
+        # Fixture resources are still safely cleaned, but no result is promoted.
+        if tamper != "missing_pending":
+            assert FixtureStore(case / "state").read_operation(attempt_id)["phase"] == (
+                FixturePhase.CLEANED.value
+            )
+
+
+def test_t4_pending_result_is_secret_free_and_bounded(tmp_path, monkeypatch):
+    _patch_scope(monkeypatch)
+    secret = "fixture-secret-workflow-sentinel-91ab"
+    check = _py(
+        "import os, sys; "
+        "print('out-' + os.environ['FIXTURE_SECRET_KEY']); "
+        "sys.stderr.write('AssertionError: ' + os.environ['FIXTURE_SECRET_KEY'] + '\\n'); "
+        "sys.exit(1)"
+    )
+    with HealthServer() as health:
+        ambient = {**_ambient(health.endpoint), "FIXTURE_SECRET_KEY": secret}
+        provider = FakeExternalProvider()
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        runtime = _runtime(case, repo, provider, ambient)
+        orchestrator = _orchestrator(case, repo, _spec(), runtime, RecordingCoder(), checks=[check])
+        attempt_id = _begin(orchestrator, repo.root)
+        _verify(orchestrator, repo.root)
+        _finish(orchestrator)
+        rec = orchestrator.entry("P1")["execution"]
+        pending = rec[PENDING_KEY]
+        assert len(json.dumps(pending)) < 512 * 1024
+        assert secret not in json.dumps(pending)
+        assert secret not in _state_text(case / "state")
+        assert "[REDACTED]" in (orchestrator.artifact("P1") / f"verify-{attempt_id}" /
+                                "check-0.stdout").read_text()
+
+
+# ---------------------------------------------------------------------------
+# T3: coding recovery requires cleanup and preserves admission budgets
+# ---------------------------------------------------------------------------
+
+
+def _clean_coding_attempt(tmp_path, monkeypatch, *, admitted: bool, edits: bool):
+    _patch_scope(monkeypatch)
+    health = HealthServer()
+    health.__enter__()
+    provider = FakeExternalProvider()
+    case = tmp_path / "case"
+    case.mkdir()
+    repo = make_repo(case)
+    runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+    orchestrator = _orchestrator(case, repo, _spec(), runtime, RecordingCoder(),
+                                 checks=[_py("print('ok')")])
+    wt = _write_worktree(repo.root, case / "state", "P1")
+    orchestrator.transition("P1", "CODE", "test")
+    orchestrator._begin_attempt("P1", "CODE")
+    orchestrator._capture_baseline("P1", wt)
+    attempt_id = orchestrator.entry("P1")["execution"]["id"]
+    with engine.single_runner(case / "state"):
+        session = _prepare_ready_operation(orchestrator, runtime, repo, "P1", "CODE")
+        if admitted:
+            orchestrator._admit_agent_attempt("P1", "code")
+        session.abort()
+    if edits:
+        (wt / "changed.txt").write_text("partial edit\n")
+    return case, repo, orchestrator, runtime, provider, attempt_id, wt, health
+
+
+def test_t3_admitted_unlaunched_attempt_keeps_spent_slot_and_uses_new_attempt(tmp_path, monkeypatch):
+    case, repo, orchestrator, runtime, provider, attempt_id, wt, health = _clean_coding_attempt(
+        tmp_path, monkeypatch, admitted=True, edits=False,
+    )
+    try:
+        assert orchestrator.entry("P1")["step_attempt_counts"]["code"] == 1
+        _reconcile(orchestrator)
+        entry = orchestrator.entry("P1")
+        rec = entry["execution"]
+        assert rec["id"] == attempt_id
+        assert rec["status"] == "INTERRUPTED"
+        assert rec["recovery"]["decision"] == "CODING_NOT_LAUNCHED_RETRY"
+        assert entry["step_attempt_counts"]["code"] == 1
+        assert FixtureStore(case / "state").read_operation(attempt_id)["phase"] == "CLEANED"
+        # New coding attempt gets a new identity; the old admitted slot is not refunded.
+        orchestrator._begin_attempt("P1", "CODE")
+        new_id = orchestrator.entry("P1")["execution"]["id"]
+        assert new_id != attempt_id
+        orchestrator.attempt_limits["code"] = 1
+        with pytest.raises(engine.AttemptBudgetBlocked):
+            orchestrator._check_attempt_budget("P1", "code")
+    finally:
+        health.__exit__(None, None, None)
+
+
+def test_t3_cleaned_pre_admission_retry_does_not_spend_code_budget(tmp_path, monkeypatch):
+    _patch_scope(monkeypatch)
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        coder = RecordingCoder(qualify=False)
+        orchestrator = _orchestrator(case, repo, _spec(), runtime, coder, checks=[_py("print('ok')")])
+        wt = _write_worktree(repo.root, case / "state", "P1")
+        orchestrator.transition("P1", "CODE", "test")
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", wt)
+        with engine.single_runner(case / "state"):
+            with pytest.raises(fixture_lifecycle.FixturePreparationError):
+                orchestrator._coding(wt, "P1", "code", "implement")
+            orchestrator._record_step_result(
+                "P1", stage="CODE", execution_status="FAILED",
+                failure_category="CONFIGURATION", error_code="FIXTURE_QUALIFICATION_FAILED",
+            )
+            orchestrator._finish_attempt("P1", "FAILED", "FIXTURE_QUALIFICATION_FAILED")
+            first = orchestrator.entry("P1")["execution"]["id"]
+            RecoveryCoordinator(orchestrator).reconcile()
+            assert orchestrator._failed_attempt_retries["P1"] == first
+            orchestrator._begin_attempt("P1", "CODE")
+        entry = orchestrator.entry("P1")
+        assert entry["execution"]["id"] != first
+        assert entry["step_attempt_counts"]["code"] == 0
+        archived = json.loads(orchestrator._attempt_path("P1", first).read_text())
+        assert archived["fixture_recovery"]["disposition"] == "CLEANED"
+        assert archived["fixture_operation"]["phase"] == "CLEANED"
+
+
+def test_t4_exited_coding_child_with_partial_edits_replans_without_relaunch(tmp_path, monkeypatch):
+    _patch_scope(monkeypatch)
+    health = HealthServer()
+    health.__enter__()
+    try:
+        provider = FakeExternalProvider()
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        coder = RecordingCoder()
+        orchestrator = _orchestrator(case, repo, _spec(), runtime, coder,
+                                     checks=[_py("print('ok')")])
+        wt = _write_worktree(repo.root, case / "state", "P1")
+        orchestrator.transition("P1", "CODE", "test")
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", wt)
+        attempt_id = orchestrator.entry("P1")["execution"]["id"]
+        child = subprocess.Popen(["true"], start_new_session=True)
+        identity = process_identity(child.pid)
+        child.wait(timeout=10)
+        with engine.single_runner(case / "state"):
+            _prepare_ready_operation(orchestrator, runtime, repo, "P1", "CODE")
+            store = FixtureStore(case / "state")
+            operation = store.read_operation(attempt_id)
+            store.write_operation({
+                **operation, "phase": "ACTIVE",
+                "workload": {"launched": True, "process": identity},
+            })
+        # Leave the fixture operation active with an exited identity, the
+        # worktree partially edited, and no completed report/result.
+        (wt / "partial.txt").write_text("partial\n")
+        orchestrator._update_attempt("P1", launch_state="LAUNCHED", process=identity)
+        provider.calls.clear()
+        _reconcile(orchestrator)
+        entry = orchestrator.entry("P1")
+        assert entry["stage"] == "REPLAN"
+        assert entry["execution"]["status"] == "RECOVERED"
+        assert entry["execution"]["recovery"]["decision"] == "PARTIAL_CODING_REPLAN"
+        assert coder.tasks == []
+        assert provider.calls == []
+        feedback = json.loads((orchestrator.artifact("P1") / "feedback-1.json").read_text())
+        assert feedback["source"] == "interrupted_coding"
+    finally:
+        health.__exit__(None, None, None)
+
+
+def test_t5_prelaunch_verify_failure_with_cleaned_resources_retries_new_attempt(tmp_path, monkeypatch):
+    _patch_scope(monkeypatch)
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        orchestrator = _orchestrator(case, repo, _spec(), runtime, RecordingCoder(),
+                                     checks=[_py("print('ok')")])
+        wt = _write_worktree(repo.root, case / "state", "P1")
+        orchestrator.transition("P1", "VERIFY", "test")
+        orchestrator._begin_attempt("P1", "VERIFY")
+        orchestrator._capture_baseline("P1", wt)
+        attempt_id = orchestrator.entry("P1")["execution"]["id"]
+        provider.fail_validate = RuntimeError("provider unavailable")
+        with pytest.raises(engine.StepExecutionError) as failure:
+            _verify(orchestrator, wt)
+        exc = failure.value
+        orchestrator._record_step_result(
+            "P1", stage="VERIFY", execution_status="FAILED",
+            failure_category=exc.failure_category, error_code=exc.code,
+        )
+        orchestrator._finish_attempt("P1", "FAILED", exc.code)
+        orchestrator.stop("P1", f"StepExecutionError: {exc}")
+        assert orchestrator.entry("P1")["stage"] == "STOPPED"
+        store = FixtureStore(case / "state")
+        assert store.read_operation(attempt_id)["phase"] == FixturePhase.CLEANED.value
+        provider.fail_validate = None
+        provider.calls.clear()
+        _reconcile(orchestrator)
+        assert orchestrator.entry("P1")["stage"] == "VERIFY"
+        assert orchestrator._failed_attempt_retries["P1"] == attempt_id
+        orchestrator._begin_attempt("P1", "VERIFY")
+        new_id = orchestrator.entry("P1")["execution"]["id"]
+        assert new_id != attempt_id
+        orchestrator._capture_baseline("P1", wt)
+        _verify(orchestrator, wt)
+        orchestrator._finish_attempt("P1", "SUCCEEDED")
+        assert orchestrator.entry("P1")["stage"] == "PUBLISH"
+        assert store.read_operation(new_id)["phase"] == FixturePhase.CLEANED.value
+        assert store.read_operation(attempt_id)["phase"] == FixturePhase.CLEANED.value
+
+
+def test_t4_unclassified_pending_result_stops_without_replay(tmp_path, monkeypatch):
+    _patch_scope(monkeypatch)
+    marker = tmp_path / "child-invocations"
+    check = _py(
+        "import pathlib, sys; "
+        f"p=pathlib.Path({str(marker)!r}); "
+        "p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1'); "
+        "sys.stderr.write('Unexpected harness output\\n'); sys.exit(2)"
+    )
+    with HealthServer() as health:
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        completed = _run_child(case, health.endpoint, [check], "VERIFY",
+                               "after_pending_before_cleanup")
+        assert completed.returncode == 73
+        provider = FakeExternalProvider()
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        fresh = _orchestrator(case, repo, _spec(), runtime, RecordingCoder(), checks=[check])
+        _reconcile(fresh)
+        entry = fresh.entry("P1")
+        assert entry["stage"] == "STOPPED"
+        assert entry["execution"]["status"] == "FAILED"
+        assert entry["execution"]["reason_code"] == "VERIFY_CHECK_UNCLASSIFIED"
+        assert not any(
+            item.get("verdict") == "CHECKS_PASSED" for item in entry.get("step_results", [])
+        )
+        assert marker.read_text() == "1"
+        assert provider.calls == []
+        store = FixtureStore(case / "state")
+        attempt_id = entry["execution"]["id"]
+        assert store.read_operation(attempt_id)["phase"] == FixturePhase.CLEANED.value
+
+
+def test_t5_full_workflow_uses_production_pi_adapter_across_restart(tmp_path, monkeypatch):
+    _patch_scope(monkeypatch)
+    counter = tmp_path / "verify-counter"
+    check_script = tmp_path / "check.py"
+    check_script.write_text("\n".join([
+        "import pathlib, sys",
+        f"c = pathlib.Path({str(counter)!r})",
+        "if not c.exists():",
+        "    c.write_text('1')",
+        "    sys.stderr.write('AssertionError: initial negative\\n')",
+        "    sys.exit(1)",
+        "c.write_text(c.read_text() + '2')",
+        "print('verified')",
+    ]) + "\n")
+    check = f"{sys.executable} {check_script}"
+    with HealthServer() as health:
+        ambient = {
+            **_ambient(health.endpoint),
+            _PROBE_RECEIPT_ENV: str(tmp_path / "probe.json"),
+            _CHILD_RECEIPT_ENV: str(tmp_path / "child.json"),
+        }
+        provider = FakeExternalProvider()
+        case = tmp_path / "case"
+        case.mkdir()
+        repo = make_repo(case)
+        runtime = _runtime(case, repo, provider, ambient)
+        cli = tmp_path / "pi-workflow-cli"
+        _fake_native_coding_cli(
+            cli, adapter="pi", endpoint=health.endpoint, ambient=ambient,
+        )
+        def make_coder():
+            return PiAdapter(
+                provider="test-provider", model="test-model",
+                executable=str(cli), reasoning_effort="high",
+            )
+        orchestrator = _orchestrator(
+            case, repo, _spec(), runtime, make_coder(), checks=[check],
+        )
+        orchestrator.context = replace(
+            orchestrator.context,
+            coding_settings=CodingSettings(backoff=BackoffSettings(enabled=False)),
+        )
+        plan = ("## Scope\n" + "Plan detail for production adapter workflow. " * 10 +
+                "\n## Steps\n1. implement\n## Tests\n- tests\n"
+                "## Decision Matrix\n| D | yes |\n## Stop Conditions\nSTOP\n")
+        orchestrator._persist_handoff("P1", "plan.md", (plan + "\n").encode())
+        orchestrator.entry("P1")["active_plan"] = "plan.md"
+        orchestrator.save()
+        orchestrator.transition("P1", "CODE", "plan ready")
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", repo.root)
+        code_id = orchestrator.entry("P1")["execution"]["id"]
+        with engine.single_runner(case / "state"):
+            result = orchestrator._coding(repo.root, "P1", "code", "implement")
+        assert result.adapter == "pi" and result.attempt_id == code_id
+        orchestrator._finish_attempt("P1", "SUCCEEDED")
+        orchestrator.transition("P1", "VERIFY", "code done")
+        orchestrator._begin_attempt("P1", "VERIFY")
+        orchestrator._capture_baseline("P1", repo.root)
+        verify_id = orchestrator.entry("P1")["execution"]["id"]
+        with engine.single_runner(case / "state"):
+            orchestrator.verify(orchestrator.config["prs"][0], repo.root)
+        orchestrator._finish_attempt("P1", "SUCCEEDED")
+        assert orchestrator.entry("P1")["stage"] == "REPLAN"
+        admission = [
+            item for item in orchestrator.entry("P1")["step_attempt_admissions"]
+            if item["attempt_id"] == code_id
+        ]
+        assert len(admission) == 1
+        assert admission[0]["agent_identity"]["adapter"] == "pi"
+        feedback = (orchestrator.artifact("P1") / "feedback-1.json").read_bytes()
+        plan_bytes = (orchestrator.artifact("P1") / "plan.md").read_bytes()
+        # Fresh orchestrator from disk preserves plan/feedback/adapter evidence.
+        fresh = _orchestrator(
+            case, repo, _spec(), runtime, make_coder(), checks=[check],
+        )
+        fresh.context = replace(
+            fresh.context,
+            coding_settings=CodingSettings(backoff=BackoffSettings(enabled=False)),
+        )
+        restored = fresh.entry("P1")
+        assert restored["step_attempt_admissions"] == orchestrator.entry("P1")["step_attempt_admissions"]
+        assert (fresh.artifact("P1") / "feedback-1.json").read_bytes() == feedback
+        assert (fresh.artifact("P1") / "plan.md").read_bytes() == plan_bytes
+        plan2 = ("## Scope\n" + "Revised plan detail for production adapter workflow. " * 10 +
+                 "\n## Steps\n1. fix\n## Tests\n- tests\n"
+                 "## Decision Matrix\n| D | yes |\n## Stop Conditions\nSTOP\n")
+        fresh._persist_handoff("P1", "plan-fixup-1.md", (plan2 + "\n").encode())
+        fresh.entry("P1")["active_plan"] = "plan-fixup-1.md"
+        fresh.save()
+        fresh._begin_attempt("P1", "REPLAN")
+        fresh._capture_baseline("P1", repo.root)
+        fresh._record_step_result("P1", stage="REPLAN", outcome="POSITIVE", verdict="READY")
+        fresh.transition("P1", "CODE_FIXUP", "replanned")
+        fresh._finish_attempt("P1", "SUCCEEDED")
+        fresh._begin_attempt("P1", "CODE_FIXUP")
+        fresh._capture_baseline("P1", repo.root)
+        fixup_id = fresh.entry("P1")["execution"]["id"]
+        with engine.single_runner(case / "state"):
+            fixup_result = fresh._coding(repo.root, "P1", "fixup", "fix implementation")
+        assert fixup_result.adapter == "pi" and fixup_result.attempt_id == fixup_id
+        fresh._finish_attempt("P1", "SUCCEEDED")
+        fresh.transition("P1", "VERIFY", "fixup done")
+        fresh._begin_attempt("P1", "VERIFY")
+        fresh._capture_baseline("P1", repo.root)
+        verify_two = fresh.entry("P1")["execution"]["id"]
+        with engine.single_runner(case / "state"):
+            fresh.verify(fresh.config["prs"][0], repo.root)
+        fresh._finish_attempt("P1", "SUCCEEDED")
+        assert fresh.entry("P1")["stage"] == "PUBLISH"
+        assert counter.read_text() == "12"
+        assert len({code_id, verify_id, fixup_id, verify_two}) == 4
+        assert fresh.entry("P1")["step_attempt_counts"]["code"] == 2
+        assert (fresh.artifact("P1") / "feedback-1.json").read_bytes() == feedback
+        assert (fresh.artifact("P1") / "plan.md").read_bytes() == plan_bytes
+        assert provider.calls.count(("validate", "rustfs")) >= 4

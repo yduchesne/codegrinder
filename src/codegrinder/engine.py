@@ -39,9 +39,14 @@ from .fixture_coding import (
     fixture_health_urls, plan_fixture_exports, validate_fixture_connections,
     preparation_failure_evidence, redacted_operation_record,
 )
+from .fixture_lifecycle import FixtureLifecycleError, SCHEMA_V2
 from .fixture_verify import (
-    MANIFEST_NAME, FixtureVerifyError, probe_environment_base, read_check_artifacts,
-    redact_names, secret_values, write_manifest,
+    MANIFEST_NAME, PENDING_KEY, FixtureVerifyError, build_pending_result,
+    classify_check_artifact, probe_environment_base, read_check_artifacts,
+    redact_names, secret_values, validate_pending_result, write_manifest,
+)
+from .fixture_workflow import (
+    CLAIM_KEY, correlate_v2_operation, validate_cleaned_operation,
 )
 from .adapters.native_probe import (
     marker_is_valid, probe_environment, result_token, run_probe_process,
@@ -88,8 +93,7 @@ from .coding_reports import verified_report
 from .step_results import StepResult, StepExecutionError, execution_error
 from .structured_examples import append_examples
 from .coverage_checks import line_coverage_failure
-from .step_results import classify_check_failure
-from .check_artifacts import ENV as CHECK_ARTIFACT_ENV, classify as classify_check_protocol
+from .check_artifacts import ENV as CHECK_ARTIFACT_ENV
 from . import publication
 from .authentication import (
     AuthTarget, AuthenticationFailure, AuthenticationMonitor, GITHUB, ERROR_CODES,
@@ -1096,6 +1100,239 @@ class DefaultOrchestrator:
                 "FIXTURE_QUALIFICATION_FAILED: worktree baseline changed"
             )
 
+    def _record_fixture_claim(
+        self, pid: str, attempt_id: str, stage: str, requirements: list[str],
+        selection: object,
+    ) -> None:
+        """Persist the exact workflow/fixture association before provider effects."""
+        from .fixture_source import FixtureSourceError, validate_selection
+
+        try:
+            checked = validate_selection(selection)
+        except FixtureSourceError as exc:
+            raise FixtureCodingError(f"{exc.code}: {exc.detail}") from None
+        self._update_attempt(pid, **{CLAIM_KEY: {
+            "operation_id": attempt_id,
+            "pr_id": pid,
+            "stage": stage,
+            "schema": SCHEMA_V2,
+            "fixture_ids": list(requirements),
+            "selection": {
+                "root": str(checked.repository_root),
+                "common_directory": str(checked.common_directory),
+                "commit": checked.commit,
+            },
+        }})
+
+    def _fixture_operation_cleaned(
+        self, pid: str, attempt_id: str, *, require_claimed: bool = False,
+    ) -> dict | None:
+        """Require a fully cleaned operation linked to this exact Step Attempt."""
+        runtime = self.fixture_runtime
+        if runtime is None:
+            return None
+        store = runtime.manager.store
+        operation = store.read_operation(attempt_id)
+        if operation is None:
+            if require_claimed:
+                record = self.entry(pid).get("execution")
+                claimed = isinstance(record, dict) and (
+                    record.get(CLAIM_KEY) is not None
+                    or record.get("fixture_operation") is not None
+                    or record.get("fixture_verify_admission") is not None
+                    or record.get("fixture_verify_pending_result") is not None
+                )
+                if claimed:
+                    raise FixtureLifecycleError(
+                        "FIXTURE_OPERATION_NOT_FOUND", pr_id=pid, operation_id=attempt_id
+                    )
+            return None
+        if operation.get("schema") == SCHEMA_V2:
+            records = []
+            for instance_id in operation.get("instance_ids", []):
+                record = store.read_instance(instance_id)
+                if record is None:
+                    raise FixtureLifecycleError(
+                        "FIXTURE_RECORD_INVALID", pr_id=pid, operation_id=attempt_id
+                    )
+                records.append(record)
+            correlate_v2_operation(store, operation, records, state=self.state)
+            validate_cleaned_operation(store, operation)
+        else:
+            from .fixture_lifecycle import _validate_fixture_set
+
+            records = []
+            for instance_id in operation.get("instance_ids", []):
+                record = store.read_instance(instance_id)
+                if record is None:
+                    raise FixtureLifecycleError(
+                        "FIXTURE_RECORD_INVALID", pr_id=pid, operation_id=attempt_id
+                    )
+                records.append(record)
+            _validate_fixture_set(operation, records, store=store)
+            if operation.get("phase") != "CLEANED":
+                raise FixtureLifecycleError(
+                    "FIXTURE_RECOVERY_REQUIRED", pr_id=pid, operation_id=attempt_id
+                )
+        return operation
+
+    def _fixture_check_entries(
+        self, pid: str, pr: dict, attempt_id: str,
+    ) -> list[dict]:
+        if not pr["checks"]:
+            raise FixtureVerifyError(
+                "FIXTURE_CONFIG_INVALID: fixture VERIFY requires at least one check"
+            )
+        checks: list[dict] = []
+        for n, declaration in enumerate(pr["checks"]):
+            base = self._check_output_base(pid, n, attempt_id)
+            checks.append({
+                "index": n,
+                "command": check_command(declaration),
+                "host_only": is_host_only_check(declaration),
+                "metadata_path": str(base.with_suffix(".json")),
+                "stdout_path": str(base.with_suffix(".stdout")),
+                "stderr_path": str(base.with_suffix(".stderr")),
+            })
+        return checks
+
+    def _validate_pending_verify_result(
+        self, pr: dict, wt: Path, record: dict, pending: object,
+    ) -> tuple[list, dict]:
+        pid, attempt_id = pr["id"], record.get("id")
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise FixtureVerifyError(
+                "FIXTURE_VALIDATION_FAILED: pending VERIFY result has no attempt identity"
+            )
+        self._fixture_operation_cleaned(pid, attempt_id, require_claimed=True)
+        entries = self._fixture_check_entries(pid, pr, attempt_id)
+        if not isinstance(pending, dict):
+            raise FixtureVerifyError(
+                "FIXTURE_VALIDATION_FAILED: pending VERIFY result is malformed"
+            )
+        expected_folder = self._check_output_base(pid, 0, attempt_id).parent
+        if pending.get("manifest_path") != str(expected_folder / MANIFEST_NAME):
+            raise FixtureVerifyError(
+                "FIXTURE_VALIDATION_FAILED: pending VERIFY manifest path is invalid"
+            )
+        recorded_worktree = record.get("worktree")
+        if not isinstance(recorded_worktree, str) or not recorded_worktree:
+            raise FixtureVerifyError(
+                "FIXTURE_VALIDATION_FAILED: pending VERIFY worktree is unavailable"
+            )
+        return validate_pending_result(
+            pending,
+            expected_pr_id=pid,
+            expected_attempt_id=attempt_id,
+            expected_worktree=recorded_worktree,
+            expected_baseline=record.get("baseline"),
+            expected_checks=entries,
+            expected_process=record.get("process"),
+        )
+
+    def _finalize_verify_artifacts(
+        self, pid: str, pr: dict, attempt_id: str, artifacts: list, summary: dict,
+    ) -> list[dict]:
+        """Shared ordered classification/finalization path for normal and recovered VERIFY."""
+        failed: list[dict] = []
+        for artifact in artifacts:
+            n = artifact.index
+            base = self._check_output_base(pid, n, attempt_id)
+            self.logs.emit("CHECK_START", pr_id=pid, step=f"check-{n}", state="VERIFY",
+                           disposition="STARTED")
+            classification, code, coverage, artifact_fields = classify_check_artifact(artifact)
+            if (
+                classification != artifact.classification
+                or code != artifact.reason
+                or base.with_suffix(".json") != artifact.metadata_path
+            ):
+                raise FixtureVerifyError(
+                    "FIXTURE_VALIDATION_FAILED: check evidence disagrees with classification"
+                )
+            self.logs.emit(
+                "CHECK_FINISH", pr_id=pid, step=f"check-{n}", state="VERIFY",
+                disposition=classification,
+                error_code=code if classification != "PASS" else None,
+                exit_code=artifact.exit_code,
+                level="INFO" if classification == "PASS" else "ERROR",
+            )
+            detail = (
+                f"CHECK-{n} (roadmap Checks[{n}]) exit_code="
+                f"{artifact.exit_code if artifact.exit_code is not None else 'N/A'}; "
+                f"command and result={json.dumps(str(artifact.metadata_path))}; "
+                f"stdout={json.dumps(str(artifact.stdout_path))}; "
+                f"stderr={json.dumps(str(artifact.stderr_path))}"
+                + (f"; artifacts={json.dumps(artifact_fields['artifact_dir'])}"
+                   if artifact_fields else "")
+            )
+            if classification == "PASS":
+                continue
+            if classification in ("ENVIRONMENT", "UNKNOWN"):
+                self._update_attempt(pid, verify_failure={
+                    "index": n, "exit_code": artifact.exit_code, "reason": code,
+                })
+                raise StepExecutionError(
+                    code,
+                    "ENVIRONMENT" if classification == "ENVIRONMENT" else "PROTOCOL",
+                    detail,
+                )
+            finding = {
+                "id": f"CHECK-{n}", "severity": "high", "file": "<check>",
+                "description": f"Check failed: {artifact.command} (exit {artifact.exit_code})",
+                "required_fix": "Fix underlying issue without weakening the check; inspect check logs.",
+                "check_index": n, "exit_code": artifact.exit_code, "reason": code,
+                "stdout_path": str(artifact.stdout_path),
+                "stderr_path": str(artifact.stderr_path),
+                **artifact_fields,
+                "stdout_tail": artifact.stdout[-4000:], "stderr_tail": artifact.stderr[-1500:],
+            }
+            if coverage is not None:
+                finding["coverage"] = asdict(coverage)
+                finding["required_fix"] = (
+                    "Inspect uncovered behavior and actual coverage/test topology. Add meaningful tests "
+                    "and run the required fixtures within scope until the configured line floor is met; "
+                    "do not lower the threshold or add unjustified exclusions."
+                )
+                detail += (
+                    f"; line coverage={coverage.reported_percent}, "
+                    f"required={coverage.required_percent}%"
+                )
+            print(f"VERIFY: {code}: {detail}; {classification}", file=sys.stderr, flush=True)
+            failed.append(finding)
+        if summary.get("status") == "FAILED":
+            last = artifacts[-1] if artifacts else None
+            if last is None:
+                raise FixtureVerifyError(
+                    "FIXTURE_VALIDATION_FAILED: child failure evidence is missing"
+                )
+            code = last.reason
+            self._update_attempt(pid, verify_failure={
+                "index": last.index, "exit_code": last.exit_code, "reason": code,
+            })
+            raise StepExecutionError(
+                code,
+                "ENVIRONMENT" if last.classification == "ENVIRONMENT" else "PROTOCOL",
+                f"CHECK-{last.index} fixture-aware VERIFY stopped: {code}",
+            )
+        return failed
+
+    def _recover_verify_pending_result(self, pr: dict, record: dict) -> list[dict]:
+        """Validate and classify one durable pending VERIFY result after cleanup."""
+        pid, attempt_id = pr["id"], record.get("id")
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise FixtureVerifyError(
+                "FIXTURE_VALIDATION_FAILED: pending VERIFY result has no attempt identity"
+            )
+        pending = record.get(PENDING_KEY)
+        if pending is None:
+            raise FixtureVerifyError(
+                "FIXTURE_VALIDATION_FAILED: pending VERIFY result is missing"
+            )
+        artifacts, summary = self._validate_pending_verify_result(
+            pr, self.wt(pid), record, pending,
+        )
+        return self._finalize_verify_artifacts(pid, pr, attempt_id, artifacts, summary)
+
     def _coding_started(self, pid: str, process_pid: int) -> None:
         record = self.entry(pid).get("execution")
         if isinstance(record, dict) and record.get("status") == "RUNNING":
@@ -1312,6 +1549,7 @@ class DefaultOrchestrator:
         session = None
         try:
             selection = runtime.source_selector(self.repo, self.config["base_branch"])
+            self._record_fixture_claim(pid, attempt_id, stage, requirements, selection)
             session = runtime.manager.prepare_v2(
                 operation_id=attempt_id,
                 pr_id=pid,
@@ -1966,21 +2204,7 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
 
     def _fixture_check_manifest(self, pid: str, pr: dict, wt: Path, attempt_id: str,
                                 requirements: list[str], specs: dict) -> tuple[Path, list[dict]]:
-        if not pr["checks"]:
-            raise FixtureVerifyError(
-                "FIXTURE_CONFIG_INVALID: fixture VERIFY requires at least one check"
-            )
-        checks: list[dict] = []
-        for n, declaration in enumerate(pr["checks"]):
-            base = self._check_output_base(pid, n, attempt_id)
-            checks.append({
-                "index": n,
-                "command": check_command(declaration),
-                "host_only": is_host_only_check(declaration),
-                "metadata_path": str(base.with_suffix(".json")),
-                "stdout_path": str(base.with_suffix(".stdout")),
-                "stderr_path": str(base.with_suffix(".stderr")),
-            })
+        checks = self._fixture_check_entries(pid, pr, attempt_id)
         folder = self._check_output_base(pid, 0, attempt_id).parent
         manifest_path = folder / MANIFEST_NAME
         write_manifest(manifest_path, {
@@ -2030,6 +2254,7 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
         session = None
         try:
             selection = runtime.source_selector(self.repo, self.config["base_branch"])
+            self._record_fixture_claim(pid, attempt_id, "VERIFY", requirements, selection)
             session = runtime.manager.prepare_v2(
                 operation_id=attempt_id,
                 pr_id=pid,
@@ -2136,6 +2361,56 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                 except BaseException as exc:
                     captured["quiesce_error"] = exc
                     terminate_monitored_process(process)
+                    return
+                if captured.get("failure") is not None or captured.get("quiesce_error") is not None:
+                    return
+                if process_status(captured.get("identity")) != "EXITED":
+                    return
+                if process.returncode is None:
+                    captured["pending_error"] = FixtureVerifyError(
+                        "FIXTURE_VALIDATION_FAILED: check child exit status is unavailable"
+                    )
+                    return
+                try:
+                    artifacts, summary = read_check_artifacts(
+                        manifest_path,
+                        ambient=ambient,
+                        secrets=secret_values(
+                            requirements, specs, session.connections, ambient,
+                        ),
+                        expected_pr_id=pid,
+                        expected_attempt_id=attempt_id,
+                        expected_worktree=str(wt),
+                        expected_checks=manifest_checks,
+                    )
+                    pending = build_pending_result(
+                        pr_id=pid,
+                        attempt_id=attempt_id,
+                        baseline=self.entry(pid)["execution"].get("baseline"),
+                        worktree=str(wt),
+                        manifest_path=manifest_path,
+                        manifest_checks=manifest_checks,
+                        artifacts=artifacts,
+                        summary=summary,
+                        child_exit_code=process.returncode,
+                        process=captured.get("identity"),
+                        configured_checks=manifest_checks,
+                    )
+                except FixtureVerifyError as exc:
+                    captured["pending_error"] = exc
+                    return
+                except BaseException:
+                    captured["pending_error"] = FixtureVerifyError(
+                        "FIXTURE_VALIDATION_FAILED: pending VERIFY result validation failed"
+                    )
+                    return
+                try:
+                    self._update_attempt(pid, **{PENDING_KEY: pending})
+                except BaseException:
+                    captured["pending_error"] = FixtureVerifyError(
+                        "FIXTURE_VALIDATION_FAILED: pending VERIFY result could not be persisted"
+                    )
+                    return
 
             outcome = session.run_workload(
                 qualify=qualify,
@@ -2187,164 +2462,32 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                 FixtureVerifyError("FIXTURE_WORKLOAD_ACTIVE: check child did not exit safely"),
                 session, attempt_id,
             )
-        try:
-            artifacts, summary = read_check_artifacts(
-                manifest_path,
-                ambient=ambient,
-                secrets=secret_values(
-                    requirements, specs, session.connections, ambient,
-                ),
+        pending_error = captured.get("pending_error")
+        if pending_error is not None:
+            if not isinstance(pending_error, FixtureVerifyError):
+                pending_error = FixtureVerifyError(
+                    "FIXTURE_VALIDATION_FAILED: pending VERIFY result validation failed"
+                )
+            raise self._fixture_verify_error(pid, pending_error, session, attempt_id) from None
+        record = self.entry(pid).get("execution")
+        if not isinstance(record, dict):
+            raise self._fixture_verify_error(
+                pid,
+                FixtureVerifyError("FIXTURE_VALIDATION_FAILED: VERIFY attempt record is missing"),
+                session, attempt_id,
             )
+        try:
+            return self._recover_verify_pending_result(pr, record)
         except FixtureVerifyError as exc:
             raise self._fixture_verify_error(pid, exc, session, attempt_id) from None
-        if summary.get("status") == "COMPLETE" and process.returncode != 0:
+        except FixtureLifecycleError as exc:
             raise self._fixture_verify_error(
                 pid,
                 FixtureVerifyError(
-                    "FIXTURE_VALIDATION_FAILED: child result disagrees with its exit status"
+                    f"FIXTURE_VALIDATION_FAILED: {exc.code}"
                 ),
                 session, attempt_id,
-            )
-
-        failed: list[dict] = []
-        for artifact in artifacts:
-            n = artifact.index
-            base = self._check_output_base(pid, n, attempt_id)
-            self.logs.emit("CHECK_START", pr_id=pid, step=f"check-{n}", state="VERIFY",
-                           disposition="STARTED")
-            artifact_fields: dict = {}
-            if artifact.artifact_dir is not None and artifact.check_protocol is not None:
-                artifact_fields = {
-                    "artifact_dir": str(artifact.artifact_dir),
-                    "check_protocol": artifact.check_protocol,
-                }
-            if artifact.exit_code is None:
-                classification = "ENVIRONMENT"
-                coverage = None
-                code = artifact.reason
-            else:
-                if artifact.check_protocol is None:
-                    if artifact.exit_code == 0:
-                        classification = "PASS"
-                    else:
-                        classification = classify_check_failure(
-                            artifact.exit_code, artifact.stdout, artifact.stderr,
-                            command=artifact.command,
-                        )
-                else:
-                    status = artifact.check_protocol.get("status")
-                    if status in ("VALID", "INVALID"):
-                        classification = classify_check_protocol(
-                            artifact.exit_code, artifact.check_protocol,
-                            artifact.stdout, artifact.stderr, command=artifact.command,
-                        )
-                    elif status == "ABSENT":
-                        if (artifact.exit_code < 0 or artifact.exit_code >= 128
-                                or artifact.exit_code in (124, 125, 126, 127)):
-                            classification = "ENVIRONMENT"
-                        elif artifact.exit_code == 0:
-                            classification = "PASS"
-                        else:
-                            classification = classify_check_failure(
-                                artifact.exit_code, artifact.stdout, artifact.stderr,
-                                command=artifact.command,
-                            )
-                    else:
-                        classification = "UNKNOWN"
-                if classification == "PASS":
-                    coverage = None
-                    code = "CHECK_PASSED"
-                else:
-                    coverage = (line_coverage_failure(
-                        artifact.command, artifact.exit_code, artifact.stdout, artifact.stderr,
-                    ) if classification == "NEGATIVE" else None)
-                    code = {"ENVIRONMENT": "VERIFY_ENVIRONMENT_FAILURE",
-                            "UNKNOWN": "VERIFY_CHECK_UNCLASSIFIED",
-                            "NEGATIVE": "COVERAGE_BELOW_THRESHOLD" if coverage else "CHECK_FAILED"}[
-                                classification
-                            ]
-            if (
-                classification != artifact.classification
-                or code != artifact.reason
-                or base.with_suffix(".json") != artifact.metadata_path
-            ):
-                raise self._fixture_verify_error(
-                    pid,
-                    FixtureVerifyError(
-                        "FIXTURE_VALIDATION_FAILED: check evidence disagrees with classification"
-                    ),
-                    session, attempt_id,
-                )
-            self.logs.emit(
-                "CHECK_FINISH", pr_id=pid, step=f"check-{n}", state="VERIFY",
-                disposition=classification,
-                error_code=code if classification != "PASS" else None,
-                exit_code=artifact.exit_code,
-                level="INFO" if classification == "PASS" else "ERROR",
-            )
-            detail = (
-                f"CHECK-{n} (roadmap Checks[{n}]) exit_code="
-                f"{artifact.exit_code if artifact.exit_code is not None else 'N/A'}; "
-                f"command and result={json.dumps(str(artifact.metadata_path))}; "
-                f"stdout={json.dumps(str(artifact.stdout_path))}; "
-                f"stderr={json.dumps(str(artifact.stderr_path))}"
-                + (f"; artifacts={json.dumps(artifact_fields['artifact_dir'])}"
-                   if artifact_fields else "")
-            )
-            if classification == "PASS":
-                continue
-            if classification in ("ENVIRONMENT", "UNKNOWN"):
-                self._update_attempt(pid, verify_failure={
-                    "index": n, "exit_code": artifact.exit_code, "reason": code,
-                })
-                raise StepExecutionError(
-                    code,
-                    "ENVIRONMENT" if classification == "ENVIRONMENT" else "PROTOCOL",
-                    detail,
-                )
-            finding = {
-                "id": f"CHECK-{n}", "severity": "high", "file": "<check>",
-                "description": f"Check failed: {artifact.command} (exit {artifact.exit_code})",
-                "required_fix": "Fix underlying issue without weakening the check; inspect check logs.",
-                "check_index": n, "exit_code": artifact.exit_code, "reason": code,
-                "stdout_path": str(artifact.stdout_path),
-                "stderr_path": str(artifact.stderr_path),
-                **artifact_fields,
-                "stdout_tail": artifact.stdout[-4000:], "stderr_tail": artifact.stderr[-1500:],
-            }
-            if coverage is not None:
-                finding["coverage"] = asdict(coverage)
-                finding["required_fix"] = (
-                    "Inspect uncovered behavior and actual coverage/test topology. Add meaningful tests "
-                    "and run the required fixtures within scope until the configured line floor is met; "
-                    "do not lower the threshold or add unjustified exclusions."
-                )
-                detail += (
-                    f"; line coverage={coverage.reported_percent}, "
-                    f"required={coverage.required_percent}%"
-                )
-            print(f"VERIFY: {code}: {detail}; {classification}", file=sys.stderr, flush=True)
-            failed.append(finding)
-        if summary.get("status") == "FAILED":
-            last = artifacts[-1] if artifacts else None
-            if last is None:
-                raise self._fixture_verify_error(
-                    pid,
-                    FixtureVerifyError(
-                        "FIXTURE_VALIDATION_FAILED: child failure evidence is missing"
-                    ),
-                    session, attempt_id,
-                )
-            code = last.reason
-            self._update_attempt(pid, verify_failure={
-                "index": last.index, "exit_code": last.exit_code, "reason": code,
-            })
-            raise StepExecutionError(
-                code,
-                "ENVIRONMENT" if last.classification == "ENVIRONMENT" else "PROTOCOL",
-                f"CHECK-{last.index} fixture-aware VERIFY stopped: {code}",
-            )
-        return failed
+            ) from None
 
     def _finalize_verify(self, pid: str, attempt_id: str | None, failed: list[dict]) -> None:
         ent = self.entry(pid)
@@ -3440,7 +3583,7 @@ Original guide sources in priority order:
                 except AuthenticationFailure as exc:
                     return self._suspend_authentication(exc, pid)
                 except (StopWorkflow, StepExecutionError, AgentExecutionError, publication.PublicationError,
-                        RecoveryError, SelectionOverrideError, OSError, ValueError, KeyError,
+                        RecoveryError, FixtureLifecycleError, SelectionOverrideError, OSError, ValueError, KeyError,
                         TypeError, subprocess.TimeoutExpired) as exc:
                     print(f"STOP: {exc}", file=sys.stderr)
                     self._print_recovery(pid, error=exc)
@@ -3465,7 +3608,7 @@ Original guide sources in priority order:
                 self.stop(pid, str(e), blocked=True)
                 return 2
             except (StopWorkflow, StepExecutionError, AgentExecutionError, publication.PublicationError,
-                    RecoveryError, subprocess.TimeoutExpired, OSError, ValueError) as e:
+                    RecoveryError, FixtureLifecycleError, subprocess.TimeoutExpired, OSError, ValueError) as e:
                 if (stage_before == "VERIFY" and isinstance(e, StepExecutionError)
                         and e.code == verification_recovery.CODE
                         and blocker_handler.schedule(self, pid, verification_recovery.CODE)):

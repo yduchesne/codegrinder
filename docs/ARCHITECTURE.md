@@ -959,6 +959,82 @@ borrowed namespaces, wrong credentials, occupied namespaces, missing
 prerequisites, cleanup failure and the mandatory-case gate. It is host-only and
 does not add a hosted-CI requirement or change public admission.
 
+### Workflow interruption and correction recovery (FIXTURE-04-C)
+
+FIXTURE-04-C closes the internal workflow recovery contract for fixture-requiring
+`CODE`, `CODE_FIXUP` and `VERIFY` Step Attempts without enabling public fixture
+execution: the CLI still supplies no fixture runtime, and public fixture-enabled
+`run`/`resume` continues to report `FIXTURE_EXECUTION_UNAVAILABLE`.
+
+Before any failed-stage retry, correction admission, same-stage recovery or
+new fixture effect, workflow recovery reads and validates the complete private
+fixture journal under the existing runner lock. Every v2 workflow operation
+must resolve to its exact Step Attempt in `state.json` or the archived attempt
+journal, with matching operation/attempt ID, PR, stage, schema, ordered
+fixture identities, original trusted source/topology/allocation pins and
+cleanup/process consistency. Orphaned, duplicated, malformed, displaced or
+conflicting claims fail closed before any provider mutation. The attempt's
+`state.json` record remains authoritative if its audit copy lags, but identity
+or ownership conflicts still refuse effects. After validation, a secret-free
+correlation and cleanup disposition is persisted in the owning attempt journal;
+the fixture journal remains authoritative for provider ownership and cleanup.
+A `CLEANED` operation with contradictory scratch or cleanup evidence is never
+accepted as completion.
+
+Launch crash windows are reconciled without replay. An operation written before
+provider effects remains authoritative. A `READY` operation may be cleaned only
+after proving no fixture workload launch occurred; launched attempt evidence
+contradicting `READY` refuses cleanup. For a durable `LAUNCHING` operation, a
+process binding is accepted only from the matching authoritative attempt
+recording `LAUNCHED` with the exact boot ID, PID and start ticks, a
+lag-compatible audit and matching fixture pins; that binding is persisted
+through the fixture store before any inspection or cleanup. A missing,
+conflicting or spawn-to-journal-gap identity remains `UNKNOWN` and retained.
+`ACTIVE`, `QUIESCING` and `CLEANUP_PENDING` inspect only the saved original
+identity and pinned provider data, and cleanup owned resources only after that
+identity is proven `EXITED`. Borrowed services are never destroyed. Live or
+unknown processes and untrusted ownership are hard stops requiring operator
+reconciliation; no kill or destructive guess is inferred from a PID or name.
+
+Coding recovery requires the linked fixture operation to be fully `CLEANED`
+before using the existing completed-report, verified-report, worktree snapshot,
+scope and routing admission evidence. A valid completed report advances once
+to `VERIFY`. An exited child with partial edits and no valid report takes the
+existing interrupted-coding `REPLAN` path; an unchanged launched attempt without
+a report remains outcome-unknown. A cleaned pre-admission failure retries
+without spending a coding slot, while an admitted but unlaunched attempt keeps
+its spent slot and any continuation uses a fresh Step Attempt and the normal
+budget check. Correction-cycle feedback, plan pins, review history, selected
+adapter identity and historical admissions remain unchanged across restart.
+
+VERIFY result recovery uses one shared ordered classification/finalization path
+for normal execution and restart. After the check child exits, while fixture
+connection values are still available only in memory, the parent validates the
+complete attempt-bound manifest and per-check artifacts, redacts output,
+compares process exit status with the child summary and configured check order,
+and persists a bounded secret-free pending result with artifact digests in the
+attempt journal before fixture cleanup. Credentials and raw child output never
+enter workflow state. Only after proven cleanup may the shared finalizer record
+`CHECKS_PASSED`/transition to `PUBLISH` or record genuine negative findings and
+invoke `_start_replan`; environment or unclassified failures retain their
+existing fail-closed handling. On restart the pending result, artifact digests,
+exact attempt/check identity, candidate baseline and cleanup are revalidated
+and finalized once. A child that ran without complete, valid, matching proof
+never replays its checks and never publishes; a prelaunch VERIFY failure with
+proven `CLEANED` resources may use a new VERIFY Step Attempt and a new fixture
+operation.
+
+The host-only `bash scripts/qualify-fixtures-e2e.sh` gate retains real-runtime
+cases E1-E7 and adds H8-H13 for normal two-fixture CODE plus fresh ordered
+VERIFY, negative VERIFY through REPLAN/CODE_FIXUP/fresh VERIFY, cancellation
+before and after launch, crash/restart at durable operation/admission/launch/
+result/cleanup boundaries with missing-handle and foreign-resource controls,
+complete versus incomplete or altered VERIFY result evidence, and changed
+current inputs with missing original pins. The gate remains fail-closed and
+public fixture admission remains disabled. A kill between OS spawn and durable
+identity still has no trustworthy automatic cleanup proof and is retained for
+manual reconciliation.
+
 ## Read-only diagnostic collection
 
 The recovery guidance module (`recovery_guidance.py`) classifies saved checkpoint candidates using the existing recovery/admission predicates. Both execution refusals and the prominent `grind explain` recovery section use it. The renderer never edits state, acquires a workflow lock, executes agents, or substitutes for live recovery checks. The state-only view remains independent of the roadmap and guide; the overview also checks pinned input consistency. Only a supported candidate gets a command; manual reconciliation or waiting is explicit otherwise. Explicit CLI input/merge-policy flags are presentation context, not part of the execution identity.

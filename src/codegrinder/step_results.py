@@ -106,6 +106,10 @@ def execution_error(exc: Exception) -> tuple[str, str]:
         "AGENT_NOT_CONFIGURED", "NO_REQUIRED_CI_CONFIGURED",
     }:
         return "CONFIGURATION", code
+    if code.startswith(("FIXTURE_CONFIG", "FIXTURE_SOURCE", "FIXTURE_SPEC")):
+        return "CONFIGURATION", code
+    if code.startswith("FIXTURE_"):
+        return "ENVIRONMENT", code
     if code.startswith((
         "PI_INVALID", "PI_INCOMPLETE", "PI_MODEL_SELECTION", "CODEX_INVALID",
         "CODEX_MISSING", "PLAN_SCHEMA", "REVIEW_SCHEMA", "REVIEW_INCONSISTENT",

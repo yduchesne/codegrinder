@@ -29,6 +29,12 @@ required_tests=(
   "tests/test_fixture_verify_e2e.py::test_e5_wrong_credentials_blocks_checks"
   "tests/test_fixture_verify_e2e.py::test_e6_cleanup_failure_propagates"
   "tests/test_fixture_verify_e2e.py::test_e7_gate_rejects_missing_skipped_xfailed_empty"
+  "tests/test_fixture_verify_e2e.py::test_h8_workflow_code_and_fresh_ordered_verify_two_owned_fixtures"
+  "tests/test_fixture_verify_e2e.py::test_h9_verify_negative_replan_fixup_and_fresh_verify"
+  "tests/test_fixture_verify_e2e.py::test_h10_cancellation_before_and_after_launch"
+  "tests/test_fixture_verify_e2e.py::test_h11_crash_restart_boundaries_and_foreign_control"
+  "tests/test_fixture_verify_e2e.py::test_h12_verify_result_recovery_and_altered_evidence"
+  "tests/test_fixture_verify_e2e.py::test_h13_changed_inputs_and_missing_original_pin"
 )
 
 fail() {

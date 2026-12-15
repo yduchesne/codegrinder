@@ -282,6 +282,9 @@ def _owned(args: argparse.Namespace) -> None:
             attestor=RestrictedComposeCompiler(),
             allocator=allocator,
         )
+        if args.fault == "before_admission":
+            # READY intent with no workload admission or launch at all.
+            _crash()
         if args.fault.startswith("cleanup_") or args.fault in {
             "before_stop", "after_stop", "before_remove_container",
             "after_remove_container", "before_remove_network", "after_remove_network",
