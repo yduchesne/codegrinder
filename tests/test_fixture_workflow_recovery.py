@@ -1087,6 +1087,190 @@ def test_t4_unproven_or_altered_result_never_replays_or_publishes(tmp_path, monk
             )
 
 
+def _cleaned_crashed_pending_verify(tmp_path, health, monkeypatch, check):
+    """Run the real crash child, then reconcile its fixture operation to CLEANED."""
+    _patch_scope(monkeypatch)
+    case = tmp_path / "case"
+    case.mkdir()
+    repo = make_repo(case)
+    completed = _run_child(case, health.endpoint, [check], "VERIFY",
+                           "after_pending_before_cleanup")
+    assert completed.returncode == 73, (
+        completed.returncode, completed.stdout, completed.stderr,
+    )
+    state = json.loads((case / "state" / "state.json").read_text())
+    attempt_id = state["prs"]["P1"]["execution"]["id"]
+    provider = FakeExternalProvider()
+    runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+    store = FixtureStore(case / "state")
+    with engine.single_runner(case / "state"):
+        cleaned = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+        ).reconcile(operation_id=attempt_id)[0]
+    assert cleaned.cleaned and cleaned.code is None
+    operation = store.read_operation(attempt_id)
+    assert operation is not None
+    assert operation["phase"] == FixturePhase.CLEANED.value
+    instance_id = operation["instance_ids"][0]
+    journals = (
+        store.operation_path(attempt_id).read_bytes(),
+        store.instance_path(instance_id).read_bytes(),
+    )
+    provider.calls.clear()
+    return case, repo, runtime, provider, store, attempt_id, journals
+
+
+def _tamper_pending_check_path(case, attempt_id, field="metadata_path"):
+    state_file = case / "state" / "state.json"
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    record = state["prs"]["P1"]["execution"]
+    assert record["id"] == attempt_id
+    pending = record[PENDING_KEY]
+    previous = pending["checks"][0][field]
+    assert isinstance(previous, str)
+    pending["checks"][0][field] = f"{previous}\u0000"
+    state_file.write_text(
+        json.dumps(state, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+    )
+    return previous
+
+
+def _fixture_journals(store, attempt_id):
+    operation = store.read_operation(attempt_id)
+    assert operation is not None
+    instance_id = operation["instance_ids"][0]
+    return (
+        store.operation_path(attempt_id).read_bytes(),
+        store.instance_path(instance_id).read_bytes(),
+    )
+
+
+def test_t4_malformed_pending_path_same_stage_refuses_manual_recovery(
+    tmp_path, monkeypatch,
+):
+    marker = tmp_path / "child-invocations"
+    check = _py(
+        "import pathlib; "
+        f"p=pathlib.Path({str(marker)!r}); "
+        "p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1'); "
+        "print('ok')"
+    )
+    with HealthServer() as health:
+        case, repo, runtime, provider, store, attempt_id, journals = (
+            _cleaned_crashed_pending_verify(tmp_path, health, monkeypatch, check)
+        )
+        assert marker.read_text() == "1"
+        _tamper_pending_check_path(case, attempt_id)
+        fresh = _orchestrator(
+            case, repo, _spec(), runtime, RecordingCoder(), checks=[check],
+        )
+        before = json.loads((case / "state" / "state.json").read_text())["prs"]["P1"]
+        before_history = json.dumps(before.get("history"), sort_keys=True)
+        before_results = json.dumps(before.get("step_results"), sort_keys=True)
+        before_counts = (
+            before.get("attempt_counter"), before.get("step_attempt_counts"),
+            before.get("step_attempt_admissions"),
+        )
+        with pytest.raises(engine.StopWorkflow, match="RECOVERY_VERIFY_RESULT_INVALID"):
+            _reconcile(fresh)
+        entry = fresh.entry("P1")
+        assert entry["stage"] == "VERIFY"
+        assert entry["execution"]["recovery"] == {
+            "decision": "MANUAL_REQUIRED",
+            "reason": "RECOVERY_VERIFY_RESULT_INVALID",
+        }
+        assert entry.get("attempt_counter") == before_counts[0]
+        assert entry.get("step_attempt_counts") == before_counts[1]
+        assert entry.get("step_attempt_admissions") == before_counts[2]
+        assert json.dumps(entry.get("history"), sort_keys=True) == before_history
+        assert json.dumps(entry.get("step_results"), sort_keys=True) == before_results
+        assert entry["execution"].get("step_result") is None
+        assert not any(
+            item.get("verdict") == "CHECKS_PASSED"
+            for item in entry.get("step_results", [])
+        )
+        assert all(
+            item.get("to") not in ("PUBLISH", "REPLAN")
+            for item in entry.get("history", [])
+        )
+        assert marker.read_text() == "1"
+        assert provider.calls == []
+        assert _fixture_journals(store, attempt_id) == journals
+
+
+@pytest.mark.parametrize("target", ["PUBLISH", "REPLAN"])
+def test_t4_malformed_pending_path_changed_stage_refuses_transition(
+    tmp_path, monkeypatch, target,
+):
+    marker = tmp_path / "child-invocations"
+    if target == "PUBLISH":
+        check = _py(
+            "import pathlib; "
+            f"p=pathlib.Path({str(marker)!r}); "
+            "p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1'); "
+            "print('ok')"
+        )
+    else:
+        check = _py(
+            "import pathlib, sys; "
+            f"p=pathlib.Path({str(marker)!r}); "
+            "p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1'); "
+            "sys.stderr.write('AssertionError: expected failure\\n'); sys.exit(1)"
+        )
+    with HealthServer() as health:
+        case, repo, runtime, provider, store, attempt_id, journals = (
+            _cleaned_crashed_pending_verify(tmp_path, health, monkeypatch, check)
+        )
+        assert marker.read_text() == "1"
+        setup = _orchestrator(
+            case, repo, _spec(), runtime, RecordingCoder(), checks=[check],
+        )
+        if target == "PUBLISH":
+            setup._record_step_result(
+                "P1", stage="VERIFY", outcome="POSITIVE", verdict="CHECKS_PASSED",
+            )
+            setup.transition("P1", "PUBLISH", "all configured checks passed")
+        else:
+            folder = setup.artifact("P1") / f"verify-{attempt_id}"
+            setup._finalize_verify("P1", attempt_id, [{
+                "id": "CHECK-0", "severity": "high", "file": "<check>",
+                "description": "Check failed: false (exit 1)",
+                "required_fix": "Fix underlying check without weakening it.",
+                "check_index": 0, "exit_code": 1, "reason": "CHECK_FAILED",
+                "stdout_path": str(folder / "check-0.stdout"),
+                "stderr_path": str(folder / "check-0.stderr"),
+                "stdout_tail": "", "stderr_tail": "AssertionError: expected failure",
+            }])
+        assert setup.entry("P1")["stage"] == target
+        _tamper_pending_check_path(case, attempt_id)
+        fresh = _orchestrator(
+            case, repo, _spec(), runtime, RecordingCoder(), checks=[check],
+        )
+        before = json.loads((case / "state" / "state.json").read_text())["prs"]["P1"]
+        before_history = json.dumps(before.get("history"), sort_keys=True)
+        before_results = json.dumps(before.get("step_results"), sort_keys=True)
+        before_counts = (
+            before.get("attempt_counter"), before.get("step_attempt_counts"),
+            before.get("step_attempt_admissions"),
+        )
+        with pytest.raises(engine.StopWorkflow, match="FIXTURE_VALIDATION_FAILED"):
+            _reconcile(fresh)
+        entry = fresh.entry("P1")
+        assert entry["stage"] == target
+        assert entry["execution"]["recovery"] == {
+            "decision": "MANUAL_REQUIRED",
+            "reason": "FIXTURE_VALIDATION_FAILED",
+        }
+        assert entry.get("attempt_counter") == before_counts[0]
+        assert entry.get("step_attempt_counts") == before_counts[1]
+        assert entry.get("step_attempt_admissions") == before_counts[2]
+        assert json.dumps(entry.get("history"), sort_keys=True) == before_history
+        assert json.dumps(entry.get("step_results"), sort_keys=True) == before_results
+        assert marker.read_text() == "1"
+        assert provider.calls == []
+        assert _fixture_journals(store, attempt_id) == journals
+
+
 def test_t4_pending_result_is_secret_free_and_bounded(tmp_path, monkeypatch):
     _patch_scope(monkeypatch)
     secret = "fixture-secret-workflow-sentinel-91ab"

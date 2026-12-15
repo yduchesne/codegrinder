@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -799,6 +800,223 @@ def test_pending_result_expected_manifest_identity_and_size_bounds(tmp_path, mon
             summary={"version": 1, "status": "COMPLETE", "checks": []},
             child_exit_code=0, process=None,
         )
+
+
+def _pending_v2_fixture(tmp_path, *, report: bool = True):
+    folder = tmp_path / "verify-A1"
+    folder.mkdir(mode=0o700)
+    folder.chmod(0o700)
+    stdout = folder / "check-0.stdout"
+    stderr = folder / "check-0.stderr"
+    metadata = folder / "check-0.json"
+    manifest = folder / "checks.json"
+    result = folder / "result.json"
+    artifact_dir = folder / "check-0-artifacts"
+    artifact_dir.mkdir(mode=0o700)
+    artifact_dir.chmod(0o700)
+    stdout.write_text("ok\n")
+    stderr.write_text("")
+    base = folder / "check-0"
+    check = {
+        "index": 0,
+        "command": "true",
+        "host_only": False,
+        "metadata_path": str(base.with_suffix(".json")),
+        "stdout_path": str(base.with_suffix(".stdout")),
+        "stderr_path": str(base.with_suffix(".stderr")),
+    }
+    if report:
+        report_path = artifact_dir / "result.json"
+        report_path.write_text(json.dumps({
+            "version": 1, "outcome": "PASS", "exit_code": 0,
+            "reason_code": "ALL_GOOD",
+        }))
+        report_path.chmod(0o600)
+    fields = fixture_verify.check_artifacts.fields(base, 0)
+    metadata.write_text(json.dumps({
+        "index": 0, "command": "true", "exit_code": 0,
+        "classification": "PASS", "reason": "CHECK_PASSED",
+        "stdout_path": str(stdout), "stderr_path": str(stderr),
+        **fields,
+    }))
+    manifest.write_text(json.dumps({
+        "version": 2,
+        "pr_id": "P1",
+        "attempt_id": "A1",
+        "worktree": "/work",
+        "result_path": str(result),
+        "timeout_seconds": 60,
+        "redact_names": [],
+        "checks": [check],
+    }))
+    summary = {
+        "version": 1,
+        "status": "COMPLETE",
+        "checks": [{"index": 0, "exit_code": 0, "classification": "PASS",
+                    "reason": "CHECK_PASSED"}],
+    }
+    result.write_text(json.dumps(summary))
+    artifact = CheckArtifact(
+        index=0, command="true", host_only=False, exit_code=0,
+        classification="PASS", reason="CHECK_PASSED", stdout="ok\n", stderr="",
+        metadata_path=metadata, stdout_path=stdout, stderr_path=stderr,
+        artifact_dir=artifact_dir,
+        check_protocol=fields["check_protocol"],
+    )
+    pending = build_pending_result(
+        pr_id="P1", attempt_id="A1", baseline={"head": "abc"}, worktree="/work",
+        manifest_path=manifest, manifest_checks=[check], artifacts=[artifact],
+        summary=summary, child_exit_code=0, process=None,
+    )
+    return folder, manifest, check, pending, artifact_dir
+
+
+def _assert_validation_failed(pending, folder, check):
+    with pytest.raises(fixture_verify.FixtureVerifyError) as caught:
+        _validate(pending, folder, check)
+    assert caught.value.code == "FIXTURE_VALIDATION_FAILED"
+    return caught.value
+
+
+def test_pending_result_valid_v1_and_v2_evidence_finalizes(tmp_path):
+    v1_root = tmp_path / "v1"
+    v1_root.mkdir()
+    folder, _manifest, check, pending = _pending_fixture(v1_root)
+    artifacts, summary = _validate(pending, folder, check)
+    assert summary["status"] == "COMPLETE"
+    assert len(artifacts) == 1 and artifacts[0].artifact_dir is None
+    assert pending["checks"][0]["artifact_dir"] is None
+    assert pending["checks"][0]["digests"]["artifact_result"] is None
+    for name, report in (("valid", True), ("absent", False)):
+        root = tmp_path / f"v2-{name}"
+        root.mkdir()
+        folder, _manifest, check, pending, artifact_dir = _pending_v2_fixture(
+            root, report=report,
+        )
+        artifacts, summary = _validate(pending, folder, check)
+        assert summary["status"] == "COMPLETE"
+        assert len(artifacts) == 1
+        assert artifacts[0].artifact_dir == artifact_dir
+        protocol = artifacts[0].check_protocol
+        assert protocol is not None
+        assert protocol["status"] == ("VALID" if report else "ABSENT")
+        assert (pending["checks"][0]["digests"]["artifact_result"] is None) is not report
+
+
+@pytest.mark.parametrize("field", [
+    "manifest_path", "result_path", "metadata_path", "stdout_path", "stderr_path",
+])
+def test_pending_result_nul_paths_refuse_with_fixed_verify_error(tmp_path, field):
+    folder, _manifest, check, pending = _pending_fixture(tmp_path)
+    assert _validate(pending, folder, check)[1]["status"] == "COMPLETE"
+    altered = copy.deepcopy(pending)
+    if field in ("manifest_path", "result_path"):
+        altered[field] = f"{altered[field]}\u0000"
+    else:
+        altered["checks"][0][field] = f"{altered['checks'][0][field]}\u0000"
+    _assert_validation_failed(altered, folder, check)
+
+
+def test_pending_result_non_string_manifest_is_rejected_before_path(tmp_path):
+    folder, _manifest, check, pending = _pending_fixture(tmp_path)
+    for value in (123, None, ["checks.json"]):
+        altered = copy.deepcopy(pending)
+        altered["manifest_path"] = value
+        _assert_validation_failed(altered, folder, check)
+
+
+@pytest.mark.parametrize("field", ["metadata_path", "stdout_path", "stderr_path"])
+@pytest.mark.parametrize("location", ["in_directory", "outside"])
+def test_pending_result_alternate_existing_path_never_reaches_file_pin(
+    tmp_path, monkeypatch, field, location,
+):
+    folder, _manifest, check, pending = _pending_fixture(tmp_path)
+    source = Path(check[field])
+    target = (
+        folder / f"alternate-{field}" if location == "in_directory"
+        else tmp_path / f"alternate-{field}"
+    )
+    target.write_bytes(source.read_bytes())
+    altered = copy.deepcopy(pending)
+    altered["checks"][0][field] = str(target)
+    opened: list[Path] = []
+    real_pin = fixture_verify._file_pin
+
+    def tracking_pin(path, *, limit):
+        opened.append(Path(path))
+        return real_pin(path, limit=limit)
+
+    monkeypatch.setattr(fixture_verify, "_file_pin", tracking_pin)
+    _assert_validation_failed(altered, folder, check)
+    assert target not in opened
+    assert opened == []
+
+
+def test_pending_result_optional_artifact_path_rules_are_preflighted(
+    tmp_path, monkeypatch,
+):
+    folder, _manifest, check, pending, artifact_dir = _pending_v2_fixture(tmp_path)
+    deterministic = fixture_verify.check_artifacts.path_for(folder / "check-0")
+    assert str(artifact_dir) == str(deterministic)
+    opened: list[Path] = []
+    real_pin = fixture_verify._file_pin
+
+    def tracking_pin(path, *, limit):
+        opened.append(Path(path))
+        return real_pin(path, limit=limit)
+
+    monkeypatch.setattr(fixture_verify, "_file_pin", tracking_pin)
+
+    def assert_rejected(mutator):
+        altered = copy.deepcopy(pending)
+        mutator(altered)
+        opened.clear()
+        _assert_validation_failed(altered, folder, check)
+        assert opened == []
+
+    assert_rejected(lambda p: p["checks"][0].update(
+        artifact_dir=f"{artifact_dir}\u0000",
+    ))
+    assert_rejected(lambda p: p["checks"][0].update(
+        artifact_dir=str(folder / "check-1-artifacts"),
+    ))
+    assert_rejected(lambda p: p["checks"][0].update(
+        artifact_dir=str(tmp_path / "outside-artifacts"),
+    ))
+    # A recorded artifact-result pin requires its deterministic directory.
+    assert_rejected(lambda p: p["checks"][0].update(artifact_dir=None))
+    # Non-string artifact directories are invalid, never guessed.
+    assert_rejected(lambda p: p["checks"][0].update(artifact_dir=12))
+
+    # A deterministic directory with an absent result pin is valid when the
+    # result file is absent; a present result without a pin is rejected.
+    absent_root = tmp_path / "absent-result"
+    absent_root.mkdir()
+    folder2, _manifest2, check2, pending2, dir2 = _pending_v2_fixture(
+        absent_root, report=False,
+    )
+    assert _validate(pending2, folder2, check2)[1]["status"] == "COMPLETE"
+    unexpected = copy.deepcopy(pending2)
+    assert unexpected["checks"][0]["digests"]["artifact_result"] is None
+    (dir2 / "result.json").write_text(json.dumps({
+        "version": 1, "outcome": "PASS", "exit_code": 0,
+        "reason_code": "ALL_GOOD",
+    }))
+    (dir2 / "result.json").chmod(0o600)
+    _assert_validation_failed(unexpected, folder2, check2)
+
+
+def test_file_pin_and_private_path_malformed_inputs_raise_fixed_error(tmp_path):
+    bad = f"{tmp_path / 'artifact'}\u0000"
+    with pytest.raises(fixture_verify.FixtureVerifyError) as caught:
+        fixture_verify._file_pin(Path(bad), limit=16)
+    assert caught.value.code == "FIXTURE_VALIDATION_FAILED"
+    with pytest.raises(fixture_verify.FixtureVerifyError) as caught:
+        fixture_verify._private_path(bad, base=tmp_path)
+    assert caught.value.code == "FIXTURE_VALIDATION_FAILED"
+    good = tmp_path / "good-pin"
+    good.write_text("abc")
+    assert fixture_verify._file_pin(good, limit=16)["size_bytes"] == 3
 
 
 def test_recovery_fixture_helpers_cover_lock_anomaly_and_hard_stop(tmp_path, monkeypatch):

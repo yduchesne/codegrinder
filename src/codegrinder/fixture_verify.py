@@ -468,7 +468,7 @@ def classify_check_artifact(
 def _file_pin(path: Path, *, limit: int) -> dict:
     try:
         metadata = path.lstat()
-    except OSError:
+    except (OSError, ValueError):
         raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: artifact file is unavailable") from None
     if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
         raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: artifact file is unsafe")
@@ -476,7 +476,7 @@ def _file_pin(path: Path, *, limit: int) -> dict:
         raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: artifact file exceeds its byte bound")
     try:
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError:
+    except (OSError, ValueError):
         raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: artifact file is unavailable") from None
     digest = hashlib.sha256()
     size = 0
@@ -638,26 +638,45 @@ def validate_pending_result(
     ):
         raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: pending result identity mismatch")
     if (
+        isinstance(expected_checks, (str, bytes, bytearray))
+        or not isinstance(expected_checks, Sequence)
+        or not expected_checks
+    ):
+        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: pending check order mismatch")
+    normalized_expected = [
+        dict(item) if isinstance(item, Mapping) else item for item in expected_checks
+    ]
+    if (
         not isinstance(pending["configured_checks"], list)
-        or [dict(item) if isinstance(item, Mapping) else item
-            for item in expected_checks] != pending["configured_checks"]
+        or normalized_expected != pending["configured_checks"]
         or not isinstance(pending["checks"], list)
         or len(pending["checks"]) > len(pending["configured_checks"])
     ):
         raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: pending check order mismatch")
-    manifest_path = Path(pending["manifest_path"])
-    result_path = manifest_path.parent / RESULT_NAME
+    first_expected = normalized_expected[0]
+    if (
+        not isinstance(first_expected, dict)
+        or not isinstance(first_expected.get("metadata_path"), str)
+        or not first_expected["metadata_path"]
+    ):
+        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: pending check path is invalid")
+    first_metadata = Path(first_expected["metadata_path"])
+    if not first_metadata.is_absolute():
+        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: pending check path is invalid")
+    attempt_dir = first_metadata.parent
     if (
         not isinstance(pending["manifest_path"], str)
         or not isinstance(pending["result_path"], str)
-        or pending["result_path"] != str(result_path)
+        or pending["manifest_path"] != str(attempt_dir / MANIFEST_NAME)
+        or pending["result_path"] != str(attempt_dir / RESULT_NAME)
     ):
         raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: pending result path is invalid")
-    if _file_pin(manifest_path, limit=MAX_MANIFEST_BYTES) != _check_pin(pending["manifest_digest"]):
-        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: manifest digest mismatch")
-    if _file_pin(result_path, limit=64 * 1024) != _check_pin(pending["result_digest"]):
-        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: result digest mismatch")
-    for record in pending["checks"]:
+    manifest_path = _private_path(pending["manifest_path"], base=attempt_dir)
+    result_path = _private_path(pending["result_path"], base=attempt_dir)
+    if manifest_path != attempt_dir / MANIFEST_NAME or result_path != attempt_dir / RESULT_NAME:
+        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: pending result path is invalid")
+    check_paths: list[tuple[Path, Path, Path, Path | None]] = []
+    for position, record in enumerate(pending["checks"]):
         if not isinstance(record, dict) or set(record) != {
             "index", "command", "host_only", "exit_code", "classification", "reason",
             "metadata_path", "stdout_path", "stderr_path", "artifact_dir",
@@ -669,18 +688,46 @@ def validate_pending_result(
             "metadata", "stdout", "stderr", "artifact_result",
         }:
             raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: pending check digest is malformed")
-        metadata_path = Path(record["metadata_path"]) if isinstance(record["metadata_path"], str) else None
-        stdout_path = Path(record["stdout_path"]) if isinstance(record["stdout_path"], str) else None
-        stderr_path = Path(record["stderr_path"]) if isinstance(record["stderr_path"], str) else None
-        if metadata_path is None or stdout_path is None or stderr_path is None:
+        expected_item = normalized_expected[position]
+        if (
+            not isinstance(expected_item, dict)
+            or type(record["index"]) is not int
+            or record["index"] != expected_item.get("index")
+        ):
             raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: pending check path is invalid")
+        paths: list[Path] = []
+        for key in ("metadata_path", "stdout_path", "stderr_path"):
+            value = record[key]
+            if not isinstance(value, str) or value != expected_item.get(key):
+                raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: pending check path is invalid")
+            paths.append(_private_path(value, base=attempt_dir))
+        metadata_path, stdout_path, stderr_path = paths
+        deterministic = _private_path(
+            str(check_artifacts.path_for(metadata_path.with_suffix(""))), base=attempt_dir,
+        )
+        recorded_dir = record["artifact_dir"]
+        if recorded_dir is None:
+            artifact_dir = None
+        elif isinstance(recorded_dir, str) and recorded_dir == str(deterministic):
+            artifact_dir = _private_path(recorded_dir, base=attempt_dir)
+        else:
+            raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: check artifact path is invalid")
+        if digests["artifact_result"] is not None and artifact_dir is None:
+            raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: check artifact result is missing")
+        check_paths.append((metadata_path, stdout_path, stderr_path, artifact_dir))
+    if _file_pin(manifest_path, limit=MAX_MANIFEST_BYTES) != _check_pin(pending["manifest_digest"]):
+        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: manifest digest mismatch")
+    if _file_pin(result_path, limit=64 * 1024) != _check_pin(pending["result_digest"]):
+        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: result digest mismatch")
+    for record, stored_paths in zip(pending["checks"], check_paths):
+        digests = record["digests"]
+        metadata_path, stdout_path, stderr_path, artifact_dir = stored_paths
         if _file_pin(metadata_path, limit=64 * 1024) != _check_pin(digests["metadata"]):
             raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: metadata digest mismatch")
         if _file_pin(stdout_path, limit=MAX_CHECK_OUTPUT_BYTES) != _check_pin(digests["stdout"]):
             raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: stdout digest mismatch")
         if _file_pin(stderr_path, limit=MAX_CHECK_OUTPUT_BYTES) != _check_pin(digests["stderr"]):
             raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: stderr digest mismatch")
-        artifact_dir = Path(record["artifact_dir"]) if isinstance(record["artifact_dir"], str) else None
         artifact_result = artifact_dir / "result.json" if artifact_dir is not None else None
         expected_result_pin = digests["artifact_result"]
         if expected_result_pin is None:
