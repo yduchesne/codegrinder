@@ -718,12 +718,15 @@ and [the workarounds guide](docs/TROUBLESHOOTING.md#workarounds-continue-after-a
 
 ### Wait for a transient coding provider outage
 
-With Pi, Codegrinder automatically waits for a recognized provider outage
-using lightweight probes and exponential backoff, bounded by a one-hour
-elapsed window by default. The existing PR, failed attempt and partial
+Codegrinder automatically waits on recognized transient model preflight
+failures (including probe timeouts) across all Codex/Pi agent stages, and on
+recognized failures during Pi coding, using lightweight probes and exponential
+backoff bounded by a one-hour elapsed window by default. The preflight
+deadline is independently configurable, and failed probes do not consume
+agent attempts. The existing PR, failed attempt and partial
 edits remain recoverable with ordinary `grind run` after interruption or
-exhaustion. No new provider fallback is selected; other adapters keep
-their existing behavior. See [configuration](docs/CONFIGURATION.md#coding-provider-outage-backoff)
+exhaustion. No new provider fallback is selected; Codex coding-execution
+failures retain their existing recovery contract. See [configuration](docs/CONFIGURATION.md#coding-provider-outage-backoff)
 and [recovery](docs/TROUBLESHOOTING.md#recover-from-a-coding-provider-outage).
 
 ### Continue after a coding failure

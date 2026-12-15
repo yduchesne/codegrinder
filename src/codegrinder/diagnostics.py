@@ -22,6 +22,7 @@ from .engine import STAGES, StopWorkflow, validate_roadmap
 from .roadmap import (RoadmapFormatError, parse_roadmap, roadmap_definition_sha256, roadmap_input_status,
                       legacy_roadmap_definitions)
 from .selection import PRSelectionError, SequentialPRSelector, is_completed, roadmap_hold_reason
+from .provider_backoff import waiting as provider_backoff_waiting
 from .recovery import (preflight_retry_candidate, process_status, verification_retry_candidate,
                        publication_recovery_candidate)
 from .preflight import preflight_failure_reason, safe_preflight_code
@@ -270,6 +271,10 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
         return "N/A (roadmap completed in saved state; merges not rechecked)"
     pid = selected["id"]
     record = entries.get(pid, {}).get("execution")
+    if provider_backoff_waiting(entries.get(pid, {})):
+        status = entries[pid]["provider_backoff"]["status"]
+        code = "PROVIDER_BACKOFF_EXHAUSTED" if status == "EXHAUSTED" else "PROVIDER_BACKOFF_PENDING"
+        return f"{pid} ({code}; run must verify recovery evidence)"
     if preflight_retry_candidate(entries.get(pid, {})):
         return f"{pid} (PREFLIGHT_RETRY_PENDING; run must verify recovery evidence)"
     if verification_retry_candidate(entries.get(pid, {})):
@@ -309,11 +314,18 @@ def _configuration_summary(snapshot: DiagnosticSnapshot, *, details: bool, overv
     ]
     lines.append(f"  Effective merge mode: {snapshot.merge_policy.describe()}")
     if not overview:
+        preflight = config.preflight_settings
+        policy = preflight.policy(config.coding_settings.backoff)
         lines.extend([
             f"  Roadmap: {_path_label(snapshot.roadmap)}",
             f"  TOML merge mode override: {config.merge_mode or 'N/A (inherit roadmap)'}",
             f"  Convergence reassessment after cycles: {config.reassessment_after_cycles or 'disabled'}",
             f"  Coding timeout: {config.coding_settings.timeout_seconds}s (CODE and CODE_FIXUP)",
+            f"  Model preflight timeout: {preflight.timeout_seconds}s (also bounded by roadmap command timeout)",
+            f"  Model preflight backoff: {'enabled' if policy.enabled else 'disabled'} "
+            f"({'explicit override' if preflight.backoff is not None else 'inherited coding backoff policy'})",
+            f"    Initial delay: {policy.initial_delay_seconds}s; multiplier: {policy.multiplier}",
+            f"    Maximum delay: {policy.max_delay_seconds}s; window: {policy.max_elapsed_seconds}s; jitter: {policy.jitter}",
             f"  Coding provider backoff: {'enabled (supporting adapters)' if config.coding_settings.backoff.enabled else 'disabled'}",
             f"    Initial delay: {config.coding_settings.backoff.initial_delay_seconds}s; multiplier: {config.coding_settings.backoff.multiplier}",
             f"    Maximum delay: {config.coding_settings.backoff.max_delay_seconds}s; window: {config.coding_settings.backoff.max_elapsed_seconds}s; jitter: {config.coding_settings.backoff.jitter}",

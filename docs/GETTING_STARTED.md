@@ -548,9 +548,11 @@ for examples and the difference from ordinary recovery and force.
 
 ## Wait for a coding provider outage
 
-Pi supports orchestrator-managed provider backoff by default. After a
-confirmed transient failure, Codegrinder uses bounded no-tools availability
-probes with exponential delays for up to one hour. Partial coding work
+Codex and Pi support orchestrator-managed model preflight backoff at every
+agent stage; Pi additionally supports backoff after an admitted coding failure.
+After a recognized transient failure or model probe timeout, Codegrinder uses
+bounded no-tools availability probes with exponential delays for up to one hour
+by default. Failed preflights do not consume an agent attempt. Partial coding work
 and the original PR are preserved. A restart with plain `grind run` resumes
 the saved wait; after recorded exhaustion the next run starts a new window.
 See [configuration](CONFIGURATION.md#coding-provider-outage-backoff)

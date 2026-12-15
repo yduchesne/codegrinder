@@ -37,3 +37,20 @@ class CodingSettings:
         if type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= 86400:
             raise ValueError("steps.code.timeout_seconds must be an integer 1..86400")
 
+
+@dataclass(frozen=True)
+class PreflightSettings:
+    """Bounded read-only probe policy, independent of agent execution."""
+
+    timeout_seconds: int = 90
+    backoff: BackoffSettings | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= 86400:
+            raise ValueError("workflow.preflight.timeout_seconds must be an integer 1..86400")
+        if self.backoff is not None and not isinstance(self.backoff, BackoffSettings):
+            raise ValueError("workflow.preflight.backoff must be BackoffSettings")
+
+    def policy(self, coding: BackoffSettings) -> BackoffSettings:
+        # Preserve the existing coding backoff policy unless explicitly overridden.
+        return self.backoff if self.backoff is not None else coding

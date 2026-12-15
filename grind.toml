@@ -9,6 +9,18 @@ path = "docs/roadmap/fixtures/ROADMAP.md"
 [workflow]
 merge_mode = "auto"
 
+# Model readiness probe deadline (seconds), capped by roadmap command timeout.
+# [workflow.preflight]
+# timeout_seconds = 90
+# Optional independent preflight policy; omitted inherits steps.code.backoff.
+# [workflow.preflight.backoff]
+# enabled = true
+# initial_delay_seconds = 15
+# multiplier = 2.0
+# max_delay_seconds = 300
+# max_elapsed_seconds = 3600
+# jitter = true
+
 # Supplemental templates: CWD/configured root, workflow state/prompts, package.
 # first stops at the first matching directory; cumulative combines unique filenames.
 # An identical filename always uses the highest-priority applicable copy.

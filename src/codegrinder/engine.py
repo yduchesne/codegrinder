@@ -545,6 +545,8 @@ class DefaultOrchestrator:
             "definition_data": context.configuration_definition_data,
             "reassessment_after_cycles": context.reassessment_after_cycles,
             "coding_timeout_seconds": context.coding_settings.timeout_seconds,
+            "preflight_timeout_seconds": context.preflight_settings.timeout_seconds,
+            "preflight_backoff": asdict(context.preflight_settings.policy(context.coding_settings.backoff)),
             "authoring_guide": guide_revision,
         }
         self.configuration_revision, configuration_changed = config_history.remember(
@@ -728,7 +730,7 @@ class DefaultOrchestrator:
             mapped = "AUTHENTICATION_NOT_READY" if code == "AUTH_NOT_READY" else code
             raise AuthenticationFailure(report_for(target, mapped, "PREFLIGHT"))
 
-    def _preflight_selected(self, step: str, adapter) -> None:
+    def _preflight_selected(self, step: str, adapter, *, pid: str | None = None) -> None:
         """Only the selected attempt's model must be available now."""
         if adapter is None or not callable(getattr(adapter, "preflight", None)):
             raise StopWorkflow(f"ADAPTER_PREFLIGHT_UNSUPPORTED: phase={step}")
@@ -737,18 +739,28 @@ class DefaultOrchestrator:
             raise StopWorkflow(f"ADAPTER_IDENTITY_INVALID: phase={step}")
         result = adapter.preflight(PreflightTask(
             repo=self.repo, phase=step,
-            timeout_seconds=self.config["command_timeout_seconds"],
+            timeout_seconds=provider_backoff.probe_timeout(self),
         ))
         if not isinstance(result, PreflightResult):
             raise StopWorkflow(f"ADAPTER_PREFLIGHT_INVALID: phase={step}")
         if not result.ok:
             code = safe_preflight_code(result.code)
             self._check_preflight_auth_error(identity, code)
-            self.logs.emit("ATTEMPT_ADAPTER_PREFLIGHT", step=step, state="PREFLIGHT",
+            self.logs.emit("ATTEMPT_ADAPTER_PREFLIGHT", pr_id=pid, step=step, state="PREFLIGHT",
                            disposition="FAILED", level="ERROR", error_code=code)
-            raise StopWorkflow(preflight_failure_message(step, identity, code))
+            message = preflight_failure_message(step, identity, code)
+            if pid is not None:
+                provider_backoff.preflight_failure_evidence(self, pid, adapter, code, "StopWorkflow: " + message)
+            raise StopWorkflow(message)
+        if pid is not None and step != "code":
+            entry = self.entry(pid)
+            backoff = entry.get("provider_backoff")
+            if (isinstance(backoff, dict) and backoff.get("status") == "READY"
+                    and provider_backoff.AGENT_STEPS.get(backoff.get("stage", "")) == step):
+                entry.pop("provider_backoff")
+                self.save()
         self.logs.emit(
-            "ATTEMPT_ADAPTER_PREFLIGHT", step=step, state="PREFLIGHT",
+            "ATTEMPT_ADAPTER_PREFLIGHT", pr_id=pid, step=step, state="PREFLIGHT",
             disposition="SUCCEEDED",
         )
 
@@ -1379,9 +1391,10 @@ class DefaultOrchestrator:
             prompt = protocol_retry.append_feedback(self, pid, kind, prompt, sources)
         selected = None
         matched = None
-        if step is not None and (self.routing_active or step == "blocker"):
+        if step is not None and (self.routing_active or step == "blocker" or
+                                 provider_backoff.journaled_preflight(self, adapter)):
             adapter, selected, matched = self._selected_adapter(pid, step)
-            self._preflight_selected(step, adapter)
+            self._preflight_selected(step, adapter, pid=pid)
         item = self._persist_step_prompt(pid, kind, adapter, selected, prompt, sources, schema)
         if step is not None:
             self._admit_agent_attempt(
@@ -1530,10 +1543,10 @@ class DefaultOrchestrator:
         qualify_fixture = getattr(coder, "qualify_fixture", None)
         if not callable(qualify_fixture):
             raise StopWorkflow("FIXTURE_QUALIFICATION_FAILED: selected adapter has no native probe")
-        if self.routing_active or (
+        if self.routing_active or provider_backoff.journaled_preflight(self, coder) or (
             self.context.coding_settings.backoff.enabled and provider_backoff.supports(coder)
         ):
-            self._preflight_selected("code", coder)
+            self._preflight_selected("code", coder, pid=pid)
         # Spend no fixture resource before the code budget is still available.
         self._check_attempt_budget(pid, "code")
         specs = self.context.fixture_specs or {}
@@ -1678,14 +1691,10 @@ class DefaultOrchestrator:
         coder = self.coder
         if self.routing_active:
             coder, selected, matched = self._selected_adapter(pid, "code")
-        if self.routing_active or (self.context.coding_settings.backoff.enabled and provider_backoff.supports(coder)):
-            try:
-                self._preflight_selected("code", coder)
-            except StopWorkflow as exc:
-                code = preflight_failure_reason(str(exc))
-                if code is not None:
-                    provider_backoff.failure_evidence(self, pid, coder, code, f"{type(exc).__name__}: {exc}")
-                raise
+        if self.routing_active or provider_backoff.journaled_preflight(self, coder) or (
+            self.context.coding_settings.backoff.enabled and provider_backoff.supports(coder)
+        ):
+            self._preflight_selected("code", coder, pid=pid)
         item = self._persist_step_prompt(pid, kind, coder, selected, prompt, sources)
         self._admit_agent_attempt(
             pid, "code", selected=selected, matched_threshold=matched,
@@ -3277,10 +3286,13 @@ Original guide sources in priority order:
         for phase, adapter in (
             ("plan", self.planner), ("code", self.coder), ("review", self.reviewer)
         ):
-            # Supported coding adapters probe at the journaled stage boundary;
-            # an outage before launch must be resumable against that PR.
-            if (phase == "code" and self.context.coding_settings.backoff.enabled
-                    and provider_backoff.supports(adapter)):
+            # Built-in adapters probe at the journaled stage boundary, so
+            # even a first PLAN or REVIEW outage is tied to the selected PR.
+            # Keep legacy fixed-adapter startup behavior for integrations.
+            if provider_backoff.journaled_preflight(self, adapter) or (
+                phase == "code" and self.context.coding_settings.backoff.enabled
+                and provider_backoff.supports(adapter)
+            ):
                 continue
             if adapter is None or not callable(getattr(adapter, "preflight", None)):
                 raise StopWorkflow(f"ADAPTER_PREFLIGHT_UNSUPPORTED: phase={phase}")
@@ -3293,7 +3305,7 @@ Original guide sources in priority order:
             try:
                 result = adapter.preflight(PreflightTask(
                     repo=self.repo, phase=phase,
-                    timeout_seconds=self.config["command_timeout_seconds"],
+                    timeout_seconds=provider_backoff.probe_timeout(self),
                 ))
                 if not isinstance(result, PreflightResult):
                     raise StopWorkflow(f"ADAPTER_PREFLIGHT_INVALID: phase={phase}")
@@ -3613,6 +3625,13 @@ Original guide sources in priority order:
                         and e.code == verification_recovery.CODE
                         and blocker_handler.schedule(self, pid, verification_recovery.CODE)):
                     continue
+                if stage_before in provider_backoff.AGENT_STEPS:
+                    try:
+                        if provider_backoff.ensure_pending(self, pr):
+                            continue
+                    except (ValueError, RuntimeError, OSError, SelectionOverrideError,
+                            RecoveryError, KeyError, TypeError, subprocess.TimeoutExpired) as retry_error:
+                        print(f"Provider backoff refused: {safe_error_code(retry_error)}", file=sys.stderr)
                 if (self.entry(pid).get("decomposition_refresh") is not None
                         or verification_recovery.KEY in self.entry(pid)
                         or blocker_handler.VERIFY_REPLAN_KEY in self.entry(pid)
@@ -3636,13 +3655,6 @@ Original guide sources in priority order:
                                        state=stage_before, disposition="FAILED",
                                        level="ERROR", error_code=safe_error_code(retry_error))
                         print(f"Protocol retry refused: {safe_error_code(retry_error)}", file=sys.stderr)
-                if stage_before in provider_backoff.CODING_STAGES:
-                    try:
-                        if provider_backoff.ensure_pending(self, pr):
-                            continue
-                    except (ValueError, RuntimeError, OSError, SelectionOverrideError,
-                            RecoveryError, KeyError, TypeError, subprocess.TimeoutExpired) as retry_error:
-                        print(f"Provider backoff refused: {safe_error_code(retry_error)}", file=sys.stderr)
                 self.stop(pid, f"{type(e).__name__}: {e}")
                 return 2
             if stage_before in ("WAIT_CI", "WAIT_MERGE") and not moved:

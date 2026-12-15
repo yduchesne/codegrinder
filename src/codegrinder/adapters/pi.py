@@ -213,6 +213,7 @@ def validate_pi_events(text: str, *, provider: str | None = None, model: str | N
 
 @dataclass(frozen=True)
 class PiAdapter:
+    supports_preflight_backoff = True
     supports_provider_backoff = True
 
     provider: str = "deepseek"
@@ -245,7 +246,7 @@ class PiAdapter:
 
     def preflight(self, task: PreflightTask) -> PreflightResult:
         """Check auth and run a no-tools, no-session probe on the selected model."""
-        timeout = max(1, min(task.timeout_seconds, 90))
+        timeout = max(1, task.timeout_seconds)
         deadline = time.monotonic() + timeout
         probe_started = False
         try:

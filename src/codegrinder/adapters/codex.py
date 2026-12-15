@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import subprocess
+import time
 from dataclasses import dataclass
 
 from ..interfaces import (
@@ -21,6 +22,7 @@ class CodexAdapterError(AgentExecutionError):
 
 @dataclass(frozen=True)
 class CodexAdapter:
+    supports_preflight_backoff = True
     model: str = "gpt-6-sol"
     reasoning_effort: str = "high"
     executable: str = "codex"
@@ -45,7 +47,8 @@ class CodexAdapter:
         or authorization may expire between authentication and execution.
         No CLI stderr or credential-bearing output is retained or surfaced.
         """
-        timeout = max(1, min(task.timeout_seconds, 90))
+        timeout = max(1, task.timeout_seconds)
+        deadline = time.monotonic() + timeout
         probe_started = False
         try:
             auth = subprocess.run(
@@ -56,6 +59,9 @@ class CodexAdapter:
             if auth.returncode:
                 return PreflightResult.failed(auth_code(auth.stdout + "\n" + auth.stderr) or "AUTH_NOT_READY")
             probe_started = True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return PreflightResult.failed("MODEL_PROBE_TIMEOUT")
             probe = subprocess.run(
                 [
                     self.executable, "exec", "--ephemeral",
@@ -66,7 +72,7 @@ class CodexAdapter:
                 cwd=task.repo,
                 input="Reply with exactly CODEGRINDER_PREFLIGHT_OK. Do not use tools.",
                 capture_output=True, text=True,
-                timeout=timeout, check=False,
+                timeout=remaining, check=False,
             )
         except FileNotFoundError:
             return PreflightResult.failed("HARNESS_NOT_INSTALLED")

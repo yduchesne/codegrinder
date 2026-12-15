@@ -37,6 +37,7 @@ class CodexPreSpawnError(CodexCodingError, CodingPreSpawnFailure):
 
 @dataclass(frozen=True)
 class CodexCodingAdapter:
+    supports_preflight_backoff = True
     model: str = "gpt-6-sol"
     reasoning_effort: str = "high"
     executable: str = "codex"
