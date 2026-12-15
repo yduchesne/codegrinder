@@ -111,6 +111,292 @@ def _prepare_ready_operation(orchestrator, runtime, repo, pid: str, stage: str):
     )
 
 
+def _direct_recovery_case(tmp_path, monkeypatch, phase, *, stage="VERIFY"):
+    """Build valid current state/audit/operation/instance evidence for one phase."""
+    _patch_scope(monkeypatch)
+    case = tmp_path / "case"
+    case.mkdir()
+    repo = make_repo(case)
+    provider = FakeExternalProvider()
+    ambient = _ambient("http://127.0.0.1:1")
+    runtime = _runtime(case, repo, provider, ambient)
+    orchestrator = _orchestrator(
+        case, repo, _spec(), runtime, RecordingCoder(), checks=["true"],
+    )
+    orchestrator.transition("P1", stage, "test")
+    orchestrator._begin_attempt("P1", stage)
+    orchestrator._capture_baseline("P1", repo.root)
+    attempt_id = orchestrator.entry("P1")["execution"]["id"]
+    store = runtime.manager.store
+    if phase == FixturePhase.INTENT.value:
+        real_write = store.write_instance
+        written: list[str] = []
+
+        def write_then_interrupt(record):
+            real_write(record)
+            if not written:
+                written.append(record["instance_id"])
+                raise KeyboardInterrupt
+
+        store.write_instance = write_then_interrupt
+        try:
+            with engine.single_runner(case / "state"):
+                with pytest.raises(KeyboardInterrupt):
+                    _prepare_ready_operation(orchestrator, runtime, repo, "P1", stage)
+        finally:
+            store.write_instance = real_write
+        operation = store.read_operation(attempt_id)
+        assert operation is not None and operation["phase"] == FixturePhase.INTENT.value
+    else:
+        with engine.single_runner(case / "state"):
+            _prepare_ready_operation(orchestrator, runtime, repo, "P1", stage)
+        operation = store.read_operation(attempt_id)
+        assert operation is not None and operation["phase"] == FixturePhase.READY.value
+    identity = None
+    if phase == FixturePhase.LAUNCHING.value:
+        child = subprocess.Popen(["true"], start_new_session=True)
+        identity = process_identity(child.pid)
+        child.wait(timeout=10)
+        with engine.single_runner(case / "state"):
+            operation = store.read_operation(attempt_id)
+            assert operation is not None
+            store.write_operation({**operation, "phase": FixturePhase.LAUNCHING.value})
+        orchestrator._update_attempt("P1", launch_state="LAUNCHED", process=identity)
+    provider.calls.clear()
+    return case, repo, orchestrator, runtime, provider, store, attempt_id, identity
+
+
+def _conflict_archived_claim(orchestrator, pid, attempt_id, mutation):
+    path = orchestrator._attempt_path(pid, attempt_id)
+    original = path.read_bytes()
+    audit = json.loads(original)
+    claim = audit["fixture_operation_claim"]
+    if mutation == "fixture_ids":
+        claim["fixture_ids"] = ["other"]
+    else:
+        claim["selection"] = {**claim["selection"], "commit": "0" * 40}
+    path.write_text(json.dumps(audit, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    return path, original
+
+
+def _record_cleanup(monkeypatch):
+    calls: list[object] = []
+    real_cleanup = fixture_lifecycle._cleanup_operation
+
+    def recording_cleanup(**kwargs):
+        operation = kwargs.get("operation")
+        calls.append(operation.get("operation_id") if isinstance(operation, dict) else None)
+        return real_cleanup(**kwargs)
+
+    monkeypatch.setattr(fixture_lifecycle, "_cleanup_operation", recording_cleanup)
+    return calls
+
+
+@pytest.mark.parametrize("mutation", ["fixture_ids", "selection"])
+def test_direct_recovery_intent_refuses_archived_claim_conflict_before_cleanup(
+    tmp_path, monkeypatch, mutation,
+):
+    (case, repo, orchestrator, runtime, provider, store, attempt_id, identity
+     ) = _direct_recovery_case(tmp_path, monkeypatch, FixturePhase.INTENT.value)
+    operation = store.read_operation(attempt_id)
+    instance_id = operation["instance_ids"][0]
+    operation_path = store.operation_path(attempt_id)
+    instance_path = store.instance_path(instance_id)
+    operation_bytes = operation_path.read_bytes()
+    instance_bytes = instance_path.read_bytes()
+    state_bytes = (case / "state" / "state.json").read_bytes()
+    audit_path, valid_audit = _conflict_archived_claim(
+        orchestrator, "P1", attempt_id, mutation,
+    )
+    cleanup_calls = _record_cleanup(monkeypatch)
+    with engine.single_runner(store.state_dir):
+        result = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+        ).reconcile(operation_id=attempt_id)[0]
+    assert result.code == "FIXTURE_RECORD_INVALID"
+    assert result.phase == FixturePhase.UNCERTAIN.value
+    assert not result.cleaned
+    assert result.retained_instance_ids == (instance_id,)
+    assert operation_path.read_bytes() == operation_bytes
+    assert instance_path.read_bytes() == instance_bytes
+    assert (case / "state" / "state.json").read_bytes() == state_bytes
+    assert cleanup_calls == []
+    assert provider.calls == []
+    assert orchestrator.entry("P1")["attempt_counter"] == 1
+    assert orchestrator.entry("P1")["step_attempt_admissions"] == []
+    # Restoring the matching archived claim permits ordinary safe recovery.
+    audit_path.write_bytes(valid_audit)
+    with engine.single_runner(store.state_dir):
+        recovered = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+        ).reconcile(operation_id=attempt_id)[0]
+    assert recovered.cleaned and recovered.code is None
+    assert cleanup_calls == [attempt_id]
+    assert provider.calls == []
+    assert store.read_operation(attempt_id)["phase"] == FixturePhase.CLEANED.value
+    assert store.read_instance(instance_id)["phase"] == FixturePhase.CLEANED.value
+
+
+@pytest.mark.parametrize("phase", [FixturePhase.READY.value, FixturePhase.LAUNCHING.value])
+@pytest.mark.parametrize("mutation", ["fixture_ids", "selection"])
+def test_direct_recovery_ready_and_launching_refuse_archived_claim_conflict(
+    tmp_path, monkeypatch, phase, mutation,
+):
+    (case, repo, orchestrator, runtime, provider, store, attempt_id, identity
+     ) = _direct_recovery_case(tmp_path, monkeypatch, phase)
+    operation = store.read_operation(attempt_id)
+    instance_id = operation["instance_ids"][0]
+    operation_path = store.operation_path(attempt_id)
+    instance_path = store.instance_path(instance_id)
+    operation_bytes = operation_path.read_bytes()
+    instance_bytes = instance_path.read_bytes()
+    state_bytes = (case / "state" / "state.json").read_bytes()
+    audit_path, valid_audit = _conflict_archived_claim(
+        orchestrator, "P1", attempt_id, mutation,
+    )
+    cleanup_calls = _record_cleanup(monkeypatch)
+    with engine.single_runner(store.state_dir):
+        result = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+        ).reconcile(operation_id=attempt_id)[0]
+    assert result.code == "FIXTURE_RECORD_INVALID"
+    assert result.phase == FixturePhase.UNCERTAIN.value
+    assert not result.cleaned
+    assert result.retained_instance_ids == (instance_id,)
+    assert operation_path.read_bytes() == operation_bytes
+    assert instance_path.read_bytes() == instance_bytes
+    assert (case / "state" / "state.json").read_bytes() == state_bytes
+    assert cleanup_calls == []
+    assert provider.calls == []
+    persisted = store.read_operation(attempt_id)
+    assert persisted["phase"] == phase
+    assert persisted["workload"] == {"launched": False, "process": None}
+    assert orchestrator.entry("P1")["attempt_counter"] == 1
+    assert orchestrator.entry("P1")["step_attempt_admissions"] == []
+    # Restoring the matching archived claim permits ordinary safe recovery;
+    # LAUNCHING binds the exact current attempt process before cleanup.
+    audit_path.write_bytes(valid_audit)
+    with engine.single_runner(store.state_dir):
+        recovered = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+        ).reconcile(operation_id=attempt_id)[0]
+    assert recovered.cleaned and recovered.code is None
+    assert cleanup_calls == [attempt_id]
+    assert provider.calls == []
+    persisted = store.read_operation(attempt_id)
+    assert persisted["phase"] == FixturePhase.CLEANED.value
+    assert store.read_instance(instance_id)["phase"] == FixturePhase.CLEANED.value
+    if phase == FixturePhase.LAUNCHING.value:
+        assert persisted["workload"] == {"launched": True, "process": identity}
+
+
+@pytest.mark.parametrize("variant", [
+    "redacted_instance", "redacted_spec", "marker_wrong_operation",
+    "malformed_marker", "archived_only_marker", "audit_launch_ahead",
+    "audit_process_malformed",
+])
+def test_direct_recovery_refuses_archived_evidence_conflict_before_cleanup(
+    tmp_path, monkeypatch, variant,
+):
+    (case, repo, orchestrator, runtime, provider, store, attempt_id, _identity
+     ) = _direct_recovery_case(tmp_path, monkeypatch, FixturePhase.READY.value)
+    if variant in {"redacted_instance", "redacted_spec"}:
+        orchestrator._update_attempt(
+            "P1", fixture_operation=store.redacted_operation(attempt_id),
+        )
+    elif variant in {"marker_wrong_operation", "malformed_marker"}:
+        orchestrator._update_attempt(
+            "P1",
+            fixture_verify_admission={
+                "operation_id": attempt_id, "probe_count": 1, "check_count": 1,
+            },
+        )
+    operation = store.read_operation(attempt_id)
+    instance_id = operation["instance_ids"][0]
+    operation_path = store.operation_path(attempt_id)
+    instance_path = store.instance_path(instance_id)
+    operation_bytes = operation_path.read_bytes()
+    instance_bytes = instance_path.read_bytes()
+    state_bytes = (case / "state" / "state.json").read_bytes()
+    audit_path = orchestrator._attempt_path("P1", attempt_id)
+    valid_audit = audit_path.read_bytes()
+    audit = json.loads(valid_audit)
+    if variant == "redacted_instance":
+        audit["fixture_operation"]["fixtures"][0]["instance_id"] = "other-instance"
+    elif variant == "redacted_spec":
+        audit["fixture_operation"]["fixtures"][0]["spec_sha256"] = "0" * 64
+    elif variant == "marker_wrong_operation":
+        audit["fixture_verify_admission"]["operation_id"] = "other"
+    elif variant == "malformed_marker":
+        audit["fixture_verify_admission"] = None
+    elif variant == "archived_only_marker":
+        audit["fixture_verify_admission"] = {"operation_id": attempt_id}
+    elif variant == "audit_launch_ahead":
+        audit["launch_state"] = "LAUNCHING"
+        audit["process"] = None
+    else:
+        audit["launch_state"] = "LAUNCHED"
+        audit["process"] = "bad"
+    audit_path.write_text(
+        json.dumps(audit, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+    )
+    cleanup_calls = _record_cleanup(monkeypatch)
+    with engine.single_runner(store.state_dir):
+        result = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+        ).reconcile(operation_id=attempt_id)[0]
+    assert result.code == "FIXTURE_RECORD_INVALID"
+    assert result.phase == FixturePhase.UNCERTAIN.value
+    assert not result.cleaned
+    assert result.retained_instance_ids == (instance_id,)
+    assert operation_path.read_bytes() == operation_bytes
+    assert instance_path.read_bytes() == instance_bytes
+    assert (case / "state" / "state.json").read_bytes() == state_bytes
+    assert cleanup_calls == []
+    assert provider.calls == []
+    assert orchestrator.entry("P1")["attempt_counter"] == 1
+    assert orchestrator.entry("P1")["step_attempt_admissions"] == []
+    audit_path.write_bytes(valid_audit)
+    with engine.single_runner(store.state_dir):
+        recovered = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+        ).reconcile(operation_id=attempt_id)[0]
+    assert recovered.cleaned and recovered.code is None
+    assert cleanup_calls == [attempt_id]
+    assert provider.calls == []
+    assert store.read_operation(attempt_id)["phase"] == FixturePhase.CLEANED.value
+
+
+def test_workflow_startup_recovery_refuses_archived_claim_before_new_effects(
+    tmp_path, monkeypatch,
+):
+    (case, repo, orchestrator, runtime, provider, store, attempt_id, _identity
+     ) = _direct_recovery_case(tmp_path, monkeypatch, FixturePhase.READY.value, stage="CODE")
+    operation = store.read_operation(attempt_id)
+    instance_id = operation["instance_ids"][0]
+    operation_path = store.operation_path(attempt_id)
+    instance_path = store.instance_path(instance_id)
+    operation_bytes = operation_path.read_bytes()
+    instance_bytes = instance_path.read_bytes()
+    _conflict_archived_claim(orchestrator, "P1", attempt_id, "fixture_ids")
+    coder = orchestrator.coder
+    with pytest.raises(engine.StopWorkflow, match="FIXTURE_RECORD_INVALID"):
+        _reconcile(orchestrator)
+    assert operation_path.read_bytes() == operation_bytes
+    assert instance_path.read_bytes() == instance_bytes
+    assert provider.calls == []
+    assert coder.tasks == []
+    assert coder.qualifications == []
+    entry = orchestrator.entry("P1")
+    assert entry["stage"] == "CODE"
+    assert entry["execution"]["id"] == attempt_id
+    assert entry["execution"]["recovery"]["decision"] == "MANUAL_REQUIRED"
+    assert entry["execution"]["recovery"]["reason"] == "FIXTURE_RECORD_INVALID"
+    assert entry["attempt_counter"] == 1
+    assert entry["step_attempt_admissions"] == []
+    assert not any(item.get("to") in ("VERIFY", "PUBLISH") for item in entry.get("history", []))
+
+
 # ---------------------------------------------------------------------------
 # T1: exact workflow/fixture correlation before provider effects
 # ---------------------------------------------------------------------------

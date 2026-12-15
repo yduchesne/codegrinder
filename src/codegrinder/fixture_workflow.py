@@ -16,6 +16,8 @@ from pathlib import Path
 
 from .fixture_lifecycle import (
     SCHEMA_V2,
+    FixtureLifecycleError,
+    FixturePhase,
     FixtureStore,
     _process_identity,
     _record_error,
@@ -27,6 +29,10 @@ from .fixture_lifecycle import (
 
 CLAIM_KEY = "fixture_operation_claim"
 RECOVERY_KEY = "fixture_recovery"
+_MARKER_KEYS = ("fixture_verify_admission", "fixture_pre_admission_failure")
+_IMMUTABLE_EVIDENCE_KEYS = (CLAIM_KEY, *_MARKER_KEYS)
+_VALID_PHASES = frozenset(phase.value for phase in FixturePhase)
+_LAUNCH_ORDER = {"NOT_STARTED": 0, "LAUNCHING": 1, "LAUNCHED": 2}
 _ATTEMPT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$")
 _MAX_ATTEMPT_BYTES = 1024 * 1024
 
@@ -195,11 +201,13 @@ def _validate_redacted_operation(
     ):
         raise _record_error("workflow fixture evidence conflicts with the fixture journal")
     phase = redacted.get("phase")
+    if not isinstance(phase, str) or phase not in _VALID_PHASES:
+        raise _record_error("workflow fixture evidence is malformed")
     if phase == "CLEANED" and operation.get("phase") != "CLEANED":
         raise _record_error("workflow fixture evidence claims cleanup without a cleaned journal")
-    fixtures = redacted.get("fixtures")
-    if fixtures is None:
-        return
+    if "fixtures" not in redacted:
+        raise _record_error("workflow fixture evidence is malformed")
+    fixtures = redacted["fixtures"]
     if not isinstance(fixtures, list) or len(fixtures) != len(pinned_records):
         raise _record_error("workflow fixture evidence has the wrong fixture set")
     for entry, pinned in zip(fixtures, pinned_records):
@@ -211,6 +219,72 @@ def _validate_redacted_operation(
             or entry.get("spec_sha256") != record.get("spec_sha256")
         ):
             raise _record_error("workflow fixture evidence conflicts with its allocations")
+
+
+def _validate_attempt_evidence(
+    record: dict,
+    operation: dict,
+    fixture_ids: list[str],
+    pinned_records: list,
+) -> None:
+    if CLAIM_KEY in record:
+        _validate_claim(record[CLAIM_KEY], operation, fixture_ids)
+    if "fixture_operation" in record:
+        _validate_redacted_operation(record["fixture_operation"], operation, pinned_records)
+    for key in _MARKER_KEYS:
+        if key not in record:
+            continue
+        marker = record[key]
+        if (
+            not isinstance(marker, dict)
+            or marker.get("operation_id") != operation["operation_id"]
+        ):
+            raise _record_error(f"workflow {key} conflicts with the fixture operation")
+
+
+def _validate_audit_against_current(current: dict, audit: dict) -> None:
+    for key in (*_IMMUTABLE_EVIDENCE_KEYS, "fixture_operation"):
+        if key not in audit:
+            continue
+        if key not in current:
+            raise _record_error(f"workflow archived {key} is absent from the current attempt")
+        if key != "fixture_operation" and audit[key] != current[key]:
+            raise _record_error(f"workflow archived {key} conflicts with the current attempt")
+
+
+def _launch_record(record: dict) -> tuple[int, dict | None]:
+    launch_state = record.get("launch_state")
+    if not isinstance(launch_state, str) or launch_state not in _LAUNCH_ORDER:
+        raise _record_error("workflow attempt launch state is invalid")
+    process = record.get("process")
+    normalized = None
+    if process is not None:
+        try:
+            normalized = _process_identity(process)
+        except Exception:
+            raise _record_error("workflow attempt process identity is malformed") from None
+        if launch_state != "LAUNCHED":
+            raise _record_error("workflow attempt launch evidence is inconsistent")
+    elif launch_state == "LAUNCHED":
+        raise _record_error("workflow attempt launch evidence is inconsistent")
+    return _LAUNCH_ORDER[launch_state], normalized
+
+
+def _validate_audit_launch(audit: dict, attempt: dict) -> None:
+    if (
+        audit.get("id") != attempt.get("id")
+        or audit.get("pr_id") != attempt.get("pr_id")
+        or audit.get("stage") != attempt.get("stage")
+    ):
+        raise _record_error("workflow attempt audit identity conflicts with current state")
+    attempt_rank, attempt_process = _launch_record(attempt)
+    audit_rank, audit_process = _launch_record(audit)
+    if audit_rank > attempt_rank:
+        raise _record_error("workflow attempt audit launch phase is ahead of current state")
+    if audit_process is not None and (
+        attempt_process is None or audit_process != attempt_process
+    ):
+        raise _record_error("workflow attempt audit process conflicts with current state")
 
 
 def correlate_v2_operation(
@@ -242,42 +316,32 @@ def correlate_v2_operation(
         return None
     assert audit is not None or from_state
 
-    claim = attempt.get(CLAIM_KEY)
-    if claim is not None:
-        _validate_claim(claim, operation, fixture_ids)
+    _validate_attempt_evidence(attempt, operation, fixture_ids, pinned_records)
+    if audit is not None and audit is not attempt:
+        _validate_attempt_evidence(audit, operation, fixture_ids, pinned_records)
+        if from_state:
+            _validate_audit_against_current(attempt, audit)
 
-    redacted = attempt.get("fixture_operation")
-    if redacted is not None:
-        _validate_redacted_operation(redacted, operation, pinned_records)
-
-    for key in ("fixture_verify_admission", "fixture_pre_admission_failure"):
-        marker = attempt.get(key)
-        if isinstance(marker, dict) and marker.get("operation_id") not in (None, operation["operation_id"]):
-            raise _record_error(f"workflow {key} conflicts with the fixture operation")
+    attempt_rank, attempt_process = _launch_record(attempt)
+    if audit is not None and audit is not attempt:
+        _validate_audit_launch(audit, attempt)
 
     workload = operation["workload"]
     launched, process = workload["launched"], workload["process"]
-    attempt_process = attempt.get("process")
     attempt_launch = attempt.get("launch_state")
-    bindable_launch_window = (
-        not launched
-        and operation["phase"] == "LAUNCHING"
-        and attempt_launch == "LAUNCHED"
-        and attempt_process is not None
-    )
-    if attempt_process is not None:
-        try:
-            normalized = _process_identity(attempt_process)
-        except Exception:
-            raise _record_error("workflow attempt process identity is malformed") from None
-        if launched and process != normalized:
+    if launched:
+        if attempt_rank != _LAUNCH_ORDER["LAUNCHED"] or attempt_process is None:
+            raise _record_error("workflow attempt launch evidence conflicts with the fixture workload")
+        if process != attempt_process:
             raise _record_error("workflow attempt process conflicts with the fixture workload")
-        if not launched and not bindable_launch_window:
+    else:
+        bindable_launch_window = (
+            operation["phase"] == "LAUNCHING"
+            and attempt_launch == "LAUNCHED"
+            and attempt_process is not None
+        )
+        if attempt_process is not None and not bindable_launch_window:
             raise _record_error("workflow attempt process conflicts with the fixture workload")
-    if attempt_launch == "LAUNCHED" and attempt_process is None:
-        raise _record_error("workflow attempt launch evidence is inconsistent")
-    if launched and attempt_launch == "NOT_STARTED":
-        raise _record_error("fixture workload conflicts with an unlaunched workflow attempt")
 
     correlation = {
         "operation_id": operation["operation_id"],
@@ -310,21 +374,10 @@ def _provenance_digest(selection: object) -> str:
 
 def audit_is_lag_compatible(audit: dict, attempt: dict) -> bool:
     """An audit may lag state.json, but may never contradict launch identity."""
-    if (
-        audit.get("id") != attempt.get("id")
-        or audit.get("pr_id") != attempt.get("pr_id")
-        or audit.get("stage") != attempt.get("stage")
-    ):
+    try:
+        _validate_audit_launch(audit, attempt)
+    except FixtureLifecycleError:
         return False
-    audit_process = audit.get("process")
-    attempt_process = attempt.get("process")
-    if audit_process is not None and audit_process != attempt_process:
-        return False
-    if audit.get("launch_state") == "LAUNCHED" and attempt_process is None:
-        return False
-    if attempt.get("launch_state") == "LAUNCHED" and audit.get("launch_state") == "LAUNCHED":
-        if audit_process != attempt_process:
-            return False
     return True
 
 

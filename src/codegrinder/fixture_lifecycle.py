@@ -4121,6 +4121,15 @@ class FixtureRecovery:
                 identifier, FixturePhase.UNCERTAIN.value, exc.code, False,
                 retained_instance_ids=tuple(operation["instance_ids"]),
             )
+        if operation.get("schema") == SCHEMA_V2:
+            from .fixture_workflow import workflow_attempt_conflict
+
+            conflict = workflow_attempt_conflict(self.store, operation, ordered)
+            if conflict is not None:
+                return FixtureRecoveryResult(
+                    identifier, FixturePhase.UNCERTAIN.value, conflict, False,
+                    retained_instance_ids=tuple(record["instance_id"] for record in ordered),
+                )
         if _unproven_scratch(self.store, ordered):
             if (phase != FixturePhase.UNCERTAIN.value
                 or (operation.get("error") or {}).get("code") != "FIXTURE_RECORD_INVALID"
@@ -4143,22 +4152,12 @@ class FixtureRecovery:
         if operation.get("schema") == SCHEMA_V2:
             from .fixture_workflow import (
                 bindable_launch_identity,
-                workflow_attempt_conflict,
                 workflow_attempt_launched,
             )
             if phase == FixturePhase.READY.value:
                 if workflow_attempt_launched(self.store, operation, ordered):
                     return FixtureRecoveryResult(
                         identifier, FixturePhase.UNCERTAIN.value, "FIXTURE_RECORD_INVALID", False,
-                        retained_instance_ids=tuple(record["instance_id"] for record in ordered),
-                    )
-            if phase not in (
-                FixturePhase.INTENT.value, FixturePhase.READY.value, FixturePhase.LAUNCHING.value,
-            ):
-                conflict = workflow_attempt_conflict(self.store, operation, ordered)
-                if conflict is not None:
-                    return FixtureRecoveryResult(
-                        identifier, FixturePhase.UNCERTAIN.value, conflict, False,
                         retained_instance_ids=tuple(record["instance_id"] for record in ordered),
                     )
             if phase == FixturePhase.LAUNCHING.value:

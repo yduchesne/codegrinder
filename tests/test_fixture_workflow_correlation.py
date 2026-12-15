@@ -146,6 +146,9 @@ def test_workflow_correlation_rejects_identity_claim_and_redacted_conflicts(tmp_
         }}))
     reject_attempt(lambda record: record.update(fixture_verify_admission={"operation_id": "other"}))
     reject_attempt(lambda record: record.update(fixture_pre_admission_failure={"operation_id": "other"}))
+    for malformed in (None, {}, "bad", {"operation_id": None}):
+        reject_attempt(lambda record, value=malformed: record.update(fixture_verify_admission=value))
+        reject_attempt(lambda record, value=malformed: record.update(fixture_pre_admission_failure=value))
     invalid_processes = [
         ("malformed", {"id": aid, "process": "bad"}, "bad"),
         ("different", {"id": aid, "process": {"pid": 1, "boot_id": "x", "start_ticks": "1"}}, None),
@@ -229,6 +232,15 @@ def test_bindable_launch_identity_and_conflict_direct_helpers(tmp_path, monkeypa
     orch._update_attempt("P1", launch_state="LAUNCHED", process=identity)
     bound = fixture_workflow.bindable_launch_identity(store, launching, records)
     assert bound == identity
+    # A lagging audit may omit newer claim/process evidence and still bind
+    # against the exact authoritative LAUNCHED identity.
+    audit_path = orch._attempt_path("P1", aid)
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    audit.pop("fixture_operation_claim", None)
+    audit["launch_state"] = "NOT_STARTED"
+    audit["process"] = None
+    _write_attempt_audit(orch, "P1", aid, audit)
+    assert fixture_workflow.bindable_launch_identity(store, launching, records) == identity
     # Archive-only attempt cannot bind.
     state_file = case / "state" / "state.json"
     state = json.loads(state_file.read_text())
@@ -259,6 +271,219 @@ def test_bindable_launch_identity_and_conflict_direct_helpers(tmp_path, monkeypa
         bound_op = conflicting(store, launching, identity)
     assert bound_op["phase"] == FixturePhase.ACTIVE.value
     assert bound_op["workload"] == {"launched": True, "process": identity}
+
+
+def _mutate_attempt_audit(orchestrator, pid, attempt_id, mutate):
+    path = orchestrator._attempt_path(pid, attempt_id)
+    value = json.loads(path.read_text(encoding="utf-8"))
+    mutate(value)
+    _write_attempt_audit(orchestrator, pid, attempt_id, value)
+
+
+@pytest.mark.parametrize("mutation", ["fixture_ids", "selection"])
+def test_workflow_correlation_rejects_archived_claim_conflicts(tmp_path, monkeypatch, mutation):
+    case, repo, runtime, orch, store, op, records, aid = _setup(tmp_path, monkeypatch)
+
+    def mutate(audit):
+        claim = audit["fixture_operation_claim"]
+        if mutation == "fixture_ids":
+            claim["fixture_ids"] = ["other"]
+        else:
+            claim["selection"] = {**claim["selection"], "commit": "0" * 40}
+
+    _mutate_attempt_audit(orch, "P1", aid, mutate)
+    with pytest.raises(FixtureRecordError) as caught:
+        fixture_workflow.correlate_v2_operation(store, op, records, state=orch.state)
+    assert caught.value.code == "FIXTURE_RECORD_INVALID"
+
+
+def test_workflow_correlation_rejects_archived_redacted_and_marker_conflicts(tmp_path, monkeypatch):
+    case, repo, runtime, orch, store, op, records, aid = _setup(tmp_path, monkeypatch)
+    redacted = store.redacted_operation(aid)
+    orch._update_attempt("P1", fixture_operation=redacted)
+    orchestrator = orch
+    audit_path = orchestrator._attempt_path("P1", aid)
+    base_audit = json.loads(audit_path.read_text(encoding="utf-8"))
+
+    def check_rejected(mutate):
+        audit = copy.deepcopy(base_audit)
+        mutate(audit)
+        _write_attempt_audit(orchestrator, "P1", aid, audit)
+        with pytest.raises(FixtureRecordError) as caught:
+            fixture_workflow.correlate_v2_operation(store, op, records, state=orchestrator.state)
+        assert caught.value.code == "FIXTURE_RECORD_INVALID"
+
+    def redacted_update(update):
+        def mutate(audit):
+            update(audit["fixture_operation"])
+        return mutate
+
+    check_rejected(redacted_update(lambda value: value.update(operation_id="other")))
+    check_rejected(redacted_update(lambda value: value.update(pr_id="OTHER")))
+    check_rejected(redacted_update(lambda value: value.update(stage="CODE")))
+    check_rejected(redacted_update(
+        lambda value: value["fixtures"][0].update(instance_id="other-instance")))
+    check_rejected(redacted_update(
+        lambda value: value["fixtures"][0].update(spec_sha256="0" * 64)))
+    check_rejected(redacted_update(lambda value: value.update(fixtures=None)))
+    check_rejected(redacted_update(lambda value: value.pop("fixtures")))
+
+    # Matching markers are valid in both copies; the archived copy may lag by
+    # omitting a newer marker but may not assert a different or malformed one.
+    markers = {
+        "fixture_verify_admission": {
+            "operation_id": aid, "probe_count": 1, "check_count": 1,
+        },
+        "fixture_pre_admission_failure": {
+            "operation_id": aid, "cleanup_phase": "CLEANED", "code": "X",
+        },
+    }
+    # An archived-only marker is newer than the state-first authoritative record.
+    for key in markers:
+        audit = copy.deepcopy(base_audit)
+        audit[key] = markers[key]
+        _write_attempt_audit(orchestrator, "P1", aid, audit)
+        with pytest.raises(FixtureRecordError) as caught:
+            fixture_workflow.correlate_v2_operation(store, op, records, state=orchestrator.state)
+        assert caught.value.code == "FIXTURE_RECORD_INVALID"
+    orch._update_attempt("P1", **markers)
+    base_audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    check_rejected(lambda audit: audit["fixture_verify_admission"].update(operation_id="other"))
+    check_rejected(lambda audit: audit["fixture_pre_admission_failure"].update(operation_id="other"))
+    check_rejected(lambda audit: audit.update(fixture_verify_admission=None))
+    check_rejected(lambda audit: audit.update(fixture_pre_admission_failure={"cleanup_phase": "CLEANED"}))
+    check_rejected(lambda audit: audit.update(fixture_verify_admission="bad"))
+    check_rejected(lambda audit: audit["fixture_verify_admission"].update(probe_count=99))
+
+
+def test_workflow_correlation_accepts_lagging_audit_and_archive_only_evidence(tmp_path, monkeypatch):
+    case, repo, runtime, orch, store, op, records, aid = _setup(tmp_path, monkeypatch)
+    identity = process_identity(os.getpid())
+    launching = copy.deepcopy(op)
+    launching["phase"] = FixturePhase.LAUNCHING.value
+    launching["workload"] = {"launched": False, "process": None}
+    _write_operation(store, launching)
+    redacted = store.redacted_operation(aid)
+    orch._update_attempt(
+        "P1", fixture_operation=redacted,
+        fixture_verify_admission={"operation_id": aid, "probe_count": 1, "check_count": 1},
+        fixture_pre_admission_failure={"operation_id": aid, "cleanup_phase": "CLEANED", "code": "X"},
+        launch_state="LAUNCHED", process=identity,
+    )
+    # Matching audit and fixture/attempt copies correlate normally.
+    matching = fixture_workflow.correlate_v2_operation(
+        store, launching, records, state=orch.state,
+    )
+    assert matching is not None and matching[1]["from_state"] is True
+    # An older audit may omit newer claim, redacted evidence, markers and process.
+    audit = json.loads(orch._attempt_path("P1", aid).read_text(encoding="utf-8"))
+    audit.pop("fixture_operation_claim")
+    audit.pop("fixture_operation")
+    audit.pop("fixture_verify_admission")
+    audit.pop("fixture_pre_admission_failure")
+    audit["launch_state"] = "NOT_STARTED"
+    audit["process"] = None
+    _write_attempt_audit(orch, "P1", aid, audit)
+    lagging = fixture_workflow.correlate_v2_operation(
+        store, launching, records, state=orch.state,
+    )
+    assert lagging is not None
+    assert lagging[1]["from_state"] is True
+    assert lagging[1]["attempt"]["id"] == aid
+    assert lagging[1]["audit"]["launch_state"] == "NOT_STARTED"
+
+    # Archive-only association validates the same claim/redacted/marker evidence.
+    nested = tmp_path / "archive"
+    nested.mkdir()
+    acase, arepo, aruntime, aorch, astore, aop, arecords, aaid = _setup(nested, monkeypatch)
+    aorch._update_attempt(
+        "P1",
+        fixture_operation=astore.redacted_operation(aaid),
+        fixture_verify_admission={"operation_id": aaid, "probe_count": 0, "check_count": 1},
+    )
+    state_file = acase / "state" / "state.json"
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    state["prs"]["P1"].pop("execution")
+    state_file.write_text(json.dumps(state, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    archive_only = fixture_workflow.correlate_v2_operation(
+        astore, aop, arecords, state=None,
+    )
+    assert archive_only is not None
+    assert archive_only[1]["from_state"] is False
+    assert archive_only[1]["attempt"]["id"] == aaid
+
+
+@pytest.mark.parametrize("case_name", [
+    "audit_ahead_launched", "audit_ahead_launching", "audit_bad_state",
+    "audit_launched_no_process", "audit_malformed_process",
+    "audit_process_under_not_started", "audit_process_different",
+    "launched_without_authoritative_process",
+])
+def test_workflow_correlation_rejects_archived_launch_conflicts(tmp_path, monkeypatch, case_name):
+    case, repo, runtime, orch, store, op, records, aid = _setup(tmp_path, monkeypatch)
+    identity = process_identity(os.getpid())
+    other_identity = {
+        "pid": identity["pid"] + 1,
+        "boot_id": identity["boot_id"],
+        "start_ticks": identity["start_ticks"],
+    }
+    launching = copy.deepcopy(op)
+    launching["phase"] = FixturePhase.LAUNCHING.value
+    launching["workload"] = {"launched": False, "process": None}
+    _write_operation(store, launching)
+    target_op = launching
+    if case_name in {
+        "audit_launched_no_process", "audit_malformed_process",
+        "audit_process_under_not_started", "audit_process_different",
+    }:
+        orch._update_attempt("P1", launch_state="LAUNCHED", process=identity)
+        if case_name == "audit_launched_no_process":
+            _mutate_attempt_audit(
+                orch, "P1", aid,
+                lambda audit: audit.update(launch_state="LAUNCHED", process=None),
+            )
+        elif case_name == "audit_malformed_process":
+            _mutate_attempt_audit(
+                orch, "P1", aid,
+                lambda audit: audit.update(launch_state="LAUNCHED", process="bad"),
+            )
+        elif case_name == "audit_process_under_not_started":
+            _mutate_attempt_audit(
+                orch, "P1", aid,
+                lambda audit: audit.update(launch_state="NOT_STARTED", process=identity),
+            )
+        else:
+            _mutate_attempt_audit(
+                orch, "P1", aid,
+                lambda audit: audit.update(launch_state="LAUNCHED", process=other_identity),
+            )
+    elif case_name == "audit_ahead_launched":
+        _mutate_attempt_audit(
+            orch, "P1", aid,
+            lambda audit: audit.update(launch_state="LAUNCHED", process=identity),
+        )
+    elif case_name == "audit_ahead_launching":
+        _mutate_attempt_audit(
+            orch, "P1", aid,
+            lambda audit: audit.update(launch_state="LAUNCHING", process=None),
+        )
+    elif case_name == "audit_bad_state":
+        _mutate_attempt_audit(
+            orch, "P1", aid,
+            lambda audit: audit.update(launch_state="OTHER", process=None),
+        )
+    else:
+        launched_op = copy.deepcopy(op)
+        launched_op["phase"] = FixturePhase.ACTIVE.value
+        launched_op["workload"] = {"launched": True, "process": identity}
+        _write_operation(store, launched_op)
+        orch._update_attempt("P1", launch_state="LAUNCHING", process=None)
+        target_op = launched_op
+    with pytest.raises(FixtureRecordError) as caught:
+        fixture_workflow.correlate_v2_operation(
+            store, target_op, records, state=orch.state,
+        )
+    assert caught.value.code == "FIXTURE_RECORD_INVALID"
 
 
 def test_validate_cleaned_operation_branches(tmp_path, monkeypatch):
@@ -707,10 +932,16 @@ def test_workflow_file_helper_and_direct_branch_edges(tmp_path, monkeypatch):
         fixture_workflow.correlate_v2_operation(store, {**op, "schema": "v1"}, records)
     # Redacted evidence shape branches through the validator directly.
     pinned = fixture_workflow._validate_fixture_set(op, records, store=store)
-    fixture_workflow._validate_redacted_operation(
-        {"operation_id": aid, "pr_id": "P1", "stage": "VERIFY",
-         "phase": "READY", "fixtures": None}, op, pinned,
-    )
+    with pytest.raises(FixtureRecordError):
+        fixture_workflow._validate_redacted_operation(
+            {"operation_id": aid, "pr_id": "P1", "stage": "VERIFY",
+             "phase": "READY", "fixtures": None}, op, pinned,
+        )
+    with pytest.raises(FixtureRecordError):
+        fixture_workflow._validate_redacted_operation(
+            {"operation_id": aid, "pr_id": "P1", "stage": "VERIFY",
+             "phase": "READY"}, op, pinned,
+        )
     with pytest.raises(FixtureRecordError):
         fixture_workflow._validate_redacted_operation(
             {"operation_id": aid, "pr_id": "P1", "stage": "VERIFY",
@@ -1284,6 +1515,8 @@ def test_preadmission_retry_deep_false_and_stopped_success(tmp_path, monkeypatch
     }
     monkeypatch.setattr(orch, "wt", lambda _pid: repo.root)
     orch._attempt_path("P1", aid).write_text(json.dumps(stopped_record))
+    orch.entry("P1")["execution"] = dict(stopped_record)
+    orch.save()
     assert coordinator._fixture_pre_admission_retry("P1", stopped_record)
     assert orch.entry("P1")["stage"] == "CODE"
     assert orch._failed_attempt_retries["P1"] == aid
