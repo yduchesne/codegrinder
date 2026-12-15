@@ -321,6 +321,8 @@ def correlate_v2_operation(
         _validate_attempt_evidence(audit, operation, fixture_ids, pinned_records)
         if from_state:
             _validate_audit_against_current(attempt, audit)
+    if CLAIM_KEY not in attempt:
+        raise _record_error("workflow attempt fixture claim is missing")
 
     attempt_rank, attempt_process = _launch_record(attempt)
     if audit is not None and audit is not attempt:

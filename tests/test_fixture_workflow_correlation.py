@@ -80,12 +80,15 @@ def test_workflow_correlation_valid_and_state_authoritative_over_lagging_audit(t
     assert public["fixture_ids"] == ["rustfs"]
     assert loaded["from_state"] is True
     # A lagging audit missing newer fields remains non-authoritative.
-    audit = json.loads(orch._attempt_path("P1", aid).read_text())
+    audit_path = orch._attempt_path("P1", aid)
+    valid_audit = audit_path.read_bytes()
+    audit = json.loads(valid_audit)
     audit.pop("fixture_operation_claim")
     audit["launch_state"] = "NOT_STARTED"
     _write_attempt_audit(orch, "P1", aid, audit)
     result2 = fixture_workflow.correlate_v2_operation(store, op, records, state=orch.state)
     assert result2 is not None and result2[1]["audit"]["launch_state"] == "NOT_STARTED"
+    audit_path.write_bytes(valid_audit)
     # Archive-only attempts are located from disk.
     state_file = case / "state" / "state.json"
     state = json.loads(state_file.read_text())
@@ -93,6 +96,64 @@ def test_workflow_correlation_valid_and_state_authoritative_over_lagging_audit(t
     state_file.write_text(json.dumps(state, sort_keys=True, indent=2) + "\n")
     result3 = fixture_workflow.correlate_v2_operation(store, op, records, state=None)
     assert result3 is not None and result3[1]["from_state"] is False
+
+
+def test_workflow_correlation_requires_claim_on_selected_authoritative_attempt(
+    tmp_path, monkeypatch,
+):
+    case, repo, runtime, orch, store, op, records, aid = _setup(tmp_path, monkeypatch)
+    state_file = case / "state" / "state.json"
+    audit_path = orch._attempt_path("P1", aid)
+    valid_state = state_file.read_bytes()
+    valid_audit = audit_path.read_bytes()
+
+    # A valid current claim remains authoritative when an older audit omits it.
+    audit = json.loads(valid_audit)
+    audit.pop("fixture_operation_claim")
+    _write_attempt_audit(orch, "P1", aid, audit)
+    assert fixture_workflow.correlate_v2_operation(
+        store, op, records, state=orch.state,
+    ) is not None
+    audit_path.write_bytes(valid_audit)
+
+    # Removing the claim from both current and archived copies reaches
+    # correlation with otherwise identical evidence and must be rejected.
+    state = json.loads(valid_state)
+    state["prs"]["P1"]["execution"].pop("fixture_operation_claim")
+    state_file.write_text(json.dumps(state, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    orch.state = json.loads(state_file.read_text(encoding="utf-8"))
+    audit = json.loads(valid_audit)
+    audit.pop("fixture_operation_claim")
+    _write_attempt_audit(orch, "P1", aid, audit)
+    with pytest.raises(FixtureRecordError) as caught:
+        fixture_workflow.correlate_v2_operation(store, op, records, state=orch.state)
+    assert caught.value.code == "FIXTURE_RECORD_INVALID"
+
+    # A current omission cannot be supplied by the archived copy.
+    audit_path.write_bytes(valid_audit)
+    with pytest.raises(FixtureRecordError) as caught:
+        fixture_workflow.correlate_v2_operation(store, op, records, state=orch.state)
+    assert caught.value.code == "FIXTURE_RECORD_INVALID"
+
+    # Restoring both copies accepts again; archive-only uses its own claim.
+    state_file.write_bytes(valid_state)
+    orch.state = json.loads(valid_state)
+    audit_path.write_bytes(valid_audit)
+    assert fixture_workflow.correlate_v2_operation(
+        store, op, records, state=orch.state,
+    ) is not None
+    state = json.loads(valid_state)
+    state["prs"]["P1"].pop("execution")
+    state_file.write_text(json.dumps(state, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    orch.state = state
+    archive_only = fixture_workflow.correlate_v2_operation(store, op, records, state=None)
+    assert archive_only is not None and archive_only[1]["from_state"] is False
+    audit = json.loads(valid_audit)
+    audit.pop("fixture_operation_claim")
+    _write_attempt_audit(orch, "P1", aid, audit)
+    with pytest.raises(FixtureRecordError) as caught:
+        fixture_workflow.correlate_v2_operation(store, op, records, state=None)
+    assert caught.value.code == "FIXTURE_RECORD_INVALID"
 
 
 def test_workflow_correlation_rejects_identity_claim_and_redacted_conflicts(tmp_path, monkeypatch):
@@ -127,6 +188,8 @@ def test_workflow_correlation_rejects_identity_claim_and_redacted_conflicts(tmp_
         {**orch.entry("P1")["execution"]["fixture_operation_claim"], "fixture_ids": ["other"]},
         {**orch.entry("P1")["execution"]["fixture_operation_claim"], "selection": {"commit": "x"}},
         {"bad": "claim"},
+        None,
+        "bad",
     ]
     for claim in invalid_claims:
         reject_attempt(lambda record, claim=claim: record.update(fixture_operation_claim=claim))
@@ -1454,6 +1517,7 @@ def test_preadmission_retry_deep_false_and_stopped_success(tmp_path, monkeypatch
     record = {
         "id": aid, "pr_id": "P1", "stage": "CODE", "status": "FAILED",
         "recovery": None, "reason_code": "XYZ",
+        "fixture_operation_claim": execution["fixture_operation_claim"],
         "fixture_pre_admission_failure": {
             "operation_id": aid, "cleanup_phase": "CLEANED",
         },
