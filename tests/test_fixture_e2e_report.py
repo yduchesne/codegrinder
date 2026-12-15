@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +36,11 @@ NAME_ONE = "test_e1_owned_verify_order_and_independence"
 NAME_TWO = "test_e2_borrowed_fresh_namespace"
 SOURCE_FILE = "tests/test_fixture_verify_e2e.py"
 SANITIZER_SENTINEL = "secret-sanitizer-sentinel"
+
+
+def _raise_repository_cause():
+    secret_cause_value = "secret-cause-repository-literal"
+    raise RuntimeError(secret_cause_value)
 
 
 def _write_junit(path: Path, cases: list[tuple[str, str, float]]) -> None:
@@ -78,6 +84,19 @@ def _diagnostic_body(
         "frames": [{"file": SOURCE_FILE, "line": 10}],
         "fixture_phase": None,
         "error_code": None,
+    }
+    body.update(overrides)
+    return body
+
+
+def _cause_body(**overrides: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "exception_type": "RuntimeError",
+        "reason": "raise RuntimeError",
+        "location": "repository",
+        "file": SOURCE_FILE,
+        "line": 20,
+        "frames": [{"file": SOURCE_FILE, "line": 20}],
     }
     body.update(overrides)
     return body
@@ -500,6 +519,124 @@ def test_diagnostics_plugin_retains_only_validated_fixture_lifecycle_fields(tmp_
     assert "secret-typed-message" not in junit.read_text(encoding="utf-8")
 
 
+def test_diagnostics_plugin_retains_primary_assertion_and_separate_cleanup_cause(
+    tmp_path, capsys,
+):
+    source = (
+        "def test_primary_with_cleanup_cause():\n"
+        "    primary = None\n"
+        "    try:\n"
+        "        secret_primary = 'secret-primary-expected'\n"
+        "        assert secret_primary == 'secret-primary-actual'\n"
+        "    except AssertionError as exc:\n"
+        "        primary = exc\n"
+        "    try:\n"
+        "        raise RuntimeError('secret-cleanup-message')\n"
+        "    except RuntimeError as cleanup:\n"
+        "        assert primary is not None\n"
+        "        raise primary from cleanup\n"
+    )
+    required = ["test_primary_with_cleanup_cause"]
+    result, junit, diagnostics_dir = _run_plugin(tmp_path, source, required)
+    assert result.returncode != 0
+    record = json.loads(
+        (diagnostics_dir / "test_primary_with_cleanup_cause.call.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    assert record["exception_type"] == "AssertionError"
+    assert record["reason"] == "ASSERTION_FAILED"
+    assert record["cause"] == {
+        "exception_type": "RuntimeError",
+        "reason": "EXCEPTION_RAISED",
+        "location": "fallback",
+        "file": "test_gate_case.py",
+        "line": record["cause"]["line"],
+        "frames": [{
+            "file": "test_gate_case.py",
+            "line": record["cause"]["line"],
+        }],
+    }
+    assert record["cause"]["line"] > 0
+    serialized = json.dumps(record)
+    assert "secret-" not in serialized
+    assert "secret-" not in result.stdout + result.stderr
+    assert "secret-" not in junit.read_text(encoding="utf-8")
+
+    evidence = _protocol_dir(tmp_path, "evidence")
+    work = _protocol_dir(tmp_path, "work")
+    classification = work / "classification.json"
+    report_result = report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), str(result.returncode),
+        "test_gate_case.py::test_primary_with_cleanup_cause",
+    ])
+    assert report_result != 0
+    receipt = json.loads((evidence / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["status"] == "fail"
+    diagnostic = receipt["diagnostic"]
+    assert diagnostic["exception_type"] == "AssertionError"
+    assert diagnostic["reason"] == "ASSERTION_FAILED"
+    assert diagnostic["cause"] == record["cause"]
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "outcome": "TEST_FAILURE",
+        "reason_code": "REQUIRED_CASE_ASSERTION_FAILED",
+    }
+    captured = capsys.readouterr()
+    assert "cause_exception=RuntimeError" in captured.out
+    assert "cause_reason=EXCEPTION_RAISED" in captured.out
+    assert "cause_location=fallback:test_gate_case.py:" in captured.out
+    assert "secret-" not in captured.out
+
+
+def test_diagnostics_cause_uses_repository_relative_sanitized_statement():
+    try:
+        _raise_repository_cause()
+    except RuntimeError as cause:
+        caught_cause = cause
+    else:  # pragma: no cover - the helper always raises
+        raise AssertionError("repository cause helper did not raise")
+    outer = AssertionError("primary")
+    outer.__cause__ = caught_cause
+    body = diagnostics._cause_record(None, outer)
+    assert body is not None
+    assert body["exception_type"] == "RuntimeError"
+    assert body["location"] == "repository"
+    assert body["file"] == "tests/test_fixture_e2e_report.py"
+    assert body["reason"] == "raise RuntimeError ( secret_cause_value )"
+    assert body["line"] > 0
+    assert "secret-cause-repository-literal" not in json.dumps(body)
+    assert diagnostics._cause_record(None, AssertionError("no cause")) is None
+
+
+@pytest.mark.parametrize(("name", "overrides"), [
+    ("cause-type.json", {"cause": "not-a-dict"}),
+    ("cause-missing.json", {"cause": {"exception_type": "RuntimeError"}}),
+    ("cause-extra.json", {"cause": {**_cause_body(), "extra": True}}),
+    ("cause-exception.json", {"cause": _cause_body(exception_type="SecretCause")}),
+    ("cause-path.json", {"cause": _cause_body(file="../secret.py")}),
+    ("cause-root.json", {"cause": _cause_body(file="private/secret.py")}),
+    ("cause-line.json", {"cause": _cause_body(line=0)}),
+    ("cause-reason.json", {"cause": _cause_body(reason="line\nwith\nnewline")}),
+    ("cause-frames.json", {"cause": _cause_body(frames=[])}),
+    ("cause-location.json", {"cause": _cause_body(location="elsewhere")}),
+    ("cause-frame-mismatch.json", {"cause": _cause_body(
+        frames=[{"file": SOURCE_FILE, "line": 21}],
+    )}),
+])
+def test_reporter_rejects_malformed_or_foreign_cause_diagnostics(
+    tmp_path, name, overrides,
+):
+    diagnostics_dir = tmp_path / "diagnostics"
+    _write_body(
+        diagnostics_dir, name, _diagnostic_body(NODE_ONE, "call", **overrides),
+    )
+    with pytest.raises(report.ReportError):
+        report.read_diagnostics(diagnostics_dir, (NODE_ONE,))
+
+
 def test_diagnostics_producer_failure_stays_a_safe_failed_gate(tmp_path):
     source = "def test_fails():\n    raise AssertionError('secret-producer-message')\n"
     blocked = tmp_path / "not-a-directory"
@@ -543,3 +680,796 @@ def test_gate_script_declares_private_diagnostics_and_bounded_runtime():
     assert 'find "$target" -mindepth 1 -maxdepth 1' in script
     assert 'rm -f "$evidence"/case-' not in script
     assert 'timeout --kill-after=5 "$MAX_PHASE_SECONDS"' in script
+
+
+def _protocol_dir(tmp_path: Path, name: str = "artifacts") -> Path:
+    parent = tmp_path / f"{name}-parent"
+    parent.mkdir(mode=0o700)
+    parent.chmod(0o700)
+    directory = parent / name
+    directory.mkdir(mode=0o700)
+    directory.chmod(0o700)
+    return directory
+
+
+def _assertion_receipts() -> list:
+    diagnostic = report.Diagnostic(
+        node_id=NODE_TWO, case_id=NAME_TWO, phase="call",
+        exception_type="AssertionError", reason="assert value ==",
+        location="repository", file=SOURCE_FILE, line=10,
+        frames=((SOURCE_FILE, 10),), fixture_phase=None, error_code=None,
+    )
+    return [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, "fail", 1.0, diagnostic),
+    ]
+
+
+def _pass_receipts() -> list:
+    return [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, "pass", 1.0),
+    ]
+
+
+def test_classification_maps_exit_and_receipts_to_fixed_outcomes():
+    assert report.classify_gate(_pass_receipts(), 0) == report.GateClassification(
+        "PASS", "ALL_REQUIRED_CASES_PASSED",
+    )
+    assert report.classify_gate(_assertion_receipts(), 1) == report.GateClassification(
+        "TEST_FAILURE", "REQUIRED_CASE_ASSERTION_FAILED",
+    )
+    assert report.classify_gate(_pass_receipts(), 1) == report.GateClassification(
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    )
+    assert report.classify_gate(_pass_receipts(), 0) == report.GateClassification(
+        "PASS", "ALL_REQUIRED_CASES_PASSED",
+    )
+    assert report.classify_gate(_assertion_receipts(), 0) == report.GateClassification(
+        "ENVIRONMENT_FAILURE", "GATE_EVIDENCE_INVALID",
+    )
+    assert report.classify_gate(_assertion_receipts(), 123) == report.GateClassification(
+        "TEST_FAILURE", "REQUIRED_CASE_ASSERTION_FAILED",
+    )
+    assert report.classify_gate(_assertion_receipts(), 124) == report.GateClassification(
+        "ENVIRONMENT_FAILURE", "GATE_TIMEOUT",
+    )
+    for status, code in ((125, "GATE_PROCESS_FAILURE"), (126, "GATE_PROCESS_FAILURE"),
+                         (127, "GATE_PROCESS_FAILURE"), (128, "GATE_SIGNALED"),
+                         (130, "GATE_SIGNALED"), (143, "GATE_SIGNALED"),
+                         (255, "GATE_SIGNALED"), (-9, "GATE_SIGNALED"),
+                         (256, "GATE_PROCESS_FAILURE")):
+        assert report.classify_gate(_assertion_receipts(), status) == report.GateClassification(
+            "ENVIRONMENT_FAILURE", code,
+        )
+    for error, ok in (("bad junit", True), (None, False)):
+        assert report.classify_gate(
+            _pass_receipts(), 0, report_error=error, reporting_ok=ok,
+        ) == report.GateClassification("ENVIRONMENT_FAILURE", "GATE_REPORT_FAILED")
+
+
+@pytest.mark.parametrize("status", ["skip", "xfail", "error", "duplicate", "not-run"])
+def test_classification_does_not_promote_nonassertion_or_incomplete_evidence(status):
+    receipts = [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, status, 1.0),
+    ]
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    )
+
+
+@pytest.mark.parametrize("exception_type", ["RuntimeError", "FixtureLifecycleError"])
+def test_classification_requires_verified_call_assertion_diagnostic(exception_type):
+    diagnostic = report.Diagnostic(
+        node_id=NODE_TWO, case_id=NAME_TWO, phase="call",
+        exception_type=exception_type, reason="raise RuntimeError ( )",
+        location="repository", file=SOURCE_FILE, line=10,
+        frames=((SOURCE_FILE, 10),), fixture_phase=None, error_code=None,
+    )
+    receipts = [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, "fail", 1.0, diagnostic),
+    ]
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    )
+
+
+def test_report_cli_emits_private_classification_and_finalizer_accepts_it(
+    tmp_path, capsys,
+):
+    from codegrinder import check_artifacts
+
+    evidence = _protocol_dir(tmp_path, "evidence")
+    diagnostics_dir = tmp_path / "diagnostics"
+    diagnostics_dir.mkdir(mode=0o700)
+    diagnostics_dir.chmod(0o700)
+    junit = tmp_path / "junit.xml"
+    _write_junit(junit, [(NAME_ONE, "pass", 1.0), (NAME_TWO, "fail", 1.0)])
+    _write_diagnostic(diagnostics_dir, NODE_TWO, "call")
+    work = _protocol_dir(tmp_path, "work")
+    classification = work / "classification.json"
+    result = report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), "1", NODE_ONE, NODE_TWO,
+    ])
+    assert result == 1
+    assert classification.stat().st_mode & 0o077 == 0
+    value = json.loads(classification.read_text(encoding="utf-8"))
+    assert value == {
+        "version": 1,
+        "outcome": "TEST_FAILURE",
+        "reason_code": "REQUIRED_CASE_ASSERTION_FAILED",
+    }
+    assert check_artifacts.result(evidence, 1)["status"] == "ABSENT"
+    capsys.readouterr()
+    assert report.main([
+        "classification-read", "--file", str(classification),
+    ]) == 0
+    assert capsys.readouterr().out.strip() == (
+        "TEST_FAILURE REQUIRED_CASE_ASSERTION_FAILED"
+    )
+    assert report.main([
+        "final-result", "--directory", str(evidence),
+        "--outcome", "TEST_FAILURE",
+        "--reason-code", "REQUIRED_CASE_ASSERTION_FAILED",
+        "--exit-code", "1",
+    ]) == 0
+    oracle = check_artifacts.result(evidence, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1, "outcome": "TEST_FAILURE",
+        "exit_code": 1, "reason_code": "REQUIRED_CASE_ASSERTION_FAILED",
+    }
+    assert check_artifacts.result(evidence, 0)["status"] == "INVALID"
+
+
+@pytest.mark.parametrize(("outcome", "reason_code", "exit_code"), [
+    ("PASS", "ALL_REQUIRED_CASES_PASSED", 0),
+    ("TEST_FAILURE", "REQUIRED_CASE_ASSERTION_FAILED", 1),
+    ("UNKNOWN", "GATE_RESULT_UNCLASSIFIED", 2),
+    ("UNKNOWN", "GATE_RESULT_UNCLASSIFIED", 123),
+    ("ENVIRONMENT_FAILURE", "GATE_PREREQUISITE_FAILED", 1),
+    ("ENVIRONMENT_FAILURE", "GATE_REPORT_FAILED", 1),
+    ("ENVIRONMENT_FAILURE", "GATE_TIMEOUT", 124),
+    ("ENVIRONMENT_FAILURE", "GATE_SIGNALED", 130),
+    ("ENVIRONMENT_FAILURE", "GATE_CLEANUP_FAILED", 1),
+])
+def test_final_result_writer_emits_exact_valid_four_field_report(
+    tmp_path, outcome, reason_code, exit_code,
+):
+    from codegrinder import check_artifacts
+
+    directory = _protocol_dir(tmp_path, "artifacts")
+    assert report.main([
+        "final-result", "--directory", str(directory),
+        "--outcome", outcome, "--reason-code", reason_code,
+        "--exit-code", str(exit_code),
+    ]) == 0
+    path = directory / "result.json"
+    assert path.is_file()
+    assert path.stat().st_mode & 0o077 == 0
+    assert path.stat().st_size < 16 * 1024
+    assert sorted(item.name for item in directory.iterdir()) == ["result.json"]
+    body = json.loads(path.read_text(encoding="utf-8"))
+    assert set(body) == {"version", "outcome", "exit_code", "reason_code"}
+    assert body == {
+        "version": 1, "outcome": outcome,
+        "exit_code": exit_code, "reason_code": reason_code,
+    }
+    oracle = check_artifacts.result(directory, exit_code)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == body
+    assert check_artifacts.result(directory, exit_code + 1)["status"] == "INVALID"
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--outcome", "PASS", "--reason-code", "ALL_REQUIRED_CASES_PASSED", "--exit-code", "1"],
+    ["--outcome", "PASS", "--reason-code", "GATE_REPORT_FAILED", "--exit-code", "0"],
+    ["--outcome", "TEST_FAILURE", "--reason-code", "REQUIRED_CASE_ASSERTION_FAILED", "--exit-code", "0"],
+    ["--outcome", "TEST_FAILURE", "--reason-code", "REQUIRED_CASE_ASSERTION_FAILED", "--exit-code", "124"],
+    ["--outcome", "TEST_FAILURE", "--reason-code", "REQUIRED_CASE_ASSERTION_FAILED", "--exit-code", "130"],
+    ["--outcome", "UNKNOWN", "--reason-code", "GATE_RESULT_UNCLASSIFIED", "--exit-code", "0"],
+    ["--outcome", "UNKNOWN", "--reason-code", "GATE_RESULT_UNCLASSIFIED", "--exit-code", "124"],
+    ["--outcome", "ENVIRONMENT_FAILURE", "--reason-code", "GATE_REPORT_FAILED", "--exit-code", "0"],
+    ["--outcome", "ENVIRONMENT_FAILURE", "--reason-code", "GATE_REPORT_FAILED", "--exit-code", "-1"],
+    ["--outcome", "ENVIRONMENT_FAILURE", "--reason-code", "GATE_REPORT_FAILED", "--exit-code", "256"],
+    ["--outcome", "ENVIRONMENT_FAILURE", "--reason-code", "lowercase", "--exit-code", "1"],
+    ["--outcome", "ENVIRONMENT_FAILURE", "--reason-code", "ALL_REQUIRED_CASES_PASSED", "--exit-code", "1"],
+    ["--outcome", "OTHER", "--reason-code", "GATE_REPORT_FAILED", "--exit-code", "1"],
+    ["--outcome", "ENVIRONMENT_FAILURE", "--reason-code", "GATE_REPORT_FAILED", "--exit-code", "x"],
+    ["--outcome", "ENVIRONMENT_FAILURE", "--reason-code", "GATE_REPORT_FAILED", "--exit-code", "1", "--extra", "x"],
+    ["--outcome", "ENVIRONMENT_FAILURE", "--reason-code", "GATE_REPORT_FAILED"],
+])
+def test_final_result_rejects_unsupported_or_contradictory_values(tmp_path, arguments):
+    from codegrinder import check_artifacts
+
+    directory = _protocol_dir(tmp_path, "artifacts")
+    command = ["final-result", "--directory", str(directory), *arguments]
+    assert report.main(command) == 1
+    assert not (directory / "result.json").exists()
+    assert check_artifacts.result(directory, 0)["status"] == "ABSENT"
+
+
+def test_final_result_writer_failure_leaves_no_report_and_cleans_temporary(
+    tmp_path, monkeypatch, capsys,
+):
+    from codegrinder import check_artifacts
+
+    directory = _protocol_dir(tmp_path, "artifacts")
+    def fail_replace(*args, **kwargs):
+        raise OSError("replace failed")
+    monkeypatch.setattr(report.os, "replace", fail_replace)
+    assert report.main([
+        "final-result", "--directory", str(directory),
+        "--outcome", "PASS",
+        "--reason-code", "ALL_REQUIRED_CASES_PASSED", "--exit-code", "0",
+    ]) == 1
+    assert list(directory.iterdir()) == []
+    assert check_artifacts.result(directory, 0)["status"] == "ABSENT"
+    assert "GATE RESULT FAILED" in capsys.readouterr().err
+
+
+def test_final_result_refuses_unsafe_or_nonprivate_directories(tmp_path):
+    target = _protocol_dir(tmp_path, "target")
+    target_file = target / "keep"
+    target_file.write_text("keep")
+    target_file.chmod(0o600)
+
+    link = tmp_path / "artifacts-link"
+    link.symlink_to(target)
+    assert report.main([
+        "final-result", "--directory", str(link), "--outcome", "PASS",
+        "--reason-code", "ALL_REQUIRED_CASES_PASSED", "--exit-code", "0",
+    ]) == 1
+    assert not (target / "result.json").exists()
+
+    nonprivate = tmp_path / "nonprivate"
+    nonprivate.mkdir()
+    nonprivate.chmod(0o755)
+    assert report.main([
+        "final-result", "--directory", str(nonprivate), "--outcome", "PASS",
+        "--reason-code", "ALL_REQUIRED_CASES_PASSED", "--exit-code", "0",
+    ]) == 1
+    assert not (nonprivate / "result.json").exists()
+
+    regular = tmp_path / "regular"
+    regular.write_text("not a directory")
+    for directory in (regular, tmp_path / "missing"):
+        assert report.main([
+            "final-result", "--directory", str(directory), "--outcome", "PASS",
+            "--reason-code", "ALL_REQUIRED_CASES_PASSED", "--exit-code", "0",
+        ]) == 1
+    assert report.main([
+        "final-result", "--directory", "relative/artifacts", "--outcome", "PASS",
+        "--reason-code", "ALL_REQUIRED_CASES_PASSED", "--exit-code", "0",
+    ]) == 1
+
+
+def test_report_cli_classification_writer_failure_is_nonzero(tmp_path, capsys):
+    evidence = _protocol_dir(tmp_path, "evidence")
+    diagnostics_dir = tmp_path / "diagnostics"
+    diagnostics_dir.mkdir(mode=0o700)
+    diagnostics_dir.chmod(0o700)
+    junit = tmp_path / "junit.xml"
+    _write_junit(junit, [(NAME_ONE, "pass", 1.0)])
+    result = report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(tmp_path / "missing" / "classification.json"),
+        str(evidence), str(junit), "0", NODE_ONE,
+    ])
+    assert result == 1
+    assert "GATE REPORT FAILED" in capsys.readouterr().err
+
+
+def test_classification_read_rejects_missing_linked_and_malformed_files(tmp_path):
+    work = _protocol_dir(tmp_path, "work")
+    missing = work / "missing.json"
+    assert report.main(["classification-read", "--file", str(missing)]) == 1
+    malicious = work / "malformed.json"
+    malicious.write_text('{"version":1,"outcome":"PASS","reason_code":"GATE_REPORT_FAILED"}')
+    malicious.chmod(0o600)
+    assert report.main(["classification-read", "--file", str(malicious)]) == 1
+    linked = work / "linked.json"
+    linked.symlink_to(malicious)
+    assert report.main(["classification-read", "--file", str(linked)]) == 1
+
+
+def _script_environment(tmp_path: Path, artifact: Path | None, **extra: str) -> dict[str, str]:
+    environment = dict(os.environ)
+    environment.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+    environment.pop("CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE", None)
+    if artifact is not None:
+        environment["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(artifact)
+    environment.update(extra)
+    return environment
+
+
+def test_gate_script_protocol_writes_environment_failure_on_prerequisite(tmp_path):
+    from codegrinder import check_artifacts
+
+    artifact = _protocol_dir(tmp_path, "artifacts")
+    standalone = tmp_path / "standalone-not-created"
+    environment = _script_environment(
+        tmp_path, artifact,
+        CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE=str(standalone),
+        CODEGRINDER_PODMAN=str(tmp_path / "missing-podman"),
+    )
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "qualify-fixtures-e2e.sh")],
+        cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert "podman is not installed" in result.stderr
+    assert not standalone.exists()
+    oracle = check_artifacts.result(artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "ENVIRONMENT_FAILURE",
+        "exit_code": 1,
+        "reason_code": "GATE_PREREQUISITE_FAILED",
+    }
+    assert sorted(item.name for item in artifact.iterdir()) == ["result.json"]
+
+
+@pytest.mark.parametrize("kind", [
+    "empty", "missing", "symlink", "nonprivate", "nonempty", "relative",
+    "unwritable",
+])
+def test_gate_script_invalid_supplied_artifact_dir_fails_closed(
+    tmp_path, kind,
+):
+    from codegrinder import check_artifacts
+
+    if kind == "unwritable" and os.geteuid() == 0:
+        pytest.skip("root ignores directory write permissions")
+    standalone = _protocol_dir(tmp_path, "standalone")
+    if kind == "empty":
+        artifact_value = ""
+    elif kind == "missing":
+        artifact_value = str(tmp_path / "missing-artifacts")
+    elif kind == "relative":
+        artifact_value = "relative/artifacts"
+    elif kind == "symlink":
+        target = _protocol_dir(tmp_path, "target")
+        link = tmp_path / "link-artifacts"
+        link.symlink_to(target)
+        artifact_value = str(link)
+    elif kind == "nonprivate":
+        directory = tmp_path / "nonprivate-artifacts"
+        directory.mkdir()
+        directory.chmod(0o755)
+        artifact_value = str(directory)
+    elif kind == "unwritable":
+        directory = _protocol_dir(tmp_path, "unwritable-artifacts")
+        directory.chmod(0o500)
+        artifact_value = str(directory)
+    else:
+        directory = _protocol_dir(tmp_path, "nonempty")
+        (directory / "existing").write_text("occupied")
+        artifact_value = str(directory)
+    environment = _script_environment(
+        tmp_path, None,
+        CODEGRINDER_CHECK_ARTIFACT_DIR=artifact_value,
+        CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE=str(standalone),
+        CODEGRINDER_PODMAN=str(tmp_path / "missing-podman"),
+    )
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "qualify-fixtures-e2e.sh")],
+        cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60,
+    )
+    try:
+        assert result.returncode != 0
+        assert "supplied check artifact directory" in result.stderr
+        assert not (standalone / "result.json").exists()
+        assert check_artifacts.result(standalone, 1)["status"] == "ABSENT"
+        if kind not in ("empty", "missing", "relative"):
+            assert not (Path(artifact_value) / "result.json").exists()
+    finally:
+        if kind == "unwritable":
+            Path(artifact_value).chmod(0o700)
+
+
+def test_gate_script_reports_cleanup_failure_as_environment_failure(tmp_path):
+    from codegrinder import check_artifacts
+
+    artifact = _protocol_dir(tmp_path, "artifacts")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    real_timeout = shutil.which("timeout")
+    real_python = shutil.which("python3")
+    assert real_timeout and real_python
+    podman = bin_dir / "podman"
+    podman.write_text(
+        "#!/usr/bin/env bash\n"
+        "case \"$1\" in\n"
+        "  --version) echo 'podman version 4.9.3' ;;\n"
+        "  info)\n"
+        "    case \"$*\" in\n"
+        "      *Rootless*) echo true ;;\n"
+        "      *NetworkBackend*) echo netavark ;;\n"
+        "      *OCIRuntime*) echo crun ;;\n"
+        "    esac ;;\n"
+        "  image)\n"
+        "    if [[ \"$2\" == exists ]]; then exit 0; fi\n"
+        "    if [[ \"$2\" == inspect ]]; then\n"
+        "      echo 'sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c'\n"
+        "    fi ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    podman.chmod(0o755)
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"$1\" == sync ]]; then exit 0; fi\n"
+        "if [[ \"$1\" == run ]] && [[ \"$*\" == *' -c '* ]]; then exit 0; fi\n"
+        "exit 1\n"
+    )
+    uv.chmod(0o755)
+    timeout_log = tmp_path / "timeout-rm.log"
+    timeout_wrapper = bin_dir / "timeout"
+    timeout_wrapper.write_text(
+        f"#!/usr/bin/env bash\n"
+        f"if [[ \"$*\" == *' rm -rf -- '* ]]; then\n"
+        f"  printf '%s\\n' \"$*\" >> {str(timeout_log)!r}\n"
+        f"  # Remove the actual transient workdir but report failure to the gate.\n"
+        f"  {real_timeout} \"$@\"\n"
+        f"  exit 1\n"
+        f"fi\n"
+        f"exec {real_timeout} \"$@\"\n"
+    )
+    timeout_wrapper.chmod(0o755)
+    environment = _script_environment(
+        tmp_path, artifact,
+        PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+        CODEGRINDER_PODMAN=str(podman),
+    )
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "qualify-fixtures-e2e.sh")],
+        cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert "transient evidence cleanup failed" in result.stderr
+    assert timeout_log.exists()
+    oracle = check_artifacts.result(artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "ENVIRONMENT_FAILURE",
+        "exit_code": 1,
+        "reason_code": "GATE_CLEANUP_FAILED",
+    }
+
+
+def test_gate_script_writer_failure_leaves_no_report_and_nonzero(tmp_path):
+    from codegrinder import check_artifacts
+
+    artifact = _protocol_dir(tmp_path, "artifacts")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    podman = bin_dir / "podman"
+    podman.write_text(
+        "#!/usr/bin/env bash\n"
+        "case \"$1\" in\n"
+        "  --version) echo 'podman version 4.9.3' ;;\n"
+        "  info)\n"
+        "    case \"$*\" in\n"
+        "      *Rootless*) echo true ;;\n"
+        "      *NetworkBackend*) echo netavark ;;\n"
+        "      *OCIRuntime*) echo crun ;;\n"
+        "    esac ;;\n"
+        "  image)\n"
+        "    if [[ \"$2\" == exists ]]; then exit 0; fi\n"
+        "    if [[ \"$2\" == inspect ]]; then\n"
+        "      echo 'sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c'\n"
+        "    fi ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    podman.chmod(0o755)
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"$1\" == sync ]]; then exit 0; fi\n"
+        "if [[ \"$1\" == run ]] && [[ \"$*\" == *' -c '* ]]; then exit 0; fi\n"
+        f"if [[ \"$*\" == *'pytest'* ]]; then chmod 500 {str(artifact)!r}; exit 1; fi\n"
+        "exit 1\n"
+    )
+    uv.chmod(0o755)
+    environment = _script_environment(
+        tmp_path, artifact,
+        PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+        CODEGRINDER_PODMAN=str(podman),
+    )
+    try:
+        result = subprocess.run(
+            ["bash", str(ROOT / "scripts" / "qualify-fixtures-e2e.sh")],
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60,
+        )
+    finally:
+        artifact.chmod(0o700)
+    assert result.returncode != 0, (result.stdout, result.stderr)
+    assert "check result report could not be written" in result.stderr
+    assert not (artifact / "result.json").exists()
+    assert check_artifacts.result(artifact, 1)["status"] == "ABSENT"
+
+
+def test_gate_script_declares_protocol_environment_and_finalizer():
+    script = (ROOT / "scripts" / "qualify-fixtures-e2e.sh").read_text()
+    assert "CODEGRINDER_CHECK_ARTIFACT_DIR" in script
+    assert "[[ -v CODEGRINDER_CHECK_ARTIFACT_DIR ]]" in script
+    assert "private_supplied_evidence" in script
+    assert "private_evidence" in script
+    assert "--classification" in script
+    assert "classification-read" in script
+    assert "final-result" in script
+    assert "GATE_CLEANUP_FAILED" in script
+    assert "GATE_PREREQUISITE_FAILED" in script
+
+def test_final_result_refuses_actual_unwritable_directory(tmp_path):
+    from codegrinder import check_artifacts
+
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory write permissions")
+    directory = _protocol_dir(tmp_path, "unwritable")
+    directory.chmod(0o500)
+    try:
+        assert report.main([
+            "final-result", "--directory", str(directory),
+            "--outcome", "PASS",
+            "--reason-code", "ALL_REQUIRED_CASES_PASSED", "--exit-code", "0",
+        ]) == 1
+        assert not (directory / "result.json").exists()
+        assert check_artifacts.result(directory, 0)["status"] == "ABSENT"
+    finally:
+        directory.chmod(0o700)
+
+
+def test_classification_read_rejects_malformed_oversized_and_nonprivate(
+    tmp_path,
+):
+    work = _protocol_dir(tmp_path, "work")
+    malformed = work / "malformed.json"
+    malformed.write_text("{not json", encoding="utf-8")
+    malformed.chmod(0o600)
+    assert report.main(["classification-read", "--file", str(malformed)]) == 1
+    oversized = work / "oversized.json"
+    oversized.write_text("x" * (report.MAX_CLASSIFICATION_BYTES + 1), encoding="utf-8")
+    oversized.chmod(0o600)
+    assert report.main(["classification-read", "--file", str(oversized)]) == 1
+    nonprivate = work / "nonprivate.json"
+    nonprivate.write_text(
+        '{"version":1,"outcome":"PASS","reason_code":"ALL_REQUIRED_CASES_PASSED"}',
+        encoding="utf-8",
+    )
+    nonprivate.chmod(0o644)
+    assert report.main(["classification-read", "--file", str(nonprivate)]) == 1
+
+
+def test_report_cli_classifies_missing_junit_as_environment_failure(tmp_path):
+    evidence = _protocol_dir(tmp_path, "evidence")
+    diagnostics_dir = tmp_path / "diagnostics"
+    diagnostics_dir.mkdir(mode=0o700)
+    diagnostics_dir.chmod(0o700)
+    work = _protocol_dir(tmp_path, "work")
+    classification = work / "classification.json"
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(tmp_path / "missing.xml"), "0", NODE_ONE,
+    ]) == 1
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "outcome": "ENVIRONMENT_FAILURE",
+        "reason_code": "GATE_REPORT_FAILED",
+    }
+
+
+def _fake_podman_uv(tmp_path: Path, pytest_body: str) -> tuple[Path, Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    podman = bin_dir / "podman"
+    podman.write_text(
+        "#!/usr/bin/env bash\n"
+        "case \"$1\" in\n"
+        "  --version) echo 'podman version 4.9.3' ;;\n"
+        "  info)\n"
+        "    case \"$*\" in\n"
+        "      *Rootless*) echo true ;;\n"
+        "      *NetworkBackend*) echo netavark ;;\n"
+        "      *OCIRuntime*) echo crun ;;\n"
+        "    esac ;;\n"
+        "  image)\n"
+        "    if [[ \"$2\" == exists ]]; then exit 0; fi\n"
+        "    if [[ \"$2\" == inspect ]]; then\n"
+        "      echo 'sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c'\n"
+        "    fi ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    podman.chmod(0o755)
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"$1\" == sync ]]; then exit 0; fi\n"
+        "if [[ \"$1\" == run ]] && [[ \"$*\" == *' -c '* ]]; then exit 0; fi\n"
+        f"{pytest_body}\n"
+    )
+    uv.chmod(0o755)
+    return bin_dir, podman
+
+
+def test_gate_script_absent_variable_retains_standalone_evidence(tmp_path):
+    from codegrinder import check_artifacts
+
+    standalone = _protocol_dir(tmp_path, "standalone")
+    bin_dir, podman = _fake_podman_uv(tmp_path, "exit 1")
+    environment = _script_environment(
+        tmp_path, None,
+        PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+        CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE=str(standalone),
+        CODEGRINDER_PODMAN=str(podman),
+    )
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "qualify-fixtures-e2e.sh")],
+        cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    names = sorted(item.name for item in standalone.iterdir())
+    assert "case-01.json" in names
+    assert "summary.json" in names
+    assert "result.json" not in names
+    assert "classification.json" not in names
+    assert check_artifacts.result(standalone, 1)["status"] == "ABSENT"
+
+
+def test_gate_script_timeout_exit_emits_exact_124_report(tmp_path):
+    from codegrinder import check_artifacts
+
+    artifact = _protocol_dir(tmp_path, "artifacts")
+    bin_dir, podman = _fake_podman_uv(tmp_path, "exit 124")
+    environment = _script_environment(
+        tmp_path, artifact,
+        PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+        CODEGRINDER_PODMAN=str(podman),
+    )
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "qualify-fixtures-e2e.sh")],
+        cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 124, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, 124)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "ENVIRONMENT_FAILURE",
+        "exit_code": 124,
+        "reason_code": "GATE_TIMEOUT",
+    }
+
+def _fake_success_tools(
+    tmp_path: Path, artifact: Path, *, fail_report_write: bool = False,
+) -> tuple[Path, Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    podman = bin_dir / "podman"
+    podman.write_text(
+        "#!/usr/bin/env bash\n"
+        "case \"$1\" in\n"
+        "  --version) echo 'podman version 4.9.3' ;;\n"
+        "  info)\n"
+        "    case \"$*\" in\n"
+        "      *Rootless*) echo true ;;\n"
+        "      *NetworkBackend*) echo netavark ;;\n"
+        "      *OCIRuntime*) echo crun ;;\n"
+        "    esac ;;\n"
+        "  image)\n"
+        "    if [[ \"$2\" == exists ]]; then exit 0; fi\n"
+        "    if [[ \"$2\" == inspect ]]; then\n"
+        "      echo 'sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c'\n"
+        "    fi ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    podman.chmod(0o755)
+    uv = bin_dir / "uv"
+    uv.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:1] == ['sync']:\n"
+        "    sys.exit(0)\n"
+        "if args[:2] == ['run', '--no-sync'] and ' -c ' in ' ' + ' '.join(args) + ' ':\n"
+        "    sys.exit(0)\n"
+        "if 'pytest' in args:\n"
+        "    junit = next(a.split('=', 1)[1] for a in args if a.startswith('--junitxml='))\n"
+        "    required = []\n"
+        "    index = 0\n"
+        "    while index < len(args):\n"
+        "        if args[index] == '--fixture-required-test':\n"
+        "            required.append(args[index + 1]); index += 2\n"
+        "        else:\n"
+        "            index += 1\n"
+        "    cases = []\n"
+        "    for nodeid in required:\n"
+        "        file_part, rest = nodeid.split('::', 1)\n"
+        "        symbols = rest.split('::')\n"
+        "        module = file_part[:-3].replace('/', '.')\n"
+        "        classname = '.'.join([module, *symbols[:-1]])\n"
+        "        cases.append(f'<testcase classname=\"{classname}\" name=\"{symbols[-1]}\" time=\"0.01\" />')\n"
+        "    pathlib.Path(junit).write_text('<testsuites><testsuite>' + ''.join(cases) + '</testsuite></testsuites>', encoding='utf-8')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(0)\n"
+    )
+    uv.chmod(0o755)
+    if not fail_report_write:
+        return bin_dir, podman
+    real_python = shutil.which("python3")
+    assert real_python
+    wrapper = bin_dir / "python3"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        f"{real_python!r} \"$@\"\n"
+        "status=$?\n"
+        "if [[ \"$*\" == *fixture_e2e_report.py* && \"$*\" != *classification-read* && \"$*\" != *final-result* ]]; then\n"
+        f"  chmod 500 {str(artifact)!r}\n"
+        "fi\n"
+        "exit $status\n"
+    )
+    wrapper.chmod(0o755)
+    return bin_dir, podman
+
+
+def test_gate_script_success_writes_pass_result_exit_zero(tmp_path):
+    from codegrinder import check_artifacts
+
+    artifact = _protocol_dir(tmp_path, "artifacts")
+    bin_dir, podman = _fake_success_tools(tmp_path, artifact)
+    environment = _script_environment(
+        tmp_path, artifact,
+        PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+        CODEGRINDER_PODMAN=str(podman),
+    )
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "qualify-fixtures-e2e.sh")],
+        cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    names = {item.name for item in artifact.iterdir()}
+    assert "summary.json" in names
+    assert "case-01.json" in names
+    oracle = check_artifacts.result(artifact, 0)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "PASS",
+        "exit_code": 0,
+        "reason_code": "ALL_REQUIRED_CASES_PASSED",
+    }
+
+
+def test_gate_script_zero_exit_report_write_failure_is_nonzero_without_report(tmp_path):
+    from codegrinder import check_artifacts
+
+    artifact = _protocol_dir(tmp_path, "artifacts")
+    bin_dir, podman = _fake_success_tools(tmp_path, artifact, fail_report_write=True)
+    environment = _script_environment(
+        tmp_path, artifact,
+        PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+        CODEGRINDER_PODMAN=str(podman),
+    )
+    try:
+        result = subprocess.run(
+            ["bash", str(ROOT / "scripts" / "qualify-fixtures-e2e.sh")],
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60,
+        )
+        assert result.returncode != 0, (result.stdout, result.stderr)
+        assert "check result report could not be written" in result.stderr
+        assert not (artifact / "result.json").exists()
+        assert check_artifacts.result(artifact, 0)["status"] == "ABSENT"
+    finally:
+        artifact.chmod(0o700)

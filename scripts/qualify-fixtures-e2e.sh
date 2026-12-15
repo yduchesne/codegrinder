@@ -13,6 +13,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# Capture the supplied check artifact directory at entry, including an
+# explicitly empty value. It takes precedence over standalone evidence.
+artifact_dir_set=0
+artifact_dir=""
+if [[ -v CODEGRINDER_CHECK_ARTIFACT_DIR ]]; then
+  artifact_dir_set=1
+  artifact_dir="$CODEGRINDER_CHECK_ARTIFACT_DIR"
+fi
+
 MAX_GATE_SECONDS=7200
 MAX_OVERRIDE_SECONDS=7100
 MAX_PHASE_SECONDS=30
@@ -35,12 +44,169 @@ required_tests=(
   "tests/test_fixture_verify_e2e.py::test_h11_crash_restart_boundaries_and_foreign_control"
   "tests/test_fixture_verify_e2e.py::test_h12_verify_result_recovery_and_altered_evidence"
   "tests/test_fixture_verify_e2e.py::test_h13_changed_inputs_and_missing_original_pin"
+  "tests/test_fixture_verify_e2e.py::test_h14_workflow_cancellation_before_and_after_launch"
 )
 
 fail() {
   echo "FIXTURE VERIFY E2E GATE FAILED: $*" >&2
   exit 1
 }
+
+workdir=""
+evidence=""
+classification_file=""
+protocol_ready=0
+interrupted_signal=0
+pytest_started=0
+
+private_evidence() {
+  local target=$1 parent parent_mode
+  if [[ -L "$target" ]]; then
+    fail "the evidence directory must not be a symlink"
+  fi
+  parent="$(dirname "$target")"
+  [[ -d "$parent" && ! -L "$parent" ]] \
+    || fail "the evidence parent directory is unsafe"
+  parent_mode="$(stat -c %a "$parent")" \
+    || fail "the evidence parent directory could not be inspected"
+  [[ "$(stat -c %u "$parent")" == "$(id -u)" \
+     || $(( 8#$parent_mode & 01000 )) -ne 0 ]] \
+    || fail "the evidence parent directory is not runner-owned or sticky"
+  [[ -w "$parent" ]] || fail "the evidence parent directory is not writable"
+  if [[ -e "$target" ]]; then
+    [[ -d "$target" ]] || fail "the evidence target is not a directory"
+    [[ "$(stat -c %u "$target")" == "$(id -u)" ]] \
+      || fail "the evidence directory is not owned by the runner"
+    [[ "$(stat -c %a "$target")" == "700" ]] \
+      || fail "the evidence directory must have mode 0700"
+    [[ -z "$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)" ]] \
+      || fail "the evidence directory must be empty"
+  else
+    mkdir -m 700 -- "$target" || fail "the evidence directory cannot be created"
+  fi
+  chmod 700 "$target" || fail "the evidence directory is not private"
+  [[ -w "$target" ]] || fail "the evidence directory is not writable"
+}
+
+private_supplied_evidence() {
+  local target=$1 resolved
+  [[ -n "$target" && "$target" == /* ]] \
+    || fail "the supplied check artifact directory must be a nonempty absolute path"
+  if [[ -L "$target" ]]; then
+    fail "the supplied check artifact directory must not be a symlink"
+  fi
+  [[ -d "$target" ]] \
+    || fail "the supplied check artifact directory must be pre-created"
+  resolved="$(realpath -e -- "$target" 2>/dev/null)" \
+    || fail "the supplied check artifact directory is unsafe"
+  [[ "$resolved" == "$target" ]] \
+    || fail "the supplied check artifact directory must be canonical"
+  [[ "$(stat -c %u "$target")" == "$(id -u)" ]] \
+    || fail "the supplied check artifact directory is not owned by the runner"
+  [[ "$(stat -c %a "$target")" == "700" ]] \
+    || fail "the supplied check artifact directory must have mode 0700"
+  [[ -z "$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)" ]] \
+    || fail "the supplied check artifact directory must be empty"
+  [[ -w "$target" ]] || fail "the supplied check artifact directory is not writable"
+}
+
+cleanup() {
+  local status=$?
+  local outcome="" reason="" values="" read_failed=0 cleanup_failed=0 final_status write_result
+  trap - EXIT INT TERM HUP
+  set +e
+  if (( artifact_dir_set )); then
+    if [[ -n "$classification_file" && -f "$classification_file" ]]; then
+      values="$(timeout --kill-after=2 "$MAX_PHASE_SECONDS" \
+        python3 "$ROOT/scripts/fixture_e2e_report.py" classification-read \
+        --file "$classification_file" 2>/dev/null)"
+      if (( $? == 0 )) && [[ "$values" =~ ^[A-Z_]+[[:space:]][A-Z0-9_]+$ ]]; then
+        read -r outcome reason <<< "$values"
+      else
+        read_failed=1
+      fi
+    else
+      read_failed=1
+    fi
+  fi
+  if [[ -n "$workdir" && -e "$workdir" ]]; then
+    if ! timeout --kill-after=5 "$MAX_PHASE_SECONDS" rm -rf -- "$workdir"; then
+      echo "FIXTURE VERIFY E2E GATE FAILED: transient evidence cleanup failed" >&2
+      cleanup_failed=1
+    elif [[ -e "$workdir" ]]; then
+      echo "FIXTURE VERIFY E2E GATE FAILED: transient evidence remains" >&2
+      cleanup_failed=1
+    fi
+  fi
+  final_status=$status
+  if (( cleanup_failed )); then
+    outcome=ENVIRONMENT_FAILURE
+    reason=GATE_CLEANUP_FAILED
+    (( final_status == 0 )) && final_status=1
+  elif (( interrupted_signal )); then
+    outcome=ENVIRONMENT_FAILURE
+    reason=GATE_SIGNALED
+    (( final_status == 0 )) && final_status=130
+  elif (( final_status == 124 )); then
+    outcome=ENVIRONMENT_FAILURE
+    reason=GATE_TIMEOUT
+  elif (( final_status >= 128 )); then
+    outcome=ENVIRONMENT_FAILURE
+    reason=GATE_SIGNALED
+  elif (( artifact_dir_set )); then
+    if (( read_failed )); then
+      outcome=ENVIRONMENT_FAILURE
+      if (( pytest_started )); then
+        reason=GATE_REPORT_FAILED
+      else
+        reason=GATE_PREREQUISITE_FAILED
+      fi
+      (( final_status == 0 )) && final_status=1
+    else
+      case "$outcome" in
+        PASS)
+          if (( final_status != 0 )); then
+            outcome=ENVIRONMENT_FAILURE
+            reason=GATE_REPORT_FAILED
+          fi
+          ;;
+        TEST_FAILURE|UNKNOWN)
+          if ! (( final_status >= 1 && final_status <= 123 )); then
+            outcome=ENVIRONMENT_FAILURE
+            if (( final_status == 124 )); then
+              reason=GATE_TIMEOUT
+            elif (( final_status >= 128 )); then
+              reason=GATE_SIGNALED
+            else
+              reason=GATE_REPORT_FAILED
+              (( final_status == 0 )) && final_status=1
+            fi
+          fi
+          ;;
+        ENVIRONMENT_FAILURE)
+          if (( final_status == 0 )); then
+            final_status=1
+          fi
+          ;;
+      esac
+    fi
+  fi
+  if (( artifact_dir_set && protocol_ready )); then
+    timeout --kill-after=5 "$MAX_PHASE_SECONDS" \
+      python3 "$ROOT/scripts/fixture_e2e_report.py" final-result \
+      --directory "$evidence" --outcome "$outcome" \
+      --reason-code "$reason" --exit-code "$final_status"
+    write_result=$?
+    if (( write_result != 0 )); then
+      echo "FIXTURE VERIFY E2E GATE FAILED: check result report could not be written" >&2
+      (( final_status == 0 )) && final_status=1
+    fi
+  fi
+  trap - EXIT
+  exit "$final_status"
+}
+trap cleanup EXIT
+trap 'interrupted_signal=1; exit 130' INT TERM HUP
 
 if (( ${#required_tests[@]} == 0 )); then
   fail "no mandatory cases are registered"
@@ -91,53 +257,6 @@ run_bounded_reserved() {
   timeout --kill-after=30 "$limit" "$@"
 }
 
-workdir=""
-cleanup() {
-  local status=$?
-  if [[ -n "$workdir" && -e "$workdir" ]]; then
-    if ! timeout --kill-after=5 "$MAX_PHASE_SECONDS" rm -rf -- "$workdir"; then
-      echo "FIXTURE VERIFY E2E GATE FAILED: transient evidence cleanup failed" >&2
-      status=1
-    elif [[ -e "$workdir" ]]; then
-      echo "FIXTURE VERIFY E2E GATE FAILED: transient evidence remains" >&2
-      status=1
-    fi
-  fi
-  trap - EXIT
-  exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
-
-private_evidence() {
-  local target=$1 parent parent_mode
-  if [[ -L "$target" ]]; then
-    fail "the evidence directory must not be a symlink"
-  fi
-  parent="$(dirname "$target")"
-  [[ -d "$parent" && ! -L "$parent" ]] \
-    || fail "the evidence parent directory is unsafe"
-  parent_mode="$(stat -c %a "$parent")" \
-    || fail "the evidence parent directory could not be inspected"
-  [[ "$(stat -c %u "$parent")" == "$(id -u)" \
-     || $(( 8#$parent_mode & 01000 )) -ne 0 ]] \
-    || fail "the evidence parent directory is not runner-owned or sticky"
-  [[ -w "$parent" ]] || fail "the evidence parent directory is not writable"
-  if [[ -e "$target" ]]; then
-    [[ -d "$target" ]] || fail "the evidence target is not a directory"
-    [[ "$(stat -c %u "$target")" == "$(id -u)" ]] \
-      || fail "the evidence directory is not owned by the runner"
-    [[ "$(stat -c %a "$target")" == "700" ]] \
-      || fail "the evidence directory must have mode 0700"
-    [[ -z "$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)" ]] \
-      || fail "the evidence directory must be empty"
-  else
-    mkdir -m 700 -- "$target" || fail "the evidence directory cannot be created"
-  fi
-  chmod 700 "$target" || fail "the evidence directory is not private"
-  [[ -w "$target" ]] || fail "the evidence directory is not writable"
-}
-
 check_private_size() {
   local path=$1 label=$2 size
   if [[ ! -e "$path" ]]; then
@@ -146,6 +265,12 @@ check_private_size() {
   size="$(stat -c %s "$path")" || fail "the ${label} size could not be inspected"
   (( size <= MAX_RAW_BYTES )) || fail "the ${label} exceeds its byte bound"
 }
+
+if (( artifact_dir_set )); then
+  private_supplied_evidence "$artifact_dir"
+  evidence="$artifact_dir"
+  protocol_ready=1
+fi
 
 command -v "$PODMAN" >/dev/null 2>&1 || fail "podman is not installed"
 command -v uv >/dev/null 2>&1 || fail "uv is not installed"
@@ -187,14 +312,16 @@ run_bounded uv sync --locked --group dev >/dev/null 2>&1 \
 run_bounded uv run --no-sync python -c 'import codegrinder, pytest' >/dev/null 2>&1 \
   || fail "the locked candidate environment cannot import codegrinder and pytest"
 
-if [[ -n "${CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE:-}" ]]; then
-  evidence="$CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE"
-  private_evidence "$evidence"
-else
-  evidence="$(mktemp -d "${TMPDIR:-/tmp}/codegrinder-fixture-verify-e2e.XXXXXX")" \
-    || fail "the evidence directory cannot be allocated"
-  chmod 700 "$evidence" || fail "the evidence directory is not private"
-  [[ -w "$evidence" ]] || fail "the evidence directory is not writable"
+if (( ! artifact_dir_set )); then
+  if [[ -n "${CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE:-}" ]]; then
+    evidence="$CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE"
+    private_evidence "$evidence"
+  else
+    evidence="$(mktemp -d "${TMPDIR:-/tmp}/codegrinder-fixture-verify-e2e.XXXXXX")" \
+      || fail "the evidence directory cannot be allocated"
+    chmod 700 "$evidence" || fail "the evidence directory is not private"
+    [[ -w "$evidence" ]] || fail "the evidence directory is not writable"
+  fi
 fi
 
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/codegrinder-fixture-verify-e2e-work.XXXXXX")" \
@@ -215,6 +342,7 @@ for nodeid in "${required_tests[@]}"; do
   gate_args+=("--fixture-required-test" "$nodeid")
 done
 
+pytest_started=1
 set +e
 run_bounded_reserved "$reserved_seconds" uv run --no-sync pytest \
   -q \
@@ -235,11 +363,19 @@ set -e
 check_private_size "$log" "pytest log"
 check_private_size "$junit" "junit result"
 
+if (( artifact_dir_set )); then
+  classification_file="$workdir/classification.json"
+fi
+report_args=(
+  --diagnostics "$diagnostics"
+)
+if (( artifact_dir_set )); then
+  report_args+=(--classification "$classification_file")
+fi
+report_args+=("$evidence" "$junit" "$status" "${required_tests[@]}")
 set +e
 timeout --kill-after=5 "$MAX_PHASE_SECONDS" \
-  python3 "$ROOT/scripts/fixture_e2e_report.py" \
-  --diagnostics "$diagnostics" \
-  "$evidence" "$junit" "$status" "${required_tests[@]}"
+  python3 "$ROOT/scripts/fixture_e2e_report.py" "${report_args[@]}"
 result=$?
 set -e
 if (( result != 0 )); then

@@ -1025,15 +1025,18 @@ proven `CLEANED` resources may use a new VERIFY Step Attempt and a new fixture
 operation.
 
 The host-only `bash scripts/qualify-fixtures-e2e.sh` gate retains real-runtime
-cases E1-E7 and adds H8-H13 for normal two-fixture CODE plus fresh ordered
-VERIFY, negative VERIFY through REPLAN/CODE_FIXUP/fresh VERIFY, cancellation
-before and after launch, crash/restart at durable operation/admission/launch/
-result/cleanup boundaries with missing-handle and foreign-resource controls,
-complete versus incomplete or altered VERIFY result evidence, and changed
-current inputs with missing original pins. The gate remains fail-closed and
-public fixture admission remains disabled. A kill between OS spawn and durable
-identity still has no trustworthy automatic cleanup proof and is retained for
-manual reconciliation.
+cases E1-E7 and adds H8-H14 for normal two-fixture CODE plus fresh ordered
+VERIFY, negative VERIFY through REPLAN/CODE_FIXUP/fresh VERIFY, direct
+lifecycle cancellation before and after launch (H10), crash/restart at durable
+operation/admission/launch/result/cleanup boundaries with missing-handle and
+foreign-resource controls, complete versus incomplete or altered VERIFY result
+evidence, changed current inputs with missing original pins, and workflow-owned
+VERIFY cancellation before admission and after durable launch with fresh
+restart refusal and no replay (H14). The gate reports its aggregate exit
+through the version-1 check result protocol when `CODEGRINDER_CHECK_ARTIFACT_DIR`
+is supplied and remains fail-closed; public fixture admission remains disabled.
+A kill between OS spawn and durable identity still has no trustworthy automatic
+cleanup proof and is retained for manual reconciliation.
 
 ## Read-only diagnostic collection
 

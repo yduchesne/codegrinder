@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import textwrap
@@ -28,6 +29,7 @@ from codegrinder.fixture_coding import FixtureRuntime
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
 from codegrinder.fixture_external import ExternalFixtureProvider
 from codegrinder.fixture_lifecycle import FixtureManager, FixturePhase, FixtureRegistry, FixtureStore
+from codegrinder.fixture_workflow import validate_cleaned_operation
 from codegrinder.fixture_podman import PodmanComposeFixtureProvider, SubprocessPodmanRunner
 from codegrinder.fixture_verify import PENDING_KEY
 from codegrinder.recovery import process_status
@@ -84,6 +86,7 @@ REQUIRED_CASES = (
     "test_h11_crash_restart_boundaries_and_foreign_control",
     "test_h12_verify_result_recovery_and_altered_evidence",
     "test_h13_changed_inputs_and_missing_original_pin",
+    "test_h14_workflow_cancellation_before_and_after_launch",
 )
 
 
@@ -269,6 +272,39 @@ def _marker_script(path: Path, start: Path, result: Path) -> Path:
         f"pathlib.Path({str(start)!r}).write_text('started')",
         "assert os.environ.get('RUSTFS_BUCKET', '').startswith('cg-')",
         f"pathlib.Path({str(result)!r}).write_text('passed')",
+    ]) + "\n")
+    return path
+
+
+def _s3_hold_script(
+    path: Path, prefix: str, *, marker: Path, records: Path,
+) -> Path:
+    """Signed S3 request, one-shot private marker and a waiting check."""
+    tests_dir = ROOT / "tests"
+    path.write_text("\n".join([
+        "import json, os, pathlib, sys, time",
+        f"sys.path.insert(0, {str(tests_dir)!r})",
+        "from fixture_runtime_support import IndependentS3",
+        f"prefix = {prefix!r}",
+        "client = IndependentS3(",
+        "    os.environ[prefix + 'ENDPOINT'], os.environ[prefix + 'REGION'],",
+        "    os.environ[prefix + 'ACCESS_KEY'], os.environ[prefix + 'SECRET_KEY'],",
+        ")",
+        "bucket = os.environ[prefix + 'BUCKET']",
+        "status = client.create_bucket(bucket)",
+        f"records = pathlib.Path({str(records)!r})",
+        "with open(records, 'a', encoding='utf-8') as handle:",
+        "    handle.write(json.dumps({'bucket': bucket, 'status': status}, sort_keys=True) + '\\n')",
+        "if status not in (200, 204):",
+        "    raise SystemExit(23)",
+        f"marker_path = pathlib.Path({str(marker)!r})",
+        "descriptor = os.open(marker_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)",
+        "try:",
+        "    os.write(descriptor, b'started')",
+        "finally:",
+        "    os.close(descriptor)",
+        "while True:",
+        "    time.sleep(0.2)",
     ]) + "\n")
     return path
 
@@ -516,6 +552,19 @@ def _receipt_tree_text(directory: Path) -> str:
         for path in sorted(directory.rglob("*"))
         if path.is_file()
     )
+
+
+def _assert_one_check_observation(marker: Path, records: Path) -> dict:
+    assert marker.is_file(), "check invocation marker is missing"
+    assert marker.stat().st_mode & 0o077 == 0
+    observations = _read_jsonl_receipt(records)
+    assert len(observations) == 1, (
+        f"expected exactly one check invocation, observed {len(observations)}"
+    )
+    observation = observations[0]
+    assert observation["status"] in (200, 204)
+    assert isinstance(observation["bucket"], str) and observation["bucket"]
+    return observation
 
 
 def _assert_owned_child_receipt(
@@ -1113,15 +1162,19 @@ def _crash_owned_e2e(
     return repo, state, store, operation, record
 
 
-def _recover_owned_e2e(state: Path, runner=None):
+def _recover_owned_e2e(state: Path, runner=None, *, operation_id: str | None = None,
+                       quiesce=None, observe=None):
     provider = PodmanComposeFixtureProvider(
         runner=runner if runner is not None else SubprocessPodmanRunner()
     )
     registry = FixtureRegistry({"podman-compose": provider}, v2_only={"podman-compose"})
+    kwargs = {"store": FixtureStore(state), "registry": registry}
+    if observe is not None:
+        kwargs["observe"] = observe
     with engine.single_runner(state):
-        return fixture_lifecycle.FixtureRecovery(
-            store=FixtureStore(state), registry=registry
-        ).reconcile()
+        return fixture_lifecycle.FixtureRecovery(**kwargs).reconcile(
+            operation_id=operation_id, quiesce=quiesce,
+        )
 
 
 def _overall_state_text(state_dir: Path) -> str:
@@ -1152,6 +1205,507 @@ def _run_workflow_child(case: Path, fault: str) -> subprocess.CompletedProcess:
          "--case", str(case), "--fault", fault],
         cwd=ROOT, capture_output=True, text=True, timeout=600,
     )
+
+
+def _start_workflow_child(case: Path, fault: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, str(ROOT / "tests" / "fixture_workflow_e2e_child.py"),
+         "--case", str(case), "--fault", fault],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+
+
+_WORKFLOW_LAUNCH_OBSERVATION_PHASES = frozenset({
+    FixturePhase.ACTIVE.value,
+    FixturePhase.QUIESCING.value,
+})
+_WORKFLOW_LAUNCH_WAIT_REASONS = frozenset({
+    "marker-missing",
+    "state-missing",
+    "operation-missing",
+    "attempt-missing",
+    "attempt-launch:NOT_STARTED",
+    "attempt-launch:LAUNCHING",
+    "operation-phase:READY",
+    "operation-phase:LAUNCHING",
+})
+
+
+class _WorkflowCleanupError(AssertionError):
+    """The test cannot prove safe test-owned cleanup and must retain evidence."""
+
+
+def _workflow_launch_observation(
+    case: Path, marker: Path, *, expected_attempt_id: str | None = None,
+    expected_pr_id: str = "P1", expected_stage: str = "VERIFY",
+) -> tuple[tuple[str, dict, dict, dict] | None, str]:
+    """Return one validated post-launch observation or its rejection reason.
+
+    The one-shot marker, workflow state, exact attempt/operation association,
+    durable process identity and liveness are all independent requirements.
+    """
+    try:
+        metadata = marker.lstat()
+    except FileNotFoundError:
+        return None, "marker-missing"
+    except OSError:
+        return None, "marker-invalid"
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        return None, "marker-invalid"
+    if metadata.st_mode & 0o077:
+        return None, "marker-insecure"
+    if metadata.st_nlink != 1:
+        return None, "marker-duplicate"
+    try:
+        if marker.read_bytes() != b"started":
+            return None, "marker-invalid"
+    except OSError:
+        return None, "marker-invalid"
+    state_file = case / "state" / "state.json"
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, "state-missing"
+    except (OSError, ValueError, UnicodeError):
+        return None, "state-invalid"
+    try:
+        record = state["prs"][expected_pr_id]["execution"]
+    except (TypeError, KeyError):
+        return None, "attempt-missing"
+    if not isinstance(record, dict):
+        return None, "attempt-invalid"
+    attempt_id = record.get("id")
+    if not isinstance(attempt_id, str) or not attempt_id:
+        return None, "attempt-invalid"
+    if expected_attempt_id is not None and attempt_id != expected_attempt_id:
+        return None, "attempt-mismatch"
+    if record.get("stage") != expected_stage:
+        return None, f"attempt-stage:{record.get('stage')}"
+    if record.get("launch_state") != "LAUNCHED":
+        return None, f"attempt-launch:{record.get('launch_state')}"
+    process = record.get("process")
+    if not isinstance(process, dict):
+        return None, "process-invalid"
+    try:
+        operation = FixtureStore(case / "state").read_operation(attempt_id)
+    except fixture_lifecycle.FixtureLifecycleError:
+        return None, "operation-invalid"
+    if operation is None:
+        return None, "operation-missing"
+    if not isinstance(operation, dict):
+        return None, "operation-invalid"
+    if (
+        operation.get("operation_id") != attempt_id
+        or operation.get("pr_id") != expected_pr_id
+        or operation.get("stage") != expected_stage
+    ):
+        return None, "operation-identity-mismatch"
+    phase = operation.get("phase")
+    if phase not in _WORKFLOW_LAUNCH_OBSERVATION_PHASES:
+        return None, f"operation-phase:{phase}"
+    if operation.get("workload") != {"launched": True, "process": process}:
+        return None, "operation-workload-mismatch"
+    status = process_status(process)
+    if status != "ACTIVE":
+        return None, f"process-{str(status).lower()}"
+    return (attempt_id, process, operation, record), "ok"
+
+
+def _wait_workflow_launch_and_marker(
+    case: Path, marker: Path, child: subprocess.Popen[str],
+    timeout: float = 180.0, *, expected_attempt_id: str | None = None,
+) -> tuple[str, dict, dict, dict]:
+    deadline = time.monotonic() + timeout
+    last_reason = "marker-missing"
+    while True:
+        if child.poll() is not None:
+            out, err = child.communicate()
+            raise AssertionError(
+                "workflow child exited before launch marker "
+                f"(observation={last_reason}): {child.returncode} "
+                f"{out[-1000:]} {err[-1000:]}"
+            )
+        observation, reason = _workflow_launch_observation(
+            case, marker, expected_attempt_id=expected_attempt_id,
+        )
+        if observation is not None:
+            return observation
+        last_reason = reason
+        if reason not in _WORKFLOW_LAUNCH_WAIT_REASONS:
+            raise AssertionError(f"workflow launch boundary rejected: {reason}")
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                "timed out waiting for workflow launch and check marker: "
+                f"{last_reason}"
+            )
+        time.sleep(0.05)
+
+
+def _terminate_workflow_child(
+    child: subprocess.Popen[str], timeout: float = 10.0,
+) -> None:
+    if child.poll() is not None:
+        return
+    try:
+        child.terminate()
+        child.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        try:
+            child.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise _WorkflowCleanupError(
+                "workflow child did not stop after bounded termination"
+            ) from None
+    except OSError as exc:
+        if child.poll() is None:
+            raise _WorkflowCleanupError(
+                f"workflow child termination failed: {exc}"
+            ) from None
+    if child.poll() is None:
+        raise _WorkflowCleanupError(
+            "workflow child remains live after bounded termination"
+        )
+
+
+def _quiesce_exact_identity(identity: object, timeout: float = 10.0) -> str:
+    """Terminate only one exact saved identity, bounded to ten seconds."""
+    limit = min(max(float(timeout), 0.0), 10.0)
+    status = process_status(identity)
+    if status != "ACTIVE":
+        return status
+    assert isinstance(identity, dict)
+    pid = identity["pid"]
+    if type(pid) is not int or pid <= 0:
+        return process_status(identity)
+
+    def signal_group(number: int) -> bool:
+        try:
+            os.killpg(pid, number)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    if not signal_group(signal.SIGTERM):
+        return process_status(identity)
+    deadline = time.monotonic() + limit
+    while status == "ACTIVE" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        status = process_status(identity)
+    if status == "ACTIVE":
+        if not signal_group(signal.SIGKILL):
+            return process_status(identity)
+        deadline = time.monotonic() + limit
+        while status == "ACTIVE" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            status = process_status(identity)
+    return status
+
+
+def _workflow_cleanup_target(
+    case: Path, *, expected_attempt_id: str | None = None,
+    expected_pr_id: str = "P1",
+) -> tuple[str | None, dict | None]:
+    """Read only the pinned workflow attempt and operation without effects."""
+    state_dir = case / "state"
+    state_file = state_dir / "state.json"
+    store = FixtureStore(state_dir)
+    try:
+        operation_paths = store.operation_paths()
+    except fixture_lifecycle.FixtureLifecycleError as exc:
+        raise _WorkflowCleanupError(
+            f"fixture journal cannot be inspected safely: {exc}"
+        ) from None
+    if not state_file.exists():
+        if operation_paths:
+            raise _WorkflowCleanupError(
+                "fixture operations exist without pinned workflow state"
+            )
+        return None, None
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise _WorkflowCleanupError(
+            f"workflow state cannot be inspected safely: {exc}"
+        ) from None
+    try:
+        record = state["prs"][expected_pr_id]["execution"]
+    except (TypeError, KeyError):
+        if operation_paths:
+            raise _WorkflowCleanupError(
+                "fixture operations exist without a pinned execution record"
+            ) from None
+        return None, None
+    if not isinstance(record, dict):
+        raise _WorkflowCleanupError("workflow execution record is malformed")
+    attempt_id = record.get("id")
+    if not isinstance(attempt_id, str) or not attempt_id:
+        raise _WorkflowCleanupError("workflow attempt identity is missing")
+    if expected_attempt_id is not None and attempt_id != expected_attempt_id:
+        raise _WorkflowCleanupError(
+            "workflow attempt identity conflicts with the pinned attempt"
+        )
+    if record.get("stage") != "VERIFY":
+        raise _WorkflowCleanupError(
+            f"workflow attempt stage is not VERIFY: {record.get('stage')}"
+        )
+    launch_state = record.get("launch_state")
+    process = record.get("process")
+    if launch_state == "LAUNCHED":
+        if not isinstance(process, dict) or process_status(process) == "UNKNOWN":
+            raise _WorkflowCleanupError(
+                "workflow launched process identity is missing or unknown"
+            )
+        identity = process
+    elif launch_state in ("NOT_STARTED", "LAUNCHING") and process is None:
+        identity = None
+    else:
+        raise _WorkflowCleanupError(
+            "workflow attempt launch evidence is inconsistent"
+        )
+    try:
+        operation = store.read_operation(attempt_id)
+    except fixture_lifecycle.FixtureLifecycleError as exc:
+        raise _WorkflowCleanupError(
+            f"pinned fixture operation cannot be read: {exc}"
+        ) from None
+    if operation is None:
+        if identity is not None:
+            raise _WorkflowCleanupError(
+                "workflow launch has no matching pinned fixture operation"
+            )
+        return attempt_id, None
+    if not isinstance(operation, dict):
+        raise _WorkflowCleanupError("pinned fixture operation is malformed")
+    if (
+        operation.get("operation_id") != attempt_id
+        or operation.get("pr_id") != expected_pr_id
+        or operation.get("stage") != "VERIFY"
+    ):
+        raise _WorkflowCleanupError(
+            "pinned fixture operation conflicts with the workflow attempt"
+        )
+    workload = operation.get("workload")
+    if not isinstance(workload, dict) or set(workload) != {"launched", "process"}:
+        raise _WorkflowCleanupError(
+            "pinned fixture operation workload evidence is malformed"
+        )
+    launched, operation_process = workload["launched"], workload["process"]
+    if type(launched) is not bool:
+        raise _WorkflowCleanupError(
+            "pinned fixture operation workload launch evidence is malformed"
+        )
+    if launched:
+        if identity is None or operation_process != identity:
+            raise _WorkflowCleanupError(
+                "workflow attempt and fixture operation process identities conflict"
+            )
+    elif identity is not None or operation_process is not None:
+        raise _WorkflowCleanupError(
+            "workflow attempt and fixture operation launch evidence conflict"
+        )
+    return attempt_id, identity
+
+
+def _uncertain_workflow_records(
+    store: FixtureStore, operation: dict, attempt_id: str,
+) -> list[dict]:
+    instance_ids = operation.get("instance_ids")
+    if not isinstance(instance_ids, list) or not instance_ids:
+        raise _WorkflowCleanupError(
+            f"manual workflow cleanup required for {attempt_id}: "
+            "operation has no pinned fixture instances"
+        )
+    records: list[dict] = []
+    for instance_id in instance_ids:
+        if not isinstance(instance_id, str) or not instance_id:
+            raise _WorkflowCleanupError(
+                f"manual workflow cleanup required for {attempt_id}: "
+                "operation instance identity is unavailable"
+            )
+        record = store.read_instance(instance_id)
+        if record is None:
+            raise _WorkflowCleanupError(
+                f"manual workflow cleanup required for {attempt_id}: "
+                f"fixture instance record is missing: {instance_id}"
+            )
+        if record.get("operation_id") != attempt_id:
+            raise _WorkflowCleanupError(
+                f"manual workflow cleanup required for {attempt_id}: "
+                "fixture instance ownership differs from the pinned operation"
+            )
+        if record.get("provider") != "podman-compose" or record.get("namespace") is not None:
+            raise _WorkflowCleanupError(
+                f"manual workflow cleanup required for {attempt_id}: "
+                "owned Podman resource proof is unavailable"
+            )
+        records.append(record)
+    return records
+
+
+def _cleanup_proven_uncertain_workflow(
+    store: FixtureStore, operation: dict, attempt_id: str,
+    identity: dict | None, quiesce_timeout: float,
+) -> None:
+    """Remove only independently proven test-owned resources for UNCERTAIN.
+
+    The production journal is manual evidence and is never rewritten here.
+    Provider deletion requires an exact saved workload that is proven exited
+    plus fresh, untampered ownership proofs for every pinned resource.
+    """
+    operation_path = store.operation_path(attempt_id)
+    try:
+        operation_bytes = operation_path.read_bytes()
+    except OSError:
+        raise _WorkflowCleanupError(
+            f"manual workflow cleanup required for {attempt_id}: "
+            "pinned fixture operation cannot be read"
+        ) from None
+    if identity is None:
+        if operation.get("workload") != {"launched": False, "process": None}:
+            raise _WorkflowCleanupError(
+                f"manual workflow cleanup required for {attempt_id}: "
+                "workload identity is absent for a launched operation"
+            )
+        status = "EXITED"
+    else:
+        status = _quiesce_exact_identity(identity, quiesce_timeout)
+    if status != "EXITED":
+        raise _WorkflowCleanupError(
+            f"manual workflow cleanup required for {attempt_id}: "
+            f"workload process remains {status}; resources retained"
+        )
+    records = _uncertain_workflow_records(store, operation, attempt_id)
+    captured = []
+    for record in records:
+        try:
+            proofs = capture_provider_proofs(record)
+        except BaseException as exc:
+            raise _WorkflowCleanupError(
+                f"manual workflow cleanup required for {attempt_id}: "
+                f"owned resource proof capture failed: {type(exc).__name__}"
+            ) from None
+        try:
+            expected_names = _owned_binding_names(record)
+        except (AssertionError, KeyError, TypeError):
+            raise _WorkflowCleanupError(
+                f"manual workflow cleanup required for {attempt_id}: "
+                "owned resource binding is malformed"
+            ) from None
+        if any(getattr(proof, "origin", None) != "provider" for proof in proofs):
+            raise _WorkflowCleanupError(
+                f"manual workflow cleanup required for {attempt_id}: "
+                "resource proof is not provider-owned"
+            )
+        if (
+            {proof.kind for proof in proofs} != {"container", "network", "volume"}
+            or {proof.kind: proof.name for proof in proofs} != expected_names
+        ):
+            raise _WorkflowCleanupError(
+                f"manual workflow cleanup required for {attempt_id}: "
+                "owned resource proof is incomplete"
+            )
+        captured.append(proofs)
+    for proofs in captured:
+        try:
+            cleanup_proved(proofs, workload=identity)
+        except BaseException as exc:
+            raise _WorkflowCleanupError(
+                f"manual workflow cleanup required for {attempt_id}: "
+                f"owned resource cleanup failed: {type(exc).__name__}"
+            ) from None
+    try:
+        unchanged = operation_path.read_bytes() == operation_bytes
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        raise _WorkflowCleanupError(
+            f"manual workflow evidence changed during test teardown for {attempt_id}"
+        )
+    current = store.read_operation(attempt_id)
+    if current is None or current.get("phase") != FixturePhase.UNCERTAIN.value:
+        raise _WorkflowCleanupError(
+            f"manual workflow evidence is not preserved for {attempt_id}"
+        )
+
+
+def _cleanup_workflow_after_case(
+    case: Path, child: subprocess.Popen[str] | None, *,
+    expected_attempt_id: str | None = None, recover=None,
+    quiesce_timeout: float = 10.0,
+) -> None:
+    """Stop the test child and recover only its pinned, proven-owned fixtures."""
+    if child is not None:
+        _terminate_workflow_child(child)
+    attempt_id, identity = _workflow_cleanup_target(
+        case, expected_attempt_id=expected_attempt_id,
+    )
+    if attempt_id is None:
+        return
+    store = FixtureStore(case / "state")
+    operation = store.read_operation(attempt_id)
+    if operation is None:
+        return
+    if operation.get("phase") == FixturePhase.UNCERTAIN.value:
+        _cleanup_proven_uncertain_workflow(
+            store, operation, attempt_id, identity, quiesce_timeout,
+        )
+        return
+
+    def quiesce(saved: object, _timeout: int) -> None:
+        _quiesce_exact_identity(saved, quiesce_timeout)
+
+    if recover is None:
+        results = _recover_owned_e2e(
+            case / "state", operation_id=attempt_id, quiesce=quiesce,
+        )
+    else:
+        results = recover(case, attempt_id, quiesce)
+    if len(results) != 1 or results[0].operation_id != attempt_id:
+        raise _WorkflowCleanupError(
+            f"cleanup did not target the exact workflow operation {attempt_id}"
+        )
+    result = results[0]
+    if not result.cleaned:
+        raise _WorkflowCleanupError(
+            f"manual workflow cleanup required for {attempt_id}: "
+            f"phase={result.phase} code={result.code} "
+            f"retained={list(result.retained_instance_ids)}"
+        )
+    try:
+        cleaned = store.read_operation(attempt_id)
+        if cleaned is None:
+            raise _WorkflowCleanupError(
+                f"cleaned workflow operation is missing: {attempt_id}"
+            )
+        validate_cleaned_operation(store, cleaned)
+        records = []
+        for instance_id in cleaned["instance_ids"]:
+            record = store.read_instance(instance_id)
+            if record is None:
+                raise _WorkflowCleanupError(
+                    f"cleaned workflow instance record is missing: {instance_id}"
+                )
+            records.append(record)
+    except fixture_lifecycle.FixtureLifecycleError as exc:
+        raise _WorkflowCleanupError(
+            f"cleaned workflow evidence is invalid for {attempt_id}: {exc}"
+        ) from None
+    if identity is not None and process_status(identity) != "EXITED":
+        raise _WorkflowCleanupError(
+            f"workflow process remains {process_status(identity)} for {attempt_id}"
+        )
+    for record in records:
+        if record.get("provider") != "podman-compose":
+            continue
+        try:
+            _assert_owned_resources_absent(record)
+        except BaseException as exc:
+            raise _WorkflowCleanupError(
+                f"owned resource absence check failed for {attempt_id}: {exc}"
+            ) from None
 
 
 def _workflow_fresh(case: Path, repo, checks: list[str]):
@@ -1973,3 +2527,371 @@ def test_h13_changed_inputs_and_missing_original_pin(tmp_path):
         )["source_pin"]["content_sha256"] == record2["source_pin"]["content_sha256"]
     finally:
         cleanup_proved(proofs)
+
+def _pinned_workflow_verify_attempt_id(case: Path) -> str:
+    state = json.loads((case / "state" / "state.json").read_text(encoding="utf-8"))
+    record = state["prs"]["P1"]["execution"]
+    assert isinstance(record, dict), "workflow execution record is unavailable"
+    attempt_id = record.get("id")
+    assert isinstance(attempt_id, str) and attempt_id, (
+        "workflow execution attempt identity is missing"
+    )
+    assert record.get("stage") == "VERIFY"
+    claim = record.get("fixture_operation_claim")
+    assert isinstance(claim, dict), "workflow fixture operation claim is missing"
+    assert claim.get("operation_id") == attempt_id, (
+        "workflow fixture operation claim conflicts with the pinned attempt"
+    )
+    assert claim.get("stage") == "VERIFY"
+    return attempt_id
+
+
+def _workflow_evidence_snapshot(entry: dict) -> str:
+    return json.dumps({
+        "history": entry.get("history"),
+        "step_results": entry.get("step_results"),
+        "counter": entry.get("attempt_counter"),
+        "counts": entry.get("step_attempt_counts"),
+        "admissions": entry.get("step_attempt_admissions"),
+    }, sort_keys=True)
+
+
+def _raise_preserving_primary(
+    original_error: BaseException | None,
+    cleanup_error: BaseException | None,
+) -> None:
+    if cleanup_error is None:
+        return
+    if original_error is not None:
+        raise original_error from cleanup_error
+    raise cleanup_error
+
+
+def test_h14_workflow_cancellation_before_and_after_launch(tmp_path, monkeypatch):
+    assert_runtime()
+    _patch_scope(monkeypatch)
+
+    # Pre-admission cancellation of a workflow-owned VERIFY Step Attempt.
+    before_case = tmp_path / "workflow-before"
+    before_case.mkdir()
+    before_repo = make_repo(before_case)
+    before_marker = before_case / "check-marker"
+    before_result = before_case / "check-result"
+    before_check = _marker_script(
+        before_case / "check.py", before_marker, before_result,
+    )
+    before_checks = [f"{sys.executable} {before_check}"]
+    _write_workflow_child_case(before_case, before_repo, before_checks)
+    before_id: str | None = None
+    try:
+        before_child = _run_workflow_child(before_case, "signal_before_verify_admission")
+        assert before_child.returncode == 75, (
+            before_child.returncode, before_child.stdout[-1000:],
+            before_child.stderr[-2000:],
+        )
+        before_state = json.loads(
+            (before_case / "state" / "state.json").read_text(encoding="utf-8")
+        )
+        before_entry = before_state["prs"]["P1"]
+        before_attempt = before_entry["execution"]
+        before_id = _pinned_workflow_verify_attempt_id(before_case)
+        assert before_attempt["id"] == before_id
+        before_store = FixtureStore(before_case / "state")
+        before_op = before_store.read_operation(before_id)
+        assert before_op is not None
+        assert before_op["operation_id"] == before_id
+        before_record = before_store.read_instance(before_op["instance_ids"][0])
+        assert before_record is not None
+        assert before_record["operation_id"] == before_id
+        assert before_attempt["launch_state"] == "NOT_STARTED"
+        assert before_attempt["process"] is None
+        assert "fixture_verify_admission" not in before_attempt
+        assert PENDING_KEY not in before_attempt
+        assert before_attempt["fixture_operation_claim"]["operation_id"] == before_id
+        assert before_attempt["fixture_operation_claim"]["stage"] == "VERIFY"
+        assert before_entry["attempt_counter"] == 1
+        assert before_entry.get("step_attempt_counts", {}).get("code", 0) == 0
+        assert before_entry.get("step_attempt_admissions", []) == []
+        assert before_op["phase"] == FixturePhase.CLEANED.value
+        assert before_op["workload"] == {"launched": False, "process": None}
+        assert before_op["error"]["code"] == "FIXTURE_INTERRUPTED"
+        assert before_op["cleanup"]["cleaned_instance_ids"] == [
+            before_record["instance_id"],
+        ]
+        assert before_op["cleanup"]["retained_instance_ids"] == []
+        validate_cleaned_operation(before_store, before_op)
+        _assert_owned_resources_absent(before_record)
+        assert not before_marker.exists()
+        assert not before_result.exists()
+        before_verify_dir = (
+            before_case / "state" / "artifacts" / "P1" / f"verify-{before_id}"
+        )
+        assert not list(before_verify_dir.glob("check-*.json"))
+        before_fresh = _workflow_fresh(before_case, before_repo, before_checks)
+        with engine.single_runner(before_case / "state"):
+            RecoveryCoordinator(before_fresh).reconcile()
+        before_after = before_fresh.entry("P1")
+        assert before_after["stage"] == "VERIFY"
+        assert before_after["execution"]["id"] == before_id
+        assert before_after["execution"]["status"] == "INTERRUPTED"
+        assert before_after["execution"]["recovery"]["decision"] == "SAFE_STEP_RETRY"
+        assert before_after["attempt_counter"] == 1
+        assert before_after.get("step_attempt_counts", {}).get("code", 0) == 0
+        assert before_after.get("step_attempt_admissions", []) == []
+        assert all(
+            item.get("to") not in ("PUBLISH", "REPLAN")
+            for item in before_after.get("history", [])
+        )
+        assert before_store.read_operation(
+            before_id,
+        )["phase"] == FixturePhase.CLEANED.value
+        assert not before_marker.exists()
+        assert not before_result.exists()
+        assert len(list(before_verify_dir.glob("check-*.json"))) == 0
+    finally:
+        original_error = sys.exc_info()[1]
+        cleanup_error: BaseException | None = None
+        try:
+            _cleanup_workflow_after_case(
+                before_case, None, expected_attempt_id=before_id,
+            )
+        except BaseException as exc:
+            cleanup_error = exc
+        try:
+            _forget_worktree(before_repo.root, "P1")
+        except BaseException as exc:
+            if cleanup_error is None:
+                cleanup_error = exc
+        _raise_preserving_primary(original_error, cleanup_error)
+
+    # Post-launch cancellation of a workflow-owned VERIFY Step Attempt.
+    after_case = tmp_path / "workflow-after"
+    after_case.mkdir()
+    after_repo = make_repo(after_case)
+    receipts_dir = _private_receipt_dir(after_case / "receipts")
+    after_marker = receipts_dir / "check-start"
+    after_records = receipts_dir / "check-records.jsonl"
+    after_check = _s3_hold_script(
+        after_case / "check.py", "RUSTFS_",
+        marker=after_marker, records=after_records,
+    )
+    after_checks = [f"{sys.executable} {after_check}"]
+    _write_workflow_child_case(after_case, after_repo, after_checks)
+    after_child = _start_workflow_child(after_case, "signal_after_verify_launch")
+    after_identity: dict | None = None
+    after_id: str | None = None
+    try:
+        observed_id, after_identity, after_op, _after_attempt = (
+            _wait_workflow_launch_and_marker(
+                after_case, after_marker, after_child,
+            )
+        )
+        pinned_id = _pinned_workflow_verify_attempt_id(after_case)
+        assert observed_id == pinned_id
+        assert after_op.get("operation_id") == pinned_id
+        after_id = pinned_id
+        rechecked, reason = _workflow_launch_observation(
+            after_case, after_marker, expected_attempt_id=after_id,
+        )
+        if rechecked is None:
+            raise AssertionError(f"post-launch boundary recheck failed: {reason}")
+        checked_id, checked_identity, checked_op, _checked_attempt = rechecked
+        assert checked_id == after_id
+        assert checked_identity == after_identity
+        assert checked_op.get("operation_id") == after_id
+        after_op = checked_op
+        pre_state = json.loads(
+            (after_case / "state" / "state.json").read_text(encoding="utf-8")
+        )
+        pre_entry = pre_state["prs"]["P1"]
+        pre_attempt = pre_entry["execution"]
+        assert pre_attempt["id"] == after_id
+        assert pre_attempt["launch_state"] == "LAUNCHED"
+        assert pre_attempt["process"] == after_identity
+        assert PENDING_KEY not in pre_attempt
+        pre_evidence = _workflow_evidence_snapshot(pre_entry)
+        if after_child.poll() is not None:
+            raise AssertionError(
+                "workflow child exited before the post-launch SIGINT boundary"
+            )
+        if process_status(after_identity) != "ACTIVE":
+            raise AssertionError(
+                "workflow check process is not live before post-launch SIGINT: "
+                f"{process_status(after_identity)}"
+            )
+        os.kill(after_child.pid, signal.SIGINT)
+        after_out, after_err = after_child.communicate(timeout=180)
+        assert after_child.returncode == 75, (
+            after_child.returncode, after_out[-1000:], after_err[-2000:],
+        )
+        after_state = json.loads(
+            (after_case / "state" / "state.json").read_text(encoding="utf-8")
+        )
+        after_entry = after_state["prs"]["P1"]
+        after_attempt = after_entry["execution"]
+        assert after_attempt["id"] == after_id
+        assert after_attempt["status"] == "RUNNING"
+        assert after_attempt["launch_state"] == "LAUNCHED"
+        assert after_attempt["process"] == after_identity
+        assert PENDING_KEY not in after_attempt
+        assert _workflow_evidence_snapshot(after_entry) == pre_evidence
+        audit = json.loads(
+            (after_case / "state" / "attempts" / "P1" / f"{after_id}.json")
+            .read_text(encoding="utf-8")
+        )
+        assert audit["id"] == after_id
+        assert audit["pr_id"] == "P1"
+        assert audit["stage"] == "VERIFY"
+        assert audit["launch_state"] == "LAUNCHED"
+        assert audit["process"] == after_identity
+        assert PENDING_KEY not in audit
+        after_store = FixtureStore(after_case / "state")
+        after_op = after_store.read_operation(after_id)
+        assert after_op is not None
+        assert after_op["operation_id"] == after_id
+        after_record = after_store.read_instance(after_op["instance_ids"][0])
+        assert after_record is not None
+        assert after_record["operation_id"] == after_id
+        observation = _assert_one_check_observation(after_marker, after_records)
+        _assert_owned_bucket_binding(after_record, observation["bucket"])
+        assert after_op["workload"] == {
+            "launched": True, "process": after_identity,
+        }
+
+        status = process_status(after_identity)
+        operation_phase = after_op["phase"]
+        if operation_phase == FixturePhase.CLEANED.value:
+            assert status == "EXITED"
+            _assert_owned_operation_records(
+                after_op, [after_record], ["rustfs"], stage="VERIFY",
+            )
+            _assert_owned_resources_absent(after_record)
+            after_fresh = _workflow_fresh(after_case, after_repo, after_checks)
+            with engine.single_runner(after_case / "state"):
+                with pytest.raises(
+                    engine.StopWorkflow, match="RECOVERY_VERIFY_RESULT_UNPROVEN"
+                ):
+                    RecoveryCoordinator(after_fresh).reconcile()
+            after_after = after_fresh.entry("P1")
+            assert after_after["stage"] == "VERIFY"
+            assert after_after["execution"]["id"] == after_id
+            assert after_after["execution"]["recovery"] == {
+                "decision": "MANUAL_REQUIRED",
+                "reason": "RECOVERY_VERIFY_RESULT_UNPROVEN",
+            }
+            assert _workflow_evidence_snapshot(after_after) == pre_evidence
+            assert all(
+                item.get("to") not in ("PUBLISH", "REPLAN")
+                for item in after_after.get("history", [])
+            )
+            assert len(_read_jsonl_receipt(after_records)) == 1
+            assert after_store.read_operation(
+                after_id,
+            )["phase"] == FixturePhase.CLEANED.value
+        elif operation_phase == FixturePhase.UNCERTAIN.value:
+            error = after_op.get("error")
+            assert isinstance(error, dict), (
+                "persisted UNCERTAIN operation has no recorded error code"
+            )
+            code = error.get("code")
+            assert code in {
+                "FIXTURE_INTERRUPTED",
+                "FIXTURE_WORKLOAD_ACTIVE",
+                "FIXTURE_WORKLOAD_UNKNOWN",
+            }, f"unexpected persisted UNCERTAIN fixture code: {code!r}"
+            operation_bytes = after_store.operation_path(after_id).read_bytes()
+            record_bytes = after_store.instance_path(
+                after_record["instance_id"],
+            ).read_bytes()
+            after_fresh = _workflow_fresh(after_case, after_repo, after_checks)
+            with engine.single_runner(after_case / "state"):
+                with pytest.raises(engine.StopWorkflow, match=code):
+                    RecoveryCoordinator(after_fresh).reconcile()
+            after_after = after_fresh.entry("P1")
+            assert after_after["stage"] == "VERIFY"
+            assert after_after["execution"]["id"] == after_id
+            assert after_after["execution"]["recovery"] == {
+                "decision": "MANUAL_REQUIRED",
+                "reason": code,
+            }
+            assert _workflow_evidence_snapshot(after_after) == pre_evidence
+            assert all(
+                item.get("to") not in ("PUBLISH", "REPLAN")
+                for item in after_after.get("history", [])
+            )
+            assert len(_read_jsonl_receipt(after_records)) == 1
+            kept = after_store.read_operation(after_id)
+            assert kept is not None
+            assert kept["phase"] == FixturePhase.UNCERTAIN.value
+            assert kept["error"]["code"] == code
+            assert after_store.operation_path(after_id).read_bytes() == operation_bytes
+            kept_record = after_store.read_instance(after_record["instance_id"])
+            assert kept_record is not None
+            assert after_store.instance_path(
+                after_record["instance_id"],
+            ).read_bytes() == record_bytes
+        elif operation_phase in (
+            FixturePhase.ACTIVE.value, FixturePhase.QUIESCING.value,
+        ):
+            assert status in ("ACTIVE", "UNKNOWN"), (
+                f"active fixture operation contradicts process status {status}"
+            )
+            expected_code = (
+                "FIXTURE_WORKLOAD_ACTIVE" if status == "ACTIVE"
+                else "FIXTURE_WORKLOAD_UNKNOWN"
+            )
+            operation_bytes = after_store.operation_path(after_id).read_bytes()
+            record_bytes = after_store.instance_path(
+                after_record["instance_id"],
+            ).read_bytes()
+            after_fresh = _workflow_fresh(after_case, after_repo, after_checks)
+            with engine.single_runner(after_case / "state"):
+                with pytest.raises(engine.StopWorkflow, match=expected_code):
+                    RecoveryCoordinator(after_fresh).reconcile()
+            after_after = after_fresh.entry("P1")
+            assert after_after["stage"] == "VERIFY"
+            assert after_after["execution"]["id"] == after_id
+            assert after_after["execution"]["recovery"] == {
+                "decision": "MANUAL_REQUIRED",
+                "reason": expected_code,
+            }
+            assert _workflow_evidence_snapshot(after_after) == pre_evidence
+            assert all(
+                item.get("to") not in ("PUBLISH", "REPLAN")
+                for item in after_after.get("history", [])
+            )
+            assert len(_read_jsonl_receipt(after_records)) == 1
+            kept = after_store.read_operation(after_id)
+            assert kept is not None
+            assert kept["phase"] == operation_phase
+            assert kept["phase"] != FixturePhase.CLEANED.value
+            assert after_store.operation_path(after_id).read_bytes() == operation_bytes
+            kept_record = after_store.read_instance(after_record["instance_id"])
+            assert kept_record is not None
+            assert after_store.instance_path(
+                after_record["instance_id"],
+            ).read_bytes() == record_bytes
+        else:
+            raise AssertionError(
+                f"unexpected persisted fixture operation phase: {operation_phase!r}"
+            )
+    finally:
+        original_error = sys.exc_info()[1]
+        cleanup_error: BaseException | None = None
+        try:
+            cleanup_id = after_id
+            if cleanup_id is None and (
+                after_case / "state" / "state.json"
+            ).exists():
+                cleanup_id = _pinned_workflow_verify_attempt_id(after_case)
+            _cleanup_workflow_after_case(
+                after_case, after_child, expected_attempt_id=cleanup_id,
+            )
+        except BaseException as exc:
+            cleanup_error = exc
+        try:
+            _forget_worktree(after_repo.root, "P1")
+        except BaseException as exc:
+            if cleanup_error is None:
+                cleanup_error = exc
+        _raise_preserving_primary(original_error, cleanup_error)

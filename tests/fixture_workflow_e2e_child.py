@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from codegrinder import engine, fixture_lifecycle
 from codegrinder.fixture_coding import FixtureRuntime
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
-from codegrinder.fixture_lifecycle import FixtureManager, FixtureRegistry
+from codegrinder.fixture_lifecycle import FixtureManager, FixturePhase, FixtureRegistry, FixtureStore
 from codegrinder.fixture_podman import PodmanComposeFixtureProvider, SubprocessPodmanRunner
 from codegrinder.fixture_verify import PENDING_KEY
 
@@ -24,6 +26,11 @@ from fixture_runtime_support import unique_ports
 
 EXIT_CODE = 73
 MISSED = 74
+SIGNAL_EXIT_CODE = 75
+SIGNAL_FAULTS = frozenset({
+    "signal_before_verify_admission",
+    "signal_after_verify_launch",
+})
 
 
 def _crash() -> None:
@@ -96,6 +103,24 @@ def main(argv: list[str] | None = None) -> int:
         return real_cleanup(**kwargs)
 
     def update(pid, **fields):
+        if (
+            args.fault == "signal_before_verify_admission"
+            and isinstance(fields.get("fixture_verify_admission"), dict)
+        ):
+            record = orchestrator.entry("P1")["execution"]
+            operation = FixtureStore(state).read_operation(attempt_id)
+            if (
+                record.get("id") != attempt_id
+                or not isinstance(operation, dict)
+                or operation.get("phase") != FixturePhase.READY.value
+                or operation.get("workload") != {"launched": False, "process": None}
+            ):
+                _missed()
+            # Deliver the real cancellation signal to this workflow child
+            # immediately before admission would be persisted.
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(30)
+            _missed()
         result = real_update(pid, **fields)
         if (
             args.fault == "after_launch_identity"
@@ -112,8 +137,13 @@ def main(argv: list[str] | None = None) -> int:
 
     fixture_lifecycle._cleanup_operation = cleanup
     orchestrator._update_attempt = update  # type: ignore[method-assign]
-    with engine.single_runner(state):
-        orchestrator.verify(orchestrator.config["prs"][0], wt)
+    try:
+        with engine.single_runner(state):
+            orchestrator.verify(orchestrator.config["prs"][0], wt)
+    except KeyboardInterrupt:
+        if args.fault in SIGNAL_FAULTS:
+            return SIGNAL_EXIT_CODE
+        raise
     _missed()
     return 0
 
