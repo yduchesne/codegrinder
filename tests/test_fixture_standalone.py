@@ -2843,3 +2843,256 @@ def test_t6_v3_pending_controller_reconciliation_each_kind_and_crash_window(
     assert names["network"] not in fake.networks
     assert names["container"] not in fake.containers
     assert not scratch.exists()
+
+
+def test_f1_standalone_purpose_predicate_in_both_decoders(tmp_path):
+    """Untyped purpose values fail as safe record errors, never TypeError."""
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha")
+    state = tmp_path / "f1-state"
+    controller, _ = make_controller(tmp_path, repo, specs, state=state)
+    checked = controller.check(["alpha"])
+    started = controller.start(["alpha"])
+    store = StandaloneStore(state)
+    check_operation = store.read_operation(checked.operation_id)
+    check_record = store.read_instance(check_operation["instance_ids"][0])
+    start_operation = store.read_operation(started.operation_id)
+    start_record = store.read_instance(start_operation["instance_ids"][0])
+    assert check_operation["purpose"] == PURPOSE_CHECK
+    assert start_operation["purpose"] == PURPOSE_START
+    assert decode_standalone_operation(check_operation) == check_operation
+    assert decode_standalone_operation(start_operation) == start_operation
+    assert decode_standalone_instance(
+        check_record, store=store, operation=check_operation,
+    ).record == check_record
+    assert decode_standalone_instance(
+        start_record, store=store, operation=start_operation,
+    ).record == start_record
+
+    before = {
+        path: (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns)
+        for path in journal_files(state)
+    }
+    provider = FakeOwnedProvider([])
+    _probe_controller, _ = make_controller(
+        tmp_path, repo, specs,
+        providers={"podman-compose": provider}, state=state,
+    )
+    malformed_purposes = (
+        ["STANDALONE_START"],
+        {"purpose": "STANDALONE_START"},
+        "WORKFLOW",
+        None,
+    )
+    for purpose in malformed_purposes:
+        malformed_operation = json.loads(json.dumps(start_operation))
+        malformed_operation["purpose"] = purpose
+        with pytest.raises(FixtureLifecycleError) as exc:
+            decode_standalone_operation(malformed_operation)
+        assert exc.value.code == "FIXTURE_RECORD_INVALID"
+        with pytest.raises(FixtureLifecycleError) as exc:
+            validate_standalone_fixture_set(
+                malformed_operation, [json.loads(json.dumps(start_record))],
+                store=store,
+            )
+        assert exc.value.code == "FIXTURE_RECORD_INVALID"
+
+        malformed_record = json.loads(json.dumps(start_record))
+        malformed_record["purpose"] = purpose
+        with pytest.raises(FixtureLifecycleError) as exc:
+            decode_standalone_instance(
+                malformed_record, store=store, operation=start_operation,
+            )
+        assert exc.value.code == "FIXTURE_RECORD_INVALID"
+        with pytest.raises(FixtureLifecycleError) as exc:
+            validate_standalone_fixture_set(
+                start_operation, [malformed_record], store=store,
+            )
+        assert exc.value.code == "FIXTURE_RECORD_INVALID"
+
+    altered_pin = json.loads(json.dumps(start_record))
+    altered_pin["spec_sha256"] = "0" * 64
+    with pytest.raises(FixtureLifecycleError) as exc:
+        decode_standalone_instance(
+            altered_pin, store=store, operation=start_operation,
+        )
+    assert exc.value.code == "FIXTURE_RECORD_INVALID"
+
+    assert {
+        path: (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns)
+        for path in journal_files(state)
+    } == before
+    assert provider.ledger == []
+
+
+def test_f2_malformed_status_diagnostics_and_mutation_recovery(tmp_path):
+    """Malformed durable fields yield safe read-only status and refused mutation."""
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha")
+
+    def snapshot(state: Path) -> dict[Path, tuple[bytes, int, int]]:
+        return {
+            path: (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns)
+            for path in journal_files(state)
+        }
+
+    # Positive control: a valid saved READY record with live READY status.
+    valid_state = tmp_path / "f2-valid"
+    base_controller, _ = make_controller(
+        tmp_path, repo, specs, state=valid_state,
+    )
+    valid_started = base_controller.start(["alpha"])
+    valid_store = StandaloneStore(valid_state)
+    valid_operation = valid_store.read_operation(valid_started.operation_id)
+    valid_instance_id = valid_operation["instance_ids"][0]
+    valid_provider = FakeOwnedProvider([])
+    valid_provider.statuses[valid_instance_id] = FixtureStatus.READY
+    valid_controller, _ = make_controller(
+        tmp_path, repo, specs,
+        providers={"podman-compose": valid_provider}, state=valid_state,
+    )
+    valid_lock = valid_state / "runner.lock"
+    valid_lock.unlink(missing_ok=True)
+    valid_before = snapshot(valid_state)
+    valid_status = valid_controller.status()
+    assert snapshot(valid_state) == valid_before
+    assert not valid_lock.exists()
+    valid_entry = valid_status["fixtures"][0]
+    assert valid_entry["saved_phase"] == FixturePhase.READY.value
+    assert valid_entry["live_status"] == FixtureStatus.READY.value
+    valid_rendered = render_status(valid_status)
+    assert "phase=READY" in valid_rendered
+    assert "live=READY" in valid_rendered
+    assert valid_provider.calls("inspect") == [("alpha", valid_instance_id)]
+    assert valid_provider.calls("provision") == []
+    assert valid_provider.calls("destroy") == []
+
+    variants = [
+        (
+            "op-purpose-list", "operation",
+            lambda value: value.__setitem__("purpose", ["LEAK_OP_PURPOSE_LIST"]),
+            "LEAK_OP_PURPOSE_LIST", {},
+        ),
+        (
+            "op-purpose-object", "operation",
+            lambda value: value.__setitem__(
+                "purpose", {"token": "LEAK_OP_PURPOSE_OBJECT"}
+            ),
+            "LEAK_OP_PURPOSE_OBJECT", {},
+        ),
+        (
+            "instance-purpose-list", "instance",
+            lambda value: value.__setitem__("purpose", ["LEAK_INSTANCE_PURPOSE_LIST"]),
+            "LEAK_INSTANCE_PURPOSE_LIST", {"purpose": None},
+        ),
+        (
+            "instance-purpose-object", "instance",
+            lambda value: value.__setitem__(
+                "purpose", {"token": "LEAK_INSTANCE_PURPOSE_OBJECT"}
+            ),
+            "LEAK_INSTANCE_PURPOSE_OBJECT", {"purpose": None},
+        ),
+        (
+            "operation-phase-list", "operation",
+            lambda value: value.__setitem__("phase", ["LEAK_OPERATION_PHASE"]),
+            "LEAK_OPERATION_PHASE",
+            {"operation_phase": None, "operation_error_code": None},
+        ),
+        (
+            "operation-error-string", "operation",
+            lambda value: value.__setitem__(
+                "error", "LEAK_OPERATION_ERROR_STRING"
+            ),
+            "LEAK_OPERATION_ERROR_STRING",
+            {"operation_phase": "READY", "operation_error_code": None},
+        ),
+        (
+            "operation-error-list", "operation",
+            lambda value: value.__setitem__(
+                "error", ["LEAK_OPERATION_ERROR_LIST"]
+            ),
+            "LEAK_OPERATION_ERROR_LIST",
+            {"operation_phase": "READY", "operation_error_code": None},
+        ),
+        (
+            "operation-phase-list-with-error", "operation",
+            lambda value: (
+                value.__setitem__(
+                    "phase", ["LEAK_OPERATION_PHASE_WITH_ERROR"]
+                ),
+                value.__setitem__(
+                    "error", {
+                        "code": "FIXTURE_PROVIDER_UNAVAILABLE",
+                        "phase": "INTENT",
+                    },
+                ),
+            ),
+            "LEAK_OPERATION_PHASE_WITH_ERROR",
+            {
+                "operation_phase": None,
+                "operation_error_code": "FIXTURE_PROVIDER_UNAVAILABLE",
+            },
+        ),
+    ]
+    for label, kind, mutate, sentinel, expected in variants:
+        state = tmp_path / "f2-states" / label
+        controller, _ = make_controller(
+            tmp_path, repo, specs, state=state,
+        )
+        started = controller.start(["alpha"])
+        store = StandaloneStore(state)
+        operation = store.read_operation(started.operation_id)
+        record = store.read_instance(operation["instance_ids"][0])
+        if kind == "operation":
+            mutate(operation)
+            with standalone_runner(state):
+                store.write_operation(operation)
+        else:
+            mutate(record)
+            with standalone_runner(state):
+                store.write_instance(record)
+        (state / "runner.lock").unlink(missing_ok=True)
+        before = snapshot(state)
+        durable_before = all_file_bytes(state)
+        provider = FakeOwnedProvider([])
+        status_controller, _ = make_controller(
+            tmp_path, repo, specs,
+            providers={"podman-compose": provider}, state=state,
+        )
+        status = status_controller.status()
+        assert snapshot(state) == before
+        assert not (state / "runner.lock").exists()
+        assert provider.ledger == []
+        assert len(status["fixtures"]) == 1
+        entry = status["fixtures"][0]
+        assert entry["error_code"] == "FIXTURE_RECORD_INVALID"
+        assert entry["phase"] == FixturePhase.UNCERTAIN.value
+        assert entry["saved_phase"] == FixturePhase.UNCERTAIN.value
+        assert entry["live_status"] == "UNKNOWN"
+        for field, value in expected.items():
+            assert entry[field] == value
+        rendered = render_status(status)
+        encoded = json.dumps(status, sort_keys=True)
+        assert sentinel not in rendered
+        assert sentinel not in encoded
+        assert sentinel not in repr(status)
+        assert "phase=UNCERTAIN" in rendered
+        assert "live=UNKNOWN" in rendered
+        assert "error_code=FIXTURE_RECORD_INVALID" in rendered
+
+        results = status_controller.reconcile()
+        assert results
+        assert any(
+            result.phase == FixturePhase.UNCERTAIN.value
+            and result.code == "FIXTURE_RECORD_INVALID"
+            and not result.cleaned
+            for result in results
+        )
+        assert all_file_bytes(state) == durable_before
+        assert provider.ledger == []
+        for command in ("check", "start", "stop"):
+            with pytest.raises(FixtureLifecycleError) as exc:
+                getattr(status_controller, command)(["alpha"])
+            assert exc.value.code == "FIXTURE_RECORD_INVALID"
+            assert all_file_bytes(state) == durable_before
+            assert provider.ledger == []

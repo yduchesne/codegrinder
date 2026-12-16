@@ -101,6 +101,15 @@ PURPOSE_CHECK = "STANDALONE_CHECK"
 PURPOSE_START = "STANDALONE_START"
 PURPOSES = frozenset({PURPOSE_CHECK, PURPOSE_START})
 _PROVIDER_NAMES = ("external", "podman-compose")
+
+
+def _standalone_purpose(value: object) -> str | None:
+    """Return a declared standalone purpose only for an exact string member."""
+    if isinstance(value, str) and value in PURPOSES:
+        return value
+    return None
+
+
 _STANDALONE_OPERATION_PHASES = frozenset({
     FixturePhase.INTENT.value,
     FixturePhase.READY.value,
@@ -356,8 +365,8 @@ def decode_standalone_operation(record: object) -> dict:
         or not _SAFE_TOKEN.fullmatch(operation_id)
     ):
         raise _record_error("operation identity is invalid")
-    purpose = record.get("purpose")
-    if purpose not in PURPOSES:
+    purpose = _standalone_purpose(record.get("purpose"))
+    if purpose is None:
         raise _record_error("operation purpose is not executable")
     try:
         validate_selection_record(record.get("trusted_selection"))
@@ -446,8 +455,8 @@ def decode_standalone_instance(
     )
     if ownership is not expected_ownership:
         raise _record_error("instance ownership does not match its provider")
-    purpose = record.get("purpose")
-    if purpose not in PURPOSES:
+    purpose = _standalone_purpose(record.get("purpose"))
+    if purpose is None:
         raise _record_error("instance purpose is not executable")
     if purpose == PURPOSE_START and provider_name != "podman-compose":
         raise _record_error("external fixtures cannot be started persistently")
@@ -2586,6 +2595,19 @@ class StandaloneFixtureController:
                      "phase": FixturePhase.UNCERTAIN.value, "error": None,
                      "cleanup": None}
                 ]
+                raw_operation_phase = operation.get("phase")
+                safe_operation_phase = (
+                    raw_operation_phase
+                    if isinstance(raw_operation_phase, str)
+                    and raw_operation_phase in _STANDALONE_OPERATION_PHASES
+                    else None
+                )
+                raw_operation_error = operation.get("error")
+                safe_operation_error_code = (
+                    _safe_error_code(raw_operation_error.get("code"))
+                    if isinstance(raw_operation_error, Mapping)
+                    else None
+                )
                 for record in safe_records:
                     entries.append({
                         "fixture_id": _safe_fixture_id(record.get("fixture_id")),
@@ -2593,13 +2615,13 @@ class StandaloneFixtureController:
                         "operation_id": operation_id,
                         "instance_id": record.get("instance_id") if isinstance(record.get("instance_id"), str) and _INSTANCE_ID.fullmatch(record["instance_id"]) else None,
                         "ownership": record.get("ownership") if record.get("ownership") in ("OPERATOR", "EXTERNAL") else None,
-                        "purpose": record.get("purpose") if record.get("purpose") in PURPOSES else None,
+                        "purpose": _standalone_purpose(record.get("purpose")),
                         "phase": FixturePhase.UNCERTAIN.value,
                         "saved_phase": FixturePhase.UNCERTAIN.value,
                         "live_status": "UNKNOWN",
                         "error_code": code,
-                        "operation_phase": operation.get("phase") if operation.get("phase") in {item.value for item in FixturePhase} else None,
-                        "operation_error_code": _safe_error_code((operation.get("error") or {}).get("code")),
+                        "operation_phase": safe_operation_phase,
+                        "operation_error_code": safe_operation_error_code,
                         "cleanup": None,
                     })
                 continue
