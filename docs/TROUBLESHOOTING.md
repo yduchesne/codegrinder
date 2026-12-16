@@ -280,7 +280,7 @@ Valid guide updates no longer require a workflow reset or the original guide byt
 
 | Error | Meaning and response |
 | --- | --- |
-| `VERIFY_ENVIRONMENT_FAILURE` | Check command failed with an environmental signature, e.g. `command not found`, disk exhaustion or signal termination. Repair host/dependencies; **do not** ask the coding agent to fix an unrelated environment |
+| `VERIFY_ENVIRONMENT_FAILURE` | Check command failed with an environmental signature, e.g. `command not found`, disk exhaustion or signal termination. Repair host/dependencies; **do not** ask the coding agent to fix an unrelated environment. For a diagnosed implementation defect misclassified by a completed check, use explicit operator correction below |
 | `VERIFY_CHECK_UNCLASSIFIED` | Check returned nonzero without recognizable diagnostic evidence. Inspect the reported check index, actual exit code, private command record and output; after correcting the cause or upgrading the classifier, retry the unchanged candidate with ordinary `grind run` |
 | `COVERAGE_BELOW_THRESHOLD` | Recognized cargo-llvm-cov line floor rejection; the report proves insufficient line coverage | Negative `CHECKS_FAILED` → REPLAN; the revised coding invocation must add meaningful tests and meet the configured floor before handing off |
 | `MAX_ATTEMPTS_REACHED` | An agent step's per-PR `max_attempts` budget is exhausted. Follow the Recovery hint: increase the indicated limits, then run the complete command shown. The original attempt counts and feedback remain intact |
@@ -297,7 +297,8 @@ two separate validation gates. Refer to the
 and the target repository's CI workflow.
 
 
-### Correct an unclassified verification failure
+<a id="correct-an-unclassified-verification-failure"></a>
+### Correct a diagnosed verification failure
 
 For a fresh eligible unclassified VERIFY failure, the configured BLOCKER
 agent investigates the exact retained check evidence before a manual stop.
@@ -328,11 +329,15 @@ Artifacts from previous attempts are never overwritten.
 
 
 Use this alternative to ordinary verification retry only after diagnosing
-an implementation defect from a completed `VERIFY_CHECK_UNCLASSIFIED`
-check (including a host-only qualification harness). Do not change the
-managed candidate manually. The failed VERIFY journal must record the
-check index and ordinary nonzero exit status, and the attempt-scoped
-metadata, stdout and stderr must still be available.
+an implementation defect from a completed `VERIFY_CHECK_UNCLASSIFIED` or
+`VERIFY_ENVIRONMENT_FAILURE` check (including a host-only qualification
+harness). For example, a qualification script can report a provisioning
+error as an environment failure even though its own implementation is at
+fault. Environmental classification does not trigger automatic BLOCKER or
+REPLAN; the operator must explicitly supply the diagnosed correction.
+Do not change the managed candidate manually. The failed VERIFY journal must
+record the check index and an ordinary nonzero exit status (1–123), and the
+attempt-scoped metadata, stdout and stderr must still be available.
 
 1. Stop any existing runner. Inspect the reported check files in the
    private state directory and establish the actual cause.
@@ -352,8 +357,11 @@ The locked admission checks the original failed attempt/result and stop,
 completed coding/report and plan, candidate fingerprint, allowed paths,
 publication identity, dependencies and remaining plan/code/review budgets.
 It validates and fingerprints the exact check metadata and both streams.
-It preserves the failed result as FAILED/PROTOCOL/UNKNOWN and admits a
-single new correction cycle with a pinned supplemental prompt and feedback.
+It preserves the original result as FAILED with its original failure
+category and check classification (PROTOCOL/UNKNOWN or
+ENVIRONMENT/ENVIRONMENT), and admits a single new correction cycle with a
+pinned supplemental prompt and feedback. A supplied prompt does not change
+the original verdict or establish that the environment is healthy.
 The planner must independently validate the proposed repair and return a
 revised plan, or BLOCKED if the cause is not safely repairable. After coding,
 VERIFY runs all mandatory commands again.
@@ -366,10 +374,11 @@ If admission was interrupted before the state save, use the same prompt
 bytes to retry explicit resume. Do not modify the receipts or reset the
 state to resolve a refusal.
 
-Legacy stops without a saved exit status, environment/runner errors,
-timeouts, signal termination, superseded work, changed evidence,
-active fixture lifecycle or base-reconciliation operations are not
-eligible for this correction path. Repair or reconcile those separately.
+Legacy stops without a saved exit status, runner errors, exit codes
+124–127, timeouts, signal termination, superseded work, changed evidence,
+fixture-linked failures or active base-reconciliation operations are not
+eligible. Repair genuine environmental problems or reconcile those unsafe
+checkpoints separately.
 A refusal never authorizes bypassing a failed gate. The classification
 policy and ordinary `VERIFY_RETRY_PENDING` recovery are unchanged.
 

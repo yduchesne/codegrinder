@@ -649,14 +649,17 @@ requires replanning, verification, review and CI as applicable.
 
 If Codegrinder stops at `MAX_ATTEMPTS_REACHED`, consult the printed **Recovery** section or plain `grind explain`. For a supported checkpoint the CLI supplies the minimum required `max_attempts` increases and an executable command such as `grind run --pr D04-B --merge-mode auto`. Edit the existing TOML step table(s) and run the displayed command. Other valid operational changes are permitted at the same time. Do not reset state, use `--force`, or repeat an already completed review. A genuine planning or review STOP is a separate condition and may still require the appropriate `grind resume` mode.
 
-## Correct an unclassified verification failure
+<a id="correct-an-unclassified-verification-failure"></a>
+## Correct a diagnosed verification failure
 
-When a completed VERIFY command exits nonzero and Codegrinder cannot
-classify it, read the private check metadata and stdout/stderr paths
-reported by the stop. For an environmental failure, restore the authorized
-environment and use ordinary run. For a diagnosed implementation defect,
-create a UTF-8 correction file with the evidence and requested in-scope
-repair, then run from the original checkout:
+When a completed VERIFY command stops as `VERIFY_CHECK_UNCLASSIFIED` or
+`VERIFY_ENVIRONMENT_FAILURE`, read the private check metadata and
+stdout/stderr paths reported by the stop. For an actual environmental
+failure, restore the authorized environment and use ordinary run. For a
+diagnosed implementation defect (including a check that misclassified
+its own defect as environmental), create a UTF-8 correction file with
+the evidence and requested in-scope repair, then run from the original
+checkout:
 
 ```bash
 grind resume --prompt-file correction.md
@@ -664,8 +667,10 @@ grind resume --prompt-file correction.md
 
 Preserve the original `--conf`, roadmap and guide options. The unique
 eligible stopped PR is inferred; `--pr` disambiguates if necessary.
-This explicitly admits a new REPLAN, not a passed VERIFY. Fresh coding,
-all mandatory checks, publication and independent review still apply.
+The recorded exit must be an ordinary nonzero status (1–123). This
+explicitly admits a new REPLAN, not a passed VERIFY or a reclassified
+failure. Fresh coding, all mandatory checks, publication and independent
+review still apply.
 After the resumed PR merges, ordinary `grind run` continues the roadmap.
 For eligibility and restart details see
 [Troubleshooting](TROUBLESHOOTING.md#correct-an-unclassified-verification-failure).
