@@ -1349,7 +1349,7 @@ class FixtureStore:
             raise _record_error("lifecycle record is unreadable") from None
         try:
             value = json.loads(b"".join(blocks).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             raise _record_error("lifecycle record is not valid JSON") from None
         if not isinstance(value, dict) or not _declared_read_schema(value.get("schema")):
             raise _record_error("lifecycle record does not match the lifecycle schema")
@@ -1687,7 +1687,7 @@ def _scratch_state(store: FixtureStore, record: dict) -> _ScratchState:
                 os.close(descriptor)
             try:
                 marker = json.loads(data.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
                 return _ScratchState.UNPROVEN
             if (type(marker) is not dict
                 or set(marker) != {"version", "operation_id", "instance_id", "st_dev", "st_ino"}

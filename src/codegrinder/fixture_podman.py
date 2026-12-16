@@ -1221,7 +1221,7 @@ def _read_receipt(context: FixtureContext, authority: _Authority) -> _Receipt | 
         raise _EvidenceError("receipt exceeds its bound")
     try:
         record = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         raise _EvidenceError("receipt is not valid JSON") from None
     return _validate_receipt(record, authority, pinned_plan, pinned_exports)
 
@@ -1560,7 +1560,7 @@ def _validate_receipt_v3(
 def _json_list(payload: bytes, label: str) -> list[object]:
     try:
         value = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         raise _VerificationError(label + " output is not valid JSON") from None
     if not isinstance(value, list):
         raise _VerificationError(label + " output is not a JSON list")
@@ -2415,7 +2415,10 @@ class PodmanComposeFixtureProvider:
         result = self._call_expect(
             [kind, "inspect", "--format", "json", name], deadline, code
         )
-        entries = _json_list(result.stdout, kind + " inspect")
+        try:
+            entries = _json_list(result.stdout, kind + " inspect")
+        except _VerificationError:
+            raise _fail(code) from None
         if len(entries) != 1:
             raise _fail(code)
         return entries[0]

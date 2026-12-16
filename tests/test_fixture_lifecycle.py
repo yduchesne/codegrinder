@@ -1495,6 +1495,230 @@ def test_record_store_rejects_wide_permissions_and_missing_directories(env):
         assert env.compose.calls("inspect") == []
 
 
+
+# ---------------------------------------------------------------------------
+# Correction Cycle 4: decoder depth failures at fixture trust boundaries
+# ---------------------------------------------------------------------------
+
+
+def _deep_nested_journal_bytes() -> bytes:
+    depth = 120012
+    payload = b"[" * depth + b"0" + b"]" * depth
+    assert len(payload) == 240025
+    assert json.loads(b"[" * 3 + b"0" + b"]" * 3) == [[[0]]]
+    with pytest.raises(RecursionError):
+        json.loads(payload)
+    return payload
+
+
+def _inject_deep_extra(record_bytes: bytes, key: bytes = b"zz-deep") -> bytes:
+    deep = _deep_nested_journal_bytes()
+    assert record_bytes.startswith(b"{") and record_bytes.endswith(b"\n}\n")
+    assert b'"' + key + b'":' not in record_bytes
+    fields = json.loads(record_bytes)
+    shallow = record_bytes[:-3] + b',\n  "' + key + b'": 0\n}\n'
+    assert json.loads(shallow) == {**fields, key.decode(): 0}
+    assert fixture_lifecycle._fixture_record_bytes(json.loads(shallow)) == shallow
+    corrupted = record_bytes[:-3] + b',\n  "' + key + b'": ' + deep + b'\n}\n'
+    assert len(corrupted) <= fixture_lifecycle._MAX_RECORD_BYTES
+    with pytest.raises(RecursionError):
+        json.loads(corrupted.decode("utf-8"))
+    return corrupted
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+def test_f1_deep_journal_record_read_maps_decoder_depth_to_invalid_record(
+    env, monkeypatch, kind
+):
+    store = FixtureStore(env.state)
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        operation = read_operation(env, "D04-F-001-CODE")
+        instance = read_instances(env, "D04-F-001-CODE")[0]
+        if kind == "operation":
+            identifier = "D04-F-001-CODE"
+            path = store.operation_path(identifier)
+            read = store.read_operation
+            expected = operation
+        else:
+            identifier = instance["instance_id"]
+            path = store.instance_path(identifier)
+            read = store.read_instance
+            expected = instance
+        original = path.read_bytes()
+        assert json.loads(original) == expected
+        assert fixture_lifecycle._fixture_record_bytes(expected) == original
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert read(identifier) == expected
+        corrupted = _inject_deep_extra(original)
+        path.write_bytes(corrupted)
+        path.chmod(0o600)
+        original_loads = json.loads
+        seen: list[str] = []
+
+        def recording_loads(value):
+            try:
+                return original_loads(value)
+            except RecursionError:
+                seen.append(value)
+                raise
+
+        monkeypatch.setattr(fixture_lifecycle.json, "loads", recording_loads)
+        with pytest.raises(FixtureRecordError) as caught:
+            read(identifier)
+        assert caught.value.code == "FIXTURE_RECORD_INVALID"
+        assert seen == [corrupted.decode("utf-8")]
+        assert "zz-deep" not in str(caught.value)
+        assert path.read_bytes() == corrupted
+        assert path.stat().st_mode & 0o777 == 0o600
+        path.write_bytes(original)
+        path.chmod(0o600)
+        assert read(identifier) == expected
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+@pytest.mark.parametrize("scope", ["explicit", "full"])
+def test_f1_deep_journal_record_blocks_workflow_recovery_without_effects(
+    env, monkeypatch, kind, scope
+):
+    # Setup two unfinished operations without having the second prepare
+    # reconcile the first. Recovery under test is restored immediately.
+    monkeypatch.setattr(FixtureRecovery, "reconcile", lambda self, **kwargs: ())
+    _crashed_intent(
+        env, specs={"container": owned_spec()}, operation_id="D04-F-001-CODE"
+    )
+    _crashed_intent(
+        env, specs={"container": owned_spec()}, operation_id="D04-F-002-CODE"
+    )
+    monkeypatch.undo()
+    store = FixtureStore(env.state)
+    affected_op = read_operation(env, "D04-F-001-CODE")
+    affected_inst = read_instances(env, "D04-F-001-CODE")[0]
+    affected_instance_id = affected_inst["instance_id"]
+    unrelated_instance_id = read_instances(env, "D04-F-002-CODE")[0]["instance_id"]
+    if kind == "operation":
+        path = store.operation_path("D04-F-001-CODE")
+    else:
+        path = store.instance_path(affected_instance_id)
+    original = path.read_bytes()
+    corrupted = _inject_deep_extra(original)
+    path.write_bytes(corrupted)
+    path.chmod(0o600)
+    affected_paths = [
+        store.operation_path("D04-F-001-CODE"),
+        store.instance_path(affected_instance_id),
+    ]
+    affected_before = {
+        item: (item.read_bytes(), item.stat().st_mode & 0o777)
+        for item in affected_paths
+    }
+    scratch = store.private / affected_instance_id
+
+    def tree_state() -> dict:
+        if not scratch.exists():
+            return {}
+        return {
+            item.relative_to(scratch): (
+                item.read_bytes() if item.is_file() else None,
+                item.stat().st_mode & 0o777,
+            )
+            for item in sorted(scratch.rglob("*"))
+        }
+
+    scratch_before = tree_state()
+    if kind == "instance":
+        view = store.redacted_operation("D04-F-001-CODE")
+        assert view["phase"] == FixturePhase.UNCERTAIN.value
+        assert view["error_code"] == "FIXTURE_RECORD_INVALID"
+    else:
+        with pytest.raises(FixtureRecordError) as view_exc:
+            store.redacted_operation("D04-F-001-CODE")
+        assert view_exc.value.code == "FIXTURE_RECORD_INVALID"
+    ledger_before = len(env.ledger)
+    with engine.single_runner(env.state):
+        if scope == "explicit":
+            results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        else:
+            results = recovery_for(env).reconcile()
+        affected_results = [
+            result for result in results if result.operation_id == "D04-F-001-CODE"
+        ]
+        assert affected_results
+        assert all(
+            not result.cleaned
+            and result.phase == FixturePhase.UNCERTAIN.value
+            and result.code == "FIXTURE_RECORD_INVALID"
+            for result in affected_results
+        )
+        new_entries = env.ledger[ledger_before:]
+        if scope == "explicit":
+            assert new_entries == []
+        else:
+            unrelated_results = [
+                result for result in results if result.operation_id == "D04-F-002-CODE"
+            ]
+            assert unrelated_results and unrelated_results[0].cleaned
+            assert any(
+                unrelated_instance_id in repr(entry) for entry in new_entries
+            )
+        assert all(
+            affected_instance_id not in repr(entry) for entry in new_entries
+        )
+    for item, (data, mode) in affected_before.items():
+        assert item.read_bytes() == data
+        assert item.stat().st_mode & 0o777 == mode
+    assert tree_state() == scratch_before
+    path.write_bytes(original)
+    path.chmod(0o600)
+    with engine.single_runner(env.state):
+        assert store.read_operation("D04-F-001-CODE") == affected_op
+        assert store.read_instance(affected_instance_id) == affected_inst
+        restored = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert restored[0].cleaned
+
+
+def test_scratch_marker_decoder_depth_failure_is_unproven_without_cleanup(
+    env, monkeypatch
+):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    record = read_instances(env, "D04-F-001-CODE")[0]
+    marker_path = (
+        store.private / record["instance_id"] / fixture_lifecycle._SCRATCH_MARKER
+    )
+    marker_bytes = marker_path.read_bytes()
+    assert (
+        fixture_lifecycle._scratch_state(store, record)
+        is fixture_lifecycle._ScratchState.OWNED
+    )
+    original_loads = json.loads
+    calls: list[str] = []
+    marker_text = marker_bytes.decode("utf-8")
+
+    def marker_recursion(value):
+        if value == marker_text:
+            calls.append(value)
+            raise RecursionError("synthetic marker depth")
+        return original_loads(value)
+
+    monkeypatch.setattr(fixture_lifecycle.json, "loads", marker_recursion)
+    assert (
+        fixture_lifecycle._scratch_state(store, record)
+        is fixture_lifecycle._ScratchState.UNPROVEN
+    )
+    assert calls and all(value == marker_text for value in calls)
+    assert fixture_lifecycle._private_path_present(store, record) is True
+    ledger_before = list(env.ledger)
+    with engine.single_runner(env.state):
+        result = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0]
+    assert result.code == "FIXTURE_RECORD_INVALID"
+    assert result.phase == FixturePhase.UNCERTAIN.value
+    assert not result.cleaned
+    assert marker_path.read_bytes() == marker_bytes
+    assert env.ledger == ledger_before
+    assert store.read_instance(record["instance_id"])["phase"] != FixturePhase.CLEANED.value
+
 def test_operation_identity_reuse_is_rejected(env):
     with engine.single_runner(env.state):
         prepare(manager_for(env), env, specs={"alpha": external_spec()})
