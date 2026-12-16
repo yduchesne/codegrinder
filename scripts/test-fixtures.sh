@@ -149,6 +149,9 @@ cleanup() {
   elif (( final_status == 124 )); then
     outcome=ENVIRONMENT_FAILURE
     reason=GATE_TIMEOUT
+  elif (( final_status >= 125 && final_status <= 127 )); then
+    outcome=ENVIRONMENT_FAILURE
+    reason=GATE_PROCESS_FAILURE
   elif (( final_status >= 128 )); then
     outcome=ENVIRONMENT_FAILURE
     reason=GATE_SIGNALED
@@ -207,6 +210,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'interrupted_signal=1; exit 130' INT TERM HUP
 
+if (( artifact_dir_set )); then
+  private_supplied_evidence "$artifact_dir"
+  evidence="$artifact_dir"
+  protocol_ready=1
+fi
+
 if (( ${#required_tests[@]} == 0 )); then
   fail "no mandatory runtime cases are registered"
 fi
@@ -214,6 +223,8 @@ fi
 gate_limit="${CODEGRINDER_FIXTURE_RUNTIME_TIMEOUT:-7000}"
 [[ "$gate_limit" =~ ^[1-9][0-9]*$ ]] \
   || fail "gate timeout must be a positive integer"
+(( ${#gate_limit} <= 4 )) \
+  || fail "gate timeout must be at most ${MAX_OVERRIDE_SECONDS} seconds"
 (( gate_limit <= MAX_OVERRIDE_SECONDS )) \
   || fail "gate timeout must be at most ${MAX_OVERRIDE_SECONDS} seconds"
 (( gate_limit < MAX_GATE_SECONDS )) \
@@ -244,13 +255,13 @@ run_bounded_reserved() {
   shift
   local left limit
   if ! left="$(remaining_seconds)"; then
-    return 1
+    fail "overall gate deadline exceeded"
   fi
   if (( left <= reserve )); then
-    echo "FIXTURE GATE FAILED: no time remains for reporting" >&2
-    return 1
+    fail "no time remains for reporting"
   fi
   limit=$(( left - reserve ))
+  pytest_started=1
   timeout --kill-after=30 "$limit" "$@"
 }
 
@@ -262,12 +273,6 @@ check_private_size() {
   size="$(stat -c %s "$path")" || fail "the ${label} size could not be inspected"
   (( size <= MAX_RAW_BYTES )) || fail "the ${label} exceeds its byte bound"
 }
-
-if (( artifact_dir_set )); then
-  private_supplied_evidence "$artifact_dir"
-  evidence="$artifact_dir"
-  protocol_ready=1
-fi
 
 command -v "$PODMAN" >/dev/null 2>&1 || fail "podman is not installed"
 command -v uv >/dev/null 2>&1 || fail "uv is not installed"
@@ -333,7 +338,6 @@ for nodeid in "${required_tests[@]}"; do
   gate_args+=("--fixture-required-test" "$nodeid")
 done
 
-pytest_started=1
 set +e
 run_bounded_reserved "$reserved_seconds" uv run --no-sync pytest \
   -q \

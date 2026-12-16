@@ -102,6 +102,10 @@ def _make_case(
         f"#!{sys.executable}\n"
         "import os, sys\n"
         "args = sys.argv[1:]\n"
+        "log = os.environ.get('RUNTIME_GATE_UV_LOG')\n"
+        "if log:\n"
+        "    with open(log, 'a', encoding='utf-8') as handle:\n"
+        "        handle.write(' '.join(args) + '\\n')\n"
         "forced = os.environ.get('RUNTIME_GATE_UV_EXIT')\n"
         "if forced:\n"
         "    sys.exit(int(forced))\n"
@@ -663,6 +667,238 @@ def test_runtime_gate_prerequisite_failure_and_timeout_report(tmp_path):
         "exit_code": 124,
         "reason_code": "GATE_TIMEOUT",
     }
+
+
+def _assert_final_result(
+    directory: Path, *, outcome: str, reason_code: str, exit_code: int,
+) -> dict[str, object]:
+    path = directory / "result.json"
+    _assert_private_single_link(path)
+    info = path.lstat()
+    assert info.st_mode & 0o777 == 0o600
+    assert info.st_size <= 16 * 1024
+    body = json.loads(path.read_text(encoding="utf-8"))
+    assert set(body) == {"version", "outcome", "exit_code", "reason_code"}
+    assert body == {
+        "version": 1,
+        "outcome": outcome,
+        "exit_code": exit_code,
+        "reason_code": reason_code,
+    }
+    oracle = check_artifacts.result(directory, exit_code)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == body
+    return body
+
+
+def _marker_source(
+    pytest_marker: Path, body_marker: Path, secret: str,
+) -> str:
+    return (
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        f"Path({str(pytest_marker)!r}).write_text('pytest entered', encoding='utf-8')\n"
+        "def test_mini_case():\n"
+        f"    Path({str(body_marker)!r}).write_text('body reached', encoding='utf-8')\n"
+        f"    print({secret!r})\n"
+        "    assert True\n"
+    )
+
+
+@pytest.mark.parametrize(("timeout_value", "message"), [
+    ("0", "gate timeout must be a positive integer"),
+    ("abc", "gate timeout must be a positive integer"),
+    ("7101", "gate timeout must be at most 7100 seconds"),
+    ("7200", "gate timeout must be at most 7100 seconds"),
+    ("9" * 80, "gate timeout must be at most 7100 seconds"),
+])
+def test_runtime_gate_invalid_timeout_reports_prerequisite_before_preflight(
+    tmp_path, timeout_value, message,
+):
+    secret = "secret-runtime-timeout-sentinel"
+    pytest_marker = tmp_path / "pytest-entered"
+    body_marker = tmp_path / "body-reached"
+    case, podman, _uv = _make_case(
+        tmp_path / "case",
+        _marker_source(pytest_marker, body_marker, secret),
+    )
+    artifact = _private_dir(tmp_path, "artifacts")
+    environment = _environment(
+        case, podman, artifact=artifact,
+        PREFLIGHT_LOG=str(case / "preflight.log"),
+        RUNTIME_GATE_UV_LOG=str(case / "uv.log"),
+        CODEGRINDER_FIXTURE_RUNTIME_TIMEOUT=timeout_value,
+    )
+    result = _run(case, environment)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert message in result.stderr
+    assert not (case / "preflight.log").exists()
+    assert not (case / "uv.log").exists()
+    assert not pytest_marker.exists()
+    assert not body_marker.exists()
+    assert sorted(item.name for item in artifact.iterdir()) == ["result.json"]
+    _assert_final_result(
+        artifact, outcome="ENVIRONMENT_FAILURE",
+        reason_code="GATE_PREREQUISITE_FAILED", exit_code=1,
+    )
+    retained = (artifact / "result.json").read_text(encoding="utf-8")
+    assert secret not in result.stdout + result.stderr + retained
+
+
+@pytest.mark.parametrize(("timeout_value", "outcome", "reason_code", "exit_code"), [
+    (None, "PASS", "ALL_REQUIRED_CASES_PASSED", 0),
+    ("7100", "PASS", "ALL_REQUIRED_CASES_PASSED", 0),
+    ("1", "ENVIRONMENT_FAILURE", "GATE_PREREQUISITE_FAILED", 1),
+])
+def test_runtime_gate_timeout_boundaries_accept_supported_values(
+    tmp_path, timeout_value, outcome, reason_code, exit_code,
+):
+    secret = "secret-runtime-boundary-sentinel"
+    pytest_marker = tmp_path / "pytest-entered"
+    body_marker = tmp_path / "body-reached"
+    case, podman, _uv = _make_case(
+        tmp_path / "case",
+        _marker_source(pytest_marker, body_marker, secret),
+    )
+    artifact = _private_dir(tmp_path, "artifacts")
+    environment = _environment(
+        case, podman, artifact=artifact,
+        PREFLIGHT_LOG=str(case / "preflight.log"),
+        RUNTIME_GATE_UV_LOG=str(case / "uv.log"),
+    )
+    environment.pop("CODEGRINDER_FIXTURE_RUNTIME_TIMEOUT", None)
+    if timeout_value is not None:
+        environment["CODEGRINDER_FIXTURE_RUNTIME_TIMEOUT"] = timeout_value
+    result = _run(case, environment)
+    assert result.returncode == exit_code, (result.stdout, result.stderr)
+    assert "gate timeout must" not in result.stderr
+    _assert_final_result(
+        artifact, outcome=outcome, reason_code=reason_code, exit_code=exit_code,
+    )
+    if outcome == "PASS":
+        assert pytest_marker.exists()
+        assert body_marker.exists()
+        assert {
+            item.name for item in artifact.iterdir()
+        } == {"case-01.json", "summary.json", "result.json"}
+    else:
+        assert not pytest_marker.exists()
+        assert not body_marker.exists()
+        assert sorted(item.name for item in artifact.iterdir()) == ["result.json"]
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert secret not in result.stdout + result.stderr + retained
+
+
+def test_runtime_gate_reserve_exhaustion_is_prerequisite_without_pytest_or_reporter(
+    tmp_path,
+):
+    secret = "secret-runtime-reserve-sentinel"
+    pytest_marker = tmp_path / "pytest-entered"
+    body_marker = tmp_path / "body-reached"
+    case, podman, _uv = _make_case(
+        tmp_path / "case",
+        _marker_source(pytest_marker, body_marker, secret),
+    )
+    artifact = _private_dir(tmp_path, "artifacts")
+    environment = _environment(
+        case, podman, artifact=artifact,
+        PREFLIGHT_LOG=str(case / "preflight.log"),
+        RUNTIME_GATE_UV_LOG=str(case / "uv.log"),
+        CODEGRINDER_FIXTURE_RUNTIME_TIMEOUT="90",
+    )
+    result = _run(case, environment)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert "gate timeout must" not in result.stderr
+    preflight = (case / "preflight.log").read_text(encoding="utf-8")
+    assert "--version" in preflight
+    assert not pytest_marker.exists()
+    assert not body_marker.exists()
+    assert not (case / "uv.log").exists()
+    assert sorted(item.name for item in artifact.iterdir()) == ["result.json"]
+    _assert_final_result(
+        artifact, outcome="ENVIRONMENT_FAILURE",
+        reason_code="GATE_PREREQUISITE_FAILED", exit_code=1,
+    )
+    retained = (artifact / "result.json").read_text(encoding="utf-8")
+    assert secret not in result.stdout + result.stderr + retained
+
+
+@pytest.mark.parametrize(("status", "reason_code"), [
+    (124, "GATE_TIMEOUT"),
+    (125, "GATE_PROCESS_FAILURE"),
+    (126, "GATE_PROCESS_FAILURE"),
+    (127, "GATE_PROCESS_FAILURE"),
+    (143, "GATE_SIGNALED"),
+])
+def test_runtime_gate_launched_process_status_is_environment_failure(
+    tmp_path, status, reason_code,
+):
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        "def test_mini_case():\n"
+        "    assert True\n"
+    )
+    case, podman, _uv = _make_case(tmp_path, source)
+    artifact = _private_dir(tmp_path, "artifacts")
+    environment = _environment(
+        case, podman, artifact=artifact,
+        RUNTIME_GATE_UV_EXIT=str(status),
+    )
+    result = _run(case, environment)
+    assert result.returncode == status, (result.stdout, result.stderr)
+    _assert_final_result(
+        artifact, outcome="ENVIRONMENT_FAILURE",
+        reason_code=reason_code, exit_code=status,
+    )
+    assert "PASS test_mini_case" not in result.stdout
+    for path in artifact.iterdir():
+        if path.name.startswith("case-"):
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            assert receipt["status"] != "pass"
+
+
+@pytest.mark.parametrize("kind", ["populated", "invalid-timeout"])
+def test_runtime_gate_directory_validation_precedes_invalid_timeout(tmp_path, kind):
+    secret = "secret-runtime-evidence-sentinel"
+    pytest_marker = tmp_path / "pytest-entered"
+    body_marker = tmp_path / "body-reached"
+    case, podman, _uv = _make_case(
+        tmp_path / "case",
+        _marker_source(pytest_marker, body_marker, secret),
+    )
+    sentinel_dir = _private_dir(tmp_path, "supplied")
+    if kind == "populated":
+        sentinel = sentinel_dir / "prior.json"
+        sentinel.write_text('{"sentinel":"prior evidence"}\n', encoding="utf-8")
+        sentinel.chmod(0o600)
+        artifact_value = str(sentinel_dir)
+        expected = "supplied check artifact directory must be empty"
+    else:
+        artifact_value = "relative/artifacts"
+        expected = "the supplied check artifact directory must be a nonempty absolute path"
+    before = _directory_snapshot(sentinel_dir)
+    standalone = tmp_path / "standalone-parent" / "standalone"
+    environment = _environment(
+        case, podman, standalone=standalone,
+        PREFLIGHT_LOG=str(case / "preflight.log"),
+        CODEGRINDER_CHECK_ARTIFACT_DIR=artifact_value,
+        CODEGRINDER_FIXTURE_RUNTIME_TIMEOUT="invalid",
+    )
+    result = _run(case, environment)
+    assert result.returncode != 0, (result.stdout, result.stderr)
+    assert expected in result.stderr
+    assert "gate timeout must" not in result.stderr
+    assert _directory_snapshot(sentinel_dir) == before
+    assert not (sentinel_dir / "result.json").exists()
+    assert not standalone.exists()
+    assert not (case / "preflight.log").exists()
+    assert not pytest_marker.exists()
+    assert not body_marker.exists()
+    assert secret not in result.stdout + result.stderr
 
 
 def test_runtime_gate_report_write_failure_and_cleanup_failure(tmp_path):
