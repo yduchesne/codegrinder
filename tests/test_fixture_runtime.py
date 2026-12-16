@@ -44,6 +44,7 @@ from fixture_runtime_support import (
     LoggingRunner,
     RecordingRunner,
     TamperRunner,
+    assert_crash_child_reached_hook,
     assert_exact_inspect_tamper,
     assert_no_provider_destructive,
     assert_runtime,
@@ -61,6 +62,8 @@ from fixture_runtime_support import (
     inspect_json,
     instance_id_for_operation,
     make_inspect_tamper,
+    nested_gate_environment,
+    new_child_diagnostic_path,
     owned_setup,
     pods_with_filter,
     podman,
@@ -103,9 +106,32 @@ def health_status(endpoint: str) -> int:
         connection.close()
 
 
+def _snapshot_directory(directory: Path):
+    root = directory.lstat()
+    entries = {}
+    for path in sorted(directory.rglob("*")):
+        info = path.lstat()
+        relative = path.relative_to(directory).as_posix()
+        if path.is_symlink():
+            payload = os.readlink(path).encode("utf-8")
+        elif path.is_file():
+            payload = path.read_bytes()
+        else:
+            payload = b""
+        entries[relative] = (
+            info.st_mode, info.st_uid, info.st_gid,
+            info.st_size, info.st_mtime_ns, payload,
+        )
+    return (
+        (root.st_mode, root.st_uid, root.st_gid, root.st_mtime_ns),
+        entries,
+    )
+
+
 def _fake_podman(path: Path, *, info: str, image_exists: int) -> None:
     script = "\n".join([
         "#!/bin/sh",
+        'printf "%s\\n" "$*" >> "$PREFLIGHT_LOG"',
         'case "$1" in',
         "  --version) echo 'podman version 4.9.3'; exit 0 ;;",
         "  info)",
@@ -135,20 +161,46 @@ def test_r1_gate_preflight_rejects_unavailable_runtime_or_image(tmp_path):
     for name in REQUIRED_NODE_IDS:
         assert f"test_fixture_runtime.py::{name}" in script
 
-    for label, info, image_exists in [
-        ("runtime", "false", 0),
-        ("image", "true", 1),
+    parent_value = os.environ.get("CODEGRINDER_CHECK_ARTIFACT_DIR")
+    parent_path = Path(parent_value) if parent_value else None
+    for label, info, image_exists, expected_reason in [
+        ("runtime", "false", 0, "Podman reports a non-rootless runtime"),
+        ("image", "true", 1, "pinned RustFS image is unavailable"),
     ]:
         fake_bin = tmp_path / label
         fake_bin.mkdir()
         _fake_podman(fake_bin / "podman", info=info, image_exists=image_exists)
-        environment = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+        log_path = fake_bin / "preflight.log"
+        environment = nested_gate_environment(
+            fake_bin, fake_bin / "podman",
+            PREFLIGHT_LOG=str(log_path),
+        )
+        if parent_path is not None and parent_path.exists():
+            parent_before = _snapshot_directory(parent_path)
+        else:
+            parent_before = None
         result = subprocess.run(
             ["bash", str(SCRIPT)],
             capture_output=True, text=True, env=environment, cwd=ROOT,
         )
         assert result.returncode != 0, label
         assert "FIXTURE GATE FAILED" in result.stderr, label
+        assert expected_reason in result.stderr, (label, result.stderr)
+        assert "supplied check artifact directory" not in result.stderr, label
+        assert log_path.exists(), label
+        lines = log_path.read_text().splitlines()
+        assert any("--version" in line for line in lines), (label, lines)
+        assert any("Host.Security.Rootless" in line for line in lines), (label, lines)
+        if label == "runtime":
+            assert not any("image exists" in line for line in lines), (label, lines)
+        else:
+            assert any(line.startswith("image exists ") for line in lines), (
+                label, lines,
+            )
+        if parent_path is not None and parent_path.exists():
+            assert _snapshot_directory(parent_path) == parent_before, label
+        elif parent_path is not None:
+            assert not parent_path.exists(), label
 
 
 def test_r2_two_instances_and_port_collision(tmp_path):
@@ -719,12 +771,14 @@ def _crash_owned(
     while ports[1] == ports[0]:
         ports[1] = free_port()
     extra = ["--launch-marker", str(launch_marker)] if launch_marker is not None else []
+    diagnostic_path = new_child_diagnostic_path(base)
     result = run_crash_child(
         "owned", "--state", str(state), "--repo", str(repo.root),
         "--operation-id", operation_id, "--fault", fault,
         "--ports", ",".join(str(port) for port in ports), *extra,
+        diagnostic_path=diagnostic_path,
     )
-    assert result.returncode == 73, (fault, result.returncode, result.stderr[-2000:])
+    assert_crash_child_reached_hook(result, fault, diagnostic_path=diagnostic_path)
     store = FixtureStore(state)
     operation = store.read_operation(operation_id)
     assert operation is not None
@@ -1687,13 +1741,15 @@ def test_r11_external_interruption_never_reprobes_or_reuses_namespace(tmp_path):
                 "secret_key": harness.secret_key,
             })
             child_argv: list[str] = []
+            diagnostic_path = new_child_diagnostic_path(case)
             result = run_crash_child(
                 "external", "--state", str(state), "--repo", str(repo.root),
                 "--operation-id", f"EXT-{fault}", "--fault", fault,
                 "--instance-id", instance_id,
                 stdin_payload=payload, argv_sink=child_argv,
+                diagnostic_path=diagnostic_path,
             )
-            assert result.returncode == 73, (fault, result.stderr[-2000:])
+            assert_crash_child_reached_hook(result, fault, diagnostic_path=diagnostic_path)
             assert harness.access_key not in child_argv, fault
             assert harness.secret_key not in child_argv, fault
             assert "--access-key" not in child_argv, fault
@@ -1846,7 +1902,12 @@ def _copy_actual_gate_script(case: Path) -> Path:
     for directory in (scripts, tests, binaries):
         directory.mkdir(parents=True)
     shutil.copyfile(SCRIPT, scripts / "test-fixtures.sh")
-    shutil.copyfile(ROOT / "scripts" / "fixture_gate.py", scripts / "fixture_gate.py")
+    for module in (
+        "fixture_gate.py", "fixture_e2e_diagnostics.py",
+        "fixture_e2e_schema.py", "fixture_e2e_report.py",
+        "fixture_child_diagnostics.py",
+    ):
+        shutil.copyfile(ROOT / "scripts" / module, scripts / module)
     copied = (scripts / "test-fixtures.sh").read_text()
     head, rest = copied.split("required_tests=(", 1)
     _, tail = rest.split(")", 1)
@@ -1906,13 +1967,10 @@ def _run_script_gate_case(
 ) -> tuple[subprocess.CompletedProcess, str]:
     test_file = case / "tests" / "test_fixture_runtime.py"
     test_file.write_text(textwrap.dedent(source))
-    environment = dict(os.environ)
-    environment["PATH"] = (
-        str(case / "bin")
-        + os.pathsep
-        + environment["PATH"]
+    environment = nested_gate_environment(
+        case / "bin", case / "bin" / "podman",
+        PREFLIGHT_LOG=str(case / "preflight.log"),
     )
-    environment["PREFLIGHT_LOG"] = str(case / "preflight.log")
     log_path = case / "preflight.log"
     log_path.unlink(missing_ok=True)
     result = subprocess.run(
@@ -1931,6 +1989,11 @@ def test_r12_gate_rejects_missing_skip_xfail_failure(tmp_path):
     script = SCRIPT.read_text()
     for name in REQUIRED_NODE_IDS:
         assert f"test_fixture_runtime.py::{name}" in script, name
+    assert "CODEGRINDER_CHECK_ARTIFACT_DIR" in script
+    assert "fixture_e2e_diagnostics" in script
+    assert "--fixture-diagnostic-dir" in script
+    assert "fixture_e2e_report.py" in script
+    assert "final-result" in script
     workflow = (ROOT / ".github" / "workflows" / "python-tests.yml").read_text()
     assert "bash scripts/test-fixtures.sh" in workflow
     cases = [
@@ -1963,43 +2026,48 @@ def test_r12_gate_rejects_missing_skip_xfail_failure(tmp_path):
     # nonzero for the gate's specific reason.
     mini_script = tmp_path / "script-gate"
     _copy_actual_gate_script(mini_script)
+    marker = mini_script / "passing-body-marker"
     passing = (
+        "from pathlib import Path\n"
         "import pytest\n"
         "pytestmark = pytest.mark.fixture_runtime\n"
         "\n"
         f"def {_SCRIPT_GATE_NODE}():\n"
+        f"    Path({str(marker)!r}).write_text('body reached')\n"
         "    assert True\n"
     )
     result, output = _run_script_gate_case(
         mini_script, passing, required_present=True
     )
     assert result.returncode == 0, output
-    assert "1 passed" in output, output
+    assert marker.read_text() == "body reached"
+    assert f"PASS {_SCRIPT_GATE_NODE} receipt=" in output, output
+    assert "1 passed" not in output, output
 
     script_cases = [
         (
             "missing",
             "import pytest\npytestmark = pytest.mark.fixture_runtime\n\ndef test_present():\n    assert True\n",
             False,
-            "mandatory fixture test ID was not collected",
+            "NOT-RUN test_mini_case",
         ),
         (
             "skip",
             f"import pytest\npytestmark = pytest.mark.fixture_runtime\n\ndef {_SCRIPT_GATE_NODE}():\n    pytest.skip('not qualified')\n",
             True,
-            "mandatory cases skipped or failed",
+            "SKIP test_mini_case",
         ),
         (
             "xfail",
             f"import pytest\npytestmark = pytest.mark.fixture_runtime\n\n@pytest.mark.xfail\ndef {_SCRIPT_GATE_NODE}():\n    assert False\n",
             True,
-            "mandatory cases skipped or failed",
+            "XFAIL test_mini_case",
         ),
         (
             "failure",
             f"import pytest\npytestmark = pytest.mark.fixture_runtime\n\ndef {_SCRIPT_GATE_NODE}():\n    assert False\n",
             True,
-            "mandatory cases skipped or failed",
+            "FAIL test_mini_case",
         ),
     ]
     for label, source, required_present, diagnostic in script_cases:
@@ -2008,6 +2076,10 @@ def test_r12_gate_rejects_missing_skip_xfail_failure(tmp_path):
         )
         assert result.returncode != 0, (label, output)
         assert diagnostic in output, (label, output)
+        assert not any(
+            line.startswith("PASS ") for line in output.splitlines()
+        ), (label, output)
+        assert "supplied check artifact directory" not in output, (label, output)
 
 
 def test_r13_native_coding_child_qualification_and_cleanup(tmp_path):

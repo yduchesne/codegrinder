@@ -1,9 +1,12 @@
 """Additive workflow fixture selection, persistence and amendment contracts."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
+import io
 import json
+import shlex
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1168,16 +1171,31 @@ def test_t16_public_guard_rejects_all_fixture_inputs_before_state_or_fixture_eff
     config = root / "grind.toml"
     config.write_text("")
     state = tmp_path / "state"
+    before_inputs = {path: path.read_bytes() for path in (guide, roadmap, config)}
     with (
         patch.object(cli, "_repo_root", return_value=root),
         patch.object(cli, "state_directory", return_value=state),
+        contextlib.redirect_stderr(io.StringIO()) as err,
     ):
         assert cli.main([
             "run", "--conf", str(config), "-r", str(roadmap), "-g", str(guide),
             "--fixtures", "rustfs",
         ]) == 2
+    assert "FIXTURE_EXECUTION_UNAVAILABLE" in err.getvalue()
+    inspect_line = next(line for line in err.getvalue().splitlines() if line.startswith("  Inspect:"))
+    tokens = shlex.split(inspect_line[len("  Inspect:"):].strip())
+    assert tokens[0] == "grind"
+    inspect_args = cli.parser().parse_args(tokens[1:])
+    assert inspect_args.command == "explain"
+    assert inspect_args.category == ["state"]
+    assert inspect_args.details is True
+    assert inspect_args.explain_conf == config
+    assert inspect_args.roadmap == roadmap
+    assert inspect_args.guide == guide
+    assert "--fixtures" not in tokens[1:]
     assert not (state / "state.json").exists()
     assert not (state / "fixtures").exists()
+    assert {path: path.read_bytes() for path in before_inputs} == before_inputs
     # Direct orchestrator guard for roadmap Fixtures and nonempty config.
     with pytest.raises(engine.StopWorkflow, match="FIXTURE_EXECUTION_UNAVAILABLE"):
         engine.DefaultOrchestrator(WorkflowContext(

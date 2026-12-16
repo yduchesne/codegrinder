@@ -1093,9 +1093,10 @@ Public `run`/`resume` with any effective requirement, supplied `--fixtures`,
 or nonempty fixture configuration continues to fail with
 `FIXTURE_EXECUTION_UNAVAILABLE` before state or fixture effects because the
 CLI injects no fixture runtime. `grind explain` reports saved selection IDs in
-state details without secrets, and recovery hints are explicitly advisory,
-retaining the current invocation's canonical `--fixtures` option when supplied
-without implying new eligibility.
+state details without secrets, and recovery hints are explicitly advisory.
+Runnable `run`/`resume` hints retain the current invocation's canonical
+`--fixtures` option when supplied without implying new eligibility; read-only
+Inspect hints omit unsupported options so every advertised command parses.
 
 ## Read-only diagnostic collection
 

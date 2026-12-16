@@ -1738,3 +1738,161 @@ def test_fixture_verify_worker_pipe_faults_and_stderr_overflow(tmp_path, monkeyp
     exit_code, _stdout, _stderr, failure = worker._run_check("true", str(tmp_path), 5)
     assert exit_code is None
     assert failure == "VERIFY_RUNNER_FAILED"
+
+
+# ---------------------------------------------------------------------------
+# T17: engine quiescence interrupt must not be masked by secondary lifecycle
+# ---------------------------------------------------------------------------
+
+
+def _quiesce_interrupt_case(
+    tmp_path: Path, monkeypatch, *, status: str, error: BaseException | None,
+):
+    _patch_scope(monkeypatch)
+    called = {"quiesce": 0}
+    case = tmp_path / ("case-" + status)
+    case.mkdir()
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(case)
+        runtime = _runtime(case, gitrepo, provider, _ambient(health.endpoint))
+        orchestrator = _orchestrator(
+            case, gitrepo, _spec(), runtime, RecordingCoder(),
+            checks=[_py("print('ok')")],
+        )
+        attempt_id = _begin(orchestrator, gitrepo.root)
+
+        def quiesce_failure(*args, **kwargs):
+            called["quiesce"] += 1
+            if error is not None:
+                raise error
+
+        monkeypatch.setattr(engine, "communicate_with_health", quiesce_failure)
+        monkeypatch.setattr(
+            fixture_lifecycle, "_observe_workload",
+            lambda observe, identity: status,
+        )
+        raised: BaseException | None = None
+        try:
+            _verify(orchestrator, gitrepo.root)
+        except BaseException as exc:
+            raised = exc
+        return case, orchestrator, attempt_id, provider, called, raised
+
+
+@pytest.mark.parametrize("status", ["ACTIVE", "UNKNOWN"])
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_t17_engine_quiesce_interrupt_propagates_without_destroy_or_pass(
+    tmp_path, monkeypatch, status, interrupt,
+):
+    case, orchestrator, attempt_id, provider, called, raised = _quiesce_interrupt_case(
+        tmp_path, monkeypatch, status=status, error=interrupt(),
+    )
+    assert called["quiesce"] == 1
+    assert isinstance(raised, interrupt)
+    assert all(call[0] != "destroy" for call in provider.calls)
+    assert len(provider.calls) == 3
+    operation = FixtureStore(case / "state").read_operation(attempt_id)
+    assert operation is not None
+    assert operation["phase"] == FixturePhase.UNCERTAIN.value
+    assert operation["workload"]["launched"] is True
+    assert operation["workload"]["process"] is not None
+    assert operation["error"]["code"] in {
+        "FIXTURE_WORKLOAD_ACTIVE", "FIXTURE_WORKLOAD_UNKNOWN",
+    }
+    entry = orchestrator.entry("P1")
+    assert entry["execution"]["id"] == attempt_id
+    assert not any(
+        item.get("verdict") == "CHECKS_PASSED"
+        for item in entry.get("step_results", [])
+    )
+    assert all(item.get("to") != "PUBLISH" for item in entry.get("history", []))
+    assert "latest_verify_attempt" not in entry
+    assert entry["execution"]["fixture_operation"]["phase"] == FixturePhase.UNCERTAIN.value
+
+
+def test_t17_ordinary_quiesce_error_still_fails_closed_with_secondary_code(
+    tmp_path, monkeypatch,
+):
+    case, orchestrator, attempt_id, provider, called, raised = _quiesce_interrupt_case(
+        tmp_path, monkeypatch, status="UNKNOWN",
+        error=RuntimeError("secret-quiesce-error"),
+    )
+    assert called["quiesce"] == 1
+    assert isinstance(raised, engine.StepExecutionError)
+    assert raised.code == "FIXTURE_WORKLOAD_UNKNOWN"
+    assert all(call[0] != "destroy" for call in provider.calls)
+    assert len(provider.calls) == 3
+    operation = FixtureStore(case / "state").read_operation(attempt_id)
+    assert operation["phase"] == FixturePhase.UNCERTAIN.value
+    assert operation["workload"]["launched"] is True
+    assert not any(
+        item.get("verdict") == "CHECKS_PASSED"
+        for item in orchestrator.entry("P1").get("step_results", [])
+    )
+    assert "secret-quiesce-error" not in json.dumps(orchestrator.entry("P1"))
+
+
+def test_t17_pre_admission_interrupt_propagates_and_cleans_ready_resources(
+    tmp_path, monkeypatch,
+):
+    _patch_scope(monkeypatch)
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, _ambient(health.endpoint))
+        orchestrator = _orchestrator(
+            tmp_path, gitrepo, _spec(), runtime, RecordingCoder(),
+            checks=[_py("print('ok')")],
+        )
+        attempt_id = _begin(orchestrator, gitrepo.root)
+
+        def interrupt_qualification(*args, **kwargs):
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr(
+            engine, "validate_fixture_connections", interrupt_qualification,
+        )
+        with pytest.raises(KeyboardInterrupt):
+            _verify(orchestrator, gitrepo.root)
+        operation = FixtureStore(tmp_path / "state").read_operation(attempt_id)
+        assert operation is not None
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert operation["error"]["code"] == "FIXTURE_INTERRUPTED"
+        assert operation["workload"] == {"launched": False, "process": None}
+        assert operation["cleanup"]["cleaned_instance_ids"] == operation["instance_ids"]
+        assert operation["cleanup"]["retained_instance_ids"] == []
+        entry = orchestrator.entry("P1")
+        assert entry["execution"]["launch_state"] != "LAUNCHED"
+        assert not any(
+            item.get("verdict") == "CHECKS_PASSED"
+            for item in entry.get("step_results", [])
+        )
+
+
+def test_t17_proven_exited_cleanup_with_quiesce_interrupt_propagates(
+    tmp_path, monkeypatch,
+):
+    case, orchestrator, attempt_id, provider, called, raised = _quiesce_interrupt_case(
+        tmp_path, monkeypatch, status="EXITED", error=KeyboardInterrupt(),
+    )
+    assert called["quiesce"] == 1
+    assert isinstance(raised, KeyboardInterrupt)
+    assert provider.calls == [
+        ("validate", "rustfs"),
+        ("provision", "rustfs", provider.calls[1][2]),
+        ("ready", "rustfs"),
+    ]
+    operation = FixtureStore(case / "state").read_operation(attempt_id)
+    assert operation is not None
+    assert operation["phase"] == FixturePhase.CLEANED.value
+    assert operation["workload"]["launched"] is True
+    assert operation["cleanup"]["cleaned_instance_ids"] == operation["instance_ids"]
+    assert operation["cleanup"]["retained_instance_ids"] == []
+    entry = orchestrator.entry("P1")
+    assert not any(
+        item.get("verdict") == "CHECKS_PASSED"
+        for item in entry.get("step_results", [])
+    )
+    assert all(item.get("to") != "PUBLISH" for item in entry.get("history", []))
+    assert "latest_verify_attempt" not in entry

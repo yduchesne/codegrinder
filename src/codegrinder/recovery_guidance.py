@@ -27,6 +27,15 @@ ACTIVE_STAGES = frozenset({
     "CODE_FIXUP", "BLOCKER", "WAIT_MERGE",
 })
 STATUSES = frozenset({"RUNNING", "SUCCEEDED", "FAILED", "INTERRUPTED", "RECOVERED", "SUPERSEDED"})
+DIAGNOSE_OPTIONS = frozenset({"--conf", "--roadmap"})
+INSPECT_OPTIONS = frozenset({"--conf", "--roadmap", "--guide", "--merge-mode"})
+
+
+def _select_options(options: tuple[str, ...], allowed: frozenset[str]) -> list[str]:
+    """Keep complete canonical (flag, value) pairs accepted by one target parser."""
+    return [value for index in range(0, len(options) - 1, 2)
+            if options[index] in allowed
+            for value in options[index:index + 2]]
 
 
 @dataclass(frozen=True)
@@ -79,13 +88,12 @@ class RecoveryHint:
         elif self.action != "none":
             lines.append("  No automatic execution command recommended until this condition is resolved.")
         if self.pid is not None and self.code in ("CODING_OPERATOR_CORRECTION_REQUIRED", "CODING_RECOVERY_PENDING"):
-            diagnostic_options = [value for index in range(0, len(options) - 1, 2)
-                                  if options[index] in ("--conf", "--roadmap")
-                                  for value in options[index:index + 2]]
+            diagnostic_options = _select_options(options, DIAGNOSE_OPTIONS)
             lines.append("  Diagnose failed coding: " + shlex.join(
                 ["grind", "diagnose", "--pr", self.pid, *diagnostic_options]))
         if self.action != "none":
-            lines.append("  Inspect: " + shlex.join(["grind", "explain", "-c", "state", "-d", *options]))
+            lines.append("  Inspect: " + shlex.join(
+                ["grind", "explain", "-c", "state", "-d", *_select_options(options, INSPECT_OPTIONS)]))
         # Even trusted operator-selected paths may contain terminal controls.
         return ["".join(c if c.isprintable() else ascii(c)[1:-1] for c in line) for line in lines]
 

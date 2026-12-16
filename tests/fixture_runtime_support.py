@@ -26,18 +26,32 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Protocol
 
-from codegrinder import engine, fixture_lifecycle
-from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
-from codegrinder.fixture_lifecycle import FixtureManager, FixtureRegistry, FixtureStore
-from codegrinder.fixture_podman import (
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from fixture_child_diagnostics import (  # noqa: E402
+    CHILD_DIAGNOSTIC_PATH_ATTRIBUTE,
+    RUNTIME_CHILD_EXIT_ATTRIBUTE,
+    ChildDiagnostic,
+    ChildDiagnosticError,
+    child_exit_marker,
+    read_child_diagnostic,
+    safe_child_summary,
+)
+
+from codegrinder import engine, fixture_lifecycle  # noqa: E402
+from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator  # noqa: E402
+from codegrinder.fixture_lifecycle import FixtureManager, FixtureRegistry, FixtureStore  # noqa: E402
+from codegrinder.fixture_podman import (  # noqa: E402
     PodmanComposeFixtureProvider,
     PodmanResult,
     SubprocessPodmanRunner,
 )
-from codegrinder.fixture_source import TrustedSourceSelection
-from codegrinder.fixture_spec import FixtureSpec, parse_fixture_specs
+from codegrinder.fixture_source import TrustedSourceSelection  # noqa: E402
+from codegrinder.fixture_spec import FixtureSpec, parse_fixture_specs  # noqa: E402
 
-from fixture_podman_support import (
+from fixture_podman_support import (  # noqa: E402
     CANONICAL_IMAGE,
     COMPOSE_FILE,
     PINNED_DIGEST,
@@ -1138,11 +1152,46 @@ def assert_exact_inspect_tamper(
         raise AssertionError("original and altered inspect responses are identical")
 
 
+def new_child_diagnostic_path(base: Path) -> Path:
+    """Allocate one fresh private diagnostic destination under a test case."""
+    directory = base / "child-diagnostics"
+    if directory.is_symlink():
+        raise AssertionError("child diagnostic directory must not be a symlink")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.chmod(0o700)
+    return directory / f"child-{os.urandom(16).hex()}.json"
+
+
+def nested_gate_environment(
+    fake_bin: Path, podman: Path, **overrides: str,
+) -> dict[str, str]:
+    """Build an isolated environment for a nested synthetic runtime gate.
+
+    The parent process environment is never modified. The synthetic child
+    must not inherit the outer check's artifact/evidence directory or its
+    runtime-gate timeout override, and it selects the case's fake Podman.
+    """
+    environment = dict(os.environ)
+    for name in (
+        "CODEGRINDER_CHECK_ARTIFACT_DIR",
+        "CODEGRINDER_FIXTURE_RUNTIME_EVIDENCE",
+        "CODEGRINDER_FIXTURE_RUNTIME_TIMEOUT",
+    ):
+        environment.pop(name, None)
+    environment["PATH"] = (
+        str(fake_bin) + os.pathsep + environment.get("PATH", "/usr/bin:/bin")
+    )
+    environment["CODEGRINDER_PODMAN"] = str(podman)
+    environment.update(overrides)
+    return environment
+
+
 def run_crash_child(
     *arguments: str,
     timeout: float = 180.0,
     stdin_payload: str | None = None,
     argv_sink: list[str] | None = None,
+    diagnostic_path: Path | None = None,
 ) -> subprocess.CompletedProcess:
     """Run the separate crash child with this interpreter and test imports.
 
@@ -1151,12 +1200,56 @@ def run_crash_child(
     the environment or the child's observable arguments.
     """
     command = [sys.executable, str(ROOT / "tests" / "fixture_crash_child.py"), *arguments]
+    if diagnostic_path is not None:
+        command.extend(["--diagnostic-file", str(diagnostic_path)])
     if argv_sink is not None:
         argv_sink.extend(command)
-    return subprocess.run(
+    result = subprocess.run(
         command, cwd=ROOT, capture_output=True, text=True, timeout=timeout,
         input=stdin_payload,
     )
+    setattr(result, "child_diagnostic_path", diagnostic_path)
+    return result
+
+
+def crash_child_exit_error(
+    fault: str, result: subprocess.CompletedProcess,
+    diagnostic_path: Path | None = None,
+) -> AssertionError:
+    """Build a safe unexplained-child-exit assertion with validated evidence."""
+    code = result.returncode
+    path = diagnostic_path
+    if path is None:
+        candidate = getattr(result, "child_diagnostic_path", None)
+        if isinstance(candidate, Path):
+            path = candidate
+    child = ChildDiagnostic(status="DIAGNOSTIC_UNAVAILABLE")
+    if isinstance(path, Path):
+        try:
+            child = read_child_diagnostic(path, expected_exit_code=code)
+        except ChildDiagnosticError:
+            child = ChildDiagnostic(status="DIAGNOSTIC_UNAVAILABLE")
+    if type(code) is int and -255 <= code <= 255:
+        marker = child_exit_marker("runtime", code)
+    else:
+        marker = "RUNTIME_CHILD_EXIT_UNKNOWN"
+    error = AssertionError(
+        f"crash child for {fault} returned an unexpected status; "
+        f"marker={marker}; {safe_child_summary(child)}"
+    )
+    if type(code) is int and -255 <= code <= 255:
+        setattr(error, RUNTIME_CHILD_EXIT_ATTRIBUTE, code)
+    if isinstance(path, Path):
+        setattr(error, CHILD_DIAGNOSTIC_PATH_ATTRIBUTE, str(path))
+    return error
+
+
+def assert_crash_child_reached_hook(
+    result: subprocess.CompletedProcess, fault: str, *,
+    expected: int = 73, diagnostic_path: Path | None = None,
+) -> None:
+    if result.returncode != expected:
+        raise crash_child_exit_error(fault, result, diagnostic_path)
 
 
 def image_identity() -> dict:

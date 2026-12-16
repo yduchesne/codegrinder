@@ -1,0 +1,733 @@
+"""Synthetic protocol tests for scripts/test-fixtures.sh without live Podman."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from codegrinder import check_artifacts
+from fixture_runtime_support import nested_gate_environment
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "test-fixtures.sh"
+MODULES = (
+    "fixture_gate.py",
+    "fixture_e2e_diagnostics.py",
+    "fixture_e2e_schema.py",
+    "fixture_e2e_report.py",
+    "fixture_child_diagnostics.py",
+)
+
+
+def _private_dir(tmp_path: Path, name: str = "artifacts") -> Path:
+    parent = tmp_path / f"{name}-parent"
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parent.chmod(0o700)
+    directory = parent / name
+    directory.mkdir(mode=0o700, exist_ok=True)
+    directory.chmod(0o700)
+    return directory
+
+
+def _make_case(
+    tmp_path: Path, source: str, *, required: str = "test_mini_case",
+    child_state: tuple[Path, Path] | None = None,
+) -> tuple[Path, Path, Path]:
+    case = tmp_path / "runtime-gate"
+    for directory in (case / "scripts", case / "tests", case / "bin"):
+        directory.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(SCRIPT, case / "scripts" / "test-fixtures.sh")
+    for module in MODULES:
+        shutil.copyfile(ROOT / "scripts" / module, case / "scripts" / module)
+    copied = (case / "scripts" / "test-fixtures.sh").read_text(encoding="utf-8")
+    head, rest = copied.split("required_tests=(", 1)
+    _, tail = rest.split(")", 1)
+    copied = (
+        head
+        + "required_tests=(\n"
+        + f'  "tests/test_fixture_runtime.py::{required}"\n'
+        + ")\n"
+        + tail
+    )
+    (case / "scripts" / "test-fixtures.sh").write_text(copied, encoding="utf-8")
+    (case / "pytest.ini").write_text(
+        "[pytest]\nmarkers =\n    fixture_runtime: synthetic runtime gate\n",
+        encoding="utf-8",
+    )
+    (case / "tests" / "test_fixture_runtime.py").write_text(
+        textwrap.dedent(source), encoding="utf-8",
+    )
+    if child_state is not None:
+        state, operation_id = child_state
+        operations = state / "operations"
+        operations.mkdir(parents=True, mode=0o700, exist_ok=True)
+        operation = operations / "op.json"
+        operation.write_text(
+            json.dumps({"operation_id": operation_id, "phase": "PROVISIONING"}),
+            encoding="utf-8",
+        )
+        operation.chmod(0o600)
+    podman = case / "bin" / "podman"
+    podman.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ -n \"${PREFLIGHT_LOG:-}\" ]]; then\n"
+        "  printf '%s\\n' \"$*\" >> \"$PREFLIGHT_LOG\"\n"
+        "fi\n"
+        "case \"$1\" in\n"
+        "  --version) echo 'podman version 4.9.3' ;;\n"
+        "  info)\n"
+        "    case \"$*\" in\n"
+        "      *Rootless*) echo true ;;\n"
+        "      *NetworkBackend*) echo netavark ;;\n"
+        "      *OCIRuntime*) echo crun ;;\n"
+        "    esac ;;\n"
+        "  image)\n"
+        "    if [[ \"$2\" == exists ]]; then exit 0; fi\n"
+        "    if [[ \"$2\" == inspect ]]; then\n"
+        "      echo 'sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c'\n"
+        "    fi ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    podman.chmod(0o755)
+    uv = case / "bin" / "uv"
+    uv.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "forced = os.environ.get('RUNTIME_GATE_UV_EXIT')\n"
+        "if forced:\n"
+        "    sys.exit(int(forced))\n"
+        "if args[:1] == ['run']:\n"
+        "    args = args[1:]\n"
+        "if args[:1] == ['--no-sync']:\n"
+        "    args = args[1:]\n"
+        "if args[:1] == ['pytest']:\n"
+        "    args = args[1:]\n"
+        "    os.execv(sys.executable, [sys.executable, '-m', 'pytest', *args])\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+    return case, podman, uv
+
+
+def _environment(
+    case: Path, podman: Path, *, artifact: Path | None = None,
+    standalone: Path | None = None, **extra: str,
+) -> dict[str, str]:
+    environment = dict(os.environ)
+    environment.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+    environment.pop("CODEGRINDER_FIXTURE_RUNTIME_EVIDENCE", None)
+    environment.pop("PYTHONPATH", None)
+    environment["PATH"] = (
+        str(case / "bin")
+        + os.pathsep
+        + environment.get("PATH", "/usr/bin:/bin")
+    )
+    environment["CODEGRINDER_PODMAN"] = str(podman)
+    if artifact is not None:
+        environment["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(artifact)
+    if standalone is not None:
+        environment["CODEGRINDER_FIXTURE_RUNTIME_EVIDENCE"] = str(standalone)
+    environment.update(extra)
+    return environment
+
+
+def _run(case: Path, environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(case / "scripts" / "test-fixtures.sh")],
+        cwd=case, env=environment, capture_output=True, text=True, timeout=120,
+    )
+
+
+def _assert_private_single_link(path: Path) -> None:
+    info = path.lstat()
+    assert path.is_file()
+    assert info.st_mode & 0o077 == 0
+    assert info.st_nlink == 1
+    assert path.resolve() == path
+
+
+def _directory_snapshot(directory: Path):
+    root = directory.lstat()
+    entries = {}
+    for path in sorted(directory.rglob("*")):
+        info = path.lstat()
+        relative = path.relative_to(directory).as_posix()
+        if path.is_symlink():
+            payload = os.readlink(path).encode("utf-8")
+        elif path.is_file():
+            payload = path.read_bytes()
+        else:
+            payload = b""
+        entries[relative] = (
+            info.st_mode, info.st_uid, info.st_gid,
+            info.st_size, info.st_mtime_ns, payload,
+        )
+    return (
+        (root.st_mode, root.st_uid, root.st_gid, root.st_mtime_ns),
+        entries,
+    )
+
+
+def test_nested_gate_environment_is_isolated_and_does_not_mutate_parent(
+    tmp_path, monkeypatch,
+):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    podman = fake_bin / "podman"
+    podman.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    podman.chmod(0o755)
+    monkeypatch.setenv("CODEGRINDER_CHECK_ARTIFACT_DIR", str(tmp_path / "parent"))
+    monkeypatch.setenv(
+        "CODEGRINDER_FIXTURE_RUNTIME_EVIDENCE", str(tmp_path / "evidence"),
+    )
+    monkeypatch.setenv("CODEGRINDER_FIXTURE_RUNTIME_TIMEOUT", "invalid")
+    ambient = dict(os.environ)
+    environment = nested_gate_environment(
+        fake_bin, podman, PREFLIGHT_LOG=str(tmp_path / "preflight.log"),
+    )
+    assert dict(os.environ) == ambient
+    for name in (
+        "CODEGRINDER_CHECK_ARTIFACT_DIR",
+        "CODEGRINDER_FIXTURE_RUNTIME_EVIDENCE",
+        "CODEGRINDER_FIXTURE_RUNTIME_TIMEOUT",
+    ):
+        assert name not in environment
+    assert environment["CODEGRINDER_PODMAN"] == str(podman)
+    assert environment["PATH"].split(os.pathsep, 1)[0] == str(fake_bin)
+    assert environment["PREFLIGHT_LOG"] == str(tmp_path / "preflight.log")
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
+def test_runtime_gate_nested_script_ignores_inherited_artifact_directory(
+    tmp_path, monkeypatch, populated,
+):
+    secret = "secret-nested-gate-sentinel"
+    marker = tmp_path / f"body-marker-{int(populated)}"
+    source = (
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        "\n"
+        "def test_mini_case():\n"
+        f"    Path({str(marker)!r}).write_text('body reached')\n"
+        f"    print({secret!r})\n"
+        "    assert True\n"
+    )
+    case_root = tmp_path / ("populated" if populated else "empty")
+    case, podman, _uv = _make_case(case_root, source)
+    parent_artifact = _private_dir(tmp_path, f"parent-artifacts-{int(populated)}")
+    if populated:
+        sentinel = parent_artifact / "prior.json"
+        sentinel.write_text('{"sentinel":"prior evidence"}\n', encoding="utf-8")
+        sentinel.chmod(0o600)
+    parent_before = _directory_snapshot(parent_artifact)
+    inherited_evidence = _private_dir(tmp_path, f"inherited-evidence-{int(populated)}")
+    evidence_before = _directory_snapshot(inherited_evidence)
+    monkeypatch.setenv("CODEGRINDER_CHECK_ARTIFACT_DIR", str(parent_artifact))
+    monkeypatch.setenv(
+        "CODEGRINDER_FIXTURE_RUNTIME_EVIDENCE", str(inherited_evidence),
+    )
+    monkeypatch.setenv("CODEGRINDER_FIXTURE_RUNTIME_TIMEOUT", "invalid")
+    preflight_log = case / "preflight.log"
+    environment = nested_gate_environment(
+        case / "bin", podman, PREFLIGHT_LOG=str(preflight_log),
+    )
+    result = _run(case, environment)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert marker.read_text(encoding="utf-8") == "body reached"
+    assert preflight_log.exists()
+    log = preflight_log.read_text(encoding="utf-8")
+    for expected in ("--version", "info", "image exists", "image inspect"):
+        assert expected in log, (expected, log)
+    assert "PASS test_mini_case receipt=" in result.stdout, result.stdout
+    assert secret not in result.stdout + result.stderr
+    assert _directory_snapshot(parent_artifact) == parent_before
+    assert _directory_snapshot(inherited_evidence) == evidence_before
+    assert not (parent_artifact / "result.json").exists()
+    if populated:
+        assert (parent_artifact / "prior.json").read_text(
+            encoding="utf-8",
+        ) == '{"sentinel":"prior evidence"}\n'
+    else:
+        assert list(parent_artifact.iterdir()) == []
+    evidence_line = next(
+        line for line in result.stdout.splitlines()
+        if line.startswith("EVIDENCE ")
+    )
+    evidence_path = Path(evidence_line.split(" ", 1)[1])
+    assert evidence_path != parent_artifact
+    assert not evidence_path.exists()
+
+
+def test_runtime_gate_unsafe_inherited_artifact_directory_still_refuses(
+    tmp_path,
+):
+    secret = "secret-nested-gate-sentinel"
+    marker = tmp_path / "unsafe-body-marker"
+    source = (
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        "\n"
+        "def test_mini_case():\n"
+        f"    Path({str(marker)!r}).write_text('body reached')\n"
+        f"    print({secret!r})\n"
+        "    assert True\n"
+    )
+    case, podman, _uv = _make_case(tmp_path / "unsafe", source)
+    parent_artifact = _private_dir(tmp_path, "unsafe-parent-artifacts")
+    sentinel = parent_artifact / "prior.json"
+    sentinel.write_text('{"sentinel":"prior evidence"}\n', encoding="utf-8")
+    sentinel.chmod(0o600)
+    parent_before = _directory_snapshot(parent_artifact)
+    preflight_log = case / "preflight.log"
+    environment = nested_gate_environment(
+        case / "bin", podman, PREFLIGHT_LOG=str(preflight_log),
+    )
+    # Deliberately reintroduce unsafe inheritance of a populated parent.
+    environment["CODEGRINDER_CHECK_ARTIFACT_DIR"] = str(parent_artifact)
+    result = _run(case, environment)
+    assert result.returncode != 0, (result.stdout, result.stderr)
+    assert "FIXTURE GATE FAILED" in result.stderr
+    assert "supplied check artifact directory must be empty" in result.stderr
+    assert not preflight_log.exists()
+    assert not marker.exists()
+    assert _directory_snapshot(parent_artifact) == parent_before
+    assert not (parent_artifact / "result.json").exists()
+    assert secret not in result.stdout + result.stderr
+
+
+def test_runtime_gate_supplied_artifact_pass_precedence_and_private_schema(tmp_path):
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        "def test_mini_case():\n"
+        "    print('secret-runtime-sentinel')\n"
+        "    assert True\n"
+    )
+    case, podman, _uv = _make_case(tmp_path, source)
+    artifact = _private_dir(tmp_path, "artifacts")
+    standalone = tmp_path / "standalone-parent" / "standalone"
+    environment = _environment(
+        case, podman, artifact=artifact, standalone=standalone,
+    )
+    result = _run(case, environment)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert not standalone.exists()
+    names = {item.name for item in artifact.iterdir()}
+    assert names == {"case-01.json", "summary.json", "result.json"}
+    for path in artifact.iterdir():
+        _assert_private_single_link(path)
+    oracle = check_artifacts.result(artifact, 0)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "PASS",
+        "exit_code": 0,
+        "reason_code": "ALL_REQUIRED_CASES_PASSED",
+    }
+    assert (artifact / "result.json").stat().st_size <= 16 * 1024
+    receipt = json.loads((artifact / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt == {
+        "case_id": "test_mini_case",
+        "status": "pass",
+        "duration_seconds": receipt["duration_seconds"],
+    }
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert "secret-runtime-sentinel" not in retained
+    assert "secret-runtime-sentinel" not in result.stdout + result.stderr
+    assert "PASS test_mini_case" in result.stdout
+    assert "EVIDENCE" in result.stdout
+
+
+def test_runtime_gate_known_assertion_is_test_failure_without_secret_leak(tmp_path):
+    source = (
+        "import sys\n"
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        "def test_mini_case():\n"
+        "    secret = 'secret-runtime-sentinel'\n"
+        "    print(secret)\n"
+        "    sys.stderr.write(secret + '\\n')\n"
+        "    assert secret == 'other-runtime-sentinel'\n"
+    )
+    case, podman, _uv = _make_case(tmp_path, source)
+    artifact = _private_dir(tmp_path, "artifacts")
+    result = _run(case, _environment(case, podman, artifact=artifact))
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "TEST_FAILURE",
+        "exit_code": 1,
+        "reason_code": "REQUIRED_CASE_ASSERTION_FAILED",
+    }
+    receipt = json.loads((artifact / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["status"] == "fail"
+    assert receipt["diagnostic"]["status"] == "AVAILABLE"
+    assert receipt["diagnostic"]["exception_type"] == "AssertionError"
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert "secret-runtime-sentinel" not in retained
+    assert "secret-runtime-sentinel" not in result.stdout + result.stderr
+    assert "FAIL test_mini_case" in result.stdout
+
+
+def test_runtime_gate_r9_like_child_exit_is_unknown_with_child_evidence(tmp_path):
+    case, podman, _uv = _make_case(tmp_path, "", child_state=(
+        tmp_path / "runtime-gate" / "state", "OP-1",
+    ))
+    child_dir = case / "child-evidence"
+    child_dir.mkdir(mode=0o700)
+    child_dir.chmod(0o700)
+    child_path = child_dir / "child.json"
+    state = case / "state"
+    source = f"""
+import pytest
+import fixture_child_diagnostics as child_diag
+pytestmark = pytest.mark.fixture_runtime
+
+def _inject_inner():
+    secret = 'secret-runtime-child-sentinel'
+    raise RuntimeError(secret)
+
+def test_mini_case():
+    try:
+        _inject_inner()
+    except RuntimeError as exc:
+        child_diag.emit_child_diagnostic(
+            {str(child_path)!r}, exc, state_dir={str(state)!r},
+            operation_id='OP-1', child_exit_code=1,
+            provider_stage='volume_create', provider_return_code=1,
+        )
+    error = AssertionError('secret-runtime-child-sentinel')
+    error.runtime_child_exit_code = 1
+    error.child_diagnostic_path = {str(child_path)!r}
+    raise error
+"""
+    (case / "tests" / "test_fixture_runtime.py").write_text(
+        textwrap.dedent(source), encoding="utf-8",
+    )
+    artifact = _private_dir(tmp_path, "artifacts")
+    result = _run(case, _environment(case, podman, artifact=artifact))
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "UNKNOWN",
+        "exit_code": 1,
+        "reason_code": "GATE_RESULT_UNCLASSIFIED",
+    }
+    receipt = json.loads((artifact / "case-01.json").read_text(encoding="utf-8"))
+    diagnostic = receipt["diagnostic"]
+    assert diagnostic["reason"] == "RUNTIME_CHILD_EXIT_1"
+    child = diagnostic["child"]
+    assert child["status"] == "AVAILABLE"
+    assert child["child_exit_code"] == 1
+    assert child["exception_type"] == "RuntimeError"
+    assert child["operation_phase"] == "PROVISIONING"
+    assert child["provider_stage"] == "volume_create"
+    assert child["provider_return_code"] == 1
+    assert child["location"] == "repository"
+    assert child["file"] == "tests/test_fixture_runtime.py"
+    assert child["frames"]
+    assert child["chain"][0]["relation"] == "exception"
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert "secret-runtime-child-sentinel" not in retained
+    assert "secret-runtime-child-sentinel" not in result.stdout + result.stderr
+    assert "child_exit=1" in result.stdout
+    assert "child_provider_stage=volume_create" in result.stdout
+    assert "child_operation_phase=PROVISIONING" in result.stdout
+
+
+@pytest.mark.parametrize("mode", ["absent", "malformed"])
+def test_runtime_gate_child_exit_without_valid_evidence_is_unavailable(
+    tmp_path, mode,
+):
+    case, podman, _uv = _make_case(tmp_path, "")
+    artifact = _private_dir(tmp_path, "artifacts")
+    malformed = case / "malformed-child.json"
+    malformed.write_text("{not-json", encoding="utf-8")
+    malformed.chmod(0o600)
+    path_line = (
+        "" if mode == "absent"
+        else f"    error.child_diagnostic_path = {str(malformed)!r}\n"
+    )
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        "def test_mini_case():\n"
+        "    secret = 'secret-runtime-child-sentinel'\n"
+        "    error = AssertionError(secret)\n"
+        "    error.runtime_child_exit_code = 1\n"
+        + path_line
+        + "    raise error\n"
+    )
+    (case / "tests" / "test_fixture_runtime.py").write_text(source, encoding="utf-8")
+    result = _run(case, _environment(case, podman, artifact=artifact))
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "UNKNOWN",
+        "exit_code": 1,
+        "reason_code": "GATE_RESULT_UNCLASSIFIED",
+    }
+    receipt = json.loads((artifact / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["reason"] == "RUNTIME_CHILD_EXIT_1"
+    assert receipt["diagnostic"]["child"] == {"status": "DIAGNOSTIC_UNAVAILABLE"}
+    assert "child=DIAGNOSTIC_UNAVAILABLE" in result.stdout
+    assert "secret-runtime-child-sentinel" not in result.stdout + result.stderr
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert "secret-runtime-child-sentinel" not in retained
+
+
+def test_runtime_gate_absent_variable_retains_standalone_private_evidence(tmp_path):
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        "def test_mini_case():\n"
+        "    print('secret-runtime-sentinel')\n"
+        "    assert True\n"
+    )
+    case, podman, _uv = _make_case(tmp_path, source)
+    standalone = _private_dir(tmp_path, "standalone")
+    result = _run(case, _environment(case, podman, standalone=standalone))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    names = {item.name for item in standalone.iterdir()}
+    assert names == {"case-01.json", "summary.json"}
+    assert "result.json" not in names
+    assert "classification.json" not in names
+    for path in standalone.iterdir():
+        _assert_private_single_link(path)
+    assert "secret-runtime-sentinel" not in result.stdout + result.stderr
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in standalone.iterdir()
+    )
+    assert "secret-runtime-sentinel" not in retained
+
+    # With neither variable set, the transient evidence workspace is removed.
+    transient_case, transient_podman, _ = _make_case(
+        tmp_path / "transient", source,
+    )
+    transient = _run(transient_case, _environment(transient_case, transient_podman))
+    assert transient.returncode == 0, (transient.stdout, transient.stderr)
+    evidence_line = next(
+        line for line in transient.stdout.splitlines() if line.startswith("EVIDENCE ")
+    )
+    evidence_path = Path(evidence_line.split(" ", 1)[1])
+    assert not evidence_path.exists()
+    assert not evidence_path.parent.exists()
+
+
+@pytest.mark.parametrize("kind", [
+    "empty", "missing", "symlink", "nonprivate", "nonempty", "relative",
+    "unwritable",
+])
+def test_runtime_gate_invalid_supplied_directory_fails_closed(tmp_path, kind):
+    if kind == "unwritable" and os.geteuid() == 0:
+        pytest.skip("root ignores directory write permissions")
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        "def test_mini_case():\n"
+        "    assert True\n"
+    )
+    case, podman, _uv = _make_case(tmp_path, source)
+    standalone = _private_dir(tmp_path, "standalone")
+    if kind == "empty":
+        artifact_value = ""
+    elif kind == "missing":
+        artifact_value = str(tmp_path / "missing-artifacts")
+    elif kind == "relative":
+        artifact_value = "relative/artifacts"
+    elif kind == "symlink":
+        target = _private_dir(tmp_path, "target")
+        link = tmp_path / "link-artifacts"
+        link.symlink_to(target)
+        artifact_value = str(link)
+    elif kind == "nonprivate":
+        directory = tmp_path / "nonprivate-artifacts"
+        directory.mkdir()
+        directory.chmod(0o755)
+        artifact_value = str(directory)
+    elif kind == "unwritable":
+        directory = _private_dir(tmp_path, "unwritable")
+        directory.chmod(0o500)
+        artifact_value = str(directory)
+    else:
+        directory = _private_dir(tmp_path, "nonempty")
+        (directory / "existing").write_text("occupied", encoding="utf-8")
+        artifact_value = str(directory)
+    environment = _environment(
+        case, podman, standalone=standalone,
+        CODEGRINDER_CHECK_ARTIFACT_DIR=artifact_value,
+    )
+    try:
+        result = _run(case, environment)
+        assert result.returncode != 0
+        assert "supplied check artifact directory" in result.stderr
+        assert check_artifacts.result(standalone, 1)["status"] == "ABSENT"
+        if kind not in ("empty", "missing", "relative"):
+            assert not (Path(artifact_value) / "result.json").exists()
+        if kind == "nonempty":
+            assert (Path(artifact_value) / "existing").read_text() == "occupied"
+    finally:
+        if kind == "unwritable":
+            Path(artifact_value).chmod(0o700)
+
+
+def test_runtime_gate_preserves_previous_attempt_evidence_on_refusal(tmp_path):
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        "def test_mini_case():\n"
+        "    assert True\n"
+    )
+    case, podman, _uv = _make_case(tmp_path, source)
+    artifact = _private_dir(tmp_path, "artifacts")
+    first = _run(case, _environment(case, podman, artifact=artifact))
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    before = {
+        path.name: (path.read_bytes(), path.lstat().st_mode)
+        for path in artifact.iterdir()
+    }
+    second = _run(case, _environment(case, podman, artifact=artifact))
+    assert second.returncode != 0
+    assert "supplied check artifact directory must be empty" in second.stderr
+    after = {
+        path.name: (path.read_bytes(), path.lstat().st_mode)
+        for path in artifact.iterdir()
+    }
+    assert after == before
+    assert check_artifacts.result(artifact, 0)["report"]["outcome"] == "PASS"
+
+
+def test_runtime_gate_prerequisite_failure_and_timeout_report(tmp_path):
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        "def test_mini_case():\n"
+        "    assert True\n"
+    )
+    case, podman, _uv = _make_case(tmp_path, source)
+    artifact = _private_dir(tmp_path, "artifacts")
+    environment = _environment(case, podman, artifact=artifact)
+    environment["CODEGRINDER_PODMAN"] = str(tmp_path / "missing-podman")
+    prerequisite = _run(case, environment)
+    assert prerequisite.returncode == 1, (prerequisite.stdout, prerequisite.stderr)
+    assert "podman is not installed" in prerequisite.stderr
+    assert sorted(path.name for path in artifact.iterdir()) == ["result.json"]
+    oracle = check_artifacts.result(artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "ENVIRONMENT_FAILURE",
+        "exit_code": 1,
+        "reason_code": "GATE_PREREQUISITE_FAILED",
+    }
+
+    timeout_artifact = _private_dir(tmp_path, "timeout-artifacts")
+    timeout_case, timeout_podman, _ = _make_case(tmp_path / "timeout", source)
+    timeout_env = _environment(
+        timeout_case, timeout_podman, artifact=timeout_artifact,
+        RUNTIME_GATE_UV_EXIT="124",
+    )
+    timeout = _run(timeout_case, timeout_env)
+    assert timeout.returncode == 124, (timeout.stdout, timeout.stderr)
+    oracle = check_artifacts.result(timeout_artifact, 124)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "ENVIRONMENT_FAILURE",
+        "exit_code": 124,
+        "reason_code": "GATE_TIMEOUT",
+    }
+
+
+def test_runtime_gate_report_write_failure_and_cleanup_failure(tmp_path):
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        "def test_mini_case():\n"
+        "    assert True\n"
+    )
+    case, podman, _uv = _make_case(tmp_path, source)
+    artifact = _private_dir(tmp_path, "artifacts")
+    real_python = shutil.which("python3")
+    assert real_python
+    wrapper = case / "bin" / "python3"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        f"{real_python!r} \"$@\"\n"
+        "status=$?\n"
+        "if [[ \"$*\" == *fixture_e2e_report.py* && \"$*\" != *classification-read* && \"$*\" != *final-result* ]]; then\n"
+        f"  chmod 500 {str(artifact)!r}\n"
+        "fi\n"
+        "exit $status\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    try:
+        result = _run(case, _environment(case, podman, artifact=artifact))
+        assert result.returncode != 0, (result.stdout, result.stderr)
+        assert "check result report could not be written" in result.stderr
+        assert not (artifact / "result.json").exists()
+        assert check_artifacts.result(artifact, 0)["status"] == "ABSENT"
+    finally:
+        artifact.chmod(0o700)
+
+    cleanup_case, cleanup_podman, _ = _make_case(tmp_path / "cleanup", source)
+    cleanup_artifact = _private_dir(tmp_path, "cleanup-artifacts")
+    real_timeout = shutil.which("timeout")
+    assert real_timeout
+    timeout_log = tmp_path / "cleanup-timeout.log"
+    timeout_wrapper = cleanup_case / "bin" / "timeout"
+    timeout_wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"$*\" == *' rm -rf -- '* ]]; then\n"
+        f"  printf '%s\\n' \"$*\" >> {str(timeout_log)!r}\n"
+        f"  {real_timeout} \"$@\"\n"
+        "  exit 1\n"
+        "fi\n"
+        f"exec {real_timeout} \"$@\"\n",
+        encoding="utf-8",
+    )
+    timeout_wrapper.chmod(0o755)
+    cleanup_result = _run(
+        cleanup_case,
+        _environment(cleanup_case, cleanup_podman, artifact=cleanup_artifact),
+    )
+    assert cleanup_result.returncode == 1, (
+        cleanup_result.stdout, cleanup_result.stderr,
+    )
+    assert "transient evidence cleanup failed" in cleanup_result.stderr
+    assert timeout_log.exists()
+    oracle = check_artifacts.result(cleanup_artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "ENVIRONMENT_FAILURE",
+        "exit_code": 1,
+        "reason_code": "GATE_CLEANUP_FAILED",
+    }

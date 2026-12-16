@@ -2451,6 +2451,14 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             self._update_attempt(pid, fixture_operation=outcome.redacted)
         except BaseException as exc:
             self._record_fixture_failure(pid, exc, session)
+            quiesce_interrupt = captured.get("quiesce_error")
+            if (
+                isinstance(quiesce_interrupt, (KeyboardInterrupt, SystemExit))
+                and getattr(exc, "code", None) in (
+                    "FIXTURE_WORKLOAD_ACTIVE", "FIXTURE_WORKLOAD_UNKNOWN",
+                )
+            ):
+                raise quiesce_interrupt
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             if isinstance(exc, StepExecutionError):

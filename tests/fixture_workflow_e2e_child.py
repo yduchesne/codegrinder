@@ -14,15 +14,21 @@ import sys
 import time
 from pathlib import Path
 
-from codegrinder import engine, fixture_lifecycle
-from codegrinder.fixture_coding import FixtureRuntime
-from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
-from codegrinder.fixture_lifecycle import FixtureManager, FixturePhase, FixtureRegistry, FixtureStore
-from codegrinder.fixture_podman import PodmanComposeFixtureProvider, SubprocessPodmanRunner
-from codegrinder.fixture_verify import PENDING_KEY
+_SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
 
-from fixture_podman_support import GitRepo, spec_for
-from fixture_runtime_support import unique_ports
+from fixture_child_diagnostics import emit_child_diagnostic  # noqa: E402
+
+from codegrinder import engine, fixture_lifecycle  # noqa: E402
+from codegrinder.fixture_coding import FixtureRuntime  # noqa: E402
+from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator  # noqa: E402
+from codegrinder.fixture_lifecycle import FixtureManager, FixturePhase, FixtureRegistry, FixtureStore  # noqa: E402
+from codegrinder.fixture_podman import PodmanComposeFixtureProvider, SubprocessPodmanRunner  # noqa: E402
+from codegrinder.fixture_verify import PENDING_KEY  # noqa: E402
+
+from fixture_podman_support import GitRepo, spec_for  # noqa: E402
+from fixture_runtime_support import unique_ports  # noqa: E402
 
 EXIT_CODE = 73
 MISSED = 74
@@ -53,11 +59,7 @@ def _worktree(repo_root: Path, state: Path, pid: str) -> Path:
     return wt
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--case", required=True)
-    parser.add_argument("--fault", required=True)
-    args = parser.parse_args(argv)
+def _run(args: argparse.Namespace, child_context: dict) -> int:
     case = Path(args.case)
     repo_root = case / "trusted"
     state = case / "state"
@@ -86,8 +88,9 @@ def main(argv: list[str] | None = None) -> int:
     wt = _worktree(repo_root, state, "P1")
     orchestrator.transition("P1", "VERIFY", "child")
     orchestrator._begin_attempt("P1", "VERIFY")
-    orchestrator._capture_baseline("P1", wt)
     attempt_id = orchestrator.entry("P1")["execution"]["id"]
+    child_context["operation_id"] = attempt_id
+    orchestrator._capture_baseline("P1", wt)
     real_cleanup = fixture_lifecycle._cleanup_operation
     real_update = orchestrator._update_attempt
 
@@ -146,6 +149,29 @@ def main(argv: list[str] | None = None) -> int:
         raise
     _missed()
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--case", required=True)
+    parser.add_argument("--fault", required=True)
+    parser.add_argument("--diagnostic-file", default="")
+    args = parser.parse_args(argv)
+    child_context = {
+        "state": Path(args.case) / "state",
+        "operation_id": None,
+    }
+    try:
+        return _run(args, child_context)
+    except Exception as exc:
+        emit_child_diagnostic(
+            args.diagnostic_file,
+            exc,
+            state_dir=child_context["state"],
+            operation_id=child_context["operation_id"],
+            child_exit_code=1,
+        )
+        return 1
 
 
 if __name__ == "__main__":

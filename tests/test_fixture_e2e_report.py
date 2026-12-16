@@ -29,6 +29,7 @@ def _load(name: str, filename: str):
 
 report = _load("fixture_e2e_report", "fixture_e2e_report.py")
 diagnostics = _load("fixture_e2e_diagnostics", "fixture_e2e_diagnostics.py")
+child_diagnostics = _load("fixture_child_diagnostics", "fixture_child_diagnostics.py")
 
 NODE_ONE = "tests/test_fixture_verify_e2e.py::test_e1_owned_verify_order_and_independence"
 NODE_TWO = "tests/test_fixture_verify_e2e.py::test_e2_borrowed_fresh_namespace"
@@ -1530,13 +1531,15 @@ def test_h14_validated_child_exit_reason_survives_receipt_and_output(
     receipt = json.loads((evidence / "case-01.json").read_text(encoding="utf-8"))
     assert receipt["status"] == "fail"
     assert receipt["diagnostic"]["reason"] == expected
+    assert receipt["diagnostic"]["child"] == {"status": "DIAGNOSTIC_UNAVAILABLE"}
     assert json.loads(classification.read_text(encoding="utf-8")) == {
         "version": 1,
-        "outcome": "TEST_FAILURE",
-        "reason_code": "REQUIRED_CASE_ASSERTION_FAILED",
+        "outcome": "UNKNOWN",
+        "reason_code": "GATE_RESULT_UNCLASSIFIED",
     }
     captured = capsys.readouterr()
     assert f"reason={expected}" in captured.out
+    assert "child=DIAGNOSTIC_UNAVAILABLE" in captured.out
     assert "secret-h14-child-output" not in captured.out
     retained = "\n".join(
         path.read_text(encoding="utf-8") for path in evidence.iterdir()
@@ -1643,14 +1646,16 @@ def test_h14_repository_relative_location_and_receipt_retain_only_code(
     assert receipt["diagnostic"]["location"] == "repository"
     assert receipt["diagnostic"]["file"] == "tests/test_fixture_e2e_report.py"
     assert receipt["diagnostic"]["line"] > 0
+    assert receipt["diagnostic"]["child"] == {"status": "DIAGNOSTIC_UNAVAILABLE"}
     assert json.loads(classification.read_text(encoding="utf-8")) == {
         "version": 1,
-        "outcome": "TEST_FAILURE",
-        "reason_code": "REQUIRED_CASE_ASSERTION_FAILED",
+        "outcome": "UNKNOWN",
+        "reason_code": "GATE_RESULT_UNCLASSIFIED",
     }
     captured = capsys.readouterr()
     assert "reason=WORKFLOW_CHILD_EXIT_75" in captured.out
     assert "location=repository:tests/test_fixture_e2e_report.py:" in captured.out
+    assert "child=DIAGNOSTIC_UNAVAILABLE" in captured.out
     assert "secret-h14-child-output" not in captured.out
 
 
@@ -1666,3 +1671,455 @@ def test_h14_child_exit_helper_bounds_the_attribute():
         error = _workflow_child_exit_error(value)
         assert isinstance(error, AssertionError)
         assert not hasattr(error, "workflow_child_exit_code")
+
+
+# ---------------------------------------------------------------------------
+# Child-process diagnostic evidence
+# ---------------------------------------------------------------------------
+
+
+def _child_raise_inner(secret: str) -> None:
+    raise ValueError(secret)
+
+
+def _child_raise_outer(secret: str) -> None:
+    try:
+        _child_raise_inner(secret)
+    except ValueError as cause:
+        try:
+            raise KeyError(secret)
+        except KeyError as suppressed:
+            error = RuntimeError(secret)
+            error.code = "FIXTURE_READINESS_FAILED"
+            error.__cause__ = cause
+            error.__context__ = suppressed
+            error.__suppress_context__ = True
+            raise error
+
+
+def _raises_child_outer():
+    try:
+        _child_raise_outer("secret-child-exception-message")
+    except RuntimeError as caught:
+        return caught
+    raise AssertionError("expected RuntimeError")
+
+
+def _private_child_directory(tmp_path: Path, name: str = "child-diagnostics") -> Path:
+    directory = tmp_path / name
+    directory.mkdir(mode=0o700, parents=True)
+    directory.chmod(0o700)
+    return directory
+
+
+def _write_operation_phase(state: Path, operation_id: str, phase: str) -> None:
+    operations = state / "operations"
+    operations.mkdir(parents=True, mode=0o700, exist_ok=True)
+    path = operations / "op.json"
+    path.write_text(
+        json.dumps({"operation_id": operation_id, "phase": phase}),
+        encoding="utf-8",
+    )
+    path.chmod(0o600)
+
+
+def test_child_diagnostic_retains_complete_safe_chain_phase_and_provider_fields(tmp_path):
+    secret = "secret-child-exception-message"
+    state = tmp_path / "state"
+    _write_operation_phase(state, "OP-1", "PROVISIONING")
+    error = _raises_child_outer()
+    record = child_diagnostics.build_child_record(
+        error,
+        state_dir=state,
+        operation_id="OP-1",
+        child_exit_code=1,
+        provider_stage="volume_create",
+        provider_return_code=1,
+    )
+    assert record["version"] == 1
+    assert record["status"] == "AVAILABLE"
+    assert record["exception_type"] == "RuntimeError"
+    assert record["location"] == "repository"
+    assert record["file"] == "tests/test_fixture_e2e_report.py"
+    assert record["line"] > 0
+    assert len(record["frames"]) >= 2
+    assert all(
+        frame["file"] == "tests/test_fixture_e2e_report.py"
+        for frame in record["frames"]
+    )
+    assert [entry["relation"] for entry in record["chain"]] == [
+        "exception", "cause", "context",
+    ]
+    assert [entry["exception_type"] for entry in record["chain"]] == [
+        "RuntimeError", "ValueError", "KeyError",
+    ]
+    assert all(entry["frames"] for entry in record["chain"])
+    assert record["operation_phase"] == "PROVISIONING"
+    assert record["error_code"] == "FIXTURE_READINESS_FAILED"
+    assert record["child_exit_code"] == 1
+    assert record["provider_stage"] == "volume_create"
+    assert record["provider_return_code"] == 1
+    text = json.dumps(record)
+    assert secret not in text
+    assert "secret-child-exception-message" not in text
+
+    directory = _private_child_directory(tmp_path)
+    destination = directory / "child.json"
+    assert child_diagnostics.emit_child_diagnostic(
+        destination,
+        error,
+        state_dir=state,
+        operation_id="OP-1",
+        child_exit_code=1,
+        provider_stage="volume_create",
+        provider_return_code=1,
+    )
+    assert destination.is_file()
+    assert destination.stat().st_mode & 0o077 == 0
+    assert destination.stat().st_nlink == 1
+    assert secret.encode() not in destination.read_bytes()
+    parsed = child_diagnostics.read_child_diagnostic(
+        destination, expected_exit_code=1,
+    )
+    assert parsed.status == "AVAILABLE"
+    assert parsed.exception_type == "RuntimeError"
+    assert parsed.chain[0]["reason"] == record["reason"]
+    assert parsed.operation_phase == "PROVISIONING"
+    assert parsed.provider_stage == "volume_create"
+    assert parsed.provider_return_code == 1
+    with pytest.raises(child_diagnostics.ChildDiagnosticError):
+        child_diagnostics.read_child_diagnostic(destination, expected_exit_code=2)
+    previous = destination.read_bytes()
+    assert not child_diagnostics.emit_child_diagnostic(
+        destination, error, child_exit_code=1,
+    )
+    assert destination.read_bytes() == previous
+
+
+def test_child_diagnostic_marks_incomplete_when_bounds_are_exceeded(tmp_path):
+    secret = "secret-overflow-message"
+
+    def recurse(depth: int) -> None:
+        if depth:
+            return recurse(depth - 1)
+        raise RuntimeError(secret)
+
+    try:
+        recurse(10)
+    except RuntimeError as caught:
+        complete = caught
+    complete_record = child_diagnostics.build_child_record(complete, child_exit_code=1)
+    assert complete_record["status"] == "AVAILABLE"
+    assert len(complete_record["frames"]) >= 11
+    assert secret not in json.dumps(complete_record)
+
+    try:
+        recurse(child_diagnostics.MAX_CHILD_FRAMES + 5)
+    except RuntimeError as caught:
+        deep = caught
+    record = child_diagnostics.build_child_record(deep, child_exit_code=1)
+    assert record == {"version": 1, "status": "INCOMPLETE"}
+    assert secret not in json.dumps(record)
+
+    chain = RuntimeError(secret)
+    pointer = chain
+    for _ in range(child_diagnostics.MAX_CHILD_CHAIN + 1):
+        cause = ValueError(secret)
+        pointer.__cause__ = cause
+        pointer = cause
+    assert child_diagnostics.build_child_record(chain, child_exit_code=1) == {
+        "version": 1,
+        "status": "INCOMPLETE",
+    }
+
+    directory = _private_child_directory(tmp_path, "incomplete-dir")
+    destination = directory / "child.json"
+    assert child_diagnostics.emit_child_diagnostic(destination, deep, child_exit_code=1)
+    parsed = child_diagnostics.read_child_diagnostic(destination, expected_exit_code=1)
+    assert parsed.status == "INCOMPLETE"
+    assert parsed.payload() == {"status": "INCOMPLETE"}
+    assert secret.encode() not in destination.read_bytes()
+
+
+def test_child_diagnostic_rejects_unsafe_missing_and_malformed_evidence(tmp_path):
+    error = _raises_child_outer()
+    record = child_diagnostics.build_child_record(error, child_exit_code=1)
+    directory = _private_child_directory(tmp_path)
+    valid = directory / "valid.json"
+    valid.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+    valid.chmod(0o600)
+    assert child_diagnostics.read_child_diagnostic(valid, expected_exit_code=1).status == "AVAILABLE"
+
+    with pytest.raises(child_diagnostics.ChildDiagnosticError):
+        child_diagnostics.read_child_diagnostic(directory / "missing.json")
+    with pytest.raises(child_diagnostics.ChildDiagnosticError):
+        child_diagnostics.read_child_diagnostic("relative/child.json")
+
+    symlink = directory / "symlink.json"
+    symlink.symlink_to(valid)
+    with pytest.raises(child_diagnostics.ChildDiagnosticError):
+        child_diagnostics.read_child_diagnostic(symlink)
+    hardlink = directory / "hardlink.json"
+    os.link(valid, hardlink)
+    with pytest.raises(child_diagnostics.ChildDiagnosticError):
+        child_diagnostics.read_child_diagnostic(hardlink)
+    hardlink.unlink()
+    nonprivate = directory / "nonprivate.json"
+    nonprivate.write_bytes(valid.read_bytes())
+    nonprivate.chmod(0o644)
+    with pytest.raises(child_diagnostics.ChildDiagnosticError):
+        child_diagnostics.read_child_diagnostic(nonprivate)
+    oversized = directory / "oversized.json"
+    oversized.write_bytes(b"x" * (child_diagnostics.MAX_CHILD_DIAGNOSTIC_BYTES + 1))
+    oversized.chmod(0o600)
+    with pytest.raises(child_diagnostics.ChildDiagnosticError):
+        child_diagnostics.read_child_diagnostic(oversized)
+    open_directory = directory / "open-parent"
+    open_directory.mkdir()
+    open_directory.chmod(0o755)
+    open_file = open_directory / "child.json"
+    open_file.write_text(json.dumps(record), encoding="utf-8")
+    open_file.chmod(0o600)
+    with pytest.raises(child_diagnostics.ChildDiagnosticError):
+        child_diagnostics.read_child_diagnostic(open_file)
+
+    mutations = [
+        {"version": True},
+        {"version": 2},
+        {"status": "UNKNOWN"},
+        {"extra": "secret"},
+        {"exception_type": "SecretException"},
+        {"reason": "line\nsecret"},
+        {"file": "/etc/passwd.py"},
+        {"file": "../secret.py"},
+        {"location": "fallback", "file": "private/secret.py"},
+        {"line": 0},
+        {"frames": []},
+        {"child_exit_code": 256},
+        {"operation_phase": "NOT_A_PHASE"},
+        {"error_code": "SECRET_CODE"},
+        {"provider_stage": "secret-stage"},
+        {"provider_stage": None, "provider_return_code": 1},
+    ]
+    for index, mutation in enumerate(mutations):
+        body = dict(record)
+        body.update(mutation)
+        bad = directory / f"bad-{index}.json"
+        bad.write_text(json.dumps(body), encoding="utf-8")
+        bad.chmod(0o600)
+        with pytest.raises(child_diagnostics.ChildDiagnosticError):
+            child_diagnostics.read_child_diagnostic(bad)
+
+
+def _child_payload_body(**overrides: object) -> dict[str, object]:
+    entry = {
+        "relation": "exception",
+        "exception_type": "RuntimeError",
+        "reason": "raise RuntimeError",
+        "location": "repository",
+        "file": SOURCE_FILE,
+        "line": 30,
+        "frames": [{"file": SOURCE_FILE, "line": 30}],
+    }
+    body: dict[str, object] = {
+        "status": "AVAILABLE",
+        "exception_type": "RuntimeError",
+        "reason": "raise RuntimeError",
+        "location": "repository",
+        "file": SOURCE_FILE,
+        "line": 30,
+        "frames": [{"file": SOURCE_FILE, "line": 30}],
+        "chain": [entry],
+        "operation_phase": "PROVISIONING",
+        "error_code": None,
+        "child_exit_code": 1,
+        "provider_stage": "volume_create",
+        "provider_return_code": 1,
+    }
+    body.update(overrides)
+    return body
+
+
+def test_reporter_accepts_valid_child_evidence_and_rejects_malformed(tmp_path):
+    diagnostics_dir = tmp_path / "diagnostics"
+    _write_body(
+        diagnostics_dir, "good.json",
+        _diagnostic_body(
+            NODE_ONE, "call", reason="RUNTIME_CHILD_EXIT_1",
+            child=_child_payload_body(),
+        ),
+    )
+    parsed = report.read_diagnostics(diagnostics_dir, (NODE_ONE,))
+    child = parsed[NODE_ONE]["call"].child
+    assert child is not None
+    assert child.status == "AVAILABLE"
+    assert child.provider_stage == "volume_create"
+    assert child.operation_phase == "PROVISIONING"
+
+    bad_children = [
+        "not-a-dict",
+        {"status": "OTHER"},
+        _child_payload_body(status="INCOMPLETE"),
+        _child_payload_body(file="private/secret.py"),
+        _child_payload_body(provider_stage="secret-stage"),
+        _child_payload_body(frames=[{"file": SOURCE_FILE, "line": 30}, {"file": "../x.py", "line": 1}]),
+        {**_child_payload_body(), "extra": "secret"},
+    ]
+    for index, child in enumerate(bad_children):
+        directory = tmp_path / f"bad-{index}"
+        _write_body(
+            directory, "bad.json",
+            _diagnostic_body(
+                NODE_ONE, "call", reason="RUNTIME_CHILD_EXIT_1", child=child,
+            ),
+        )
+        with pytest.raises(report.ReportError):
+            report.read_diagnostics(directory, (NODE_ONE,))
+    missing = tmp_path / "missing-child"
+    _write_body(
+        missing, "bad.json",
+        _diagnostic_body(NODE_ONE, "call", reason="RUNTIME_CHILD_EXIT_1"),
+    )
+    with pytest.raises(report.ReportError):
+        report.read_diagnostics(missing, (NODE_ONE,))
+
+
+def test_plugin_retains_validated_child_record_for_runtime_exit_marker(
+    tmp_path, capsys,
+):
+    child_error = _raises_child_outer()
+    record = child_diagnostics.build_child_record(
+        child_error, child_exit_code=1,
+        provider_stage="volume_create", provider_return_code=1,
+    )
+    directory = _private_child_directory(tmp_path, "child-evidence")
+    child_path = directory / "child.json"
+    child_path.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+    child_path.chmod(0o600)
+    source = (
+        "def test_r9_like_child_exit():\n"
+        "    secret = 'secret-runtime-child-output'\n"
+        "    print(secret)\n"
+        "    error = AssertionError(secret)\n"
+        "    error.runtime_child_exit_code = 1\n"
+        f"    error.child_diagnostic_path = {str(child_path)!r}\n"
+        "    raise error\n"
+    )
+    required = ["test_gate_case.py::test_r9_like_child_exit"]
+    result, junit, diagnostics_dir = _run_plugin(
+        tmp_path, source, ["test_r9_like_child_exit"],
+    )
+    assert result.returncode != 0
+    assert "secret-runtime-child-output" not in result.stdout + result.stderr
+    assert "secret-runtime-child-output" not in junit.read_text(encoding="utf-8")
+    saved = json.loads(
+        (diagnostics_dir / "test_r9_like_child_exit.call.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    assert saved["reason"] == "RUNTIME_CHILD_EXIT_1"
+    assert saved["child"]["status"] == "AVAILABLE"
+    assert saved["child"]["child_exit_code"] == 1
+    assert saved["child"]["exception_type"] == "RuntimeError"
+    assert saved["child"]["operation_phase"] is None
+    assert saved["child"]["provider_stage"] == "volume_create"
+    assert saved["child"]["provider_return_code"] == 1
+    assert saved["child"]["frames"]
+    assert "secret-runtime-child-output" not in json.dumps(saved)
+
+    evidence = _protocol_dir(tmp_path, "evidence")
+    work = _protocol_dir(tmp_path, "work")
+    classification = work / "classification.json"
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), str(result.returncode), *required,
+    ]) != 0
+    receipt = json.loads((evidence / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["reason"] == "RUNTIME_CHILD_EXIT_1"
+    assert receipt["diagnostic"]["child"]["status"] == "AVAILABLE"
+    assert receipt["diagnostic"]["child"]["child_exit_code"] == 1
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "outcome": "UNKNOWN",
+        "reason_code": "GATE_RESULT_UNCLASSIFIED",
+    }
+    captured = capsys.readouterr()
+    assert "reason=RUNTIME_CHILD_EXIT_1" in captured.out
+    assert "child_exit=1" in captured.out
+    assert "child_provider_stage=volume_create" in captured.out
+    assert "secret-runtime-child-output" not in captured.out
+
+
+def test_plugin_marks_absent_or_malformed_child_record_unavailable(tmp_path, capsys):
+    malformed = _private_child_directory(tmp_path, "bad-child")
+    malformed_path = malformed / "child.json"
+    malformed_path.write_text("{not-json", encoding="utf-8")
+    malformed_path.chmod(0o600)
+    for label, path_value in (
+        ("missing", None),
+        ("malformed", str(malformed_path)),
+    ):
+        source = (
+            "def test_r9_like_child_exit():\n"
+            "    secret = 'secret-runtime-child-output'\n"
+            "    error = AssertionError(secret)\n"
+            "    error.runtime_child_exit_code = 1\n"
+            + (
+                f"    error.child_diagnostic_path = {path_value!r}\n"
+                if path_value is not None else ""
+            )
+            + "    raise error\n"
+        )
+        case = tmp_path / label
+        case.mkdir()
+        result, junit, diagnostics_dir = _run_plugin(
+            case, source, ["test_r9_like_child_exit"],
+        )
+        assert result.returncode != 0
+        saved = json.loads(
+            (diagnostics_dir / "test_r9_like_child_exit.call.json").read_text(
+                encoding="utf-8",
+            )
+        )
+        assert saved["reason"] == "RUNTIME_CHILD_EXIT_1"
+        assert saved["child"] == {"status": "DIAGNOSTIC_UNAVAILABLE"}
+        evidence = _protocol_dir(case, "evidence")
+        work = _protocol_dir(case, "work")
+        classification = work / "classification.json"
+        assert report.main([
+            "--diagnostics", str(diagnostics_dir),
+            "--classification", str(classification),
+            str(evidence), str(junit), str(result.returncode),
+            "test_gate_case.py::test_r9_like_child_exit",
+        ]) != 0
+        receipt = json.loads((evidence / "case-01.json").read_text(encoding="utf-8"))
+        assert receipt["diagnostic"]["child"] == {"status": "DIAGNOSTIC_UNAVAILABLE"}
+        assert json.loads(classification.read_text(encoding="utf-8"))["outcome"] == "UNKNOWN"
+        captured = capsys.readouterr()
+        assert "child=DIAGNOSTIC_UNAVAILABLE" in captured.out
+        assert "secret-runtime-child-output" not in captured.out
+
+
+def test_classification_maps_evidenced_environment_diagnostic_codes():
+    for code, reason in (
+        ("FIXTURE_PROVIDER_UNAVAILABLE", "GATE_PREREQUISITE_FAILED"),
+        ("FIXTURE_SOURCE_UNAVAILABLE", "GATE_PREREQUISITE_FAILED"),
+        ("FIXTURE_CONFIG_INVALID", "GATE_PREREQUISITE_FAILED"),
+        ("FIXTURE_WORKLOAD_LAUNCH_FAILED", "GATE_PROCESS_FAILURE"),
+        ("FIXTURE_TIMEOUT", "GATE_TIMEOUT"),
+        ("FIXTURE_INTERRUPTED", "GATE_SIGNALED"),
+    ):
+        diagnostic = report.Diagnostic(
+            node_id=NODE_TWO, case_id=NAME_TWO, phase="call",
+            exception_type="FixtureLifecycleError", reason="raise FixtureLifecycleError",
+            location="repository", file=SOURCE_FILE, line=10,
+            frames=((SOURCE_FILE, 10),), fixture_phase="READY", error_code=code,
+        )
+        receipts = [
+            report.CaseReceipt(NAME_ONE, "pass", 1.0),
+            report.CaseReceipt(NAME_TWO, "fail", 1.0, diagnostic),
+        ]
+        assert report.classify_gate(receipts, 1) == report.GateClassification(
+            "ENVIRONMENT_FAILURE", reason,
+        )

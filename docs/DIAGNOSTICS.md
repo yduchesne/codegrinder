@@ -167,10 +167,13 @@ not yet included in `grind explain`, and there is no public fixture CLI
 command. FIXTURE-05 adds saved selection metadata to `grind explain -c state
 -d`: it reports only non-secret saved CLI additions and effective fixture IDs,
 or marks a malformed saved selection invalid without echoing arbitrary values.
-Recovery hints include the current invocation's canonical `--fixtures` option
-alongside `--conf`, `--roadmap`, `--guide` and merge-mode overrides when
-supplied, and are explicitly labelled advisory; a hint never selects another
-PR or grants eligibility. Fixture-enabled run/resume still fail closed with
+Runnable recovery advice (`run`, `resume` and eligible `resume --ci`) retains
+the current invocation's canonical `--fixtures` option alongside `--conf`,
+`--roadmap`, `--guide` and merge-mode overrides when supplied. The read-only
+Inspect hint omits `--fixtures` (and Diagnose keeps only its own supported
+`--conf` and `--roadmap` overrides) so every advertised command is accepted by
+its target parser. Hints are explicitly labelled advisory; a hint never selects
+another PR or grants eligibility. Fixture-enabled run/resume still fail closed with
 `FIXTURE_EXECUTION_UNAVAILABLE`. Diagnostics must never render a transient
 fixture connection environment or credential value when later fixture
 inspection is added.

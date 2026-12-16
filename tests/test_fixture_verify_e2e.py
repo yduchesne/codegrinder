@@ -48,6 +48,7 @@ from fixture_runtime_support import (
     FaultRunner,
     HarnessRustFS,
     IndependentS3,
+    assert_crash_child_reached_hook,
     assert_runtime,
     capture_provider_proofs,
     cleanup_proved,
@@ -55,6 +56,7 @@ from fixture_runtime_support import (
     exists,
     external_spec,
     free_port,
+    new_child_diagnostic_path,
     run_crash_child,
     scratch_path,
     unique_ports,
@@ -91,13 +93,18 @@ REQUIRED_CASES = (
 
 
 _WORKFLOW_CHILD_EXIT_ATTRIBUTE = "workflow_child_exit_code"
+_CHILD_DIAGNOSTIC_PATH_ATTRIBUTE = "child_diagnostic_path"
 
 
-def _workflow_child_exit_error(code: object) -> AssertionError:
+def _workflow_child_exit_error(
+    code: object, diagnostic_path: Path | None = None,
+) -> AssertionError:
     """Build a safe H14 assertion carrying only a bounded child return code."""
     error = AssertionError("workflow child returned an unexpected exit status")
     if type(code) is int and -255 <= code <= 255:
         setattr(error, _WORKFLOW_CHILD_EXIT_ATTRIBUTE, code)
+    if isinstance(diagnostic_path, Path):
+        setattr(error, _CHILD_DIAGNOSTIC_PATH_ATTRIBUTE, str(diagnostic_path))
     return error
 
 
@@ -1159,12 +1166,14 @@ def _crash_owned_e2e(
     while ports[1] == ports[0]:
         ports[1] = free_port()
     extra = ["--launch-marker", str(launch_marker)] if launch_marker is not None else []
+    diagnostic_path = new_child_diagnostic_path(case)
     result = run_crash_child(
         "owned", "--state", str(state), "--repo", str(repo.root),
         "--operation-id", operation_id, "--fault", fault,
         "--ports", ",".join(str(port) for port in ports), *extra,
+        diagnostic_path=diagnostic_path,
     )
-    assert result.returncode == 73, (fault, result.returncode, result.stderr[-2000:])
+    assert_crash_child_reached_hook(result, fault, diagnostic_path=diagnostic_path)
     store = FixtureStore(state)
     operation = store.read_operation(operation_id)
     assert operation is not None
@@ -1211,19 +1220,29 @@ def _write_workflow_child_case(case: Path, repo, checks: list[str], fixture_ids=
 
 
 def _run_workflow_child(case: Path, fault: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
+    diagnostic_path = new_child_diagnostic_path(case)
+    result = subprocess.run(
         [sys.executable, str(ROOT / "tests" / "fixture_workflow_e2e_child.py"),
-         "--case", str(case), "--fault", fault],
+         "--case", str(case), "--fault", fault,
+         "--diagnostic-file", str(diagnostic_path)],
         cwd=ROOT, capture_output=True, text=True, timeout=600,
     )
+    setattr(result, "child_diagnostic_path", diagnostic_path)
+    return result
 
 
-def _start_workflow_child(case: Path, fault: str) -> subprocess.Popen[str]:
-    return subprocess.Popen(
+def _start_workflow_child(
+    case: Path, fault: str, *, diagnostic_path: Path | None = None,
+) -> subprocess.Popen[str]:
+    diagnostic_path = diagnostic_path or new_child_diagnostic_path(case)
+    child = subprocess.Popen(
         [sys.executable, str(ROOT / "tests" / "fixture_workflow_e2e_child.py"),
-         "--case", str(case), "--fault", fault],
+         "--case", str(case), "--fault", fault,
+         "--diagnostic-file", str(diagnostic_path)],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
+    setattr(child, "child_diagnostic_path", diagnostic_path)
+    return child
 
 
 _WORKFLOW_LAUNCH_OBSERVATION_PHASES = frozenset({
@@ -1325,17 +1344,28 @@ def _workflow_launch_observation(
 def _wait_workflow_launch_and_marker(
     case: Path, marker: Path, child: subprocess.Popen[str],
     timeout: float = 180.0, *, expected_attempt_id: str | None = None,
+    diagnostic_path: Path | None = None,
 ) -> tuple[str, dict, dict, dict]:
     deadline = time.monotonic() + timeout
     last_reason = "marker-missing"
     while True:
         if child.poll() is not None:
-            out, err = child.communicate()
-            raise AssertionError(
+            child.communicate()
+            code = child.returncode
+            error = AssertionError(
                 "workflow child exited before launch marker "
-                f"(observation={last_reason}): {child.returncode} "
-                f"{out[-1000:]} {err[-1000:]}"
+                f"(observation={last_reason}): {code}"
             )
+            if type(code) is int and -255 <= code <= 255:
+                setattr(error, _WORKFLOW_CHILD_EXIT_ATTRIBUTE, code)
+            path = diagnostic_path
+            if path is None:
+                candidate = getattr(child, "child_diagnostic_path", None)
+                if isinstance(candidate, Path):
+                    path = candidate
+            if isinstance(path, Path):
+                setattr(error, _CHILD_DIAGNOSTIC_PATH_ATTRIBUTE, str(path))
+            raise error
         observation, reason = _workflow_launch_observation(
             case, marker, expected_attempt_id=expected_attempt_id,
         )
@@ -2324,7 +2354,10 @@ def test_h11_crash_restart_boundaries_and_foreign_control(tmp_path, monkeypatch)
     repo = make_repo(launch_case)
     _write_workflow_child_case(launch_case, repo, checks)
     child = _run_workflow_child(launch_case, "after_launch_identity")
-    assert child.returncode == 73, (child.returncode, child.stderr[-2000:])
+    assert_crash_child_reached_hook(
+        child, "after_launch_identity",
+        diagnostic_path=getattr(child, "child_diagnostic_path", None),
+    )
     launch_state = json.loads((launch_case / "state" / "state.json").read_text())
     launch_attempt = launch_state["prs"]["P1"]["execution"]
     launch_store = FixtureStore(launch_case / "state")
@@ -2351,7 +2384,10 @@ def test_h11_crash_restart_boundaries_and_foreign_control(tmp_path, monkeypatch)
     admission_checks = [f"{sys.executable} {admission_script}"]
     _write_workflow_child_case(admission_case, admission_repo, admission_checks)
     child = _run_workflow_child(admission_case, "after_admission_before_launch")
-    assert child.returncode == 73, (child.returncode, child.stderr[-2000:])
+    assert_crash_child_reached_hook(
+        child, "after_admission_before_launch",
+        diagnostic_path=getattr(child, "child_diagnostic_path", None),
+    )
     admission_state = json.loads((admission_case / "state" / "state.json").read_text())
     admission_try = admission_state["prs"]["P1"]["execution"]
     admission_id = admission_try["id"]
@@ -2384,7 +2420,10 @@ def test_h11_crash_restart_boundaries_and_foreign_control(tmp_path, monkeypatch)
     result_checks = [f"{sys.executable} {result_script}"]
     _write_workflow_child_case(result_case, result_repo, result_checks)
     child = _run_workflow_child(result_case, "after_pending_before_cleanup")
-    assert child.returncode == 73, (child.returncode, child.stderr[-2000:])
+    assert_crash_child_reached_hook(
+        child, "after_pending_before_cleanup",
+        diagnostic_path=getattr(child, "child_diagnostic_path", None),
+    )
     fresh_result = _workflow_fresh(result_case, result_repo, result_checks)
     with engine.single_runner(result_case / "state"):
         RecoveryCoordinator(fresh_result).reconcile()
@@ -2429,7 +2468,10 @@ def test_h12_verify_result_recovery_and_altered_evidence(tmp_path):
             checks = [f"{sys.executable} {source}"]
         _write_workflow_child_case(case, repo, checks)
         child = _run_workflow_child(case, "after_pending_before_cleanup")
-        assert child.returncode == 73, (child.returncode, child.stderr[-2000:])
+        assert_crash_child_reached_hook(
+            child, "after_pending_before_cleanup",
+            diagnostic_path=getattr(child, "child_diagnostic_path", None),
+        )
         state_file = case / "state" / "state.json"
         state = json.loads(state_file.read_text())
         rec = state["prs"]["P1"]["execution"]
@@ -2596,10 +2638,11 @@ def test_h14_workflow_cancellation_before_and_after_launch(tmp_path, monkeypatch
     before_id: str | None = None
     try:
         before_child = _run_workflow_child(before_case, "signal_before_verify_admission")
-        assert before_child.returncode == 75, (
-            before_child.returncode, before_child.stdout[-1000:],
-            before_child.stderr[-2000:],
-        )
+        if before_child.returncode != 75:
+            raise _workflow_child_exit_error(
+                before_child.returncode,
+                getattr(before_child, "child_diagnostic_path", None),
+            )
         before_state = json.loads(
             (before_case / "state" / "state.json").read_text(encoding="utf-8")
         )
@@ -2733,7 +2776,10 @@ def test_h14_workflow_cancellation_before_and_after_launch(tmp_path, monkeypatch
         os.kill(after_child.pid, signal.SIGINT)
         after_child.communicate(timeout=180)
         if after_child.returncode != 75:
-            raise _workflow_child_exit_error(after_child.returncode)
+            raise _workflow_child_exit_error(
+                after_child.returncode,
+                getattr(after_child, "child_diagnostic_path", None),
+            )
         after_state = json.loads(
             (after_case / "state" / "state.json").read_text(encoding="utf-8")
         )
