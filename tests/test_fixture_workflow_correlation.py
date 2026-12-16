@@ -1818,3 +1818,225 @@ def test_reconcile_workflow_fixture_save_failure_is_fail_closed(tmp_path, monkey
         with pytest.raises(engine.StopWorkflow, match="FIXTURE_RECORD_INVALID"):
             coordinator.reconcile()
     assert coordinator.c_stop("X").__class__ is engine.StopWorkflow
+
+
+@pytest.mark.parametrize("record_kind", ["operation", "instance"])
+@pytest.mark.parametrize(
+    "bad_schema", [["workflow-schema-marker"], {"token": "workflow-schema-marker"}]
+)
+def test_f1_untyped_schema_workflow_v2_reads_and_recovery(
+    tmp_path, monkeypatch, record_kind, bad_schema,
+):
+    case, repo, runtime, orch, store, op, records, aid = _setup(tmp_path, monkeypatch)
+    instance_id = op["instance_ids"][0]
+    operation_path = store.operation_path(aid)
+    instance_path = store.instance_path(instance_id)
+    valid_operation_bytes = operation_path.read_bytes()
+    valid_instance_bytes = instance_path.read_bytes()
+    assert store.read_operation(aid) == op
+    assert store.read_instance(instance_id) == records[0]
+    assert op["schema"] == fixture_lifecycle.SCHEMA_V2
+    assert records[0]["schema"] == fixture_lifecycle.SCHEMA_V2
+
+    provider = runtime.manager.registry.provider_for(
+        "external", schema=fixture_lifecycle.SCHEMA_V2,
+    )
+    provider_calls = list(provider.calls)
+    effects: list[str] = []
+    for method in ("validate", "provision", "await_ready", "inspect", "destroy"):
+        if hasattr(provider, method):
+            original = getattr(provider, method)
+
+            def wrapper(*args, _original=original, _method=method, **kwargs):
+                effects.append(_method)
+                return _original(*args, **kwargs)
+
+            monkeypatch.setattr(provider, method, wrapper)
+
+    if record_kind == "operation":
+        corrupted = copy.deepcopy(op)
+        corrupted["schema"] = bad_schema
+        with engine.single_runner(case / "state"):
+            store.write_operation(corrupted)
+
+        def read():
+            return store.read_operation(aid)
+    else:
+        corrupted = copy.deepcopy(records[0])
+        corrupted["schema"] = bad_schema
+        with engine.single_runner(case / "state"):
+            store.write_instance(corrupted)
+
+        def read():
+            return store.read_instance(instance_id)
+    with pytest.raises(FixtureRecordError) as direct:
+        read()
+    assert direct.value.code == "FIXTURE_RECORD_INVALID"
+    assert "workflow-schema-marker" not in str(direct.value)
+
+    before = {
+        path: path.read_bytes()
+        for path in (*store.operation_paths(), *store.instance_paths())
+    }
+    scratch = store.private / instance_id
+    assert scratch.is_dir()
+    observed: list[object] = []
+    with engine.single_runner(case / "state"):
+        explicit = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+            observe=lambda identity: observed.append(identity) or "EXITED",
+        ).reconcile(operation_id=aid)
+        full = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+            observe=lambda identity: observed.append(identity) or "EXITED",
+        ).reconcile()
+    affected = [result for result in full if result.operation_id == aid]
+    assert len(explicit) == len(affected) == 1
+    for result in (*explicit, *affected):
+        assert result.phase == "UNCERTAIN"
+        assert result.code == "FIXTURE_RECORD_INVALID"
+        assert not result.cleaned
+        assert "workflow-schema-marker" not in repr(result)
+        assert "TypeError" not in repr(result)
+    assert {
+        path: path.read_bytes()
+        for path in (*store.operation_paths(), *store.instance_paths())
+    } == before
+    assert scratch.is_dir()
+    assert observed == []
+    assert effects == []
+    assert provider.calls == provider_calls
+
+    if record_kind == "operation":
+        operation_path.write_bytes(valid_operation_bytes)
+    else:
+        instance_path.write_bytes(valid_instance_bytes)
+    assert store.read_operation(aid) == op
+    assert store.read_instance(instance_id) == records[0]
+    with engine.single_runner(case / "state"):
+        recovered = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+            observe=lambda identity: observed.append(identity) or "EXITED",
+        ).reconcile(operation_id=aid)[0]
+    assert recovered.cleaned and recovered.code is None
+
+
+@pytest.mark.parametrize("location", ["current", "archive"])
+@pytest.mark.parametrize(
+    "bad_status", [["attempt-status-marker"], {"token": "attempt-status-marker"}]
+)
+def test_f1_untyped_workflow_attempt_status_direct_correlation_and_recovery(
+    tmp_path, monkeypatch, location, bad_status,
+):
+    case, repo, runtime, orch, store, op, records, aid = _setup(tmp_path, monkeypatch)
+    instance_id = op["instance_ids"][0]
+    state_file = case / "state" / "state.json"
+    audit_path = orch._attempt_path("P1", aid)
+    valid_state_bytes = state_file.read_bytes()
+    valid_audit_bytes = audit_path.read_bytes()
+    valid_state = json.loads(valid_state_bytes)
+
+    valid = fixture_workflow.correlate_v2_operation(store, op, records, state=orch.state)
+    assert valid is not None
+    assert valid[0]["attempt_status"] == valid_state["prs"]["P1"]["execution"]["status"]
+    archive_state = copy.deepcopy(valid_state)
+    archive_state["prs"]["P1"].pop("execution")
+    state_file.write_text(
+        json.dumps(archive_state, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+    )
+    orch.state = json.loads(state_file.read_text(encoding="utf-8"))
+    archived = fixture_workflow.correlate_v2_operation(store, op, records, state=None)
+    assert archived is not None and archived[1]["from_state"] is False
+    state_file.write_bytes(valid_state_bytes)
+    orch.state = json.loads(valid_state_bytes)
+
+    if location == "current":
+        state = copy.deepcopy(valid_state)
+        state["prs"]["P1"]["execution"]["status"] = bad_status
+        state_file.write_text(
+            json.dumps(state, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+        )
+        orch.state = json.loads(state_file.read_text(encoding="utf-8"))
+        state_argument = orch.state
+    else:
+        archive_state = copy.deepcopy(valid_state)
+        archive_state["prs"]["P1"].pop("execution")
+        state_file.write_text(
+            json.dumps(archive_state, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+        )
+        orch.state = json.loads(state_file.read_text(encoding="utf-8"))
+        audit = json.loads(valid_audit_bytes)
+        audit["status"] = bad_status
+        _write_attempt_audit(orch, "P1", aid, audit)
+        state_argument = None
+
+    with pytest.raises(FixtureRecordError) as direct:
+        fixture_workflow.correlate_v2_operation(
+            store, op, records, state=state_argument,
+        )
+    assert direct.value.code == "FIXTURE_RECORD_INVALID"
+    assert "attempt-status-marker" not in str(direct.value)
+    assert fixture_workflow.workflow_attempt_conflict(store, op, records) == "FIXTURE_RECORD_INVALID"
+
+    operation_path = store.operation_path(aid)
+    instance_path = store.instance_path(instance_id)
+    operation_bytes = operation_path.read_bytes()
+    instance_bytes = instance_path.read_bytes()
+    corrupted_state_bytes = state_file.read_bytes()
+    corrupted_audit_bytes = audit_path.read_bytes()
+    scratch = store.private / instance_id
+    assert scratch.is_dir()
+
+    provider = runtime.manager.registry.provider_for(
+        "external", schema=fixture_lifecycle.SCHEMA_V2,
+    )
+    provider_calls = list(provider.calls)
+    effects: list[str] = []
+    for method in ("validate", "provision", "await_ready", "inspect", "destroy"):
+        if hasattr(provider, method):
+            original = getattr(provider, method)
+
+            def wrapper(*args, _original=original, _method=method, **kwargs):
+                effects.append(_method)
+                return _original(*args, **kwargs)
+
+            monkeypatch.setattr(provider, method, wrapper)
+
+    observed: list[object] = []
+    with engine.single_runner(case / "state"):
+        explicit = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+            observe=lambda identity: observed.append(identity) or "EXITED",
+        ).reconcile(operation_id=aid)
+        full = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+            observe=lambda identity: observed.append(identity) or "EXITED",
+        ).reconcile()
+    affected = [result for result in full if result.operation_id == aid]
+    assert len(explicit) == len(affected) == 1
+    for result in (*explicit, *affected):
+        assert result.phase == "UNCERTAIN"
+        assert result.code == "FIXTURE_RECORD_INVALID"
+        assert not result.cleaned
+        assert "attempt-status-marker" not in repr(result)
+        assert "TypeError" not in repr(result)
+    assert operation_path.read_bytes() == operation_bytes
+    assert instance_path.read_bytes() == instance_bytes
+    assert state_file.read_bytes() == corrupted_state_bytes
+    assert audit_path.read_bytes() == corrupted_audit_bytes
+    assert scratch.is_dir()
+    assert observed == []
+    assert effects == []
+    assert provider.calls == provider_calls
+
+    state_file.write_bytes(valid_state_bytes)
+    audit_path.write_bytes(valid_audit_bytes)
+    orch.state = json.loads(valid_state_bytes)
+    restored = fixture_workflow.correlate_v2_operation(store, op, records, state=orch.state)
+    assert restored is not None
+    with engine.single_runner(case / "state"):
+        recovered = fixture_lifecycle.FixtureRecovery(
+            store=store, registry=runtime.manager.registry,
+            observe=lambda identity: observed.append(identity) or "EXITED",
+        ).reconcile(operation_id=aid)[0]
+    assert recovered.cleaned and recovered.code is None

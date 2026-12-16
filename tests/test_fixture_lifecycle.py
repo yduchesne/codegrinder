@@ -6447,3 +6447,110 @@ def test_fixture_coding_bridge_surviving_descendant_or_unknown_identity_retains(
                 os.killpg(child.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def test_f1_registry_provider_for_requires_typed_declared_schema():
+    ledger: list = []
+    external = FakeProvider(ledger, "external")
+    compose = FakeProvider(ledger, "podman-compose")
+    registry = FixtureRegistry(
+        {"external": external, "podman-compose": compose},
+        v2_only={"podman-compose"},
+    )
+    assert registry.provider_for("external") is external
+    for schema in (SCHEMA, fixture_lifecycle.SCHEMA_V2, fixture_lifecycle.STANDALONE_SCHEMA):
+        assert registry.provider_for("external", schema=schema) is external
+    for schema in (fixture_lifecycle.SCHEMA_V2, fixture_lifecycle.STANDALONE_SCHEMA):
+        assert registry.provider_for("podman-compose", schema=schema) is compose
+    with pytest.raises(FixtureLifecycleError) as concrete_v1:
+        registry.provider_for("podman-compose", schema=SCHEMA)
+    assert concrete_v1.value.code == "FIXTURE_PROVIDER_UNAVAILABLE"
+    external_v2_only = FixtureRegistry({"external": external}, v2_only={"external"})
+    with pytest.raises(FixtureLifecycleError) as external_v1:
+        external_v2_only.provider_for("external", schema=SCHEMA)
+    assert external_v1.value.code == "FIXTURE_PROVIDER_UNAVAILABLE"
+    for schema in ([], {}, ["LEAK_SCHEMA"], {"token": "LEAK_SCHEMA"}, "unknown", None, 7):
+        for name in ("external", "podman-compose"):
+            with pytest.raises(FixtureLifecycleError) as exc:
+                registry.provider_for(name, schema=schema)
+            assert exc.value.code == "FIXTURE_PROVIDER_UNAVAILABLE"
+            assert "LEAK_SCHEMA" not in str(exc.value)
+        with pytest.raises(FixtureLifecycleError) as exc:
+            external_v2_only.provider_for("external", schema=schema)
+        assert exc.value.code == "FIXTURE_PROVIDER_UNAVAILABLE"
+        assert "LEAK_SCHEMA" not in str(exc.value)
+    assert ledger == []
+
+
+@pytest.mark.parametrize("record_kind", ["operation", "instance"])
+@pytest.mark.parametrize(
+    "bad_schema", [["private-schema-marker"], {"private-schema-marker": True}]
+)
+def test_f1_untyped_schema_workflow_journal_reads_and_recovery(
+    env, record_kind, bad_schema,
+):
+    store, other_id, _ = _scratch_free_cleaned(
+        env, operation_id="D04-G-001-VERIFY", pr_id="D04-G", stage="VERIFY",
+    )
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    operation_id = "D04-F-001-CODE"
+    operation = store.read_operation(operation_id)
+    instance_id = operation["instance_ids"][0]
+    instance = store.read_instance(instance_id)
+    assert operation["schema"] == SCHEMA
+    assert instance["schema"] == SCHEMA
+    if record_kind == "operation":
+        path = store.operation_path(operation_id)
+        record = operation
+
+        def read():
+            return store.read_operation(operation_id)
+    else:
+        path = store.instance_path(instance_id)
+        record = instance
+
+        def read():
+            return store.read_instance(instance_id)
+    record["schema"] = bad_schema
+    atomic_json(path, record)
+    with pytest.raises(FixtureRecordError) as direct:
+        read()
+    assert direct.value.code == "FIXTURE_RECORD_INVALID"
+    assert "private-schema-marker" not in str(direct.value)
+
+    before = _journal_bytes(store)
+    ledger = list(env.ledger)
+    scratch = store.private / instance_id
+    assert scratch.is_dir()
+    if record_kind == "operation":
+        with pytest.raises(FixtureRecordError) as view_error:
+            store.redacted_operation(operation_id)
+        assert view_error.value.code == "FIXTURE_RECORD_INVALID"
+    else:
+        view = store.redacted_operation(operation_id)
+        assert view["phase"] == "UNCERTAIN"
+        assert view["error_code"] == "FIXTURE_RECORD_INVALID"
+        assert view["fixtures"][0]["error_code"] == "FIXTURE_RECORD_INVALID"
+
+    observed = []
+    with engine.single_runner(env.state):
+        explicit = recovery_for(
+            env, observe=lambda identity: observed.append(identity) or "EXITED",
+        ).reconcile(operation_id=operation_id)
+        full = recovery_for(
+            env, observe=lambda identity: observed.append(identity) or "EXITED",
+        ).reconcile()
+    affected = [result for result in full if result.operation_id == operation_id]
+    assert len(explicit) == len(affected) == 1
+    for result in (*explicit, *affected):
+        assert result.phase == "UNCERTAIN"
+        assert result.code == "FIXTURE_RECORD_INVALID"
+        assert not result.cleaned
+        assert "private-schema-marker" not in repr(result)
+        assert "TypeError" not in repr(result)
+    assert any(result.operation_id == other_id and result.cleaned for result in full)
+    assert _journal_bytes(store) == before
+    assert env.ledger == ledger
+    assert observed == []
+    assert scratch.is_dir()

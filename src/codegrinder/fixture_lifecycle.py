@@ -78,6 +78,11 @@ SCHEMA_V2 = "codegrinder.fixture.lifecycle/2"
 STANDALONE_SCHEMA = "codegrinder.fixture.standalone/1"
 SCHEMAS = frozenset({SCHEMA_V1, SCHEMA_V2})
 READ_SCHEMAS = SCHEMAS | frozenset({STANDALONE_SCHEMA})
+
+
+def _declared_read_schema(value: object) -> bool:
+    """Return True only for a declared schema string; malformed values are not members."""
+    return isinstance(value, str) and value in READ_SCHEMAS
 OPERATION_PURPOSE = "WORKFLOW"
 PROVIDER_NAMES = ("external", "podman-compose")
 WORKFLOW_STAGES = frozenset({"CODE", "CODE_FIXUP", "VERIFY"})
@@ -485,7 +490,7 @@ class FixtureRegistry:
     def provider_for(self, name: object, *, schema: object = SCHEMA_V1) -> FixtureProvider:
         if not isinstance(name, str) or name not in PROVIDER_NAMES:
             raise FixtureLifecycleError("FIXTURE_PROVIDER_UNAVAILABLE: provider is not declared")
-        if schema not in READ_SCHEMAS:
+        if not _declared_read_schema(schema):
             raise FixtureLifecycleError("FIXTURE_PROVIDER_UNAVAILABLE: provider evidence schema is not declared")
         if schema == SCHEMA_V1 and name in self._v2_only:
             raise FixtureLifecycleError(
@@ -1346,7 +1351,7 @@ class FixtureStore:
             value = json.loads(b"".join(blocks).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise _record_error("lifecycle record is not valid JSON") from None
-        if not isinstance(value, dict) or value.get("schema") not in READ_SCHEMAS:
+        if not isinstance(value, dict) or not _declared_read_schema(value.get("schema")):
             raise _record_error("lifecycle record does not match the lifecycle schema")
         return value
 

@@ -3096,3 +3096,99 @@ def test_f2_malformed_status_diagnostics_and_mutation_recovery(tmp_path):
             assert exc.value.code == "FIXTURE_RECORD_INVALID"
             assert all_file_bytes(state) == durable_before
             assert provider.ledger == []
+
+
+@pytest.mark.parametrize("record_kind", ["operation", "instance"])
+@pytest.mark.parametrize(
+    "bad_schema", [["LEAK_STANDALONE_SCHEMA"], {"token": "LEAK_STANDALONE_SCHEMA"}]
+)
+def test_f3_untyped_schema_reads_status_recovery_and_mutations(
+    tmp_path, record_kind, bad_schema,
+):
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha")
+    state = tmp_path / "f3-schema-state"
+    controller, _ = make_controller(tmp_path, repo, specs, state=state)
+    started = controller.start(["alpha"])
+    store = StandaloneStore(state)
+    operation = store.read_operation(started.operation_id)
+    instance_id = operation["instance_ids"][0]
+    record = store.read_instance(instance_id)
+    assert operation["schema"] == STANDALONE_SCHEMA
+    assert record["schema"] == STANDALONE_SCHEMA
+    if record_kind == "operation":
+        path = store.operation_path(started.operation_id)
+        operation["schema"] = bad_schema
+        with standalone_runner(state):
+            store.write_operation(operation)
+
+        def read():
+            return store.read_operation(started.operation_id)
+    else:
+        path = store.instance_path(instance_id)
+        record["schema"] = bad_schema
+        with standalone_runner(state):
+            store.write_instance(record)
+
+        def read():
+            return store.read_instance(instance_id)
+    with pytest.raises(FixtureLifecycleError) as direct:
+        read()
+    assert direct.value.code == "FIXTURE_RECORD_INVALID"
+    assert "LEAK_STANDALONE_SCHEMA" not in str(direct.value)
+
+    (state / "runner.lock").unlink(missing_ok=True)
+
+    def snapshot() -> dict[Path, tuple[bytes, int, int]]:
+        return {
+            item: (item.read_bytes(), item.stat().st_mode, item.stat().st_mtime_ns)
+            for item in journal_files(state)
+        }
+
+    before = snapshot()
+    durable_before = all_file_bytes(state)
+    provider = FakeOwnedProvider([])
+    status_controller, _ = make_controller(
+        tmp_path, repo, specs,
+        providers={"podman-compose": provider}, state=state,
+    )
+    status = status_controller.status()
+    assert snapshot() == before
+    assert not (state / "runner.lock").exists()
+    assert provider.ledger == []
+    assert status["fixtures"]
+    assert status["issues"]
+    for entry in status["fixtures"]:
+        assert entry["error_code"] == "FIXTURE_RECORD_INVALID"
+        assert entry["phase"] == FixturePhase.UNCERTAIN.value
+        assert entry["saved_phase"] == FixturePhase.UNCERTAIN.value
+        assert entry["live_status"] == "UNKNOWN"
+    rendered = render_status(status)
+    encoded = json.dumps(status, sort_keys=True)
+    assert "LEAK_STANDALONE_SCHEMA" not in rendered
+    assert "LEAK_STANDALONE_SCHEMA" not in encoded
+    assert "LEAK_STANDALONE_SCHEMA" not in repr(status)
+    assert "phase=UNCERTAIN" in rendered
+    assert "live=UNKNOWN" in rendered
+    assert "error_code=FIXTURE_RECORD_INVALID" in rendered
+
+    results = status_controller.reconcile()
+    assert results
+    assert all(
+        result.phase == FixturePhase.UNCERTAIN.value
+        and result.code == "FIXTURE_RECORD_INVALID"
+        and not result.cleaned
+        for result in results
+    )
+    assert all_file_bytes(state) == durable_before
+    assert provider.ledger == []
+    for command in ("check", "start", "stop"):
+        with pytest.raises(FixtureLifecycleError) as exc:
+            getattr(status_controller, command)(["alpha"])
+        assert exc.value.code == (
+            "FIXTURE_RECORD_INVALID" if command == "stop"
+            else "FIXTURE_RECOVERY_REQUIRED"
+        )
+        assert all_file_bytes(state) == durable_before
+        assert provider.ledger == []
+    assert path.is_file()
