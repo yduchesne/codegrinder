@@ -4,16 +4,19 @@ Codegrinder is an installable Python package for executing a **versioned pull-re
 
 
 The [fixture architecture](docs/FIXTURE_ARCHITECTURE.md) and [fixture roadmap](docs/roadmap/fixtures/ROADMAP.md)
-
-`grind run --fixtures IDS` and `grind resume --fixtures IDS` accept an additive,
-stably deduplicated fixture selection that is persisted per PR Cycle; public
-fixture execution remains disabled until final qualification.
 define orchestrator-managed test services. FIXTURE-01 adds declarations and
 provider contracts; actual fixture-enabled execution remains disabled until
 qualified. The checked-in `grind.toml` selects this roadmap for native
 self-hosting with automatic merge and automatic authoring-guide discovery.
 The separate [sandbox roadmap](docs/roadmap/sandbox-v0.2.0/ROADMAP.md) will
 integrate the qualified fixture subsystem.
+
+FIXTURE-05 adds `--fixtures IDS` parsing to `grind run` and `grind resume`.
+With an explicitly injected internal runtime, the additive, stably deduplicated
+fixture selection is persisted per PR Cycle. Public fixture-enabled `run` and
+`resume` refuse with `FIXTURE_EXECUTION_UNAVAILABLE` before workflow state or
+fixture effects.
+
 The separate [assessment architecture](docs/ASSESSMENT_ARCHITECTURE.md) and
 [assessment roadmap](docs/roadmap/assessment/ROADMAP.md) describe the planned
 read-only, agent-driven roadmap assessment and preventive initial-plan gate.
