@@ -130,7 +130,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-03: Establish trusted provider inputs and isolation contracts
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Resolve the blocked provider contracts before implementing any concrete provider. Extend the provider-neutral context, journal and admission interfaces for immutable reviewed Compose inputs and explicit borrowed-service isolation as specified in architecture sections 3, 4 and 7. No Compose compiler, network probes, Podman invocation or workload integration in this PR.
@@ -177,7 +177,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-03-B: Implement authenticated readiness and borrowed external provider
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement bounded HTTP and authenticated S3 probes and the external provider against the admitted isolation contract (architecture sections 3–5). Do not provision a container or administer borrowed services. Use deterministic protocol-level test servers in this increment; the real RustFS gate begins in FIXTURE-03-D.
@@ -223,7 +223,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-03-C: Compile and validate the trusted Compose subset
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement the versioned restricted Compose compiler and normalized topology validation in architecture section 3 using the pinned source contract. This PR is read-only with respect to the runtime: no image pull, container creation or concrete owned-provider registration.
@@ -269,7 +269,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-03-D: Implement rootless Podman provisioning and mandatory runtime gate
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement the owned podman-compose provider for successful provisioning, bounded readiness and ownership-proven teardown of the restricted compiled topology. Introduce the mandatory real-runtime script and hosted quality step in this PR. Defer full crash-window qualification to FIXTURE-03-E, not ownership safety.
@@ -317,7 +317,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-03-E: Qualify owned-provider crash recovery and foreign-resource safety
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Close the concrete provider lifecycle recovery contract against the mandatory real-runtime gate. Keep the provider unavailable to public workloads.
@@ -364,7 +364,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-04: Integrate fresh fixtures with native coding adapters
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Wire FixtureManager into native CODE and CODE_FIXUP preparation/admission and the actual Pi and Codex process boundaries. No fixture access for PLAN/REPLAN/REVIEW/BLOCKER or hosted waits. Public fixture-enabled run/resume remain disabled.
@@ -411,7 +411,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-04-B: Integrate independently provisioned fixtures with VERIFY
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Integrate fresh independent VERIFY preparation and actual ordered test commands, using the existing fixture lifecycle and pinned plan. Do not use the coding attempt's service state or credentials.
@@ -462,7 +462,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-04-C: Reconcile native workflow fixture lifecycle on interruption
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Close the workflow integration recovery contract for CODE, CODE_FIXUP and VERIFY, including corrective cycles and process interruption. Do not introduce public fixture admission.
