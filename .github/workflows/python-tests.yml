@@ -75,6 +75,12 @@ jobs:
           uv run --no-sync grind init --help
           uv run --no-sync grind run --help
           uv run --no-sync grind resume --help
+          uv run --no-sync grind fixtures --help
+          uv run --no-sync grind fixtures list --help
+          uv run --no-sync grind fixtures check --help
+          uv run --no-sync grind fixtures start --help
+          uv run --no-sync grind fixtures stop --help
+          uv run --no-sync grind fixtures status --help
       - name: Run all pre-commit hooks (Ruff, mypy, Bandit, Semgrep, SBOM, Gitleaks)
         run: uv run --no-sync pre-commit run --all-files
       - name: Full Git-history secrets scan
@@ -110,6 +116,9 @@ jobs:
             "${UV_TOOL_BIN_DIR}/grind" resume --help >/dev/null
             "${UV_TOOL_BIN_DIR}/grind" explain --help >/dev/null
             "${UV_TOOL_BIN_DIR}/grind" init --help >/dev/null
+            "${UV_TOOL_BIN_DIR}/grind" fixtures --help >/dev/null
+            "${UV_TOOL_BIN_DIR}/grind" fixtures list --help >/dev/null
+            "${UV_TOOL_BIN_DIR}/grind" fixtures status --help >/dev/null
             init_dir="${RUNNER_TEMP}/codegrinder-init-${format}"
             "${UV_TOOL_BIN_DIR}/grind" init --dir "$init_dir"
             cmp grind.toml.example "$init_dir/grind.toml"

@@ -75,7 +75,9 @@ from .recovery import process_identity, process_status
 SCHEMA = "codegrinder.fixture.lifecycle/1"
 SCHEMA_V1 = SCHEMA
 SCHEMA_V2 = "codegrinder.fixture.lifecycle/2"
+STANDALONE_SCHEMA = "codegrinder.fixture.standalone/1"
 SCHEMAS = frozenset({SCHEMA_V1, SCHEMA_V2})
+READ_SCHEMAS = SCHEMAS | frozenset({STANDALONE_SCHEMA})
 OPERATION_PURPOSE = "WORKFLOW"
 PROVIDER_NAMES = ("external", "podman-compose")
 WORKFLOW_STAGES = frozenset({"CODE", "CODE_FIXUP", "VERIFY"})
@@ -105,6 +107,7 @@ _SAFE_ERROR_CODES = frozenset({
     "FIXTURE_CLEANUP_INCOMPLETE",
     "FIXTURE_CLEANUP_UNCERTAIN",
     "FIXTURE_CONFIG_INVALID",
+    "FIXTURE_EXECUTION_UNAVAILABLE",
     "FIXTURE_EXPORT_MISMATCH",
     "FIXTURE_IDENTITY_MISMATCH",
     "FIXTURE_INTERRUPTED",
@@ -121,6 +124,7 @@ _SAFE_ERROR_CODES = frozenset({
     "FIXTURE_READINESS_FAILED",
     "FIXTURE_RECORD_INVALID",
     "FIXTURE_RECOVERY_REQUIRED",
+    "FIXTURE_SELECTION_INVALID",
     "FIXTURE_SESSION_STALE",
     "FIXTURE_SOURCE_INVALID",
     "FIXTURE_SOURCE_UNAVAILABLE",
@@ -300,7 +304,7 @@ def _owned_declaration_pins(
     record: Mapping[str, object],
 ) -> tuple[Mapping[str, object] | None, Mapping[str, object] | None]:
     """Return the frozen owned readiness/export declaration from a v2 record."""
-    if record.get("schema") != SCHEMA_V2 or record.get("provider") != "podman-compose":
+    if record.get("schema") not in (SCHEMA_V2, STANDALONE_SCHEMA) or record.get("provider") != "podman-compose":
         return None, None
     snapshot = record.get("spec")
     if not isinstance(snapshot, Mapping):
@@ -481,7 +485,7 @@ class FixtureRegistry:
     def provider_for(self, name: object, *, schema: object = SCHEMA_V1) -> FixtureProvider:
         if not isinstance(name, str) or name not in PROVIDER_NAMES:
             raise FixtureLifecycleError("FIXTURE_PROVIDER_UNAVAILABLE: provider is not declared")
-        if schema not in SCHEMAS:
+        if schema not in READ_SCHEMAS:
             raise FixtureLifecycleError("FIXTURE_PROVIDER_UNAVAILABLE: provider evidence schema is not declared")
         if schema == SCHEMA_V1 and name in self._v2_only:
             raise FixtureLifecycleError(
@@ -650,7 +654,7 @@ def _validate_cleanup(ownership: FixtureOwnership, cleanup: object) -> dict | No
     kind, destroyed, disposition = cleanup["kind"], cleanup["destroyed"], cleanup["disposition"]
     if type(destroyed) is not bool or not isinstance(kind, str) or not isinstance(disposition, str):
         raise _record_error("instance cleanup evidence is malformed")
-    if ownership is FixtureOwnership.ATTEMPT:
+    if ownership in (FixtureOwnership.ATTEMPT, FixtureOwnership.OPERATOR):
         allowed = {
             ("OWNED", False, "ABSENT"): _OWNED_ABSENT,
             ("OWNED", True, "DESTROYED"): _OWNED_DESTROYED,
@@ -1342,7 +1346,7 @@ class FixtureStore:
             value = json.loads(b"".join(blocks).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise _record_error("lifecycle record is not valid JSON") from None
-        if not isinstance(value, dict) or value.get("schema") not in SCHEMAS:
+        if not isinstance(value, dict) or value.get("schema") not in READ_SCHEMAS:
             raise _record_error("lifecycle record does not match the lifecycle schema")
         return value
 
@@ -1734,7 +1738,7 @@ def _remove_private_directory(store: FixtureStore, record: dict) -> None:
 
 
 def _v2_owned_record(record: Mapping[str, object]) -> bool:
-    return record.get("schema") == SCHEMA_V2 and record.get("provider") == "podman-compose"
+    return record.get("schema") in (SCHEMA_V2, STANDALONE_SCHEMA) and record.get("provider") == "podman-compose"
 
 
 def _validate_fixture_set(

@@ -58,6 +58,8 @@ class ExternalFixtureProvider:
     def _check_identity(spec: FixtureSpec, context: FixtureContext) -> None:
         if context.ownership is not FixtureOwnership.EXTERNAL:
             raise _fail("FIXTURE_OWNERSHIP_INVALID")
+        if context.purpose not in ("WORKFLOW", "STANDALONE_CHECK"):
+            raise _fail("FIXTURE_OWNERSHIP_INVALID")
         if spec.isolation is None:
             raise _fail("FIXTURE_CONFIG_INVALID")
         if spec.isolation.mode == "s3-bucket":
@@ -119,6 +121,8 @@ class ExternalFixtureProvider:
         ):
             raise _fail("FIXTURE_IDENTITY_MISMATCH")
         if context.ownership is not FixtureOwnership.EXTERNAL:
+            raise _fail("FIXTURE_OWNERSHIP_INVALID")
+        if context.purpose not in ("WORKFLOW", "STANDALONE_CHECK"):
             raise _fail("FIXTURE_OWNERSHIP_INVALID")
         view = context.resolved_inputs
         if not isinstance(view, FixtureResolvedInputs):

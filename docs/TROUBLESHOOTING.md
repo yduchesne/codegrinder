@@ -881,7 +881,7 @@ proven `CLEANED` resources can use a fresh VERIFY attempt and new fixture
 operation; the old operation is never reused.
 
 The host-only `bash scripts/qualify-fixtures-e2e.sh` gate retains E1-E7 and
-requires H8-H13 for normal two-fixture coding/VERIFY, negative VERIFY through
+requires H8-H14 for normal two-fixture coding/VERIFY, negative VERIFY through
 REPLAN/CODE_FIXUP/fresh VERIFY, cancellation before and after launch, crash and
 restart at durable boundaries with missing-handle and foreign-resource controls,
 pending-result positive/negative proof versus incomplete or altered evidence,
@@ -918,6 +918,45 @@ authorize execution. Public
 fixture execution remains disabled: valid `--fixtures`, roadmap `### Fixtures`
 or nonempty fixture configuration still fails with
 `FIXTURE_EXECUTION_UNAVAILABLE` before state or fixture effects.
+
+## Standalone fixture command failures
+
+`grind fixtures list` is static and read-only; invalid declarations fail
+configuration validation without provisioning, creating state or contacting a
+provider. Public `grind fixtures check`, `start`, `stop` and `status` parse
+normally but return `FIXTURE_EXECUTION_UNAVAILABLE` before loading ambient
+inputs, creating or acquiring a standalone lock, or contacting a provider.
+These runtime actions remain behind the FIXTURE-06-B public admission gate;
+guarded errors offer only `grind fixtures list`.
+
+Internal standalone operations keep a separate repo-wide operator journal
+under `${XDG_STATE_HOME:-$HOME/.local/state}/codegrinder/standalone/<hash>`
+keyed by the canonical Git common directory, with its own `runner.lock`
+lease. Common redacted codes are `FIXTURE_SELECTION_INVALID` (empty, duplicate
+supplied/undeclared/invalid ID), `FIXTURE_CONFIG_INVALID` (missing declaration,
+export collision, external start or unattested probe-only policy),
+`FIXTURE_SOURCE_INVALID`/`FIXTURE_SOURCE_UNAVAILABLE` (trusted base cannot be
+confirmed), `FIXTURE_OPERATION_EXISTS` (selected ID already has an active or
+unresolved standalone start), `FIXTURE_OPERATION_NOT_FOUND` (missing standalone
+record), `FIXTURE_OWNERSHIP_INVALID` (check-only, external or workflow-owned
+claim cannot be stopped) and `FIXTURE_RECORD_INVALID`/`FIXTURE_CLEANUP_UNCERTAIN`
+(displaced, malformed, symlinked, foreign-attached or uncertain ownership).
+Stop and status use saved pins even after a current TOML edit; do not repin
+from HEAD/TOML. Reconciliation recovers only proven newly created owned
+resources from the original pinned spec/context and fresh provider inspection;
+it never replays external probes or a start. A committed `READY` standalone
+start survives restart and is not automatically cleaned. Internal diagnostics
+print only safe IDs, provider, phase, ownership, live status and allowlisted
+codes, plus a syntactically valid `grind fixtures status --conf PATH` or
+`grind fixtures stop IDS --conf PATH` recovery action labelled pending public
+admission until FIXTURE-06-B; never paste credentials or raw provider output.
+
+The extended host-only `bash scripts/qualify-fixtures-e2e.sh` gate retains
+E1-E7 and H8-H14 and additionally requires S15-S20 for standalone owned
+check/cleanup, persistent start/status/restart/stop, multi-fixture failure and
+recovery, workflow non-interference, external probe-only refusal and
+crash/foreign-resource qualification. Results remain pending until independent
+orchestrator VERIFY runs the script.
 
 ## Official external CLI reference
 

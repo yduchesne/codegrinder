@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 from .engine import DefaultOrchestrator, StopWorkflow, single_runner
 from .interfaces import Orchestrator, WorkflowContext
@@ -157,6 +157,32 @@ def parser() -> argparse.ArgumentParser:
     check = auth_commands.add_parser("check", help="Check configured credentials without refreshing them")
     check.add_argument("--conf", dest="check_conf", type=Path, metavar="PATH",
                        help="Optional TOML configuration")
+    fixtures = commands.add_parser(
+        "fixtures", help="List and manage standalone operator fixture instances",
+        description="Static fixture listing is available now. Runtime standalone actions remain behind "
+                    "the FIXTURE-06-B qualification gate.",
+    )
+    fixture_commands = fixtures.add_subparsers(dest="fixtures_command", required=True)
+    fixture_list = fixture_commands.add_parser(
+        "list", help="List validated fixture declarations without provisioning",
+    )
+    fixture_list.add_argument("--conf", dest="fixtures_conf", type=Path, metavar="PATH",
+                              help="Optional TOML configuration")
+    for name, help_text in (
+        ("check", "Provision or borrow, qualify and clean up disposable fixture probes"),
+        ("start", "Start persistent operator-owned fixture instances"),
+        ("stop", "Stop only operator-owned standalone fixture instances"),
+    ):
+        leaf = fixture_commands.add_parser(name, help=help_text)
+        leaf.add_argument("selection", metavar="IDS",
+                          help="One required comma-separated list of exact fixture IDs")
+        leaf.add_argument("--conf", dest="fixtures_conf", type=Path, metavar="PATH",
+                          help="Optional TOML configuration")
+    fixture_status = fixture_commands.add_parser(
+        "status", help="Inspect saved standalone fixture phase and live provider availability",
+    )
+    fixture_status.add_argument("--conf", dest="fixtures_conf", type=Path, metavar="PATH",
+                                help="Optional TOML configuration")
     return root
 
 
@@ -173,6 +199,25 @@ def state_directory(repo: Path, roadmap: Path) -> Path:
     home = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))).expanduser()
     key = hashlib.sha256(f"{repo}\n{roadmap}".encode("utf-8")).hexdigest()[:20]
     return home / "codegrinder" / key
+
+
+def standalone_state_directory(repo: Path) -> Path:
+    """Repo-wide standalone operator state root (delegates to the fixture seam)."""
+    from .fixture_standalone import standalone_state_directory as derive
+
+    return derive(repo)
+
+
+def run_fixtures_internal(argv: list[str], *, controller: Any, config_argument: str | None = None) -> int:
+    """Narrow non-public dispatcher used by tests and later FIXTURE-06-B admission."""
+    from .fixture_standalone import run_internal_fixtures
+
+    return run_internal_fixtures(
+        argv, controller=controller, config_argument=config_argument,
+    )
+
+
+fixtures_internal = run_fixtures_internal
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -195,11 +240,26 @@ def main(argv: list[str] | None = None) -> int:
                 raise ConfigurationError("INIT_CONF_UNSUPPORTED: use grind init --dir DIR; init always seeds grind.toml")
             print(initialize_project(args.dir).render())
             return 0
-        command_conf = getattr(args, f"{args.command}_conf")
+        command_conf = getattr(args, f"{args.command}_conf", None)
         supplied_configs = [path for path in (args.conf, command_conf, getattr(args, "check_conf", None))
                             if path is not None]
         if len(supplied_configs) > 1:
             raise ConfigurationError("CONFIG_DUPLICATE: pass --conf only once")
+        if args.command == "fixtures":
+            if args.fixtures_command == "list":
+                configuration = load_config(supplied_configs[0] if supplied_configs else None)
+                for fixture_id in sorted(configuration.fixtures):
+                    spec = configuration.fixtures[fixture_id]
+                    print(f"{fixture_id}\t{spec.provider}")
+                return 0
+            # Public runtime fixture actions remain gated until FIXTURE-06-B.
+            # Do not load ambient inputs, create state, acquire a lock or
+            # contact a provider for these commands.
+            print("STOP: FIXTURE_EXECUTION_UNAVAILABLE: fixture runtime actions are unavailable "
+                  "until FIXTURE-06-B public admission", file=sys.stderr)
+            print("Runtime actions remain unavailable. Use grind fixtures list to inspect "
+                  "validated fixture declarations.", file=sys.stderr)
+            return 2
         if args.command in ("run", "resume", "explain"):
             options: list[str] = []
             if supplied_configs:
@@ -326,6 +386,8 @@ def main(argv: list[str] | None = None) -> int:
             if state_dir is None and hint.action == "run" and safe_error_code(exc) != "FORCE_REQUIRES_PR":
                 hint = manual(safe_error_code(exc), "Correct the reported error and inspect the workflow before restarting.")
             print("\n".join(hint.lines(recovery_options)), file=sys.stderr)
+        elif args.command == "fixtures":
+            print("Use grind fixtures list or grind fixtures --help for valid options.", file=sys.stderr)
         else:
             print(f"Use grind {args.command} --help for valid options.", file=sys.stderr)
         return 2
