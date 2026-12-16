@@ -26,15 +26,18 @@ the commit; developers must resolve findings rather than bypass them.
 | pytest | Unit and mock-adapter integration tests | At least 85% statement+branch-aware coverage |
 
 The CI full-history scan reads `security/.gitleaksignore`, which contains
-**two exact historical fingerprints**, both for proven non-secret values:
+**three exact historical fingerprints**, all for proven non-secret values:
 
 - the synthetic redaction sentinel committed at
-  `tests/test_fixture_lifecycle.py:41` in the frozen FIXTURE-02 candidate; and
+  `tests/test_fixture_lifecycle.py:41` in the frozen FIXTURE-02 candidate;
 - the non-secret glossary phrase at `docs/TERMINOLOGY.md:294` in the frozen
   FIXTURE-03 candidate `aeedc46a8ad3e78fe0d93303de02f12be7f9ec86`, which the
-  `generic-api-key` heuristic matched before the wording was clarified.
+  `generic-api-key` heuristic matched before the wording was clarified; and
+- the synthetic E2E boundary-redaction sentinel at
+  `tests/test_fixture_e2e_report.py:1756` in the frozen FIXTURE-05 candidate
+  `80dbe2c7d9c2374b6e4af590cc61adec9fea57f5`.
 
-Neither value is a credential. Each ignore entry is commit-, file-, line-,
+None of these values is a credential. Each ignore entry is commit-, file-, line-,
 rule- and fingerprint-specific; no wildcard, file-wide, rule-wide or
 commit-wide exception is authorized. Any additional finding requires
 diagnosis and a reviewed fix, not a broader allowlist.

@@ -32,7 +32,7 @@ See [Diagnostics](DIAGNOSTICS.md) for category selection and detail options.
 CLI flag. The authoring guide is discovered automatically unless an explicit
 path is selected. Execution initiates real agent and GitHub actions.
 
-## Fixture declarations (FIXTURE-02 through FIXTURE-04; public execution not yet available)
+## Fixture declarations and workflow selection (FIXTURE-02 through FIXTURE-05; public execution not yet available)
 
 Named `[fixtures.<id>]` definitions and optional roadmap `### Fixtures`
 requirements have strict static validation. FIXTURE-02 adds an internal
@@ -48,12 +48,30 @@ foreign-resource safety. FIXTURE-04 adds an internal-only native coding
 boundary: an explicitly injected runtime may prepare one fresh fixture set per
 `CODE`/`CODE_FIXUP` Step Attempt, qualify the selected Codex or Pi CLI, deliver
 only validated exports to that child and clean up after proven process exit.
-These increments add no configuration key, CLI option or public execution path.
-The CLI never constructs the internal runtime, so fixture-enabled
-`run`/`resume` still fail with `FIXTURE_EXECUTION_UNAVAILABLE`, and fixture-free
-configurations are unaffected. The [fixture architecture](FIXTURE_ARCHITECTURE.md) contains
-validated Compose and external RustFS examples, the provider contracts,
-future `--fixtures` selection, and standalone lifecycle commands.
+FIXTURE-05 adds the `--fixtures IDS` option to both `grind run` and
+`grind resume` (including eligible `resume --ci` and `resume --reconcile-base`).
+It accepts one comma-separated list of exact fixture IDs, trims surrounding
+whitespace, rejects empty elements, malformed or duplicate-supplied flags and
+reserved/invalid IDs, and stably deduplicates exact IDs. The effective
+selection is the stable unique union of the currently pinned roadmap
+`### Fixtures` order, previously admitted CLI additions for that PR Cycle in
+first-seen order, and additions supplied by the current invocation. Selection
+never subtracts a roadmap requirement, is persisted under the PR entry before
+`_begin_attempt` or any fixture/provider effect, and is copied into each newly
+admitted attempt's immutable list. A later invocation without `--fixtures`
+retains previously admitted additions for the unfinished PR Cycle; additions do
+not transfer to another PR Cycle or a forced replacement cycle. Explicit
+stopped PLAN/REPLAN resume may atomically add ordered suffix fixture
+requirements to the active roadmap PR, with or without appended allowed paths;
+removal, reordering, insertion before an existing ID and earlier/started PR
+changes remain refused. The CLI still never constructs the internal fixture
+runtime, so public `run`/`resume` with any effective fixture requirement,
+supplied `--fixtures`, or nonempty fixture configuration fails with
+`FIXTURE_EXECUTION_UNAVAILABLE` before workflow state or fixture effects.
+Fixture-free configurations are unaffected. The
+[fixture architecture](FIXTURE_ARCHITECTURE.md) contains validated Compose and
+external RustFS examples, provider contracts, selection semantics and
+standalone lifecycle commands.
 
 External definitions may include a strict `settings.isolation` table:
 

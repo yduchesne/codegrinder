@@ -19,6 +19,7 @@ from . import (
 )
 from .coding_reports import CodingReportError, verified_report
 from .fixture_coding import cleaned_pre_admission_retry
+from . import fixture_selection
 from .fixture_lifecycle import (
     SCHEMA_V2, FixtureLifecycleError, FixturePhase, FixtureRecovery,
 )
@@ -1115,16 +1116,12 @@ class RecoveryCoordinator:
     def _fixture_verify_linked(self, pid: str, pr: dict, record: dict) -> bool:
         if getattr(self.c, "fixture_runtime", None) is None:
             return False
-        return bool(
-            pr.get("fixtures")
-            or any(
-                record.get(key) is not None
-                for key in (
-                    CLAIM_KEY, "fixture_operation", "fixture_verify_admission",
-                    "fixture_verify_failure", PENDING_KEY,
-                )
-            )
-        )
+        try:
+            return fixture_selection.fixture_link(self.c, pid, pr, record)
+        except fixture_selection.FixtureSelectionError as exc:
+            from .engine import StopWorkflow
+
+            raise StopWorkflow(str(exc)) from None
 
     def _validate_pending_changed_verify(self, pr: dict, record: dict, entry: dict) -> None:
         pid = pr["id"]
@@ -1396,6 +1393,12 @@ class RecoveryCoordinator:
 
     def reconcile(self) -> None:
         """No agent is invoked until all RUNNING attempts have been resolved."""
+        try:
+            fixture_selection.validate_orchestrator_state(self.c)
+        except fixture_selection.FixtureSelectionError as exc:
+            from .engine import StopWorkflow
+
+            raise StopWorkflow(str(exc)) from None
         self._reconcile_workflow_fixtures()
         for pr in self.c.config["prs"]:
             pid = pr["id"]

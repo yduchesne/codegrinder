@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from .atomic_store import atomic_json
-from . import runner_lock
+from . import runner_lock, fixture_selection
 from .roadmap import (
     parse_roadmap, roadmap_definition_sha256, roadmap_input_status, legacy_roadmap_definitions,
     check_command, is_host_only_check, validate_check_commands,
@@ -440,10 +440,12 @@ class DefaultOrchestrator:
         roadmap_bytes = self.roadmap.read_bytes()
         self.config = parse_roadmap(utf8(roadmap_bytes).replace("\r\n", "\n").replace("\r", "\n"))
         validate_roadmap(self.config)
-        # FIXTURE-01 parses declarations but cannot run them. Never silently
-        # execute a roadmap with fixture requirements before integration.
+        # Public fixture execution remains disabled: any effective requirement,
+        # supplied selection or nonempty fixture configuration must refuse
+        # before workflow state or fixture effects.
         if fixture_runtime is None and (
-            context.fixture_specs or any("fixtures" in pr for pr in self.config["prs"])
+            context.fixture_specs or context.fixture_selection
+            or any("fixtures" in pr for pr in self.config["prs"])
         ):
             raise StopWorkflow("FIXTURE_EXECUTION_UNAVAILABLE: fixture declarations are not executable until fixture lifecycle integration is complete")
         self.hash = hashlib.sha256(roadmap_bytes).hexdigest()
@@ -482,6 +484,12 @@ class DefaultOrchestrator:
                     raise StopWorkflow(f"ROADMAP_CHANGED: {exc}; use explicit resume for a compatible blocked-planning amendment") from exc
             elif input_status == "INVALID":
                 raise StopWorkflow("ROADMAP_CHANGED: invalid saved definition pin")
+            try:
+                fixture_selection.validate_orchestrator_state(self)
+            except fixture_selection.FixtureSelectionError as exc:
+                raise StopWorkflow(str(exc)) from None
+            if fixture_runtime is None and fixture_selection.any_saved_effective(self.state):
+                raise StopWorkflow("FIXTURE_EXECUTION_UNAVAILABLE: fixture declarations are not executable until fixture lifecycle integration is complete")
             if context.roadmap_decomposition is not None and self.pending_roadmap_amendment is None:
                 raise StopWorkflow("ROADMAP_DECOMPOSITION_NO_CHANGE: if already admitted, use grind run")
             if not saved_guide_valid(self.state):
@@ -1027,12 +1035,18 @@ class DefaultOrchestrator:
         if type(counter) is not int or counter < 0:
             raise StopWorkflow("EXECUTION_COUNTER_INVALID")
         counter += 1
+        try:
+            effective_fixtures = fixture_selection.current_effective(self, pid)
+        except fixture_selection.FixtureSelectionError as exc:
+            raise StopWorkflow(str(exc)) from None
         record = {
             "id": f"{pid}-{counter:08d}", "pr_id": pid, "stage": stage,
             "status": "RUNNING", "started_at": utcnow(), "baseline": None,
             "launch_state": "NOT_STARTED", "process": None, "result": None,
             "recovery": None,
         }
+        if effective_fixtures:
+            record["fixture_ids"] = list(effective_fixtures)
         if isinstance(old, dict) and old.get("stage") == stage:
             if protocol_retry.is_failure(old):
                 # FAILED replacement already required live retry authorization.
@@ -1121,9 +1135,13 @@ class DefaultOrchestrator:
 
         try:
             checked = validate_selection(selection)
+            fixture_selection.current_effective(self, pid)
+            fixture_selection.validate_attempt_selection(self, pid, requirements)
         except FixtureSourceError as exc:
             raise FixtureCodingError(f"{exc.code}: {exc.detail}") from None
-        self._update_attempt(pid, **{CLAIM_KEY: {
+        except fixture_selection.FixtureSelectionError as exc:
+            raise FixtureCodingError(str(exc)) from None
+        claim = {
             "operation_id": attempt_id,
             "pr_id": pid,
             "stage": stage,
@@ -1134,7 +1152,13 @@ class DefaultOrchestrator:
                 "common_directory": str(checked.common_directory),
                 "commit": checked.commit,
             },
-        }})
+        }
+        record = self.entry(pid).get("execution")
+        if isinstance(record, dict) and record.get("id") == attempt_id:
+            existing = record.get(CLAIM_KEY)
+            if existing is not None and existing != claim:
+                raise FixtureCodingError("FIXTURE_RECORD_INVALID: fixture claim conflicts with the admitted attempt")
+        self._update_attempt(pid, **{CLAIM_KEY: claim})
 
     def _fixture_operation_cleaned(
         self, pid: str, attempt_id: str, *, require_claimed: bool = False,
@@ -1456,11 +1480,17 @@ class DefaultOrchestrator:
         return result
 
     def _fixture_requirements(self, pid: str) -> list[str]:
-        for pr in self.config["prs"]:
-            if pr["id"] == pid:
-                value = pr.get("fixtures", [])
-                return value if isinstance(value, list) else []
-        return []
+        entry = self.state.get("prs", {}).get(pid)
+        if not isinstance(entry, dict):
+            return []
+        record = entry.get("execution")
+        try:
+            admitted = fixture_selection.attempt_or_claim_fixture_ids(entry, record)
+            if admitted is not None:
+                return list(admitted)
+            return list(fixture_selection.current_effective(self, pid))
+        except fixture_selection.FixtureSelectionError as exc:
+            raise StopWorkflow(str(exc)) from None
 
     def _validate_coding_result(
         self, pid: str, kind: str, attempt_id: str, selected: dict | None,
@@ -2430,6 +2460,14 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             self._update_attempt(pid, fixture_operation=outcome.redacted)
         except BaseException as exc:
             self._record_fixture_failure(pid, exc, session)
+            quiesce_interrupt = captured.get("quiesce_error")
+            if (
+                isinstance(quiesce_interrupt, (KeyboardInterrupt, SystemExit))
+                and getattr(exc, "code", None) in (
+                    "FIXTURE_WORKLOAD_ACTIVE", "FIXTURE_WORKLOAD_UNKNOWN",
+                )
+            ):
+                raise quiesce_interrupt
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             if isinstance(exc, StepExecutionError):
@@ -3070,8 +3108,12 @@ Original guide sources in priority order:
         if base_reconciliation.KEY in self.entry(pid):
             base_reconciliation.check_candidate(self, pid, self.wt(pid))
             validate_paths(base_reconciliation.modified_paths(self, pid, self.wt(pid)), pr["allowed_paths"])
-            if stage == "VERIFY":
-                base_reconciliation.stage_for_verify(self, pid, self.wt(pid))
+        try:
+            fixture_selection.admit_selection(self, pid)
+        except fixture_selection.FixtureSelectionError as exc:
+            raise StopWorkflow(str(exc)) from None
+        if base_reconciliation.KEY in self.entry(pid) and stage == "VERIFY":
+            base_reconciliation.stage_for_verify(self, pid, self.wt(pid))
         self._stage_authentication(pid, stage)
         self._begin_attempt(pid, stage)
         try:
@@ -3394,7 +3436,10 @@ Original guide sources in priority order:
                     following = self.next_pr()
                     if following is None or following["id"] != pr_id:
                         raise StopWorkflow("BASE_RECONCILIATION_NOT_NEXT_PR")
-                    base_reconciliation.admit(self, pr, resume_prompt)
+                    base_reconciliation.admit(
+                        self, pr, resume_prompt,
+                        on_admit=fixture_selection.selection_callback(self, pr_id),
+                    )
                 elif resume_hosted_ci:
                     assert pr_id is not None
                     self._check_authentication((GITHUB,), refresh=False, force=True)
@@ -3402,7 +3447,10 @@ Original guide sources in priority order:
                     self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()
                     self.reconcile_completed()
-                    hosted_ci.admit_resume(self, pr_id)
+                    hosted_ci.admit_resume(
+                        self, pr_id,
+                        on_admit=fixture_selection.selection_callback(self, pr_id),
+                    )
                 elif planning and (verification_recovery.operator_candidate(self.state["prs"].get(pr_id, {}))
                                    or blocker_handler.verify_deferred(self.state["prs"].get(pr_id, {}))):
                     assert pr_id is not None
@@ -3415,10 +3463,15 @@ Original guide sources in priority order:
                     self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()
                     self.reconcile_completed()
+                    selection_cb = fixture_selection.selection_callback(self, pr_id)
                     if blocker_handler.verify_deferred(self.entry(pr_id)):
-                        blocker_handler.resume_verify(self, pr_id, resume_prompt)
+                        blocker_handler.resume_verify(
+                            self, pr_id, resume_prompt, on_admit=selection_cb,
+                        )
                     else:
-                        verification_recovery.admit(self, pr, correction=resume_prompt)
+                        verification_recovery.admit(
+                            self, pr, correction=resume_prompt, on_admit=selection_cb,
+                        )
                 elif planning and coding_recovery.operator_candidate(self.state["prs"].get(pr_id, {})):
                     assert pr_id is not None
                     if amendment is not None or self.context.roadmap_decomposition is not None:
@@ -3427,7 +3480,10 @@ Original guide sources in priority order:
                     self._check_authentication((GITHUB,), refresh=False, force=True)
                     # The stopped turn is not an approved report or a transient outage.
                     # Admit only a pinned, operator-directed REPLAN on the existing PR.
-                    coding_recovery.admit(self, pr, correction=resume_prompt)
+                    coding_recovery.admit(
+                        self, pr, correction=resume_prompt,
+                        on_admit=fixture_selection.selection_callback(self, pr_id),
+                    )
                     self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()
                     self.reconcile_completed()
@@ -3456,20 +3512,34 @@ Original guide sources in priority order:
                     self.preflight()
                     self.reconcile_completed()
                     if amendment is None:
-                        admit_resume(self, pr_id, resume_prompt)
+                        admit_resume(
+                            self, pr_id, resume_prompt,
+                            on_admit=fixture_selection.selection_callback(self, pr_id),
+                        )
                     else:
                         # Recheck admissibility immediately before the shared
                         # atomic state save; no agent sees uncommitted pins.
                         def accept_amendment(record: dict) -> None:
+                            selected_pr(self.config, self.state, pr_id)
+                            prepared = fixture_selection.prepare_for_transition(
+                                self, pr_id, old_config=amendment.old_config,
+                                new_config=self.config,
+                            )
                             if amendment.decomposition is None and amendment.qualification is None:
-                                roadmap_amendment.compatible_changes(
+                                rechecked = roadmap_amendment.compatible_changes(
                                     amendment.old_config, self.config, self.state, pr_id,
                                 )
+                                if rechecked != (amendment.additions, amendment.added_fixtures,
+                                                 amendment.future):
+                                    raise roadmap_amendment.RoadmapAmendmentError(
+                                        "ROADMAP_AMENDMENT_CHANGED_DURING_ADMISSION"
+                                    )
                             # commit() revalidates initial-PLAN contract changes and
                             # pins the approved base refresh in the same admission save.
                             validate_paths(modified_paths(self.wt(pr_id), self.config["base_branch"]),
                                            old_pr["allowed_paths"])
                             roadmap_amendment.commit(self, amendment, record)
+                            fixture_selection.apply_prepared(self.entry(pr_id), prepared)
 
                         admit_resume(self, pr_id, resume_prompt, on_admit=accept_amendment)
                         self.pending_roadmap_amendment = None

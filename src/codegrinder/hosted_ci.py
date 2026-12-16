@@ -568,8 +568,10 @@ def validate_resume(orch: Any, pid: str, *, pending: bool = False) -> dict:
     return record
 
 
-def admit_resume(orch: Any, pid: str) -> None:
+def admit_resume(orch: Any, pid: str, *, on_admit: Any = None) -> None:
     record = validate_resume(orch, pid)
+    if on_admit is not None:
+        on_admit(record)
     entry = orch.entry(pid)
     entry.pop("stopped_reason", None)
     entry.pop("hosted_ci", None)

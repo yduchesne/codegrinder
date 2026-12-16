@@ -23,6 +23,14 @@ from .diagnostic_state import _read_state
 from .coding_diagnostics import diagnose
 from .recovery_guidance import infer_resume_pr, manual, rejected_command, workflow_hint
 from .run_logging import safe_error_code
+from .fixture_selection import normalize_cli_selection
+
+
+class _FixtureSelectionAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error("FIXTURE_SELECTION_INVALID: --fixtures may be supplied only once")
+        setattr(namespace, self.dest, values)
 
 
 class GuidanceParser(argparse.ArgumentParser):
@@ -64,6 +72,8 @@ def parser() -> argparse.ArgumentParser:
                      help="Override TOML and roadmap merge policy for this invocation")
     run.add_argument("--pr", metavar="PR_ID",
                      help="Run exactly one PR identified in the roadmap (exact ID, no spaces)")
+    run.add_argument("--fixtures", metavar="IDS", action=_FixtureSelectionAction,
+                     help="Add comma-separated fixture IDs to each PR Cycle admitted by this invocation")
     run.add_argument("-f", "--force", action="store_true",
                      help="With --pr only: supersede safe, stopped work and start a new isolated PLAN")
     run.add_argument("-g", "--guide", type=Path, metavar="PATH",
@@ -78,6 +88,8 @@ def parser() -> argparse.ArgumentParser:
     )
     resume.add_argument("--pr", metavar="PR_ID",
                         help="Exact stopped roadmap PR identifier (default: the unique eligible stopped PR)")
+    resume.add_argument("--fixtures", metavar="IDS", action=_FixtureSelectionAction,
+                        help="Add comma-separated fixture IDs to the resumed PR Cycle")
     supplemental = resume.add_mutually_exclusive_group()
     supplemental.add_argument("--prompt", metavar="CONTENT", help="Supplemental planning instructions (optional for an additive scope amendment)")
     supplemental.add_argument("--prompt-file", type=Path, metavar="PATH", help="UTF-8 file with supplemental instructions")
@@ -164,11 +176,20 @@ def state_directory(repo: Path, roadmap: Path) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
+    try:
+        args = parser().parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        return code if isinstance(code, int) else 2
     state_dir: Path | None = None
     recovery_options: tuple[str, ...] = ()
     configured_limits: dict | None = None
+    fixture_selection: tuple[str, ...] = ()
     try:
+        if args.command in ("run", "resume"):
+            fixture_selection = normalize_cli_selection(getattr(args, "fixtures", None))
         if args.command == "init":
             if args.conf is not None:
                 raise ConfigurationError("INIT_CONF_UNSUPPORTED: use grind init --dir DIR; init always seeds grind.toml")
@@ -186,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
             for flag, value in (("--roadmap", args.roadmap), ("--guide", args.guide), ("--merge-mode", args.merge_mode)):
                 if value is not None:
                     options.extend([flag, str(value)])
+            if args.command in ("run", "resume") and getattr(args, "fixtures", None) is not None:
+                options.extend(["--fixtures", ",".join(fixture_selection)])
             recovery_options = tuple(options)
         if args.command == "run" and args.force and args.pr is None:
             raise ConfigurationError("FORCE_REQUIRES_PR: -f/--force requires --pr")
@@ -268,6 +291,7 @@ def main(argv: list[str] | None = None) -> int:
                 configuration_legacy_prefix_sha256s=configuration.legacy_prefix_sha256s,
                 configuration_definition_data=configuration.definition_data,
                 fixture_specs=configuration.fixtures,
+                fixture_selection=fixture_selection,
                 reassessment_after_cycles=configuration.reassessment_after_cycles,
                 coding_settings=configuration.coding_settings,
                 preflight_settings=configuration.preflight_settings,

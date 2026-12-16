@@ -22,6 +22,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from fixture_child_diagnostics import (
+    ChildDiagnostic,
+    ChildDiagnosticError,
+    is_child_exit_reason,
+    safe_child_summary,
+    validate_embedded_child,
+)
 from fixture_e2e_schema import (
     DIAGNOSTIC_CAUSE_KEYS,
     DIAGNOSTIC_LOCATIONS,
@@ -61,6 +68,14 @@ _REASON_TOKEN = re.compile(r"[A-Z][A-Z0-9_]{0,79}")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _STATUSES = frozenset({"pass", "fail", "error", "skip", "xfail", "duplicate", "not-run"})
 _DIAGNOSTIC_STATUSES = frozenset({"fail", "error", "not-run", "duplicate"})
+_ENVIRONMENT_DIAGNOSTIC_CODES = {
+    "FIXTURE_PROVIDER_UNAVAILABLE": "GATE_PREREQUISITE_FAILED",
+    "FIXTURE_SOURCE_UNAVAILABLE": "GATE_PREREQUISITE_FAILED",
+    "FIXTURE_CONFIG_INVALID": "GATE_PREREQUISITE_FAILED",
+    "FIXTURE_WORKLOAD_LAUNCH_FAILED": "GATE_PROCESS_FAILURE",
+    "FIXTURE_TIMEOUT": "GATE_TIMEOUT",
+    "FIXTURE_INTERRUPTED": "GATE_SIGNALED",
+}
 _RECORD_KEYS = frozenset({
     "case_id", "node_id", "phase", "exception_type", "reason", "location",
     "file", "line", "frames", "fixture_phase", "error_code",
@@ -96,6 +111,7 @@ class Diagnostic:
     fixture_phase: str | None
     error_code: str | None
     cause: CauseDiagnostic | None = None
+    child: ChildDiagnostic | None = None
 
 
 @dataclass(frozen=True)
@@ -279,7 +295,7 @@ def _validate_record(data: object, required: Mapping[str, str]) -> Diagnostic:
     if (
         not isinstance(data, dict)
         or not _RECORD_KEYS <= set(data)
-        or not set(data) <= _RECORD_KEYS | {"cause"}
+        or not set(data) <= _RECORD_KEYS | {"cause", "child"}
     ):
         raise ReportError("diagnostic record is malformed")
     node_id = data["node_id"]
@@ -324,6 +340,14 @@ def _validate_record(data: object, required: Mapping[str, str]) -> Diagnostic:
     ):
         raise ReportError("diagnostic fixture error code is not allowlisted")
     cause = _validate_cause(data.get("cause"))
+    child: ChildDiagnostic | None = None
+    if "child" in data:
+        try:
+            child = validate_embedded_child(data["child"])
+        except ChildDiagnosticError:
+            raise ReportError("diagnostic child record is malformed") from None
+    if is_child_exit_reason(reason) and child is None:
+        raise ReportError("diagnostic child record is missing")
     return Diagnostic(
         node_id=node_id,
         case_id=case_id,
@@ -337,6 +361,7 @@ def _validate_record(data: object, required: Mapping[str, str]) -> Diagnostic:
         fixture_phase=fixture_phase,
         error_code=error_code,
         cause=cause,
+        child=child,
     )
 
 
@@ -436,6 +461,7 @@ def _verified_assertion_failure(receipts: Sequence[CaseReceipt]) -> bool:
             diagnostic is None
             or diagnostic.phase != "call"
             or diagnostic.exception_type != "AssertionError"
+            or is_child_exit_reason(diagnostic.reason)
         ):
             return False
         failed = True
@@ -463,6 +489,17 @@ def classify_gate(
     if aggregate_exit < 0 or 128 <= aggregate_exit <= 255:
         return GateClassification("ENVIRONMENT_FAILURE", "GATE_SIGNALED")
     if 1 <= aggregate_exit <= 123:
+        for receipt in receipts:
+            diagnostic = receipt.diagnostic
+            if (
+                receipt.status in ("fail", "error")
+                and diagnostic is not None
+                and diagnostic.error_code in _ENVIRONMENT_DIAGNOSTIC_CODES
+            ):
+                return GateClassification(
+                    "ENVIRONMENT_FAILURE",
+                    _ENVIRONMENT_DIAGNOSTIC_CODES[diagnostic.error_code],
+                )
         if _verified_assertion_failure(receipts):
             return GateClassification("TEST_FAILURE", "REQUIRED_CASE_ASSERTION_FAILED")
         return GateClassification("UNKNOWN", "GATE_RESULT_UNCLASSIFIED")
@@ -687,6 +724,8 @@ def _diagnostic_body(receipt: CaseReceipt) -> dict[str, object] | None:
                 {"file": file, "line": line} for file, line in cause.frames
             ],
         }
+    if diagnostic.child is not None:
+        body["child"] = diagnostic.child.payload()
     return body
 
 
@@ -742,6 +781,8 @@ def _stdout_diagnostic(receipt: CaseReceipt) -> str:
             "cause_reason=" + _bounded_stdout(cause.reason),
             f"cause_location={cause.location}:{cause.file}:{cause.line}",
         ])
+    if diagnostic.child is not None:
+        parts.append(safe_child_summary(diagnostic.child))
     return " ".join(parts)
 
 

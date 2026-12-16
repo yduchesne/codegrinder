@@ -1038,6 +1038,66 @@ is supplied and remains fail-closed; public fixture admission remains disabled.
 A kill between OS spawn and durable identity still has no trustworthy automatic
 cleanup proof and is retained for manual reconciliation.
 
+### Additive workflow fixture selection (FIXTURE-05)
+
+When an internal fixture runtime is injected, each active PR entry may retain
+one additive selection record
+`fixture_selection: {version: 1, cli_additions: [IDs], effective: [IDs]}`.
+`cli_additions` preserves unique operator additions in first admitted order;
+`effective` is the stable unique union of the currently pinned roadmap
+`### Fixtures`, those saved additions and any current invocation additions.
+The saved record is never created for a fixture-free entry with no roadmap
+requirements or CLI additions, preserving old state shape and execution.
+Saved records are validated for exact shape, version, list types, IDs,
+uniqueness and recomputed equality before recovery or new effects; malformed
+or contradictory records stop without normalization or a guessed fallback.
+An old entry without the record means no prior CLI additions.
+
+`grind run --fixtures` and `grind resume --fixtures` accept one comma list,
+trim element-adjacent whitespace, reject empty elements and invalid or
+repeated flags with a bounded sanitized `FIXTURE_SELECTION_INVALID`, and
+deduplicate exact IDs in first-seen order. The normalized tuple is explicit
+`WorkflowContext` input and is never part of `recovery_cli_options` execution
+identity; the canonical option is retained only for runnable recovery hints.
+For a full-roadmap run the invocation additions apply separately when each PR
+Cycle is selected; explicit `--pr` and resume affect only that cycle. Safe
+`--force` archives the old entry and starts the new cycle without transferring
+archived additions. A nonempty effective set requires validated named fixture
+definitions and collision-free exports before provider admission.
+
+Selection expansion enters the same atomic save as explicit planning resume,
+`resume --ci`, eligible coding/VERIFY correction or `--reconcile-base`
+admission, after that path's final live validation and only for eligible
+attempts. Ordinary selection is admitted after hold/completion/conflict and
+prior-operation recovery checks and before a new Step Attempt, worktree
+mutation or provisioning. Each newly admitted attempt records its effective
+ID list in the same authoritative save; fixture operation claims must match
+that admitted list. Historical attempts and journals retain their old lists.
+Recovery reconciles old operations before admitting a new flag and uses an
+admitted attempt/claim list rather than current entry selection or
+`pr.fixtures` alone when deciding fixture linkage.
+
+`roadmap_amendment.compatible_changes` also permits the stopped active PR's
+`fixtures` field to grow by an ordered suffix only (absent/empty to a nonempty
+list, or `[a,b]` to `[a,b,...]`), combined with additive allowed paths in one
+ordinary amendment. Existing IDs keep their positions; removal, reordering,
+insertion, duplicates, earlier/started PR changes and active contract or shared
+metadata changes remain refused. The amendment value, deterministic
+supplemental prompt and `roadmap_amendment_history` include `added_fixtures`
+alongside `added_allowed_paths`, old/new snapshots and prior proof. The
+comparison and source bytes are rechecked at commit; initial-PLAN check
+qualification and decomposition remain mutually exclusive with fixture
+changes. Newly admitted roadmap fixtures apply to future attempts only.
+
+Public `run`/`resume` with any effective requirement, supplied `--fixtures`,
+or nonempty fixture configuration continues to fail with
+`FIXTURE_EXECUTION_UNAVAILABLE` before state or fixture effects because the
+CLI injects no fixture runtime. `grind explain` reports saved selection IDs in
+state details without secrets, and recovery hints are explicitly advisory.
+Runnable `run`/`resume` hints retain the current invocation's canonical
+`--fixtures` option when supplied without implying new eligibility; read-only
+Inspect hints omit unsupported options so every advertised command parses.
+
 ## Read-only diagnostic collection
 
 The recovery guidance module (`recovery_guidance.py`) classifies saved checkpoint candidates using the existing recovery/admission predicates. Both execution refusals and the prominent `grind explain` recovery section use it. The renderer never edits state, acquires a workflow lock, executes agents, or substitutes for live recovery checks. The state-only view remains independent of the roadmap and guide; the overview also checks pinned input consistency. Only a supported candidate gets a command; manual reconciliation or waiting is explicit otherwise. Explicit CLI input/merge-policy flags are presentation context, not part of the execution identity.

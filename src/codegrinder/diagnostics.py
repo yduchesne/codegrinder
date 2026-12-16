@@ -27,6 +27,7 @@ from .recovery import (preflight_retry_candidate, process_status, verification_r
                        publication_recovery_candidate)
 from .preflight import preflight_failure_reason, safe_preflight_code
 from .step_results import StepResult
+from . import fixture_selection
 from .operator_resume import planning_resume_candidate
 from .hosted_ci import resume_candidate as ci_resume_candidate
 from .recovery_guidance import entry_hint, manual, roadmap_amendment_hint, workflow_hint
@@ -456,6 +457,13 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig, state_dir: Path |
         ])
     else:
         lines.append("  Last recorded step result: N/A (legacy or not started)")
+    fixture_sets = fixture_selection.saved_sets(entry)
+    if fixture_sets is None:
+        lines.append("  Saved fixture selection: INVALID (reconciliation required)")
+    elif any(fixture_sets):
+        cli_ids, effective_ids = fixture_sets
+        lines.append("  Saved CLI fixture additions: " + (", ".join(cli_ids) or "none"))
+        lines.append("  Saved effective fixture requirements: " + (", ".join(effective_ids) or "none"))
     counts = entry.get("step_attempt_counts")
     if isinstance(counts, dict):
         for phase in ("plan", "code", "review", "blocker"):

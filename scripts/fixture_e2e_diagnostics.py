@@ -30,6 +30,15 @@ from fixture_e2e_schema import (
     MAX_SOURCE_LINE,
     REPOSITORY_ROOTS,
 )
+from fixture_child_diagnostics import (
+    ChildDiagnostic,
+    RUNTIME_CHILD_EXIT_ATTRIBUTE,
+    WORKFLOW_CHILD_EXIT_ATTRIBUTE,
+    child_diagnostic_for_exception,
+    child_exit_marker,
+    safe_child_summary,
+    validate_embedded_child,
+)
 
 _ROOT = Path(__file__).resolve().parents[1]
 _REQUIRED_OPTION = "--fixture-required-test"
@@ -52,6 +61,10 @@ _SKIPPED_TOKENS = {
 }
 
 _STATE: dict[str, object] = {"required": (), "errors": []}
+_H14_CASE_ID = "test_h14_workflow_cancellation_before_and_after_launch"
+_MIN_RETURN_CODE = -255
+_MAX_RETURN_CODE = 255
+_UNSET = object()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -140,6 +153,45 @@ def _failure_category(exc: BaseException) -> str:
     if isinstance(exc, AssertionError):
         return "ASSERTION_FAILED"
     return "EXCEPTION_RAISED"
+
+
+def _valid_child_code(code: object) -> int | None:
+    if type(code) is not int or not _MIN_RETURN_CODE <= code <= _MAX_RETURN_CODE:
+        return None
+    return code
+
+
+def _child_exit_evidence(
+    item: pytest.Item, phase: str, exc: BaseException,
+) -> tuple[str | None, ChildDiagnostic | None]:
+    """Retain only validated unexpected-child-exit markers and safe records."""
+    if not isinstance(exc, AssertionError) or phase != "call":
+        return None, None
+    if item.nodeid.rsplit("::", 1)[-1] == _H14_CASE_ID:
+        try:
+            code = getattr(exc, WORKFLOW_CHILD_EXIT_ATTRIBUTE, _UNSET)
+        except Exception:
+            return "ASSERTION_FAILED", None
+        valid = _valid_child_code(code)
+        if valid is None:
+            return "ASSERTION_FAILED", None
+        return (
+            child_exit_marker("workflow", valid),
+            child_diagnostic_for_exception(exc, "workflow", valid),
+        )
+    try:
+        code = getattr(exc, RUNTIME_CHILD_EXIT_ATTRIBUTE, _UNSET)
+    except Exception:
+        return None, None
+    if code is _UNSET:
+        return None, None
+    valid = _valid_child_code(code)
+    if valid is None:
+        return None, None
+    return (
+        child_exit_marker("runtime", valid),
+        child_diagnostic_for_exception(exc, "runtime", valid),
+    )
 
 
 def _exception_type(exc: BaseException) -> str:
@@ -237,12 +289,15 @@ def _build_record(
     reason, location, relative, line, frames = _reason_and_location(
         item, exc, excinfo.tb,
     )
+    override, child = _child_exit_evidence(item, report.when, exc)
+    if override is not None:
+        reason = override
     exception_type = _exception_type(exc)
     fixture_phase, error_code = _lifecycle_evidence(exc, item)
     case_id = report.nodeid.rsplit("::", 1)[-1]
     if _CASE_ID.fullmatch(case_id) is None:
         raise RuntimeError("case identity is invalid")
-    return {
+    record = {
         "case_id": case_id,
         "node_id": report.nodeid,
         "phase": report.when,
@@ -256,6 +311,9 @@ def _build_record(
         "error_code": error_code,
         "cause": _cause_record(item, exc),
     }
+    if child is not None:
+        record["child"] = child.payload()
+    return record
 
 
 def _write_record(directory: Path, record: dict[str, object]) -> None:
@@ -302,7 +360,14 @@ def _safe_summary(record: dict[str, object]) -> str:
             f"cause_location={cause.get('location')}:"
             f"{cause.get('file')}:{cause.get('line')}"
         )
-    return _bounded_text("; ".join(parts), 900)
+    if "child" in record:
+        try:
+            child = validate_embedded_child(record["child"])
+        except Exception:
+            parts.append("child=DIAGNOSTIC_UNAVAILABLE")
+        else:
+            parts.append(safe_child_summary(child))
+    return _bounded_text("; ".join(parts), 1400)
 
 
 def _replace_failed_report(report: pytest.TestReport, text: str) -> None:

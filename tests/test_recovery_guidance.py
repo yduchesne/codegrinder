@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
@@ -76,6 +77,108 @@ class TestRecoveryHint(unittest.TestCase):
             hint = self.assert_action(legacy, "ci", code)
             self.assertEqual("grind resume --pr PR-001 --ci", hint.command())
 
+
+    def parse_command_line(self, lines, prefix):
+        line = next(line for line in lines if line.startswith(prefix))
+        tokens = shlex.split(line[len(prefix):].strip())
+        self.assertEqual("grind", tokens[0], tokens)
+        return tokens[1:]
+
+    def test_generated_hints_accept_their_own_options_and_filter_fixtures_for_inspect(self):
+        options = (
+            "--conf", "my config.toml",
+            "--roadmap", "road maps/road map.md",
+            "--guide", "guides/my guide.md",
+            "--merge-mode", "auto",
+            "--fixtures", "rustfs,etcd",
+        )
+        inspect_tokens = [
+            "explain", "-c", "state", "-d",
+            "--conf", "my config.toml",
+            "--roadmap", "road maps/road map.md",
+            "--guide", "guides/my guide.md",
+            "--merge-mode", "auto",
+        ]
+
+        # Runnable advice keeps the canonical fixture selection and parses.
+        run_hint = guidance.entry_hint(PID, {"stage": "WAIT_MERGE"})
+        self.assertEqual("grind run " + shlex.join(options), run_hint.command(options))
+        run_lines = run_hint.lines(options)
+        run_tokens = self.parse_command_line(run_lines, "  Recommended command:")
+        self.assertEqual("grind run " + shlex.join(options), "grind " + shlex.join(run_tokens))
+        run_args = cli.parser().parse_args(run_tokens)
+        self.assertEqual("run", run_args.command)
+        self.assertEqual(Path("my config.toml"), run_args.run_conf)
+        self.assertEqual(Path("road maps/road map.md"), run_args.roadmap)
+        self.assertEqual(Path("guides/my guide.md"), run_args.guide)
+        self.assertEqual("auto", run_args.merge_mode)
+        self.assertEqual("rustfs,etcd", run_args.fixtures)
+        inspect_tokens_from_run = self.parse_command_line(run_lines, "  Inspect:")
+        self.assertEqual(inspect_tokens, inspect_tokens_from_run)
+        inspect_args = cli.parser().parse_args(inspect_tokens_from_run)
+        self.assertEqual("explain", inspect_args.command)
+        self.assertEqual(["state"], inspect_args.category)
+        self.assertTrue(inspect_args.details)
+        self.assertEqual(Path("my config.toml"), inspect_args.explain_conf)
+        self.assertEqual(Path("road maps/road map.md"), inspect_args.roadmap)
+        self.assertEqual(Path("guides/my guide.md"), inspect_args.guide)
+        self.assertEqual("auto", inspect_args.merge_mode)
+        self.assertNotIn("--fixtures", inspect_tokens_from_run)
+        self.assertNotIn("rustfs,etcd", inspect_tokens_from_run)
+
+        plan_hint = guidance.entry_hint(PID, stopped("PLAN", "BLOCKED", "PLANNING_BLOCKED: private"))
+        plan_tokens = self.parse_command_line(plan_hint.lines(options), "  Recommended command:")
+        plan_args = cli.parser().parse_args(plan_tokens)
+        self.assertEqual(("resume", PID, "rustfs,etcd"),
+                         (plan_args.command, plan_args.pr, plan_args.fixtures))
+        self.assertEqual(Path("correction.md"), plan_args.prompt_file)
+        self.assertEqual(inspect_tokens, self.parse_command_line(plan_hint.lines(options), "  Inspect:"))
+
+        ci_hint = guidance.entry_hint(PID, stopped("REVIEW", "STOP", "REVIEW_STOP: pending"))
+        ci_tokens = self.parse_command_line(ci_hint.lines(options), "  Recommended command:")
+        ci_args = cli.parser().parse_args(ci_tokens)
+        self.assertEqual("resume", ci_args.command)
+        self.assertTrue(ci_args.ci)
+        self.assertEqual("rustfs,etcd", ci_args.fixtures)
+        self.assertEqual(inspect_tokens, self.parse_command_line(ci_hint.lines(options), "  Inspect:"))
+
+        # Diagnose keeps only its own supported overrides, and still parses with fixtures supplied.
+        coding_entry = {
+            "stage": "STOPPED",
+            "stopped_reason": "CodexCodingError: CODEX_CODING_TURN_FAILED",
+            "execution": {"stage": "CODE", "status": "FAILED",
+                          "reason_code": "CODEX_CODING_TURN_FAILED"},
+        }
+        coding_hint = self.assert_action(coding_entry, "coding", "CODING_OPERATOR_CORRECTION_REQUIRED")
+        coding_lines = coding_hint.lines(options)
+        diagnose_tokens = self.parse_command_line(coding_lines, "  Diagnose failed coding:")
+        diagnose_args = cli.parser().parse_args(diagnose_tokens)
+        self.assertEqual("diagnose", diagnose_args.command)
+        self.assertEqual(PID, diagnose_args.pr)
+        self.assertEqual(Path("my config.toml"), diagnose_args.diagnose_conf)
+        self.assertEqual(Path("road maps/road map.md"), diagnose_args.roadmap)
+        self.assertFalse(hasattr(diagnose_args, "guide"))
+        self.assertFalse(hasattr(diagnose_args, "merge_mode"))
+        self.assertNotIn("--fixtures", diagnose_tokens)
+        self.assertNotIn("--guide", diagnose_tokens)
+        self.assertNotIn("--merge-mode", diagnose_tokens)
+        self.assertEqual(inspect_tokens, self.parse_command_line(coding_lines, "  Inspect:"))
+
+        # Plain, manual and wait hints still emit parseable or absent commands as appropriate.
+        plain = self.parse_command_line(
+            guidance.entry_hint(PID, {"stage": "WAIT_MERGE"}).lines(), "  Inspect:")
+        self.assertEqual(["explain", "-c", "state", "-d"], plain)
+        self.assertEqual("explain", cli.parser().parse_args(plain).command)
+        manual_hint = guidance.manual("BLOCKED", "Resolve the block.", PID)
+        manual_lines = manual_hint.lines(options)
+        self.assertFalse(any(line.startswith("  Recommended command:") for line in manual_lines))
+        self.assertEqual(inspect_tokens, self.parse_command_line(manual_lines, "  Inspect:"))
+        wait_hint = guidance.entry_hint(PID, running(process={"pid": 123}))
+        with patch.object(guidance, "process_status", return_value="ACTIVE"):
+            wait_hint = guidance.entry_hint(PID, running(process={"pid": 123}))
+        wait_lines = wait_hint.lines(options)
+        self.assertFalse(any(line.startswith("  Recommended command:") for line in wait_lines))
+        self.assertEqual(inspect_tokens, self.parse_command_line(wait_lines, "  Inspect:"))
 
     def test_verify_operator_selection_and_pending_hint(self):
         entry = failed("VERIFY", "VERIFY_CHECK_UNCLASSIFIED")

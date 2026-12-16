@@ -747,7 +747,8 @@ def _verify_feedback(orch: Any, pid: str, source: dict, event: dict,
 
 
 def _admit_verify_replan(orch: Any, pid: str, source: dict, event: dict,
-                         correction: bytes | None = None) -> None:
+                         correction: bytes | None = None, *,
+                         on_admit: Any = None) -> None:
     from .engine import AttemptBudgetBlocked, StopWorkflow
     from .operator_resume import validate_prompt
 
@@ -772,6 +773,8 @@ def _admit_verify_replan(orch: Any, pid: str, source: dict, event: dict,
                             + event["attempt_id"]}
     if VERIFY_REPLAN_KEY in entry:
         raise ResumeError("VERIFY_BLOCKER_DUPLICATE_ADMISSION")
+    if on_admit is not None:
+        on_admit(orch.entry(pid).get("execution"))
     entry[VERIFY_REPLAN_KEY] = receipt
     if not explicit:
         entry.setdefault("blocker_results", []).append(event)
@@ -780,11 +783,12 @@ def _admit_verify_replan(orch: Any, pid: str, source: dict, event: dict,
                        transition_details=transition)
 
 
-def resume_verify(orch: Any, pid: str, correction: bytes | None) -> None:
+def resume_verify(orch: Any, pid: str, correction: bytes | None, *,
+                  on_admit: Any = None) -> None:
     if not verify_deferred(orch.entry(pid)) or correction is None:
         raise ResumeError("RESUME_VERIFY_CORRECTION_REQUIRED: supply --prompt or --prompt-file")
     source, event = _finalized(orch, pid)
-    _admit_verify_replan(orch, pid, source, event, correction)
+    _admit_verify_replan(orch, pid, source, event, correction, on_admit=on_admit)
 
 
 def retry_deferred_verify(orch: Any, pid: str) -> None:

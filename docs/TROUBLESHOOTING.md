@@ -721,8 +721,15 @@ and `grind explain -c state -d`. See the
 `bash scripts/test-fixtures.sh` fails closed and prints `FIXTURE GATE FAILED`
 for a missing runtime, wrong Podman version, non-rootless operation, an
 unavailable pinned image or a mandatory case that was not collected or skipped.
-Correct the host prerequisite rather than bypassing the script; never substitute
-a mutable tag, run a privileged container, or add a skip. See
+When `CODEGRINDER_CHECK_ARTIFACT_DIR` is supplied, the gate retains a sanitized
+per-case receipt and a validated `result.json` there while keeping raw pytest
+and child output in a transient private workspace. An unexpected fixture-child
+exit with a safe child diagnostic remains `UNKNOWN` until independent evidence
+establishes a source or harness defect; a missing or malformed child record is
+reported as unavailable and is never treated as a pass. Correct the host
+prerequisite or inspect the retained safe evidence rather than bypassing the
+script; never substitute a mutable tag, run a privileged container, or add a
+skip. See
 [Installation](INSTALLATION.md#fixture-runtime-qualification) for the exact
 versions and helper packages.
 
@@ -881,6 +888,36 @@ pending-result positive/negative proof versus incomplete or altered evidence,
 and changed current inputs or missing original pins. A missing, skipped,
 xfailed or malformed mandatory case fails the gate. Public fixture-enabled
 `run`/`resume` remains disabled and reports `FIXTURE_EXECUTION_UNAVAILABLE`.
+
+## Workflow fixture selection and amendment recovery
+
+`grind run --fixtures IDS` and `grind resume --fixtures IDS` accept one
+comma-separated list with surrounding element whitespace trimmed and stable
+deduplication. Invalid, empty, reserved or repeated flags stop with bounded
+`FIXTURE_SELECTION_INVALID` diagnostics before state creation and never echo
+arbitrary input. Effective order is roadmap requirements, prior admitted CLI
+additions for that PR Cycle, then current additions; additions never subtract
+requirements or transfer across PR Cycles. The normalized selection is saved
+under the PR entry before a new attempt or provider effect, and each attempt
+journal records its admitted list. Plain `grind run` after interruption keeps
+admitted additions for the unfinished cycle. Malformed, contradictory or
+displaced saved selection and conflicting fixture claims stop before provider
+or check children; preserve and inspect state rather than guessing IDs.
+Recovery uses the historical attempt/claim list, so a later additive selection
+does not reinterpret an earlier smaller operation.
+
+Explicit stopped PLAN/REPLAN resume (including finalized BLOCKER deferral) can
+atomically add ordered suffix fixture IDs to the roadmap, optionally together
+with appended allowed paths. Removal, reordering, insertion before an existing
+ID, duplicates, earlier/started PR edits and active contract changes are
+refused with old pins unchanged; future-only edits still require a real
+supplemental prompt. Recovery hints are advisory, runnable hints retain
+canonical invocation overrides including `--fixtures`, read-only Inspect hints
+omit unsupported options so advertised commands parse, and hints do not
+authorize execution. Public
+fixture execution remains disabled: valid `--fixtures`, roadmap `### Fixtures`
+or nonempty fixture configuration still fails with
+`FIXTURE_EXECUTION_UNAVAILABLE` before state or fixture effects.
 
 ## Official external CLI reference
 

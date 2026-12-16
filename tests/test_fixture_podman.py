@@ -10,6 +10,7 @@ import dataclasses
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -1858,6 +1859,12 @@ def _run_fixture_script(
     scripts.mkdir(parents=True)
     script = scripts / "test-fixtures.sh"
     script.write_text(source, encoding="utf-8")
+    for module in (
+        "fixture_gate.py", "fixture_e2e_diagnostics.py",
+        "fixture_e2e_schema.py", "fixture_e2e_report.py",
+        "fixture_child_diagnostics.py",
+    ):
+        shutil.copyfile(SCRIPTS / module, scripts / module)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     podman = bin_dir / "podman"
@@ -1883,7 +1890,34 @@ def _run_fixture_script(
     os.chmod(podman, 0o755)
     uv = bin_dir / "uv"
     uv.write_text(
-        "#!/bin/sh\necho \"UV_CALLED $*\" >> \"$UV_LOG\"\nexit 0\n",
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "with open(os.environ['UV_LOG'], 'a', encoding='utf-8') as handle:\n"
+        "    handle.write('UV_CALLED ' + ' '.join(args) + '\\n')\n"
+        "if args[:1] == ['run']:\n"
+        "    args = args[1:]\n"
+        "if args[:1] == ['--no-sync']:\n"
+        "    args = args[1:]\n"
+        "if args[:1] == ['pytest']:\n"
+        "    required = []\n"
+        "    index = 0\n"
+        "    while index < len(args):\n"
+        "        if args[index] == '--fixture-required-test':\n"
+        "            required.append(args[index + 1]); index += 2\n"
+        "        else:\n"
+        "            index += 1\n"
+        "    junit = next(a.split('=', 1)[1] for a in args if a.startswith('--junitxml='))\n"
+        "    cases = []\n"
+        "    for nodeid in required:\n"
+        "        file_part, rest = nodeid.split('::', 1)\n"
+        "        symbols = rest.split('::')\n"
+        "        module = file_part[:-3].replace('/', '.')\n"
+        "        classname = '.'.join([module, *symbols[:-1]])\n"
+        "        cases.append(f'<testcase classname=\"{classname}\" name=\"{symbols[-1]}\" time=\"0.01\" />')\n"
+        "    pathlib.Path(junit).write_text('<testsuites><testsuite>' + ''.join(cases) + '</testsuite></testsuites>', encoding='utf-8')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(0)\n",
         encoding="utf-8",
     )
     os.chmod(uv, 0o755)
@@ -1894,6 +1928,8 @@ def _run_fixture_script(
         PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         UV_LOG=str(log),
     )
+    env.pop("CODEGRINDER_CHECK_ARTIFACT_DIR", None)
+    env.pop("CODEGRINDER_FIXTURE_RUNTIME_EVIDENCE", None)
     result = subprocess.run(
         ["bash", str(script)], capture_output=True, text=True, cwd=root, env=env
     )

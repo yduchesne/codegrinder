@@ -2163,3 +2163,153 @@ def test_coding_signal_after_admission_live_identity_is_retained(
                 while process_status(identity) != "EXITED" and time.monotonic() < deadline:
                     time.sleep(0.05)
             _forget_worktree(repo.root, "P1")
+
+
+def test_verify_observation_interrupt_propagates_without_verify_result(
+    tmp_path, monkeypatch,
+):
+    _patch_scope(monkeypatch)
+    case = tmp_path / "case"
+    case.mkdir()
+    repo = make_repo(case)
+    provider = FakeExternalProvider()
+    runtime = _runtime(case, repo, provider, _ambient("http://127.0.0.1:1"))
+    orchestrator = _orchestrator(
+        case, repo, _spec(), runtime, RecordingCoder(), checks=["true"],
+    )
+    orchestrator.transition("P1", "VERIFY", "test")
+    orchestrator._begin_attempt("P1", "VERIFY")
+    orchestrator._capture_baseline("P1", repo.root)
+    attempt_id = orchestrator.entry("P1")["execution"]["id"]
+    identity = {
+        "pid": 4242,
+        "boot_id": "12345678-1234-4234-8234-123456789abc",
+        "start_ticks": "77",
+    }
+    with engine.single_runner(case / "state"):
+        session = _prepare_ready_operation(
+            orchestrator, runtime, repo, "P1", "VERIFY",
+        )
+        provider.calls.clear()
+        state_file = case / "state" / "state.json"
+        before_state = state_file.read_bytes()
+        observed: list[object] = []
+        admitted: list[bool] = []
+
+        def observe(observed_identity):
+            observed.append(observed_identity)
+            raise KeyboardInterrupt()
+
+        with pytest.raises(KeyboardInterrupt):
+            session.run_workload(
+                qualify=lambda connections: None,
+                admit=lambda: admitted.append(True),
+                launch=lambda: identity,
+                quiesce=lambda observed_identity, timeout: None,
+                observe=observe,
+            )
+        assert observed == [identity]
+        assert admitted == [True]
+        assert provider.calls == []
+        assert state_file.read_bytes() == before_state
+        entry = json.loads(state_file.read_text(encoding="utf-8"))["prs"]["P1"]
+        assert entry["stage"] == "VERIFY"
+        assert entry["execution"]["id"] == attempt_id
+        assert not any(
+            item.get("verdict") == "CHECKS_PASSED"
+            for item in entry.get("step_results", [])
+        )
+        assert all(item.get("to") != "PUBLISH" for item in entry.get("history", []))
+        operation = FixtureStore(case / "state").read_operation(attempt_id)
+        assert operation is not None
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+        assert operation["error"]["code"] == "FIXTURE_INTERRUPTED"
+        assert operation["workload"] == {"launched": True, "process": identity}
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_redacted_operation_record_propagates_interrupt(interrupt):
+    from codegrinder.fixture_coding import redacted_operation_record
+
+    class Interrupted:
+        def redacted(self):
+            raise interrupt("fixture-secret-sentinel")
+
+    with pytest.raises(interrupt):
+        redacted_operation_record(Interrupted())
+
+    class Broken:
+        def redacted(self):
+            raise RuntimeError("fixture-secret-sentinel")
+
+    assert redacted_operation_record(Broken()) is None
+
+    class Valid:
+        def redacted(self):
+            return {"operation_id": None, "fixtures": []}
+
+    assert redacted_operation_record(Valid()) == {
+        "operation_id": None, "fixtures": [],
+    }
+
+
+@pytest.mark.parametrize("fault", [
+    "signal_before_verify_admission",
+    "signal_after_verify_launch",
+])
+def test_workflow_e2e_child_signal_exit_path_without_podman(
+    tmp_path, monkeypatch, fault,
+):
+    import importlib.util
+
+    child_path = ROOT / "tests" / "fixture_workflow_e2e_child.py"
+    spec = importlib.util.spec_from_file_location(
+        "fixture_workflow_e2e_child_under_test", child_path,
+    )
+    assert spec is not None and spec.loader is not None
+    child = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(child)
+    case = tmp_path / "case"
+    case.mkdir()
+    make_repo(case)
+    (case / "roadmap.md").write_text("# Roadmap\n", encoding="utf-8")
+    (case / "guide.md").write_text("# Guide\n", encoding="utf-8")
+
+    class SignalOrchestrator:
+        def __init__(self, *args, **kwargs):
+            self.fixture_runtime = kwargs.get("fixture_runtime")
+            self.config = {"prs": [{"id": "P1"}]}
+
+        def entry(self, pid):
+            return {"execution": {"id": "P1-00000001", "pr_id": pid}}
+
+        def transition(self, *args, **kwargs):
+            return None
+
+        def _begin_attempt(self, *args, **kwargs):
+            return None
+
+        def _capture_baseline(self, *args, **kwargs):
+            return None
+
+        def _update_attempt(self, *args, **kwargs):
+            return None
+
+        def verify(self, *args, **kwargs):
+            os.kill(os.getpid(), signal.SIGINT)
+            raise AssertionError("SIGINT was not delivered as KeyboardInterrupt")
+
+    saved_cleanup = fixture_lifecycle._cleanup_operation
+    saved_check = engine.base_reconciliation.check_candidate
+    saved_modified = engine.base_reconciliation.modified_paths
+    saved_validate = engine.validate_paths
+    monkeypatch.setattr(child.engine, "DefaultOrchestrator", SignalOrchestrator)
+    try:
+        result = child.main(["--case", str(case), "--fault", fault])
+    finally:
+        fixture_lifecycle._cleanup_operation = saved_cleanup
+        engine.base_reconciliation.check_candidate = saved_check
+        engine.base_reconciliation.modified_paths = saved_modified
+        engine.validate_paths = saved_validate
+    assert child.SIGNAL_EXIT_CODE == 75
+    assert result == 75

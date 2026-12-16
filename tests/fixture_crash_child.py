@@ -16,21 +16,27 @@ import sys
 from pathlib import Path
 from typing import NoReturn
 
-from codegrinder import engine, fixture_external, fixture_podman
-from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
-from codegrinder.fixture_external import ExternalFixtureProvider
-from codegrinder.fixture_lifecycle import (
+_SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
+
+from fixture_child_diagnostics import emit_child_diagnostic, provider_command_stage  # noqa: E402
+
+from codegrinder import engine, fixture_external, fixture_podman  # noqa: E402
+from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator  # noqa: E402
+from codegrinder.fixture_external import ExternalFixtureProvider  # noqa: E402
+from codegrinder.fixture_lifecycle import (  # noqa: E402
     FixtureManager,
     FixturePhase,
     FixtureRegistry,
     FixtureStore,
     process_status,
 )
-from codegrinder.fixture_podman import PodmanComposeFixtureProvider, SubprocessPodmanRunner
-from codegrinder.fixture_spec import parse_fixture_specs
-from codegrinder.recovery import process_identity
+from codegrinder.fixture_podman import PodmanComposeFixtureProvider, SubprocessPodmanRunner  # noqa: E402
+from codegrinder.fixture_spec import parse_fixture_specs  # noqa: E402
+from codegrinder.recovery import process_identity  # noqa: E402
 
-from fixture_podman_support import GitRepo, spec_for
+from fixture_podman_support import GitRepo, spec_for  # noqa: E402
 
 EXIT_CODE = 73
 # A distinct status proves the child reached the selected crash hook instead of
@@ -176,9 +182,23 @@ def _create_kind(command: tuple[str, ...]) -> str | None:
 class CrashRunner:
     """Delegate to the real runner and exit at one selected command boundary."""
 
-    def __init__(self, runner: SubprocessPodmanRunner, fault: str):
+    def __init__(
+        self,
+        runner: SubprocessPodmanRunner,
+        fault: str,
+        context: dict | None = None,
+    ):
         self._runner = runner
         self._fault = fault
+        self._context = context if context is not None else {}
+
+    def _record_stage(self, command: tuple[str, ...]) -> None:
+        self._context["provider_stage"] = provider_command_stage(command)
+        self._context["provider_return_code"] = None
+
+    def _record_return_code(self, returncode: object) -> None:
+        if type(returncode) is int and -255 <= returncode <= 255:
+            self._context["provider_return_code"] = returncode
 
     def run(self, argv, *, deadline: float):
         command = tuple(argv)
@@ -193,7 +213,9 @@ class CrashRunner:
             _crash()
         if command[:2] == ("volume", "rm") and self._fault == "before_remove_volume":
             _crash()
+        self._record_stage(command)
         result = self._runner.run(command, deadline=deadline)
+        self._record_return_code(result.returncode)
         if kind is not None and self._fault == f"after_create_{kind}":
             _crash()
         if command[:1] == ("stop",) and self._fault == "after_stop":
@@ -239,10 +261,10 @@ def _repo(repo_path: str) -> GitRepo:
     return GitRepo(Path(repo_path))
 
 
-def _owned(args: argparse.Namespace) -> None:
+def _owned(args: argparse.Namespace, context: dict | None = None) -> None:
     ports = [int(value) for value in args.ports.split(",") if value]
     real = SubprocessPodmanRunner()
-    runner = CrashRunner(real, args.fault)
+    runner = CrashRunner(real, args.fault, context)
 
     def receipt_sink(context, receipt) -> None:
         fixture_podman._write_receipt(context, receipt)
@@ -317,7 +339,7 @@ def _owned(args: argparse.Namespace) -> None:
     _missed()
 
 
-def _external(args: argparse.Namespace) -> None:
+def _external(args: argparse.Namespace, context: dict | None = None) -> None:
     ambient = _read_external_ambient()
     real_list = fixture_external.probe_s3_list
     real_head = fixture_external.probe_s3_head_absent
@@ -395,11 +417,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ports", default="")
     parser.add_argument("--launch-marker", default="")
     parser.add_argument("--instance-id", default="")
+    parser.add_argument("--diagnostic-file", default="")
     args = parser.parse_args(argv)
-    if args.mode == "owned":
-        _owned(args)
-    else:
-        _external(args)
+    context = {
+        "state": Path(args.state),
+        "operation_id": args.operation_id,
+        "provider_stage": None,
+        "provider_return_code": None,
+    }
+    try:
+        if args.mode == "owned":
+            _owned(args, context)
+        else:
+            _external(args, context)
+    except Exception as exc:
+        emit_child_diagnostic(
+            args.diagnostic_file,
+            exc,
+            state_dir=context["state"],
+            operation_id=context["operation_id"],
+            child_exit_code=1,
+            provider_stage=context["provider_stage"],
+            provider_return_code=context["provider_return_code"],
+        )
+        return 1
     return 0
 
 

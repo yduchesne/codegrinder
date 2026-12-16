@@ -37,6 +37,8 @@ class WorkflowContext:
     configuration_definition_data: dict | None = None  # validated TOML; not persisted
     roadmap_resume_pr: str | None = None  # explicit planning resume selection, not execution identity
     fixture_specs: dict[str, FixtureSpec] | None = None
+    # Normalized invocation --fixtures selection, applied to each newly admitted PR Cycle.
+    fixture_selection: tuple[str, ...] = ()
     reassessment_after_cycles: int = DEFAULT_THRESHOLD
     roadmap_decomposition: bytes | None = None  # explicit, immutable operator approval input
     coding_settings: CodingSettings = field(default_factory=CodingSettings)

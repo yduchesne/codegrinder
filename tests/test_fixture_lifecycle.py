@@ -1785,21 +1785,58 @@ def test_session_quiesce_failure_retains_evidence_and_blocks_destroy(env):
         assert operation["phase"] == FixturePhase.UNCERTAIN.value
 
 
-def test_session_quiesce_interrupt_retains_evidence(env):
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_session_quiesce_interrupt_retains_evidence(env, interrupt):
+    identity = valid_identity(1)
     with engine.single_runner(env.state):
         session = prepare(manager_for(env), env, specs={"container": owned_spec()})
 
-        def quiesce(identity, timeout):
-            raise KeyboardInterrupt()
+        def quiesce(observed, timeout):
+            assert observed == identity
+            raise interrupt()
 
-        with pytest.raises(KeyboardInterrupt):
+        with pytest.raises(interrupt):
             session.run_workload(
                 qualify=lambda connections: None, admit=lambda: None,
-                launch=lambda: valid_identity(1), quiesce=quiesce,
+                launch=lambda: identity, quiesce=quiesce,
                 observe=lambda identity: "EXITED",
             )
         assert env.compose.calls("destroy") == []
-        assert read_operation(env, "D04-F-001-CODE")["phase"] == FixturePhase.UNCERTAIN.value
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+        assert operation["error"]["code"] == "FIXTURE_INTERRUPTED"
+        assert operation["workload"] == {"launched": True, "process": identity}
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_session_observation_interrupt_retains_uncertain_and_propagates(
+    env, interrupt,
+):
+    identity = valid_identity(77, "123")
+    with engine.single_runner(env.state):
+        session = prepare(manager_for(env), env, specs={"container": owned_spec()})
+        observed: list[object] = []
+
+        def observe(observed_identity):
+            observed.append(observed_identity)
+            raise interrupt()
+
+        with pytest.raises(interrupt):
+            session.run_workload(
+                qualify=lambda connections: None, admit=lambda: None,
+                launch=lambda: identity, quiesce=lambda observed, timeout: None,
+                observe=observe,
+            )
+        assert observed == [identity]
+        assert env.compose.calls("destroy") == []
+        assert env.compose.calls("inspect") == []
+        operation = read_operation(env, "D04-F-001-CODE")
+        assert operation["phase"] == FixturePhase.UNCERTAIN.value
+        assert operation["error"]["code"] == "FIXTURE_INTERRUPTED"
+        assert operation["workload"] == {"launched": True, "process": identity}
+        assert read_instances(env, "D04-F-001-CODE")[0]["phase"] == (
+            FixturePhase.UNCERTAIN.value
+        )
 
 
 def test_session_observation_failure_is_unknown_and_blocks_destroy(env):
@@ -1816,6 +1853,84 @@ def test_session_observation_failure_is_unknown_and_blocks_destroy(env):
                 observe=observe,
             )
         assert env.compose.calls("destroy") == []
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_recovery_observation_interrupt_propagates_without_cleanup(
+    env, interrupt,
+):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    identity = valid_identity(55)
+    operation = store.read_operation("D04-F-001-CODE")
+    assert operation is not None
+    operation["phase"] = FixturePhase.ACTIVE.value
+    operation["workload"] = {"launched": True, "process": identity}
+    seen: list[object] = []
+
+    def observe(observed_identity):
+        seen.append(observed_identity)
+        raise interrupt()
+
+    with engine.single_runner(env.state):
+        store.write_operation(operation)
+        operation_bytes = store.operation_path("D04-F-001-CODE").read_bytes()
+        record_bytes = [
+            store.instance_path(record["instance_id"]).read_bytes()
+            for record in read_instances(env, "D04-F-001-CODE")
+        ]
+        with pytest.raises(interrupt):
+            recovery_for(env, observe=observe).reconcile(
+                operation_id="D04-F-001-CODE",
+            )
+        assert seen == [identity]
+        assert env.compose.calls("destroy") == []
+        assert env.compose.calls("inspect") == []
+        assert store.operation_path("D04-F-001-CODE").read_bytes() == operation_bytes
+        assert [
+            store.instance_path(record["instance_id"]).read_bytes()
+            for record in read_instances(env, "D04-F-001-CODE")
+        ] == record_bytes
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_recovery_quiesce_interrupt_propagates_without_cleanup(
+    env, interrupt,
+):
+    _crashed_intent(env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    identity = valid_identity(55)
+    operation = store.read_operation("D04-F-001-CODE")
+    assert operation is not None
+    operation["phase"] = FixturePhase.ACTIVE.value
+    operation["workload"] = {"launched": True, "process": identity}
+    seen: list[tuple[object, int]] = []
+
+    def quiesce(observed_identity, timeout):
+        seen.append((observed_identity, timeout))
+        raise interrupt()
+
+    with engine.single_runner(env.state):
+        store.write_operation(operation)
+        operation_bytes = store.operation_path("D04-F-001-CODE").read_bytes()
+        record_bytes = [
+            store.instance_path(record["instance_id"]).read_bytes()
+            for record in read_instances(env, "D04-F-001-CODE")
+        ]
+        with pytest.raises(interrupt):
+            recovery_for(env, observe=lambda identity: "EXITED").reconcile(
+                operation_id="D04-F-001-CODE", quiesce=quiesce,
+            )
+        assert len(seen) == 1
+        assert seen[0][0] == identity
+        assert type(seen[0][1]) is int and seen[0][1] > 0
+        assert env.compose.calls("destroy") == []
+        assert env.compose.calls("inspect") == []
+        assert store.operation_path("D04-F-001-CODE").read_bytes() == operation_bytes
+        assert [
+            store.instance_path(record["instance_id"]).read_bytes()
+            for record in read_instances(env, "D04-F-001-CODE")
+        ] == record_bytes
 
 
 def test_session_cleanup_failure_surfaces_as_cleanup_error(env):

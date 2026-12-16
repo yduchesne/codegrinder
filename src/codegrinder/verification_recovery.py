@@ -90,7 +90,8 @@ def _evidence(orch: Any, pr: dict, record: dict) -> tuple[dict, dict]:
     return expected, {"paths": {name: str(path) for name, path in paths.items()}, "pins": pins}
 
 
-def admit(orch: Any, pr: dict, *, correction: bytes | None = None) -> None:
+def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
+          on_admit: Any = None) -> None:
     """Admit once under the lock, or revalidate the exact pending admission."""
     from .engine import git, validate_paths
     from .recovery_runner import RecoveryCoordinator
@@ -109,8 +110,10 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None) -> None:
     if not operator_candidate(view):
         raise ValueError("RESUME_VERIFY_STOP_INVALID")
     record = entry["execution"]
+    from .fixture_selection import is_fixture_linked
+
     if (not record.get("finished_at") or base_reconciliation.KEY in entry
-            or pr.get("fixtures") or record.get("fixture_operation") is not None
+            or is_fixture_linked(pr, record) or record.get("fixture_operation") is not None
             or entry.get("active_blocker") is not None):
         # Active fixture/merge lifecycles require their own recovery proof.
         raise ValueError("RESUME_VERIFY_LIFECYCLE_UNSUPPORTED")
@@ -175,6 +178,8 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None) -> None:
     for step in ("plan", "code", "review"):
         orch._check_attempt_budget(pid, step)
     if pending is None:
+        if on_admit is not None:
+            on_admit(record)
         if write_once(prompt_path, correction) != receipt["prompt"]:
             raise ValueError("RESUME_VERIFY_CORRECTION_PIN_INVALID")
         entry[KEY] = receipt
@@ -208,8 +213,10 @@ def validate_blocker_source(orch: Any, pr: dict, record: dict, context: dict | N
     pid = pr["id"]
     entry = orch.entry(pid)
     selected_pr(orch.config, orch.state, pid)
+    from .fixture_selection import is_fixture_linked
+
     if (not blocker_source(record) or entry.get("superseded_by")
-            or base_reconciliation.KEY in entry or pr.get("fixtures")
+            or base_reconciliation.KEY in entry or is_fixture_linked(pr, record)
             or record.get("fixture_operation") is not None
             or KEY in entry or any(item["pr_id"] != pid for item in selection_conflicts(orch.config, orch.state, pid))
             or not _attempt_id(pid, record.get("id"))):
