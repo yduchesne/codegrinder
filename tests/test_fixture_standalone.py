@@ -3342,3 +3342,591 @@ def test_f3_untyped_schema_reads_status_recovery_and_mutations(
         assert all_file_bytes(state) == durable_before
         assert provider.ledger == []
     assert path.is_file()
+
+
+# ---------------------------------------------------------------------------
+# F1 cycle 5: status proves standalone scratch/phase integrity before inspection
+# ---------------------------------------------------------------------------
+
+
+def _state_tree_snapshot(root: Path) -> dict[Path, tuple[object, int, int]]:
+    snapshot: dict[Path, tuple[object, int, int]] = {}
+    for path in sorted(root.rglob("*")):
+        info = path.lstat()
+        if path.is_symlink():
+            content: object = ("symlink", os.readlink(path))
+        elif path.is_file():
+            content = ("file", path.read_bytes())
+        elif path.is_dir():
+            content = ("dir", None)
+        else:
+            content = ("other", None)
+        snapshot[path] = (content, info.st_mode, info.st_mtime_ns)
+    return snapshot
+
+
+def _assert_unproven_status_is_uncertain_and_read_only(
+    tmp_path: Path,
+    repo,
+    specs: dict,
+    state: Path,
+    instance_id: str,
+) -> tuple[dict, str]:
+    lock = state / "runner.lock"
+    lock.unlink(missing_ok=True)
+    before = _state_tree_snapshot(state)
+    durable_before = all_file_bytes(state)
+    provider = FakeOwnedProvider([])
+    provider.statuses[instance_id] = FixtureStatus.READY
+    controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": provider},
+        state=state,
+    )
+    result = controller.status()
+    rendered = render_status(result)
+    observed = (
+        provider.calls("inspect"),
+        result["fixtures"][0]["saved_phase"],
+        result["fixtures"][0]["live_status"],
+    )
+    assert observed == (
+        [],
+        FixturePhase.UNCERTAIN.value,
+        "UNKNOWN",
+    ), observed
+    assert provider.calls("provision") == []
+    assert provider.calls("destroy") == []
+    assert result["fixtures"]
+    for entry in result["fixtures"]:
+        assert entry["phase"] == FixturePhase.UNCERTAIN.value
+        assert entry["saved_phase"] == FixturePhase.UNCERTAIN.value
+        assert entry["live_status"] == "UNKNOWN"
+        assert entry["error_code"] == "FIXTURE_RECORD_INVALID"
+    assert "phase=UNCERTAIN" in rendered
+    assert "live=UNKNOWN" in rendered
+    assert "error_code=FIXTURE_RECORD_INVALID" in rendered
+    assert "phase=READY" not in rendered
+    assert "live=READY" not in rendered
+    assert not lock.exists()
+    assert _state_tree_snapshot(state) == before
+    assert all_file_bytes(state) == durable_before
+
+    # The direct rendering entry point is equally read-only.
+    rendered_again = controller.render_status()
+    assert rendered_again == rendered
+    assert provider.calls("inspect") == []
+    assert provider.calls("provision") == []
+    assert provider.calls("destroy") == []
+    assert not lock.exists()
+    assert _state_tree_snapshot(state) == before
+    return result, rendered
+
+
+@pytest.mark.parametrize(
+    "marker_case",
+    [
+        "malformed",
+        "missing",
+        "wrong-operation",
+        "wrong-instance",
+        "wrong-mode",
+        "symlink",
+        "decoder-recursion",
+    ],
+)
+def test_f1_status_rejects_unproven_scratch_marker_read_only(
+    tmp_path, monkeypatch, marker_case,
+):
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha")
+    state = tmp_path / "marker-state"
+    provider = FakeOwnedProvider([])
+    controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": provider},
+        state=state,
+    )
+    started = controller.start(["alpha"])
+    store = StandaloneStore(state)
+    operation = store.read_operation(started.operation_id)
+    instance_id = operation["instance_ids"][0]
+    record = store.read_instance(instance_id)
+    marker = Path(record["context"]["private_directory"]) / ".codegrinder-owner"
+    original = marker.read_bytes()
+    if marker_case == "malformed":
+        marker.write_text("{}", encoding="utf-8")
+        marker.chmod(0o600)
+    elif marker_case == "missing":
+        marker.unlink()
+    elif marker_case == "wrong-operation":
+        data = json.loads(original.decode("utf-8"))
+        data["operation_id"] = "f" * 32
+        marker.write_bytes(fixture_lifecycle._canonical_bytes(data))
+        marker.chmod(0o600)
+    elif marker_case == "wrong-instance":
+        data = json.loads(original.decode("utf-8"))
+        data["instance_id"] = "f" * 32
+        marker.write_bytes(fixture_lifecycle._canonical_bytes(data))
+        marker.chmod(0o600)
+    elif marker_case == "wrong-mode":
+        marker.chmod(0o644)
+    elif marker_case == "symlink":
+        target = marker.parent / "marker-copy"
+        target.write_bytes(original)
+        target.chmod(0o600)
+        marker.unlink()
+        marker.symlink_to(target.name)
+    elif marker_case == "decoder-recursion":
+        real_loads = fixture_lifecycle.json.loads
+        marker_text = original.decode("utf-8")
+
+        def raising_loads(value, *args, **kwargs):
+            if isinstance(value, str) and value == marker_text:
+                raise RecursionError("synthetic marker recursion")
+            return real_loads(value, *args, **kwargs)
+
+        monkeypatch.setattr(fixture_lifecycle.json, "loads", raising_loads)
+    assert fixture_lifecycle._scratch_state(store, record) is (
+        fixture_lifecycle._ScratchState.UNPROVEN
+    )
+    result, rendered = _assert_unproven_status_is_uncertain_and_read_only(
+        tmp_path, repo, specs, state, instance_id,
+    )
+    assert "{}" not in rendered
+    assert "marker-copy" not in rendered
+    assert str(marker) not in rendered
+
+    # Stop and new work refuse the affected operation without any effect.
+    durable_before = all_file_bytes(state)
+    refusal_provider = FakeOwnedProvider([])
+    refusal_provider.statuses[instance_id] = FixtureStatus.READY
+    refusal_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": refusal_provider},
+        state=state,
+    )
+    lock = state / "runner.lock"
+    with pytest.raises(FixtureLifecycleError) as exc:
+        refusal_controller.stop(["alpha"])
+    assert exc.value.code == "FIXTURE_RECORD_INVALID"
+    assert not lock.exists()
+    assert all_file_bytes(state) == durable_before
+    assert refusal_provider.ledger == []
+    for command in ("check", "start"):
+        with pytest.raises(FixtureLifecycleError) as exc:
+            getattr(refusal_controller, command)(["alpha"])
+        assert exc.value.code == "FIXTURE_RECORD_INVALID"
+        assert all_file_bytes(state) == durable_before
+        assert refusal_provider.ledger == []
+
+    results = refusal_controller.reconcile()
+    assert results
+    assert any(
+        item.operation_id == started.operation_id
+        and item.phase == FixturePhase.UNCERTAIN.value
+        and item.code == "FIXTURE_RECORD_INVALID"
+        and not item.cleaned
+        for item in results
+    )
+    assert all_file_bytes(state) == durable_before
+    assert refusal_provider.ledger == []
+
+
+@pytest.mark.parametrize("phase_case", ["ready-absent", "cleaned-residual"])
+def test_f1_status_rejects_phase_inconsistent_scratch_read_only(
+    tmp_path, phase_case,
+):
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha")
+    state = tmp_path / phase_case
+    provider = FakeOwnedProvider([])
+    controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": provider},
+        state=state,
+    )
+    started = controller.start(["alpha"])
+    store = StandaloneStore(state)
+    operation = store.read_operation(started.operation_id)
+    instance_id = operation["instance_ids"][0]
+    record = store.read_instance(instance_id)
+    expected_state = fixture_lifecycle._ScratchState.ABSENT
+    if phase_case == "ready-absent":
+        assert operation["phase"] == FixturePhase.READY.value
+        assert record["phase"] == FixturePhase.READY.value
+        scratch = Path(record["context"]["private_directory"])
+        scratch.rename(scratch.with_name(scratch.name + "-displaced"))
+    else:
+        controller.stop(["alpha"])
+        store = StandaloneStore(state)
+        operation = store.read_operation(started.operation_id)
+        instance_id = operation["instance_ids"][0]
+        record = store.read_instance(instance_id)
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        assert record["phase"] == FixturePhase.CLEANED.value
+        assert fixture_lifecycle._scratch_state(store, record) is (
+            fixture_lifecycle._ScratchState.ABSENT
+        )
+        with standalone_runner(state):
+            store.private_directory(started.operation_id, instance_id)
+        expected_state = fixture_lifecycle._ScratchState.OWNED
+    assert fixture_lifecycle._scratch_state(store, record) is expected_state
+    _assert_unproven_status_is_uncertain_and_read_only(
+        tmp_path, repo, specs, state, instance_id,
+    )
+
+    durable_before = all_file_bytes(state)
+    refusal_provider = FakeOwnedProvider([])
+    refusal_provider.statuses[instance_id] = FixtureStatus.READY
+    refusal_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": refusal_provider},
+        state=state,
+    )
+    with pytest.raises(FixtureLifecycleError) as exc:
+        refusal_controller.stop(["alpha"])
+    assert exc.value.code == "FIXTURE_RECORD_INVALID"
+    assert all_file_bytes(state) == durable_before
+    assert refusal_provider.ledger == []
+    results = refusal_controller.reconcile()
+    assert results
+    assert any(
+        item.operation_id == started.operation_id
+        and item.phase == FixturePhase.UNCERTAIN.value
+        and item.code == "FIXTURE_RECORD_INVALID"
+        and not item.cleaned
+        for item in results
+    )
+    assert all_file_bytes(state) == durable_before
+    assert refusal_provider.ledger == []
+    assert refusal_provider.calls("destroy") == []
+    if phase_case == "cleaned-residual":
+        assert store.read_operation(started.operation_id)["phase"] == (
+            FixturePhase.CLEANED.value
+        )
+
+
+def test_f1_corrupt_scratch_blocks_partial_batch_and_keeps_valid_operation(
+    tmp_path,
+):
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha", "beta", "gamma")
+    state = tmp_path / "multi-f1"
+    provider = FakeOwnedProvider([])
+    controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": provider},
+        state=state,
+    )
+    valid_started = controller.start(["gamma"])
+    crash_store = controller.store
+    original_write = crash_store.write_instance
+
+    def crash_beta_ready(record):
+        original_write(record)
+        if (
+            record.get("fixture_id") == "beta"
+            and record.get("phase") == FixturePhase.READY.value
+        ):
+            raise SimulatedCrash("crash before batch READY commit")
+
+    crash_store.write_instance = crash_beta_ready  # type: ignore[method-assign]
+    try:
+        with pytest.raises(SimulatedCrash):
+            controller.start(["alpha", "beta"])
+    finally:
+        del crash_store.write_instance
+    store = StandaloneStore(state)
+    valid_operation = store.read_operation(valid_started.operation_id)
+    valid_instance_id = valid_operation["instance_ids"][0]
+    # Identify the partial batch through its saved operation records.
+    saved_operations = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in store.operation_paths()
+    ]
+    partial_operation = next(
+        item for item in saved_operations
+        if item["operation_id"] != valid_started.operation_id
+    )
+    partial_ids = partial_operation["instance_ids"]
+    partial_records = [store.read_instance(item) for item in partial_ids]
+    assert {record["phase"] for record in partial_records} == {
+        FixturePhase.READY.value,
+    }
+    assert partial_operation["phase"] == FixturePhase.INTENT.value
+    beta_record = next(
+        record for record in partial_records if record["fixture_id"] == "beta"
+    )
+    beta_marker = (
+        Path(beta_record["context"]["private_directory"]) / ".codegrinder-owner"
+    )
+    beta_marker.write_text("{}", encoding="utf-8")
+    beta_marker.chmod(0o600)
+    assert fixture_lifecycle._scratch_state(store, beta_record) is (
+        fixture_lifecycle._ScratchState.UNPROVEN
+    )
+    lock = state / "runner.lock"
+    lock.unlink(missing_ok=True)
+    before = _state_tree_snapshot(state)
+    durable_before = all_file_bytes(state)
+    status_provider = FakeOwnedProvider([])
+    status_provider.statuses.update({
+        record["instance_id"]: FixtureStatus.READY for record in partial_records
+    })
+    status_provider.statuses[valid_instance_id] = FixtureStatus.READY
+    status_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": status_provider},
+        state=state,
+    )
+    status = status_controller.status()
+    assert status_provider.calls("inspect") == [("gamma", valid_instance_id)]
+    assert status_provider.calls("provision") == []
+    assert status_provider.calls("destroy") == []
+    assert not lock.exists()
+    assert _state_tree_snapshot(state) == before
+    by_fixture = {entry["fixture_id"]: entry for entry in status["fixtures"]}
+    assert by_fixture["gamma"]["saved_phase"] == FixturePhase.READY.value
+    assert by_fixture["gamma"]["live_status"] == FixtureStatus.READY.value
+    assert by_fixture["gamma"]["error_code"] is None
+    for fixture_id in ("alpha", "beta"):
+        assert by_fixture[fixture_id]["phase"] == FixturePhase.UNCERTAIN.value
+        assert by_fixture[fixture_id]["saved_phase"] == FixturePhase.UNCERTAIN.value
+        assert by_fixture[fixture_id]["live_status"] == "UNKNOWN"
+        assert by_fixture[fixture_id]["error_code"] == "FIXTURE_RECORD_INVALID"
+    rendered = render_status(status)
+    assert "fixture=gamma" in rendered and "phase=READY" in rendered
+    assert "fixture=alpha" in rendered and "fixture=beta" in rendered
+    assert "phase=UNCERTAIN" in rendered
+    assert "error_code=FIXTURE_RECORD_INVALID" in rendered
+    assert "{}" not in rendered
+
+    refusal_provider = FakeOwnedProvider([])
+    refusal_provider.statuses[valid_instance_id] = FixtureStatus.READY
+    refusal_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": refusal_provider},
+        state=state,
+    )
+    for selection in (["alpha"], ["beta"], ["alpha", "beta"]):
+        with pytest.raises(FixtureLifecycleError) as exc:
+            refusal_controller.stop(selection)
+        assert exc.value.code == "FIXTURE_RECORD_INVALID"
+    assert all_file_bytes(state) == durable_before
+    assert refusal_provider.ledger == []
+    with pytest.raises(FixtureLifecycleError) as exc:
+        refusal_controller.start(["gamma"])
+    assert exc.value.code == "FIXTURE_RECORD_INVALID"
+    assert all_file_bytes(state) == durable_before
+    assert refusal_provider.ledger == []
+    results = refusal_controller.reconcile()
+    assert results
+    assert any(
+        item.operation_id == partial_operation["operation_id"]
+        and item.phase == FixturePhase.UNCERTAIN.value
+        and item.code == "FIXTURE_RECORD_INVALID"
+        and not item.cleaned
+        for item in results
+    )
+    assert any(
+        item.operation_id == valid_started.operation_id
+        and item.phase == FixturePhase.READY.value
+        and item.active
+        for item in results
+    )
+    assert all_file_bytes(state) == durable_before
+    assert refusal_provider.ledger == []
+
+
+def test_f1_valid_status_controls_and_absent_scratch_intent(tmp_path):
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha", "beta")
+
+    # Valid live READY multi-fixture operation remains admitted.
+    ready_state = tmp_path / "valid-ready"
+    ready_provider = FakeOwnedProvider([])
+    ready_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": ready_provider},
+        state=ready_state,
+    )
+    ready_started = ready_controller.start(["alpha", "beta"])
+    ready_store = StandaloneStore(ready_state)
+    ready_operation = ready_store.read_operation(ready_started.operation_id)
+    ready_status_provider = FakeOwnedProvider([])
+    ready_status_provider.statuses.update({
+        instance_id: FixtureStatus.READY
+        for instance_id in ready_operation["instance_ids"]
+    })
+    ready_status_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": ready_status_provider},
+        state=ready_state,
+    )
+    (ready_state / "runner.lock").unlink(missing_ok=True)
+    status = ready_status_controller.status()
+    assert {entry["saved_phase"] for entry in status["fixtures"]} == {"READY"}
+    assert {entry["live_status"] for entry in status["fixtures"]} == {"READY"}
+    assert all(entry["error_code"] is None for entry in status["fixtures"])
+    assert len(ready_status_provider.calls("inspect")) == 2
+    assert ready_status_provider.calls("provision") == []
+    assert ready_status_provider.calls("destroy") == []
+    rendered = render_status(status)
+    assert "phase=READY" in rendered and "live=READY" in rendered
+    assert "UNCERTAIN" not in rendered
+
+    # Genuine scratch-free CLEANED owned operation remains cleaned.
+    cleaned_state = tmp_path / "valid-cleaned"
+    cleaned_provider = FakeOwnedProvider([])
+    cleaned_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": cleaned_provider},
+        state=cleaned_state,
+    )
+    cleaned_started = cleaned_controller.start(["alpha"])
+    cleaned_controller.stop(["alpha"])
+    cleaned_store = StandaloneStore(cleaned_state)
+    cleaned_operation = cleaned_store.read_operation(cleaned_started.operation_id)
+    cleaned_instance_id = cleaned_operation["instance_ids"][0]
+    assert cleaned_operation["phase"] == FixturePhase.CLEANED.value
+    assert cleaned_store.read_instance(cleaned_instance_id)["phase"] == (
+        FixturePhase.CLEANED.value
+    )
+    cleaned_status_provider = FakeOwnedProvider([])
+    cleaned_status_provider.statuses[cleaned_instance_id] = FixtureStatus.ABSENT
+    cleaned_status_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": cleaned_status_provider},
+        state=cleaned_state,
+    )
+    cleaned_status = cleaned_status_controller.status()
+    assert cleaned_status_provider.calls("inspect") == [("alpha", cleaned_instance_id)]
+    assert cleaned_status_provider.calls("provision") == []
+    assert cleaned_status_provider.calls("destroy") == []
+    cleaned_entry = cleaned_status["fixtures"][0]
+    assert cleaned_entry["saved_phase"] == FixturePhase.CLEANED.value
+    assert cleaned_entry["live_status"] == FixtureStatus.ABSENT.value
+    assert cleaned_entry["error_code"] is None
+    cleaned_rendered = render_status(cleaned_status)
+    assert "phase=CLEANED" in cleaned_rendered
+    assert "live=ABSENT" in cleaned_rendered
+    assert "UNCERTAIN" not in cleaned_rendered
+
+    # Genuine pre-scratch INTENT with absent scratch is not invalid evidence.
+    intent_state = tmp_path / "valid-intent"
+    intent_provider = FakeOwnedProvider([])
+    intent_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": intent_provider},
+        state=intent_state,
+    )
+
+    def crash_before_scratch(_operation_id, _instance_id):
+        raise SimulatedCrash("before scratch creation")
+
+    intent_controller.store.private_directory = crash_before_scratch  # type: ignore[method-assign]
+    with pytest.raises(SimulatedCrash):
+        intent_controller.start(["alpha"])
+    del intent_controller.store.private_directory
+    intent_store = StandaloneStore(intent_state)
+    intent_operations = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in intent_store.operation_paths()
+    ]
+    assert len(intent_operations) == 1
+    intent_operation = intent_operations[0]
+    assert intent_operation["phase"] == FixturePhase.INTENT.value
+    intent_instance_id = intent_operation["instance_ids"][0]
+    intent_record = intent_store.read_instance(intent_instance_id)
+    assert intent_record["phase"] == FixturePhase.INTENT.value
+    assert fixture_lifecycle._scratch_state(intent_store, intent_record) is (
+        fixture_lifecycle._ScratchState.ABSENT
+    )
+    (intent_state / "runner.lock").unlink(missing_ok=True)
+    intent_before = _state_tree_snapshot(intent_state)
+    intent_status_provider = FakeOwnedProvider([])
+    intent_status_provider.statuses[intent_instance_id] = FixtureStatus.ABSENT
+    intent_status_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": intent_status_provider},
+        state=intent_state,
+    )
+    intent_status = intent_status_controller.status()
+    assert intent_status_provider.calls("inspect") == [
+        ("alpha", intent_instance_id)
+    ]
+    assert intent_status_provider.calls("provision") == []
+    assert intent_status_provider.calls("destroy") == []
+    assert not (intent_state / "runner.lock").exists()
+    assert _state_tree_snapshot(intent_state) == intent_before
+    intent_entry = intent_status["fixtures"][0]
+    assert intent_entry["saved_phase"] == FixturePhase.INTENT.value
+    assert intent_entry["live_status"] == FixtureStatus.ABSENT.value
+    assert intent_entry["error_code"] is None
+    intent_rendered = render_status(intent_status)
+    assert "phase=INTENT" in intent_rendered
+    assert "FIXTURE_RECORD_INVALID" not in intent_rendered
+
+    # External check-only status remains UNKNOWN without provider inspection.
+    external_specs = {"probe": external_probe_spec("probe")}
+    ambient = {
+        "PROBE_ENDPOINT": "http://127.0.0.1:9",
+        "PROBE_REGION": "us-east-1",
+        "PROBE_ACCESS": "CG" + "a" * 32,
+        "PROBE_SECRET": "s" * 64,
+    }
+    external_ledger: list[tuple] = []
+    external_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        external_specs,
+        providers={"external": FakeExternalProvider(external_ledger)},
+        state=tmp_path / "valid-external",
+        ambient=ambient,
+    )
+    external_started = external_controller.check(["probe"])
+    assert external_started.status == "CHECKED"
+    external_status_provider = FakeExternalProvider([])
+    external_status_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        external_specs,
+        providers={"external": external_status_provider},
+        state=tmp_path / "valid-external",
+        ambient=ambient,
+    )
+    external_status = external_status_controller.status()
+    assert external_status_provider.calls("inspect") == []
+    external_entry = external_status["fixtures"][0]
+    assert external_entry["saved_phase"] == FixturePhase.CLEANED.value
+    assert external_entry["live_status"] == "UNKNOWN"
+    assert external_entry["error_code"] is None

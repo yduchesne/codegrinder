@@ -1029,6 +1029,36 @@ def _scan_journal(store: FixtureStore) -> _StandaloneScan:
     return scan
 
 
+def _validate_operation_scratch(
+    store: FixtureStore,
+    operation: dict,
+    records: Sequence[dict],
+) -> tuple[dict, list[PinnedStandalone], dict[str, _ScratchState]]:
+    """Validate one operation and prove its pinned scratch/phase evidence."""
+    checked_operation, pinned = validate_standalone_fixture_set(
+        operation, records, store=store,
+    )
+    states: dict[str, _ScratchState] = {}
+    for item in pinned:
+        record = item.record
+        state = _scratch_state(store, record)
+        states[record["instance_id"]] = state
+        if state is _ScratchState.UNPROVEN:
+            raise _record_error("fixture scratch marker is not proven")
+        if (
+            record["phase"] == FixturePhase.CLEANED.value
+            and state is not _ScratchState.ABSENT
+        ):
+            raise _record_error("cleaned instance retains scratch evidence")
+        if (
+            item.ownership is FixtureOwnership.OPERATOR
+            and record["phase"] == FixturePhase.READY.value
+            and state is not _ScratchState.OWNED
+        ):
+            raise _record_error("ready operator instance lacks owned scratch")
+    return checked_operation, pinned, states
+
+
 def _validate_scan_operation_sets(
     store: FixtureStore, scan: _StandaloneScan
 ) -> tuple[dict[str, tuple[dict, list[PinnedStandalone]]], list[_Issue]]:
@@ -1037,14 +1067,9 @@ def _validate_scan_operation_sets(
     for operation_id, operation in sorted(scan.operations.items()):
         records = scan.instances.get(operation_id, [])
         try:
-            checked_operation, pinned = validate_standalone_fixture_set(
-                operation, records, store=store,
+            checked_operation, pinned, _states = _validate_operation_scratch(
+                store, operation, records,
             )
-            if any(
-                _scratch_state(store, item.record) is _ScratchState.UNPROVEN
-                for item in pinned
-            ):
-                raise _record_error("fixture scratch marker is not proven")
         except FixtureLifecycleError as exc:
             issues.append(_Issue(
                 _safe_error_code(exc.code) or "FIXTURE_RECORD_INVALID",
@@ -2584,8 +2609,8 @@ class StandaloneFixtureController:
         for operation_id, operation in sorted(scan.operations.items()):
             records = scan.instances.get(operation_id, [])
             try:
-                checked, pinned_records = validate_standalone_fixture_set(
-                    operation, records, store=self.store,
+                checked, pinned_records, _states = _validate_operation_scratch(
+                    self.store, operation, records,
                 )
             except FixtureLifecycleError as exc:
                 code = _safe_error_code(exc.code) or "FIXTURE_RECORD_INVALID"
