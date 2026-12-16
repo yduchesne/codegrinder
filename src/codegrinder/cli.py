@@ -82,7 +82,7 @@ def parser() -> argparse.ArgumentParser:
                      help="Versioned roadmap (overrides [plan.roadmap] path in TOML; relative paths use CWD)")
     resume = commands.add_parser(
         "resume", help="Continue stopped planning, correct an eligible coding/VERIFY stop or re-enter hosted CI",
-        description="Resume the same PR after a blocked PLAN, REPLAN, eligible terminal coding or completed unclassified VERIFY failure, or review/CI stop. "
+        description="Resume the same PR after a blocked PLAN, REPLAN, eligible terminal coding or completed unclassified/environment-classified VERIFY failure, or review/CI stop. "
                     "Accepts compatible roadmap amendments on explicit planning resume. Eligible coding/VERIFY failures require a correction prompt and fresh REPLAN. "
                     "Preserves the branch, worktree, attempts and all review gates.",
     )

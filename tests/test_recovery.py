@@ -12,10 +12,11 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from codegrinder import engine, publication, verification_recovery
+from codegrinder import check_artifacts, engine, publication, verification_recovery
 from codegrinder.coding_reports import persist_report, report_path
 from codegrinder.interfaces import CodingResult, PreflightResult
 from codegrinder.recovery import process_identity, process_status, worktree_snapshot
+from codegrinder.roadmap import check_command, is_host_only_check
 
 SAMPLE = Path(__file__).resolve().parents[1] / "examples" / "roadmap.v2.md"
 BASELINE = {"head": "abc123", "dirty": False, "fingerprint": "before", "path_count": 0}
@@ -23,7 +24,7 @@ EDITED = {"head": "abc123", "dirty": True, "fingerprint": "after", "path_count":
 
 
 class TestRecovery(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, host_only=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -31,7 +32,11 @@ class TestRecovery(unittest.TestCase):
         self.repo.mkdir()
         (self.repo / ".git").mkdir()
         self.roadmap = root / "roadmap.md"
-        self.roadmap.write_text(SAMPLE.read_text())
+        roadmap = SAMPLE.read_text()
+        if host_only:
+            roadmap = roadmap.replace("- REPLACE_WITH_REAL_TEST_COMMAND",
+                                      "- host-only: ./build.sh --intg", 1)
+        self.roadmap.write_text(roadmap)
         self.guide = root / "guide.md"
         self.guide.write_text("Authoring guide")
         self.state = root / "state"
@@ -833,22 +838,35 @@ class TestRecovery(unittest.TestCase):
 
 
 
-    def completed_unclassified_verify(self):
-        failed = self.stopped_verification()
+    def completed_verify(self, *, code=verification_recovery.CODE, structured=False):
+        failed = self.stopped_verification(code=code)
         baseline = dict(EDITED, head="a" * 40)
         failed["baseline"] = baseline
-        failed["verify_failure"] = {"index": 0, "exit_code": 1, "reason": "VERIFY_CHECK_UNCLASSIFIED"}
+        environment = code == verification_recovery.ENVIRONMENT_CODE
+        rc = 2 if environment else 1
+        failed["verify_failure"] = {"index": 0, "exit_code": rc, "reason": code}
         self.worker._save_attempt(self.pid)
         pr = self.worker.config["prs"][0]
+        declaration = pr["checks"][0]
         base = self.worker._check_output_base(self.pid, 0, failed["id"])
         meta = {
-            "index": 0, "command": pr["checks"][0], "exit_code": 1,
-            "classification": "UNKNOWN", "reason": "VERIFY_CHECK_UNCLASSIFIED",
+            "index": 0, "command": check_command(declaration), "exit_code": rc,
+            "classification": "ENVIRONMENT" if environment else "UNKNOWN", "reason": code,
             "stdout_path": str(base.with_suffix(".stdout")),
             "stderr_path": str(base.with_suffix(".stderr")),
+            **({"execution_scope": "host-only"} if is_host_only_check(declaration) else {}),
         }
+        if structured:
+            directory = check_artifacts.create(base)
+            report = {"version": 1, "exit_code": rc,
+                      "outcome": "ENVIRONMENT_FAILURE" if environment else "UNKNOWN",
+                      "reason_code": "PROVISIONING_FAILED_POSTGRES_START" if environment else "UNCLASSIFIED"}
+            result_path = directory / "result.json"
+            result_path.write_text(json.dumps(report))
+            result_path.chmod(0o600)
+            meta.update(check_artifacts.fields(base, rc))
         base.with_suffix(".json").write_text(json.dumps(meta))
-        base.with_suffix(".stdout").write_text("Unclassified test report")
+        base.with_suffix(".stdout").write_text("Provisioning failed" if environment else "Unclassified test report")
         base.with_suffix(".stderr").write_text("")
         return failed, baseline, base
 
@@ -872,7 +890,7 @@ class TestRecovery(unittest.TestCase):
             yield
 
     def test_explicit_verify_correction_preserves_failed_evidence_and_resumes_once(self):
-        failed, snapshot, base = self.completed_unclassified_verify()
+        failed, snapshot, base = self.completed_verify()
         audit = self.worker._attempt_path(self.pid, failed["id"])
         original = audit.read_bytes()
         logs = {p: p.read_bytes() for p in base.parent.iterdir()}
@@ -910,8 +928,124 @@ class TestRecovery(unittest.TestCase):
             self.assertEqual(original, audit.read_bytes())
         self.coder.execute.assert_not_called()
 
+    def test_explicit_environment_verify_correction_preserves_structured_host_only_failure(self):
+        # DPOD-A's repository-owned host-only gate returned a valid v1
+        # ENVIRONMENT_FAILURE report even though its implementation was wrong.
+        self.setUp(host_only=True)
+        failed, snapshot, base = self.completed_verify(
+            code=verification_recovery.ENVIRONMENT_CODE, structured=True,
+        )
+        self.assertFalse(verification_recovery.blocker_source(failed))
+        audit = self.worker._attempt_path(self.pid, failed["id"])
+        original_audit = audit.read_bytes()
+        logs = {p: p.read_bytes() for p in base.parent.rglob("*") if p.is_file()}
+        counts = dict(self.worker.entry(self.pid)["step_attempt_counts"])
+        correction = b"Podman 4.9.3 volume metadata lacks a native ID. Fix resource-kind-specific identity."
+        worker = self.resumed()
+        with self.verify_correction_context(snapshot):
+            with (patch.object(worker, "preflight"), patch.object(worker, "reconcile_completed"),
+                  patch.object(worker, "process", return_value=0) as process):
+                self.assertEqual(0, worker.resume(pr_id=self.pid, prompt=correction))
+                process.assert_called_once()
+            entry = worker.entry(self.pid)
+            self.assertEqual("REPLAN", entry["stage"])
+            self.assertEqual(failed["step_result"], entry["last_step_result"])
+            self.assertEqual("FAILED", entry["last_step_result"]["execution_status"])
+            self.assertEqual("ENVIRONMENT", entry["last_step_result"]["failure_category"])
+            self.assertIsNone(entry["last_step_result"]["functional_outcome"])
+            self.assertEqual(1, entry["fixups"])
+            self.assertEqual(counts, entry["step_attempt_counts"])
+            receipt = entry[verification_recovery.KEY]
+            self.assertEqual(failed["id"], receipt["attempt_id"])
+            feedback = worker._load_feedback(self.pid, 1, role="current_feedback")
+            finding = feedback["findings"][0]
+            self.assertEqual("Completed check returned exit 2; classification remains ENVIRONMENT.",
+                             finding["description"])
+            self.assertEqual("ENVIRONMENT", finding["check"]["classification"])
+            self.assertEqual("host-only", finding["check"]["execution_scope"])
+            self.assertEqual("./build.sh --intg", finding["check"]["command"])
+            self.assertEqual("VALID", finding["check"]["check_protocol"]["status"])
+            self.assertEqual("ENVIRONMENT_FAILURE", finding["check"]["check_protocol"]["report"]["outcome"])
+            self.assertIn(correction.decode(), finding["required_fix"])
+            self.assertEqual(original_audit, audit.read_bytes())
+            self.assertEqual(logs, {p: p.read_bytes() for p in base.parent.rglob("*") if p.is_file()})
+            again = self.resumed()
+            again.recover_interrupted()
+            self.assertEqual(receipt, again.entry(self.pid)[verification_recovery.KEY])
+            new = again._begin_attempt(self.pid, "REPLAN")
+            self.assertEqual(receipt, new["verification_correction_from"])
+            self.assertNotEqual(failed["id"], new["id"])
+            self.assertEqual(1, again.entry(self.pid)["fixups"])
+            self.assertEqual(counts, again.entry(self.pid)["step_attempt_counts"])
+            self.assertEqual(original_audit, audit.read_bytes())
+            self.assertEqual(logs, {p: p.read_bytes() for p in base.parent.rglob("*") if p.is_file()})
+        self.coder.execute.assert_not_called()
+
+    def test_environment_verify_correction_rejects_changed_protocol_and_retry_stays_verify(self):
+        failed, snapshot, base = self.completed_verify(
+            code=verification_recovery.ENVIRONMENT_CODE, structured=True,
+        )
+        pr = self.worker.config["prs"][0]
+        metadata = base.with_suffix(".json")
+        original = metadata.read_bytes()
+        report = check_artifacts.path_for(base) / "result.json"
+        original_report = report.read_bytes()
+        before = (self.state / "state.json").read_bytes()
+        with self.verify_correction_context(snapshot):
+            with self.assertRaisesRegex(ValueError, "CORRECTION_REQUIRED"):
+                verification_recovery.admit(self.worker, pr)
+            for change in ({"classification": "UNKNOWN"}, {"reason": verification_recovery.CODE},
+                           {"exit_code": 1}):
+                metadata.write_text(json.dumps(dict(json.loads(original), **change)))
+                with self.assertRaisesRegex(ValueError, "CHECK_EVIDENCE_INVALID"):
+                    verification_recovery.admit(self.worker, pr, correction=b"Repair")
+            metadata.write_bytes(original)
+            modified_report = dict(json.loads(original_report), outcome="TEST_FAILURE")
+            report.write_text(json.dumps(modified_report))
+            # A valid but contradictory report must not be adopted even if
+            # the check JSON is modified to contain the new report's pin.
+            metadata.write_text(json.dumps(dict(json.loads(original), **check_artifacts.fields(base, 2))))
+            with self.assertRaisesRegex(ValueError, "CHECK_EVIDENCE_INVALID"):
+                verification_recovery.admit(self.worker, pr, correction=b"Repair")
+            report.write_bytes(original_report)
+            metadata.write_bytes(original)
+            self.assertEqual(before, (self.state / "state.json").read_bytes())
+            self.assertFalse(verification_recovery.blocker_source(failed))
+            self.worker.recover_interrupted()
+            entry = self.worker.entry(self.pid)
+            self.assertEqual("VERIFY", entry["stage"])
+            self.assertEqual(0, entry["fixups"])
+            self.assertNotIn(verification_recovery.KEY, entry)
+        self.coder.execute.assert_not_called()
+
+    def test_environment_verify_correction_refuses_unsupported_exit_and_tampered_report(self):
+        failed, snapshot, base = self.completed_verify(
+            code=verification_recovery.ENVIRONMENT_CODE, structured=True,
+        )
+        entry = self.worker.entry(self.pid)
+        failure = failed["verify_failure"]
+        for rc in (None, 0, 124, 125, 126, 127, 137, -9, True):
+            failure["exit_code"] = rc
+            self.assertFalse(verification_recovery.operator_candidate(entry))
+        failure["exit_code"] = 2
+        failed.pop("verify_failure")
+        self.assertFalse(verification_recovery.operator_candidate(entry))
+        failed["verify_failure"] = failure
+        self.assertTrue(verification_recovery.operator_candidate(entry))
+        pr = self.worker.config["prs"][0]
+        with self.verify_correction_context(snapshot):
+            verification_recovery.admit(self.worker, pr, correction=b"Repair")
+            report = check_artifacts.path_for(base) / "result.json"
+            report.write_text(json.dumps(dict(json.loads(report.read_text()), reason_code="CHANGED")))
+            again = self.resumed()
+            with self.assertRaisesRegex(engine.StopWorkflow, "CHECK_EVIDENCE_INVALID"):
+                again.recover_interrupted()
+            self.assertEqual("REPLAN", again.entry(self.pid)["stage"])
+            self.assertEqual(failed["id"], again.entry(self.pid)["execution"]["id"])
+        self.coder.execute.assert_not_called()
+
     def test_explicit_verify_correction_refuses_missing_prompt_and_changed_evidence(self):
-        failed, snapshot, base = self.completed_unclassified_verify()
+        failed, snapshot, base = self.completed_verify()
         pr = self.worker.config["prs"][0]
         before = (self.state / "state.json").read_bytes()
         with self.verify_correction_context(snapshot):
@@ -942,7 +1076,7 @@ class TestRecovery(unittest.TestCase):
         self.coder.execute.assert_not_called()
 
     def test_explicit_verify_correction_refuses_budget_exhaustion_and_noncompleted_checks(self):
-        failed, snapshot, _ = self.completed_unclassified_verify()
+        failed, snapshot, _ = self.completed_verify()
         pr = self.worker.config["prs"][0]
         self.worker.attempt_limits["plan"] = 1
         with self.verify_correction_context(snapshot):
@@ -956,7 +1090,7 @@ class TestRecovery(unittest.TestCase):
 
 
     def test_explicit_verify_correction_requires_lock_and_exclusive_eligible_checkpoint(self):
-        _, snapshot, _ = self.completed_unclassified_verify()
+        _, snapshot, _ = self.completed_verify()
         pr = self.worker.config["prs"][0]
         entry = self.worker.entry(self.pid)
         before = (self.state / "state.json").read_bytes()
@@ -995,7 +1129,7 @@ class TestRecovery(unittest.TestCase):
         self.coder.execute.assert_not_called()
 
     def test_explicit_verify_correction_refuses_untrusted_check_output(self):
-        _, snapshot, base = self.completed_unclassified_verify()
+        _, snapshot, base = self.completed_verify()
         pr = self.worker.config["prs"][0]
         before = (self.state / "state.json").read_bytes()
         stdout = base.with_suffix(".stdout")
@@ -1018,7 +1152,7 @@ class TestRecovery(unittest.TestCase):
         self.coder.execute.assert_not_called()
 
     def test_explicit_verify_correction_rejects_missing_or_duplicate_admission(self):
-        failed, snapshot, _ = self.completed_unclassified_verify()
+        failed, snapshot, _ = self.completed_verify()
         pr = self.worker.config["prs"][0]
         with self.verify_correction_context(snapshot):
             with self.assertRaisesRegex(engine.StopWorkflow, "CORRECTION_ADMISSION_REQUIRED"):

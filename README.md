@@ -786,12 +786,15 @@ For an existing `REVIEW_STOP` or eligible `WAIT_CI` stop, run `grind resume --pr
 
 When `MAX_ATTEMPTS_REACHED` occurs, read the CLI's recovery recommendation (or run `grind explain`). For an eligible checkpoint it identifies the exhausted `max_attempts` settings and their minimum new values, then gives a complete `grind run --pr …` command with the supplied input and merge-policy options. Increase the indicated limits in `grind.toml` (or your `--conf` file), then execute that command. The same published PR, plans, feedback and consumed attempts are retained. A correction cycle requires a remaining slot in plan, code and review. Limits remain bounded to 1–100; decreases do not reset consumed attempts, and valid model/routing edits affect future attempts only. Ambiguous recovery evidence is still refused. See [Troubleshooting](docs/TROUBLESHOOTING.md#continue-after-attempt-budget-exhaustion).
 
-### Correct an unclassified verification failure
+<a id="correct-an-unclassified-verification-failure"></a>
+### Correct a diagnosed verification failure
 
 If a completed mandatory VERIFY command stopped with
-`VERIFY_CHECK_UNCLASSIFIED`, inspect its retained diagnostics. Fix a host
-environment problem and use ordinary `grind run`. If the evidence identifies
-an implementation or qualification-harness defect, instead prepare
+`VERIFY_CHECK_UNCLASSIFIED` or `VERIFY_ENVIRONMENT_FAILURE`, inspect its
+retained diagnostics. Fix a genuine host environment problem and use ordinary
+`grind run`. If the evidence identifies an implementation or
+qualification-harness defect (including a misclassified environmental
+failure), instead prepare
 `correction.md` explaining the defect and run:
 
 ```bash
@@ -800,8 +803,10 @@ grind resume --prompt-file correction.md
 
 Keep the original configuration options and specify `--pr PR_ID` only if
 needed to resolve selection. Codegrinder validates the failed attempt and
-unchanged candidate, then allocates one corrective plan. It never marks the
-failed check passed or waives fresh independent VERIFY. See
+unchanged candidate, then allocates one corrective plan. Only recorded
+ordinary nonzero exits (1–123) are eligible; runner errors, timeouts,
+signals and missing evidence are excluded. The original failure and
+classification are preserved, and fresh independent VERIFY is mandatory. See
 [operator-directed VERIFY recovery](docs/TROUBLESHOOTING.md#correct-an-unclassified-verification-failure).
 
 ### Correct a terminal coding turn
