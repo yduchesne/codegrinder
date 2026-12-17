@@ -898,6 +898,51 @@ and changed current inputs or missing original pins. A missing, skipped,
 xfailed or malformed mandatory case fails the gate. Public fixture-enabled
 `run`/`resume` remains disabled and reports `FIXTURE_EXECUTION_UNAVAILABLE`.
 
+## Inspecting saved fixture evidence and uncertain records
+
+Use the existing read-only diagnostic command, with the same checkout,
+configuration and roadmap options as the intended workflow:
+
+```bash
+grind explain -c fixtures
+grind explain -c fixtures -d
+grind explain --all -d
+```
+
+`grind explain -c fixtures -d` shows distinct current declarations, current
+roadmap requirements, saved PR-cycle selection, recorded attempt/operation
+evidence, saved lifecycle phases, ownership, finite cleanup disposition, safe
+error codes and validated v1/v2 provenance fingerprints. It is offline: it
+never contacts a provider or service, reads `fixtures/private`, provider
+receipts/snapshots, logs or prompts, acquires the runner lock, or writes/repairs
+journal records. Saved `READY` and `CLEANED` phases are historical records, not
+live observation, cleanup proof or permission to retry. The public
+`grind fixtures status` and `grind fixtures stop` commands remain unavailable
+until FIXTURE-06-B; only internal tests/operator seams can inspect validated
+standalone instances through the bounded provider contract, and standalone
+records are separate from workflow fixtures.
+
+When the view reports a saved readiness failure, cleanup pending/failure,
+launched workload, missing/changed pin, malformed or displaced/duplicate/orphan
+record, mixed schema, symlink, non-private or oversized file, or a truncated
+directory, it adds a prominent **manual reconciliation required** warning.
+Preserve the private fixture journal, attempt journals, receipts and candidate
+worktree; never edit protected journals or receipts to manufacture `CLEANED`,
+`READY`, a new pin or a clean association. For an eligible workflow checkpoint,
+follow the existing advisory Recovery section and its exact runnable command;
+for fixture-specific cleanup/retry, resolve the recorded cause through the
+documented workflow/provider contract under the normal runner lock. Do not
+invoke provider commands by hand, delete resources by name, or assume an
+attempt's old fixture operation can be reused for a new VERIFY or correction.
+A record that changes between diagnostic reads is reported `UNCERTAIN`; stop
+the active workflow and re-run the read-only command rather than treating the
+view as an atomic snapshot. A malformed saved selection is reported `INVALID`
+without echoing its contents, and a current roadmap parse failure labels only
+the current requirement unavailable without hiding independently readable saved
+fixture evidence. The external Quervant pilot has not been performed, and
+offline fixture evidence cannot prove current service availability or external
+tenant isolation.
+
 ## Workflow fixture selection and amendment recovery
 
 `grind run --fixtures IDS` and `grind resume --fixtures IDS` accept one
@@ -955,10 +1000,13 @@ from HEAD/TOML. Reconciliation recovers only proven newly created owned
 resources from the original pinned spec/context and fresh provider inspection;
 it never replays external probes or a start. A committed `READY` standalone
 start survives restart and is not automatically cleaned. Internal diagnostics
-print only safe IDs, provider, phase, ownership, live status and allowlisted
-codes, plus a syntactically valid `grind fixtures status --conf PATH` or
+print only safe IDs, provider, purpose, saved instance and operation phases,
+ownership, finite cleanup disposition, live status and allowlisted codes, plus
+a syntactically valid `grind fixtures status --conf PATH` or
 `grind fixtures stop IDS --conf PATH` recovery action labelled pending public
 admission until FIXTURE-06-B; never paste credentials or raw provider output.
+A live `READY` is a bounded provider observation, not admission or cleanup
+proof; malformed/uncertain records and external providers show live `UNKNOWN`.
 
 The extended host-only `bash scripts/qualify-fixtures-e2e.sh` gate retains
 E1-E7 and H8-H14 and additionally requires S15-S20 for standalone owned

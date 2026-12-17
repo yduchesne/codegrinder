@@ -14,6 +14,8 @@ grind explain -d
 grind explain -c prompts
 grind explain --category prompts --details
 grind explain -c state -d
+grind explain -c fixtures
+grind explain -c fixtures -d
 grind explain -c config -c roadmap
 grind explain -a
 grind explain --all --details
@@ -25,7 +27,7 @@ grind explain --help
 | --- | --- |
 | `-c CATEGORY`, `--category CATEGORY` | Display only the named category. Repeat to request multiple categories. |
 | `-d`, `--details` | Expand the overview or every selected category. |
-| `-a`, `--all` | Display the overview and every category, in the order config, roadmap, prompts, state. |
+| `-a`, `--all` | Display the overview and every category, in the order config, roadmap, prompts, state, fixtures. |
 | `-h`, `--help` | Show usage and admissible categories, with descriptions. |
 
 Without category options the command prints only the workflow overview.
@@ -73,6 +75,7 @@ inspection cannot establish whether it will retry coding or replan edits.
 | `roadmap` | Roadmap path/revision, default and effective merge policy/source, timeout, PR counts and status counts, last and next PR, input consistency and blockers | Ordered PR inventory, titles, dependencies, declared status, saved stage, effective offline status, saved merge evidence, required checks and roadmap fingerprints |
 | `prompts` | Ordered roots, effective layout, lookup mode, selected authoring guide paths and ordered selected templates for each step/state, with order values and errors | Complete supported-directory inventory, selected and shadowed candidates, override winners, source sizes and SHA-256 fingerprints |
 | `state` | Resolved state directory and state file, existence/status, last checkpoint, saved suspension, expected and actual top-level layout | Saved input fingerprints, per-PR checkpoint and attempt counters, last step results, recovery decisions and process observations, saved prompt/manifest references, latest selection override, saved authentication checks, bounded managed directory contents and attempt-journal summaries |
+| `fixtures` | Validated fixture declaration count, current roadmap requirement availability, saved workflow fixture journal status, recorded operation/instance counts and anomaly/truncation state | Validated declaration details (`id`, provider, timeout, readiness type, isolation mode, export/environment names or counts), distinct current and saved PR fixture facts, and recorded workflow operation/instance evidence with saved phases, ownership, cleanup disposition, error code and validated provenance fingerprints |
 
 The categories have different purposes. Roadmap diagnostics concern planned
 work and selection; state diagnostics concern saved execution. Authentication
@@ -162,10 +165,11 @@ previous guide selection. The line `Authoring guide selection: verified saved ex
 identifies a reused file. Prompt inspection never reads execution journals.
 The default overview skips recursive state inventory.
 
-FIXTURE-02's private lifecycle journal under `fixtures/` is implemented but
-not yet included in `grind explain`. FIXTURE-05 adds saved selection metadata
-to `grind explain -c state -d`: it reports only non-secret saved CLI additions and effective fixture IDs,
-or marks a malformed saved selection invalid without echoing arbitrary values.
+FIXTURE-05 adds saved selection metadata to `grind explain -c state -d`: it
+reports only non-secret saved CLI additions and effective fixture IDs, or marks
+a malformed saved selection invalid without echoing arbitrary values. FIXTURE-06
+adds read-only workflow fixture inspection to `grind explain -c fixtures`; it
+never opens `fixtures/private`, provider snapshots, receipts, logs or prompts.
 Runnable recovery advice (`run`, `resume` and eligible `resume --ci`) retains
 the current invocation's canonical `--fixtures` option alongside `--conf`,
 `--roadmap`, `--guide` and merge-mode overrides when supplied. The read-only
@@ -173,9 +177,79 @@ Inspect hint omits `--fixtures` (and Diagnose keeps only its own supported
 `--conf` and `--roadmap` overrides) so every advertised command is accepted by
 its target parser. Hints are explicitly labelled advisory; a hint never selects
 another PR or grants eligibility. Fixture-enabled run/resume still fail closed with
-`FIXTURE_EXECUTION_UNAVAILABLE`. Diagnostics must never render a transient
-fixture connection environment or credential value when later fixture
-inspection is added.
+`FIXTURE_EXECUTION_UNAVAILABLE`. Diagnostic output never renders a transient
+fixture connection environment, credential value, source path, handle
+internals, namespace value, host port or process identity.
+
+## Inspect fixture declarations and recorded workflow evidence
+
+```bash
+grind explain -c fixtures
+grind explain -c fixtures -d
+```
+
+This category is a bounded, offline view of **current declarations**,
+**current roadmap requirements**, **saved PR-cycle selections**, **recorded
+attempt/operation evidence**, and **advisory recovery guidance** as distinct
+facts. It never invokes an agent, constructs or queries a fixture provider or
+probe, contacts GitHub, acquires the runner lock, exports ambient inputs, or
+writes/rewrites journal records. The public fixture runtime gate remains closed
+until FIXTURE-06-B.
+
+The normal summary reports the validated declaration count, current roadmap
+requirement availability, saved workflow fixture journal status, recorded
+operation/instance counts, anomaly count and truncation state. Detailed output
+adds only allowlisted fields:
+
+- Declarations: validated fixture ID, provider, startup timeout, readiness
+  type, isolation mode, and export/environment **names or counts**. Raw TOML
+  tables, literal configuration values and credential values are never shown.
+- Per-PR facts: the current roadmap `### Fixtures` requirement, the saved
+  PR-cycle selection (`cli_additions` and `effective`, or `INVALID` without
+  echoing arbitrary content), the attempt's recorded fixture IDs, and whether a
+  matching recorded operation exists. Absent evidence is labelled `N/A`, never
+  an empty successful operation. A current roadmap parse failure labels the
+  requirement unavailable without suppressing independently readable saved
+  fixture evidence.
+- Operations and instances: validated PR/stage/operation/instance IDs, schema,
+  saved phase, ownership, finite cleanup disposition, workload-launched flag
+  and safe lifecycle error code. A valid v2 operation shows its trusted source
+  commit and validated source-content, Git blob, spec, topology and binding
+  fingerprints; source paths are shown only as a fixed `[redacted]` label.
+  Borrowed external v2 evidence shows its validated isolation mode and a
+  redacted namespace marker, not the namespace value. A valid v1 record shows
+  its validated provenance digest and `Topology: N/A (v1)`; it never invents a
+  current source or v2 topology. Handle internals, host ports, process identity,
+  exact source contents and credentials are never rendered.
+
+The view labels saved phases explicitly as recorded historical evidence, not
+live observation. `grind explain -c fixtures` performs no provider inspection;
+a saved `READY` or `CLEANED` phase never proves current availability, cleanup
+or admission. Only the explicit internal standalone status seam performs a
+bounded provider `inspect` on validated operator-owned standalone instances,
+and that seam is not exposed through the public CLI in this PR.
+
+Inspection is bounded and no-follow: each of `fixtures/operations` and
+`fixtures/instances` is limited to 500 directory entries, total displayed
+records to 1,000, each journal read to the existing 1 MiB record bound, and
+detailed PR rows to 1,000. Symlinks, non-private files or directories,
+non-canonical filenames, duplicate claims, orphan or malformed records,
+over-limit directories, mixed v1/v2 pairs and conflicting pins are reported as
+sanitized `FIXTURE_RECORD_INVALID`, `INVALID`, `UNCERTAIN` or `TRUNCATED`
+evidence. Any such anomaly taints the observed journal view and adds a
+prominent **manual reconciliation required** warning. This warning, and the
+advisory workflow Recovery section shown alongside it, never authorizes
+`run`, `resume`, cleanup, retry or stop; preserve the private evidence and
+reconcile through the documented workflow/provider contract. Standalone
+records live in a separate repo-wide journal and cannot prove workflow
+ownership; inspect that separate private journal and documentation instead of
+treating public `fixtures status`/`stop` as presently executable.
+
+The observation is not atomic: if an operation or referenced instance changes
+between reads, that operation is reported `UNCERTAIN` rather than a coherent
+live snapshot. Offline evidence also cannot prove current service availability
+or external tenant isolation; public fixture admission remains deferred to
+FIXTURE-06-B.
 
 ## Standalone fixture commands and the public gate
 
@@ -188,18 +262,20 @@ guarded errors offer only the currently executable `grind fixtures list` action
 and state that runtime actions remain unavailable until FIXTURE-06-B.
 
 The internal standalone controller renders only allowlisted fixture ID,
-provider, operation/instance ID, purpose, ownership, saved phase, live status,
-cleanup disposition and safe uppercase error code. It never renders ambient
-configuration values, credentials, environment dumps, raw Podman output or
-traceback locals. Internal runtime failures print a syntactically valid
-`grind fixtures status --conf PATH` or `grind fixtures stop IDS --conf PATH`
-action preserving the selected config spelling, labelled as pending public
-admission until FIXTURE-06-B. Internal `status` reads the repo-wide standalone
-journal and calls only provider `inspect` on validated saved operator
-instances; it never acquires the standalone lock, reconciles, rewrites,
-provisions, destroys or infers a pass from reachability. External inspection
-stays `UNKNOWN` and saved phase is shown separately from live
-`ABSENT`/`READY`/`UNKNOWN`.
+provider, operation/instance ID, purpose, ownership, saved instance phase,
+operation phase, finite cleanup disposition, live status and safe uppercase
+error code. It never renders ambient configuration values, credentials,
+environment dumps, raw Podman output or traceback locals. Internal runtime
+failures print a syntactically valid `grind fixtures status --conf PATH` or
+`grind fixtures stop IDS --conf PATH` action preserving the selected config
+spelling, labelled as pending public admission until FIXTURE-06-B. Internal
+`status` reads the repo-wide standalone journal and calls only provider
+`inspect` on validated saved operator instances; it never acquires the
+standalone lock, reconciles, rewrites, provisions, destroys or infers a pass
+from reachability. External inspection stays `UNKNOWN` and saved phase is
+shown separately from live `ABSENT`/`READY`/`UNKNOWN`. A live `READY` is a
+bounded provider observation, not an admission or cleanup proof; invalid or
+uncertain records call no provider and remain `UNKNOWN`.
 
 ## Inspect host-only verification evidence
 
@@ -262,6 +338,8 @@ a correction or certify the evidence.
 | What model is selected at a later attempt threshold? | `grind explain -c config -d` |
 | Where are the current prompt, plan and recovery artifacts? | `grind explain -c state -d` |
 | What was saved about authentication? | `grind explain -c state -d` |
+| What fixture declarations, selections and recorded workflow evidence exist? | `grind explain -c fixtures -d` |
+| Is a recorded fixture READY/CLEANED phase safe to reuse or clean? | Inspect the advisory warning and preserve evidence; neither explain nor the closed public gate authorizes it |
 | Collect a complete local diagnostic report | `grind explain -a -d` |
 
 A successfully printed diagnostic report does not certify readiness to run.
@@ -269,11 +347,12 @@ Missing or invalid inputs and reconciliation requirements are reported in
 the output. A malformed CLI invocation or configuration file still causes a
 nonzero exit; ordinary diagnostic findings are not execution verdicts.
 
-A state snapshot is not synchronized with a running worker: the command
-does not hold the runner lock. It does not verify remote merges,
+A state or fixture snapshot is not synchronized with a running worker: the
+command does not hold the runner lock. It does not verify remote merges,
 authenticate agents, verify prompt artifact bytes against pins, or decide
-whether forced selection is safe. Process observations and saved metadata
-are evidence for investigation, not permission to bypass locked recovery.
+whether forced selection or fixture cleanup is safe. Process observations,
+saved fixture phases and recorded metadata are evidence for investigation,
+not permission to bypass locked recovery.
 
 Review diagnostic output before sharing it: paths, model identifiers,
 branch names and saved operational metadata can be project-sensitive. Never

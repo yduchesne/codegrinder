@@ -613,8 +613,12 @@ State and attempt-journal writes use atomic replacement and file/directory `fsyn
 
 FIXTURE-02 adds an internal, provider-neutral fixture lifecycle implementation
 inside the workflow state root. It is not reachable from `grind run`,
-`grind resume`, `grind explain` or any CLI command, and fixture-enabled public
-execution still fails with `FIXTURE_EXECUTION_UNAVAILABLE`.
+`grind resume`, or any fixture runtime CLI command, and fixture-enabled public
+execution still fails with `FIXTURE_EXECUTION_UNAVAILABLE`. `grind explain -c
+fixtures` is a bounded read-only diagnostic view of declarations, selections
+and validated operation/instance records only; it never opens `fixtures/private`,
+snapshots, receipts, logs or prompts and never invokes lifecycle mutation,
+recovery, locking or provider paths.
 
 The private `fixtures/` tree is protected by `0700` directories and `0600`
 records. `operations/` journals one fixture set for one intended
@@ -1107,15 +1111,33 @@ Inspect hints omit unsupported options so every advertised command parses.
 The recovery guidance module (`recovery_guidance.py`) classifies saved checkpoint candidates using the existing recovery/admission predicates. Both execution refusals and the prominent `grind explain` recovery section use it. The renderer never edits state, acquires a workflow lock, executes agents, or substitutes for live recovery checks. The state-only view remains independent of the roadmap and guide; the overview also checks pinned input consistency. Only a supported candidate gets a command; manual reconciliation or waiting is explicit otherwise. Explicit CLI input/merge-policy flags are presentation context, not part of the execution identity.
 
 `diagnostics.py` uses lazy shared local input snapshots and separate
-overview/category renderers. The CLI can select config, roadmap, prompts
-or state, with an independent details flag, or all categories. Prompt
-inspection reuses runtime selection and ordering without rendering
-bodies. State-only inspection does not resolve guides or parse a
-roadmap. Detailed state inventories in `diagnostic_state.py` use
-bounded no-follow directory/file reads, allowlisted journal metadata
-and no worktree traversal. They do not acquire the runner lock or verify
-historical artifact payloads. See [Diagnostics](DIAGNOSTICS.md) for
-the operator contract and inspection limits.
+overview/category renderers. The CLI can select config, roadmap, prompts,
+state or fixtures, with an independent details flag, or all categories.
+Prompt inspection reuses runtime selection and ordering without rendering
+bodies. State-only inspection does not resolve guides or parse a roadmap.
+Detailed state inventories in `diagnostic_state.py` use bounded no-follow
+directory/file reads, allowlisted journal metadata and no worktree traversal.
+They do not acquire the runner lock or verify historical artifact payloads.
+
+`fixture_diagnostics.py` is collected only when the `fixtures` category is
+selected. It reads the supported config declarations and parsed roadmap
+requirements without changing them, reuses the strict lifecycle schema
+validators and canonical path/identity rules for workflow operation/instance
+records, and never opens `fixtures/private`, source snapshots, provider
+receipts, logs or prompt/check payloads. Its workflow state root is the state
+directory already passed to the diagnostic snapshot; the repo-wide standalone
+journal is separate and cannot prove workflow ownership. Directory scans are
+bounded to 500 entries each, displayed records to 1,000, each journal to the
+1 MiB record bound, and PR rows to 1,000. Malformed, displaced, duplicate,
+orphan, mixed-schema, symlinked or over-limit evidence is surfaced as sanitized
+`INVALID`/`UNCERTAIN`/`TRUNCATED` evidence with a manual reconciliation warning;
+it is never silently dropped or rendered as live readiness/cleanup authority.
+The observation is deliberately non-atomic: a record that changes during the
+read makes that operation `UNCERTAIN`, and offline evidence cannot prove current
+service availability or external tenant isolation. Read-only diagnostics never
+authorize cleanup, retry, stop, or public fixture admission (deferred to
+FIXTURE-06-B). See [Diagnostics](DIAGNOSTICS.md) for the operator contract and
+inspection limits.
 
 ### Standalone operator lifecycle (FIXTURE-05-B)
 
@@ -1165,7 +1187,12 @@ records as `FIXTURE_OPERATION_NOT_FOUND`. Current TOML edits affect only future
 check/start effects; stop, status and recovery always use saved pins. Internal
 status is read-only, takes no lock and calls only provider `inspect` on
 validated saved operator instances, showing saved phase separately from live
-`ABSENT`/`READY`/`UNKNOWN`; external inspection remains `UNKNOWN`.
+`ABSENT`/`READY`/`UNKNOWN`; external inspection remains `UNKNOWN`. Its safe
+renderer includes validated purpose, saved instance and operation phases,
+ownership, finite cleanup disposition and safe error code. A live `READY` is a
+bounded provider observation, not admission or cleanup proof. The workflow
+fixture diagnostic view never consumes standalone records, and standalone
+ownership cannot substitute for fresh independent workflow/VERIFY fixtures.
 
 The restricted Compose compiler and binding allocator admit only the two
 explicit standalone purposes in addition to `WORKFLOW`, keeping their trusted
@@ -1179,8 +1206,9 @@ receipt or label alone, and destroy requires the new receipt, names/digests,
 pending token or exact saved IDs, fresh inspection and foreign-attachment
 checks. External provider ownership remains `EXTERNAL` with unchanged destroy
 refusal and purpose-limited admission. Internal runtime diagnostics emit only
-safe IDs, provider, phase, ownership, live status and allowlisted codes with
-valid `status`/`stop` recovery actions labelled pending public admission until
+safe IDs, provider, purpose, saved instance/operation phases, ownership, finite
+cleanup disposition, live status and allowlisted codes with valid
+`status`/`stop` recovery actions labelled pending public admission until
 FIXTURE-06-B; public guarded errors offer only `grind fixtures list`.
 
 The host-only `scripts/qualify-fixtures-e2e.sh` gate retains E1-E7 and H8-H14

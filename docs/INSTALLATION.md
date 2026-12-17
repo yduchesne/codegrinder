@@ -179,6 +179,21 @@ A missing Ubuntu source file, failed index refresh, unavailable exact
 Podman package, or runtime version mismatch fails the job; retries are
 bounded and signature validation remains enabled.
 
+The owned provider is intentionally limited to the reviewed restricted Compose
+subset and the digest-pinned RustFS input above; arbitrary Compose files or
+mutable image tags are not admitted. Borrowed `external` definitions accept
+only strict `s3-bucket` or read-only `probe-only` isolation: `s3-bucket`
+requires a dedicated disposable endpoint/account, matching credentials and
+fresh namespace, while `probe-only` has no workload exports and is never
+admitted to workflow execution. Native coding and VERIFY workloads also require
+operator-approved network connectivity from the local agent/check process to
+the loopback or borrowed service endpoint; this is a workload connectivity
+requirement, not a general security sandbox, and it does not imply arbitrary
+network or tenant isolation. Every fixture-requiring Step Attempt prepares its
+own fresh operation/instances (or isolated borrowed namespace); VERIFY never
+implicitly reuses a coding or standalone fixture, and standalone operator
+records are separate. The external Quervant pilot has not been performed.
+
 The script never pulls a mutable tag, never runs privileged containers and
 never uses a remote Podman socket. If the pinned image is absent, acquire only
 that digest:
@@ -233,12 +248,15 @@ The former was introduced by FIXTURE-04; the latter is introduced by
 FIXTURE-04-B and extended in later PRs. Do not assume
 a script is present on an earlier release or base.
 
-The native CLI gate requires the same pinned Podman/RustFS prerequisites,
-a writable rootless runtime directory and UID/GID mappings, installed
-authenticated Codex and Pi CLIs, the required selected model access, and
-approved Codex workspace-write networking. Check these prerequisites as
-the ordinary runner user outside the agent sandbox; do not elevate to
-root or weaken policy.
+The native CLI gate (`bash scripts/qualify-native-coding-fixtures.sh`)
+requires the same pinned Podman/RustFS prerequisites, a writable rootless
+runtime directory and UID/GID mappings, installed authenticated Codex and Pi
+CLIs, the required selected model access, and approved Codex workspace-write
+networking. Check these prerequisites as the ordinary runner user outside the
+agent sandbox; do not elevate to root or weaken policy. The runtime gate
+(`bash scripts/test-fixtures.sh`), native gate, and cumulative end-to-end gate
+(`bash scripts/qualify-fixtures-e2e.sh`) remain host-only qualification
+commands; public fixture execution is still closed until FIXTURE-06-B.
 
 The fixture-aware VERIFY end-to-end gate additionally requires `uv`, the
 locked candidate environment, available loopback ports and a private writable

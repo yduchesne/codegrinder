@@ -40,12 +40,14 @@ from .authoring_guides import (
     AuthoringGuideError, GuideSelection, guide_changed, resolve_authoring_guide, saved_guide_valid,
 )
 from .diagnostic_state import (_error_code, _read_state, describe_state_inventory, review_response_details, safe_text)
+from .fixture_diagnostics import FixtureDiagnosticView
 
 CATEGORY_DESCRIPTIONS = {
     "config": "Configuration, agents, models and operational settings.",
     "roadmap": "Planned PRs, dependencies, statuses and selection.",
     "prompts": "Prompt layout, resolution and aggregation order.",
     "state": "Local state directory, checkpoints and execution artifacts.",
+    "fixtures": "Fixture declarations, selections, recorded lifecycle evidence and advisory recovery.",
 }
 MAX_ROADMAP_BYTES = 16 * 1024 * 1024
 MAX_PR_ROWS = 1000
@@ -138,6 +140,21 @@ class DiagnosticSnapshot:
     @cached_property
     def checkpoint(self) -> tuple[str, str, str, str]:
         return _last_checkpoint(self.entries)
+
+    @cached_property
+    def fixture_view(self) -> FixtureDiagnosticView:
+        from .fixture_diagnostics import collect_fixture_view
+
+        state, state_status = self.state
+        roadmap = self.roadmap_input
+        return collect_fixture_view(
+            state_dir=self.state_dir,
+            specs=self.config.fixtures,
+            roadmap_config=roadmap.config,
+            roadmap_status=roadmap.status,
+            state=state,
+            state_status=state_status,
+        )
 
 
 def _last_checkpoint(entries: dict) -> tuple[str, str, str, str]:
@@ -867,11 +884,196 @@ def _state_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]
     return lines
 
 
+def _fixture_names(names: Sequence[str]) -> str:
+    return ", ".join(names) if names else "none"
+
+
+def _saved_selection_summary(view: FixtureDiagnosticView) -> str:
+    statuses = [pr.saved_selection_status for pr in view.prs]
+    if any(status.startswith("INVALID") for status in statuses):
+        return "INVALID (malformed or unavailable saved selection)"
+    if not statuses or all(status.startswith("N/A (no saved") for status in statuses):
+        return "N/A (no saved fixture selections)"
+    return f"PRESENT ({len(statuses)} PR row(s))"
+
+
+def _fixtures_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
+    view = snapshot.fixture_view
+    lines = [
+        "Fixture diagnostics (fixtures)",
+        "  Fixture guidance: advisory only; explain never changes workflow or standalone state.",
+        f"  Definitions: {len(view.definitions)} validated declaration(s)",
+        f"  Current roadmap fixture requirements: {view.current_roadmap_status}",
+        f"  Workflow fixture journal: {view.journal_status}",
+        f"  Workflow operations: {len(view.operations)} recorded; "
+        f"instances: {len(view.instances)} recorded; anomalies: {view.issues}; "
+        f"truncation: {'TRUNCATED' if view.truncated else 'none'}",
+        f"  Saved PR fixture selections: {_saved_selection_summary(view)}",
+        "  Live fixture observation: NOT_PERFORMED (offline diagnostic; saved phases are historical records)",
+    ]
+    if view.issues:
+        lines.append(
+            f"  Anomalies: {view.issues} invalid fixture record(s) (FIXTURE_RECORD_INVALID)"
+        )
+    if view.requires_reconciliation:
+        lines.append(
+            "  WARNING: manual reconciliation required for fixture evidence; preserve the private "
+            "fixture journal and reconcile through the documented workflow/provider contract. "
+            "This warning does not authorize run, resume, cleanup or stop."
+        )
+    if any(operation.phase == "READY" for operation in view.operations):
+        lines.append(
+            "  Saved READY phase is recorded evidence only; no live provider observation or admission "
+            "is implied."
+        )
+    if any(operation.error_code for operation in view.operations):
+        lines.append(
+            "  Saved fixture failures retain their recorded phase and error code only; follow the "
+            "existing advisory workflow Recovery guidance for workflow continuation and do not infer "
+            "missing live evidence."
+        )
+    lines.append(
+        "  Standalone fixture evidence: separate repo-wide journal, not inspected by this workflow "
+        "diagnostic; saved standalone records cannot prove workflow ownership."
+    )
+    if details:
+        lines.append("  Fixture definitions (current validated declarations)")
+        if not view.definitions:
+            lines.append("    N/A (no fixture declarations)")
+        for item in view.definitions:
+            lines.append(
+                f"    {safe_text(item.fixture_id)} | provider={safe_text(item.provider)} "
+                f"timeout={item.startup_timeout_seconds}s readiness={safe_text(item.readiness_type)} "
+                f"isolation={safe_text(item.isolation_mode)} "
+                f"exports={len(item.export_names)} names=[{_fixture_names(item.export_names)}] "
+                f"environment={len(item.environment_names)} names=[{_fixture_names(item.environment_names)}]"
+            )
+        lines.append("  Current and saved PR fixture evidence (distinct facts)")
+        if not view.prs:
+            lines.append("    N/A (no roadmap or saved PR rows)")
+        for pr in view.prs:
+            lines.append(f"    {safe_text(pr.pr_id)}")
+            if pr.current_requirement is not None:
+                requirement = ", ".join(pr.current_requirement) or "none"
+                lines.append(f"      Current roadmap requirement: {requirement}")
+            else:
+                lines.append(f"      Current roadmap requirement: {pr.current_status}")
+            if pr.saved_selection_status == "VALID":
+                lines.append(
+                    "      Saved PR-cycle selection: "
+                    f"additions=[{', '.join(pr.saved_cli_additions) or 'none'}] "
+                    f"effective=[{', '.join(pr.saved_effective) or 'none'}]"
+                )
+            else:
+                lines.append(f"      Saved PR-cycle selection: {pr.saved_selection_status}")
+            if pr.attempt_status == "VALID":
+                lines.append(
+                    "      Attempt recorded fixture IDs: "
+                    f"[{', '.join(pr.attempt_fixture_ids) or 'none'}]"
+                )
+            else:
+                lines.append(f"      Attempt recorded fixture IDs: {pr.attempt_status}")
+            operation_line = f"      Recorded fixture operation: {pr.operation_status}"
+            if pr.operation_phase is not None:
+                operation_line += f" (phase={pr.operation_phase}"
+                if pr.operation_error_code is not None:
+                    operation_line += f", error_code={pr.operation_error_code}"
+                operation_line += ")"
+            lines.append(operation_line)
+        if view.pr_rows_truncated:
+            lines.append(f"    TRUNCATED (first {MAX_PR_ROWS} PR rows)")
+        lines.append("  Recorded workflow fixture operations (saved evidence; not live)")
+        if not view.operations:
+            lines.append("    No workflow fixture operation records.")
+        for operation in view.operations:
+            lines.append(f"    Operation {safe_text(operation.operation_id)}")
+            lines.append(
+                f"      PR: {safe_text(operation.pr_id)} | Stage: {safe_text(operation.stage)} | "
+                f"Schema: {safe_text(operation.schema)}"
+            )
+            ownerships = ", ".join(operation.ownerships) if operation.ownerships else "N/A"
+            lines.append(f"      Ownership: {ownerships}")
+            lines.append(f"      Saved phase: {operation.phase} (recorded; not live)")
+            lines.append(f"      Error code: {operation.error_code or 'N/A'}")
+            launched = (
+                "N/A" if operation.workload_launched is None
+                else str(operation.workload_launched).lower()
+            )
+            lines.append(f"      Workload launched: {launched}")
+            if operation.cleanup_cleaned is not None or operation.cleanup_retained is not None:
+                lines.append(
+                    f"      Cleanup disposition: cleaned={operation.cleanup_cleaned} "
+                    f"retained={operation.cleanup_retained}"
+                )
+            else:
+                lines.append("      Cleanup disposition: N/A (not recorded)")
+            if operation.schema == "codegrinder.fixture.lifecycle/1":
+                lines.append(
+                    f"      Provenance: provenance_sha256={safe_text(operation.provenance_sha256)}"
+                )
+                lines.append("      Topology: N/A (v1)")
+            elif operation.schema == "codegrinder.fixture.lifecycle/2":
+                if operation.provenance_sha256 is None:
+                    lines.append("      Provenance: UNAVAILABLE (record uncertain)")
+                else:
+                    lines.append(
+                        f"      Provenance: commit={safe_text(operation.source_commit)} "
+                        f"provenance_sha256={safe_text(operation.provenance_sha256)}"
+                    )
+                if operation.topology_recorded:
+                    lines.append("      Topology: recorded (validated per-instance digests below)")
+                else:
+                    lines.append("      Topology: N/A (no owned topology recorded)")
+            else:
+                lines.append("      Provenance: N/A (record uncertain)")
+                lines.append("      Topology: N/A")
+            if operation.uncertain:
+                lines.append("      Recorded issues: 1 (FIXTURE_RECORD_INVALID)")
+            for instance in operation.instances:
+                cleanup = instance.cleanup_disposition or "N/A"
+                lines.append(
+                    f"      Instance fixture={safe_text(instance.fixture_id)} "
+                    f"provider={safe_text(instance.provider)} instance={safe_text(instance.instance_id)} "
+                    f"ownership={safe_text(instance.ownership)} phase={instance.phase} "
+                    f"cleanup={cleanup} error_code={instance.error_code or 'N/A'}"
+                )
+                if instance.schema == "codegrinder.fixture.lifecycle/1":
+                    lines.append(
+                        "        Provenance: "
+                        f"provenance_sha256={safe_text(instance.provenance_sha256)} "
+                        "topology=N/A (v1) source_path=[redacted]"
+                    )
+                elif instance.schema == "codegrinder.fixture.lifecycle/2":
+                    if instance.provider == "podman-compose":
+                        lines.append(
+                            "        Provenance: "
+                            f"commit={safe_text(instance.source_commit)} "
+                            f"source_content_sha256={safe_text(instance.source_content_sha256)} "
+                            f"blob_oid={safe_text(instance.blob_oid)} "
+                            f"spec_sha256={safe_text(instance.spec_sha256)} "
+                            f"topology_digest={safe_text(instance.topology_digest)} "
+                            f"binding_digest={safe_text(instance.binding_digest)} "
+                            "source_path=[redacted]"
+                        )
+                    else:
+                        namespace = "[redacted]" if instance.namespace_recorded else "N/A"
+                        lines.append(
+                            "        Provenance: "
+                            f"isolation={safe_text(instance.isolation_mode)} "
+                            f"namespace={namespace} spec_sha256={safe_text(instance.spec_sha256)} "
+                            "topology=N/A (borrowed external)"
+                        )
+                elif instance.schema is not None:
+                    lines.append("        Provenance: N/A (record uncertain)")
+    return lines
+
+
 _RENDERERS = {
     "config": _config_category,
     "roadmap": _roadmap_category,
     "prompts": _prompts_category,
     "state": _state_category,
+    "fixtures": _fixtures_category,
 }
 
 
@@ -902,8 +1104,10 @@ def explain(
         shown_recovery = True
     for category in selected:
         section = _RENDERERS[category](snapshot, details=details)
-        if category in ("state", "roadmap") and not shown_recovery:
-            section[1:1] = _recovery_summary(snapshot, full="roadmap" in selected)
+        if category in ("state", "roadmap", "fixtures") and not shown_recovery:
+            section[1:1] = _recovery_summary(
+                snapshot, full="roadmap" in selected or "fixtures" in selected
+            )
             shown_recovery = True
         sections.append(section)
     sections.append(["Note: read-only local diagnostics; no agent execution or GitHub merge verification was performed."])

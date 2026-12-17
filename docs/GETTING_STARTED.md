@@ -12,11 +12,25 @@ for internal execution, but public invocations with any effective fixture
 requirement still stop with `FIXTURE_EXECUTION_UNAVAILABLE`. FIXTURE-05-B adds
 the standalone fixture parser: `grind fixtures list` is public and read-only,
 while public `grind fixtures check`, `start`, `stop` and `status` parse normally
-but remain unavailable until FIXTURE-06-B. The internal operator lifecycle uses
-its own repo-wide journal, lock, saved pins and version-3 provider receipts
-without becoming an input to workflow CODE or VERIFY. See the
-[fixture architecture](FIXTURE_ARCHITECTURE.md) and
-[configuration](CONFIGURATION.md#standalone-operator-fixture-commands-fixture-05-b).
+but remain unavailable until FIXTURE-06-B. FIXTURE-06 adds the static,
+read-only `grind explain -c fixtures` (and `-d`) view of validated declarations,
+current roadmap requirements, saved PR-cycle selection, and recorded workflow
+fixture evidence with explicit historical/unavailable/uncertain labels; it
+never reads private fixture storage, contacts a provider, or authorizes
+cleanup or retry. The internal operator lifecycle uses its own repo-wide
+journal, lock, saved pins and version-3 provider receipts without becoming an
+input to workflow CODE or VERIFY; a standalone instance is never an implicit
+fresh VERIFY fixture, and a failed fixture operation remains preserved for
+manual reconciliation rather than automatic cleanup or reuse. The reviewed
+fixture subset is the restricted Compose/RustFS and `external` `s3-bucket` or
+read-only `probe-only` declarations documented in
+[configuration](CONFIGURATION.md#fixture-declarations-and-workflow-selection-fixture-02-through-fixture-06-public-execution-not-yet-available);
+it requires a dedicated disposable borrowed endpoint for `s3-bucket`, native
+workspace network connectivity for workloads, and still provides no general
+sandbox/network isolation. The external Quervant pilot has not been performed.
+See the [fixture architecture](FIXTURE_ARCHITECTURE.md),
+[diagnostics](DIAGNOSTICS.md#inspect-fixture-declarations-and-recorded-workflow-evidence)
+and [configuration](CONFIGURATION.md#standalone-operator-fixture-commands-fixture-05-b).
 
 This is the operator walkthrough for Codegrinder, a **pilot** that plans with
 Codex, implements with Pi, validates, publishes a GitHub pull request, and

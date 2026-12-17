@@ -99,6 +99,25 @@ vulnerability in Codegrinder. Investigate its producing action and
 upgrade/pin supported upstream code; do not suppress the warning to
 make CI appear clean.
 
+## Fixture diagnostics and secret handling
+
+`grind explain -c fixtures` is an offline, read-only diagnostic. It renders only
+validated allowlisted declaration and lifecycle fields, never ambient
+credential values, literal configuration values, source paths, handle internals,
+namespace values, host ports, process identity, provider receipts, snapshots,
+logs, prompts or raw error text. It does not read `fixtures/private`, construct
+providers, probe services, acquire locks, write journal records or change state;
+malformed or uncertain records produce sanitized issue counts/codes and a
+manual reconciliation warning rather than raw payload disclosure. Internal
+standalone status renders only validated purpose/phase/ownership/cleanup/error
+and a bounded live enum, never raw provider output or credentials. Borrowed
+`s3-bucket` use requires dedicated disposable endpoint credentials and a fresh
+namespace; `probe-only` exports no workload values. Transient fixture
+connection environments remain private to the admitted child and are never
+persisted or rendered. These controls narrow disclosure and accidental effects;
+they are not a substitute for host/network isolation, and the external Quervant
+pilot has not been performed.
+
 ## Security boundaries
 
 Pre-commit hooks can be bypassed locally (`--no-verify`), so GitHub CI must

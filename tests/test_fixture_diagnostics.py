@@ -1,0 +1,1307 @@
+"""Read-only fixture diagnostics tests for explain and internal status boundaries."""
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import os
+import stat
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from codegrinder import cli, diagnostics, engine, fixture_diagnostics, fixture_lifecycle, fixture_probes
+from codegrinder.atomic_store import _atomic_bytes
+from codegrinder.config import load_config
+from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
+from codegrinder.fixture_lifecycle import (
+    FixtureManager,
+    FixturePhase,
+    FixtureRegistry,
+    FixtureStatus,
+    FixtureStore,
+    _fixture_record_bytes,
+    _source_record,
+    _spec_snapshot,
+    _sha256,
+)
+from codegrinder.fixture_standalone import (
+    PURPOSE_START,
+    StandaloneFixtureController,
+    StandaloneStore,
+    render_status,
+    standalone_state_directory,
+)
+from fixture_podman_support import make_repo, spec_for
+from test_fixture_standalone import FakeOwnedProvider, external_probe_spec, make_controller, owned_specs
+
+
+ROADMAP_TEMPLATE = """# Fixture roadmap
+
+version: 2
+roadmap-revision: v1
+base-branch: main
+command-timeout-seconds: 60
+merge-mode: manual
+required-checks:
+- tests
+
+## P1: Fixture diagnostics
+
+### Goal
+Exercise read-only fixture diagnostics.
+
+### Dependencies
+- none
+
+### Acceptance
+- Fixture evidence is inspected safely.
+
+### Allowed Paths
+- src/**
+
+{fixtures}### Checks
+- true
+"""
+
+OWNED_FIXTURE_TOML = '''[fixtures.rustfs]
+provider = "podman-compose"
+startup_timeout_seconds = 60
+
+[fixtures.rustfs.settings]
+compose_file = "fixtures/rustfs/compose.yaml"
+service = "rustfs"
+
+[fixtures.rustfs.settings.ports]
+RUSTFS_PORT = 9000
+RUSTFS_CONSOLE_PORT = 9001
+
+[fixtures.rustfs.settings.generated_env]
+RUSTFS_ACCESS_KEY = "access-key"
+RUSTFS_SECRET_KEY = "random-secret"
+
+[fixtures.rustfs.readiness]
+type = "s3"
+health_path = "/health"
+endpoint = "${endpoint.RUSTFS_PORT}"
+region = "us-east-1"
+access_key = "${generated.RUSTFS_ACCESS_KEY}"
+secret_key = "${generated.RUSTFS_SECRET_KEY}"
+
+[fixtures.rustfs.exports]
+RUSTFS_ENDPOINT = "${endpoint.RUSTFS_PORT}"
+RUSTFS_REGION = "us-east-1"
+RUSTFS_BUCKET = "${namespace}"
+RUSTFS_ACCESS_KEY = "${generated.RUSTFS_ACCESS_KEY}"
+RUSTFS_SECRET_KEY = "${generated.RUSTFS_SECRET_KEY}"
+'''
+
+EXTERNAL_LEAKY_TOML = '''[fixtures.safe]
+provider = "external"
+startup_timeout_seconds = 45
+
+[fixtures.safe.settings]
+environment = ["SAFE_ENDPOINT"]
+isolation = { mode = "probe-only" }
+
+[fixtures.safe.readiness]
+type = "http"
+endpoint = "http://configuration-literal-sentinel.invalid:9999"
+health_path = "/configuration-literal-health-sentinel"
+'''
+
+
+def roadmap_text(*, fixtures: tuple[str, ...] = ("rustfs",)) -> str:
+    section = ""
+    if fixtures:
+        section = "### Fixtures\n" + "".join(f"- {item}\n" for item in fixtures) + "\n"
+    return ROADMAP_TEMPLATE.format(fixtures=section)
+
+
+def write_project(
+    tmp_path: Path,
+    *,
+    config_text: str = OWNED_FIXTURE_TOML,
+    fixtures: tuple[str, ...] = ("rustfs",),
+    roadmap_override: str | None = None,
+) -> tuple[Path, Path, Path]:
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / ".git").mkdir(exist_ok=True)
+    roadmap = repo / "roadmap.md"
+    if roadmap_override is not None:
+        roadmap.write_text(roadmap_override, encoding="utf-8")
+    else:
+        roadmap.write_text(roadmap_text(fixtures=fixtures), encoding="utf-8")
+    guide = repo / "guide.md"
+    guide.write_text("Guide\n", encoding="utf-8")
+    conf = repo / "grind.toml"
+    conf.write_text(
+        '[plan.roadmap]\npath = "roadmap.md"\n[plan.guide]\npath = "guide.md"\n'
+        + config_text,
+        encoding="utf-8",
+    )
+    return repo, conf, roadmap
+
+
+def prepare_owned_journal(
+    tmp_path: Path,
+    *,
+    state: Path,
+    repo=None,
+    operation_id: str = "P1-VERIFY-00000001",
+    pr_id: str = "P1",
+    stage: str = "VERIFY",
+    fixture_id: str = "rustfs",
+) -> tuple[Path, object, FixtureStore, dict, list[dict]]:
+    if repo is None or not hasattr(repo, "selection"):
+        repo = make_repo(tmp_path)
+    provider = FakeOwnedProvider([])
+    registry = FixtureRegistry({"podman-compose": provider}, v2_only={"podman-compose"})
+    manager = FixtureManager(state_dir=state, registry=registry)
+    allocator = TrustedBindingAllocator(
+        lambda variables: list(range(47000, 47000 + len(variables)))
+    )
+    specs = {fixture_id: spec_for(fixture_id)}
+    with engine.single_runner(state):
+        manager.prepare_v2(
+            operation_id=operation_id,
+            pr_id=pr_id,
+            stage=stage,
+            fixture_ids=[fixture_id],
+            specs=specs,
+            selection=repo.selection(),
+            attestor=RestrictedComposeCompiler(),
+            allocator=allocator,
+            ambient={},
+        )
+    store = FixtureStore(state)
+    operation = store.read_operation(operation_id)
+    assert operation is not None
+    records = [store.read_instance(item) for item in operation["instance_ids"]]
+    assert all(record is not None for record in records)
+    return state, repo, store, operation, records
+
+
+def rewrite_record(store: FixtureStore, operation: dict | None = None,
+                   instances: list[dict] | None = None) -> None:
+    with engine.single_runner(store.state_dir):
+        if operation is not None:
+            store.write_operation(operation)
+        for record in instances or []:
+            store.write_instance(record)
+
+
+def run_explain(
+    repo: Path,
+    state: Path,
+    *args: str,
+) -> str:
+    previous = Path.cwd()
+    os.chdir(repo)
+    try:
+        output = io.StringIO()
+        with (
+            pytest.MonkeyPatch.context() as patch,
+        ):
+            patch.setattr(cli, "_repo_root", lambda: repo)
+            patch.setattr(cli, "state_directory", lambda _repo, _roadmap: state)
+            with contextlib.redirect_stdout(output):
+                assert cli.main(["explain", *args]) == 0
+        return output.getvalue()
+    finally:
+        os.chdir(previous)
+
+
+def snapshot_tree(root: Path | None) -> tuple:
+    if root is None or not root.exists():
+        return ()
+    items = []
+    for path in sorted(root.rglob("*")):
+        info = path.lstat()
+        if path.is_symlink():
+            items.append((str(path.relative_to(root)), "symlink", os.readlink(path)))
+        elif stat.S_ISDIR(info.st_mode):
+            items.append((str(path.relative_to(root)), stat.S_IMODE(info.st_mode), "dir"))
+        else:
+            items.append((str(path.relative_to(root)), stat.S_IMODE(info.st_mode), path.read_bytes()))
+    return tuple(items)
+
+
+def assert_redacted(output: str, sentinels: tuple[str, ...]) -> None:
+    for sentinel in sentinels:
+        assert sentinel not in output, f"unredacted sentinel leaked: {sentinel}"
+
+
+# ---------------------------------------------------------------------------
+# T1: detailed fixture view and category composition
+# ---------------------------------------------------------------------------
+
+
+def test_t1_valid_v2_fixture_details_and_all_composition(tmp_path):
+    repo, conf, roadmap = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    # Record a reached cleanup disposition and launched workload.
+    cleaned = copy.deepcopy(operation)
+    cleaned["phase"] = FixturePhase.CLEANED.value
+    cleaned["workload"] = {
+        "launched": True,
+        "process": {"pid": 1234, "boot_id": "00000000-0000-0000-0000-000000000000",
+                    "start_ticks": "1"},
+    }
+    cleaned["cleanup"] = {
+        "cleaned_instance_ids": list(operation["instance_ids"]),
+        "retained_instance_ids": [],
+    }
+    instance = copy.deepcopy(records[0])
+    instance["phase"] = FixturePhase.CLEANED.value
+    instance["cleanup"] = {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"}
+    rewrite_record(store, cleaned, [instance])
+    state_payload = {
+        "prs": {
+            "P1": {
+                "stage": "CODE",
+                "fixture_selection": {
+                    "version": 1,
+                    "cli_additions": ["extra"],
+                    "effective": ["rustfs", "extra"],
+                },
+                "execution": {
+                    "id": operation["operation_id"],
+                    "fixture_ids": ["rustfs", "extra"],
+                },
+            },
+        },
+    }
+    (state / "state.json").write_text(json.dumps(state_payload), encoding="utf-8")
+    before = snapshot_tree(state)
+    expected_instance = instance
+    detail = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert "Fixture diagnostics (fixtures)" in detail
+    assert "Definitions: 1 validated declaration(s)" in detail
+    assert "rustfs | provider=podman-compose timeout=60s readiness=s3 isolation=N/A" in detail
+    assert "exports=5" in detail and "environment=4" in detail
+    assert "Current roadmap requirement: rustfs" in detail
+    assert "Saved PR-cycle selection: additions=[extra] effective=[rustfs, extra]" in detail
+    assert "Attempt recorded fixture IDs: [rustfs, extra]" in detail
+    assert "Recorded fixture operation: MATCH (recorded fixture operation)" in detail
+    assert "Saved phase: CLEANED (recorded; not live)" in detail
+    assert "Workload launched: true" in detail
+    assert "Cleanup disposition: cleaned=1 retained=0" in detail
+    assert "Ownership: ATTEMPT" in detail
+    assert f"commit={operation['trusted_selection']['commit']}" in detail
+    assert f"provenance_sha256={_sha256(operation['trusted_selection'])}" in detail
+    assert f"source_content_sha256={expected_instance['source_pin']['content_sha256']}" in detail
+    assert f"blob_oid={expected_instance['source_pin']['blob_oid']}" in detail
+    assert f"topology_digest={expected_instance['topology_digest']}" in detail
+    assert f"binding_digest={expected_instance['binding_digest']}" in detail
+    assert f"spec_sha256={expected_instance['spec_sha256']}" in detail
+    assert "source_path=[redacted]" in detail
+    assert "cleanup=DESTROYED" in detail
+    assert snapshot_tree(state) == before
+
+    all_output = run_explain(repo, state, "--all")
+    assert all_output.count("Fixture diagnostics (fixtures)") == 1
+    assert all_output.index("State diagnostics (state)") < all_output.index(
+        "Fixture diagnostics (fixtures)"
+    )
+    # Focused config and plain overview never collect fixture journals.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            fixture_diagnostics,
+            "_scan_workflow_journal",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("fixture journal read")),
+        )
+        assert "Configuration diagnostics (config)" in run_explain(repo, state, "-c", "config")
+        assert "Workflow overview" in run_explain(repo, state)
+    assert "Fixture diagnostics (fixtures)" not in run_explain(repo, state, "-c", "config")
+    assert snapshot_tree(state) == before
+
+
+# ---------------------------------------------------------------------------
+# T2: no forbidden effect and public gate still closed
+# ---------------------------------------------------------------------------
+
+
+def test_t2_list_and_explain_have_no_forbidden_effects(tmp_path, monkeypatch):
+    repo, conf, roadmap = write_project(tmp_path)
+    state = tmp_path / "state"
+    prepare_owned_journal(tmp_path, state=state, repo=repo)
+    (state / "state.json").write_text(json.dumps({"prs": {}}), encoding="utf-8")
+    before = snapshot_tree(state)
+    project_before = snapshot_tree(tmp_path / "repo")
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("forbidden fixture effect")
+
+    forbidden_targets = [
+        (engine, "single_runner"),
+        (engine, "DefaultOrchestrator"),
+        (fixture_lifecycle, "FixtureManager"),
+        (fixture_lifecycle, "FixtureRecovery"),
+        (fixture_lifecycle, "_provider_call"),
+        (fixture_lifecycle, "FixtureStore"),
+        (fixture_lifecycle, "runner_lock"),
+        (fixture_probes, "probe_health"),
+        (fixture_probes, "probe_s3_list"),
+        (fixture_probes, "probe_s3_head_absent"),
+        (cli, "single_runner"),
+        (cli, "DefaultOrchestrator"),
+    ]
+    # FixtureStore is only used for path derivation and validators; replace its
+    # mutating/locking methods while keeping read-only canonical path helpers.
+    original_store = fixture_lifecycle.FixtureStore
+    for module, name in forbidden_targets:
+        if name == "FixtureStore":
+            continue
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, forbidden)
+    for method in ("require_runner_lock", "write_operation", "write_instance",
+                   "private_directory", "_ensure_root", "new_instance_id"):
+        monkeypatch.setattr(original_store, method, forbidden, raising=False)
+    for method in ("status", "check", "start", "stop", "reconcile"):
+        if hasattr(StandaloneFixtureController, method):
+            monkeypatch.setattr(StandaloneFixtureController, method, forbidden)
+    monkeypatch.setattr(fixture_lifecycle, "_provider_status", forbidden, raising=False)
+    monkeypatch.setattr(fixture_lifecycle, "_provider_call", forbidden, raising=False)
+
+    previous = Path.cwd()
+    os.chdir(repo)
+    try:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert cli.main(["fixtures", "list"]) == 0
+        assert "rustfs\tpodman-compose" in out.getvalue()
+        for args in (("-c", "fixtures"), ("-c", "fixtures", "-d"), ("--all", "-d"),
+                     ("-c", "config"), ()):
+            output = run_explain(repo, state, *args)
+            assert "STOP:" not in output
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert cli.main(["fixtures", "status"]) == 2
+        assert "FIXTURE_EXECUTION_UNAVAILABLE" in err.getvalue()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert cli.main(["fixtures", "stop", "rustfs"]) == 2
+        assert "FIXTURE_EXECUTION_UNAVAILABLE" in err.getvalue()
+    finally:
+        os.chdir(previous)
+    assert snapshot_tree(state) == before
+    assert snapshot_tree(tmp_path / "repo") == project_before
+
+
+# ---------------------------------------------------------------------------
+# T3: allowlisted rendering and targeted redaction control
+# ---------------------------------------------------------------------------
+
+
+def test_t3_redaction_allowlist_and_unfiltered_negative_control(tmp_path, monkeypatch):
+    sentinels = (
+        "AMBIENT-CREDENTIAL-SENTINEL-7a1",
+        "configuration-literal-sentinel",
+        "SOURCE-PATH-SENTINEL-9b2",
+        "ERROR-TEXT-SENTINEL-3c4",
+        "HANDLE-RECEIPT-SENTINEL-5d6",
+        "MALFORMED-JSON-SENTINEL-8e9",
+    )
+    repo = make_repo(tmp_path, name="SOURCE-PATH-SENTINEL-9b2")
+    # Add a malformed source-path declaration literal in config while keeping
+    # valid declarations for the safe fields.
+    repo_dir = repo.root
+    (repo_dir / ".git").mkdir(exist_ok=True)
+    roadmap = repo_dir / "roadmap.md"
+    roadmap.write_text(roadmap_text(fixtures=("safe",)), encoding="utf-8")
+    guide = repo_dir / "guide.md"
+    guide.write_text("Guide\n", encoding="utf-8")
+    conf = repo_dir / "grind.toml"
+    conf.write_text(
+        '[plan.roadmap]\npath = "roadmap.md"\n[plan.guide]\npath = "guide.md"\n'
+        + EXTERNAL_LEAKY_TOML
+        + OWNED_FIXTURE_TOML,
+        encoding="utf-8",
+    )
+    state = tmp_path / "state"
+    # Valid v2 owned operation whose root path and handle carry sentinels.
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo, operation_id="P1-VERIFY-00000001",
+        fixture_id="rustfs",
+    )
+    instance = copy.deepcopy(records[0])
+    instance["handle"] = {
+        "fixture_id": instance["fixture_id"],
+        "provider": instance["provider"],
+        "instance_id": instance["instance_id"],
+        "ownership": instance["ownership"],
+        "resource_ids": ["HANDLE-RECEIPT-SENTINEL-5d6"],
+    }
+    # A private receipt-like file outside the opened record directories.
+    private = state / "fixtures" / "private" / instance["instance_id"]
+    private.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (private / "receipt.json").write_text(
+        json.dumps({"secret": "HANDLE-RECEIPT-SENTINEL-5d6",
+                    "source": "SOURCE-PATH-SENTINEL-9b2"}),
+        encoding="utf-8",
+    )
+    (private / "receipt.json").chmod(0o600)
+    rewrite_record(store, None, [instance])
+    # Malformed JSON record with an untrusted sentinel that must never echo.
+    malformed = state / "fixtures" / "operations" / ("a" * 64 + ".json")
+    malformed.write_text(
+        '{"schema": "codegrinder.fixture.lifecycle/2", "secret": "MALFORMED-JSON-SENTINEL-8e9"',
+        encoding="utf-8",
+    )
+    malformed.chmod(0o600)
+    # Malformed error text sentinel in a second invalid record.
+    bad_error = state / "fixtures" / "instances" / ("b" * 32 + ".json")
+    bad_error.write_text(
+        json.dumps({"schema": "codegrinder.fixture.lifecycle/2",
+                    "instance_id": "b" * 32,
+                    "operation_id": "P1-VERIFY-00000001",
+                    "error": {"code": "ERROR-TEXT-SENTINEL-3c4", "phase": "READY"}}),
+        encoding="utf-8",
+    )
+    bad_error.chmod(0o600)
+    state_payload = {
+        "prs": {
+            "P1": {
+                "stage": "VERIFY",
+                "execution": {"id": operation["operation_id"], "fixture_ids": ["rustfs"]},
+            }
+        }
+    }
+    (state / "state.json").write_text(json.dumps(state_payload), encoding="utf-8")
+
+    monkeypatch.setenv("SAFE_ENDPOINT", "AMBIENT-CREDENTIAL-SENTINEL-7a1")
+    monkeypatch.setattr(
+        fixture_lifecycle,
+        "_ambient_snapshot",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("ambient read")),
+    )
+    output = run_explain(repo_dir, state, "-c", "fixtures", "-d")
+    assert_redacted(output, sentinels)
+    assert "safe | provider=external timeout=45s readiness=http isolation=probe-only" in output
+    assert "rustfs | provider=podman-compose" in output
+    assert "Operation P1-VERIFY-00000001" in output
+    assert "HANDLE-RECEIPT-SENTINEL-5d6" not in output
+
+    # Disposable negative control: an unfiltered render of the same record
+    # must fail the identical sentinel assertion, proving the oracle detects a
+    # real leak rather than passing trivially.
+    def unfiltered_render(raw_record: dict) -> str:
+        return "\n".join([
+            raw_record["trusted_selection"]["root"],
+            raw_record["handle"]["resource_ids"][0],
+            json.dumps({"error": "ERROR-TEXT-SENTINEL-3c4"}),
+            "MALFORMED-JSON-SENTINEL-8e9",
+        ])
+
+    with pytest.raises(AssertionError):
+        assert_redacted(unfiltered_render(instance), sentinels)
+
+
+# ---------------------------------------------------------------------------
+# T4: absent, malformed and conflicting evidence
+# ---------------------------------------------------------------------------
+
+
+def test_t4_distinct_missing_invalid_and_conflicting_outputs(tmp_path):
+    repo, conf, roadmap = write_project(tmp_path)
+    config = load_config(conf, cwd=repo)
+    guide = repo / "guide.md"
+    no_state = diagnostics.explain(
+        config, repo=repo, state_dir=None, roadmap=roadmap, guide=guide,
+        categories=("fixtures",), details=True,
+    )
+    assert "N/A (no workflow state directory)" in no_state
+
+    missing_state = tmp_path / "missing-state"
+    no_fixture = diagnostics.explain(
+        config, repo=repo, state_dir=missing_state, roadmap=roadmap, guide=guide,
+        categories=("fixtures",), details=True,
+    )
+    assert "N/A (workflow state directory not initialized)" in no_fixture
+
+    empty_state = tmp_path / "empty-state"
+    (empty_state / "fixtures" / "operations").mkdir(parents=True, mode=0o700)
+    (empty_state / "fixtures" / "instances").mkdir(parents=True, mode=0o700)
+    empty_state.chmod(0o700)
+    for path in empty_state.rglob("*"):
+        if path.is_dir():
+            path.chmod(0o700)
+    emptied = diagnostics.explain(
+        config, repo=repo, state_dir=empty_state, roadmap=roadmap, guide=guide,
+        categories=("fixtures",), details=True,
+    )
+    assert "PRESENT (empty)" in emptied
+    assert "PASS" not in emptied and "Saved phase: READY" not in emptied
+
+    no_roadmap_config = replace(config, roadmap_path=None)
+    no_roadmap = diagnostics.explain(
+        no_roadmap_config, repo=repo, state_dir=empty_state, roadmap=None, guide=guide,
+        categories=("fixtures",), details=True,
+    )
+    assert "Current roadmap fixture requirements: N/A (roadmap not configured)" in no_roadmap
+
+    malformed_roadmap_path = repo / "bad-roadmap.md"
+    malformed_roadmap_path.write_text("not a valid roadmap", encoding="utf-8")
+    bad_roadmap = diagnostics.explain(
+        config, repo=repo, state_dir=empty_state, roadmap=malformed_roadmap_path,
+        guide=guide, categories=("fixtures",), details=True,
+    )
+    assert "Current roadmap fixture requirements: UNAVAILABLE (roadmap parsing failed)" in bad_roadmap
+
+    # A malformed roadmap does not suppress independently readable saved
+    # fixture selection or workflow journal evidence.
+    saved_state = tmp_path / "saved-bad-roadmap"
+    saved_state.mkdir(mode=0o700)
+    (saved_state / "fixtures" / "operations").mkdir(parents=True, mode=0o700)
+    (saved_state / "fixtures" / "instances").mkdir(parents=True, mode=0o700)
+    (saved_state / "fixtures").chmod(0o700)
+    for path in saved_state.rglob("*"):
+        if path.is_dir():
+            path.chmod(0o700)
+    (saved_state / "state.json").write_text(json.dumps({"prs": {
+        "P1": {
+            "stage": "PLAN",
+            "fixture_selection": {
+                "version": 1, "cli_additions": ["other"], "effective": ["rustfs", "other"],
+            },
+        },
+    }}), encoding="utf-8")
+    malformed_with_saved = diagnostics.explain(
+        config, repo=repo, state_dir=saved_state, roadmap=malformed_roadmap_path,
+        guide=guide, categories=("fixtures",), details=True,
+    )
+    assert "Current roadmap fixture requirements: UNAVAILABLE (roadmap parsing failed)" in malformed_with_saved
+    assert "Saved PR-cycle selection: additions=[other] effective=[rustfs, other]" in malformed_with_saved
+
+    # Current roadmap requirements must not overwrite saved per-cycle selection.
+    state = tmp_path / "selection-state"
+    state.mkdir(mode=0o700)
+    (state / "fixtures" / "operations").mkdir(parents=True, mode=0o700)
+    (state / "fixtures" / "instances").mkdir(parents=True, mode=0o700)
+    (state / "fixtures").chmod(0o700)
+    for path in state.rglob("*"):
+        if path.is_dir():
+            path.chmod(0o700)
+    (state / "state.json").write_text(json.dumps({"prs": {
+        "P1": {
+            "stage": "PLAN",
+            "fixture_selection": {
+                "version": 1, "cli_additions": ["other"], "effective": ["rustfs", "other"],
+            },
+        },
+    }}), encoding="utf-8")
+    conflict = diagnostics.explain(
+        config, repo=repo, state_dir=state, roadmap=roadmap, guide=guide,
+        categories=("fixtures",), details=True,
+    )
+    assert "Current roadmap requirement: rustfs" in conflict
+    assert "Saved PR-cycle selection: additions=[other] effective=[rustfs, other]" in conflict
+
+    # Malformed saved selection is INVALID without echoing arbitrary values.
+    sentinel = "MALFORMED-SELECTION-SENTINEL"
+    state_bad = tmp_path / "bad-selection-state"
+    state_bad.mkdir(mode=0o700)
+    (state_bad / "fixtures" / "operations").mkdir(parents=True, mode=0o700)
+    (state_bad / "fixtures" / "instances").mkdir(parents=True, mode=0o700)
+    (state_bad / "fixtures").chmod(0o700)
+    for path in state_bad.rglob("*"):
+        if path.is_dir():
+            path.chmod(0o700)
+    (state_bad / "state.json").write_text(json.dumps({"prs": {
+        "P1": {"stage": "PLAN", "fixture_selection": {"version": 1,
+              "cli_additions": [sentinel], "effective": []}},
+    }}), encoding="utf-8")
+    invalid = diagnostics.explain(
+        config, repo=repo, state_dir=state_bad, roadmap=roadmap, guide=guide,
+        categories=("fixtures",), details=True,
+    )
+    assert "INVALID (malformed saved fixture selection)" in invalid
+    assert sentinel not in invalid
+    assert "WARNING: manual reconciliation required" in invalid
+    # All four absent/malformed forms have distinct status text.
+    assert len({line for line in (
+        next(line for line in no_state.splitlines() if "Workflow fixture journal" in line),
+        next(line for line in no_fixture.splitlines() if "Workflow fixture journal" in line),
+        next(line for line in emptied.splitlines() if "Workflow fixture journal" in line),
+        next(line for line in invalid.splitlines() if "Saved PR-cycle selection" in line),
+    )}) == 4
+
+
+# ---------------------------------------------------------------------------
+# T5: bounded read boundary and malformed file matrix
+# ---------------------------------------------------------------------------
+
+
+def _journal_case(tmp_path: Path, name: str):
+    repo, conf, roadmap = write_project(tmp_path / name)
+    state = tmp_path / name / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path / name, state=state, repo=repo,
+    )
+    return repo, state, store, operation, records
+
+
+def _assert_uncertain_output(repo: Path, state: Path, *, sentinel: str | None = None) -> str:
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert "WARNING: manual reconciliation required" in output
+    assert "Saved phase: CLEANED" not in output
+    assert "Saved phase: READY" not in output
+    assert "phase=READY" not in output
+    assert "phase=CLEANED" not in output
+    assert "UNCERTAIN" in output or "INVALID" in output or "TRUNCATED" in output
+    if sentinel is not None:
+        assert sentinel not in output
+    return output
+
+
+@pytest.mark.parametrize("case", [
+    "absent-instance", "wrong-filename", "duplicate-claim", "orphan-instance",
+    "symlink", "overlarge", "nonprivate", "malformed-json", "over-limit",
+])
+def test_t5_malformed_journal_matrix_and_no_follow(tmp_path, case):
+    repo, state, store, operation, records = _journal_case(tmp_path, case)
+    fixture_instance = records[0]
+    instance_path = store.instance_path(fixture_instance["instance_id"])
+    sentinel = f"OUTSIDE-SENTINEL-{case}"
+    if case == "absent-instance":
+        instance_path.unlink()
+    elif case == "wrong-filename":
+        wrong = store.instances / ("f" * 32 + ".json")
+        instance_path.rename(wrong)
+    elif case == "duplicate-claim":
+        duplicate = store.instances / ("e" * 32 + ".json")
+        duplicate.write_bytes(instance_path.read_bytes())
+        duplicate.chmod(0o600)
+    elif case == "orphan-instance":
+        orphan = copy.deepcopy(fixture_instance)
+        orphan["instance_id"] = "d" * 32
+        orphan["operation_id"] = "ORPHAN-OP"
+        orphan["context"]["instance_id"] = "d" * 32
+        orphan["context"]["private_directory"] = str(store.private / ("d" * 32))
+        orphan_path = store.instance_path("d" * 32)
+        orphan_path.write_text(json.dumps(orphan, sort_keys=True, indent=2) + "\n",
+                               encoding="utf-8")
+        orphan_path.chmod(0o600)
+    elif case == "symlink":
+        outside = tmp_path / "outside-sentinel.txt"
+        outside.write_text(sentinel, encoding="utf-8")
+        outside.chmod(0o600)
+        instance_path.unlink()
+        instance_path.symlink_to(outside)
+    elif case == "overlarge":
+        instance_path.write_text("{" + sentinel + ":" + " " * (1024 * 1024 + 10) + "}",
+                                 encoding="utf-8")
+        instance_path.chmod(0o600)
+    elif case == "nonprivate":
+        instance_path.chmod(0o644)
+    elif case == "malformed-json":
+        instance_path.write_text("{" + sentinel, encoding="utf-8")
+        instance_path.chmod(0o600)
+    elif case == "over-limit":
+        for index in range(fixture_diagnostics.MAX_FIXTURE_DIRECTORY_ENTRIES):
+            extra = store.instances / (f"{index:032x}.json")
+            extra.write_text("{}", encoding="utf-8")
+            extra.chmod(0o600)
+    output = _assert_uncertain_output(repo, state, sentinel=sentinel)
+    if case == "over-limit":
+        assert "TRUNCATED" in output
+        assert "PRESENT" not in output
+    assert "FIXTURE_RECORD_INVALID" in output or "TRUNCATED" in output
+
+
+def test_t5_concurrent_record_replacement_is_uncertain(tmp_path, monkeypatch):
+    repo, state, store, operation, records = _journal_case(tmp_path, "concurrent")
+    instance_path = store.instance_path(records[0]["instance_id"])
+    original_bytes = instance_path.read_bytes()
+    original_reader = fixture_diagnostics._read_strict_record
+    mutated = []
+
+    def replace_after_read(dir_fd, name):
+        result = original_reader(dir_fd, name)
+        if not mutated and name == instance_path.name:
+            mutated.append(name)
+            _atomic_bytes(instance_path, original_bytes)
+        return result
+
+    monkeypatch.setattr(fixture_diagnostics, "_read_strict_record", replace_after_read)
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert mutated
+    assert "UNCERTAIN (records changed during read)" in output
+    assert "WARNING: manual reconciliation required" in output
+    assert "Saved phase: READY" not in output
+    assert "Saved phase: CLEANED" not in output
+
+
+# ---------------------------------------------------------------------------
+# T6: v1/v2 distinct provenance and mixed schema rejection
+# ---------------------------------------------------------------------------
+
+
+def write_v1_journal(state: Path, *, provider: str = "external",
+                     fixture_id: str = "v1fix") -> tuple[str, str, dict, dict]:
+    store = FixtureStore(state)
+    operation_id = "P1-CODE-00000001"
+    instance_id = "1" * 32
+    if provider == "external":
+        spec = external_probe_spec(fixture_id)
+        ownership = "EXTERNAL"
+    else:
+        spec = spec_for(fixture_id)
+        ownership = "ATTEMPT"
+    snapshot = _spec_snapshot(spec)
+    source = _source_record(store.state_dir, "candidate-revision")
+    operation = {
+        "schema": fixture_lifecycle.SCHEMA_V1,
+        "operation_id": operation_id,
+        "pr_id": "P1",
+        "stage": "CODE",
+        "trusted_source": dict(source),
+        "instance_ids": [instance_id],
+        "phase": FixturePhase.READY.value,
+        "workload": {"launched": False, "process": None},
+        "error": None,
+    }
+    instance = {
+        "schema": fixture_lifecycle.SCHEMA_V1,
+        "operation_id": operation_id,
+        "pr_id": "P1",
+        "stage": "CODE",
+        "sequence": 0,
+        "fixture_id": fixture_id,
+        "provider": provider,
+        "instance_id": instance_id,
+        "ownership": ownership,
+        "spec": snapshot,
+        "spec_sha256": _sha256(snapshot),
+        "trusted_source": dict(source),
+        "context": {
+            "instance_id": instance_id,
+            "ownership": ownership,
+            "trusted_root": str(store.state_dir),
+            "private_directory": str(store.private / instance_id),
+            "timeout_seconds": spec.startup_timeout_seconds,
+        },
+        "phase": FixturePhase.READY.value,
+        "handle": None,
+        "error": None,
+        "cleanup": None,
+    }
+    with engine.single_runner(state):
+        store.write_operation(operation)
+        store.write_instance(instance)
+    return operation_id, instance_id, operation, instance
+
+
+def test_t6_v1_v2_provenance_and_mixed_schema(tmp_path):
+    # Valid v1 record: provenance digest only, no topology claim or source text.
+    v1_repo, v1_conf, v1_roadmap = write_project(tmp_path / "v1")
+    v1_state = tmp_path / "v1" / "state"
+    _, _, v1_op, _ = write_v1_journal(v1_state)
+    v1_output = run_explain(v1_repo, v1_state, "-c", "fixtures", "-d")
+    assert "Schema: codegrinder.fixture.lifecycle/1" in v1_output
+    assert f"provenance_sha256={v1_op['trusted_source']['digest']}" in v1_output
+    assert "Topology: N/A (v1)" in v1_output
+    assert "candidate-revision" not in v1_output
+
+    # Valid v2 record: validated digests and identities.
+    v2_repo, _, _ = write_project(tmp_path / "v2")
+    v2_state = tmp_path / "v2" / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path / "v2", state=v2_state, repo=v2_repo,
+    )
+    instance = records[0]
+    v2_output = run_explain(v2_repo, v2_state, "-c", "fixtures", "-d")
+    assert "Schema: codegrinder.fixture.lifecycle/2" in v2_output
+    for expected in (
+        operation["trusted_selection"]["commit"],
+        instance["source_pin"]["content_sha256"],
+        instance["source_pin"]["blob_oid"],
+        instance["topology_digest"],
+        instance["binding_digest"],
+        instance["spec_sha256"],
+    ):
+        assert expected in v2_output
+
+    # Altered topology digest becomes uncertain and never prints untrusted path.
+    altered = copy.deepcopy(instance)
+    altered["topology_digest"] = "0" * 64
+    altered["source_pin"]["path"] = "SOURCE-PATH-SENTINEL-UNTRUSTED"
+    rewrite_record(store, None, [altered])
+    bad_digest = run_explain(v2_repo, v2_state, "-c", "fixtures", "-d")
+    assert "Saved phase: UNCERTAIN (recorded; not live)" in bad_digest
+    assert "SOURCE-PATH-SENTINEL-UNTRUSTED" not in bad_digest
+    assert "0" * 64 not in bad_digest
+
+    # Source selection mismatch is uncertain as well.
+    rewrite_record(store, None, [instance])
+    changed_op = copy.deepcopy(operation)
+    changed_op["trusted_selection"] = {
+        **changed_op["trusted_selection"], "commit": "f" * 40,
+    }
+    rewrite_record(store, changed_op, None)
+    source_mismatch = run_explain(v2_repo, v2_state, "-c", "fixtures", "-d")
+    assert "Saved phase: UNCERTAIN (recorded; not live)" in source_mismatch
+    assert "SOURC" not in source_mismatch  # no untrusted source path text
+    rewrite_record(store, operation, None)
+
+    # Mixed v1/v2 operation-instance pair is rejected.
+    mixed_state = tmp_path / "mixed" / "state"
+    mixed_repo, _, _ = write_project(tmp_path / "mixed")
+    _, _, mixed_store, mixed_op, mixed_records = prepare_owned_journal(
+        tmp_path / "mixed", state=mixed_state, repo=mixed_repo,
+    )
+    v1_instance = {
+        "schema": fixture_lifecycle.SCHEMA_V1,
+        "operation_id": mixed_op["operation_id"],
+        "pr_id": mixed_op["pr_id"],
+        "stage": mixed_op["stage"],
+        "sequence": 0,
+        "fixture_id": mixed_records[0]["fixture_id"],
+        "provider": "podman-compose",
+        "instance_id": mixed_records[0]["instance_id"],
+        "ownership": "ATTEMPT",
+        "spec": mixed_records[0]["spec"],
+        "spec_sha256": mixed_records[0]["spec_sha256"],
+        "trusted_source": _source_record(mixed_store.state_dir, "old"),
+        "context": mixed_records[0]["context"],
+        "phase": FixturePhase.READY.value,
+        "handle": None,
+        "error": None,
+        "cleanup": None,
+    }
+    with engine.single_runner(mixed_state):
+        mixed_store.write_instance(v1_instance)
+    mixed_output = run_explain(mixed_repo, mixed_state, "-c", "fixtures", "-d")
+    assert "Saved phase: UNCERTAIN (recorded; not live)" in mixed_output
+    assert "Topology: N/A (v1)" not in mixed_output
+
+
+# ---------------------------------------------------------------------------
+# T7: standalone and workflow ownership separation
+# ---------------------------------------------------------------------------
+
+
+def test_t7_standalone_and_workflow_roots_are_separate(tmp_path, monkeypatch):
+    state_home = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+    repo = make_repo(tmp_path)
+    standalone_root = standalone_state_directory(repo.root)
+    specs = owned_specs("alpha")
+    controller, _ = make_controller(
+        tmp_path, repo, specs,
+        providers={"podman-compose": FakeOwnedProvider([])},
+        state=standalone_root,
+    )
+    standalone_result = controller.start(["alpha"])
+    standalone_store = StandaloneStore(standalone_root)
+    standalone_operation = standalone_store.read_operation(standalone_result.operation_id)
+    assert standalone_operation is not None
+    standalone_instance_ids = set(standalone_operation["instance_ids"])
+
+    # Workflow state with its own valid operation.
+    workflow_repo, _, _ = write_project(tmp_path / "workflow")
+    workflow_state = tmp_path / "workflow" / "state"
+    _, _, _, workflow_op, workflow_records = prepare_owned_journal(
+        tmp_path / "workflow", state=workflow_state, repo=workflow_repo,
+        operation_id="P1-VERIFY-00000001",
+    )
+    explain_output = run_explain(workflow_repo, workflow_state, "-c", "fixtures", "-d")
+    assert workflow_op["operation_id"] in explain_output
+    assert standalone_operation["operation_id"] not in explain_output
+    assert not any(instance_id in explain_output for instance_id in standalone_instance_ids)
+
+    status = controller.status()
+    rendered = render_status(status)
+    assert workflow_op["operation_id"] not in rendered
+    assert all(entry["operation_id"] != workflow_op["operation_id"] for entry in status["fixtures"])
+    assert any(entry["operation_id"] == standalone_operation["operation_id"]
+               for entry in status["fixtures"])
+    assert all(instance_id not in rendered for instance_id in
+               [record["instance_id"] for record in workflow_records])
+
+    # Cross-root substitution: standalone record placed in workflow journal
+    # cannot become a clean workflow operation.
+    cross_state = tmp_path / "cross" / "state"
+    cross_repo, _, _ = write_project(tmp_path / "cross")
+    prepare_owned_journal(tmp_path / "cross", state=cross_state, repo=cross_repo)
+    cross_store = FixtureStore(cross_state)
+    standalone_op_record = standalone_store.read_operation(standalone_operation["operation_id"])
+    standalone_inst_record = standalone_store.read_instance(next(iter(standalone_instance_ids)))
+    standalone_path = cross_store.operation_path(standalone_operation["operation_id"])
+    standalone_path.write_text(json.dumps(standalone_op_record), encoding="utf-8")
+    standalone_path.chmod(0o600)
+    inst_path = cross_store.instance_path(next(iter(standalone_instance_ids)))
+    inst_path.write_text(json.dumps(standalone_inst_record), encoding="utf-8")
+    inst_path.chmod(0o600)
+    cross_output = run_explain(cross_repo, cross_state, "-c", "fixtures", "-d")
+    assert "FIXTURE_RECORD_INVALID" in cross_output
+    assert "Saved phase: READY" not in cross_output
+    assert "Saved phase: CLEANED" not in cross_output
+
+    # Workflow record in standalone root is rejected by strict standalone decoder.
+    workflow_store = FixtureStore(workflow_state)
+    workflow_op_record = workflow_store.read_operation(workflow_op["operation_id"])
+    workflow_inst_record = workflow_store.read_instance(workflow_records[0]["instance_id"])
+    with engine.single_runner(workflow_state):
+        pass
+    wrong_path = standalone_store.operation_path(workflow_op["operation_id"])
+    wrong_path.write_text(json.dumps(workflow_op_record), encoding="utf-8")
+    wrong_path.chmod(0o600)
+    wrong_inst = standalone_store.instance_path(workflow_inst_record["instance_id"])
+    wrong_inst.write_text(json.dumps(workflow_inst_record), encoding="utf-8")
+    wrong_inst.chmod(0o600)
+    wrong_controller, _ = make_controller(
+        tmp_path, repo, specs,
+        providers={"podman-compose": FakeOwnedProvider([])},
+        state=standalone_root,
+    )
+    wrong_status = wrong_controller.status()
+    rendered_wrong = render_status(wrong_status)
+    assert "FIXTURE_RECORD_INVALID" in rendered_wrong
+    assert workflow_op["operation_id"] not in rendered_wrong or "UNCERTAIN" in rendered_wrong
+    assert all(entry["live_status"] == "UNKNOWN"
+               for entry in wrong_status["fixtures"]
+               if entry["operation_id"] == workflow_op["operation_id"])
+
+
+# ---------------------------------------------------------------------------
+# T8: distinct saved failures, cleanup/launch evidence and historical cleaned
+# ---------------------------------------------------------------------------
+
+
+def test_t8_saved_phases_codes_and_no_recovery_authority(tmp_path, monkeypatch):
+    repo, conf, roadmap = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    instance = records[0]
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("recovery effect attempted")
+
+    for module, name in (
+        (fixture_lifecycle, "FixtureRecovery"),
+        (fixture_lifecycle, "_provider_call"),
+        (fixture_lifecycle, "_provider_status"),
+        (fixture_lifecycle, "FixtureManager"),
+        (fixture_probes, "probe_health"),
+    ):
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, forbidden)
+    for method in ("require_runner_lock", "write_operation", "write_instance",
+                   "private_directory", "new_instance_id"):
+        monkeypatch.setattr(FixtureStore, method, forbidden, raising=False)
+
+    cases = [
+        (
+            "readiness",
+            {
+                **operation,
+                "phase": FixturePhase.CLEANUP_PENDING.value,
+                "error": {"code": "FIXTURE_READINESS_FAILED", "phase": FixturePhase.READY.value},
+                "cleanup": {"cleaned_instance_ids": [], "retained_instance_ids": list(operation["instance_ids"])},
+            },
+            {
+                **instance,
+                "phase": FixturePhase.CLEANUP_PENDING.value,
+                "error": {"code": "FIXTURE_READINESS_FAILED", "phase": FixturePhase.READY.value},
+                "cleanup": {"kind": "OWNED", "destroyed": False, "disposition": "ABSENT"},
+            },
+            "FIXTURE_READINESS_FAILED",
+        ),
+        (
+            "cleanup-pending",
+            {
+                **operation,
+                "phase": FixturePhase.CLEANUP_PENDING.value,
+                "error": {"code": "FIXTURE_CLEANUP_INCOMPLETE",
+                          "phase": FixturePhase.CLEANUP_PENDING.value},
+                "cleanup": {"cleaned_instance_ids": [], "retained_instance_ids": list(operation["instance_ids"])},
+            },
+            {
+                **instance,
+                "phase": FixturePhase.CLEANUP_PENDING.value,
+                "error": {"code": "FIXTURE_CLEANUP_FAILED",
+                          "phase": FixturePhase.CLEANUP_PENDING.value},
+                "cleanup": None,
+            },
+            "FIXTURE_CLEANUP_INCOMPLETE",
+        ),
+        (
+            "launched",
+            {
+                **operation,
+                "phase": FixturePhase.ACTIVE.value,
+                "workload": {
+                    "launched": True,
+                    "process": {"pid": 4321, "boot_id": "00000000-0000-0000-0000-000000000000",
+                                "start_ticks": "1"},
+                },
+                "error": None,
+            },
+            {**instance, "phase": FixturePhase.READY.value, "cleanup": None, "error": None},
+            None,
+        ),
+        (
+            "missing-pin",
+            operation,
+            {**instance, "spec_sha256": "0" * 64},
+            "FIXTURE_RECORD_INVALID",
+        ),
+        (
+            "invalid-operation",
+            {**operation, "stage": "PLAN"},
+            instance,
+            "FIXTURE_RECORD_INVALID",
+        ),
+        (
+            "cleaned-historical",
+            {
+                **operation,
+                "phase": FixturePhase.CLEANED.value,
+                "cleanup": {"cleaned_instance_ids": list(operation["instance_ids"]),
+                            "retained_instance_ids": []},
+                "error": None,
+            },
+            {
+                **instance,
+                "phase": FixturePhase.CLEANED.value,
+                "cleanup": {"kind": "OWNED", "destroyed": True, "disposition": "DESTROYED"},
+                "error": None,
+            },
+            None,
+        ),
+    ]
+    for label, operation_record, instance_record, expected_code in cases:
+        # Persist each synthetic case directly without invoking the patched
+        # read-only store methods.
+        operation_path = store.operation_path(operation["operation_id"])
+        instance_path = store.instance_path(instance["instance_id"])
+        _atomic_bytes(operation_path, _fixture_record_bytes(operation_record))
+        _atomic_bytes(instance_path, _fixture_record_bytes(instance_record))
+        before = snapshot_tree(state)
+        output = run_explain(repo, state, "-c", "fixtures", "-d")
+        assert snapshot_tree(state) == before
+        if label == "readiness":
+            assert "Saved phase: CLEANUP_PENDING (recorded; not live)" in output
+            assert "Error code: FIXTURE_READINESS_FAILED" in output
+            assert "WARNING: manual reconciliation required" in output
+        elif label == "cleanup-pending":
+            assert "Error code: FIXTURE_CLEANUP_INCOMPLETE" in output
+            assert "error_code=FIXTURE_CLEANUP_FAILED" in output
+            assert "WARNING: manual reconciliation required" in output
+        elif label == "launched":
+            assert "Saved phase: ACTIVE (recorded; not live)" in output
+            assert "Workload launched: true" in output
+            assert "Live fixture observation: NOT_PERFORMED" in output
+        elif label == "missing-pin":
+            assert "Saved phase: UNCERTAIN (recorded; not live)" in output
+            assert "Error code: FIXTURE_RECORD_INVALID" in output
+            assert "WARNING: manual reconciliation required" in output
+            assert "0" * 64 not in output
+        elif label == "invalid-operation":
+            assert "Saved phase: UNCERTAIN (recorded; not live)" in output
+            assert "Error code: FIXTURE_RECORD_INVALID" in output
+            assert "WARNING: manual reconciliation required" in output
+        elif label == "cleaned-historical":
+            assert "Saved phase: CLEANED (recorded; not live)" in output
+            assert "Live fixture observation: NOT_PERFORMED" in output
+            assert "Saved phase: READY" not in output
+        if expected_code is not None:
+            assert expected_code in output
+        assert "This warning does not authorize run, resume, cleanup or stop." in output or (
+            label in ("launched", "cleaned-historical")
+        )
+
+
+# ---------------------------------------------------------------------------
+# T9 / T10: bounded internal status and safe renderer
+# ---------------------------------------------------------------------------
+
+
+def test_t9_internal_status_bounded_inspection_and_unknown_controls(tmp_path):
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha")
+    state = tmp_path / "status-state"
+    provider = FakeOwnedProvider([])
+    controller, _ = make_controller(
+        tmp_path, repo, specs, providers={"podman-compose": provider}, state=state,
+    )
+    started = controller.start(["alpha"])
+    store = StandaloneStore(state)
+    operation = store.read_operation(started.operation_id)
+    instance_id = operation["instance_ids"][0]
+    provider.statuses[instance_id] = FixtureStatus.READY
+    (state / "runner.lock").unlink(missing_ok=True)
+    before = snapshot_tree(state)
+    status_controller, _ = make_controller(
+        tmp_path, repo, specs, providers={"podman-compose": provider}, state=state,
+    )
+    status = status_controller.status()
+    assert provider.calls("inspect") == [("alpha", instance_id)]
+    entry = status["fixtures"][0]
+    assert entry["saved_phase"] == FixturePhase.READY.value
+    assert entry["operation_phase"] == FixturePhase.READY.value
+    assert entry["purpose"] == PURPOSE_START
+    assert entry["live_status"] == FixtureStatus.READY.value
+    rendered = render_status(status)
+    assert "purpose=STANDALONE_START" in rendered
+    assert "phase=READY" in rendered and "saved_phase=READY" in rendered
+    assert "operation_phase=READY" in rendered
+    assert "ownership=OPERATOR" in rendered
+    assert "cleanup=N/A" in rendered
+    assert "live=READY" in rendered
+    assert snapshot_tree(state) == before
+
+    # Error, timeout and unsupported return values never produce READY.
+    class ErrorProvider(FakeOwnedProvider):
+        def inspect(self, spec, context):
+            self.ledger.append(("inspect", spec.fixture_id, context.instance_id))
+            raise TimeoutError("provider deadline")
+
+    class UnknownProvider(FakeOwnedProvider):
+        def inspect(self, spec, context):
+            self.ledger.append(("inspect", spec.fixture_id, context.instance_id))
+            return FixtureStatus.PROVISIONING
+
+    for provider_cls in (ErrorProvider, UnknownProvider):
+        bad_provider = provider_cls([])
+        status_controller, _ = make_controller(
+            tmp_path, repo, specs, providers={"podman-compose": bad_provider}, state=state,
+        )
+        status = status_controller.status()
+        assert len(bad_provider.calls("inspect")) == 1
+        entry = status["fixtures"][0]
+        assert entry["live_status"] == "UNKNOWN"
+        assert entry["saved_phase"] == FixturePhase.READY.value
+        assert "live=UNKNOWN" in render_status(status)
+        assert "live=READY" not in render_status(status)
+
+    # External records remain UNKNOWN without invoking inspect.
+    external_specs = {"probe": external_probe_spec("probe")}
+    ambient = {
+        "PROBE_ENDPOINT": "http://127.0.0.1:9",
+        "PROBE_REGION": "us-east-1",
+        "PROBE_ACCESS": "A" * 32,
+        "PROBE_SECRET": "s" * 64,
+    }
+    ext_controller, _ = make_controller(
+        tmp_path, repo, external_specs,
+        providers={"external": FakeOwnedProvider([])},
+        state=tmp_path / "external-state",
+        ambient=ambient,
+    )
+    ext_started = ext_controller.check(["probe"])
+    assert ext_started.status == "CHECKED"
+    ext_status_provider = FakeOwnedProvider([])
+    ext_status_controller, _ = make_controller(
+        tmp_path, repo, external_specs,
+        providers={"external": ext_status_provider},
+        state=tmp_path / "external-state",
+        ambient=ambient,
+    )
+    ext_status = ext_status_controller.status()
+    assert ext_status_provider.calls("inspect") == []
+    assert ext_status["fixtures"][0]["live_status"] == "UNKNOWN"
+
+
+def test_t10_renderer_cleanup_disposition_and_public_gate_unchanged(tmp_path):
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha")
+    state = tmp_path / "render-state"
+    controller, _ = make_controller(
+        tmp_path, repo, specs, providers={"podman-compose": FakeOwnedProvider([])}, state=state,
+    )
+    started = controller.start(["alpha"])
+    controller.stop(["alpha"])
+    store = StandaloneStore(state)
+    operation = store.read_operation(started.operation_id)
+    instance_id = operation["instance_ids"][0]
+    provider = FakeOwnedProvider([])
+    provider.statuses[instance_id] = FixtureStatus.ABSENT
+    (state / "runner.lock").unlink(missing_ok=True)
+    status_controller, _ = make_controller(
+        tmp_path, repo, specs, providers={"podman-compose": provider}, state=state,
+    )
+    rendered = render_status(status_controller.status())
+    assert "purpose=STANDALONE_START" in rendered
+    assert "phase=CLEANED" in rendered
+    assert "saved_phase=CLEANED" in rendered
+    assert "operation_phase=CLEANED" in rendered
+    assert "cleanup=DESTROYED" in rendered
+    assert "live=ABSENT" in rendered
+    assert "raw provider output" not in rendered
+    # Public parser/help and gate behavior remain unchanged.
+    help_out = io.StringIO()
+    with pytest.raises(SystemExit) as raised, contextlib.redirect_stdout(help_out):
+        cli.parser().parse_args(["fixtures", "--help"])
+    assert raised.value.code == 0
+    assert "status" in help_out.getvalue()
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert cli.main(["fixtures", "status"]) == 2
+    assert "FIXTURE_EXECUTION_UNAVAILABLE" in err.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# T11: advisory hints and uncertainty cannot authorize actions
+# ---------------------------------------------------------------------------
+
+
+def test_t11_recovery_hint_options_and_uncertain_warning_not_permission(tmp_path):
+    repo, conf, roadmap = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    import hashlib
+
+    from codegrinder.roadmap import parse_roadmap, roadmap_definition_sha256
+
+    config = load_config(conf, cwd=repo)
+    parsed_roadmap = parse_roadmap(roadmap.read_text(encoding="utf-8"))
+    (state / "state.json").write_text(json.dumps({
+        "roadmap_sha256": hashlib.sha256(roadmap.read_bytes()).hexdigest(),
+        "roadmap_definition_sha256": roadmap_definition_sha256(parsed_roadmap),
+        "guide_sha256": hashlib.sha256((repo / "guide.md").read_bytes()).hexdigest(),
+        "configuration_sha256": config.sha256,
+        "configuration_definition_sha256": config.definition_sha256,
+        "prs": {
+            "P1": {
+                "stage": "WAIT_MERGE",
+                "fixture_selection": {
+                    "version": 1, "cli_additions": ["rustfs"], "effective": ["rustfs"],
+                },
+                "execution": {
+                    "id": operation["operation_id"], "stage": "WAIT_MERGE",
+                    "status": "SUCCEEDED", "fixture_ids": ["rustfs"],
+                },
+            },
+        },
+    }), encoding="utf-8")
+    # Break the referenced instance so the fixture warning is active.
+    store.instance_path(records[0]["instance_id"]).unlink()
+    output = run_explain(
+        repo, state, "-c", "fixtures", "-d",
+        "--conf", str(conf), "--roadmap", str(roadmap), "--guide", str(repo / "guide.md"),
+        "--merge-mode", "manual",
+    )
+    assert "WARNING: manual reconciliation required" in output
+    assert "This warning does not authorize run, resume, cleanup or stop." in output
+    assert "Advisory guidance only" in output
+    assert "Recommended command: grind run" in output
+    assert f"--conf {conf}" in output
+    assert f"--roadmap {roadmap}" in output
+    assert f"--guide {repo / 'guide.md'}" in output
+    assert "--merge-mode manual" in output
+    assert "Recommended command: grind fixtures" not in output
+    assert "grind fixtures stop" not in output
+    assert "grind fixtures status" not in output

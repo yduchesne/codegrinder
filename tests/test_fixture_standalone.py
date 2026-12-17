@@ -1531,6 +1531,57 @@ def test_t5_from_configuration_and_internal_dispatcher(tmp_path):
     )
 
 
+def test_t10_internal_status_renderer_exposes_operation_and_cleanup_fields(tmp_path):
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha")
+    state = tmp_path / "render-state"
+    controller, _ = make_controller(
+        tmp_path, repo, specs, providers={"podman-compose": FakeOwnedProvider([])}, state=state,
+    )
+    started = controller.start(["alpha"])
+    controller.stop(["alpha"])
+    store = StandaloneStore(state)
+    operation = store.read_operation(started.operation_id)
+    instance_id = operation["instance_ids"][0]
+    provider = FakeOwnedProvider([])
+    provider.statuses[instance_id] = FixtureStatus.ABSENT
+    (state / "runner.lock").unlink(missing_ok=True)
+    before = _state_tree_snapshot(state)
+    status_controller, _ = make_controller(
+        tmp_path, repo, specs, providers={"podman-compose": provider}, state=state,
+    )
+    status = status_controller.status()
+    assert _state_tree_snapshot(state) == before
+    assert provider.calls("inspect") == [("alpha", instance_id)]
+    entry = status["fixtures"][0]
+    assert entry["purpose"] == PURPOSE_START
+    assert entry["saved_phase"] == FixturePhase.CLEANED.value
+    assert entry["operation_phase"] == FixturePhase.CLEANED.value
+    assert entry["ownership"] == "OPERATOR"
+    assert entry["cleanup"] == {"destroyed": True, "disposition": "DESTROYED"}
+    rendered = render_status(status)
+    for fragment in (
+        "fixture=alpha", "provider=podman-compose",
+        f"operation={started.operation_id}", f"instance={instance_id}",
+        "ownership=OPERATOR", f"purpose={PURPOSE_START}",
+        "phase=CLEANED", "saved_phase=CLEANED", "operation_phase=CLEANED",
+        "live=ABSENT", "cleanup=DESTROYED",
+    ):
+        assert fragment in rendered
+    assert SECRET not in rendered
+    # Public parser/help and the guarded runtime command remain unchanged.
+    help_output = io.StringIO()
+    with pytest.raises(SystemExit) as raised, contextlib.redirect_stdout(help_output):
+        cli.parser().parse_args(["fixtures", "status", "--help"])
+    assert raised.value.code == 0
+    assert "status" in help_output.getvalue()
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert cli.main(["fixtures", "status"]) == 2
+    assert "FIXTURE_EXECUTION_UNAVAILABLE" in err.getvalue()
+    assert "grind fixtures list" in err.getvalue()
+
+
 def test_t6_crash_boundaries_and_unproven_scratch(tmp_path):
     repo = make_repo(tmp_path)
     specs = owned_specs("alpha")

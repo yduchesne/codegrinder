@@ -811,22 +811,55 @@ def render_fixture_diagnostic(entry: Mapping[str, object]) -> str:
     )
     ownership = entry.get("ownership")
     ownership = ownership if ownership in ("OPERATOR", "EXTERNAL", "ATTEMPT") else "<unavailable>"
+    phase_values = {item.value for item in FixturePhase}
     phase = entry.get("saved_phase", entry.get("phase"))
-    phase = phase if isinstance(phase, str) and phase in {item.value for item in FixturePhase} else "<unavailable>"
+    phase = phase if isinstance(phase, str) and phase in phase_values else "<unavailable>"
+    purpose = entry.get("purpose")
+    purpose = (
+        purpose
+        if isinstance(purpose, str) and purpose in {"WORKFLOW", PURPOSE_CHECK, PURPOSE_START}
+        else "<unavailable>"
+    )
+    operation_phase = entry.get("operation_phase")
+    operation_phase = (
+        operation_phase
+        if (
+            isinstance(operation_phase, str)
+            and operation_phase in phase_values
+            and phase not in ("<unavailable>", FixturePhase.UNCERTAIN.value)
+        )
+        else "N/A"
+    )
     live = entry.get("live_status")
     live = live if live in ("ABSENT", "READY", "UNKNOWN", "PROVISIONING", "FAILED") else "UNKNOWN"
     code = _safe_error_code(entry.get("error_code"))
+    operation_code = _safe_error_code(entry.get("operation_error_code"))
+    cleanup = entry.get("cleanup")
+    cleanup_disposition = "N/A"
+    if isinstance(cleanup, Mapping):
+        disposition = cleanup.get("disposition")
+        if (
+            disposition in ("ABSENT", "DESTROYED", "BORROWED_RELEASED")
+            and type(cleanup.get("destroyed")) is bool
+        ):
+            cleanup_disposition = str(disposition)
     fields = [
         f"fixture={fixture_id}",
         f"provider={provider}",
         f"operation={operation_id}",
         f"instance={instance_id}",
         f"ownership={ownership}",
+        f"purpose={purpose}",
         f"phase={phase}",
+        f"saved_phase={phase}",
+        f"operation_phase={operation_phase}",
         f"live={live}",
+        f"cleanup={cleanup_disposition}",
     ]
     if code is not None:
         fields.append(f"error_code={code}")
+    if operation_code is not None:
+        fields.append(f"operation_error_code={operation_code}")
     return " ".join(fields)
 
 

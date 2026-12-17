@@ -317,6 +317,32 @@ class TestExplain(unittest.TestCase):
         self.assertIn("from_attempt=2 (one-based): adapter=codex", output)
         self.assertIn("model=gpt-6-sol reasoning_effort=high", output)
 
+    def test_explain_fixtures_category_help_and_lazy_collection(self):
+        self.conf.write_text(
+            self.conf.read_text(encoding="utf-8")
+            + '\n[fixtures.probe]\nprovider = "external"\n'
+              '[fixtures.probe.settings]\nenvironment = ["PROBE_URL"]\n'
+              '[fixtures.probe.readiness]\ntype = "http"\nendpoint = "${env.PROBE_URL}"\n',
+            encoding="utf-8",
+        )
+        output = self.run_explain("-c", "fixtures", "-d")
+        self.assertIn("Fixture diagnostics (fixtures)", output)
+        self.assertIn("Definitions: 1 validated declaration(s)", output)
+        self.assertIn("probe | provider=external", output)
+        self.assertIn("Live fixture observation: NOT_PERFORMED", output)
+        self.assertFalse((self.state / "fixtures").exists())
+        with patch("codegrinder.fixture_diagnostics.collect_fixture_view",
+                   side_effect=AssertionError("must not collect fixture view")):
+            self.assertIn("Workflow overview", self.run_explain())
+            self.assertIn("Configuration diagnostics (config)", self.run_explain("-c", "config"))
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()) as help_output:
+            cli.parser().parse_args(["explain", "--help"])
+        self.assertIn("fixtures", help_output.getvalue())
+        all_views = self.run_explain("--all", "-d")
+        self.assertEqual(1, all_views.count("Fixture diagnostics (fixtures)"))
+        self.assertLess(all_views.index("State diagnostics (state)"),
+                        all_views.index("Fixture diagnostics (fixtures)"))
+
     def test_root_and_explain_help(self):
         for tokens in (["--help"], ["explain", "--help"], ["explain", "-h"]):
             with self.subTest(tokens=tokens), \
