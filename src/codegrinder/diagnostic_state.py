@@ -37,6 +37,14 @@ _STAGES = frozenset({"PLAN", "CODE", "VERIFY", "PUBLISH", "WAIT_CI", "REVIEW", "
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
+def _safe_pr_identifier(value: object) -> str | None:
+    """Return an unchanged valid logical PR ID, or None without echoing input."""
+    try:
+        return validate_pr_identifier(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def safe_text(value: object, *, limit: int = 512) -> str:
     """Display bounded scalar metadata, never arbitrary nested payloads."""
     if value is None:
@@ -326,7 +334,10 @@ def describe_state_inventory(directory: Path | None, *, details: bool) -> list[s
             if remaining <= 0:
                 return
             remaining -= 1
-            label = safe_text(name)
+            valid_pr_identifier = True
+            if parts == ("attempts",):
+                valid_pr_identifier = _safe_pr_identifier(name) is not None
+            label = safe_text(name) if valid_pr_identifier else "INVALID (saved PR identifier)"
             if info is None:
                 lines.append(f"{indent}{label}: UNREADABLE (entry changed or inaccessible)")
                 continue
@@ -351,6 +362,7 @@ def describe_state_inventory(directory: Path | None, *, details: bool) -> list[s
             # do not enter a worktree or arbitrary directory in the state root.
             child_parts = (*parts, name)
             descend = (kind == "directory" and depth < 2
+                       and valid_pr_identifier
                        and child_parts[0] in _MANAGED_DIRECTORIES
                        and not (child_parts[0] == "worktrees" and depth >= 1))
             if descend:

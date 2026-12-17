@@ -146,7 +146,10 @@ attempt-journal metadata (stage, status and recovery disposition). It does
 not dump raw JSON or read generated prompt bodies, plans, agent reports,
 transcripts or raw logs. Worktrees are listed as directories, but their
 source trees are not traversed. Unexpected directories and symbolic links
-are not followed. An explicit logging directory outside the state root is
+are not followed. Saved PR keys that fail the shared identifier validator are
+skipped from detailed checkpoint rows, counted separately and trigger
+reconciliation; an invalid `attempts/<PR-ID>` directory label is redacted and
+not descended. An explicit logging directory outside the state root is
 reported by config; it is not recursively inventoried by state.
 
 Inspection is bounded: state and roadmap input reads are limited to
@@ -207,13 +210,23 @@ adds only allowlisted fields:
 - Per-PR facts: the current roadmap `### Fixtures` requirement, the saved
   PR-cycle selection (`cli_additions` and `effective`, or `INVALID` without
   echoing arbitrary content), the attempt's recorded fixture IDs, and whether a
-  matching recorded operation exists. Absent evidence is labelled `N/A`, never
+  matching recorded operation exists. `MATCH` requires the same saved attempt
+  identity, logical PR, stage, valid status, ordered fixture set and, for v2,
+  the immutable claim and ordered instance evidence; a saved selection, when
+  present, must also be well formed and agree with the admitted effective list.
+  Missing, incomplete or conflicting association evidence is labelled
+  `UNCERTAIN`, while recorded operation phase/error fields remain separately
+  labelled historical facts. Absent execution evidence is labelled `N/A`, never
   an empty successful operation. A current roadmap parse failure labels the
   requirement unavailable without suppressing independently readable saved
-  fixture evidence.
+  fixture evidence. A saved PR key or lifecycle PR identifier that fails the
+  shared PR identifier validator is redacted, counted separately from malformed
+  fixture-record anomalies, and requires manual reconciliation.
 - Operations and instances: validated PR/stage/operation/instance IDs, schema,
   saved phase, ownership, finite cleanup disposition, workload-launched flag
-  and safe lifecycle error code. A valid v2 operation shows its trusted source
+  and safe lifecycle error code. An invalid lifecycle PR identifier is rendered
+  as a redacted label, marks the operation and journal uncertain, and is never
+  echoed. A valid v2 operation shows its trusted source
   commit and validated source-content, Git blob, spec, topology and binding
   fingerprints; source paths are shown only as a fixed `[redacted]` label.
   Borrowed external v2 evidence shows its validated isolation mode and a
@@ -236,7 +249,14 @@ detailed PR rows to 1,000. Symlinks, non-private files or directories,
 non-canonical filenames, duplicate claims, orphan or malformed records,
 over-limit directories, mixed v1/v2 pairs and conflicting pins are reported as
 sanitized `FIXTURE_RECORD_INVALID`, `INVALID`, `UNCERTAIN` or `TRUNCATED`
-evidence. Any such anomaly taints the observed journal view and adds a
+evidence. A failed initial directory scan or a partial journal subdirectory set
+is reported as `INVALID` with no claimed complete operation count; a failed
+final scan, directory identity mismatch, or replaced or vanished opened
+directory marks the observation `UNCERTAIN`; a post-read stat failure is
+sanitized and taints the observation rather than raising or returning a clean
+phase. Both readable empty
+subdirectories report `PRESENT (empty)`; a wholly uninitialized fixture journal
+remains `N/A`. Any such anomaly taints the observed journal view and adds a
 prominent **manual reconciliation required** warning. This warning, and the
 advisory workflow Recovery section shown alongside it, never authorizes
 `run`, `resume`, cleanup, retry or stop; preserve the private evidence and

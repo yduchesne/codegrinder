@@ -713,5 +713,59 @@ class TestExplain(unittest.TestCase):
         self.assertEqual(before, (self.state / "state.json").read_bytes())
 
 
+    def test_repro_invalid_saved_pr_identifiers_redacted_across_views(self):
+        sentinel = "SAVED-PR-SENTINEL..BAD"
+        reserved = "SAVED-PR-SENTINEL-force-12345678"
+        unsafe = "ATTEMPTS/PR-SENTINEL"
+        self.saved({
+            "PR-001": {"stage": "PLAN"},
+            sentinel: {
+                "stage": "STOPPED",
+                "branch": "INVALID-ROW-DETAIL-SENTINEL",
+                "history": [{"at": "2026-12-17T12:00:00Z",
+                             "from": "REVIEW", "to": "STOPPED"}],
+            },
+            reserved: {"stage": "STOPPED", "branch": "INVALID-RESERVED-DETAIL"},
+            unsafe: {"stage": "STOPPED", "branch": "INVALID-UNSAFE-DETAIL"},
+        })
+        attempts = self.state / "attempts"
+        attempts.mkdir(parents=True)
+        bad = attempts / "ATTEMPTS-PR-SENTINEL..BAD"
+        bad.mkdir()
+        (bad / "INVALID-CHILD-SENTINEL.json").write_text("{}", encoding="utf-8")
+        bad_reserved = attempts / "ATTEMPTS-PR-SENTINEL-force-12345678"
+        bad_reserved.mkdir()
+        (bad_reserved / "INVALID-RESERVED-CHILD.json").write_text("{}", encoding="utf-8")
+        good = attempts / "PR-001"
+        good.mkdir()
+        (good / "PR-001-00000001.json").write_text(
+            json.dumps({
+                "id": "PR-001-00000001", "pr_id": "PR-001", "stage": "PLAN",
+                "status": "RUNNING",
+            }), encoding="utf-8")
+        for args in ((), ("-d",), ("-c", "state"), ("-c", "state", "-d"),
+                     ("-a", "-d")):
+            with self.subTest(args=args):
+                output = self.run_explain(*args)
+                for forbidden in (
+                    sentinel, reserved, "ATTEMPTS-PR-SENTINEL", "ATTEMPTS/PR-SENTINEL",
+                    "INVALID-ROW-DETAIL-SENTINEL", "INVALID-RESERVED-DETAIL",
+                    "INVALID-UNSAFE-DETAIL", "INVALID-CHILD-SENTINEL",
+                    "INVALID-RESERVED-CHILD",
+                ):
+                    self.assertNotIn(forbidden, output)
+                self.assertIn(
+                    "Invalid saved PR identifiers: 3 (redacted; reconciliation required)",
+                    output,
+                )
+                self.assertIn("PR-001", output)
+        detailed = self.run_explain("-c", "state", "-d")
+        self.assertIn("INVALID (saved PR identifier): DIRECTORY (present)", detailed)
+        self.assertNotIn("INVALID-CHILD-SENTINEL", detailed)
+        self.assertNotIn("INVALID-RESERVED-CHILD", detailed)
+        self.assertIn("PR-001-00000001.json", detailed)
+        self.assertIn("Last PR: PR-001", detailed)
+
+
 if __name__ == "__main__":
     unittest.main()

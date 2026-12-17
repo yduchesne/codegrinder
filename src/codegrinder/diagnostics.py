@@ -39,7 +39,14 @@ from .prompt_templates import (
 from .authoring_guides import (
     AuthoringGuideError, GuideSelection, guide_changed, resolve_authoring_guide, saved_guide_valid,
 )
-from .diagnostic_state import (_error_code, _read_state, describe_state_inventory, review_response_details, safe_text)
+from .diagnostic_state import (
+    _error_code,
+    _read_state,
+    _safe_pr_identifier,
+    describe_state_inventory,
+    review_response_details,
+    safe_text,
+)
 from .fixture_diagnostics import FixtureDiagnosticView
 
 CATEGORY_DESCRIPTIONS = {
@@ -157,11 +164,28 @@ class DiagnosticSnapshot:
         )
 
 
+def _invalid_saved_pr_identifiers(entries: dict) -> int:
+    return sum(1 for pid in entries if _safe_pr_identifier(pid) is None)
+
+
+def _invalid_saved_pr_identifier_lines(entries: dict, *, indent: str = "  ") -> list[str]:
+    count = _invalid_saved_pr_identifiers(entries)
+    if not count:
+        return []
+    return [
+        f"{indent}Invalid saved PR identifiers: {count} (redacted; reconciliation required)"
+    ]
+
+
 def _last_checkpoint(entries: dict) -> tuple[str, str, str, str]:
     # The state category is independent of the current roadmap. Use saved
     # activity timestamps, with exact identifier ordering to break ties.
-    order = {pid: n for n, pid in enumerate(sorted(entries))}
-    known = [(pid, entry) for pid, entry in entries.items() if isinstance(entry, dict)]
+    valid_entries = {
+        pid: entry for pid, entry in entries.items()
+        if _safe_pr_identifier(pid) is not None
+    }
+    order = {pid: n for n, pid in enumerate(sorted(valid_entries))}
+    known = [(pid, entry) for pid, entry in valid_entries.items() if isinstance(entry, dict)]
     if not known:
         return "N/A", "N/A", "N/A", "N/A"
 
@@ -598,9 +622,14 @@ def _saved_authentication(snapshot: DiagnosticSnapshot, *, details: bool) -> lis
     lines: list[str] = []
     suspension = state.get("authentication_suspension")
     if isinstance(suspension, dict):
+        raw_pr = suspension.get("pr_id")
+        pr_label = (
+            "N/A" if raw_pr is None
+            else _safe_pr_identifier(raw_pr) or "INVALID (saved PR identifier)"
+        )
         lines.append(f"  Suspension: {safe_text(suspension.get('target'))} "
                      f"{safe_text(suspension.get('code'))} "
-                     f"(PR={safe_text(suspension.get('pr_id'))}, stage={safe_text(suspension.get('stage'))}; "
+                     f"(PR={pr_label}, stage={safe_text(suspension.get('stage'))}; "
                      "saved evidence only)")
     if details:
         lines.append("  Authentication (saved evidence only; use grind auth check for a live probe)")
@@ -626,16 +655,24 @@ def _saved_override(snapshot: DiagnosticSnapshot) -> list[str]:
     if not isinstance(overrides, list) or not overrides:
         return []
     previous = overrides[-1]
-    if not isinstance(previous, dict) or not isinstance(previous.get("pr_id"), str):
+    if not isinstance(previous, dict):
         return ["  Last PR selection override: INVALID"]
+    override_pr = _safe_pr_identifier(previous.get("pr_id"))
+    if override_pr is None:
+        return ["  Last PR selection override: INVALID (saved PR identifier)"]
     raw = previous.get("superseded_prs", [])
-    superseded = (", ".join(safe_text(pid) for pid in raw[:MAX_PR_ROWS]) or "none"
-                  if isinstance(raw, list) and all(isinstance(pid, str) for pid in raw)
-                  else "INVALID (saved override metadata)")
+    if isinstance(raw, list) and all(isinstance(pid, str) for pid in raw):
+        checked = [_safe_pr_identifier(pid) for pid in raw[:MAX_PR_ROWS]]
+        superseded = (
+            "INVALID (saved PR identifier)" if any(pid is None for pid in checked)
+            else ", ".join(pid for pid in checked if pid is not None) or "none"
+        )
+    else:
+        superseded = "INVALID (saved override metadata)"
     if isinstance(raw, list) and len(raw) > MAX_PR_ROWS:
         superseded += ", ... (truncated)"
     return [
-        f"  Last PR selection override: {safe_text(previous['pr_id'])}",
+        f"  Last PR selection override: {override_pr}",
         f"  Forced branch: {safe_text(previous.get('branch'))}",
         f"  Superseded PRs: {superseded}",
         "  Force safety: NOT_EVALUATED (requires exclusive lock and live Git/process checks)",
@@ -805,11 +842,12 @@ def _overview(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
         lines.append("  Prompt resolution: selected headers valid (bodies not rendered)")
     lines.extend(_state_location(snapshot))
     lines.extend(_checkpoint_summary(snapshot))
+    lines.extend(_invalid_saved_pr_identifier_lines(snapshot.entries))
     lines.extend(_saved_authentication(snapshot, details=False))
     if details:
         lines.extend(_saved_override(snapshot))
         pid = snapshot.checkpoint[0]
-        if pid in snapshot.entries:
+        if _safe_pr_identifier(pid) is not None and pid in snapshot.entries:
             lines.extend(_entry_details(pid, snapshot.entries[pid], snapshot.config, snapshot.state_dir))
     lines.extend(_roadmap_summary(snapshot, details=False, overview=True))
     return lines
@@ -843,7 +881,9 @@ def _prompts_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[st
 
 def _state_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
     lines = ["State diagnostics (state)", *_state_location(snapshot),
-             *_checkpoint_summary(snapshot), *_saved_authentication(snapshot, details=details)]
+             *_checkpoint_summary(snapshot),
+             *_invalid_saved_pr_identifier_lines(snapshot.entries),
+             *_saved_authentication(snapshot, details=details)]
     if details:
         lines.extend(_saved_override(snapshot))
         state = snapshot.state[0]
@@ -874,11 +914,15 @@ def _state_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]
                 lines.append(f"  Last applied merge mode (saved): {safe_text(policy.get('mode'))} "
                              f"(source: {safe_text(policy.get('source'))})")
             lines.append("  Saved PR checkpoints")
-            for pid in sorted(snapshot.entries)[:MAX_PR_ROWS]:
+            valid_pids = [
+                pid for pid in sorted(snapshot.entries)
+                if _safe_pr_identifier(pid) is not None
+            ]
+            for pid in valid_pids[:MAX_PR_ROWS]:
                 entry = snapshot.entries[pid]
                 lines.append(f"    {safe_text(pid)}: stage={safe_text(entry.get('stage'))}")
                 lines.extend("    " + line for line in _entry_details(pid, entry, snapshot.config, snapshot.state_dir))
-            if len(snapshot.entries) > MAX_PR_ROWS:
+            if len(valid_pids) > MAX_PR_ROWS:
                 lines.append(f"    TRUNCATED (first {MAX_PR_ROWS} saved PR rows)")
     lines.extend(describe_state_inventory(snapshot.state_dir, details=details))
     return lines
@@ -890,6 +934,8 @@ def _fixture_names(names: Sequence[str]) -> str:
 
 def _saved_selection_summary(view: FixtureDiagnosticView) -> str:
     statuses = [pr.saved_selection_status for pr in view.prs]
+    if view.invalid_pr_identifiers:
+        return "INVALID (invalid saved PR identifier)"
     if any(status.startswith("INVALID") for status in statuses):
         return "INVALID (malformed or unavailable saved selection)"
     if not statuses or all(status.startswith("N/A (no saved") for status in statuses):
@@ -911,6 +957,11 @@ def _fixtures_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[s
         f"  Saved PR fixture selections: {_saved_selection_summary(view)}",
         "  Live fixture observation: NOT_PERFORMED (offline diagnostic; saved phases are historical records)",
     ]
+    if view.invalid_pr_identifiers:
+        lines.append(
+            f"  Invalid saved PR identifiers: {view.invalid_pr_identifiers} "
+            "(redacted; reconciliation required)"
+        )
     if view.issues:
         lines.append(
             f"  Anomalies: {view.issues} invalid fixture record(s) (FIXTURE_RECORD_INVALID)"
@@ -975,7 +1026,7 @@ def _fixtures_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[s
                 lines.append(f"      Attempt recorded fixture IDs: {pr.attempt_status}")
             operation_line = f"      Recorded fixture operation: {pr.operation_status}"
             if pr.operation_phase is not None:
-                operation_line += f" (phase={pr.operation_phase}"
+                operation_line += f" (recorded phase={pr.operation_phase}"
                 if pr.operation_error_code is not None:
                     operation_line += f", error_code={pr.operation_error_code}"
                 operation_line += ")"

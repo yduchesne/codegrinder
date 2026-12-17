@@ -6,6 +6,7 @@ import copy
 import io
 import json
 import os
+import shutil
 import stat
 from dataclasses import replace
 from pathlib import Path
@@ -185,6 +186,112 @@ def prepare_owned_journal(
     return state, repo, store, operation, records
 
 
+def prepare_multi_fixture_journal(
+    tmp_path: Path,
+    *,
+    state: Path,
+    repo=None,
+    fixture_ids: tuple[str, ...] = ("rustfs", "other"),
+    operation_id: str = "P1-VERIFY-00000001",
+    pr_id: str = "P1",
+    stage: str = "VERIFY",
+) -> tuple[Path, object, FixtureStore, dict, list[dict]]:
+    if repo is None or not hasattr(repo, "selection"):
+        repo = make_repo(tmp_path)
+    provider = FakeOwnedProvider([])
+    registry = FixtureRegistry({"podman-compose": provider}, v2_only={"podman-compose"})
+    manager = FixtureManager(state_dir=state, registry=registry)
+    next_port = [47100]
+
+    def allocate(variables):
+        values = list(range(next_port[0], next_port[0] + len(variables)))
+        next_port[0] += len(variables) + 1
+        return values
+
+    allocator = TrustedBindingAllocator(allocate)
+    specs = {
+        fixture_id: spec_for(fixture_id, export_prefix=f"{fixture_id.upper()}_")
+        for fixture_id in fixture_ids
+    }
+    with engine.single_runner(state):
+        manager.prepare_v2(
+            operation_id=operation_id,
+            pr_id=pr_id,
+            stage=stage,
+            fixture_ids=list(fixture_ids),
+            specs=specs,
+            selection=repo.selection(),
+            attestor=RestrictedComposeCompiler(),
+            allocator=allocator,
+            ambient={},
+        )
+    store = FixtureStore(state)
+    operation = store.read_operation(operation_id)
+    assert operation is not None
+    records = [store.read_instance(item) for item in operation["instance_ids"]]
+    assert all(record is not None for record in records)
+    return state, repo, store, operation, records
+
+
+def valid_v2_attempt(
+    operation: dict,
+    records: list[dict],
+    *,
+    include_claim: bool = True,
+    include_redacted_operation: bool = False,
+    redacted_operation: dict | None = None,
+) -> dict:
+    fixture_ids = [record["fixture_id"] for record in records]
+    record: dict = {
+        "id": operation["operation_id"],
+        "pr_id": operation["pr_id"],
+        "stage": operation["stage"],
+        "status": "SUCCEEDED",
+        "fixture_ids": fixture_ids,
+    }
+    if include_claim:
+        record["fixture_operation_claim"] = {
+            "operation_id": operation["operation_id"],
+            "pr_id": operation["pr_id"],
+            "stage": operation["stage"],
+            "schema": operation["schema"],
+            "fixture_ids": fixture_ids,
+            "selection": copy.deepcopy(operation["trusted_selection"]),
+        }
+    if include_redacted_operation:
+        record["fixture_operation"] = copy.deepcopy(redacted_operation)
+    return record
+
+
+def valid_match_state(
+    operation: dict,
+    records: list[dict],
+    *,
+    pr_id: str = "P1",
+    pr_stage: str = "CODE",
+    execution: dict | None = None,
+    selection: dict | None = None,
+) -> dict:
+    fixture_ids = [record["fixture_id"] for record in records]
+    if selection is None:
+        selection = {
+            "version": 1,
+            "cli_additions": [],
+            "effective": fixture_ids,
+        }
+    if execution is None:
+        execution = valid_v2_attempt(operation, records)
+    return {
+        "prs": {
+            pr_id: {
+                "stage": pr_stage,
+                "fixture_selection": selection,
+                "execution": execution,
+            },
+        },
+    }
+
+
 def rewrite_record(store: FixtureStore, operation: dict | None = None,
                    instances: list[dict] | None = None) -> None:
     with engine.single_runner(store.state_dir):
@@ -268,12 +375,23 @@ def test_t1_valid_v2_fixture_details_and_all_composition(tmp_path):
                 "stage": "CODE",
                 "fixture_selection": {
                     "version": 1,
-                    "cli_additions": ["extra"],
-                    "effective": ["rustfs", "extra"],
+                    "cli_additions": [],
+                    "effective": ["rustfs"],
                 },
                 "execution": {
                     "id": operation["operation_id"],
-                    "fixture_ids": ["rustfs", "extra"],
+                    "pr_id": "P1",
+                    "stage": "VERIFY",
+                    "status": "SUCCEEDED",
+                    "fixture_ids": ["rustfs"],
+                    "fixture_operation_claim": {
+                        "operation_id": operation["operation_id"],
+                        "pr_id": "P1",
+                        "stage": "VERIFY",
+                        "schema": operation["schema"],
+                        "fixture_ids": ["rustfs"],
+                        "selection": operation["trusted_selection"],
+                    },
                 },
             },
         },
@@ -287,8 +405,8 @@ def test_t1_valid_v2_fixture_details_and_all_composition(tmp_path):
     assert "rustfs | provider=podman-compose timeout=60s readiness=s3 isolation=N/A" in detail
     assert "exports=5" in detail and "environment=4" in detail
     assert "Current roadmap requirement: rustfs" in detail
-    assert "Saved PR-cycle selection: additions=[extra] effective=[rustfs, extra]" in detail
-    assert "Attempt recorded fixture IDs: [rustfs, extra]" in detail
+    assert "Saved PR-cycle selection: additions=[none] effective=[rustfs]" in detail
+    assert "Attempt recorded fixture IDs: [rustfs]" in detail
     assert "Recorded fixture operation: MATCH (recorded fixture operation)" in detail
     assert "Saved phase: CLEANED (recorded; not live)" in detail
     assert "Workload launched: true" in detail
@@ -1305,3 +1423,700 @@ def test_t11_recovery_hint_options_and_uncertain_warning_not_permission(tmp_path
     assert "Recommended command: grind fixtures" not in output
     assert "grind fixtures stop" not in output
     assert "grind fixtures status" not in output
+
+
+# ---------------------------------------------------------------------------
+# FIXUP-1 reproduction: correlation, scan failures, and identifier redaction
+# ---------------------------------------------------------------------------
+
+
+def test_repro_f1_saved_attempt_must_correlate_complete_operation(tmp_path):
+    repo, _, _ = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    state_payload = {
+        "prs": {
+            "P1": {
+                "stage": "CODE",
+                "fixture_selection": {
+                    "version": 1, "cli_additions": [], "effective": ["rustfs"],
+                },
+                "execution": {
+                    "id": operation["operation_id"],
+                    "pr_id": "P1",
+                    "stage": "CODE",
+                    "status": "SUCCEEDED",
+                    "fixture_ids": ["other"],
+                },
+            },
+        },
+    }
+    (state / "state.json").write_text(json.dumps(state_payload), encoding="utf-8")
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert "Recorded fixture operation: MATCH" not in output
+    assert "Recorded fixture operation: UNCERTAIN" in output
+    assert "WARNING: manual reconciliation required" in output
+
+
+def test_repro_f2_initial_scan_error_is_not_empty_success(tmp_path, monkeypatch):
+    repo, _, _ = write_project(tmp_path)
+    state = tmp_path / "state"
+    (state / "fixtures" / "operations").mkdir(parents=True, mode=0o700)
+    (state / "fixtures" / "instances").mkdir(parents=True, mode=0o700)
+    state.chmod(0o700)
+    (state / "fixtures").chmod(0o700)
+    operations = state / "fixtures" / "operations"
+    target_identity = (
+        operations.stat().st_dev, operations.stat().st_ino,
+    )
+    real_scandir = os.scandir
+    reached = []
+
+    def fail_scandir(fd):
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == target_identity:
+            reached.append("operations")
+            raise OSError("SCANDIR-SENTINEL")
+        return real_scandir(fd)
+
+    monkeypatch.setattr(fixture_diagnostics.os, "scandir", fail_scandir)
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert reached
+    assert "SCANDIR-SENTINEL" not in output
+    assert "PRESENT (empty)" not in output
+    assert "INVALID" in output
+    assert "WARNING: manual reconciliation required" in output
+
+
+def test_repro_f2_post_read_stat_failure_is_sanitized(tmp_path, monkeypatch):
+    repo, _, _ = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    target_name = store.operation_path(operation["operation_id"]).name
+    real_stat = os.stat
+    calls = []
+
+    def fail_stat(path, *args, **kwargs):
+        if path == target_name and kwargs.get("dir_fd") is not None:
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("POST-READ-STAT-SENTINEL")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(fixture_diagnostics.os, "stat", fail_stat)
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert len(calls) >= 2
+    assert "POST-READ-STAT-SENTINEL" not in output
+    assert "Saved phase: READY" not in output
+    assert "Saved phase: CLEANED" not in output
+    assert "INVALID" in output or "UNCERTAIN" in output
+    assert "WARNING: manual reconciliation required" in output
+
+
+def test_repro_f3_invalid_saved_and_operation_pr_ids_are_redacted(tmp_path):
+    repo, _, _ = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    invalid_saved = "SAVED-PR-SENTINEL..BAD"
+    invalid_operation = "OPERATION-PR-SENTINEL..BAD"
+    state_payload = {
+        "prs": {
+            "P1": {"stage": "PLAN"},
+            invalid_saved: {"stage": "STOPPED"},
+        },
+    }
+    (state / "state.json").write_text(json.dumps(state_payload), encoding="utf-8")
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert invalid_saved not in output
+    assert "Invalid saved PR identifiers:" in output
+    assert "INVALID" in output
+    assert "WARNING: manual reconciliation required" in output
+
+    # Lifecycle PR ID invalid under the shared validator must not leak.
+    bad_operation = copy.deepcopy(operation)
+    bad_operation["pr_id"] = invalid_operation
+    bad_instance = copy.deepcopy(records[0])
+    bad_instance["pr_id"] = invalid_operation
+    _atomic_bytes(
+        store.operation_path(operation["operation_id"]),
+        _fixture_record_bytes(bad_operation),
+    )
+    _atomic_bytes(
+        store.instance_path(records[0]["instance_id"]),
+        _fixture_record_bytes(bad_instance),
+    )
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert invalid_operation not in output
+    assert "Saved phase: READY" not in output
+    assert "Saved phase: CLEANED" not in output
+    assert "UNCERTAIN" in output or "INVALID" in output
+    assert "WARNING: manual reconciliation required" in output
+
+
+# ---------------------------------------------------------------------------
+# FIXUP-1 corrective evidence: F1 complete attempt/operation correlation
+# ---------------------------------------------------------------------------
+
+
+def _assert_uncertain_association(output: str) -> None:
+    assert "Recorded fixture operation: MATCH" not in output
+    assert "Recorded fixture operation: UNCERTAIN" in output
+    assert "WARNING: manual reconciliation required" in output
+    assert "Saved phase: READY (recorded; not live)" in output
+    assert "Operation P1-VERIFY-00000001" in output
+
+
+def _forbidden_fixture_effect(*_args, **_kwargs):
+    raise AssertionError("fixture provider or recovery effect attempted")
+
+
+def test_f1_valid_correlation_and_complete_identity_mutation_matrix(tmp_path, monkeypatch):
+    repo, _, _ = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    base = valid_match_state(operation, records)
+    redacted = store.redacted_operation(operation["operation_id"])
+    for module, name in (
+        (fixture_lifecycle, "_provider_call"),
+        (fixture_lifecycle, "_provider_status"),
+        (fixture_lifecycle, "FixtureRecovery"),
+    ):
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, _forbidden_fixture_effect)
+
+    def run_payload(payload: dict) -> str:
+        (state / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+        before = snapshot_tree(state)
+        output = run_explain(repo, state, "-c", "fixtures", "-d")
+        assert snapshot_tree(state) == before
+        return output
+
+    positive = run_payload(base)
+    assert "Recorded fixture operation: MATCH (recorded fixture operation)" in positive
+    assert "recorded phase=READY" in positive
+    assert "WARNING: manual reconciliation required" not in positive
+
+    # A valid present redacted operation and valid markers remain accepted.
+    accepted_variants = [
+        valid_v2_attempt(
+            operation, records, include_redacted_operation=True,
+            redacted_operation=redacted,
+        ),
+        {
+            **valid_v2_attempt(operation, records),
+            "fixture_verify_admission": {"operation_id": operation["operation_id"]},
+        },
+        {
+            **valid_v2_attempt(operation, records),
+            "fixture_pre_admission_failure": {"operation_id": operation["operation_id"]},
+        },
+    ]
+    for execution in accepted_variants:
+        output = run_payload(valid_match_state(operation, records, execution=execution))
+        assert "Recorded fixture operation: MATCH (recorded fixture operation)" in output
+        assert "WARNING: manual reconciliation required" not in output
+
+    def mutate_execution(fn):
+        payload = copy.deepcopy(base)
+        execution = payload["prs"]["P1"]["execution"]
+        fn(execution)
+        return payload
+
+    mutations: list[tuple[str, dict]] = []
+    mutations.append(("attempt-id", mutate_execution(
+        lambda record: record.update(id="P1-VERIFY-00000002"))))
+    mutations.append(("attempt-pr", mutate_execution(
+        lambda record: record.update(pr_id="P2"))))
+    mutations.append(("attempt-stage", mutate_execution(
+        lambda record: record.update(stage="CODE"))))
+    mutations.append(("attempt-status", mutate_execution(
+        lambda record: record.update(status="BOGUS"))))
+    mutations.append(("attempt-status-missing", mutate_execution(
+        lambda record: record.pop("status"))))
+    mutations.append(("fixture-omission", mutate_execution(
+        lambda record: record.update(fixture_ids=[]))))
+    mutations.append(("fixture-addition", mutate_execution(
+        lambda record: record.update(fixture_ids=["rustfs", "extra"]))))
+    mutations.append(("selection-effective", (lambda p: (
+        p["prs"]["P1"]["fixture_selection"].update(effective=["extra"]), p
+    )[1])(copy.deepcopy(base))))
+    mutations.append(("selection-malformed", (lambda p: (
+        p["prs"]["P1"]["fixture_selection"].update(version=2), p
+    )[1])(copy.deepcopy(base))))
+    mutations.append(("claim-missing", mutate_execution(
+        lambda record: record.pop("fixture_operation_claim"))))
+    mutations.append(("claim-operation", mutate_execution(
+        lambda record: record["fixture_operation_claim"].update(
+            operation_id="P1-VERIFY-00000002"))))
+    mutations.append(("claim-pr", mutate_execution(
+        lambda record: record["fixture_operation_claim"].update(pr_id="P2"))))
+    mutations.append(("claim-stage", mutate_execution(
+        lambda record: record["fixture_operation_claim"].update(stage="CODE"))))
+    mutations.append(("claim-schema", mutate_execution(
+        lambda record: record["fixture_operation_claim"].update(
+            schema=fixture_lifecycle.SCHEMA_V1))))
+    mutations.append(("claim-fixtures", mutate_execution(
+        lambda record: record["fixture_operation_claim"].update(fixture_ids=["other"]))))
+    mutations.append(("claim-selection", mutate_execution(
+        lambda record: record["fixture_operation_claim"].update(
+            selection={**operation["trusted_selection"], "commit": "f" * 40}))))
+    mutations.append(("claim-malformed", mutate_execution(
+        lambda record: record.update(fixture_operation_claim=["bad"]))))
+
+    bad_redacted = copy.deepcopy(redacted)
+    bad_redacted["operation_id"] = "P1-VERIFY-00000002"
+    mutations.append(("redacted-operation-id", mutate_execution(
+        lambda record: record.update(fixture_operation=bad_redacted))))
+
+    bad_redacted_fixture = copy.deepcopy(redacted)
+    bad_redacted_fixture["fixtures"][0]["instance_id"] = "0" * 32
+    mutations.append(("redacted-operation-fixture", mutate_execution(
+        lambda record: record.update(fixture_operation=bad_redacted_fixture))))
+
+    bad_redacted_phase = copy.deepcopy(redacted)
+    bad_redacted_phase["phase"] = "CLEANED"
+    mutations.append(("redacted-operation-phase", mutate_execution(
+        lambda record: record.update(fixture_operation=bad_redacted_phase))))
+
+    mutations.append(("marker-admission", {
+        **base,
+        "prs": {
+            "P1": {
+                **base["prs"]["P1"],
+                "execution": {
+                    **base["prs"]["P1"]["execution"],
+                    "fixture_verify_admission": {"operation_id": "other"},
+                },
+            },
+        },
+    }))
+    mutations.append(("marker-pre-admission", {
+        **base,
+        "prs": {
+            "P1": {
+                **base["prs"]["P1"],
+                "execution": {
+                    **base["prs"]["P1"]["execution"],
+                    "fixture_pre_admission_failure": {"operation_id": "other"},
+                },
+            },
+        },
+    }))
+
+    for label, payload in mutations:
+        output = run_payload(payload)
+        try:
+            _assert_uncertain_association(output)
+        except AssertionError as exc:
+            raise AssertionError(f"mutation {label} failed its oracle: {exc}") from exc
+
+
+def test_f1_ordered_fixture_set_and_v1_identity(monkeypatch, tmp_path):
+    repo, _, _ = write_project(tmp_path / "ordered")
+    state = tmp_path / "ordered" / "state"
+    _, _, store, operation, records = prepare_multi_fixture_journal(
+        tmp_path / "ordered", state=state, repo=repo,
+        fixture_ids=("rustfs", "other"),
+    )
+    assert [item["fixture_id"] for item in records] == ["rustfs", "other"]
+    base = valid_match_state(operation, records)
+    (state / "state.json").write_text(json.dumps(base), encoding="utf-8")
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert "Recorded fixture operation: MATCH (recorded fixture operation)" in output
+    assert "Attempt recorded fixture IDs: [rustfs, other]" in output
+
+    # Reordered attempt IDs and reordered saved effective selection both fail.
+    reordered = copy.deepcopy(base)
+    reordered["prs"]["P1"]["execution"]["fixture_ids"] = ["other", "rustfs"]
+    (state / "state.json").write_text(json.dumps(reordered), encoding="utf-8")
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert "Recorded fixture operation: MATCH" not in output
+    assert "Recorded fixture operation: UNCERTAIN" in output
+    assert "WARNING: manual reconciliation required" in output
+
+    reordered_selection = copy.deepcopy(base)
+    reordered_selection["prs"]["P1"]["fixture_selection"]["effective"] = ["other", "rustfs"]
+    (state / "state.json").write_text(json.dumps(reordered_selection), encoding="utf-8")
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert "Recorded fixture operation: MATCH" not in output
+    assert "Recorded fixture operation: UNCERTAIN" in output
+    assert "WARNING: manual reconciliation required" in output
+
+    reordered_claim = copy.deepcopy(base)
+    reordered_claim["prs"]["P1"]["execution"]["fixture_operation_claim"]["fixture_ids"] = [
+        "other", "rustfs"
+    ]
+    (state / "state.json").write_text(json.dumps(reordered_claim), encoding="utf-8")
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert "Recorded fixture operation: MATCH" not in output
+    assert "Recorded fixture operation: UNCERTAIN" in output
+    assert "WARNING: manual reconciliation required" in output
+
+    for module, name in (
+        (fixture_lifecycle, "_provider_call"),
+        (fixture_lifecycle, "_provider_status"),
+        (fixture_lifecycle, "FixtureRecovery"),
+    ):
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, _forbidden_fixture_effect)
+
+    v1_repo, _, _ = write_project(tmp_path / "v1-match")
+    v1_state = tmp_path / "v1-match" / "state"
+    op_id, _instance_id, v1_op, _v1_instance = write_v1_journal(v1_state)
+    v1_payload = {
+        "prs": {
+            "P1": {
+                "stage": "CODE",
+                "execution": {
+                    "id": op_id,
+                    "pr_id": "P1",
+                    "stage": "CODE",
+                    "status": "RUNNING",
+                    "fixture_ids": ["v1fix"],
+                },
+            },
+        },
+    }
+    (v1_state / "state.json").write_text(json.dumps(v1_payload), encoding="utf-8")
+    v1_output = run_explain(v1_repo, v1_state, "-c", "fixtures", "-d")
+    assert "Recorded fixture operation: MATCH (recorded fixture operation)" in v1_output
+    assert "Topology: N/A (v1)" in v1_output
+    assert "WARNING: manual reconciliation required" not in v1_output
+
+    for mutate in (
+        lambda p: p["prs"]["P1"]["execution"].pop("fixture_ids"),
+        lambda p: p["prs"]["P1"]["execution"].update(fixture_ids=["other"]),
+        lambda p: p["prs"]["P1"]["execution"].update(stage="VERIFY"),
+    ):
+        payload = copy.deepcopy(v1_payload)
+        mutate(payload)
+        (v1_state / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+        output = run_explain(v1_repo, v1_state, "-c", "fixtures", "-d")
+        assert "Recorded fixture operation: MATCH" not in output
+        assert "Recorded fixture operation: UNCERTAIN" in output
+        assert "WARNING: manual reconciliation required" in output
+        assert output.count(f"Operation {op_id}") == 1
+        assert v1_op["trusted_source"]["digest"] in output
+
+
+def test_f1_saved_additions_are_a_separate_recorded_fact(tmp_path):
+    repo, _, _ = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    payload = valid_match_state(
+        operation, records,
+        execution=None,
+        selection={
+            "version": 1,
+            "cli_additions": ["extra"],
+            "effective": ["rustfs", "extra"],
+        },
+    )
+    payload["prs"]["P1"].pop("execution")
+    (state / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert "Saved PR-cycle selection: additions=[extra] effective=[rustfs, extra]" in output
+    assert "Attempt recorded fixture IDs: N/A (no saved attempt)" in output
+    assert "Recorded fixture operation: N/A (no saved attempt)" in output
+    assert "Recorded fixture operation: MATCH" not in output
+
+
+# ---------------------------------------------------------------------------
+# FIXUP-1 corrective evidence: F2 scan outcomes and fault boundaries
+# ---------------------------------------------------------------------------
+
+
+def _fail_scandir_for_target(monkeypatch, target: Path, *, fail_call: int):
+    target_info = target.stat()
+    target_identity = (target_info.st_dev, target_info.st_ino)
+    real_scandir = os.scandir
+    calls: list[int] = []
+
+    def fake_scandir(path):
+        if not isinstance(path, int):
+            return real_scandir(path)
+        info = os.fstat(path)
+        if (info.st_dev, info.st_ino) == target_identity:
+            calls.append(1)
+            if len(calls) == fail_call:
+                raise OSError("SCANDIR-FAULT-SENTINEL")
+        return real_scandir(path)
+
+    monkeypatch.setattr(fixture_diagnostics.os, "scandir", fake_scandir)
+    return calls
+
+
+def test_f2_empty_pair_and_one_sided_missing_directories(tmp_path):
+    repo, _, _ = write_project(tmp_path)
+    config = load_config(repo / "grind.toml", cwd=repo)
+    guide = repo / "guide.md"
+    roadmap = repo / "roadmap.md"
+
+    empty = tmp_path / "empty"
+    (empty / "fixtures" / "operations").mkdir(parents=True, mode=0o700)
+    (empty / "fixtures" / "instances").mkdir(parents=True, mode=0o700)
+    empty.chmod(0o700)
+    (empty / "fixtures").chmod(0o700)
+    (empty / "fixtures" / "operations").chmod(0o700)
+    (empty / "fixtures" / "instances").chmod(0o700)
+    output = diagnostics.explain(
+        config, repo=repo, state_dir=empty, roadmap=roadmap, guide=guide,
+        categories=("fixtures",), details=True,
+    )
+    assert "Workflow fixture journal: PRESENT (empty)" in output
+    assert "WARNING: manual reconciliation required" not in output
+
+    for present, missing in (("operations", "instances"), ("instances", "operations")):
+        case = tmp_path / f"one-sided-{present}"
+        repo_case, _, _ = write_project(case)
+        state = case / "state"
+        prepare_owned_journal(case, state=state, repo=repo_case)
+        shutil.rmtree(state / "fixtures" / missing)
+        before = snapshot_tree(state)
+        output = run_explain(repo_case, state, "-c", "fixtures", "-d")
+        assert snapshot_tree(state) == before
+        assert "Workflow fixture journal: INVALID (fixture journal subdirectory missing)" in output
+        assert "Workflow operations: 0 recorded; instances: 0 recorded" in output
+        assert "Saved phase: READY" not in output
+        assert "Saved phase: CLEANED" not in output
+        assert "PRESENT" not in output
+        assert "WARNING: manual reconciliation required" in output
+
+    both_missing_repo, _, _ = write_project(tmp_path / "both-missing")
+    both_missing = tmp_path / "both-missing" / "state"
+    (both_missing / "fixtures").mkdir(parents=True, mode=0o700)
+    both_missing.chmod(0o700)
+    (both_missing / "fixtures").chmod(0o700)
+    output = run_explain(both_missing_repo, both_missing, "-c", "fixtures", "-d")
+    assert "Workflow fixture journal: N/A (fixture journal not initialized)" in output
+    assert "WARNING: manual reconciliation required" not in output
+
+
+@pytest.mark.parametrize("target_name", ["operations", "instances"])
+@pytest.mark.parametrize("failure", ["initial", "final"])
+def test_f2_scandir_faults_on_each_directory_and_phase(
+    tmp_path, monkeypatch, target_name, failure,
+):
+    repo, _, _ = write_project(tmp_path / f"{target_name}-{failure}")
+    state = tmp_path / f"{target_name}-{failure}" / "state"
+    _, _, _store, operation, _records = prepare_owned_journal(
+        tmp_path / f"{target_name}-{failure}", state=state, repo=repo,
+    )
+    before = snapshot_tree(state)
+    calls = _fail_scandir_for_target(
+        monkeypatch, state / "fixtures" / target_name,
+        fail_call=1 if failure == "initial" else 2,
+    )
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert len(calls) >= (1 if failure == "initial" else 2)
+    assert snapshot_tree(state) == before
+    assert "SCANDIR-FAULT-SENTINEL" not in output
+    assert "WARNING: manual reconciliation required" in output
+    assert "Saved phase: READY" not in output
+    assert "Saved phase: CLEANED" not in output
+    if failure == "initial":
+        assert "Workflow fixture journal: INVALID (fixture journal directory unreadable)" in output
+        assert "Workflow operations: 0 recorded; instances: 0 recorded" in output
+        assert "PRESENT" not in output
+        assert operation["operation_id"] not in output
+    else:
+        assert "Workflow fixture journal: UNCERTAIN (records changed during read)" in output
+        assert "Saved phase: UNCERTAIN (recorded; not live)" in output
+        assert f"Operation {operation['operation_id']}" in output
+
+
+@pytest.mark.parametrize("target_kind", ["operation", "instance"])
+def test_f2_post_read_stat_fault_is_sanitized(tmp_path, monkeypatch, target_kind):
+    repo, _, _ = write_project(tmp_path / target_kind)
+    state = tmp_path / target_kind / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path / target_kind, state=state, repo=repo,
+    )
+    if target_kind == "operation":
+        target_name = store.operation_path(operation["operation_id"]).name
+    else:
+        target_name = store.instance_path(records[0]["instance_id"]).name
+    real_stat = os.stat
+    calls: list[str] = []
+
+    def fail_stat(path, *args, **kwargs):
+        if path == target_name and kwargs.get("dir_fd") is not None:
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("POST-READ-STAT-FAULT-SENTINEL")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(fixture_diagnostics.os, "stat", fail_stat)
+    before = snapshot_tree(state)
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert len(calls) == 2
+    assert snapshot_tree(state) == before
+    assert "POST-READ-STAT-FAULT-SENTINEL" not in output
+    assert "Saved phase: READY" not in output
+    assert "Saved phase: CLEANED" not in output
+    assert "Workflow fixture journal: INVALID (unsafe or malformed fixture records)" in output
+    expected_anomalies = 2 if target_kind == "operation" else 1
+    assert f"Anomalies: {expected_anomalies} invalid fixture record(s)" in output
+    assert "WARNING: manual reconciliation required" in output
+
+
+@pytest.mark.parametrize("target_name", ["operations", "instances"])
+@pytest.mark.parametrize("mode", ["renamed", "replaced"])
+def test_f2_opened_directory_rename_or_replacement_is_uncertain(
+    tmp_path, monkeypatch, target_name, mode,
+):
+    case = tmp_path / f"{target_name}-{mode}"
+    repo, _, _ = write_project(case)
+    state = case / "state"
+    _, _, _store, operation, _records = prepare_owned_journal(
+        case, state=state, repo=repo,
+    )
+    target = state / "fixtures" / target_name
+    target_info = target.stat()
+    target_identity = (target_info.st_dev, target_info.st_ino)
+    original_reader = fixture_diagnostics._read_strict_record
+    mutated: list[str] = []
+
+    def mutate_after_read(dir_fd, name):
+        result = original_reader(dir_fd, name)
+        info = os.fstat(dir_fd)
+        if not mutated and (info.st_dev, info.st_ino) == target_identity:
+            mutated.append(name)
+            moved = state / "fixtures" / f"{target_name}-moved"
+            target.rename(moved)
+            if mode == "replaced":
+                target.mkdir(mode=0o700)
+        return result
+
+    monkeypatch.setattr(fixture_diagnostics, "_read_strict_record", mutate_after_read)
+    output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert mutated
+    assert "Workflow fixture journal: UNCERTAIN (records changed during read)" in output
+    assert "Saved phase: READY" not in output
+    assert "Saved phase: CLEANED" not in output
+    assert "Saved phase: UNCERTAIN (recorded; not live)" in output
+    assert "WARNING: manual reconciliation required" in output
+    assert f"Operation {operation['operation_id']}" in output
+    moved = state / "fixtures" / f"{target_name}-moved"
+    assert moved.is_dir()
+    if mode == "replaced":
+        assert target.is_dir()
+        assert list(target.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# FIXUP-1 corrective evidence: F3 PR identifier redaction boundaries
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("invalid_saved", [
+    "SAVED-PR-SENTINEL..BAD",
+    "SAVED-PR-SENTINEL-force-12345678",
+    "SAVED/PR-SENTINEL",
+    "SAVED-PR-SENTINEL.",
+])
+def test_f3_invalid_saved_pr_identifiers_are_skipped_and_counted(
+    tmp_path, invalid_saved,
+):
+    repo, _, _ = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    payload = valid_match_state(operation, records)
+    payload["prs"][invalid_saved] = {
+        "stage": "STOPPED",
+        "branch": "INVALID-SAVED-DETAIL-SENTINEL",
+        "fixture_selection": {"version": 1, "cli_additions": [], "effective": ["extra"]},
+    }
+    # Add one malformed journal record so fixture-record anomalies are separate.
+    malformed = state / "fixtures" / "operations" / ("a" * 64 + ".json")
+    malformed.write_text("{" + "MALFORMED-RECORD-SENTINEL", encoding="utf-8")
+    malformed.chmod(0o600)
+    (state / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+    before = snapshot_tree(state)
+    fixtures = run_explain(repo, state, "-c", "fixtures", "-d")
+    all_output = run_explain(repo, state, "--all", "-d")
+    assert snapshot_tree(state) == before
+    sentinel = invalid_saved.split("..")[0].split("/")[0].split("-force")[0].rstrip(".")
+    for output in (fixtures, all_output):
+        assert invalid_saved not in output
+        assert sentinel not in output
+        assert "INVALID-SAVED-DETAIL-SENTINEL" not in output
+        assert "MALFORMED-RECORD-SENTINEL" not in output
+        assert "Invalid saved PR identifiers: 1 (redacted; reconciliation required)" in output
+        assert "Saved PR fixture selections: INVALID (invalid saved PR identifier)" in output
+        assert "Anomalies: 1 invalid fixture record(s)" in output
+        assert "WARNING: manual reconciliation required" in output
+        assert "Operation P1-VERIFY-00000001" in output
+        assert "    P1" in output
+    assert "Saved phase: UNCERTAIN (recorded; not live)" in fixtures
+    details = run_explain(repo, state, "-c", "state", "-d")
+    assert invalid_saved not in details
+
+
+@pytest.mark.parametrize("invalid_operation", [
+    "OP-PR-SENTINEL..BAD",
+    "OP-PR-SENTINEL-force-12345678",
+    "OP/PR-SENTINEL",
+    "OP-PR-SENTINEL.",
+])
+def test_f3_invalid_lifecycle_pr_ids_are_redacted_and_taint_journal(
+    tmp_path, invalid_operation,
+):
+    repo, _, _ = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    (state / "state.json").write_text(
+        json.dumps(valid_match_state(operation, records)), encoding="utf-8",
+    )
+    original_op_bytes = store.operation_path(operation["operation_id"]).read_bytes()
+    original_inst_bytes = store.instance_path(records[0]["instance_id"]).read_bytes()
+    bad_operation = copy.deepcopy(operation)
+    bad_operation["pr_id"] = invalid_operation
+    bad_instance = copy.deepcopy(records[0])
+    bad_instance["pr_id"] = invalid_operation
+    _atomic_bytes(
+        store.operation_path(operation["operation_id"]),
+        _fixture_record_bytes(bad_operation),
+    )
+    _atomic_bytes(
+        store.instance_path(records[0]["instance_id"]),
+        _fixture_record_bytes(bad_instance),
+    )
+    before = snapshot_tree(state)
+    fixtures = run_explain(repo, state, "-c", "fixtures", "-d")
+    all_output = run_explain(repo, state, "--all", "-d")
+    assert snapshot_tree(state) == before
+    sentinel = invalid_operation.split("..")[0].split("/")[0].split("-force")[0].rstrip(".")
+    for output in (fixtures, all_output):
+        assert invalid_operation not in output
+        assert sentinel not in output
+        assert "Saved phase: READY" not in output
+        assert "Saved phase: CLEANED" not in output
+        assert "Workflow fixture journal: INVALID" in output
+        assert "Saved phase: UNCERTAIN (recorded; not live)" in output
+        assert "PR: N/A" in output
+        assert "WARNING: manual reconciliation required" in output
+        assert "Recorded fixture operation: MATCH" not in output
+    assert original_op_bytes != store.operation_path(operation["operation_id"]).read_bytes()
+    assert original_inst_bytes != store.instance_path(records[0]["instance_id"]).read_bytes()
+
+
+def test_f3_raw_render_negative_control_detects_leak():
+    sentinel = "RAW-RENDER-PR-SENTINEL..BAD"
+    raw = f"    {sentinel}\n"
+    with pytest.raises(AssertionError):
+        assert_redacted(raw, (sentinel,))

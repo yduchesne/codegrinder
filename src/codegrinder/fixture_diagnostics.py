@@ -11,10 +11,11 @@ import json
 import os
 import stat
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
-from . import fixture_selection
+from . import fixture_selection, fixture_workflow
+from .diagnostic_state import _safe_pr_identifier
 from .fixture_lifecycle import (
     SCHEMA_V1,
     SCHEMA_V2,
@@ -22,6 +23,7 @@ from .fixture_lifecycle import (
     FixtureOwnership,
     FixtureStore,
     _INSTANCE_ID,
+    _PinnedFixture,
     _SAFE_ERROR_CODES,
     _SAFE_TOKEN,
     _declared_read_schema,
@@ -125,10 +127,12 @@ class FixtureDiagnosticView:
     concurrent_change: bool
     operation_files: int
     instance_files: int
+    invalid_pr_identifiers: int = 0
 
     @property
     def requires_reconciliation(self) -> bool:
         if (self.invalid or self.truncated or self.concurrent_change or self.issues
+                or self.invalid_pr_identifiers
                 or self.journal_status.startswith(("INVALID", "TRUNCATED", "UNCERTAIN"))):
             return True
         if any(
@@ -166,21 +170,17 @@ class _DirectoryEntry:
     info: os.stat_result | None
 
 
-@dataclass
-class _DirectoryScan:
+@dataclass(frozen=True)
+class _DirectoryScanResult:
     status: str
-    fd: int | None = None
-    entries: list[_DirectoryEntry] = field(default_factory=list)
-    truncated: bool = False
-    invalid: bool = False
+    entries: tuple[_DirectoryEntry, ...] = ()
 
-    def close(self) -> None:
-        if self.fd is not None:
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
-            self.fd = None
+
+@dataclass(frozen=True)
+class _ValidatedOperationEvidence:
+    operation: dict
+    pinned: tuple[_PinnedFixture, ...]
+    fixture_ids: tuple[str, ...]
 
 
 def _safe_fixture_id(value: object) -> str | None:
@@ -222,7 +222,10 @@ def _open_named_directory(parent_fd: int, name: str, *, private: bool) -> tuple[
     try:
         fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
         opened = os.fstat(fd)
-        if not _directory_info_ok(opened, private=private):
+        if (
+            not _directory_info_ok(opened, private=private)
+            or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+        ):
             os.close(fd)
             return None, "INVALID"
     except OSError:
@@ -230,22 +233,22 @@ def _open_named_directory(parent_fd: int, name: str, *, private: bool) -> tuple[
     return fd, "PRESENT"
 
 
-def _scan_directory_fd(fd: int) -> tuple[list[_DirectoryEntry], bool]:
+def _scan_directory_fd(fd: int) -> _DirectoryScanResult:
     entries: list[_DirectoryEntry] = []
     try:
         with os.scandir(fd) as iterator:
             for entry in iterator:
                 if len(entries) >= MAX_FIXTURE_DIRECTORY_ENTRIES:
-                    return [], True
+                    return _DirectoryScanResult("TRUNCATED")
                 try:
                     info = entry.stat(follow_symlinks=False)
                 except OSError:
                     info = None
                 entries.append(_DirectoryEntry(entry.name, info))
     except OSError:
-        return [], False
+        return _DirectoryScanResult("ERROR")
     entries.sort(key=lambda item: item.name)
-    return entries, False
+    return _DirectoryScanResult("OK", tuple(entries))
 
 
 def _directory_identity(fd: int) -> tuple[int, int] | None:
@@ -254,6 +257,20 @@ def _directory_identity(fd: int) -> tuple[int, int] | None:
     except OSError:
         return None
     return info.st_dev, info.st_ino
+
+
+def _named_directory_matches(
+    parent_fd: int, name: str, identity: tuple[int, int] | None
+) -> bool:
+    if identity is None:
+        return False
+    try:
+        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False
+    return (info.st_dev, info.st_ino) == identity
 
 
 def _identity_from_stat(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -320,7 +337,10 @@ def _read_strict_record(dir_fd: int, name: str) -> _ReadRecord:
         raise _record_error("fixture record is not valid JSON") from None
     if not isinstance(value, dict) or not _declared_read_schema(value.get("schema")):
         raise _record_error("fixture record does not match the lifecycle schema")
-    after = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    try:
+        after = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        raise _record_error("fixture record is unreadable") from None
     if _identity_from_stat(before) != _identity_from_stat(opened) or (
         _identity_from_stat(after) != _identity_from_stat(before)
     ):
@@ -535,7 +555,7 @@ def _operation_metadata(record: dict) -> tuple[str | None, str | None, str | Non
         validated = None
     if validated is None:
         return None, None, None, None, None
-    pr_id = validated.get("pr_id") if isinstance(validated.get("pr_id"), str) else None
+    pr_id = _safe_pr_identifier(validated.get("pr_id"))
     stage = validated.get("stage") if isinstance(validated.get("stage"), str) else None
     schema = validated.get("schema") if validated.get("schema") in (SCHEMA_V1, SCHEMA_V2) else None
     error = validated.get("error")
@@ -645,61 +665,107 @@ def _valid_operation_view(
 
 def _scan_workflow_journal(
     state_dir: Path | None,
-) -> tuple[str, list[FixtureOperationView], int, int, int, int, bool, bool, bool]:
-    """Return journal status, operations, instance views, issues, file counts, flags."""
+) -> tuple[
+    str,
+    list[FixtureOperationView],
+    int,
+    int,
+    int,
+    int,
+    bool,
+    bool,
+    bool,
+    dict[str, _ValidatedOperationEvidence],
+]:
+    """Return journal status, views, counts, flags and ephemeral correlation evidence."""
     if state_dir is None:
         return (
-            "N/A (no workflow state directory)", [], 0, 0, 0, 0, False, False, False,
+            "N/A (no workflow state directory)", [], 0, 0, 0, 0, False, False, False, {},
         )
     try:
         state_info = os.lstat(state_dir)
     except FileNotFoundError:
         return (
-            "N/A (workflow state directory not initialized)", [], 0, 0, 0, 0, False, False, False,
+            "N/A (workflow state directory not initialized)", [], 0, 0, 0, 0, False, False, False, {},
         )
     except OSError:
-        return ("INVALID (workflow state directory unreadable)", [], 0, 0, 0, 0, False, True, False)
+        return (
+            "INVALID (workflow state directory unreadable)", [], 0, 0, 0, 0, False, True, False, {},
+        )
     if stat.S_ISLNK(state_info.st_mode) or not stat.S_ISDIR(state_info.st_mode):
-        return ("INVALID (workflow state directory unsafe)", [], 0, 0, 0, 0, False, True, False)
+        return ("INVALID (workflow state directory unsafe)", [], 0, 0, 0, 0, False, True, False, {})
     try:
         state_fd = os.open(state_dir, _DIR_FLAGS)
     except OSError:
-        return ("INVALID (workflow state directory unreadable)", [], 0, 0, 0, 0, False, True, False)
+        return (
+            "INVALID (workflow state directory unreadable)", [], 0, 0, 0, 0, False, True, False, {},
+        )
     fixtures_fd: int | None = None
     operations_fd: int | None = None
     instances_fd: int | None = None
     try:
+        state_identity = _directory_identity(state_fd)
+        if state_identity is None:
+            return (
+                "INVALID (workflow state directory unreadable)", [], 0, 0, 0, 0, False, True, False, {},
+            )
         fixtures_fd, fixtures_status = _open_named_directory(
             state_fd, "fixtures", private=True,
         )
         if fixtures_status == "MISSING":
             return (
-                "N/A (fixture journal not initialized)", [], 0, 0, 0, 0, False, False, False,
+                "N/A (fixture journal not initialized)", [], 0, 0, 0, 0, False, False, False, {},
             )
         if fixtures_fd is None:
-            return ("INVALID (fixture journal directory unsafe)", [], 0, 0, 0, 0, False, True, False)
+            return ("INVALID (fixture journal directory unsafe)", [], 0, 0, 0, 0, False, True, False, {})
+        fixtures_identity = _directory_identity(fixtures_fd)
+        if fixtures_identity is None:
+            return (
+                "INVALID (fixture journal directory unreadable)", [], 0, 0, 0, 0, False, True, False, {},
+            )
         operations_fd, operations_status = _open_named_directory(
             fixtures_fd, "operations", private=True,
         )
         instances_fd, instances_status = _open_named_directory(
             fixtures_fd, "instances", private=True,
         )
-        invalid = operations_status == "INVALID" or instances_status == "INVALID"
-        if invalid:
-            return ("INVALID (fixture journal subdirectory unsafe)", [], 0, 0, 0, 0, False, True, False)
-        operations_entries: list[_DirectoryEntry] = []
-        instances_entries: list[_DirectoryEntry] = []
-        truncated = False
-        if operations_fd is not None:
-            operations_entries, operations_truncated = _scan_directory_fd(operations_fd)
-            truncated = truncated or operations_truncated
-        if instances_fd is not None:
-            instances_entries, instances_truncated = _scan_directory_fd(instances_fd)
-            truncated = truncated or instances_truncated
+        if operations_status == "INVALID" or instances_status == "INVALID":
+            return (
+                "INVALID (fixture journal subdirectory unsafe)", [], 0, 0, 0, 0, False, True, False, {},
+            )
+        if operations_status == "MISSING" and instances_status == "MISSING":
+            return (
+                "N/A (fixture journal not initialized)", [], 0, 0, 0, 0, False, False, False, {},
+            )
+        if operations_status == "MISSING" or instances_status == "MISSING":
+            return (
+                "INVALID (fixture journal subdirectory missing)", [], 0, 0, 0, 0, False, True, False, {},
+            )
+        if operations_fd is None or instances_fd is None:
+            return (
+                "INVALID (fixture journal subdirectory unsafe)", [], 0, 0, 0, 0, False, True, False, {},
+            )
+        operations_dir_identity = _directory_identity(operations_fd)
+        instances_dir_identity = _directory_identity(instances_fd)
+        if operations_dir_identity is None or instances_dir_identity is None:
+            return (
+                "INVALID (fixture journal directory unreadable)", [], 0, 0, 0, 0, False, True, False, {},
+            )
+        operations_scan = _scan_directory_fd(operations_fd)
+        instances_scan = _scan_directory_fd(instances_fd)
+        if operations_scan.status == "ERROR" or instances_scan.status == "ERROR":
+            return (
+                "INVALID (fixture journal directory unreadable)", [], 0, 0, 0, 0, False, True, False, {},
+            )
+        operations_entries = list(operations_scan.entries)
+        instances_entries = list(instances_scan.entries)
+        truncated = (
+            operations_scan.status == "TRUNCATED"
+            or instances_scan.status == "TRUNCATED"
+        )
 
         issues = 0
-        operations_dir_identity = _directory_identity(operations_fd) if operations_fd is not None else None
-        instances_dir_identity = _directory_identity(instances_fd) if instances_fd is not None else None
+        invalid = False
         store = FixtureStore(state_dir)
 
         operation_docs: list[tuple[str, _ReadRecord]] = []
@@ -710,9 +776,6 @@ def _scan_workflow_journal(
         affected_ops: set[str] = set()
 
         for entry in operations_entries:
-            if operations_fd is None or operations_status == "MISSING":
-                issues += 1
-                continue
             try:
                 raw_record = _read_strict_record(operations_fd, entry.name)
             except FixtureLifecycleError:
@@ -756,9 +819,6 @@ def _scan_workflow_journal(
         inst_claims: dict[str, list[str]] = {}
         instance_or_ops: dict[str, set[str]] = {}
         for entry in instances_entries:
-            if instances_fd is None or instances_status == "MISSING":
-                issues += 1
-                continue
             filename_id = _safe_instance_id(entry.name[:-5]) if entry.name.endswith(".json") else None
             try:
                 raw_record = _read_strict_record(instances_fd, entry.name)
@@ -834,45 +894,80 @@ def _scan_workflow_journal(
         # Recheck every successfully read record before validating/building views.
         concurrent_change = False
         for _name, raw_record in operation_docs:
-            if operations_fd is None or not _verify_record_unchanged(operations_fd, raw_record):
+            if not _verify_record_unchanged(operations_fd, raw_record):
                 concurrent_change = True
                 issues += 1
                 embedded = raw_record.record.get("operation_id")
                 if isinstance(embedded, str) and _SAFE_TOKEN.fullmatch(embedded):
                     affected_ops.add(embedded)
         for _name, raw_record in instance_docs:
-            if instances_fd is None or not _verify_record_unchanged(instances_fd, raw_record):
+            if not _verify_record_unchanged(instances_fd, raw_record):
                 concurrent_change = True
                 issues += 1
                 changed_instance_id = _safe_instance_id(raw_record.record.get("instance_id"))
                 for op_id in instance_or_ops.get(changed_instance_id or "", set()):
                     affected_ops.add(op_id)
-        if operations_fd is not None:
-            final_entries, final_truncated = _scan_directory_fd(operations_fd)
-            if final_truncated or [item.name for item in final_entries] != [
-                item.name for item in operations_entries
-            ]:
-                concurrent_change = True
-                issues += 1
-                affected_ops.update(canonical_ops)
-            if operations_dir_identity is None or _directory_identity(operations_fd) != operations_dir_identity:
-                concurrent_change = True
-                issues += 1
-                affected_ops.update(canonical_ops)
-        if instances_fd is not None:
-            final_entries, final_truncated = _scan_directory_fd(instances_fd)
-            if final_truncated or [item.name for item in final_entries] != [
-                item.name for item in instances_entries
-            ]:
-                concurrent_change = True
-                issues += 1
-                affected_ops.update(canonical_ops)
-            if instances_dir_identity is None or _directory_identity(instances_fd) != instances_dir_identity:
-                concurrent_change = True
-                issues += 1
-                affected_ops.update(canonical_ops)
+
+        # Recheck both directory identities, their opened names and the entry
+        # lists before accepting any operation as an untainted historical fact.
+        operations_final = _scan_directory_fd(operations_fd)
+        if operations_final.status == "ERROR":
+            concurrent_change = True
+            issues += 1
+            affected_ops.update(canonical_ops)
+        elif operations_final.status == "TRUNCATED" or [
+            item.name for item in operations_final.entries
+        ] != [item.name for item in operations_entries]:
+            concurrent_change = True
+            issues += 1
+            affected_ops.update(canonical_ops)
+        if (
+            _directory_identity(operations_fd) != operations_dir_identity
+            or not _named_directory_matches(fixtures_fd, "operations", operations_dir_identity)
+        ):
+            concurrent_change = True
+            issues += 1
+            affected_ops.update(canonical_ops)
+
+        instances_final = _scan_directory_fd(instances_fd)
+        if instances_final.status == "ERROR":
+            concurrent_change = True
+            issues += 1
+            affected_ops.update(canonical_ops)
+        elif instances_final.status == "TRUNCATED" or [
+            item.name for item in instances_final.entries
+        ] != [item.name for item in instances_entries]:
+            concurrent_change = True
+            issues += 1
+            affected_ops.update(canonical_ops)
+        if (
+            _directory_identity(instances_fd) != instances_dir_identity
+            or not _named_directory_matches(fixtures_fd, "instances", instances_dir_identity)
+        ):
+            concurrent_change = True
+            issues += 1
+            affected_ops.update(canonical_ops)
+
+        if not _named_directory_matches(state_fd, "fixtures", fixtures_identity):
+            concurrent_change = True
+            issues += 1
+            affected_ops.update(canonical_ops)
+        try:
+            current_state_info = os.lstat(state_dir)
+            state_name_matches = (
+                (current_state_info.st_dev, current_state_info.st_ino) == state_identity
+                and not stat.S_ISLNK(current_state_info.st_mode)
+                and stat.S_ISDIR(current_state_info.st_mode)
+            )
+        except OSError:
+            state_name_matches = False
+        if not state_name_matches:
+            concurrent_change = True
+            issues += 1
+            affected_ops.update(canonical_ops)
 
         operation_views: list[FixtureOperationView] = []
+        validated_evidence: dict[str, _ValidatedOperationEvidence] = {}
         total_instance_views = 0
         for operation_id in sorted(canonical_ops):
             raw_record = canonical_ops[operation_id]
@@ -888,6 +983,8 @@ def _scan_workflow_journal(
                 continue
             try:
                 validated_operation = _validate_operation(operation)
+                if _safe_pr_identifier(validated_operation.get("pr_id")) is None:
+                    raise _record_error("operation PR identity is invalid")
                 records = [item.record for item in scan_instances.get(operation_id, ())]
                 pinned = _validate_fixture_set(validated_operation, records, store=store)
                 _validate_operation_cleanup(validated_operation)
@@ -897,6 +994,7 @@ def _scan_workflow_journal(
                     op_cleanup = validated_operation.get("cleanup")
                     if isinstance(op_cleanup, Mapping) and op_cleanup.get("retained_instance_ids"):
                         raise _record_error("cleaned operation retains instances")
+                fixture_ids = tuple(item.record["fixture_id"] for item in pinned)
             except FixtureLifecycleError:
                 issues += 1
                 view = _uncertain_operation_view(
@@ -906,9 +1004,15 @@ def _scan_workflow_journal(
                 )
             else:
                 view = _valid_operation_view(validated_operation, pinned)
+                validated_evidence[operation_id] = _ValidatedOperationEvidence(
+                    operation=validated_operation,
+                    pinned=tuple(pinned),
+                    fixture_ids=fixture_ids,
+                )
             operation_views.append(view)
             total_instance_views += len(view.instances)
         if issues or truncated or invalid or concurrent_change:
+            validated_evidence.clear()
             # Any anomalous journal record taints the complete observation:
             # never present a remaining operation as clean while an orphan,
             # duplicate, malformed or displaced record exists.
@@ -953,6 +1057,11 @@ def _scan_workflow_journal(
             for instance in operation.instances
         )
         total_instance_views = len(instance_views)
+        valid_ids = {view.operation_id for view in operation_views if not view.uncertain}
+        validated_evidence = {
+            key: value for key, value in validated_evidence.items()
+            if key in valid_ids
+        }
         if concurrent_change:
             journal_status = "UNCERTAIN (records changed during read)"
         elif truncated:
@@ -973,6 +1082,7 @@ def _scan_workflow_journal(
             truncated,
             bool(issues or invalid),
             concurrent_change,
+            validated_evidence,
         )
     finally:
         for fd in (instances_fd, operations_fd, fixtures_fd, state_fd):
@@ -981,7 +1091,6 @@ def _scan_workflow_journal(
                     os.close(fd)
                 except OSError:
                     pass
-
 
 def _roadmap_requirement_status(roadmap_status: str) -> str:
     if roadmap_status.startswith("INVALID"):
@@ -1001,15 +1110,75 @@ def _current_requirements(roadmap_config: dict | None) -> dict[str, tuple[str, .
         return None
     result: dict[str, tuple[str, ...]] = {}
     for pr in prs:
-        if not isinstance(pr, dict) or not isinstance(pr.get("id"), str):
+        if not isinstance(pr, dict):
+            continue
+        pid = _safe_pr_identifier(pr.get("id"))
+        if pid is None:
             continue
         raw = pr.get("fixtures")
         if raw is None:
             continue
         if not isinstance(raw, list) or any(_safe_fixture_id(item) is None for item in raw):
             continue
-        result[pr["id"]] = tuple(item for item in raw)
+        result[pid] = tuple(item for item in raw)
     return result
+
+
+def _attempt_has_fixture_linkage(
+    record: Mapping,
+    *,
+    saved_selection_present: bool,
+    saved_selection_valid: bool,
+    saved_effective: tuple[str, ...],
+) -> bool:
+    if saved_selection_present and (not saved_selection_valid or saved_effective):
+        return True
+    try:
+        return fixture_selection.is_fixture_linked({}, record)
+    except fixture_selection.FixtureSelectionError:
+        return True
+
+
+def _operation_matches_attempt(
+    *,
+    pid: str,
+    record: dict,
+    admitted: tuple[str, ...] | None,
+    saved_selection_present: bool,
+    saved_selection_valid: bool,
+    saved_effective: tuple[str, ...],
+    evidence: _ValidatedOperationEvidence,
+) -> bool:
+    operation = evidence.operation
+    if operation.get("pr_id") != pid or record.get("pr_id") != pid:
+        return False
+    if admitted is None or len(set(evidence.fixture_ids)) != len(evidence.fixture_ids):
+        return False
+    if tuple(admitted) != evidence.fixture_ids:
+        return False
+    if saved_selection_present and (
+        not saved_selection_valid or saved_effective != tuple(admitted)
+    ):
+        return False
+    try:
+        fixture_workflow._validate_attempt_identity(record, operation)
+        if operation.get("schema") == SCHEMA_V2:
+            if fixture_workflow.CLAIM_KEY not in record:
+                return False
+            fixture_workflow._validate_claim(
+                record.get(fixture_workflow.CLAIM_KEY),
+                operation,
+                list(evidence.fixture_ids),
+            )
+        fixture_workflow._validate_attempt_evidence(
+            record,
+            operation,
+            list(evidence.fixture_ids),
+            list(evidence.pinned),
+        )
+    except (FixtureLifecycleError, TypeError, KeyError):
+        return False
+    return True
 
 
 def _saved_pr_views(
@@ -1019,20 +1188,28 @@ def _saved_pr_views(
     state: dict | None,
     state_status: str,
     operations: Sequence[FixtureOperationView],
-) -> tuple[tuple[FixturePRView, ...], bool]:
+    evidence: Mapping[str, _ValidatedOperationEvidence],
+) -> tuple[tuple[FixturePRView, ...], bool, int]:
     current = _current_requirements(roadmap_config)
     current_status = _roadmap_requirement_status(roadmap_status)
     ordered_ids: list[str] = []
     if isinstance(roadmap_config, dict) and isinstance(roadmap_config.get("prs"), list):
         for pr in roadmap_config["prs"]:
-            if isinstance(pr, dict) and isinstance(pr.get("id"), str) and pr["id"] not in ordered_ids:
-                ordered_ids.append(pr["id"])
+            if isinstance(pr, dict):
+                pid = _safe_pr_identifier(pr.get("id"))
+                if pid is not None and pid not in ordered_ids:
+                    ordered_ids.append(pid)
     state_entries: dict | None = None
     if state_status == "PRESENT" and isinstance(state, dict) and isinstance(state.get("prs"), dict):
         state_entries = state["prs"]
+    invalid_saved_pr_keys = 0
     if state_entries is not None:
-        for pid in sorted(state_entries):
-            if isinstance(pid, str) and pid not in ordered_ids:
+        for raw_pid in sorted(state_entries):
+            pid = _safe_pr_identifier(raw_pid)
+            if pid is None:
+                invalid_saved_pr_keys += 1
+                continue
+            if pid not in ordered_ids:
                 ordered_ids.append(pid)
     truncated = len(ordered_ids) > MAX_PR_ROWS
     operation_by_id = {item.operation_id: item for item in operations}
@@ -1044,7 +1221,8 @@ def _saved_pr_views(
             requirement = current[pid]
             requirement_status = "RECORDED"
         elif current is not None and isinstance(roadmap_config, dict) and any(
-            isinstance(pr, dict) and pr.get("id") == pid for pr in roadmap_config.get("prs", [])
+            isinstance(pr, dict) and pr.get("id") == pid
+            for pr in roadmap_config.get("prs", [])
         ):
             requirement_status = "N/A (no roadmap fixture requirement)"
         else:
@@ -1064,7 +1242,9 @@ def _saved_pr_views(
                 attempt_status = "N/A (no saved PR entry)"
                 operation_status = "N/A (no saved PR entry)"
             else:
-                if fixture_selection.KEY not in entry:
+                saved_selection_present = fixture_selection.KEY in entry
+                saved_selection_valid = False
+                if not saved_selection_present:
                     saved_status = "N/A (no saved fixture selection)"
                 else:
                     sets = fixture_selection.saved_sets(entry)
@@ -1072,6 +1252,7 @@ def _saved_pr_views(
                         saved_status = "INVALID (malformed saved fixture selection)"
                     else:
                         cli_ids, effective = sets
+                        saved_selection_valid = True
                         saved_status = "VALID"
                 record = entry.get("execution")
                 if not isinstance(record, dict):
@@ -1089,22 +1270,49 @@ def _saved_pr_views(
                         else:
                             attempt_ids = admitted
                             attempt_status = "VALID"
-                    attempt_id = record.get("id")
-                    if not isinstance(attempt_id, str) or _safe_token(attempt_id) is None:
-                        operation_status = "N/A (no recorded attempt operation)"
-                    elif attempt_id in operation_by_id:
-                        matched = operation_by_id[attempt_id]
+                    raw_attempt_id = record.get("id")
+                    attempt_id = (
+                        raw_attempt_id
+                        if isinstance(raw_attempt_id, str) and _safe_token(raw_attempt_id) is not None
+                        else None
+                    )
+                    matched = operation_by_id.get(attempt_id) if attempt_id is not None else None
+                    if matched is not None:
                         operation_phase = matched.phase
                         operation_error = matched.error_code
-                        operation_status = (
-                            "UNCERTAIN (matching fixture record invalid)"
-                            if matched.uncertain
-                            else "MATCH (recorded fixture operation)"
+                    linked = (
+                        matched is not None
+                        or _attempt_has_fixture_linkage(
+                            record,
+                            saved_selection_present=saved_selection_present,
+                            saved_selection_valid=saved_selection_valid,
+                            saved_effective=effective,
                         )
-                    elif attempt_ids or not (saved_status.startswith("VALID") and not effective):
-                        operation_status = "UNCERTAIN (no matching fixture operation record)"
+                    )
+                    if attempt_id is None:
+                        if linked:
+                            operation_status = "UNCERTAIN (incomplete saved attempt fixture evidence)"
+                        else:
+                            operation_status = "N/A (no recorded attempt operation)"
+                    elif matched is None:
+                        if linked:
+                            operation_status = "UNCERTAIN (no matching fixture operation record)"
+                        else:
+                            operation_status = "N/A (no matching fixture operation record)"
+                    elif matched.uncertain or attempt_id not in evidence:
+                        operation_status = "UNCERTAIN (matching fixture record invalid)"
+                    elif _operation_matches_attempt(
+                        pid=pid,
+                        record=record,
+                        admitted=admitted,
+                        saved_selection_present=saved_selection_present,
+                        saved_selection_valid=saved_selection_valid,
+                        saved_effective=effective,
+                        evidence=evidence[attempt_id],
+                    ):
+                        operation_status = "MATCH (recorded fixture operation)"
                     else:
-                        operation_status = "N/A (no matching fixture operation record)"
+                        operation_status = "UNCERTAIN (attempt and fixture operation evidence conflict)"
         elif state_status.startswith("INVALID"):
             saved_status = "INVALID (saved workflow state)"
             attempt_status = "INVALID (saved workflow state)"
@@ -1126,8 +1334,7 @@ def _saved_pr_views(
             operation_phase=operation_phase,
             operation_error_code=operation_error,
         ))
-    return tuple(views), truncated
-
+    return tuple(views), truncated, invalid_saved_pr_keys
 
 def collect_fixture_view(
     *,
@@ -1154,13 +1361,15 @@ def collect_fixture_view(
         truncated,
         invalid,
         concurrent_change,
+        evidence,
     ) = _scan_workflow_journal(state_dir)
-    prs, pr_rows_truncated = _saved_pr_views(
+    prs, pr_rows_truncated, invalid_pr_identifiers = _saved_pr_views(
         roadmap_config=roadmap_config,
         roadmap_status=roadmap_status,
         state=state,
         state_status=state_status,
         operations=operations,
+        evidence=evidence,
     )
     instances = tuple(
         instance
@@ -1182,4 +1391,5 @@ def collect_fixture_view(
         concurrent_change=concurrent_change,
         operation_files=operation_files,
         instance_files=instance_files,
+        invalid_pr_identifiers=invalid_pr_identifiers,
     )
