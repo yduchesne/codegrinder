@@ -37,6 +37,7 @@ from codegrinder.fixture_probes import FixtureProbeError
 from codegrinder.fixture_provider import FixtureContext, FixtureOwnership, FixtureStatus
 from codegrinder.fixture_spec import FixtureSpec
 
+from fixture_decoder_support import exact_json_decoder_failure
 from fixture_podman_support import (
     CANONICAL_IMAGE,
     FakePodman,
@@ -1998,13 +1999,16 @@ def test_u6_gate_rejects_zero_collection_missing_id_skip_and_failure(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _deep_json_array_bytes() -> bytes:
+def _json_list_sentinel_bytes() -> bytes:
+    payload = b'["decoder-sentinel-000000"]'
+    assert json.loads(payload) == ["decoder-sentinel-000000"]
+    return payload
+
+
+def _bounded_nested_json_array_bytes() -> bytes:
     depth = 120000
     payload = b"[" * depth + b"0" + b"]" * depth
     assert len(payload) == 240001
-    assert json.loads(b"[" * 3 + b"0" + b"]" * 3) == [[[0]]]
-    with pytest.raises(RecursionError):
-        json.loads(payload)
     return payload
 
 
@@ -2053,31 +2057,41 @@ def _prepare_v2(manager, repo, spec):
     )
 
 
-def test_f2_json_list_valid_control_and_deep_decoder_mapping():
+def test_f2_json_list_valid_control_and_deep_decoder_mapping(monkeypatch):
     assert fixture_podman._json_list(
         b'[{"Id":"ok"}]', "inspect"
     ) == [{"Id": "ok"}]
-    deep = _deep_json_array_bytes()
-    with pytest.raises(fixture_podman._VerificationError) as exc:
-        fixture_podman._json_list(deep, "inspect")
-    assert "not valid JSON" in str(exc.value)
-    assert "000000" not in str(exc.value)
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
+    with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+        with pytest.raises(fixture_podman._VerificationError) as exc:
+            fixture_podman._json_list(sentinel, "inspect")
+        assert hits == [sentinel_text]
+        assert "not valid JSON" in str(exc.value)
+        assert "000000" not in str(exc.value)
+        assert sentinel_text not in str(exc.value)
+    assert fixture_podman._json_list(sentinel, "inspect") == [
+        "decoder-sentinel-000000"
+    ]
 
 
-def test_f2_deep_image_inspect_fails_before_create(tmp_path):
+def test_f2_deep_image_inspect_fails_before_create(tmp_path, monkeypatch):
     repo = make_repo(tmp_path)
     fake = FakePodman()
-    deep = _deep_json_array_bytes()
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
     runner = _OverrideOutputRunner(
         fake,
         lambda command, _result, _runner: (
-            deep if command[:2] == ("image", "inspect") else None
+            sentinel if command[:2] == ("image", "inspect") else None
         ),
     )
     spec, _provider, manager, state = _manager_with_runner(tmp_path, runner)
-    with engine.single_runner(state):
-        with pytest.raises(FixturePreparationError) as caught:
-            _prepare_v2(manager, repo, spec)
+    with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+        with engine.single_runner(state):
+            with pytest.raises(FixturePreparationError) as caught:
+                _prepare_v2(manager, repo, spec)
+    assert hits and all(value == sentinel_text for value in hits)
     assert caught.value.code == "FIXTURE_PROVISION_FAILED"
     assert runner.overridden
     assert fake.mutations() == []
@@ -2085,10 +2099,13 @@ def test_f2_deep_image_inspect_fails_before_create(tmp_path):
     assert fake.commands("start") == []
 
 
-def test_f2_deep_post_start_inspect_maps_to_provision_failure(tmp_path):
+def test_f2_deep_post_start_inspect_maps_to_provision_failure(
+    tmp_path, monkeypatch
+):
     spec, context, _authority, _credentials = _helper_authority(tmp_path)
     fake = FakePodman()
-    deep = _deep_json_array_bytes()
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
     state = {"started": False}
 
     def selector(command, result, _runner):
@@ -2100,14 +2117,16 @@ def test_f2_deep_post_start_inspect_maps_to_provision_failure(tmp_path):
             and command[:2] == ("container", "inspect")
             and result.returncode == 0
         ):
-            return deep
+            return sentinel
         return None
 
     runner = _OverrideOutputRunner(fake, selector)
     provider = PodmanComposeFixtureProvider(runner=runner)
     receipt_path = context.private_directory / "fixture-receipt.json"
-    with pytest.raises(FixtureLifecycleError) as caught:
-        provider.provision(spec, context)
+    with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+        with pytest.raises(FixtureLifecycleError) as caught:
+            provider.provision(spec, context)
+    assert hits and all(value == sentinel_text for value in hits)
     assert caught.value.code == "FIXTURE_PROVISION_FAILED"
     assert runner.overridden
     assert all(
@@ -2132,10 +2151,13 @@ def test_f2_deep_post_start_inspect_maps_to_provision_failure(tmp_path):
     assert receipt["pending"] is None
 
 
-def test_f2_deep_post_start_inspect_manager_retains_uncertain_receipt(tmp_path):
+def test_f2_deep_post_start_inspect_manager_retains_uncertain_receipt(
+    tmp_path, monkeypatch
+):
     repo = make_repo(tmp_path)
     fake = FakePodman()
-    deep = _deep_json_array_bytes()
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
     state = {"started": False}
 
     def selector(command, result, _runner):
@@ -2147,14 +2169,16 @@ def test_f2_deep_post_start_inspect_manager_retains_uncertain_receipt(tmp_path):
             and command[:2] == ("container", "inspect")
             and result.returncode == 0
         ):
-            return deep
+            return sentinel
         return None
 
     runner = _OverrideOutputRunner(fake, selector)
     spec, _provider, manager, state_dir = _manager_with_runner(tmp_path, runner)
-    with engine.single_runner(state_dir):
-        with pytest.raises(FixturePreparationError) as caught:
-            _prepare_v2(manager, repo, spec)
+    with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+        with engine.single_runner(state_dir):
+            with pytest.raises(FixturePreparationError) as caught:
+                _prepare_v2(manager, repo, spec)
+    assert hits and all(value == sentinel_text for value in hits)
     assert caught.value.code == "FIXTURE_PROVISION_FAILED"
     assert caught.value.cleanup_phase == FixturePhase.UNCERTAIN.value
     assert fake.commands("stop") == []
@@ -2175,32 +2199,40 @@ def test_f2_deep_post_start_inspect_manager_retains_uncertain_receipt(tmp_path):
     assert json.loads(receipt_path.read_text())["version"] == 2
 
 
-def test_f2_deep_live_inspection_returns_unknown_without_effects(tmp_path):
+def test_f2_deep_live_inspection_returns_unknown_without_effects(
+    tmp_path, monkeypatch
+):
     repo = make_repo(tmp_path)
     fake = FakePodman()
     state = tmp_path / "state"
-    deep = _deep_json_array_bytes()
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
     with engine.single_runner(state):
         prepared = prepare_one(tmp_path, repo, fake)
         context = prepared.manager._context(prepared.record, 60)
         runner = _OverrideOutputRunner(
             fake,
             lambda command, _result, _runner: (
-                deep if command[:2] == ("container", "inspect") else None
+                sentinel if command[:2] == ("container", "inspect") else None
             ),
         )
         provider = PodmanComposeFixtureProvider(runner=runner)
         start = len(fake.calls)
-        assert provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+            assert provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        assert hits and all(value == sentinel_text for value in hits)
         assert runner.overridden
         _assert_no_destructive_effect(fake, start)
 
 
-def test_f2_deep_readiness_inspection_maps_to_readiness_failure(tmp_path):
+def test_f2_deep_readiness_inspection_maps_to_readiness_failure(
+    tmp_path, monkeypatch
+):
     repo = make_repo(tmp_path)
     fake = FakePodman()
     state = tmp_path / "state"
-    deep = _deep_json_array_bytes()
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
     with engine.single_runner(state):
         prepared = prepare_one(tmp_path, repo, fake)
         context = prepared.manager._context(prepared.record, 60)
@@ -2208,13 +2240,15 @@ def test_f2_deep_readiness_inspection_maps_to_readiness_failure(tmp_path):
         runner = _OverrideOutputRunner(
             fake,
             lambda command, _result, _runner: (
-                deep if command[:2] == ("container", "inspect") else None
+                sentinel if command[:2] == ("container", "inspect") else None
             ),
         )
         provider = PodmanComposeFixtureProvider(runner=runner)
         start = len(fake.calls)
-        with pytest.raises(FixtureLifecycleError) as caught:
-            provider.await_ready(handle, context)
+        with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+            with pytest.raises(FixtureLifecycleError) as caught:
+                provider.await_ready(handle, context)
+        assert hits and all(value == sentinel_text for value in hits)
         assert caught.value.code == "FIXTURE_READINESS_FAILED"
         assert runner.overridden
         _assert_no_destructive_effect(fake, start)
@@ -2222,12 +2256,13 @@ def test_f2_deep_readiness_inspection_maps_to_readiness_failure(tmp_path):
 
 @pytest.mark.parametrize("kind", ["network", "volume"])
 def test_f2_deep_consumer_query_refuses_cleanup_without_stop_or_remove(
-    tmp_path, kind
+    tmp_path, monkeypatch, kind
 ):
     repo = make_repo(tmp_path)
     fake = FakePodman()
     state = tmp_path / "state"
-    deep = _deep_json_array_bytes()
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
     with engine.single_runner(state):
         prepared = prepare_one(tmp_path, repo, fake)
         context = prepared.manager._context(prepared.record, 60)
@@ -2236,15 +2271,17 @@ def test_f2_deep_consumer_query_refuses_cleanup_without_stop_or_remove(
         runner = _OverrideOutputRunner(
             fake,
             lambda command, _result, _runner: (
-                deep
+                sentinel
                 if command[:1] == ("ps",) and needle in command
                 else None
             ),
         )
         provider = PodmanComposeFixtureProvider(runner=runner)
         start = len(fake.calls)
-        with pytest.raises(FixtureLifecycleError) as caught:
-            provider.destroy(prepared.spec, context)
+        with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+            with pytest.raises(FixtureLifecycleError) as caught:
+                provider.destroy(prepared.spec, context)
+        assert hits and all(value == sentinel_text for value in hits)
         assert caught.value.code == "FIXTURE_CLEANUP_UNCERTAIN"
         assert runner.overridden
         _assert_no_destructive_effect(fake, start)
@@ -2252,6 +2289,27 @@ def test_f2_deep_consumer_query_refuses_cleanup_without_stop_or_remove(
         assert container in fake.containers
         assert network in fake.networks
         assert volume in fake.volumes
+
+
+def test_f2_bounded_nested_list_caller_refuses_without_effects(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    nested = _bounded_nested_json_array_bytes()
+    runner = _OverrideOutputRunner(
+        fake,
+        lambda command, _result, _runner: (
+            nested if command[:2] == ("image", "inspect") else None
+        ),
+    )
+    spec, _provider, manager, state = _manager_with_runner(tmp_path, runner)
+    with engine.single_runner(state):
+        with pytest.raises(FixturePreparationError) as caught:
+            _prepare_v2(manager, repo, spec)
+    assert caught.value.code == "FIXTURE_PROVISION_FAILED"
+    assert runner.overridden
+    assert fake.mutations() == []
+    assert fake.commands("create") == []
+    assert fake.commands("start") == []
 
 
 def test_a1_deep_receipt_decoder_failure_refuses_inspection_and_cleanup(

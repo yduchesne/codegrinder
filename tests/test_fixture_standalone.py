@@ -60,6 +60,8 @@ from fixture_podman_support import (
     spec_for,
 )
 
+from fixture_decoder_support import exact_json_decoder_failure
+
 SECRET = "standalone-secret-sentinel-91a7"
 
 
@@ -2128,34 +2130,31 @@ def test_lease_helpers_diagnostics_and_scan_errors(tmp_path):
 
 
 
-def _deep_nested_standalone_bytes() -> bytes:
-    depth = 120012
-    payload = b"[" * depth + b"0" + b"]" * depth
-    assert len(payload) == 240025
-    assert json.loads(b"[" * 3 + b"0" + b"]" * 3) == [[[0]]]
-    with pytest.raises(RecursionError):
-        json.loads(payload)
-    return payload
-
-
-def _inject_deep_standalone_record(record_bytes: bytes) -> bytes:
-    deep = _deep_nested_standalone_bytes()
+def _standalone_with_extra_field(record_bytes: bytes) -> bytes:
     assert record_bytes.startswith(b"{") and record_bytes.endswith(b"\n}\n")
     assert b'"zz-deep":' not in record_bytes
     fields = json.loads(record_bytes)
-    shallow = record_bytes[:-3] + b',\n  "zz-deep": 0\n}\n'
-    assert json.loads(shallow) == {**fields, "zz-deep": 0}
-    assert fixture_lifecycle._fixture_record_bytes(json.loads(shallow)) == shallow
-    corrupted = record_bytes[:-3] + b',\n  "zz-deep": ' + deep + b'\n}\n'
+    corrupted = record_bytes[:-3] + b',\n  "zz-deep": 0\n}\n'
+    assert json.loads(corrupted) == {**fields, "zz-deep": 0}
+    assert fixture_lifecycle._fixture_record_bytes(json.loads(corrupted)) == corrupted
     assert len(corrupted) <= fixture_lifecycle._MAX_RECORD_BYTES
-    with pytest.raises(RecursionError):
-        json.loads(corrupted.decode("utf-8"))
+    return corrupted
+
+
+def _standalone_with_nested_extra(record_bytes: bytes) -> bytes:
+    depth = 120012
+    nested = b"[" * depth + b"0" + b"]" * depth
+    assert len(nested) == 240025
+    assert record_bytes.startswith(b"{") and record_bytes.endswith(b"\n}\n")
+    assert b'"zz-deep":' not in record_bytes
+    corrupted = record_bytes[:-3] + b',\n  "zz-deep": ' + nested + b'\n}\n'
+    assert len(corrupted) <= fixture_lifecycle._MAX_RECORD_BYTES
     return corrupted
 
 
 @pytest.mark.parametrize("kind", ["operation", "instance"])
 def test_deep_nested_standalone_record_is_uncertain_read_only_and_refused(
-    tmp_path, kind
+    tmp_path, monkeypatch, kind
 ):
     repo = make_repo(tmp_path)
     specs = owned_specs("alpha")
@@ -2177,7 +2176,8 @@ def test_deep_nested_standalone_record_is_uncertain_read_only_and_refused(
         operation if kind == "operation" else instance
     ) == original
     assert path.stat().st_mode & 0o777 == 0o600
-    corrupted = _inject_deep_standalone_record(original)
+    corrupted = _standalone_with_extra_field(original)
+    sentinel = corrupted.decode("utf-8")
     path.write_bytes(corrupted)
     path.chmod(0o600)
 
@@ -2199,18 +2199,128 @@ def test_deep_nested_standalone_record_is_uncertain_read_only_and_refused(
         providers={"podman-compose": status_provider},
         state=state,
     )
+    reconcile_provider = FakeOwnedProvider([])
+    reconcile_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": reconcile_provider},
+        state=state,
+    )
+    with exact_json_decoder_failure(monkeypatch, sentinel) as hits:
+        result = status_controller.status()
+        assert hits and all(value == sentinel for value in hits)
+        status_hits = len(hits)
+        rendered = status_controller.render_status()
+        assert len(hits) > status_hits
+        assert not lock.exists()
+        assert all_file_bytes(state) == before
+        assert all(
+            (item.stat().st_mtime_ns, item.stat().st_mode) == snapshot[item]
+            for item in before
+        )
+        assert result["issues"]
+        assert all(
+            issue["code"] == "FIXTURE_RECORD_INVALID" for issue in result["issues"]
+        )
+        assert result["fixtures"]
+        assert all(
+            entry["phase"] == "UNCERTAIN"
+            and entry["saved_phase"] == "UNCERTAIN"
+            and entry["live_status"] == "UNKNOWN"
+            and entry["error_code"] == "FIXTURE_RECORD_INVALID"
+            for entry in result["fixtures"]
+        )
+        assert "UNCERTAIN" in rendered and "UNKNOWN" in rendered
+        assert "zz-deep" not in rendered and "zz-deep" not in json.dumps(result)
+        assert status_provider.calls("inspect") == []
+        assert status_provider.calls("provision") == []
+        assert status_provider.calls("destroy") == []
+
+        journal_before = all_file_bytes(state)
+        reconcile_hits = len(hits)
+        results = reconcile_controller.reconcile()
+        assert len(hits) > reconcile_hits
+        assert results
+        assert any(
+            item.code == "FIXTURE_RECORD_INVALID"
+            and item.phase == FixturePhase.UNCERTAIN.value
+            for item in results
+        )
+        assert not any(
+            item.cleaned and item.operation_id in (operation_id, "")
+            for item in results
+        )
+        assert all_file_bytes(state) == journal_before
+        assert reconcile_provider.calls("inspect") == []
+        assert reconcile_provider.calls("provision") == []
+        assert reconcile_provider.calls("destroy") == []
+
+        for command, expected_code in (
+            ("check", "FIXTURE_RECOVERY_REQUIRED"),
+            ("start", "FIXTURE_RECOVERY_REQUIRED"),
+            ("stop", "FIXTURE_RECORD_INVALID"),
+        ):
+            provider = FakeOwnedProvider([])
+            refusal_controller, _ = make_controller(
+                tmp_path,
+                repo,
+                specs,
+                providers={"podman-compose": provider},
+                state=state,
+            )
+            journal_before = all_file_bytes(state)
+            command_hits = len(hits)
+            with pytest.raises(FixtureLifecycleError) as caught:
+                getattr(refusal_controller, command)(["alpha"])
+            assert len(hits) > command_hits
+            assert caught.value.code == expected_code, (command, caught.value.code)
+            assert all_file_bytes(state) == journal_before
+            assert provider.calls("inspect") == []
+            assert provider.calls("provision") == []
+            assert provider.calls("destroy") == []
+        assert hits and all(value == sentinel for value in hits)
+    assert isinstance(json.loads(sentinel), dict)
+    path.write_bytes(original)
+    path.chmod(0o600)
+    assert store.read_operation(operation_id) == operation
+    assert store.read_instance(instance_id) == instance
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+def test_bounded_nested_extra_standalone_record_is_refused_without_effects(
+    tmp_path, kind
+):
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha")
+    controller, _ledger = make_controller(tmp_path, repo, specs)
+    started = controller.start(["alpha"])
+    state = tmp_path / "state"
+    store = StandaloneStore(state)
+    operation_id = started.operation_id
+    operation = store.read_operation(operation_id)
+    instance_id = operation["instance_ids"][0]
+    instance = store.read_instance(instance_id)
+    if kind == "operation":
+        path = store.operation_path(operation_id)
+    else:
+        path = store.instance_path(instance_id)
+    original = path.read_bytes()
+    corrupted = _standalone_with_nested_extra(original)
+    path.write_bytes(corrupted)
+    path.chmod(0o600)
+
+    status_provider = FakeOwnedProvider([])
+    status_provider.statuses[instance_id] = FixtureStatus.READY
+    status_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": status_provider},
+        state=state,
+    )
     result = status_controller.status()
     rendered = status_controller.render_status()
-    assert not lock.exists()
-    assert all_file_bytes(state) == before
-    assert all(
-        (item.stat().st_mtime_ns, item.stat().st_mode) == snapshot[item]
-        for item in before
-    )
-    assert result["issues"]
-    assert all(
-        issue["code"] == "FIXTURE_RECORD_INVALID" for issue in result["issues"]
-    )
     assert result["fixtures"]
     assert all(
         entry["phase"] == "UNCERTAIN"
@@ -2250,27 +2360,22 @@ def test_deep_nested_standalone_record_is_uncertain_read_only_and_refused(
     assert reconcile_provider.calls("provision") == []
     assert reconcile_provider.calls("destroy") == []
 
-    for command, expected_code in (
-        ("check", "FIXTURE_RECOVERY_REQUIRED"),
-        ("start", "FIXTURE_RECOVERY_REQUIRED"),
-        ("stop", "FIXTURE_RECORD_INVALID"),
-    ):
-        provider = FakeOwnedProvider([])
-        refusal_controller, _ = make_controller(
-            tmp_path,
-            repo,
-            specs,
-            providers={"podman-compose": provider},
-            state=state,
-        )
-        journal_before = all_file_bytes(state)
-        with pytest.raises(FixtureLifecycleError) as caught:
-            getattr(refusal_controller, command)(["alpha"])
-        assert caught.value.code == expected_code, (command, caught.value.code)
-        assert all_file_bytes(state) == journal_before
-        assert provider.calls("inspect") == []
-        assert provider.calls("provision") == []
-        assert provider.calls("destroy") == []
+    stop_provider = FakeOwnedProvider([])
+    stop_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": stop_provider},
+        state=state,
+    )
+    journal_before = all_file_bytes(state)
+    with pytest.raises(FixtureLifecycleError) as caught:
+        stop_controller.stop(["alpha"])
+    assert caught.value.code == "FIXTURE_RECORD_INVALID"
+    assert all_file_bytes(state) == journal_before
+    assert stop_provider.calls("inspect") == []
+    assert stop_provider.calls("provision") == []
+    assert stop_provider.calls("destroy") == []
 
     path.write_bytes(original)
     path.chmod(0o600)
