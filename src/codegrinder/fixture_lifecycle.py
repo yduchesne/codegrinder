@@ -99,6 +99,7 @@ _SAFE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _START_TICKS = re.compile(r"[0-9]{1,20}")
 _MAX_RECORD_BYTES = 1 << 20
+_MAX_RECORD_NESTING = 128
 _SCRATCH_MARKER = ".codegrinder-owner"
 _SCRATCH_MARKER_PENDING = ".codegrinder-owner.pending"
 _MAX_MARKER_BYTES = 512
@@ -228,6 +229,35 @@ class _FixtureDirectoryError(FixtureRecordError):
 
 def _record_error(reason: str = "record does not match the lifecycle schema") -> FixtureRecordError:
     return FixtureRecordError("FIXTURE_RECORD_INVALID: " + reason)
+
+
+def _reject_excessive_record_nesting(payload: bytes) -> None:
+    """Bound JSON container depth before decoding can allocate unsafe trees.
+
+    The byte scan only tracks container brackets outside JSON strings, with
+    backslash escapes honored so string content cannot affect nesting. Syntax
+    validation remains the decoder's responsibility.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for byte in payload:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:  # backslash
+                escaped = True
+            elif byte == 0x22:  # double quote
+                in_string = False
+            continue
+        if byte == 0x22:
+            in_string = True
+        elif byte in (0x7B, 0x5B):  # { or [
+            depth += 1
+            if depth > _MAX_RECORD_NESTING:
+                raise _record_error("lifecycle record exceeds its nesting bound")
+        elif byte in (0x7D, 0x5D) and depth:  # } or ]
+            depth -= 1
 
 
 def _directory_error(reason: str) -> _FixtureDirectoryError:
@@ -1347,8 +1377,10 @@ class FixtureStore:
             os.close(descriptor)
         except OSError:
             raise _record_error("lifecycle record is unreadable") from None
+        payload = b"".join(blocks)
+        _reject_excessive_record_nesting(payload)
         try:
-            value = json.loads(b"".join(blocks).decode("utf-8"))
+            value = json.loads(payload.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             raise _record_error("lifecycle record is not valid JSON") from None
         if not isinstance(value, dict) or not _declared_read_schema(value.get("schema")):

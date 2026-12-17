@@ -2130,6 +2130,30 @@ def test_lease_helpers_diagnostics_and_scan_errors(tmp_path):
 
 
 
+def _max_json_container_depth(payload: bytes) -> int:
+    """Independent test oracle for maximum unquoted JSON container nesting."""
+    depth = maximum = 0
+    in_string = False
+    escaped = False
+    for byte in payload:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:
+                escaped = True
+            elif byte == 0x22:
+                in_string = False
+            continue
+        if byte == 0x22:
+            in_string = True
+        elif byte in (0x7B, 0x5B):
+            depth += 1
+            maximum = max(maximum, depth)
+        elif byte in (0x7D, 0x5D) and depth:
+            depth -= 1
+    return maximum
+
+
 def _standalone_with_extra_field(record_bytes: bytes) -> bytes:
     assert record_bytes.startswith(b"{") and record_bytes.endswith(b"\n}\n")
     assert b'"zz-deep":' not in record_bytes
@@ -2141,14 +2165,19 @@ def _standalone_with_extra_field(record_bytes: bytes) -> bytes:
     return corrupted
 
 
-def _standalone_with_nested_extra(record_bytes: bytes) -> bytes:
-    depth = 120012
-    nested = b"[" * depth + b"0" + b"]" * depth
-    assert len(nested) == 240025
+def _standalone_with_nested_extra(
+    record_bytes: bytes, *, container_depth: int
+) -> bytes:
+    """Append a field reaching ``container_depth`` containers including root."""
+    assert container_depth >= 2
+    nesting = container_depth - 1
+    nested = b"[" * nesting + b"0" + b"]" * nesting
+    assert len(nested) == 2 * nesting + 1
     assert record_bytes.startswith(b"{") and record_bytes.endswith(b"\n}\n")
     assert b'"zz-deep":' not in record_bytes
     corrupted = record_bytes[:-3] + b',\n  "zz-deep": ' + nested + b'\n}\n'
     assert len(corrupted) <= fixture_lifecycle._MAX_RECORD_BYTES
+    assert _max_json_container_depth(corrupted) == container_depth
     return corrupted
 
 
@@ -2306,9 +2335,15 @@ def test_bounded_nested_extra_standalone_record_is_refused_without_effects(
     else:
         path = store.instance_path(instance_id)
     original = path.read_bytes()
-    corrupted = _standalone_with_nested_extra(original)
+    corrupted = _standalone_with_nested_extra(original, container_depth=120013)
+    assert corrupted.count(b"[") - original.count(b"[") == 120012
+    assert corrupted.count(b"]") - original.count(b"]") == 120012
     path.write_bytes(corrupted)
     path.chmod(0o600)
+    with pytest.raises(FixtureLifecycleError) as direct:
+        store._read_document(path)
+    assert direct.value.code == "FIXTURE_RECORD_INVALID"
+    assert direct.value.detail == "lifecycle record exceeds its nesting bound"
 
     status_provider = FakeOwnedProvider([])
     status_provider.statuses[instance_id] = FixtureStatus.READY
@@ -2381,6 +2416,210 @@ def test_bounded_nested_extra_standalone_record_is_refused_without_effects(
     path.chmod(0o600)
     assert store.read_operation(operation_id) == operation
     assert store.read_instance(instance_id) == instance
+    restored = status_controller.status()
+    assert not restored["issues"]
+    assert all(
+        entry["phase"] == FixturePhase.READY.value
+        and entry["saved_phase"] == FixturePhase.READY.value
+        for entry in restored["fixtures"]
+    )
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+def test_compact_nested_extra_standalone_record_boundary(tmp_path, kind):
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha")
+    controller, _ledger = make_controller(tmp_path, repo, specs)
+    started = controller.start(["alpha"])
+    state = tmp_path / "state"
+    store = StandaloneStore(state)
+    operation_id = started.operation_id
+    operation = store.read_operation(operation_id)
+    instance_id = operation["instance_ids"][0]
+    instance = store.read_instance(instance_id)
+    if kind == "operation":
+        path = store.operation_path(operation_id)
+    else:
+        path = store.instance_path(instance_id)
+    original = path.read_bytes()
+    assert _max_json_container_depth(original) < fixture_lifecycle._MAX_RECORD_NESTING
+
+    # Depth 128 is readable through the shared store boundary. The standalone
+    # schema remains strict about unknown fields, so only the reader is probed.
+    at_limit = _standalone_with_nested_extra(original, container_depth=128)
+    assert isinstance(json.loads(at_limit), dict)
+    assert len(at_limit) <= fixture_lifecycle._MAX_RECORD_BYTES
+    path.write_bytes(at_limit)
+    path.chmod(0o600)
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert store._read_document(path) == json.loads(at_limit)
+
+    # A normally parseable depth-129 record is refused at the shared reader.
+    over_limit = _standalone_with_nested_extra(original, container_depth=129)
+    assert isinstance(json.loads(over_limit), dict)
+    assert len(over_limit) <= fixture_lifecycle._MAX_RECORD_BYTES
+    path.write_bytes(over_limit)
+    path.chmod(0o600)
+    with pytest.raises(FixtureLifecycleError) as direct:
+        store._read_document(path)
+    assert direct.value.code == "FIXTURE_RECORD_INVALID"
+    assert direct.value.detail == "lifecycle record exceeds its nesting bound"
+    if kind == "operation":
+        with pytest.raises(FixtureLifecycleError) as read_error:
+            store.read_operation(operation_id)
+    else:
+        with pytest.raises(FixtureLifecycleError) as read_error:
+            store.read_instance(instance_id)
+    assert read_error.value.code == "FIXTURE_RECORD_INVALID"
+
+    lock = state / "runner.lock"
+    if lock.exists():
+        lock.unlink()
+    before = all_file_bytes(state)
+    snapshot = {
+        item: (item.stat().st_mtime_ns, item.stat().st_mode)
+        for item in before
+    }
+    status_provider = FakeOwnedProvider([])
+    status_provider.statuses[instance_id] = FixtureStatus.READY
+    status_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": status_provider},
+        state=state,
+    )
+    result = status_controller.status()
+    rendered = status_controller.render_status()
+    assert not lock.exists()
+    assert all_file_bytes(state) == before
+    assert all(
+        (item.stat().st_mtime_ns, item.stat().st_mode) == snapshot[item]
+        for item in before
+    )
+    assert result["issues"]
+    assert all(issue["code"] == "FIXTURE_RECORD_INVALID" for issue in result["issues"])
+    assert result["fixtures"]
+    assert all(
+        entry["phase"] == "UNCERTAIN"
+        and entry["saved_phase"] == "UNCERTAIN"
+        and entry["live_status"] == "UNKNOWN"
+        and entry["error_code"] == "FIXTURE_RECORD_INVALID"
+        for entry in result["fixtures"]
+    )
+    assert "UNCERTAIN" in rendered and "UNKNOWN" in rendered
+    assert "zz-deep" not in rendered and "zz-deep" not in json.dumps(result)
+    assert status_provider.calls("inspect") == []
+    assert status_provider.calls("provision") == []
+    assert status_provider.calls("destroy") == []
+
+    reconcile_provider = FakeOwnedProvider([])
+    reconcile_controller, _ = make_controller(
+        tmp_path,
+        repo,
+        specs,
+        providers={"podman-compose": reconcile_provider},
+        state=state,
+    )
+    journal_before = all_file_bytes(state)
+    results = reconcile_controller.reconcile()
+    assert results
+    assert any(
+        item.code == "FIXTURE_RECORD_INVALID"
+        and item.phase == FixturePhase.UNCERTAIN.value
+        for item in results
+    )
+    assert not any(
+        item.cleaned and item.operation_id in (operation_id, "")
+        for item in results
+    )
+    assert all_file_bytes(state) == journal_before
+    assert reconcile_provider.calls("inspect") == []
+    assert reconcile_provider.calls("provision") == []
+    assert reconcile_provider.calls("destroy") == []
+
+    for command, expected_code in (
+        ("check", "FIXTURE_RECOVERY_REQUIRED"),
+        ("start", "FIXTURE_RECOVERY_REQUIRED"),
+        ("stop", "FIXTURE_RECORD_INVALID"),
+    ):
+        provider = FakeOwnedProvider([])
+        refusal_controller, _ = make_controller(
+            tmp_path,
+            repo,
+            specs,
+            providers={"podman-compose": provider},
+            state=state,
+        )
+        journal_before = all_file_bytes(state)
+        with pytest.raises(FixtureLifecycleError) as caught:
+            getattr(refusal_controller, command)(["alpha"])
+        assert caught.value.code == expected_code, (command, caught.value.code)
+        assert all_file_bytes(state) == journal_before
+        assert provider.calls("inspect") == []
+        assert provider.calls("provision") == []
+        assert provider.calls("destroy") == []
+
+    assert path.read_bytes() == over_limit
+    assert path.stat().st_mode & 0o777 == 0o600
+    path.write_bytes(original)
+    path.chmod(0o600)
+    assert store.read_operation(operation_id) == operation
+    assert store.read_instance(instance_id) == instance
+    restored = status_controller.status()
+    assert not restored["issues"]
+    assert all(
+        entry["phase"] == FixturePhase.READY.value
+        and entry["saved_phase"] == FixturePhase.READY.value
+        for entry in restored["fixtures"]
+    )
+
+
+def test_standalone_record_nesting_ignores_strings_and_honors_escapes(tmp_path):
+    repo = make_repo(tmp_path)
+    specs = owned_specs("alpha")
+    controller, _ledger = make_controller(tmp_path, repo, specs)
+    started = controller.start(["alpha"])
+    state = tmp_path / "state"
+    store = StandaloneStore(state)
+    operation_id = started.operation_id
+    path = store.operation_path(operation_id)
+    original = path.read_bytes()
+    assert _max_json_container_depth(original) < fixture_lifecycle._MAX_RECORD_NESTING
+    tricky = '\\"' + "[" * 200 + "{" * 200 + '\\\\"' + "\\"
+    shallow = (
+        original[:-3]
+        + b',\n  "zz-string": '
+        + json.dumps(tricky).encode("utf-8")
+        + b"\n}\n"
+    )
+    assert _max_json_container_depth(shallow) == _max_json_container_depth(original)
+    path.write_bytes(shallow)
+    path.chmod(0o600)
+    parsed = json.loads(shallow)
+    assert parsed["zz-string"] == tricky
+    assert store._read_document(path) == parsed
+
+    deepest = (
+        original[:-3]
+        + b',\n  "zz-string": '
+        + json.dumps(tricky).encode("utf-8")
+        + b',\n  "zz-deep": '
+        + b"[" * 128 + b"0" + b"]" * 128
+        + b"\n}\n"
+    )
+    assert _max_json_container_depth(deepest) == 129
+    assert isinstance(json.loads(deepest), dict)
+    path.write_bytes(deepest)
+    path.chmod(0o600)
+    with pytest.raises(FixtureLifecycleError) as caught:
+        store._read_document(path)
+    assert caught.value.code == "FIXTURE_RECORD_INVALID"
+    assert caught.value.detail == "lifecycle record exceeds its nesting bound"
+    path.write_bytes(original)
+    path.chmod(0o600)
+    assert store.read_operation(operation_id) == json.loads(original)
+
 
 def test_standalone_decoder_deep_rejections(tmp_path):
     repo = make_repo(tmp_path)
