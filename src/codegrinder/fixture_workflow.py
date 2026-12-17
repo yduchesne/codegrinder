@@ -124,7 +124,9 @@ def _validate_attempt_identity(record: object, operation: dict) -> dict:
     ):
         raise _record_error("fixture operation identity does not match its workflow attempt")
     status = record.get("status")
-    if status not in {"RUNNING", "SUCCEEDED", "FAILED", "INTERRUPTED", "RECOVERED", "SUPERSEDED"}:
+    if not isinstance(status, str) or status not in {
+        "RUNNING", "SUCCEEDED", "FAILED", "INTERRUPTED", "RECOVERED", "SUPERSEDED",
+    }:
         raise _record_error("workflow attempt status is invalid")
     return record
 

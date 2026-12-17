@@ -28,9 +28,23 @@ from codegrinder.coding_settings import BackoffSettings, CodingSettings
 from codegrinder.fixture_coding import FixtureRuntime
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
 from codegrinder.fixture_external import ExternalFixtureProvider
-from codegrinder.fixture_lifecycle import FixtureManager, FixturePhase, FixtureRegistry, FixtureStore
+from codegrinder.fixture_lifecycle import (
+    FixtureLifecycleError,
+    FixtureManager,
+    FixturePhase,
+    FixtureRegistry,
+    FixtureStore,
+)
 from codegrinder.fixture_workflow import validate_cleaned_operation
-from codegrinder.fixture_podman import PodmanComposeFixtureProvider, SubprocessPodmanRunner
+from codegrinder.fixture_podman import PodmanComposeFixtureProvider, PodmanResult, SubprocessPodmanRunner
+from codegrinder.fixture_spec import parse_fixture_specs
+from codegrinder.fixture_standalone import (
+    PURPOSE_CHECK,
+    PURPOSE_START,
+    StandaloneFixtureController,
+    StandaloneStore,
+    render_status,
+)
 from codegrinder.fixture_verify import PENDING_KEY
 from codegrinder.recovery import process_status
 from codegrinder.recovery_runner import RecoveryCoordinator
@@ -48,6 +62,8 @@ from fixture_runtime_support import (
     FaultRunner,
     HarnessRustFS,
     IndependentS3,
+    _real_ports,
+    _recheck,
     assert_crash_child_reached_hook,
     assert_runtime,
     capture_provider_proofs,
@@ -56,7 +72,9 @@ from fixture_runtime_support import (
     exists,
     external_spec,
     free_port,
+    image_identity,
     new_child_diagnostic_path,
+    podman,
     run_crash_child,
     scratch_path,
     unique_ports,
@@ -89,6 +107,12 @@ REQUIRED_CASES = (
     "test_h12_verify_result_recovery_and_altered_evidence",
     "test_h13_changed_inputs_and_missing_original_pin",
     "test_h14_workflow_cancellation_before_and_after_launch",
+    "test_s15_standalone_owned_check_and_cleanup",
+    "test_s16_standalone_start_status_restart_stop",
+    "test_s17_standalone_multi_failure_and_recovery",
+    "test_s18_standalone_workflow_noninterference",
+    "test_s19_standalone_external_probe_only",
+    "test_s20_standalone_crash_and_foreign_refusal",
 )
 
 
@@ -2951,3 +2975,620 @@ def test_h14_workflow_cancellation_before_and_after_launch(tmp_path, monkeypatch
             if cleanup_error is None:
                 cleanup_error = exc
         _raise_preserving_primary(original_error, cleanup_error)
+
+# ---------------------------------------------------------------------------
+# FIXTURE-05-B standalone lifecycle host qualification (S15-S20)
+# ---------------------------------------------------------------------------
+
+
+def _standalone_controller(
+    case: Path,
+    repo,
+    specs: dict,
+    providers: dict,
+    *,
+    state: Path | None = None,
+    ambient=None,
+) -> StandaloneFixtureController:
+    state_root = state or (case / "standalone-state")
+    return StandaloneFixtureController(
+        state_dir=state_root,
+        repository=repo.root,
+        base_branch="main",
+        specs=specs,
+        registry=FixtureRegistry(providers, v2_only=set(providers)),
+        attestor=RestrictedComposeCompiler(),
+        allocator=TrustedBindingAllocator(_real_ports),
+        source_selector=lambda _root, _branch: repo.selection(),
+        ambient=ambient,
+    )
+
+
+def _probe_only_external_spec():
+    return parse_fixture_specs({"probe": {
+        "provider": "external",
+        "startup_timeout_seconds": 60,
+        "settings": {
+            "environment": [
+                "PROBE_ENDPOINT",
+                "PROBE_REGION",
+                "PROBE_ACCESS_KEY",
+                "PROBE_SECRET_KEY",
+            ],
+            "isolation": {"mode": "probe-only"},
+        },
+        "readiness": {
+            "type": "s3",
+            "health_path": "/health",
+            "endpoint": "${env.PROBE_ENDPOINT}",
+            "region": "${env.PROBE_REGION}",
+            "access_key": "${env.PROBE_ACCESS_KEY}",
+            "secret_key": "${env.PROBE_SECRET_KEY}",
+        },
+        "exports": {},
+    }})["probe"]
+
+
+def test_s15_standalone_owned_check_and_cleanup(tmp_path):
+    assert_runtime()
+    case = tmp_path / "s15"
+    case.mkdir()
+    repo = make_repo(case)
+    spec = spec_for("rustfs", export_prefix="RUSTFS_")
+    provider = PodmanComposeFixtureProvider(runner=SubprocessPodmanRunner())
+    observed: list[tuple[str, str, str]] = []
+    original_ready = provider.await_ready
+
+    def ready(handle, context):
+        connection = original_ready(handle, context)
+        values = {}
+        for line in (context.private_directory / "fixture-env").read_text().splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                values[key] = value
+        port = next(
+            entry["host_port"] for entry in context.binding["ports"]
+            if entry["variable"] == "RUSTFS_PORT"
+        )
+        endpoint = f"http://127.0.0.1:{port}"
+        client = IndependentS3(
+            endpoint, "us-east-1",
+            values["RUSTFS_ACCESS_KEY"], values["RUSTFS_SECRET_KEY"],
+        )
+        assert client.list_buckets() == ()
+        receipt = json.loads(
+            (context.private_directory / "fixture-receipt.json").read_text()
+        )
+        assert receipt["version"] == 3
+        assert receipt["purpose"] == PURPOSE_CHECK
+        assert receipt["ownership"] == "OPERATOR"
+        expected_exports = {
+            "RUSTFS_ENDPOINT": endpoint,
+            "RUSTFS_REGION": "us-east-1",
+            "RUSTFS_BUCKET": receipt["namespace"],
+            "RUSTFS_ACCESS_KEY": values["RUSTFS_ACCESS_KEY"],
+            "RUSTFS_SECRET_KEY": values["RUSTFS_SECRET_KEY"],
+        }
+        assert set(spec.exports) == set(expected_exports)
+        assert dict(connection.environment) == expected_exports
+        observed.append((handle.instance_id, context.binding["container_name"], endpoint))
+        return connection
+
+    provider.await_ready = ready  # type: ignore[method-assign]
+    controller = _standalone_controller(
+        case, repo, {"rustfs": spec}, {"podman-compose": provider},
+    )
+    result = controller.check(["rustfs"])
+    assert result.status == "CHECKED"
+    assert len(observed) == 1
+    operation = StandaloneStore(case / "standalone-state").read_operation(result.operation_id)
+    record = StandaloneStore(case / "standalone-state").read_instance(
+        operation["instance_ids"][0]
+    )
+    assert operation["phase"] == "CLEANED"
+    assert operation["error"] is None
+    assert record["phase"] == "CLEANED"
+    assert record["cleanup"] == {
+        "kind": "OWNED", "destroyed": True, "disposition": "DESTROYED",
+    }
+    assert record["handle"]["ownership"] == "OPERATOR"
+    assert len(record["handle"]["resource_ids"]) == 3
+    binding = record["binding"]
+    for kind, name in (
+        ("container", binding["container_name"]),
+        ("network", binding["network_name"]),
+        ("volume", binding["volume_name"]),
+    ):
+        assert exists(kind, name) == 1
+    for kind, resource_id in zip(
+        ("container", "network", "volume"), record["handle"]["resource_ids"],
+    ):
+        assert exists(kind, resource_id) == 1
+    assert set(spec.exports) == {
+        "RUSTFS_ENDPOINT",
+        "RUSTFS_REGION",
+        "RUSTFS_BUCKET",
+        "RUSTFS_ACCESS_KEY",
+        "RUSTFS_SECRET_KEY",
+    }
+    assert observed[0][0] == record["instance_id"]
+
+
+def test_s16_standalone_start_status_restart_stop(tmp_path):
+    assert_runtime()
+    case = tmp_path / "s16"
+    case.mkdir()
+    repo = make_repo(case)
+    spec = spec_for("rustfs", export_prefix="RUSTFS_")
+    provider = PodmanComposeFixtureProvider(runner=SubprocessPodmanRunner())
+    controller = _standalone_controller(
+        case, repo, {"rustfs": spec}, {"podman-compose": provider},
+    )
+    started = controller.start(["rustfs"])
+    state = case / "standalone-state"
+    store = StandaloneStore(state)
+    operation = store.read_operation(started.operation_id)
+    assert operation["phase"] == "READY"
+    record = store.read_instance(operation["instance_ids"][0])
+    assert record["phase"] == "READY"
+    assert record["purpose"] == PURPOSE_START
+    receipt = json.loads(
+        (scratch_path(record) / "fixture-receipt.json").read_text()
+    )
+    assert receipt["version"] == 3
+    assert receipt["purpose"] == PURPOSE_START
+    binding = record["binding"]
+    names = [
+        ("container", binding["container_name"]),
+        ("network", binding["network_name"]),
+        ("volume", binding["volume_name"]),
+    ]
+    for kind, name in names:
+        assert exists(kind, name) == 0
+    secret_values = []
+    for line in (scratch_path(record) / "fixture-env").read_text().splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key in ("RUSTFS_ACCESS_KEY", "RUSTFS_SECRET_KEY"):
+            secret_values.append(value)
+    assert len(secret_values) == 2
+
+    # A fresh controller with edited current declarations reads saved pins.
+    new_provider = PodmanComposeFixtureProvider(runner=SubprocessPodmanRunner())
+    restarted = _standalone_controller(
+        case, repo, {"rustfs": spec_for("rustfs", export_prefix="EDITED_RUSTFS_")},
+        {"podman-compose": new_provider}, state=state,
+    )
+    status = restarted.status()
+    assert status["fixtures"][0]["saved_phase"] == "READY"
+    assert status["fixtures"][0]["live_status"] == "READY"
+    rendered = render_status(status)
+    state_text = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in state.rglob("*")
+        if path.is_file() and path.name != "fixture-env"
+    )
+    for secret in secret_values:
+        assert secret not in rendered
+        assert secret not in state_text
+    assert not (case / "state").exists()
+
+    stopped = restarted.stop(["rustfs"])
+    assert stopped.status == "STOPPED"
+    cleaned = store.read_operation(started.operation_id)
+    assert cleaned["phase"] == "CLEANED"
+    cleaned_record = store.read_instance(record["instance_id"])
+    assert cleaned_record["phase"] == "CLEANED"
+    assert cleaned_record["cleanup"]["disposition"] == "DESTROYED"
+    for kind, name in names:
+        assert exists(kind, name) == 1
+    assert restarted.stop(["rustfs"]).status == "ALREADY_STOPPED"
+
+
+def test_s17_standalone_multi_failure_and_recovery(tmp_path):
+    assert_runtime()
+    case = tmp_path / "s17"
+    case.mkdir()
+    repo = make_repo(case)
+    specs = {
+        "rustfs": spec_for("rustfs", export_prefix="RUSTFS_"),
+        "edge": spec_for("edge", export_prefix="EDGE_"),
+    }
+
+    class FailSecondCreateRunner:
+        def __init__(self, inner):
+            self.inner = inner
+            self.creates = 0
+
+        def run(self, argv, *, deadline: float):
+            if tuple(argv)[:1] == ("create",):
+                self.creates += 1
+                if self.creates == 2:
+                    return PodmanResult(125)
+            return self.inner.run(argv, deadline=deadline)
+
+    class RecordingDestroyProvider(PodmanComposeFixtureProvider):
+        def __init__(self):
+            super().__init__(runner=FailSecondCreateRunner(SubprocessPodmanRunner()))
+            self.destroy_order: list[str] = []
+
+        def destroy(self, spec, context):
+            self.destroy_order.append(spec.fixture_id)
+            return super().destroy(spec, context)
+
+    provider = RecordingDestroyProvider()
+    state = case / "standalone-state"
+    controller = _standalone_controller(
+        case, repo, specs, {"podman-compose": provider}, state=state,
+    )
+    with pytest.raises(FixtureLifecycleError) as exc:
+        controller.start(["rustfs", "edge"])
+    assert exc.value.code == "FIXTURE_PROVISION_FAILED"
+    operation_id = exc.value.operation_id
+    assert operation_id is not None
+    store = StandaloneStore(state)
+    operation = store.read_operation(operation_id)
+    records = [store.read_instance(item) for item in operation["instance_ids"]]
+    assert operation["phase"] == "CLEANED"
+    assert operation["error"]["code"] == "FIXTURE_PROVISION_FAILED"
+    assert provider.destroy_order == ["edge", "rustfs"]
+    assert all(record["phase"] == "CLEANED" for record in records)
+    for record in records:
+        binding = record["binding"]
+        for kind, name in (
+            ("container", binding["container_name"]),
+            ("network", binding["network_name"]),
+            ("volume", binding["volume_name"]),
+        ):
+            assert exists(kind, name) == 1
+
+    retry_provider = PodmanComposeFixtureProvider(runner=SubprocessPodmanRunner())
+    retry = _standalone_controller(
+        case, repo, specs, {"podman-compose": retry_provider}, state=state,
+    )
+    reconciled = retry.reconcile()
+    assert reconciled and all(result.cleaned for result in reconciled)
+    retried = retry.start(["rustfs", "edge"])
+    assert retried.operation_id != operation_id
+    retried_operation = store.read_operation(retried.operation_id)
+    assert retried_operation["phase"] == "READY"
+    assert set(retried_operation["instance_ids"]).isdisjoint(operation["instance_ids"])
+    for instance_id in retried_operation["instance_ids"]:
+        record = store.read_instance(instance_id)
+        for kind, key in (
+            ("container", "container_name"),
+            ("network", "network_name"),
+            ("volume", "volume_name"),
+        ):
+            assert exists(kind, record["binding"][key]) == 0
+    retry.stop(["rustfs", "edge"])
+    assert store.read_operation(retried.operation_id)["phase"] == "CLEANED"
+
+
+def test_s18_standalone_workflow_noninterference(tmp_path):
+    assert_runtime()
+    case = tmp_path / "s18"
+    case.mkdir()
+    repo = make_repo(case)
+    spec = spec_for("rustfs", export_prefix="RUSTFS_")
+
+    def prepare_workflow(state: Path, operation_id: str):
+        provider = PodmanComposeFixtureProvider(runner=SubprocessPodmanRunner())
+        manager = FixtureManager(
+            state_dir=state,
+            registry=FixtureRegistry(
+                {"podman-compose": provider}, v2_only={"podman-compose"},
+            ),
+        )
+        with engine.single_runner(state):
+            session = manager.prepare_v2(
+                operation_id=operation_id,
+                pr_id="S18",
+                stage="VERIFY",
+                fixture_ids=["rustfs"],
+                specs={"rustfs": spec},
+                selection=repo.selection(),
+                attestor=RestrictedComposeCompiler(),
+                allocator=TrustedBindingAllocator(_real_ports),
+            )
+        store = FixtureStore(state)
+        operation = store.read_operation(operation_id)
+        record = store.read_instance(operation["instance_ids"][0])
+        return provider, session, store, operation, record
+
+    workflow_state = case / "workflow-state"
+    workflow_provider, workflow_session, workflow_store, workflow_op, workflow_record = (
+        prepare_workflow(workflow_state, "S18-WORKFLOW")
+    )
+    workflow_proofs = capture_provider_proofs(workflow_record)
+    workflow_names = {
+        key: workflow_record["binding"][key]
+        for key in ("container_name", "network_name", "volume_name")
+    }
+    standalone_state = case / "standalone-state"
+    first_standalone_provider = PodmanComposeFixtureProvider(
+        runner=SubprocessPodmanRunner()
+    )
+    standalone = _standalone_controller(
+        case, repo, {"rustfs": spec},
+        {"podman-compose": first_standalone_provider}, state=standalone_state,
+    )
+    workflow_aborted = False
+    standalone_started: str | None = None
+    try:
+        # A workflow-owned logical ID is not visible as standalone ownership.
+        with pytest.raises(FixtureLifecycleError) as exc:
+            standalone.stop(["rustfs"])
+        assert exc.value.code == "FIXTURE_OPERATION_NOT_FOUND"
+        assert capture_provider_proofs(workflow_record) == workflow_proofs
+
+        # Standalone starts allocate distinct identities beside the workflow
+        # resource and stop only their own resources.
+        started = standalone.start(["rustfs"])
+        standalone_started = started.operation_id
+        store = StandaloneStore(standalone_state)
+        standalone_op = store.read_operation(started.operation_id)
+        standalone_record = store.read_instance(standalone_op["instance_ids"][0])
+        assert standalone_record["instance_id"] != workflow_record["instance_id"]
+        assert standalone_record["binding"]["container_name"] != workflow_names["container_name"]
+        assert capture_provider_proofs(workflow_record) == workflow_proofs
+        for kind, name in (
+            ("container", workflow_names["container_name"]),
+            ("network", workflow_names["network_name"]),
+            ("volume", workflow_names["volume_name"]),
+        ):
+            assert exists(kind, name) == 0
+        standalone.stop(["rustfs"])
+        standalone_started = None
+        assert capture_provider_proofs(workflow_record) == workflow_proofs
+        assert workflow_store.read_operation("S18-WORKFLOW")["phase"] == "READY"
+
+        with engine.single_runner(workflow_state):
+            workflow_session.abort()
+        workflow_aborted = True
+        for kind, name in (
+            ("container", workflow_names["container_name"]),
+            ("network", workflow_names["network_name"]),
+            ("volume", workflow_names["volume_name"]),
+        ):
+            assert exists(kind, name) == 1
+        assert workflow_store.read_operation("S18-WORKFLOW")["phase"] == "CLEANED"
+
+        # A fresh VERIFY operation never borrows an active standalone start.
+        restarted = standalone.start(["rustfs"])
+        standalone_started = restarted.operation_id
+        restarted_op = store.read_operation(restarted.operation_id)
+        restarted_record = store.read_instance(restarted_op["instance_ids"][0])
+        restarted_proofs = capture_provider_proofs(restarted_record)
+        fresh_state = case / "workflow-state-fresh"
+        fresh_provider, fresh_session, fresh_store, fresh_op, fresh_record = (
+            prepare_workflow(fresh_state, "S18-FRESH")
+        )
+        try:
+            assert fresh_op["stage"] == "VERIFY"
+            assert fresh_record["instance_id"] != restarted_record["instance_id"]
+            for key in ("container_name", "network_name", "volume_name"):
+                assert fresh_record["binding"][key] != restarted_record["binding"][key]
+            assert capture_provider_proofs(restarted_record) == restarted_proofs
+            fresh_proofs = capture_provider_proofs(fresh_record)
+            with engine.single_runner(fresh_state):
+                fresh_session.abort()
+            assert capture_provider_proofs(restarted_record) == restarted_proofs
+            cleanup_proved(fresh_proofs)
+            assert fresh_store.read_operation("S18-FRESH")["phase"] == "CLEANED"
+            assert store.read_operation(restarted.operation_id)["phase"] == "READY"
+            # Namespace/IDs never cross into the workflow journal.
+            assert workflow_store.read_operation(restarted.operation_id) is None
+        finally:
+            if fresh_store.read_operation("S18-FRESH")["phase"] != "CLEANED":
+                with engine.single_runner(fresh_state):
+                    fresh_session.abort()
+        standalone.stop(["rustfs"])
+        standalone_started = None
+    finally:
+        if not workflow_aborted:
+            with engine.single_runner(workflow_state):
+                workflow_session.abort()
+        if standalone_started is not None:
+            try:
+                standalone.stop(["rustfs"])
+            except Exception:
+                pass
+            store = StandaloneStore(standalone_state)
+            operation = store.read_operation(standalone_started)
+            if operation is not None and operation["phase"] != "CLEANED":
+                for instance_id in operation["instance_ids"]:
+                    record = store.read_instance(instance_id)
+                    if record is not None:
+                        cleanup_proved(capture_provider_proofs(record))
+        cleanup_proved(workflow_proofs)
+
+
+def test_s19_standalone_external_probe_only(tmp_path):
+    assert_runtime()
+    harness = HarnessRustFS()
+    try:
+        harness.start()
+        case = tmp_path / "s19"
+        case.mkdir()
+        repo = make_repo(case)
+        spec = _probe_only_external_spec()
+        ambient = {
+            "PROBE_ENDPOINT": harness.endpoint,
+            "PROBE_REGION": "us-east-1",
+            "PROBE_ACCESS_KEY": harness.access_key,
+            "PROBE_SECRET_KEY": harness.secret_key,
+        }
+        provider = ExternalFixtureProvider()
+        state = case / "standalone-state"
+        controller = _standalone_controller(
+            case, repo, {"probe": spec}, {"external": provider},
+            state=state, ambient=lambda: dict(ambient),
+        )
+        client = IndependentS3(
+            harness.endpoint, "us-east-1", harness.access_key, harness.secret_key,
+        )
+        assert client.list_buckets() == ()
+        result = controller.check(["probe"])
+        assert result.status == "CHECKED"
+        store = StandaloneStore(state)
+        operation = store.read_operation(result.operation_id)
+        record = store.read_instance(operation["instance_ids"][0])
+        assert operation["phase"] == "CLEANED"
+        assert operation["error"] is None
+        assert record["cleanup"] == {
+            "kind": "EXTERNAL", "destroyed": False, "disposition": "BORROWED_RELEASED",
+        }
+        assert client.list_buckets() == ()
+        assert harness.alive()
+        service_proofs = tuple(harness.proofs)
+        for proof in service_proofs:
+            assert _recheck(proof) is not None
+
+        # Wrong credentials fail closed without service administration.
+        ambient["PROBE_SECRET_KEY"] = "wrong-" + "0" * 40
+        with pytest.raises(FixtureLifecycleError) as exc:
+            controller.check(["probe"])
+        assert exc.value.code == "FIXTURE_READINESS_FAILED"
+        failed = store.read_operation(exc.value.operation_id)
+        failed_record = store.read_instance(failed["instance_ids"][0])
+        assert failed["error"]["code"] == "FIXTURE_READINESS_FAILED"
+        assert failed_record["cleanup"]["disposition"] == "BORROWED_RELEASED"
+        assert client.list_buckets() == ()
+        assert harness.alive()
+        for proof in service_proofs:
+            assert _recheck(proof) is not None
+
+        operations_before = len(store.operation_paths())
+        with pytest.raises(FixtureLifecycleError) as start_exc:
+            controller.start(["probe"])
+        assert start_exc.value.code == "FIXTURE_CONFIG_INVALID"
+        assert len(store.operation_paths()) == operations_before
+        with pytest.raises(FixtureLifecycleError) as stop_exc:
+            controller.stop(["probe"])
+        assert stop_exc.value.code in {
+            "FIXTURE_OWNERSHIP_INVALID", "FIXTURE_OPERATION_NOT_FOUND",
+        }
+        for proof in service_proofs:
+            assert _recheck(proof) is not None
+        assert client.list_buckets() == ()
+    finally:
+        harness.cleanup()
+
+
+def test_s20_standalone_crash_and_foreign_refusal(tmp_path):
+    assert_runtime()
+    foreign_network = create_test_resource(
+        "network", f"cg-foreign-s20-{unique_suffix()}-net",
+    )
+    foreign_volume = create_test_resource(
+        "volume", f"cg-foreign-s20-{unique_suffix()}-data",
+    )
+    foreign_proofs = [foreign_network, foreign_volume]
+    try:
+        expected = {
+            "intent": ("INTENT", "INTENT"),
+            "resource-create": ("INTENT", "PROVISIONING"),
+            "receipt": ("INTENT", "PROVISIONED"),
+            "cleanup": ("READY", "CLEANUP_PENDING"),
+        }
+        for fault, (op_phase, record_phase) in expected.items():
+            case = tmp_path / f"s20-{fault}"
+            case.mkdir()
+            repo = make_repo(case)
+            state = case / "standalone-state"
+            ports = unique_ports(2)
+            child = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tests" / "fixture_standalone_crash_child.py"),
+                    "--state", str(state),
+                    "--repo", str(repo.root),
+                    "--fixture-id", "rustfs",
+                    "--fault", fault,
+                    "--ports", ",".join(str(port) for port in ports),
+                ],
+                cwd=ROOT, capture_output=True, text=True, timeout=300,
+            )
+            assert child.returncode == 73, (fault, child.returncode)
+            store = StandaloneStore(state)
+            operation_paths = store.operation_paths()
+            assert len(operation_paths) == 1
+            operation_snapshot = json.loads(operation_paths[0].read_text())
+            operation_id = operation_snapshot["operation_id"]
+            operation = store.read_operation(operation_id)
+            record = store.read_instance(operation["instance_ids"][0])
+            assert operation["phase"] == op_phase, (fault, operation["phase"])
+            assert record["phase"] == record_phase, (fault, record["phase"])
+
+            provider = PodmanComposeFixtureProvider(
+                runner=SubprocessPodmanRunner(),
+            )
+            controller = _standalone_controller(
+                case, repo, {"rustfs": spec_for("rustfs", export_prefix="RUSTFS_")},
+                {"podman-compose": provider}, state=state,
+            )
+            results = controller.reconcile()
+            assert results and any(result.cleaned for result in results), (fault, results)
+            cleaned = store.read_operation(operation_id)
+            cleaned_record = store.read_instance(record["instance_id"])
+            assert cleaned["phase"] == "CLEANED", (fault, cleaned["phase"])
+            assert cleaned_record["phase"] == "CLEANED", (fault, cleaned_record["phase"])
+            binding = cleaned_record["binding"]
+            for kind, name in (
+                ("container", binding["container_name"]),
+                ("network", binding["network_name"]),
+                ("volume", binding["volume_name"]),
+            ):
+                assert exists(kind, name) == 1, (fault, kind)
+            for proof in foreign_proofs:
+                assert _recheck(proof) is not None
+
+        # Fail-closed foreign attachment retention: the owned resources and
+        # the foreign identity remain untouched while the claim is uncertain.
+        case = tmp_path / "s20-foreign"
+        case.mkdir()
+        repo = make_repo(case)
+        state = case / "standalone-state"
+        provider = PodmanComposeFixtureProvider(runner=SubprocessPodmanRunner())
+        controller = _standalone_controller(
+            case, repo, {"rustfs": spec_for("rustfs", export_prefix="RUSTFS_")},
+            {"podman-compose": provider}, state=state,
+        )
+        started = controller.start(["rustfs"])
+        store = StandaloneStore(state)
+        operation = store.read_operation(started.operation_id)
+        record = store.read_instance(operation["instance_ids"][0])
+        binding = record["binding"]
+        owned_proofs = capture_provider_proofs(record)
+        foreign_name = f"cg-foreign-s20-{unique_suffix()}-container"
+        image_id = image_identity()["Id"]
+        created = podman(
+            "create", "--name", foreign_name,
+            "--network", binding["network_name"],
+            "--volume", f"{binding['volume_name']}:/data/rustfs0",
+            "--label", "codegrinder.test.fixture=s20-foreign",
+            "--label", "codegrinder.test.kind=container",
+            image_id,
+        )
+        foreign_id = created.stdout.strip()
+        assert foreign_id
+        try:
+            with pytest.raises(FixtureLifecycleError):
+                controller.stop(["rustfs"])
+            saved = store.read_instance(record["instance_id"])
+            assert saved["phase"] in {"UNCERTAIN", "CLEANUP_PENDING"}
+            assert saved["phase"] != "CLEANED"
+            assert exists("container", foreign_id) == 0
+            assert exists("container", binding["container_name"]) == 0
+            assert exists("network", binding["network_name"]) == 0
+            assert exists("volume", binding["volume_name"]) == 0
+            for proof in foreign_proofs:
+                assert _recheck(proof) is not None
+        finally:
+            podman("rm", "-f", foreign_id, check=False)
+            cleanup_proved(owned_proofs)
+        assert exists("container", foreign_id) == 1
+        for proof in foreign_proofs:
+            assert _recheck(proof) is not None
+    finally:
+        cleanup_proved(foreign_proofs)

@@ -54,6 +54,8 @@ from codegrinder.fixture_spec import FixtureSpec, parse_fixture_specs
 from codegrinder.interfaces import CodingTask
 from codegrinder.recovery import process_status
 
+from fixture_decoder_support import exact_json_decoder_failure
+
 SECRET = "fixture-" + "sentinel-" + "9f3a7c"
 BOOT_ID = "12345678-1234-4234-8234-123456789abc"
 
@@ -1494,6 +1496,676 @@ def test_record_store_rejects_wide_permissions_and_missing_directories(env):
         assert results[0].code == "FIXTURE_RECORD_INVALID"
         assert env.compose.calls("inspect") == []
 
+
+
+# ---------------------------------------------------------------------------
+# Correction Cycle 4: decoder depth failures at fixture trust boundaries
+# ---------------------------------------------------------------------------
+
+
+def _max_json_container_depth(payload: bytes) -> int:
+    """Independent test oracle for maximum unquoted JSON container nesting."""
+    depth = maximum = 0
+    in_string = False
+    escaped = False
+    for byte in payload:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:
+                escaped = True
+            elif byte == 0x22:
+                in_string = False
+            continue
+        if byte == 0x22:
+            in_string = True
+        elif byte in (0x7B, 0x5B):
+            depth += 1
+            maximum = max(maximum, depth)
+        elif byte in (0x7D, 0x5D) and depth:
+            depth -= 1
+    return maximum
+
+
+def _journal_with_extra_field(record_bytes: bytes, key: bytes = b"zz-deep") -> bytes:
+    assert record_bytes.startswith(b"{") and record_bytes.endswith(b"\n}\n")
+    assert b'"' + key + b'":' not in record_bytes
+    fields = json.loads(record_bytes)
+    corrupted = record_bytes[:-3] + b',\n  "' + key + b'": 0\n}\n'
+    assert json.loads(corrupted) == {**fields, key.decode(): 0}
+    assert fixture_lifecycle._fixture_record_bytes(json.loads(corrupted)) == corrupted
+    assert len(corrupted) <= fixture_lifecycle._MAX_RECORD_BYTES
+    return corrupted
+
+
+def _journal_with_nested_extra(
+    record_bytes: bytes, *, container_depth: int, key: bytes = b"zz-deep"
+) -> bytes:
+    """Append an extra field reaching ``container_depth`` JSON containers.
+
+    The root object counts as the first container, so the array value itself
+    has ``container_depth - 1`` nested levels.
+    """
+    assert container_depth >= 2
+    nesting = container_depth - 1
+    nested = b"[" * nesting + b"0" + b"]" * nesting
+    assert len(nested) == 2 * nesting + 1
+    assert record_bytes.startswith(b"{") and record_bytes.endswith(b"\n}\n")
+    assert b'"' + key + b'":' not in record_bytes
+    corrupted = record_bytes[:-3] + b',\n  "' + key + b'": ' + nested + b'\n}\n'
+    assert len(corrupted) <= fixture_lifecycle._MAX_RECORD_BYTES
+    assert _max_json_container_depth(corrupted) == container_depth
+    return corrupted
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+def test_f1_deep_journal_record_read_maps_decoder_depth_to_invalid_record(
+    env, monkeypatch, kind
+):
+    store = FixtureStore(env.state)
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"alpha": external_spec()})
+        operation = read_operation(env, "D04-F-001-CODE")
+        instance = read_instances(env, "D04-F-001-CODE")[0]
+        if kind == "operation":
+            identifier = "D04-F-001-CODE"
+            path = store.operation_path(identifier)
+            read = store.read_operation
+            expected = operation
+        else:
+            identifier = instance["instance_id"]
+            path = store.instance_path(identifier)
+            read = store.read_instance
+            expected = instance
+        original = path.read_bytes()
+        assert json.loads(original) == expected
+        assert fixture_lifecycle._fixture_record_bytes(expected) == original
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert read(identifier) == expected
+        corrupted = _journal_with_extra_field(original)
+        sentinel = corrupted.decode("utf-8")
+        path.write_bytes(corrupted)
+        path.chmod(0o600)
+        with exact_json_decoder_failure(monkeypatch, sentinel) as hits:
+            with pytest.raises(FixtureRecordError) as caught:
+                read(identifier)
+            assert caught.value.code == "FIXTURE_RECORD_INVALID"
+            assert hits and all(value == sentinel for value in hits)
+            assert "zz-deep" not in str(caught.value)
+            assert sentinel not in str(caught.value)
+            assert path.read_bytes() == corrupted
+            assert path.stat().st_mode & 0o777 == 0o600
+        assert isinstance(json.loads(sentinel), dict)
+        path.write_bytes(original)
+        path.chmod(0o600)
+        assert read(identifier) == expected
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+@pytest.mark.parametrize("scope", ["explicit", "full"])
+def test_f1_deep_journal_record_blocks_workflow_recovery_without_effects(
+    env, monkeypatch, kind, scope
+):
+    # Setup two unfinished operations without having the second prepare
+    # reconcile the first. Recovery under test is restored immediately.
+    monkeypatch.setattr(FixtureRecovery, "reconcile", lambda self, **kwargs: ())
+    _crashed_intent(
+        env, specs={"container": owned_spec()}, operation_id="D04-F-001-CODE"
+    )
+    _crashed_intent(
+        env, specs={"container": owned_spec()}, operation_id="D04-F-002-CODE"
+    )
+    monkeypatch.undo()
+    store = FixtureStore(env.state)
+    affected_op = read_operation(env, "D04-F-001-CODE")
+    affected_inst = read_instances(env, "D04-F-001-CODE")[0]
+    affected_instance_id = affected_inst["instance_id"]
+    unrelated_instance_id = read_instances(env, "D04-F-002-CODE")[0]["instance_id"]
+    if kind == "operation":
+        path = store.operation_path("D04-F-001-CODE")
+    else:
+        path = store.instance_path(affected_instance_id)
+    original = path.read_bytes()
+    corrupted = _journal_with_extra_field(original)
+    sentinel = corrupted.decode("utf-8")
+    path.write_bytes(corrupted)
+    path.chmod(0o600)
+    affected_paths = [
+        store.operation_path("D04-F-001-CODE"),
+        store.instance_path(affected_instance_id),
+    ]
+    affected_before = {
+        item: (item.read_bytes(), item.stat().st_mode & 0o777)
+        for item in affected_paths
+    }
+    scratch = store.private / affected_instance_id
+
+    def tree_state() -> dict:
+        if not scratch.exists():
+            return {}
+        return {
+            item.relative_to(scratch): (
+                item.read_bytes() if item.is_file() else None,
+                item.stat().st_mode & 0o777,
+            )
+            for item in sorted(scratch.rglob("*"))
+        }
+
+    scratch_before = tree_state()
+    with exact_json_decoder_failure(monkeypatch, sentinel) as view_hits:
+        if kind == "instance":
+            view = store.redacted_operation("D04-F-001-CODE")
+            assert view["phase"] == FixturePhase.UNCERTAIN.value
+            assert view["error_code"] == "FIXTURE_RECORD_INVALID"
+        else:
+            with pytest.raises(FixtureRecordError) as view_exc:
+                store.redacted_operation("D04-F-001-CODE")
+            assert view_exc.value.code == "FIXTURE_RECORD_INVALID"
+        assert view_hits and all(value == sentinel for value in view_hits)
+    ledger_before = len(env.ledger)
+    with exact_json_decoder_failure(monkeypatch, sentinel) as reconcile_hits:
+        with engine.single_runner(env.state):
+            if scope == "explicit":
+                results = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+            else:
+                results = recovery_for(env).reconcile()
+            affected_results = [
+                result for result in results if result.operation_id == "D04-F-001-CODE"
+            ]
+            assert affected_results
+            assert all(
+                not result.cleaned
+                and result.phase == FixturePhase.UNCERTAIN.value
+                and result.code == "FIXTURE_RECORD_INVALID"
+                for result in affected_results
+            )
+            new_entries = env.ledger[ledger_before:]
+            if scope == "explicit":
+                assert new_entries == []
+            else:
+                unrelated_results = [
+                    result for result in results if result.operation_id == "D04-F-002-CODE"
+                ]
+                assert unrelated_results and unrelated_results[0].cleaned
+                assert any(
+                    unrelated_instance_id in repr(entry) for entry in new_entries
+                )
+            assert all(
+                affected_instance_id not in repr(entry) for entry in new_entries
+            )
+        assert reconcile_hits and all(value == sentinel for value in reconcile_hits)
+    for item, (data, mode) in affected_before.items():
+        assert item.read_bytes() == data
+        assert item.stat().st_mode & 0o777 == mode
+    assert tree_state() == scratch_before
+    assert isinstance(json.loads(sentinel), dict)
+    path.write_bytes(original)
+    path.chmod(0o600)
+    with engine.single_runner(env.state):
+        assert store.read_operation("D04-F-001-CODE") == affected_op
+        assert store.read_instance(affected_instance_id) == affected_inst
+        restored = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")
+        assert restored[0].cleaned
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+def test_bounded_nested_extra_journal_record_is_refused_without_effects(env, kind):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = read_operation(env, "D04-F-001-CODE")
+    instance = read_instances(env, "D04-F-001-CODE")[0]
+    if kind == "operation":
+        path = store.operation_path("D04-F-001-CODE")
+    else:
+        path = store.instance_path(instance["instance_id"])
+    original = path.read_bytes()
+    # Preserve the original hosted-CI regression shape: 120012 nested arrays
+    # below the document root (120013 total containers).
+    corrupted = _journal_with_nested_extra(original, container_depth=120013)
+    assert corrupted.count(b"[") - original.count(b"[") == 120012
+    assert corrupted.count(b"]") - original.count(b"]") == 120012
+    path.write_bytes(corrupted)
+    path.chmod(0o600)
+    ledger_before = list(env.ledger)
+
+    with pytest.raises(FixtureRecordError) as direct:
+        store._read_document(path)
+    assert direct.value.code == "FIXTURE_RECORD_INVALID"
+    assert direct.value.detail == "lifecycle record exceeds its nesting bound"
+    if kind == "operation":
+        with pytest.raises(FixtureRecordError) as read_error:
+            store.read_operation("D04-F-001-CODE")
+    else:
+        with pytest.raises(FixtureRecordError) as read_error:
+            store.read_instance(instance["instance_id"])
+    assert read_error.value.code == "FIXTURE_RECORD_INVALID"
+    if kind == "instance":
+        view = store.redacted_operation("D04-F-001-CODE")
+        assert view["phase"] == FixturePhase.UNCERTAIN.value
+        assert view["error_code"] == "FIXTURE_RECORD_INVALID"
+    else:
+        with pytest.raises(FixtureRecordError) as caught:
+            store.redacted_operation("D04-F-001-CODE")
+        assert caught.value.code == "FIXTURE_RECORD_INVALID"
+    with engine.single_runner(env.state):
+        results = recovery_for(env).reconcile()
+    affected = [
+        result for result in results
+        if result.operation_id in ("D04-F-001-CODE", None)
+    ]
+    assert affected
+    assert any(
+        not result.cleaned
+        and result.phase == FixturePhase.UNCERTAIN.value
+        and result.code == "FIXTURE_RECORD_INVALID"
+        for result in affected
+    )
+    assert path.read_bytes() == corrupted
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert env.ledger == ledger_before
+    path.write_bytes(original)
+    path.chmod(0o600)
+    assert store.read_operation("D04-F-001-CODE") == operation
+    assert store.read_instance(instance["instance_id"]) == instance
+    restored = store.redacted_operation("D04-F-001-CODE")
+    assert restored["phase"] == FixturePhase.READY.value
+    assert restored["error_code"] is None
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+def test_compact_nested_extra_journal_record_boundary(env, kind):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation = read_operation(env, "D04-F-001-CODE")
+    instance = read_instances(env, "D04-F-001-CODE")[0]
+    operation_id = "D04-F-001-CODE"
+    instance_id = instance["instance_id"]
+    if kind == "operation":
+        path = store.operation_path(operation_id)
+    else:
+        path = store.instance_path(instance_id)
+    original = path.read_bytes()
+
+    # A depth-128 extra v1 field remains readable and preserves READY state.
+    at_limit = _journal_with_nested_extra(original, container_depth=128)
+    assert isinstance(json.loads(at_limit), dict)
+    assert len(at_limit) <= fixture_lifecycle._MAX_RECORD_BYTES
+    path.write_bytes(at_limit)
+    path.chmod(0o600)
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert store._read_document(path) == json.loads(at_limit)
+    if kind == "operation":
+        assert store.read_operation(operation_id)["zz-deep"] == json.loads(at_limit)["zz-deep"]
+        assert store.read_instance(instance_id) == instance
+    else:
+        assert store.read_instance(instance_id)["zz-deep"] == json.loads(at_limit)["zz-deep"]
+        assert store.read_operation(operation_id) == operation
+    readable = store.redacted_operation(operation_id)
+    assert readable["phase"] == FixturePhase.READY.value
+    assert readable["error_code"] is None
+    assert all(item["phase"] == FixturePhase.READY.value for item in readable["fixtures"])
+
+    # A normally parseable depth-129 record must be refused at the reader.
+    over_limit = _journal_with_nested_extra(original, container_depth=129)
+    assert isinstance(json.loads(over_limit), dict)
+    assert len(over_limit) <= fixture_lifecycle._MAX_RECORD_BYTES
+    path.write_bytes(over_limit)
+    path.chmod(0o600)
+    ledger_before = list(env.ledger)
+    provider_calls_before = {
+        name: len(env.compose.calls(name)) for name in ("inspect", "provision", "destroy")
+    }
+    if kind == "operation":
+        with pytest.raises(FixtureRecordError) as caught:
+            store.redacted_operation(operation_id)
+        assert caught.value.code == "FIXTURE_RECORD_INVALID"
+    else:
+        view = store.redacted_operation(operation_id)
+        assert view["phase"] == FixturePhase.UNCERTAIN.value
+        assert view["error_code"] == "FIXTURE_RECORD_INVALID"
+    with pytest.raises(FixtureRecordError) as direct:
+        store._read_document(path)
+    assert direct.value.code == "FIXTURE_RECORD_INVALID"
+    assert direct.value.detail == "lifecycle record exceeds its nesting bound"
+    if kind == "operation":
+        with pytest.raises(FixtureRecordError) as read_error:
+            store.read_operation(operation_id)
+    else:
+        with pytest.raises(FixtureRecordError) as read_error:
+            store.read_instance(instance_id)
+    assert read_error.value.code == "FIXTURE_RECORD_INVALID"
+    with engine.single_runner(env.state):
+        explicit = recovery_for(env).reconcile(operation_id=operation_id)
+        full = recovery_for(env).reconcile()
+    assert len(explicit) == 1
+    assert explicit[0].phase == FixturePhase.UNCERTAIN.value
+    assert explicit[0].code == "FIXTURE_RECORD_INVALID"
+    assert not explicit[0].cleaned
+    affected_full = [item for item in full if item.operation_id == operation_id]
+    assert affected_full
+    assert all(
+        item.phase == FixturePhase.UNCERTAIN.value
+        and item.code == "FIXTURE_RECORD_INVALID"
+        and not item.cleaned
+        for item in affected_full
+    )
+    assert path.read_bytes() == over_limit
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert env.ledger == ledger_before
+    assert {
+        name: len(env.compose.calls(name)) for name in ("inspect", "provision", "destroy")
+    } == provider_calls_before
+    path.write_bytes(original)
+    path.chmod(0o600)
+    assert store._read_document(path) == json.loads(original)
+    restored = store.redacted_operation(operation_id)
+    assert restored["phase"] == FixturePhase.READY.value
+    assert restored["error_code"] is None
+    assert all(item["phase"] == FixturePhase.READY.value for item in restored["fixtures"])
+
+
+def test_record_nesting_ignores_strings_and_honors_escapes(env):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    operation_id = "D04-F-001-CODE"
+    path = store.operation_path(operation_id)
+    original = path.read_bytes()
+    assert _max_json_container_depth(original) < fixture_lifecycle._MAX_RECORD_NESTING
+    tricky = '\\"' + "[" * 200 + "{" * 200 + '\\\\"' + "\\"
+    shallow = (
+        original[:-3]
+        + b',\n  "zz-string": '
+        + json.dumps(tricky).encode("utf-8")
+        + b"\n}\n"
+    )
+    assert _max_json_container_depth(shallow) == _max_json_container_depth(original)
+    path.write_bytes(shallow)
+    path.chmod(0o600)
+    parsed = json.loads(shallow)
+    assert parsed["zz-string"] == tricky
+    assert store._read_document(path) == parsed
+    assert store.read_operation(operation_id) == parsed
+
+    deepest = (
+        original[:-3]
+        + b',\n  "zz-string": '
+        + json.dumps(tricky).encode("utf-8")
+        + b',\n  "zz-deep": '
+        + b"[" * 128 + b"0" + b"]" * 128
+        + b"\n}\n"
+    )
+    assert _max_json_container_depth(deepest) == 129
+    assert isinstance(json.loads(deepest), dict)
+    path.write_bytes(deepest)
+    path.chmod(0o600)
+    with pytest.raises(FixtureRecordError) as caught:
+        store._read_document(path)
+    assert caught.value.code == "FIXTURE_RECORD_INVALID"
+    assert caught.value.detail == "lifecycle record exceeds its nesting bound"
+
+    malformed = b'{"schema": "codegrinder.fixture.lifecycle/1",]'
+    path.write_bytes(malformed)
+    path.chmod(0o600)
+    with pytest.raises(FixtureRecordError) as syntax:
+        store._read_document(path)
+    assert syntax.value.code == "FIXTURE_RECORD_INVALID"
+    assert syntax.value.detail == "lifecycle record is not valid JSON"
+    path.write_bytes(original)
+    path.chmod(0o600)
+    assert store.read_operation(operation_id) == json.loads(original)
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+@pytest.mark.parametrize("scope", ["explicit", "full"])
+@pytest.mark.parametrize("container_depth", [129, 120013])
+def test_nested_extra_journal_record_blocks_recovery_with_unrelated_control(
+    env, monkeypatch, kind, scope, container_depth
+):
+    monkeypatch.setattr(FixtureRecovery, "reconcile", lambda self, **kwargs: ())
+    _crashed_intent(
+        env, specs={"container": owned_spec()}, operation_id="D04-F-001-CODE"
+    )
+    _crashed_intent(
+        env, specs={"container": owned_spec()}, operation_id="D04-F-002-CODE"
+    )
+    monkeypatch.undo()
+    store = FixtureStore(env.state)
+    affected_operation_id = "D04-F-001-CODE"
+    affected_op = read_operation(env, affected_operation_id)
+    affected_inst = read_instances(env, affected_operation_id)[0]
+    affected_instance_id = affected_inst["instance_id"]
+    unrelated_instance_id = read_instances(env, "D04-F-002-CODE")[0]["instance_id"]
+    if kind == "operation":
+        path = store.operation_path(affected_operation_id)
+    else:
+        path = store.instance_path(affected_instance_id)
+    original = path.read_bytes()
+    corrupted = _journal_with_nested_extra(
+        original, container_depth=container_depth
+    )
+    if container_depth == 129:
+        assert isinstance(json.loads(corrupted), dict)
+    path.write_bytes(corrupted)
+    path.chmod(0o600)
+    affected_paths = [
+        store.operation_path(affected_operation_id),
+        store.instance_path(affected_instance_id),
+    ]
+    affected_before = {
+        item: (item.read_bytes(), item.stat().st_mode & 0o777)
+        for item in affected_paths
+    }
+    scratch = store.private / affected_instance_id
+
+    def tree_state() -> dict:
+        if not scratch.exists():
+            return {}
+        return {
+            item.relative_to(scratch): (
+                item.read_bytes() if item.is_file() else None,
+                item.stat().st_mode & 0o777,
+            )
+            for item in sorted(scratch.rglob("*"))
+        }
+
+    scratch_before = tree_state()
+    ledger_before = list(env.ledger)
+    provider_calls_before = {
+        name: len(env.compose.calls(name))
+        for name in ("inspect", "provision", "destroy")
+    }
+    with engine.single_runner(env.state):
+        if scope == "explicit":
+            results = recovery_for(env).reconcile(operation_id=affected_operation_id)
+            assert len(results) == 1
+            affected_results = results
+        else:
+            results = recovery_for(env).reconcile()
+            affected_results = [
+                result for result in results
+                if result.operation_id == affected_operation_id
+            ]
+            assert affected_results
+            unrelated_results = [
+                result for result in results if result.operation_id == "D04-F-002-CODE"
+            ]
+            assert unrelated_results and unrelated_results[0].cleaned
+            new_entries = env.ledger[len(ledger_before):]
+            assert any(unrelated_instance_id in repr(entry) for entry in new_entries)
+            assert all(
+                affected_instance_id not in repr(entry) for entry in new_entries
+            )
+    assert all(
+        not result.cleaned
+        and result.phase == FixturePhase.UNCERTAIN.value
+        and result.code == "FIXTURE_RECORD_INVALID"
+        for result in affected_results
+    )
+    if scope == "explicit":
+        assert env.ledger == ledger_before
+    for item, (data, mode) in affected_before.items():
+        assert item.read_bytes() == data
+        assert item.stat().st_mode & 0o777 == mode
+    assert tree_state() == scratch_before
+    for name, before_count in provider_calls_before.items():
+        new_calls = env.compose.calls(name)[before_count:]
+        assert all(affected_instance_id not in repr(call) for call in new_calls), name
+    path.write_bytes(original)
+    path.chmod(0o600)
+    with engine.single_runner(env.state):
+        assert store.read_operation(affected_operation_id) == affected_op
+        assert store.read_instance(affected_instance_id) == affected_inst
+
+
+def _v2_lifecycle_env(tmp_path):
+    from test_fixture_trust import (
+        Clock as V2Clock,
+        FakeAllocator,
+        FakeAttestor,
+        FakeProvider as V2Provider,
+        make_repo as make_v2_repo,
+        manager_for as v2_manager_for,
+        prepare_v2,
+    )
+
+    state = tmp_path / "v2-state"
+    ledger: list = []
+    trusted_ledger: list = []
+    clock = V2Clock()
+    compose = V2Provider(ledger, "podman-compose", clock)
+    external = V2Provider(ledger, "external", clock)
+    env = types.SimpleNamespace(
+        tmp_path=tmp_path,
+        state=state,
+        ledger=ledger,
+        trusted_ledger=trusted_ledger,
+        clock=clock,
+        compose=compose,
+        external=external,
+        registry=FixtureRegistry({"podman-compose": compose, "external": external}),
+        attestor=FakeAttestor(trusted_ledger),
+        allocator=FakeAllocator(trusted_ledger),
+    )
+    repo, _commits = make_v2_repo(tmp_path)
+    with engine.single_runner(state):
+        prepare_v2(v2_manager_for(env), env, repo)
+    return env, FixtureStore(state)
+
+
+@pytest.mark.parametrize("kind", ["operation", "instance"])
+def test_v2_nested_extra_journal_record_uses_shared_boundary(tmp_path, kind):
+    env, store = _v2_lifecycle_env(tmp_path)
+    operation_id = "D04-F-001-CODE"
+    operation = store.read_operation(operation_id)
+    assert operation["schema"] == fixture_lifecycle.SCHEMA_V2
+    instance_id = operation["instance_ids"][0]
+    instance = store.read_instance(instance_id)
+    assert instance["schema"] == fixture_lifecycle.SCHEMA_V2
+    if kind == "operation":
+        path = store.operation_path(operation_id)
+    else:
+        path = store.instance_path(instance_id)
+    original = path.read_bytes()
+    assert _max_json_container_depth(original) < fixture_lifecycle._MAX_RECORD_NESTING
+
+    at_limit = _journal_with_nested_extra(original, container_depth=128)
+    assert _max_json_container_depth(at_limit) == 128
+    assert isinstance(json.loads(at_limit), dict)
+    path.write_bytes(at_limit)
+    path.chmod(0o600)
+    assert store._read_document(path) == json.loads(at_limit)
+
+    over_limit = _journal_with_nested_extra(original, container_depth=129)
+    assert _max_json_container_depth(over_limit) == 129
+    assert isinstance(json.loads(over_limit), dict)
+    path.write_bytes(over_limit)
+    path.chmod(0o600)
+    ledger_before = list(env.ledger)
+    with pytest.raises(FixtureRecordError) as direct:
+        store._read_document(path)
+    assert direct.value.code == "FIXTURE_RECORD_INVALID"
+    assert direct.value.detail == "lifecycle record exceeds its nesting bound"
+    if kind == "operation":
+        with pytest.raises(FixtureRecordError) as read_error:
+            store.read_operation(operation_id)
+        assert read_error.value.code == "FIXTURE_RECORD_INVALID"
+        with pytest.raises(FixtureRecordError) as view_error:
+            store.redacted_operation(operation_id)
+        assert view_error.value.code == "FIXTURE_RECORD_INVALID"
+    else:
+        with pytest.raises(FixtureRecordError) as read_error:
+            store.read_instance(instance_id)
+        assert read_error.value.code == "FIXTURE_RECORD_INVALID"
+        view = store.redacted_operation(operation_id)
+        assert view["phase"] == FixturePhase.UNCERTAIN.value
+        assert view["error_code"] == "FIXTURE_RECORD_INVALID"
+    with engine.single_runner(env.state):
+        explicit = FixtureRecovery(store=store, registry=env.registry).reconcile(
+            operation_id=operation_id
+        )
+        full = FixtureRecovery(store=store, registry=env.registry).reconcile()
+    affected_full = [
+        result for result in full if result.operation_id == operation_id
+    ]
+    assert len(explicit) == 1
+    assert affected_full
+    for result in (*explicit, *affected_full):
+        assert result.phase == FixturePhase.UNCERTAIN.value
+        assert result.code == "FIXTURE_RECORD_INVALID"
+        assert not result.cleaned
+    assert path.read_bytes() == over_limit
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert env.ledger == ledger_before
+    path.write_bytes(original)
+    path.chmod(0o600)
+    assert store.read_operation(operation_id) == operation
+    assert store.read_instance(instance_id) == instance
+
+
+def test_scratch_marker_decoder_depth_failure_is_unproven_without_cleanup(
+    env, monkeypatch
+):
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    store = FixtureStore(env.state)
+    record = read_instances(env, "D04-F-001-CODE")[0]
+    marker_path = (
+        store.private / record["instance_id"] / fixture_lifecycle._SCRATCH_MARKER
+    )
+    marker_bytes = marker_path.read_bytes()
+    assert (
+        fixture_lifecycle._scratch_state(store, record)
+        is fixture_lifecycle._ScratchState.OWNED
+    )
+    original_loads = json.loads
+    calls: list[str] = []
+    marker_text = marker_bytes.decode("utf-8")
+
+    def marker_recursion(value):
+        if value == marker_text:
+            calls.append(value)
+            raise RecursionError("synthetic marker depth")
+        return original_loads(value)
+
+    monkeypatch.setattr(fixture_lifecycle.json, "loads", marker_recursion)
+    assert (
+        fixture_lifecycle._scratch_state(store, record)
+        is fixture_lifecycle._ScratchState.UNPROVEN
+    )
+    assert calls and all(value == marker_text for value in calls)
+    assert fixture_lifecycle._private_path_present(store, record) is True
+    ledger_before = list(env.ledger)
+    with engine.single_runner(env.state):
+        result = recovery_for(env).reconcile(operation_id="D04-F-001-CODE")[0]
+    assert result.code == "FIXTURE_RECORD_INVALID"
+    assert result.phase == FixturePhase.UNCERTAIN.value
+    assert not result.cleaned
+    assert marker_path.read_bytes() == marker_bytes
+    assert env.ledger == ledger_before
+    assert store.read_instance(record["instance_id"])["phase"] != FixturePhase.CLEANED.value
 
 def test_operation_identity_reuse_is_rejected(env):
     with engine.single_runner(env.state):
@@ -6447,3 +7119,110 @@ def test_fixture_coding_bridge_surviving_descendant_or_unknown_identity_retains(
                 os.killpg(child.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def test_f1_registry_provider_for_requires_typed_declared_schema():
+    ledger: list = []
+    external = FakeProvider(ledger, "external")
+    compose = FakeProvider(ledger, "podman-compose")
+    registry = FixtureRegistry(
+        {"external": external, "podman-compose": compose},
+        v2_only={"podman-compose"},
+    )
+    assert registry.provider_for("external") is external
+    for schema in (SCHEMA, fixture_lifecycle.SCHEMA_V2, fixture_lifecycle.STANDALONE_SCHEMA):
+        assert registry.provider_for("external", schema=schema) is external
+    for schema in (fixture_lifecycle.SCHEMA_V2, fixture_lifecycle.STANDALONE_SCHEMA):
+        assert registry.provider_for("podman-compose", schema=schema) is compose
+    with pytest.raises(FixtureLifecycleError) as concrete_v1:
+        registry.provider_for("podman-compose", schema=SCHEMA)
+    assert concrete_v1.value.code == "FIXTURE_PROVIDER_UNAVAILABLE"
+    external_v2_only = FixtureRegistry({"external": external}, v2_only={"external"})
+    with pytest.raises(FixtureLifecycleError) as external_v1:
+        external_v2_only.provider_for("external", schema=SCHEMA)
+    assert external_v1.value.code == "FIXTURE_PROVIDER_UNAVAILABLE"
+    for schema in ([], {}, ["LEAK_SCHEMA"], {"token": "LEAK_SCHEMA"}, "unknown", None, 7):
+        for name in ("external", "podman-compose"):
+            with pytest.raises(FixtureLifecycleError) as exc:
+                registry.provider_for(name, schema=schema)
+            assert exc.value.code == "FIXTURE_PROVIDER_UNAVAILABLE"
+            assert "LEAK_SCHEMA" not in str(exc.value)
+        with pytest.raises(FixtureLifecycleError) as exc:
+            external_v2_only.provider_for("external", schema=schema)
+        assert exc.value.code == "FIXTURE_PROVIDER_UNAVAILABLE"
+        assert "LEAK_SCHEMA" not in str(exc.value)
+    assert ledger == []
+
+
+@pytest.mark.parametrize("record_kind", ["operation", "instance"])
+@pytest.mark.parametrize(
+    "bad_schema", [["private-schema-marker"], {"private-schema-marker": True}]
+)
+def test_f1_untyped_schema_workflow_journal_reads_and_recovery(
+    env, record_kind, bad_schema,
+):
+    store, other_id, _ = _scratch_free_cleaned(
+        env, operation_id="D04-G-001-VERIFY", pr_id="D04-G", stage="VERIFY",
+    )
+    with engine.single_runner(env.state):
+        prepare(manager_for(env), env, specs={"container": owned_spec()})
+    operation_id = "D04-F-001-CODE"
+    operation = store.read_operation(operation_id)
+    instance_id = operation["instance_ids"][0]
+    instance = store.read_instance(instance_id)
+    assert operation["schema"] == SCHEMA
+    assert instance["schema"] == SCHEMA
+    if record_kind == "operation":
+        path = store.operation_path(operation_id)
+        record = operation
+
+        def read():
+            return store.read_operation(operation_id)
+    else:
+        path = store.instance_path(instance_id)
+        record = instance
+
+        def read():
+            return store.read_instance(instance_id)
+    record["schema"] = bad_schema
+    atomic_json(path, record)
+    with pytest.raises(FixtureRecordError) as direct:
+        read()
+    assert direct.value.code == "FIXTURE_RECORD_INVALID"
+    assert "private-schema-marker" not in str(direct.value)
+
+    before = _journal_bytes(store)
+    ledger = list(env.ledger)
+    scratch = store.private / instance_id
+    assert scratch.is_dir()
+    if record_kind == "operation":
+        with pytest.raises(FixtureRecordError) as view_error:
+            store.redacted_operation(operation_id)
+        assert view_error.value.code == "FIXTURE_RECORD_INVALID"
+    else:
+        view = store.redacted_operation(operation_id)
+        assert view["phase"] == "UNCERTAIN"
+        assert view["error_code"] == "FIXTURE_RECORD_INVALID"
+        assert view["fixtures"][0]["error_code"] == "FIXTURE_RECORD_INVALID"
+
+    observed = []
+    with engine.single_runner(env.state):
+        explicit = recovery_for(
+            env, observe=lambda identity: observed.append(identity) or "EXITED",
+        ).reconcile(operation_id=operation_id)
+        full = recovery_for(
+            env, observe=lambda identity: observed.append(identity) or "EXITED",
+        ).reconcile()
+    affected = [result for result in full if result.operation_id == operation_id]
+    assert len(explicit) == len(affected) == 1
+    for result in (*explicit, *affected):
+        assert result.phase == "UNCERTAIN"
+        assert result.code == "FIXTURE_RECORD_INVALID"
+        assert not result.cleaned
+        assert "private-schema-marker" not in repr(result)
+        assert "TypeError" not in repr(result)
+    assert any(result.operation_id == other_id and result.cleaned for result in full)
+    assert _journal_bytes(store) == before
+    assert env.ledger == ledger
+    assert observed == []
+    assert scratch.is_dir()

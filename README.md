@@ -15,7 +15,12 @@ FIXTURE-05 adds `--fixtures IDS` parsing to `grind run` and `grind resume`.
 With an explicitly injected internal runtime, the additive, stably deduplicated
 fixture selection is persisted per PR Cycle. Public fixture-enabled `run` and
 `resume` refuse with `FIXTURE_EXECUTION_UNAVAILABLE` before workflow state or
-fixture effects.
+fixture effects. FIXTURE-05-B adds the standalone operator parser and internal
+controller: `grind fixtures list` is public and read-only, while public
+`check`, `start`, `stop` and `status` remain unavailable until FIXTURE-06-B.
+Standalone operations keep a separate repo-wide journal, lock, saved pins and
+version-3 operator receipts, and the host-only
+`scripts/qualify-fixtures-e2e.sh` gate now also requires S15-S20.
 
 The separate [assessment architecture](docs/ASSESSMENT_ARCHITECTURE.md) and
 [assessment roadmap](docs/roadmap/assessment/ROADMAP.md) describe the planned

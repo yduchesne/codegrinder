@@ -75,7 +75,14 @@ from .recovery import process_identity, process_status
 SCHEMA = "codegrinder.fixture.lifecycle/1"
 SCHEMA_V1 = SCHEMA
 SCHEMA_V2 = "codegrinder.fixture.lifecycle/2"
+STANDALONE_SCHEMA = "codegrinder.fixture.standalone/1"
 SCHEMAS = frozenset({SCHEMA_V1, SCHEMA_V2})
+READ_SCHEMAS = SCHEMAS | frozenset({STANDALONE_SCHEMA})
+
+
+def _declared_read_schema(value: object) -> bool:
+    """Return True only for a declared schema string; malformed values are not members."""
+    return isinstance(value, str) and value in READ_SCHEMAS
 OPERATION_PURPOSE = "WORKFLOW"
 PROVIDER_NAMES = ("external", "podman-compose")
 WORKFLOW_STAGES = frozenset({"CODE", "CODE_FIXUP", "VERIFY"})
@@ -92,6 +99,7 @@ _SAFE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _START_TICKS = re.compile(r"[0-9]{1,20}")
 _MAX_RECORD_BYTES = 1 << 20
+_MAX_RECORD_NESTING = 128
 _SCRATCH_MARKER = ".codegrinder-owner"
 _SCRATCH_MARKER_PENDING = ".codegrinder-owner.pending"
 _MAX_MARKER_BYTES = 512
@@ -105,6 +113,7 @@ _SAFE_ERROR_CODES = frozenset({
     "FIXTURE_CLEANUP_INCOMPLETE",
     "FIXTURE_CLEANUP_UNCERTAIN",
     "FIXTURE_CONFIG_INVALID",
+    "FIXTURE_EXECUTION_UNAVAILABLE",
     "FIXTURE_EXPORT_MISMATCH",
     "FIXTURE_IDENTITY_MISMATCH",
     "FIXTURE_INTERRUPTED",
@@ -121,6 +130,7 @@ _SAFE_ERROR_CODES = frozenset({
     "FIXTURE_READINESS_FAILED",
     "FIXTURE_RECORD_INVALID",
     "FIXTURE_RECOVERY_REQUIRED",
+    "FIXTURE_SELECTION_INVALID",
     "FIXTURE_SESSION_STALE",
     "FIXTURE_SOURCE_INVALID",
     "FIXTURE_SOURCE_UNAVAILABLE",
@@ -221,6 +231,35 @@ def _record_error(reason: str = "record does not match the lifecycle schema") ->
     return FixtureRecordError("FIXTURE_RECORD_INVALID: " + reason)
 
 
+def _reject_excessive_record_nesting(payload: bytes) -> None:
+    """Bound JSON container depth before decoding can allocate unsafe trees.
+
+    The byte scan only tracks container brackets outside JSON strings, with
+    backslash escapes honored so string content cannot affect nesting. Syntax
+    validation remains the decoder's responsibility.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for byte in payload:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:  # backslash
+                escaped = True
+            elif byte == 0x22:  # double quote
+                in_string = False
+            continue
+        if byte == 0x22:
+            in_string = True
+        elif byte in (0x7B, 0x5B):  # { or [
+            depth += 1
+            if depth > _MAX_RECORD_NESTING:
+                raise _record_error("lifecycle record exceeds its nesting bound")
+        elif byte in (0x7D, 0x5D) and depth:  # } or ]
+            depth -= 1
+
+
 def _directory_error(reason: str) -> _FixtureDirectoryError:
     return _FixtureDirectoryError("FIXTURE_RECORD_INVALID: " + reason)
 
@@ -300,7 +339,7 @@ def _owned_declaration_pins(
     record: Mapping[str, object],
 ) -> tuple[Mapping[str, object] | None, Mapping[str, object] | None]:
     """Return the frozen owned readiness/export declaration from a v2 record."""
-    if record.get("schema") != SCHEMA_V2 or record.get("provider") != "podman-compose":
+    if record.get("schema") not in (SCHEMA_V2, STANDALONE_SCHEMA) or record.get("provider") != "podman-compose":
         return None, None
     snapshot = record.get("spec")
     if not isinstance(snapshot, Mapping):
@@ -481,7 +520,7 @@ class FixtureRegistry:
     def provider_for(self, name: object, *, schema: object = SCHEMA_V1) -> FixtureProvider:
         if not isinstance(name, str) or name not in PROVIDER_NAMES:
             raise FixtureLifecycleError("FIXTURE_PROVIDER_UNAVAILABLE: provider is not declared")
-        if schema not in SCHEMAS:
+        if not _declared_read_schema(schema):
             raise FixtureLifecycleError("FIXTURE_PROVIDER_UNAVAILABLE: provider evidence schema is not declared")
         if schema == SCHEMA_V1 and name in self._v2_only:
             raise FixtureLifecycleError(
@@ -650,7 +689,7 @@ def _validate_cleanup(ownership: FixtureOwnership, cleanup: object) -> dict | No
     kind, destroyed, disposition = cleanup["kind"], cleanup["destroyed"], cleanup["disposition"]
     if type(destroyed) is not bool or not isinstance(kind, str) or not isinstance(disposition, str):
         raise _record_error("instance cleanup evidence is malformed")
-    if ownership is FixtureOwnership.ATTEMPT:
+    if ownership in (FixtureOwnership.ATTEMPT, FixtureOwnership.OPERATOR):
         allowed = {
             ("OWNED", False, "ABSENT"): _OWNED_ABSENT,
             ("OWNED", True, "DESTROYED"): _OWNED_DESTROYED,
@@ -1338,11 +1377,13 @@ class FixtureStore:
             os.close(descriptor)
         except OSError:
             raise _record_error("lifecycle record is unreadable") from None
+        payload = b"".join(blocks)
+        _reject_excessive_record_nesting(payload)
         try:
-            value = json.loads(b"".join(blocks).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            value = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             raise _record_error("lifecycle record is not valid JSON") from None
-        if not isinstance(value, dict) or value.get("schema") not in SCHEMAS:
+        if not isinstance(value, dict) or not _declared_read_schema(value.get("schema")):
             raise _record_error("lifecycle record does not match the lifecycle schema")
         return value
 
@@ -1678,7 +1719,7 @@ def _scratch_state(store: FixtureStore, record: dict) -> _ScratchState:
                 os.close(descriptor)
             try:
                 marker = json.loads(data.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
                 return _ScratchState.UNPROVEN
             if (type(marker) is not dict
                 or set(marker) != {"version", "operation_id", "instance_id", "st_dev", "st_ino"}
@@ -1734,7 +1775,7 @@ def _remove_private_directory(store: FixtureStore, record: dict) -> None:
 
 
 def _v2_owned_record(record: Mapping[str, object]) -> bool:
-    return record.get("schema") == SCHEMA_V2 and record.get("provider") == "podman-compose"
+    return record.get("schema") in (SCHEMA_V2, STANDALONE_SCHEMA) and record.get("provider") == "podman-compose"
 
 
 def _validate_fixture_set(

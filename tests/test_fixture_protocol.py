@@ -676,6 +676,42 @@ def test_f1b_worker_timely_complete_success_is_accepted(monkeypatch):
     assert process.communications and process.communications[0][0] is not None
 
 
+def test_worker_result_decoder_depth_failure_is_safe_probe_error(monkeypatch):
+    clock = ManualClock()
+    valid = b'{"code":"OK","ok":true,"version":1}'
+    process = FakeWorkerProcess(clock, result=valid)
+    monkeypatch.setattr(
+        fixture_probes.subprocess, "Popen", lambda *args, **kwargs: process
+    )
+    _run_worker({}, deadline=clock() + 1.0, clock=clock)
+    assert process.returncode == 0
+
+    payload = b'{"code":"OK","ok":true,"version":1,"sentinel":"fixture-deep-secret"}'
+    assert len(payload) <= fixture_probes._MAX_RESULT_BYTES
+    original_loads = fixture_probes.json.loads
+    seen: list[str] = []
+    payload_text = payload.decode("utf-8")
+
+    def result_recursion(value):
+        if value == payload_text:
+            seen.append(value)
+            raise RecursionError("synthetic worker depth")
+        return original_loads(value)
+
+    monkeypatch.setattr(fixture_probes.json, "loads", result_recursion)
+    failed = FakeWorkerProcess(clock, result=payload)
+    monkeypatch.setattr(
+        fixture_probes.subprocess, "Popen", lambda *args, **kwargs: failed
+    )
+    with pytest.raises(FixtureProbeError) as caught:
+        _run_worker({}, deadline=clock() + 1.0, clock=clock)
+    assert caught.value.code == "FIXTURE_READINESS_FAILED"
+    assert seen == [payload_text]
+    assert "fixture-deep-secret" not in str(caught.value)
+    assert "fixture-deep-secret" not in repr(caught.value)
+    assert failed.returncode == 0
+
+
 @pytest.mark.parametrize("timeout", [True, "5", 0, -1, 4000])
 def test_worker_request_timeout_bounds(timeout):
     with pytest.raises(FixtureProbeError):

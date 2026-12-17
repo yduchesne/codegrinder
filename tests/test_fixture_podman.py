@@ -37,6 +37,7 @@ from codegrinder.fixture_probes import FixtureProbeError
 from codegrinder.fixture_provider import FixtureContext, FixtureOwnership, FixtureStatus
 from codegrinder.fixture_spec import FixtureSpec
 
+from fixture_decoder_support import exact_json_decoder_failure
 from fixture_podman_support import (
     CANONICAL_IMAGE,
     FakePodman,
@@ -1992,6 +1993,361 @@ def test_u6_gate_rejects_zero_collection_missing_id_skip_and_failure(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+
+# ---------------------------------------------------------------------------
+# Correction Cycle 4: bounded decoder depth failure at provider boundaries
+# ---------------------------------------------------------------------------
+
+
+def _json_list_sentinel_bytes() -> bytes:
+    payload = b'["decoder-sentinel-000000"]'
+    assert json.loads(payload) == ["decoder-sentinel-000000"]
+    return payload
+
+
+def _bounded_nested_json_array_bytes() -> bytes:
+    depth = 120000
+    payload = b"[" * depth + b"0" + b"]" * depth
+    assert len(payload) == 240001
+    return payload
+
+
+class _OverrideOutputRunner:
+    """Return a synthetic successful stdout for selected commands."""
+
+    def __init__(self, delegate: FakePodman, selector):
+        self.delegate = delegate
+        self.selector = selector
+        self.overridden: list[tuple[tuple[str, ...], int]] = []
+
+    def run(self, argv, *, deadline: float) -> fixture_podman.PodmanResult:
+        command = tuple(argv)
+        result = self.delegate.run(command, deadline=deadline)
+        if result.returncode == 0:
+            payload = self.selector(command, result, self)
+            if payload is not None:
+                self.overridden.append((command, len(self.delegate.calls) - 1))
+                return fixture_podman.PodmanResult(result.returncode, payload)
+        return result
+
+
+def _manager_with_runner(tmp_path, runner):
+    spec = spec_for()
+    provider = PodmanComposeFixtureProvider(runner=runner)
+    state = tmp_path / "state"
+    manager = FixtureManager(state_dir=state, registry=registry(provider))
+    return spec, provider, manager, state
+
+
+def _prepare_v2(manager, repo, spec):
+    from codegrinder.fixture_compose import (
+        RestrictedComposeCompiler,
+        TrustedBindingAllocator,
+    )
+
+    return manager.prepare_v2(
+        operation_id=OPERATION,
+        pr_id=PR_ID,
+        stage=STAGE,
+        fixture_ids=[spec.fixture_id],
+        specs={spec.fixture_id: spec},
+        selection=repo.selection(),
+        attestor=RestrictedComposeCompiler(),
+        allocator=TrustedBindingAllocator(lambda variables: default_ports(variables)),
+    )
+
+
+def test_f2_json_list_valid_control_and_deep_decoder_mapping(monkeypatch):
+    assert fixture_podman._json_list(
+        b'[{"Id":"ok"}]', "inspect"
+    ) == [{"Id": "ok"}]
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
+    with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+        with pytest.raises(fixture_podman._VerificationError) as exc:
+            fixture_podman._json_list(sentinel, "inspect")
+        assert hits == [sentinel_text]
+        assert "not valid JSON" in str(exc.value)
+        assert "000000" not in str(exc.value)
+        assert sentinel_text not in str(exc.value)
+    assert fixture_podman._json_list(sentinel, "inspect") == [
+        "decoder-sentinel-000000"
+    ]
+
+
+def test_f2_deep_image_inspect_fails_before_create(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
+    runner = _OverrideOutputRunner(
+        fake,
+        lambda command, _result, _runner: (
+            sentinel if command[:2] == ("image", "inspect") else None
+        ),
+    )
+    spec, _provider, manager, state = _manager_with_runner(tmp_path, runner)
+    with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+        with engine.single_runner(state):
+            with pytest.raises(FixturePreparationError) as caught:
+                _prepare_v2(manager, repo, spec)
+    assert hits and all(value == sentinel_text for value in hits)
+    assert caught.value.code == "FIXTURE_PROVISION_FAILED"
+    assert runner.overridden
+    assert fake.mutations() == []
+    assert fake.commands("create") == []
+    assert fake.commands("start") == []
+
+
+def test_f2_deep_post_start_inspect_maps_to_provision_failure(
+    tmp_path, monkeypatch
+):
+    spec, context, _authority, _credentials = _helper_authority(tmp_path)
+    fake = FakePodman()
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
+    state = {"started": False}
+
+    def selector(command, result, _runner):
+        if command[:1] == ("start",) and result.returncode == 0:
+            state["started"] = True
+            return None
+        if (
+            state["started"]
+            and command[:2] == ("container", "inspect")
+            and result.returncode == 0
+        ):
+            return sentinel
+        return None
+
+    runner = _OverrideOutputRunner(fake, selector)
+    provider = PodmanComposeFixtureProvider(runner=runner)
+    receipt_path = context.private_directory / "fixture-receipt.json"
+    with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+        with pytest.raises(FixtureLifecycleError) as caught:
+            provider.provision(spec, context)
+    assert hits and all(value == sentinel_text for value in hits)
+    assert caught.value.code == "FIXTURE_PROVISION_FAILED"
+    assert runner.overridden
+    assert all(
+        command[:2] == ("container", "inspect")
+        for command, _index in runner.overridden
+    )
+    failed_index = runner.overridden[0][1]
+    assert fake.calls[failed_index + 1:] == []
+    assert fake.commands("stop") == []
+    assert not any(
+        command[:2] in (("container", "rm"), ("network", "rm"), ("volume", "rm"))
+        for command in fake.calls
+    )
+    assert receipt_path.is_file()
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["version"] == 2
+    assert {entry["kind"] for entry in receipt["resources"]} == {
+        "volume",
+        "network",
+        "container",
+    }
+    assert receipt["pending"] is None
+
+
+def test_f2_deep_post_start_inspect_manager_retains_uncertain_receipt(
+    tmp_path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
+    state = {"started": False}
+
+    def selector(command, result, _runner):
+        if command[:1] == ("start",) and result.returncode == 0:
+            state["started"] = True
+            return None
+        if (
+            state["started"]
+            and command[:2] == ("container", "inspect")
+            and result.returncode == 0
+        ):
+            return sentinel
+        return None
+
+    runner = _OverrideOutputRunner(fake, selector)
+    spec, _provider, manager, state_dir = _manager_with_runner(tmp_path, runner)
+    with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+        with engine.single_runner(state_dir):
+            with pytest.raises(FixturePreparationError) as caught:
+                _prepare_v2(manager, repo, spec)
+    assert hits and all(value == sentinel_text for value in hits)
+    assert caught.value.code == "FIXTURE_PROVISION_FAILED"
+    assert caught.value.cleanup_phase == FixturePhase.UNCERTAIN.value
+    assert fake.commands("stop") == []
+    assert not any(
+        command[:2] in (("container", "rm"), ("network", "rm"), ("volume", "rm"))
+        for command in fake.calls
+    )
+    store = FixtureStore(state_dir)
+    operation = store.read_operation(OPERATION)
+    assert operation is not None
+    record = store.read_instance(operation["instance_ids"][0])
+    assert record is not None
+    assert record["phase"] != FixturePhase.CLEANED.value
+    receipt_path = (
+        Path(record["context"]["private_directory"]) / "fixture-receipt.json"
+    )
+    assert receipt_path.is_file()
+    assert json.loads(receipt_path.read_text())["version"] == 2
+
+
+def test_f2_deep_live_inspection_returns_unknown_without_effects(
+    tmp_path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        context = prepared.manager._context(prepared.record, 60)
+        runner = _OverrideOutputRunner(
+            fake,
+            lambda command, _result, _runner: (
+                sentinel if command[:2] == ("container", "inspect") else None
+            ),
+        )
+        provider = PodmanComposeFixtureProvider(runner=runner)
+        start = len(fake.calls)
+        with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+            assert provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        assert hits and all(value == sentinel_text for value in hits)
+        assert runner.overridden
+        _assert_no_destructive_effect(fake, start)
+
+
+def test_f2_deep_readiness_inspection_maps_to_readiness_failure(
+    tmp_path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        context = prepared.manager._context(prepared.record, 60)
+        handle = fixture_lifecycle._restore_handle(prepared.record["handle"])
+        runner = _OverrideOutputRunner(
+            fake,
+            lambda command, _result, _runner: (
+                sentinel if command[:2] == ("container", "inspect") else None
+            ),
+        )
+        provider = PodmanComposeFixtureProvider(runner=runner)
+        start = len(fake.calls)
+        with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+            with pytest.raises(FixtureLifecycleError) as caught:
+                provider.await_ready(handle, context)
+        assert hits and all(value == sentinel_text for value in hits)
+        assert caught.value.code == "FIXTURE_READINESS_FAILED"
+        assert runner.overridden
+        _assert_no_destructive_effect(fake, start)
+
+
+@pytest.mark.parametrize("kind", ["network", "volume"])
+def test_f2_deep_consumer_query_refuses_cleanup_without_stop_or_remove(
+    tmp_path, monkeypatch, kind
+):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    sentinel = _json_list_sentinel_bytes()
+    sentinel_text = sentinel.decode("utf-8")
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        context = prepared.manager._context(prepared.record, 60)
+        container, network, volume = _owned_names(prepared.record)
+        needle = f"network={network}" if kind == "network" else f"volume={volume}"
+        runner = _OverrideOutputRunner(
+            fake,
+            lambda command, _result, _runner: (
+                sentinel
+                if command[:1] == ("ps",) and needle in command
+                else None
+            ),
+        )
+        provider = PodmanComposeFixtureProvider(runner=runner)
+        start = len(fake.calls)
+        with exact_json_decoder_failure(monkeypatch, sentinel_text) as hits:
+            with pytest.raises(FixtureLifecycleError) as caught:
+                provider.destroy(prepared.spec, context)
+        assert hits and all(value == sentinel_text for value in hits)
+        assert caught.value.code == "FIXTURE_CLEANUP_UNCERTAIN"
+        assert runner.overridden
+        _assert_no_destructive_effect(fake, start)
+        assert fake.commands("stop") == []
+        assert container in fake.containers
+        assert network in fake.networks
+        assert volume in fake.volumes
+
+
+def test_f2_bounded_nested_list_caller_refuses_without_effects(tmp_path):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    nested = _bounded_nested_json_array_bytes()
+    runner = _OverrideOutputRunner(
+        fake,
+        lambda command, _result, _runner: (
+            nested if command[:2] == ("image", "inspect") else None
+        ),
+    )
+    spec, _provider, manager, state = _manager_with_runner(tmp_path, runner)
+    with engine.single_runner(state):
+        with pytest.raises(FixturePreparationError) as caught:
+            _prepare_v2(manager, repo, spec)
+    assert caught.value.code == "FIXTURE_PROVISION_FAILED"
+    assert runner.overridden
+    assert fake.mutations() == []
+    assert fake.commands("create") == []
+    assert fake.commands("start") == []
+
+
+def test_a1_deep_receipt_decoder_failure_refuses_inspection_and_cleanup(
+    tmp_path, monkeypatch
+):
+    repo = make_repo(tmp_path)
+    fake = FakePodman()
+    state = tmp_path / "state"
+    with engine.single_runner(state):
+        prepared = prepare_one(tmp_path, repo, fake)
+        context = prepared.manager._context(prepared.record, 60)
+        receipt_path = prepared.scratch / "fixture-receipt.json"
+        receipt_bytes = receipt_path.read_bytes()
+        assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.READY
+        original_loads = json.loads
+        calls: list[str] = []
+        receipt_text = receipt_bytes.decode("utf-8")
+
+        def receipt_recursion(value):
+            if value == receipt_text:
+                calls.append(value)
+                raise RecursionError("synthetic receipt depth")
+            return original_loads(value)
+
+        monkeypatch.setattr(fixture_podman.json, "loads", receipt_recursion)
+        authority = fixture_podman._attested_authority(prepared.spec, context)
+        with pytest.raises(fixture_podman._EvidenceError) as direct:
+            fixture_podman._read_receipt(context, authority)
+        assert "synthetic" not in str(direct.value)
+        start = len(fake.calls)
+        assert prepared.provider.inspect(prepared.spec, context) is FixtureStatus.UNKNOWN
+        with pytest.raises(FixtureLifecycleError) as cleanup:
+            prepared.provider.destroy(prepared.spec, context)
+        assert cleanup.value.code == "FIXTURE_CLEANUP_UNCERTAIN"
+        _assert_no_destructive_effect(fake, start)
+        assert receipt_path.read_bytes() == receipt_bytes
+        assert calls
+
 def test_inspect_statuses_are_derived_only_from_proven_evidence(tmp_path):
     repo = make_repo(tmp_path)
     fake = FakePodman()
@@ -3285,3 +3641,381 @@ def test_f1_oversized_on_disk_receipt_refuses_inspect_destroy_and_cleanup(tmp_pa
         operation = FixtureStore(state).read_operation(prepared.operation_id)
         assert operation is not None
         assert prepared.instance_id in operation["cleanup"]["retained_instance_ids"]
+
+
+class _EffectCrash(BaseException):
+    """Test-only process-death stand-in raised from the Podman boundary."""
+
+
+class _EffectCrashRunner:
+    """Delegate to FakePodman, then abort around one selected command."""
+
+    def __init__(
+        self,
+        delegate: FakePodman,
+        *,
+        prefix: tuple[str, ...],
+        post_effect: bool = True,
+    ):
+        self._delegate = delegate
+        self._prefix = prefix
+        self._post_effect = post_effect
+        self.hit = False
+
+    def run(self, argv, *, deadline: float):
+        command = tuple(argv)
+        if not self.hit and command[:len(self._prefix)] == self._prefix:
+            self.hit = True
+            if not self._post_effect:
+                raise _EffectCrash()
+            self._delegate.run(command, deadline=deadline)
+            raise _EffectCrash()
+        return self._delegate.run(command, deadline=deadline)
+
+
+_CREATION_ORDER = ("volume", "network", "container")
+_CREATE_COMMANDS = {
+    "volume": ("volume", "create"),
+    "network": ("network", "create"),
+    "container": ("create",),
+}
+
+
+def _operator_context_for_v3(
+    tmp_path: Path,
+    *,
+    case_name: str = "v3-case",
+    instance_id: str = "a" * 32,
+):
+    case = tmp_path / case_name
+    case.mkdir()
+    repo = make_repo(case)
+    spec, workflow_context = make_context(
+        repo, case, instance_id=instance_id, operation_id="OP-V3-" + instance_id[:8],
+    )
+    context = dataclasses.replace(
+        workflow_context,
+        ownership=FixtureOwnership.OPERATOR,
+        purpose="STANDALONE_START",
+    )
+    return repo, spec, context
+
+
+def _owned_names_from_context(context: FixtureContext) -> dict[str, str]:
+    binding = context.binding
+    return {
+        "volume": binding["volume_name"],
+        "network": binding["network_name"],
+        "container": binding["container_name"],
+    }
+
+
+def _owned_ids_present(fake: FakePodman, names: dict[str, str]) -> dict[str, str]:
+    present: dict[str, str] = {}
+    if names["volume"] in fake.volumes:
+        present["volume"] = names["volume"]
+    if names["network"] in fake.networks:
+        present["network"] = fake.networks[names["network"]]["id"]
+    if names["container"] in fake.containers:
+        present["container"] = fake.containers[names["container"]].record["Id"]
+    return present
+
+
+def _owned_token(fake: FakePodman, kind: str, names: dict[str, str]) -> str:
+    if kind == "volume":
+        return fake.volumes[names[kind]]["Labels"]["codegrinder.fixture.token"]
+    if kind == "network":
+        return fake.networks[names[kind]]["labels"]["codegrinder.fixture.token"]
+    return fake.containers[names[kind]].record["Config"]["Labels"][
+        "codegrinder.fixture.token"
+    ]
+
+
+def _v3_pending_case(
+    tmp_path: Path,
+    case_name: str,
+    *,
+    kind: str,
+    post_effect: bool = True,
+):
+    _repo, spec, context = _operator_context_for_v3(
+        tmp_path, case_name=case_name,
+    )
+    fake = FakePodman()
+    runner = _EffectCrashRunner(
+        fake, prefix=_CREATE_COMMANDS[kind], post_effect=post_effect,
+    )
+    provider = PodmanComposeFixtureProvider(runner=runner)
+    with pytest.raises(FixtureLifecycleError) as exc:
+        provider.provision(spec, context)
+    assert exc.value.code == "FIXTURE_PROVISION_FAILED"
+    assert runner.hit
+    return spec, context, fake
+
+
+def test_f1_v3_pending_volume_recovery_after_create_effect(tmp_path):
+    _repo, spec, context = _operator_context_for_v3(tmp_path)
+    fake = FakePodman()
+    runner = _EffectCrashRunner(fake, prefix=("volume", "create"))
+    provider = PodmanComposeFixtureProvider(runner=runner)
+    with pytest.raises(FixtureLifecycleError) as exc:
+        provider.provision(spec, context)
+    assert exc.value.code == "FIXTURE_PROVISION_FAILED"
+    assert runner.hit
+
+    receipt_path = context.private_directory / "fixture-receipt.json"
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["version"] == 3
+    assert receipt["purpose"] == "STANDALONE_START"
+    assert receipt["ownership"] == "OPERATOR"
+    pending = receipt["pending"]
+    volume_name = context.binding["volume_name"]
+    assert pending["kind"] == "volume"
+    assert pending["name"] == volume_name
+    assert len(pending["token"]) == 32
+    assert volume_name in fake.volumes
+    assert fake.volumes[volume_name]["Labels"]["codegrinder.fixture.token"] == pending["token"]
+
+    recovered = PodmanComposeFixtureProvider(runner=fake)
+    assert recovered.inspect(spec, context) is FixtureStatus.PROVISIONING
+    recovered.destroy(spec, context)
+    assert fake.volumes == {}
+    assert recovered.inspect(spec, context) is FixtureStatus.ABSENT
+
+
+@pytest.mark.parametrize("kind", _CREATION_ORDER)
+@pytest.mark.parametrize(
+    "post_effect", [True, False], ids=["after-effect", "before-effect"],
+)
+def test_f1_v3_pending_recovery_each_kind_and_crash_window(
+    tmp_path, kind, post_effect,
+):
+    _repo, spec, context = _operator_context_for_v3(
+        tmp_path, case_name=f"v3-{kind}-{post_effect}",
+    )
+    fake = FakePodman()
+    unrelated_name, _unrelated_network, unrelated_container_id = (
+        fake.add_unrelated_resources("v3")
+    )
+    unrelated_volume = unrelated_name
+    unrelated_network = unrelated_name
+    unrelated_container = unrelated_name
+    assert fake.containers[unrelated_container].record["Id"] == unrelated_container_id
+    unrelated_keys = (
+        set(fake.volumes), set(fake.networks), set(fake.containers),
+    )
+    runner = _EffectCrashRunner(
+        fake, prefix=_CREATE_COMMANDS[kind], post_effect=post_effect,
+    )
+    provider = PodmanComposeFixtureProvider(runner=runner)
+    with pytest.raises(FixtureLifecycleError) as exc:
+        provider.provision(spec, context)
+    assert exc.value.code == "FIXTURE_PROVISION_FAILED"
+    assert runner.hit
+
+    receipt_path = context.private_directory / "fixture-receipt.json"
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["version"] == 3
+    assert receipt["purpose"] == "STANDALONE_START"
+    assert receipt["ownership"] == "OPERATOR"
+    pending = receipt["pending"]
+    assert pending["kind"] == kind
+    names = _owned_names_from_context(context)
+    assert pending["name"] == names[kind]
+    assert isinstance(pending["token"], str) and len(pending["token"]) == 32
+    expected_present = set(_CREATION_ORDER[: _CREATION_ORDER.index(kind)])
+    if post_effect:
+        expected_present.add(kind)
+        assert _owned_token(fake, kind, names) == pending["token"]
+    before_ids = _owned_ids_present(fake, names)
+    assert set(before_ids) == expected_present
+
+    recovered = PodmanComposeFixtureProvider(runner=fake)
+    start = len(fake.calls)
+    expected_status = (
+        FixtureStatus.PROVISIONING if expected_present else FixtureStatus.ABSENT
+    )
+    assert recovered.inspect(spec, context) is expected_status
+    _assert_no_destructive_effect(fake, start)
+    assert _owned_ids_present(fake, names) == before_ids
+
+    destroyed_start = len(fake.calls)
+    recovered.destroy(spec, context)
+    assert _owned_ids_present(fake, names) == {}
+    assert set(fake.volumes) == unrelated_keys[0]
+    assert set(fake.networks) == unrelated_keys[1]
+    assert set(fake.containers) == unrelated_keys[2]
+    assert fake.containers[unrelated_container].record["Id"] == unrelated_container_id
+    assert unrelated_volume in fake.volumes
+    assert unrelated_network in fake.networks
+    for command in fake.calls[destroyed_start:]:
+        assert unrelated_volume not in command
+        assert unrelated_network not in command
+        assert unrelated_container not in command
+        assert unrelated_container_id not in command
+
+    persisted = json.loads(receipt_path.read_text())
+    assert persisted["pending"] is None
+    resources = {entry["kind"]: entry for entry in persisted["resources"]}
+    assert set(resources) == set(before_ids)
+    for resource_kind, identifier in before_ids.items():
+        assert resources[resource_kind]["id"] == identifier
+    if post_effect:
+        assert resources[kind]["id"] == before_ids[kind]
+        assert resources[kind]["token"] == pending["token"]
+    assert recovered.inspect(spec, context) is FixtureStatus.ABSENT
+
+
+def test_f1_v3_pending_negatives_fail_closed_without_destructive_effect(tmp_path):
+    scenarios = [
+        ("missing-token", "volume", True),
+        ("malformed-receipt", "volume", True),
+        ("swapped-resource-id", "container", True),
+        ("foreign-attachment", "network", True),
+        ("foreign-consumer", "volume", True),
+        ("missing-credentials", "container", True),
+        ("unavailable-pending-inspection", "volume", True),
+        ("unavailable-container-inspection", "container", True),
+        ("unavailable-presence", "volume", True),
+    ]
+    for index, (label, kind, post_effect) in enumerate(scenarios):
+        spec, context, fake = _v3_pending_case(
+            tmp_path, f"{index}-{label}", kind=kind, post_effect=post_effect,
+        )
+        names = _owned_names_from_context(context)
+        receipt_path = context.private_directory / "fixture-receipt.json"
+        receipt = json.loads(receipt_path.read_text())
+        before_ids = _owned_ids_present(fake, names)
+        assert before_ids
+
+        foreign_key: str | None = None
+        foreign_id: str | None = None
+        if label == "missing-token":
+            receipt["pending"].pop("token")
+            receipt_path.write_text(json.dumps(receipt))
+            os.chmod(receipt_path, 0o600)
+        elif label == "malformed-receipt":
+            receipt_path.write_text("{}\n")
+            os.chmod(receipt_path, 0o600)
+        elif label == "swapped-resource-id":
+            network = next(
+                entry for entry in receipt["resources"]
+                if entry["kind"] == "network"
+            )
+            network["id"] = "f" * 64
+            assert fake.networks[names["network"]]["id"] != "f" * 64
+            receipt_path.write_text(json.dumps(receipt))
+            os.chmod(receipt_path, 0o600)
+        elif label == "foreign-attachment":
+            foreign_key = "foreign-attach"
+            foreign_id = fake.add_foreign_container(
+                foreign_key, network=names["network"],
+            )
+        elif label == "foreign-consumer":
+            foreign_key = "foreign-consume"
+            foreign_id = fake.add_foreign_container(
+                foreign_key, network="foreign-net", volume=names["volume"],
+            )
+        elif label == "missing-credentials":
+            (context.private_directory / "fixture-env").unlink()
+        elif label == "unavailable-pending-inspection":
+            fake.fail("volume", "inspect")
+        elif label == "unavailable-container-inspection":
+            fake.fail("container", "inspect")
+        elif label == "unavailable-presence":
+            fake.fail("volume", "exists")
+
+        provider = PodmanComposeFixtureProvider(runner=fake)
+        start = len(fake.calls)
+        assert provider.inspect(spec, context) is FixtureStatus.UNKNOWN, label
+        _assert_no_destructive_effect(fake, start)
+        assert _owned_ids_present(fake, names) == before_ids, label
+
+        destroy_start = len(fake.calls)
+        with pytest.raises(FixtureLifecycleError) as exc:
+            provider.destroy(spec, context)
+        assert exc.value.code == "FIXTURE_CLEANUP_UNCERTAIN", label
+        _assert_no_destructive_effect(fake, destroy_start)
+        assert _owned_ids_present(fake, names) == before_ids, label
+        if foreign_key is not None:
+            assert foreign_key in fake.containers, label
+            assert fake.containers[foreign_key].record["Id"] == foreign_id, label
+        assert receipt_path.exists(), label
+
+
+@pytest.mark.parametrize("kind", _CREATION_ORDER)
+def test_f1_v2_pending_recovery_positive_control(tmp_path, kind):
+    case = tmp_path / f"v2-positive-{kind}"
+    case.mkdir()
+    repo = make_repo(case)
+    spec, context = make_context(repo, case)
+    fake = FakePodman()
+    runner = _EffectCrashRunner(
+        fake, prefix=_CREATE_COMMANDS[kind], post_effect=True,
+    )
+    provider = PodmanComposeFixtureProvider(runner=runner)
+    with pytest.raises(FixtureLifecycleError) as exc:
+        provider.provision(spec, context)
+    assert exc.value.code == "FIXTURE_PROVISION_FAILED"
+    assert runner.hit
+
+    receipt_path = context.private_directory / "fixture-receipt.json"
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["version"] == 2
+    assert receipt["pending"]["kind"] == kind
+    names = _owned_names_from_context(context)
+    before_ids = _owned_ids_present(fake, names)
+    assert set(before_ids) == set(_CREATION_ORDER[: _CREATION_ORDER.index(kind)] + (kind,))
+
+    recovered = PodmanComposeFixtureProvider(runner=fake)
+    assert recovered.inspect(spec, context) is FixtureStatus.PROVISIONING
+    recovered.destroy(spec, context)
+    assert _owned_ids_present(fake, names) == {}
+    persisted = json.loads(receipt_path.read_text())
+    assert persisted["version"] == 2
+    assert persisted["pending"] is None
+    resources = {entry["kind"]: entry for entry in persisted["resources"]}
+    for resource_kind, identifier in before_ids.items():
+        assert resources[resource_kind]["id"] == identifier
+    assert recovered.inspect(spec, context) is FixtureStatus.ABSENT
+
+
+def test_f1_v1_receipt_has_no_pending_authority_control(tmp_path):
+    case = tmp_path / "v1-control"
+    case.mkdir()
+    repo = make_repo(case)
+    spec, context = make_context(repo, case)
+    fake = FakePodman()
+    provider = PodmanComposeFixtureProvider(runner=fake)
+    handle = provider.provision(spec, context)
+    names = _owned_names_from_context(context)
+    assert handle.resource_ids
+
+    # Rewrite the durable receipt and fake labels to the legacy v1 shape,
+    # which has resources but neither tokens nor a pending field.
+    for name in (names["volume"],):
+        fake.volumes[name]["Labels"].pop("codegrinder.fixture.token")
+    fake.networks[names["network"]]["labels"].pop("codegrinder.fixture.token")
+    fake.containers[names["container"]].record["Config"]["Labels"].pop(
+        "codegrinder.fixture.token"
+    )
+    receipt_path = context.private_directory / "fixture-receipt.json"
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["version"] == 2
+    receipt["version"] = 1
+    receipt["resources"] = [
+        {"kind": entry["kind"], "name": entry["name"], "id": entry["id"]}
+        for entry in receipt["resources"]
+    ]
+    receipt.pop("pending")
+    receipt_path.write_text(json.dumps(receipt))
+    os.chmod(receipt_path, 0o600)
+
+    recovered = PodmanComposeFixtureProvider(runner=fake)
+    assert recovered.inspect(spec, context) is FixtureStatus.READY
+    recovered.destroy(spec, context)
+    assert _owned_ids_present(fake, names) == {}
+    persisted = json.loads(receipt_path.read_text())
+    assert persisted["version"] == 1
+    assert "pending" not in persisted
+    assert recovered.inspect(spec, context) is FixtureStatus.ABSENT

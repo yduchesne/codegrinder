@@ -1117,6 +1117,79 @@ and no worktree traversal. They do not acquire the runner lock or verify
 historical artifact payloads. See [Diagnostics](DIAGNOSTICS.md) for
 the operator contract and inspection limits.
 
+### Standalone operator lifecycle (FIXTURE-05-B)
+
+FIXTURE-05-B adds an explicit operator lifecycle independent of workflow Step
+Attempts. The parser exposes `grind fixtures list`, `check IDS`, `start IDS`,
+`stop IDS` and `status`, sharing global/one leaf `--conf` duplicate handling,
+the existing comma-list normalization/trimming/first-seen deduplication and
+exact fixture-ID validation. Only `list` is public now; runtime commands parse
+normally and stop with `FIXTURE_EXECUTION_UNAVAILABLE` before loading ambient
+inputs, creating state, acquiring any lock or contacting a provider. A narrow
+internal controller/dispatcher seam is used by deterministic tests and later
+FIXTURE-06-B admission; no environment variable is a public bypass.
+
+Standalone journal state is repo-wide rather than per-roadmap: its root is
+`${XDG_STATE_HOME:-$HOME/.local/state}/codegrinder/standalone/<first 20 hex of
+SHA-256 of the canonical Git common directory>`, with the existing private,
+bounded, atomic FixtureStore file operations and scratch marker logic plus a
+distinct `runner.lock` lease. Strict `codegrinder.fixture.standalone/1`
+operation and instance decoders accept exact schemas and reject extra fields,
+v1/workflow records, missing/reordered instances, duplicate IDs/ports/resource
+names, swapped pins, unsafe/symlink files and mismatched purpose or ownership.
+Standalone operations record purpose (`STANDALONE_CHECK`/`STANDALONE_START`),
+pinned trusted selection, ordered fixture/instance IDs, phase, safe error and
+cleanup disposition; instances record operation/sequence, provider/logical/
+instance identity, `OPERATOR`/`EXTERNAL` ownership, pinned spec and digest,
+original source/snapshot/topology/binding or external isolation/namespace,
+private context, phase, handle, safe error and cleanup. Workflow recovery never
+interprets standalone evidence, and historical standalone records remain after
+cleanup.
+
+Check and start select a trusted local base with `select_trusted_base` from the
+configured roadmap `base-branch`, validate declarations and export collisions
+before effects, allocate fresh operation/instance identities, persist every
+intent and publish trusted snapshots before provisioning in requested order.
+Checks always transition to cleanup before success; external checks accept only
+`s3-bucket` or `probe-only`, capture ambient values once, probe and never
+administer the service or expose exports. Starts accept only owned definitions,
+refuse selected IDs with active or unresolved standalone starts, commit `READY`
+only after the complete authenticated batch, survive restart and are never
+automatically cleaned. Failed batches and recovery clean only proven new owned
+resources in reverse acquisition order, release borrowed bindings and retain
+unresolved records; they never replay a start or external probe. Stop resolves
+each requested ID to one active operator-owned start, supports subset stop while
+keeping a partially active batch `READY`, records per-instance cleanup intent
+before destroy, reports repeat stops as already stopped and reports missing
+records as `FIXTURE_OPERATION_NOT_FOUND`. Current TOML edits affect only future
+check/start effects; stop, status and recovery always use saved pins. Internal
+status is read-only, takes no lock and calls only provider `inspect` on
+validated saved operator instances, showing saved phase separately from live
+`ABSENT`/`READY`/`UNKNOWN`; external inspection remains `UNKNOWN`.
+
+The restricted Compose compiler and binding allocator admit only the two
+explicit standalone purposes in addition to `WORKFLOW`, keeping their trusted
+Git-blob, fixed RustFS topology and loopback allocation rules. Podman admission
+allows `OPERATOR` only with a standalone purpose and matching pinned instance
+record, returns handles with the context ownership and writes version-3
+private receipts carrying exact purpose/ownership plus an exact
+purpose/ownership label set. Existing workflow v1/v2 receipts and labels remain
+readable without reinterpretation; operator ownership never accepts a workflow
+receipt or label alone, and destroy requires the new receipt, names/digests,
+pending token or exact saved IDs, fresh inspection and foreign-attachment
+checks. External provider ownership remains `EXTERNAL` with unchanged destroy
+refusal and purpose-limited admission. Internal runtime diagnostics emit only
+safe IDs, provider, phase, ownership, live status and allowlisted codes with
+valid `status`/`stop` recovery actions labelled pending public admission until
+FIXTURE-06-B; public guarded errors offer only `grind fixtures list`.
+
+The host-only `scripts/qualify-fixtures-e2e.sh` gate retains E1-E7 and H8-H14
+and adds S15-S20 for standalone owned check/cleanup, persistent
+start/status/restart/stop, multi-fixture failure and recovery, workflow
+non-interference, external probe-only and crash/foreign refusal, while
+preserving its supplied artifact-directory `result.json` contract and private
+sanitized receipts. Those remain pending until independent orchestrator VERIFY.
+
 ## Concurrency: running several `grind` instances
 
 Codegrinder supports multiple terminals or processes on one machine, but its

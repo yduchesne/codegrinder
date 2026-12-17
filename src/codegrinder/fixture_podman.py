@@ -55,6 +55,7 @@ from .fixture_source import TrustedSourceSelection
 _PROVIDER = "podman-compose"
 _SUPPORTED_PODMAN_VERSION = b"podman version 4.9.3"
 _PURPOSE = "WORKFLOW"
+_PURPOSES = frozenset({_PURPOSE, "STANDALONE_CHECK", "STANDALONE_START"})
 _NAMESPACE_PREFIX = "cg-"
 _INSTANCE = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
@@ -68,6 +69,7 @@ _ENV_FILE = "fixture-env"
 _RECEIPT_FILE = "fixture-receipt.json"
 _RECEIPT_VERSION_V1 = 1
 _RECEIPT_VERSION_V2 = 2
+_RECEIPT_VERSION_V3 = 3
 _RECEIPT_VERSION = _RECEIPT_VERSION_V2
 _MAX_RECEIPT_BYTES = 65536
 _MAX_CREDENTIAL_BYTES = 4096
@@ -88,6 +90,8 @@ _LABEL_KEYS = (
     "codegrinder.fixture.kind",
 )
 _TOKEN_LABEL = "codegrinder.fixture.token"
+_PURPOSE_LABEL = "codegrinder.fixture.purpose"
+_OWNERSHIP_LABEL = "codegrinder.fixture.ownership"
 _PLACEHOLDER_ACCESS = "quervant-test-access"
 _PLACEHOLDER_SECRET = "quervant-test-secret"
 _CREDENTIAL_NAMES = ("RUSTFS_ACCESS_KEY", "RUSTFS_SECRET_KEY")
@@ -299,6 +303,8 @@ class _Receipt:
     resources: tuple[_Resource, ...] = ()
     version: int = _RECEIPT_VERSION_V1
     pending: _Pending | None = None
+    purpose: str = _PURPOSE
+    ownership: FixtureOwnership = FixtureOwnership.ATTEMPT
 
     def resource(self, kind: str) -> _Resource | None:
         for entry in self.resources:
@@ -311,7 +317,7 @@ class _Receipt:
             self.operation_id, self.fixture_id, self.instance_id,
             self.topology_digest, self.binding_digest, self.namespace,
             self.image, self.readiness, self.exports, self.resources,
-            self.version, pending,
+            self.version, pending, self.purpose, self.ownership,
         )
 
     def with_resource(self, resource: _Resource) -> _Receipt:
@@ -323,7 +329,7 @@ class _Receipt:
             self.operation_id, self.fixture_id, self.instance_id,
             self.topology_digest, self.binding_digest, self.namespace,
             self.image, self.readiness, self.exports,
-            kept + (resource,), self.version, pending,
+            kept + (resource,), self.version, pending, self.purpose, self.ownership,
         )
 
     def without_pending(self) -> _Receipt:
@@ -331,7 +337,7 @@ class _Receipt:
             self.operation_id, self.fixture_id, self.instance_id,
             self.topology_digest, self.binding_digest, self.namespace,
             self.image, self.readiness, self.exports, self.resources,
-            self.version, None,
+            self.version, None, self.purpose, self.ownership,
         )
 
     def as_record(self) -> dict:
@@ -369,9 +375,9 @@ class _Receipt:
                 for entry in self.resources
             ]
             return base
-        if self.version != _RECEIPT_VERSION_V2:
+        if self.version not in (_RECEIPT_VERSION_V2, _RECEIPT_VERSION_V3):
             raise _EvidenceError("receipt version is unsupported")
-        base["version"] = _RECEIPT_VERSION_V2
+        base["version"] = self.version
         base["resources"] = [
             {
                 "kind": entry.kind, "name": entry.name, "id": entry.id,
@@ -384,6 +390,9 @@ class _Receipt:
             "name": self.pending.name,
             "token": self.pending.token,
         }
+        if self.version == _RECEIPT_VERSION_V3:
+            base["purpose"] = self.purpose
+            base["ownership"] = self.ownership.value
         return base
 
 
@@ -450,11 +459,13 @@ class _Authority:
     volume_target: str
     ports: tuple[tuple[str, int, int], ...]
     generated_slots: tuple[tuple[str, str], ...]
+    purpose: str = _PURPOSE
+    ownership: FixtureOwnership = FixtureOwnership.ATTEMPT
 
     def labels(self, kind: str) -> dict[str, str]:
         if kind not in _KINDS:
             raise _EvidenceError("resource kind is invalid")
-        return {
+        labels = {
             "codegrinder.fixture.operation": self.operation_id,
             "codegrinder.fixture.fixture": self.fixture_id,
             "codegrinder.fixture.instance": self.instance_id,
@@ -462,6 +473,12 @@ class _Authority:
             "codegrinder.fixture.binding": self.binding_digest,
             "codegrinder.fixture.kind": kind,
         }
+        if self.ownership is FixtureOwnership.OPERATOR:
+            if self.purpose not in ("STANDALONE_CHECK", "STANDALONE_START"):
+                raise _EvidenceError("operator purpose is invalid")
+            labels[_PURPOSE_LABEL] = self.purpose
+            labels[_OWNERSHIP_LABEL] = self.ownership.value
+        return labels
 
 
 # ---------------------------------------------------------------------------
@@ -499,10 +516,14 @@ def _binding_authority(context: FixtureContext) -> _Authority:
     """Validate manager-pinned non-secret identity without rereading Git."""
     if not isinstance(context, FixtureContext):
         raise _EvidenceError("fixture context is invalid")
-    if context.ownership is not FixtureOwnership.ATTEMPT:
+    if context.ownership is FixtureOwnership.ATTEMPT:
+        if context.purpose != _PURPOSE:
+            raise _fail("FIXTURE_ADMISSION_FAILED")
+    elif context.ownership is FixtureOwnership.OPERATOR:
+        if context.purpose not in ("STANDALONE_CHECK", "STANDALONE_START"):
+            raise _fail("FIXTURE_ADMISSION_FAILED")
+    else:
         raise _fail("FIXTURE_OWNERSHIP_INVALID")
-    if context.purpose != _PURPOSE:
-        raise _fail("FIXTURE_ADMISSION_FAILED")
     if not isinstance(context.instance_id, str) or not _INSTANCE.fullmatch(context.instance_id):
         raise _fail("FIXTURE_IDENTITY_MISMATCH")
     if not isinstance(context.selection, TrustedSourceSelection):
@@ -659,6 +680,8 @@ def _authority_from_pins(
         volume_target=target,
         ports=tuple(ports),
         generated_slots=tuple(generated),
+        purpose=context.purpose,
+        ownership=context.ownership,
     )
 
 
@@ -1198,7 +1221,7 @@ def _read_receipt(context: FixtureContext, authority: _Authority) -> _Receipt | 
         raise _EvidenceError("receipt exceeds its bound")
     try:
         record = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         raise _EvidenceError("receipt is not valid JSON") from None
     return _validate_receipt(record, authority, pinned_plan, pinned_exports)
 
@@ -1217,11 +1240,17 @@ def _validate_receipt(
     # dispatch so a non-integral value cannot select a decoder.
     if type(version) is not int:
         raise _EvidenceError("receipt version is unsupported")
-    if version == _RECEIPT_VERSION_V1:
-        return _validate_receipt_v1(value, authority, pinned_plan, pinned_exports)
-    if version == _RECEIPT_VERSION_V2:
-        return _validate_receipt_v2(value, authority, pinned_plan, pinned_exports)
-    raise _EvidenceError("receipt version is unsupported")
+    if authority.ownership is FixtureOwnership.ATTEMPT:
+        if version == _RECEIPT_VERSION_V1:
+            return _validate_receipt_v1(value, authority, pinned_plan, pinned_exports)
+        if version == _RECEIPT_VERSION_V2:
+            return _validate_receipt_v2(value, authority, pinned_plan, pinned_exports)
+        raise _EvidenceError("receipt version is unsupported")
+    if authority.ownership is FixtureOwnership.OPERATOR:
+        if version == _RECEIPT_VERSION_V3:
+            return _validate_receipt_v3(value, authority, pinned_plan, pinned_exports)
+        raise _EvidenceError("receipt version is unsupported")
+    raise _EvidenceError("receipt ownership is unsupported")
 
 
 _RECEIPT_FIELDS = {
@@ -1440,6 +1469,89 @@ def _validate_receipt_v2(
     )
 
 
+def _validate_receipt_v3(
+    value: dict,
+    authority: _Authority,
+    pinned_plan: _ReadinessPlan,
+    pinned_exports: Sequence[_ExportPlan],
+) -> _Receipt:
+    if value.get("version") != _RECEIPT_VERSION_V3:
+        raise _EvidenceError("receipt version is unsupported")
+    if authority.ownership is not FixtureOwnership.OPERATOR:
+        raise _EvidenceError("receipt ownership is unsupported")
+    if authority.purpose not in ("STANDALONE_CHECK", "STANDALONE_START"):
+        raise _EvidenceError("receipt purpose is unsupported")
+    image, plan, plans = _validate_receipt_common(
+        value, authority, pinned_plan, pinned_exports,
+        expected_fields=_RECEIPT_FIELDS | {"pending", "purpose", "ownership"},
+    )
+    if value["purpose"] != authority.purpose or value["ownership"] != authority.ownership.value:
+        raise _EvidenceError("receipt purpose or ownership does not match the admitted instance")
+    resources = value["resources"]
+    if not isinstance(resources, list):
+        raise _EvidenceError("receipt resources are malformed")
+    if len(resources) > len(_CREATION_ORDER):
+        raise _EvidenceError("receipt resource order is malformed")
+    expected_names = _resource_names(authority)
+    checked: list[_Resource] = []
+    tokens: set[str] = set()
+    for index, entry in enumerate(resources):
+        if not isinstance(entry, dict) or set(entry) != {"kind", "name", "id", "token"}:
+            raise _EvidenceError("receipt resources are malformed")
+        kind, name, identifier = entry["kind"], entry["name"], entry["id"]
+        token = entry["token"]
+        if kind not in _KINDS or kind != _CREATION_ORDER[index] or name != expected_names[kind]:
+            raise _EvidenceError("receipt resource identity or order is malformed")
+        if type(identifier) is not str or not identifier:
+            raise _EvidenceError("receipt resource identity is malformed")
+        if kind == "volume":
+            if identifier != name:
+                raise _EvidenceError("receipt volume identity is malformed")
+        elif not _IMAGE_ID.fullmatch(identifier):
+            raise _EvidenceError("receipt resource identity is malformed")
+        if type(token) is not str or not _TOKEN.fullmatch(token) or token in tokens:
+            raise _EvidenceError("receipt resource correlation token is malformed")
+        tokens.add(token)
+        checked.append(_Resource(kind, name, identifier, token))
+    pending_value = value["pending"]
+    pending: _Pending | None = None
+    if pending_value is not None:
+        if not isinstance(pending_value, dict) or set(pending_value) != {"kind", "name", "token"}:
+            raise _EvidenceError("receipt pending creation is malformed")
+        kind, name, token = pending_value["kind"], pending_value["name"], pending_value["token"]
+        next_kind = _CREATION_ORDER[len(checked)] if len(checked) < len(_CREATION_ORDER) else None
+        if (
+            kind not in _KINDS
+            or kind != next_kind
+            or name != expected_names[kind]
+            or type(token) is not str
+            or not _TOKEN.fullmatch(token)
+            or token in tokens
+        ):
+            raise _EvidenceError("receipt pending creation is malformed")
+        pending = _Pending(kind, name, token)
+    elif len(checked) > len(_CREATION_ORDER):
+        raise _EvidenceError("receipt resource order is malformed")
+    return _Receipt(
+        operation_id=authority.operation_id,
+        fixture_id=authority.fixture_id,
+        instance_id=authority.instance_id,
+        topology_digest=authority.topology_digest,
+        binding_digest=authority.binding_digest,
+        namespace=authority.namespace,
+        image=_ImageIdentity(
+            authority.image_reference, authority.image_digest, image["id"]
+        ),
+        readiness=plan,
+        exports=plans,
+        resources=tuple(checked),
+        version=_RECEIPT_VERSION_V3,
+        pending=pending,
+        purpose=authority.purpose,
+        ownership=authority.ownership,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Inspection helpers
 # ---------------------------------------------------------------------------
@@ -1448,7 +1560,7 @@ def _validate_receipt_v2(
 def _json_list(payload: bytes, label: str) -> list[object]:
     try:
         value = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         raise _VerificationError(label + " output is not valid JSON") from None
     if not isinstance(value, list):
         raise _VerificationError(label + " output is not a JSON list")
@@ -1490,7 +1602,10 @@ def _expected_fixture_labels(
     authority: _Authority, kind: str, token: str | None = None
 ) -> dict[str, str]:
     expected = authority.labels(kind)
-    if set(expected) != set(_LABEL_KEYS):
+    allowed_keys = set(_LABEL_KEYS)
+    if authority.ownership is FixtureOwnership.OPERATOR:
+        allowed_keys |= {_PURPOSE_LABEL, _OWNERSHIP_LABEL}
+    if set(expected) != allowed_keys:
         raise _VerificationError("expected labels are malformed")
     if token is not None:
         if type(token) is not str or not _TOKEN.fullmatch(token):
@@ -1853,6 +1968,11 @@ class PodmanComposeFixtureProvider:
         self._verify_runtime(deadline, "FIXTURE_PROVISION_FAILED")
         image = self._image_identity(authority, deadline)
         self._create_credentials(context, credentials)
+        receipt_version = (
+            _RECEIPT_VERSION_V3
+            if authority.ownership is FixtureOwnership.OPERATOR
+            else _RECEIPT_VERSION_V2
+        )
         receipt = _Receipt(
             operation_id=authority.operation_id,
             fixture_id=authority.fixture_id,
@@ -1863,7 +1983,9 @@ class PodmanComposeFixtureProvider:
             image=image,
             readiness=readiness,
             exports=exports,
-            version=_RECEIPT_VERSION_V2,
+            version=receipt_version,
+            purpose=authority.purpose,
+            ownership=authority.ownership,
         )
         self._save_receipt(context, receipt)
 
@@ -1901,7 +2023,7 @@ class PodmanComposeFixtureProvider:
             authority.fixture_id,
             _PROVIDER,
             authority.instance_id,
-            FixtureOwnership.ATTEMPT,
+            authority.ownership,
             (
                 self._require_resource(receipt, "container").id,
                 self._require_resource(receipt, "network").id,
@@ -2049,7 +2171,9 @@ class PodmanComposeFixtureProvider:
         credentials = self._credentials_for_inspection(context)
         present = {kind: code == 0 for kind, code in presence.items()}
         admitted = {resource.kind: resource for resource in receipt.resources}
-        pending = receipt.pending if receipt.version == _RECEIPT_VERSION_V2 else None
+        # Validated pending creation intent is authoritative for both v2 and
+        # v3 operator receipts; v1 decoding never produces a pending record.
+        pending = receipt.pending
         expected_present = set(admitted)
         if pending is not None:
             expected_present.add(pending.kind)
@@ -2130,6 +2254,10 @@ class PodmanComposeFixtureProvider:
         if any(code not in (0, 1) for code in presence.values()):
             raise _fail("FIXTURE_CLEANUP_UNCERTAIN")
         if not any(code == 0 for code in presence.values()):
+            if receipt is not None and receipt.pending is not None:
+                # The pending name is proven absent; clear only that intent.
+                receipt = receipt.without_pending()
+                self._save_receipt(context, receipt)
             self._remove_credentials_safely(context)
             return
         if receipt is None:
@@ -2137,7 +2265,9 @@ class PodmanComposeFixtureProvider:
         credentials = self._credentials_for_inspection(context)
         present = {kind: code == 0 for kind, code in presence.items()}
         admitted = {resource.kind: resource for resource in receipt.resources}
-        pending = receipt.pending if receipt.version == _RECEIPT_VERSION_V2 else None
+        # Validated pending creation intent is authoritative for both v2 and
+        # v3 operator receipts; v1 decoding never produces a pending record.
+        pending = receipt.pending
         expected_present = set(admitted)
         if pending is not None:
             expected_present.add(pending.kind)
@@ -2285,7 +2415,10 @@ class PodmanComposeFixtureProvider:
         result = self._call_expect(
             [kind, "inspect", "--format", "json", name], deadline, code
         )
-        entries = _json_list(result.stdout, kind + " inspect")
+        try:
+            entries = _json_list(result.stdout, kind + " inspect")
+        except _VerificationError:
+            raise _fail(code) from None
         if len(entries) != 1:
             raise _fail(code)
         return entries[0]
@@ -2639,7 +2772,7 @@ class PodmanComposeFixtureProvider:
             or handle.provider != _PROVIDER
             or handle.fixture_id != authority.fixture_id
             or handle.instance_id != authority.instance_id
-            or handle.ownership is not FixtureOwnership.ATTEMPT
+            or handle.ownership is not authority.ownership
             or type(handle.resource_ids) is not tuple
         ):
             raise _fail("FIXTURE_IDENTITY_MISMATCH")

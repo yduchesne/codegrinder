@@ -45,6 +45,12 @@ required_tests=(
   "tests/test_fixture_verify_e2e.py::test_h12_verify_result_recovery_and_altered_evidence"
   "tests/test_fixture_verify_e2e.py::test_h13_changed_inputs_and_missing_original_pin"
   "tests/test_fixture_verify_e2e.py::test_h14_workflow_cancellation_before_and_after_launch"
+  "tests/test_fixture_verify_e2e.py::test_s15_standalone_owned_check_and_cleanup"
+  "tests/test_fixture_verify_e2e.py::test_s16_standalone_start_status_restart_stop"
+  "tests/test_fixture_verify_e2e.py::test_s17_standalone_multi_failure_and_recovery"
+  "tests/test_fixture_verify_e2e.py::test_s18_standalone_workflow_noninterference"
+  "tests/test_fixture_verify_e2e.py::test_s19_standalone_external_probe_only"
+  "tests/test_fixture_verify_e2e.py::test_s20_standalone_crash_and_foreign_refusal"
 )
 
 fail() {

@@ -9,9 +9,14 @@ selection, interruption and correction recovery is exercised through internal
 seams and the host-only qualification gates. `grind run --fixtures IDS` and
 `grind resume --fixtures IDS` parse, validate and persist additive selection
 for internal execution, but public invocations with any effective fixture
-requirement still stop with `FIXTURE_EXECUTION_UNAVAILABLE`. See the
+requirement still stop with `FIXTURE_EXECUTION_UNAVAILABLE`. FIXTURE-05-B adds
+the standalone fixture parser: `grind fixtures list` is public and read-only,
+while public `grind fixtures check`, `start`, `stop` and `status` parse normally
+but remain unavailable until FIXTURE-06-B. The internal operator lifecycle uses
+its own repo-wide journal, lock, saved pins and version-3 provider receipts
+without becoming an input to workflow CODE or VERIFY. See the
 [fixture architecture](FIXTURE_ARCHITECTURE.md) and
-[configuration](CONFIGURATION.md).
+[configuration](CONFIGURATION.md#standalone-operator-fixture-commands-fixture-05-b).
 
 This is the operator walkthrough for Codegrinder, a **pilot** that plans with
 Codex, implements with Pi, validates, publishes a GitHub pull request, and

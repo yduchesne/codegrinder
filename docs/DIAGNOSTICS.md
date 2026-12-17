@@ -163,9 +163,8 @@ identifies a reused file. Prompt inspection never reads execution journals.
 The default overview skips recursive state inventory.
 
 FIXTURE-02's private lifecycle journal under `fixtures/` is implemented but
-not yet included in `grind explain`, and there is no public fixture CLI
-command. FIXTURE-05 adds saved selection metadata to `grind explain -c state
--d`: it reports only non-secret saved CLI additions and effective fixture IDs,
+not yet included in `grind explain`. FIXTURE-05 adds saved selection metadata
+to `grind explain -c state -d`: it reports only non-secret saved CLI additions and effective fixture IDs,
 or marks a malformed saved selection invalid without echoing arbitrary values.
 Runnable recovery advice (`run`, `resume` and eligible `resume --ci`) retains
 the current invocation's canonical `--fixtures` option alongside `--conf`,
@@ -177,6 +176,30 @@ another PR or grants eligibility. Fixture-enabled run/resume still fail closed w
 `FIXTURE_EXECUTION_UNAVAILABLE`. Diagnostics must never render a transient
 fixture connection environment or credential value when later fixture
 inspection is added.
+
+## Standalone fixture commands and the public gate
+
+`grind fixtures list` is the only publicly executable fixture command in
+FIXTURE-05-B. It lists validated sorted IDs and providers, and never creates
+state, acquires a lock, contacts a provider or accesses a Git remote. Public
+`grind fixtures check`, `start`, `stop` and `status` parse normally but stop
+with `FIXTURE_EXECUTION_UNAVAILABLE` before any state, lock or provider effect;
+guarded errors offer only the currently executable `grind fixtures list` action
+and state that runtime actions remain unavailable until FIXTURE-06-B.
+
+The internal standalone controller renders only allowlisted fixture ID,
+provider, operation/instance ID, purpose, ownership, saved phase, live status,
+cleanup disposition and safe uppercase error code. It never renders ambient
+configuration values, credentials, environment dumps, raw Podman output or
+traceback locals. Internal runtime failures print a syntactically valid
+`grind fixtures status --conf PATH` or `grind fixtures stop IDS --conf PATH`
+action preserving the selected config spelling, labelled as pending public
+admission until FIXTURE-06-B. Internal `status` reads the repo-wide standalone
+journal and calls only provider `inspect` on validated saved operator
+instances; it never acquires the standalone lock, reconciles, rewrites,
+provisions, destroys or infers a pass from reachability. External inspection
+stays `UNKNOWN` and saved phase is shown separately from live
+`ABSENT`/`READY`/`UNKNOWN`.
 
 ## Inspect host-only verification evidence
 

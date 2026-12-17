@@ -158,6 +158,66 @@ than workflow admission. FIXTURE-06-B owns any later public admission. Never
 store credential values in TOML or pass them on command lines; transient
 fixture connection environments are not configuration.
 
+### Standalone operator fixture commands (FIXTURE-05-B)
+
+FIXTURE-05-B implements the explicit standalone lifecycle contract for
+operator-owned test services, separate from workflow Step Attempts. The
+commands accept the global or one leaf-level `--conf`, reject duplicate
+`--conf` exactly as other commands do, use one required comma-separated ID
+list for `check`, `start` and `stop`, trim separator-adjacent whitespace,
+deduplicate exact IDs in first-seen order and reject empty/invalid/undeclared
+IDs before effects:
+
+```bash
+grind fixtures list
+grind fixtures check rustfs
+grind fixtures start rustfs
+grind fixtures stop rustfs
+grind fixtures status
+```
+
+Only `grind fixtures list` is publicly executable now: it prints validated IDs
+and providers in sorted ID order without creating state, acquiring a lock,
+contacting a provider or accessing a Git remote. Public `check`, `start`,
+`stop` and `status` parse normally but fail with
+`FIXTURE_EXECUTION_UNAVAILABLE` before loading ambient inputs, acquiring a lock
+or contacting a provider; they remain unavailable until FIXTURE-06-B. The
+internal `StandaloneFixtureController`/`dispatch_standalone_command` seam is
+used by tests and later admission, with no environment-variable bypass.
+
+The standalone journal is separate from every workflow state directory. Its
+root is derived from the canonical Git common directory under
+`${XDG_STATE_HOME:-$HOME/.local/state}/codegrinder/standalone/<first 20 hex of
+SHA-256 of that canonical path>`, so all worktrees of one repository address
+one operator journal. Mutating calls require a distinct `runner.lock` lease in
+that root; `list` and internal `status` never create or acquire it. Records use
+the strict `codegrinder.fixture.standalone/1` schema with exact fields and
+reject extra fields, v1/workflow records, reordered or missing instances,
+duplicate IDs/ports/resource names and displaced/symlink evidence.
+
+`check` selects the trusted local base through `select_trusted_base` using the
+configured roadmap `base-branch`, validates declarations and export collisions
+and pins the selection before the first effect. Owned checks provision,
+authenticate and always transition to cleanup before success. External checks
+accept only the declared `s3-bucket` or `probe-only` isolation policy, capture
+ambient inputs once, perform bounded health/authentication probes and never
+destroy the service, create a bucket or expose exports to a workload. `start`
+accepts only owned definitions, refuses a selected ID with an active or
+unresolved standalone start before creating new resources and commits `READY`
+only after the complete batch is authenticated; a committed start survives
+restart and is never automatically cleaned up. `stop` resolves each ID to
+exactly one active operator-owned start, permits a subset of a multi-fixture
+batch, records per-instance cleanup intent before destroy, keeps the batch
+`READY` while another member is active and marks it `CLEANED` only after all
+instances prove absence. `status` is read-only and shows saved phase separately
+from live `ABSENT`/`READY`/`UNKNOWN`; external inspection remains `UNKNOWN`.
+Current TOML edits affect only future check/start operations; stop, status and
+recovery use saved pins even when the current configuration is edited or
+invalid. New standalone receipts use version 3 with purpose/ownership fields
+and exact purpose/ownership labels; workflow v1/v2 receipts and labels remain
+readable and operator ownership never accepts a workflow receipt or label
+alone.
+
 ### Internal native coding boundary (FIXTURE-04)
 
 When a fixture runtime is explicitly injected into `DefaultOrchestrator` (never

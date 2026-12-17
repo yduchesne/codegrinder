@@ -235,7 +235,7 @@ def _run_worker(
             raise FixtureProbeError()
         try:
             result = json.loads(stdout.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             raise FixtureProbeError() from None
         if (
             type(result) is not dict

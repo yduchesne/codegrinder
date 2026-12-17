@@ -308,6 +308,9 @@ def _provider_labels(record: dict, kind: str, token: str) -> dict[str, str]:
         "codegrinder.fixture.kind": kind,
         _TOKEN_LABEL: token,
     }
+    if record.get("ownership") == "OPERATOR":
+        labels["codegrinder.fixture.purpose"] = record.get("purpose")
+        labels["codegrinder.fixture.ownership"] = record.get("ownership")
     if any(type(value) is not str or not value for value in labels.values()):
         raise TeardownError("record ownership identity is malformed")
     return labels  # type: ignore[return-value]

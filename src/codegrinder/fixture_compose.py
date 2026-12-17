@@ -43,6 +43,7 @@ from .fixture_source import (
 from .fixture_spec import FixtureSpec
 
 _PURPOSE = "WORKFLOW"
+_PURPOSES = frozenset({_PURPOSE, "STANDALONE_CHECK", "STANDALONE_START"})
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}")
 _INSTANCE = re.compile(r"[0-9a-f]{32}")
 _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
@@ -283,7 +284,7 @@ def _validate_identity(spec: FixtureSpec, operation_id: object, fixture_id: obje
         raise _fail("operation identity is invalid")
     if not isinstance(instance_id, str) or not _INSTANCE.fullmatch(instance_id):
         raise _fail("instance identity is invalid")
-    if purpose != _PURPOSE:
+    if not isinstance(purpose, str) or purpose not in _PURPOSES:
         raise _fail("operation purpose is invalid")
     return instance_id
 

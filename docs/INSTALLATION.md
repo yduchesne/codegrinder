@@ -249,10 +249,13 @@ the mandatory-case gate:
 bash scripts/qualify-fixtures-e2e.sh
 ```
 
-The script fails closed on a missing prerequisite, an empty required-case list,
-a missing node ID, duplicate or malformed result, skip, xfail, error, failure
-or timeout. Its overall deadline includes prerequisite checks, pytest,
-reporting and cleanup. The default is 7000 seconds. An override through
+The script retains E1-E7 and H8-H14 and additionally requires S15-S20 for the
+standalone owned check/cleanup, persistent start/status/restart/stop,
+multi-fixture failure and recovery, workflow non-interference, external
+probe-only refusal and crash/foreign-resource qualification. The script fails
+closed on a missing prerequisite, an empty required-case list, a missing node
+ID, duplicate or malformed result, skip, xfail, error, failure or timeout. Its
+overall deadline includes prerequisite checks, pytest, reporting and cleanup. The default is 7000 seconds. An override through
 `CODEGRINDER_FIXTURE_VERIFY_E2E_TIMEOUT` must be an integer from 1 through 7100
 seconds, reserving bounded time for process kill, reporting and cleanup inside
 the roadmap's 7200-second command timeout. It prints case IDs, pass/fail status,
