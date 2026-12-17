@@ -243,8 +243,8 @@ That history is not an authorization to bypass future live checks.
 
 `VERIFY_RETRY_PENDING` continues to recommend ordinary run after repairing
 the environment or diagnosing a completed command failure. For a
-completed unclassified check with recorded exit status, the hint also
-identifies explicit correction with `grind resume --prompt-file correction.md`.
+completed unclassified or environment-classified check with a recorded
+ordinary nonzero exit status (1–123), the hint also identifies explicit correction with `grind resume --prompt-file correction.md`.
 The operator must establish an implementation defect before choosing this
 alternative. `VERIFY_CORRECTION_ADMITTED` indicates a saved corrective
 planning transition awaiting a new attempt: use ordinary run with the

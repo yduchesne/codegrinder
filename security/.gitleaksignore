@@ -4,7 +4,7 @@
 aeedc46a8ad3e78fe0d93303de02f12be7f9ec86:docs/TERMINOLOGY.md:generic-api-key:294
 # Proven synthetic E2E boundary-redaction test sentinel at commit 80dbe2c; not a credential.
 80dbe2c7d9c2374b6e4af590cc61adec9fea57f5:tests/test_fixture_e2e_report.py:generic-api-key:1756
-# Same synthetic E2E boundary-redaction sentinel carried by merged FIXTURE-05 commit 6ac98f6; not a credential.
+# Same reviewed synthetic boundary-redaction test sentinel in the FIXTURE-05 squash commit.
 6ac98f6f2df6e8ef07d89bf0e049d30022338cd5:tests/test_fixture_e2e_report.py:generic-api-key:1756
 # Synthetic redaction-test sentinel in the frozen FIXTURE-05-B candidate 8a45636; not a credential.
 8a456365095d21ebecf12737dbd8700fb451d6d7:tests/test_fixture_standalone.py:generic-api-key:63

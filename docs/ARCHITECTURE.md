@@ -270,21 +270,25 @@ evidence, the operator must investigate or improve the check contract.
 The orchestrator must not classify infrastructure failures as code defects
 merely to keep the automation running.
 
-### Operator-directed corrective planning after unclassified VERIFY
+### Operator-directed corrective planning after a diagnosed VERIFY failure
 
 Explicit resume with a nonempty correction prompt may admit a new REPLAN
-from a completed unclassified VERIFY stop with an exact attempt-scoped
-check record and ordinary nonzero exit status. This is not a classifier
-override: retain FAILED/PROTOCOL and UNKNOWN, and never infer a passing
-or negative verdict from the operator's diagnosis. Ordinary retry remains
-available for environment repair and classifier improvements.
+from a completed `VERIFY_CHECK_UNCLASSIFIED` or
+`VERIFY_ENVIRONMENT_FAILURE` stop with an exact attempt-scoped check
+record and ordinary nonzero exit status (1–123). This is not a classifier
+override: retain the original FAILED execution result, failure category
+and check classification, and never infer a passing or negative verdict
+from the operator's diagnosis. Ordinary retry remains available for
+environment repair and classifier improvements. The automatic BLOCKER
+path remains restricted to eligible unclassified failures.
 
 Reuse the existing live failed-VERIFY recovery proof in read-only mode.
 The runner lock, unchanged candidate, completed coding report and audit,
 frozen plan, attempt history, allowed paths, publication identity,
 dependency completion and remaining budgets are mandatory. Exclude
-unproven/legacy exits, runner/environment failures and active fixture or
-base reconciliation lifecycles. Pin the exact check metadata/output
+unproven/legacy exits, runner errors, reserved exits and signal
+termination, fixture-linked failures and active base reconciliation
+lifecycles. Pin the exact check metadata/output
 fingerprints, operator prompt and feedback in the same state transition
 that allocates one correction cycle. The failed journal remains immutable.
 

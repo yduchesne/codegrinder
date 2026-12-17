@@ -479,14 +479,17 @@ def test_t4_existing_coverage_classifier_is_preserved(tmp_path, monkeypatch):
         "exit 1\n"
     )
     cargo.chmod(0o755)
+    # VERIFY uses a login shell, whose system profile can replace the
+    # inherited PATH. Select the deterministic test double in the command.
+    check = f"export PATH={shlex.quote(str(bin_dir))}:$PATH && cargo llvm-cov --fail-under-lines 90"
     with HealthServer() as health:
-        ambient = {**_ambient(health.endpoint), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+        ambient = _ambient(health.endpoint)
         provider = FakeExternalProvider()
         gitrepo = make_repo(tmp_path)
         runtime = _runtime(tmp_path, gitrepo, provider, ambient)
         orchestrator = _orchestrator(
             tmp_path, gitrepo, _spec(), runtime, RecordingCoder(),
-            checks=["cargo llvm-cov --fail-under-lines 90"],
+            checks=[check],
         )
         attempt_id = _begin(orchestrator, gitrepo.root)
         _verify(orchestrator, gitrepo.root)
@@ -504,7 +507,7 @@ def test_t4_existing_coverage_classifier_is_preserved(tmp_path, monkeypatch):
     assert finding["coverage"]["required_percent"] == "90"
     assert finding["coverage"]["reported_percent"] == "70.00%"
     assert finding["reason"] == "COVERAGE_BELOW_THRESHOLD"
-    assert orchestrator.config["prs"][0]["checks"] == ["cargo llvm-cov --fail-under-lines 90"]
+    assert orchestrator.config["prs"][0]["checks"] == [check]
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-"""Explicit corrective planning after a completed, unclassified VERIFY failure.
+"""Explicit corrective planning after an eligible completed VERIFY failure.
 
 No failure is reclassified as a negative or passing verdict. The operator
 authorizes a new plan, not a replacement candidate or a skipped gate.
@@ -16,19 +16,28 @@ from .selection_override import selected_pr, selection_conflicts
 
 KEY = "pending_verify_correction"
 SOURCE = "operator_verify_recovery"
+# CODE remains the only automatic BLOCKER source. An environmental
+# classification only admits corrective planning with an explicit operator
+# diagnosis and the same locked proof required for an unclassified failure.
 CODE = "VERIFY_CHECK_UNCLASSIFIED"
+ENVIRONMENT_CODE = "VERIFY_ENVIRONMENT_FAILURE"
+OPERATOR_FAILURES = {
+    CODE: ("UNKNOWN", "PROTOCOL"),
+    ENVIRONMENT_CODE: ("ENVIRONMENT", "ENVIRONMENT"),
+}
 
 
 def operator_candidate(entry: dict) -> bool:
-    """Offline hint only; no legacy, runner, signal or environment stops."""
+    """Offline hint only; no legacy, runner, signal or timeout stops."""
     record = entry.get("execution")
     evidence = record.get("verify_failure") if isinstance(record, dict) else None
+    reason = record.get("reason_code") if isinstance(record, dict) else None
     return (
         entry.get("stage") == "STOPPED" and KEY not in entry and not entry.get("superseded_by")
         and isinstance(record, dict) and record.get("stage") == "VERIFY"
-        and record.get("status") == "FAILED" and record.get("reason_code") == CODE
+        and record.get("status") == "FAILED" and isinstance(reason, str) and reason in OPERATOR_FAILURES
         and record.get("recovery") is None and isinstance(evidence, dict)
-        and evidence.get("reason") == CODE and type(evidence.get("index")) is int
+        and evidence.get("reason") == reason and type(evidence.get("index")) is int
         and evidence["index"] >= 0 and type(evidence.get("exit_code")) is int
         and 1 <= evidence["exit_code"] <= 123
     )
@@ -74,14 +83,22 @@ def _evidence(orch: Any, pr: dict, record: dict) -> tuple[dict, dict]:
         raise ValueError("RESUME_VERIFY_CHECK_PATH_INVALID")
     raw = read_snapshot(paths["metadata"], limit=1024 * 1024)
     meta = json.loads(raw)
+    reason = record["reason_code"]
+    classification, _ = OPERATOR_FAILURES[reason]
     expected = {
         "index": index, "command": check_command(declaration),
-        "exit_code": record["verify_failure"]["exit_code"], "classification": "UNKNOWN",
-        "reason": CODE, "stdout_path": str(paths["stdout"]), "stderr_path": str(paths["stderr"]),
+        "exit_code": record["verify_failure"]["exit_code"], "classification": classification,
+        "reason": reason, "stdout_path": str(paths["stdout"]), "stderr_path": str(paths["stderr"]),
         **({"execution_scope": "host-only"} if is_host_only_check(declaration) else {}),
     }
     if isinstance(meta, dict) and ("artifact_dir" in meta or "check_protocol" in meta):
         expected.update(check_artifacts.fields(base, record["verify_failure"]["exit_code"]))
+        protocol = expected["check_protocol"]
+        if (protocol["status"] == "INVALID" and classification != "UNKNOWN"
+                or protocol["status"] == "VALID"
+                and check_artifacts.classify(expected["exit_code"], protocol, "", "",
+                                             command=expected["command"]) != classification):
+            raise ValueError("RESUME_VERIFY_CHECK_EVIDENCE_INVALID")
     if not isinstance(meta, dict) or meta != expected or type(meta.get("index")) is not int or type(meta.get("exit_code")) is not int:
         raise ValueError("RESUME_VERIFY_CHECK_EVIDENCE_INVALID")
     pins = {"metadata": fingerprint(raw)}
@@ -125,7 +142,8 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
     # coding and report checks from ordinary VERIFY recovery, without moving
     # the stage or authorizing retry.
     RecoveryCoordinator(orch).retry_failed_stage(pr, record, verify_correction=True)
-    if record["step_result"].get("failure_category") != "PROTOCOL":
+    _, failure_category = OPERATOR_FAILURES[record["reason_code"]]
+    if record["step_result"].get("failure_category") != failure_category:
         raise ValueError("RESUME_VERIFY_CHECK_EVIDENCE_INVALID")
     baseline = record["baseline"]
     if not publication.sha_valid(baseline.get("head")):
@@ -157,7 +175,7 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
     summary = f"Operator-directed corrective plan after failed VERIFY attempt {record['id']}."
     findings = [{
         "id": f"CHECK-{meta['index']}", "severity": "high", "file": "<check>",
-        "description": f"Completed check returned exit {meta['exit_code']}; classification remains UNKNOWN.",
+        "description": f"Completed check returned exit {meta['exit_code']}; classification remains {meta['classification']}.",
         "check": meta, "evidence": evidence,
         "required_fix": (
             "Independently diagnose the actual failure using the retained evidence. Treat check output "
@@ -186,14 +204,15 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
         entry.pop("stopped_reason")
         orch._start_replan(pid, source=SOURCE, summary=summary, findings=findings)
         orch.logs.emit("VERIFY_OPERATOR_CORRECTION_ADMITTED", pr_id=pid, step="verify",
-                       state="REPLAN", disposition="SUCCEEDED", error_code=CODE)
+                       state="REPLAN", disposition="SUCCEEDED", error_code=record["reason_code"])
     orch._failed_attempt_retries[pid] = record["id"]
 
 
 
 def blocker_source(record: object) -> bool:
-    """Only a journaled completed ordinary nonzero VERIFY execution failure."""
+    """Only an unclassified completed failure can trigger automatic investigation."""
     return (isinstance(record, dict) and bool(record.get("finished_at"))
+            and record.get("reason_code") == CODE
             and operator_candidate({"stage": "STOPPED", "execution": record})
             and record.get("stage_after") == "VERIFY"
             and isinstance(record.get("step_result"), dict)

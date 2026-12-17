@@ -1701,12 +1701,15 @@ functional outcome for each stage. A valid `REVIEW: CHANGES_REQUIRED` is
 [Architecture](ARCHITECTURE.md#step-execution-status-versus-functional-outcome)
 for the full transition matrix and durable step-result contract.
 
-For a completed `VERIFY_CHECK_UNCLASSIFIED` stop with an established
-source defect, a separate explicit operator correction can request REPLAN:
-`grind resume --prompt-file correction.md`. This requires live candidate
-and failure-evidence validation; it is not a TOML classification override.
-The original result remains FAILED and all checks must run again after
-coding. See [operator-directed VERIFY recovery](TROUBLESHOOTING.md#correct-an-unclassified-verification-failure).
+For a completed `VERIFY_CHECK_UNCLASSIFIED` or
+`VERIFY_ENVIRONMENT_FAILURE` stop with an established source defect, a
+separate explicit operator correction can request REPLAN:
+`grind resume --prompt-file correction.md` (or `--prompt`). This requires
+a recorded ordinary nonzero exit (1–123) and live candidate and
+failure-evidence validation; it is not a TOML classification override.
+Genuine environmental failures still require environment repair. The
+original result and classification remain unchanged and all checks must
+run again after coding. See [operator-directed VERIFY recovery](TROUBLESHOOTING.md#correct-an-unclassified-verification-failure).
 
 ## Strictness and predictable errors
 

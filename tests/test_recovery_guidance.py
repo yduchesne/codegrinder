@@ -181,19 +181,24 @@ class TestRecoveryHint(unittest.TestCase):
         self.assertEqual(inspect_tokens, self.parse_command_line(wait_lines, "  Inspect:"))
 
     def test_verify_operator_selection_and_pending_hint(self):
-        entry = failed("VERIFY", "VERIFY_CHECK_UNCLASSIFIED")
-        self.assert_action(entry, "run", "VERIFY_RETRY_PENDING")
-        with self.assertRaisesRegex(ValueError, "RESUME_SELECTION_NONE"):
-            guidance.infer_resume_pr({"prs": {PID: entry}})
-        entry["execution"]["verify_failure"] = {
-            "index": 5, "exit_code": 1, "reason": "VERIFY_CHECK_UNCLASSIFIED",
-        }
-        self.assertEqual(PID, guidance.infer_resume_pr({"prs": {PID: entry}}))
-        hint = self.assert_action(entry, "run", "VERIFY_RETRY_PENDING")
-        self.assertIn("grind resume --prompt-file correction.md", hint.message)
-        self.assertEqual("grind run --conf local.toml", hint.command(("--conf", "local.toml")))
-        entry.update(stage="REPLAN", pending_verify_correction={"revision": 1})
-        self.assert_action(entry, "run", "VERIFY_CORRECTION_ADMITTED")
+        for code in ("VERIFY_CHECK_UNCLASSIFIED", "VERIFY_ENVIRONMENT_FAILURE"):
+            with self.subTest(code=code):
+                entry = failed("VERIFY", code)
+                self.assert_action(entry, "run", "VERIFY_RETRY_PENDING")
+                with self.assertRaisesRegex(ValueError, "RESUME_SELECTION_NONE"):
+                    guidance.infer_resume_pr({"prs": {PID: entry}})
+                failure = {"index": 5, "exit_code": 2, "reason": code}
+                entry["execution"]["verify_failure"] = failure
+                self.assertEqual(PID, guidance.infer_resume_pr({"prs": {PID: entry}}))
+                hint = self.assert_action(entry, "run", "VERIFY_RETRY_PENDING")
+                self.assertIn("grind resume --prompt-file correction.md", hint.message)
+                self.assertEqual("grind run --conf local.toml", hint.command(("--conf", "local.toml")))
+                failure["exit_code"] = 127
+                with self.assertRaisesRegex(ValueError, "RESUME_SELECTION_NONE"):
+                    guidance.infer_resume_pr({"prs": {PID: entry}})
+                self.assertNotIn("grind resume --prompt-file", guidance.entry_hint(PID, entry).message)
+                entry.update(stage="REPLAN", pending_verify_correction={"revision": 1})
+                self.assert_action(entry, "run", "VERIFY_CORRECTION_ADMITTED")
 
     def test_infer_resume_pr_selects_unique_candidate_without_authorizing_it(self):
         plan = stopped("PLAN", "BLOCKED", "PLANNING_BLOCKED: missing scope", step="plan")
