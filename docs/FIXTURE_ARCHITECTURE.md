@@ -1,11 +1,11 @@
 # Fixture architecture
 
-**Normative design** for FIXTURE-01 through FIXTURE-06-B (roadmap revision fixtures-r2). See the
+**Normative design** for FIXTURE-01 through FIXTURE-06-C (roadmap revision fixtures-r3). See the
 [fixture implementation roadmap](roadmap/fixtures/ROADMAP.md).
 FIXTURE-01 and FIXTURE-02 establish static declarations, provider-neutral
 contracts and durable lifecycle management. Subsequent increments implement
 and qualify concrete providers, integration and public admission separately.
-Fixture-enabled execution fails closed until FIXTURE-06-B qualifies it. Examples of future CLI behavior are not claims of
+Fixture-enabled execution fails closed until FIXTURE-06-C qualifies it. Examples of future CLI behavior are not claims of
 currently available commands.
 
 ## 1. Purpose and authority
@@ -86,7 +86,7 @@ A named `[fixtures.<id>]` table specifies provider, optional
 `startup_timeout_seconds` (default 120, integer 1..3600), provider-specific
 `settings`, readiness and exports. Unknown fields/types/generators/references
 and incomplete definitions fail closed. The loader validates declarations without starting services. Until
-FIXTURE-06-B, public run/resume with effective fixture requirements or
+FIXTURE-06-C, public run/resume with effective fixture requirements or
 nonempty fixture configuration must refuse before execution; intermediate
 implementation is exercised through bounded internal tests. No changes for
 fixture-free inputs.
@@ -564,7 +564,7 @@ an unavailable fixture or exhaust the coding budget.
 FIXTURE-05-B introduces the following commands, also accepting the
 usual `--conf` configuration selection. Only static list/diagnostic
 operations are exposed before final qualification; runtime commands are
-tested internally until FIXTURE-06-B enables them:
+tested internally until FIXTURE-06-C enables them:
 
 | Command | Contract |
 | --- | --- |
@@ -593,7 +593,7 @@ from live availability. Never print credential values.
 The separate [fixture roadmap](roadmap/fixtures/ROADMAP.md) is implemented
 using native Codegrinder, without requiring fixture-enabled self-hosting.
 FIXTURE-01 establishes declarations and contracts; FIXTURE-02 adds
-lifecycle and recovery. The operator-approved fixtures-r2 sequence is:
+lifecycle and recovery. The operator-approved fixtures-r3 sequence is:
 
 | PR | Independently reviewable contract |
 | --- | --- |
@@ -608,10 +608,14 @@ lifecycle and recovery. The operator-approved fixtures-r2 sequence is:
 | FIXTURE-05 | Additive workflow selection and compatible amendments |
 | FIXTURE-05-B | Standalone lifecycle commands |
 | FIXTURE-06 | Redacted diagnostics and operator documentation |
-| FIXTURE-06-B | Final end-to-end qualification and public admission |
+| FIXTURE-06-B | Complete actual installed-agent end-to-end qualification; public admission stays closed |
+| FIXTURE-06-C | Enable and qualify public workflow and standalone runtime admission |
 
 The original acceptance obligations and check transfer are documented in
-[the decomposition record](roadmap/fixtures/DECOMPOSITION.md). Standard
+[the original decomposition record](roadmap/fixtures/DECOMPOSITION.md) and
+[the final admission decomposition](roadmap/fixtures/DECOMPOSITION-06-B.md).
+Earlier roadmap definitions remain historical: their references to FIXTURE-06-B
+as the public admission milestone now refer to FIXTURE-06-C. Standard
 local/hosted quality, coverage, security, packaging and diff checks remain
 required at every increment. The new `bash scripts/test-fixtures.sh` check
 is first implemented and made a required local and hosted quality step in
@@ -628,7 +632,25 @@ prerequisites; never silently skip the real gate.
 Exercise native Codex and Pi, independent VERIFY, real rootless Podman and
 authenticated RustFS, external borrowing, cancellation/crash windows,
 collisions, redaction and fail-closed recovery across the specified
-increments. The final PR must qualify the entire integrated path and
-preserve all earlier acceptance gates before enabling public execution.
+increments. FIXTURE-06-B completes and independently qualifies actual
+installed, authenticated Codex and Pi fixture-enabled workflows, each using
+its real coding process boundary and fresh independent VERIFY. Separate
+boundary probes and controlled test executables cannot substitute for these
+mandatory complete workflows. Exercise the existing guarded implementation
+through bounded non-public test seams, keeping both public workflow and
+standalone runtime admission closed. No user-facing bypass, sandbox policy
+relaxation or public activation switch is authorized.
+
+Only after FIXTURE-06-B has merged may FIXTURE-06-C implement public
+admission. The operator explicitly authorizes exercising the actual public
+entry points on the unpublished candidate during its required qualification.
+The admission-enabled candidate itself must satisfy all accumulated gates:
+independent host VERIFY before publication and independent review and hosted
+CI before merge. Requalify subsequent changes; do not enable admission by
+editing a previously verified closed candidate. The closed qualification
+PR is a prerequisite, not substitute evidence. Public fixture execution
+becomes a supported capability only after the qualified final PR merges;
+do not release or advertise it beforehand. Unsupported inputs must still
+fail closed without bypass or fallback.
 Sandbox roadmap S07/S08 consume the qualified subsystem only after
-FIXTURE-06-B merges, and add isolation-specific wiring and tests.
+FIXTURE-06-C merges, and add isolation-specific wiring and tests.

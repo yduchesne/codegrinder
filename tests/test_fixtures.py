@@ -181,7 +181,7 @@ def test_repository_self_hosting_configuration():
     assert [pr["id"] for pr in roadmap["prs"]] == [
         "FIXTURE-01", "FIXTURE-02", "FIXTURE-03", "FIXTURE-03-B", "FIXTURE-03-C",
         "FIXTURE-03-D", "FIXTURE-03-E", "FIXTURE-04", "FIXTURE-04-B", "FIXTURE-04-C",
-        "FIXTURE-05", "FIXTURE-05-B", "FIXTURE-06", "FIXTURE-06-B",
+        "FIXTURE-05", "FIXTURE-05-B", "FIXTURE-06", "FIXTURE-06-B", "FIXTURE-06-C",
     ]
     assert [pr["status"] for pr in roadmap["prs"][:2]] == ["DONE", "DONE"]
     assert all(pr["status"] in ("PENDING", "IN_PROGRESS", "DONE", "BLOCKED", "FAILED", "STOPPED")

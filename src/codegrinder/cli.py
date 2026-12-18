@@ -160,7 +160,7 @@ def parser() -> argparse.ArgumentParser:
     fixtures = commands.add_parser(
         "fixtures", help="List and manage standalone operator fixture instances",
         description="Static fixture listing is available now. Runtime standalone actions remain behind "
-                    "the FIXTURE-06-B qualification gate.",
+                    "the FIXTURE-06-C qualification gate.",
     )
     fixture_commands = fixtures.add_subparsers(dest="fixtures_command", required=True)
     fixture_list = fixture_commands.add_parser(
@@ -209,7 +209,7 @@ def standalone_state_directory(repo: Path) -> Path:
 
 
 def run_fixtures_internal(argv: list[str], *, controller: Any, config_argument: str | None = None) -> int:
-    """Narrow non-public dispatcher used by tests and later FIXTURE-06-B admission."""
+    """Narrow non-public dispatcher used by tests and later FIXTURE-06-C admission."""
     from .fixture_standalone import run_internal_fixtures
 
     return run_internal_fixtures(
@@ -252,11 +252,11 @@ def main(argv: list[str] | None = None) -> int:
                     spec = configuration.fixtures[fixture_id]
                     print(f"{fixture_id}\t{spec.provider}")
                 return 0
-            # Public runtime fixture actions remain gated until FIXTURE-06-B.
+            # Public runtime fixture actions remain gated until FIXTURE-06-C.
             # Do not load ambient inputs, create state, acquire a lock or
             # contact a provider for these commands.
             print("STOP: FIXTURE_EXECUTION_UNAVAILABLE: fixture runtime actions are unavailable "
-                  "until FIXTURE-06-B public admission", file=sys.stderr)
+                  "until FIXTURE-06-C public admission", file=sys.stderr)
             print("Runtime actions remain unavailable. Use grind fixtures list to inspect "
                   "validated fixture declarations.", file=sys.stderr)
             return 2

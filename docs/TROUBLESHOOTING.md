@@ -918,7 +918,7 @@ receipts/snapshots, logs or prompts, acquires the runner lock, or writes/repairs
 journal records. Saved `READY` and `CLEANED` phases are historical records, not
 live observation, cleanup proof or permission to retry. The public
 `grind fixtures status` and `grind fixtures stop` commands remain unavailable
-until FIXTURE-06-B; only internal tests/operator seams can inspect validated
+until FIXTURE-06-C; only internal tests/operator seams can inspect validated
 standalone instances through the bounded provider contract, and standalone
 records are separate from workflow fixtures.
 
@@ -1012,7 +1012,7 @@ configuration validation without provisioning, creating state or contacting a
 provider. Public `grind fixtures check`, `start`, `stop` and `status` parse
 normally but return `FIXTURE_EXECUTION_UNAVAILABLE` before loading ambient
 inputs, creating or acquiring a standalone lock, or contacting a provider.
-These runtime actions remain behind the FIXTURE-06-B public admission gate;
+These runtime actions remain behind the FIXTURE-06-C public admission gate;
 guarded errors offer only `grind fixtures list`.
 
 Internal standalone operations keep a separate repo-wide operator journal
@@ -1036,7 +1036,7 @@ print only safe IDs, provider, purpose, saved instance and operation phases,
 ownership, finite cleanup disposition, live status and allowlisted codes, plus
 a syntactically valid `grind fixtures status --conf PATH` or
 `grind fixtures stop IDS --conf PATH` recovery action labelled pending public
-admission until FIXTURE-06-B; never paste credentials or raw provider output.
+admission until FIXTURE-06-C; never paste credentials or raw provider output.
 A live `READY` is a bounded provider observation, not admission or cleanup
 proof; malformed/uncertain records and external providers show live `UNKNOWN`.
 

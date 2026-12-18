@@ -102,7 +102,7 @@ values, literal configuration values, source paths, handle internals, namespace
 values, host ports, process identity or raw error text. The `--all` selection
 includes one fixtures section after state. Use `grind fixtures list` for the
 static sorted ID/provider list; public `fixtures check`, `start`, `stop` and
-`status` remain closed with `FIXTURE_EXECUTION_UNAVAILABLE` until FIXTURE-06-B.
+`status` remain closed with `FIXTURE_EXECUTION_UNAVAILABLE` until FIXTURE-06-C.
 
 The reviewed fixture contract is deliberately narrow: the owned provider
 supports only the reviewed restricted Compose subset compiled from the
@@ -121,7 +121,7 @@ each fixture-requiring Step Attempt must validate and prepare its own fresh
 operation/instances (or isolated borrowed namespace). The external Quervant
 pilot has not been performed; the documented Quervant configuration is a
 target example, not qualification evidence. Public fixture admission remains
-pending FIXTURE-06-B.
+pending FIXTURE-06-C.
 
 External definitions may include a strict `settings.isolation` table:
 
@@ -204,7 +204,7 @@ in [Installation](INSTALLATION.md#fixture-runtime-qualification).
 
 This support is internal only. Public `run`/`resume` fixture execution remains
 unavailable and probe-only remains a direct read-only observation mode rather
-than workflow admission. FIXTURE-06-B owns any later public admission. Never
+than workflow admission. FIXTURE-06-C owns any later public admission. Never
 store credential values in TOML or pass them on command lines; transient
 fixture connection environments are not configuration. Standalone operator
 fixture ownership is separate from workflow Step Attempts: standalone records
@@ -238,7 +238,7 @@ and providers in sorted ID order without creating state, acquiring a lock,
 contacting a provider or accessing a Git remote. Public `check`, `start`,
 `stop` and `status` parse normally but fail with
 `FIXTURE_EXECUTION_UNAVAILABLE` before loading ambient inputs, acquiring a lock
-or contacting a provider; they remain unavailable until FIXTURE-06-B. The
+or contacting a provider; they remain unavailable until FIXTURE-06-C. The
 internal `StandaloneFixtureController`/`dispatch_standalone_command` seam is
 used by tests and later admission, with no environment-variable bypass.
 

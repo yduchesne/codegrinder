@@ -2,7 +2,7 @@
 
 This module implements the separate, repo-wide standalone journal, strict
 operation/instance decoders, operator lifecycle controller and safe
-diagnostics. Public CLI execution remains gated until FIXTURE-06-B; the
+diagnostics. Public CLI execution remains gated until FIXTURE-06-C; the
 controller here is the narrow internal seam used by deterministic tests and
 that later admission.
 """
@@ -918,7 +918,7 @@ def format_internal_failure(
         action = "grind fixtures status"
     if isinstance(config_argument, str) and config_argument and "\0" not in config_argument and "\n" not in config_argument:
         action += " --conf " + shlex.quote(config_argument)
-    lines.append(f"  Recovery action (pending public admission until FIXTURE-06-B): {action}")
+    lines.append(f"  Recovery action (pending public admission until FIXTURE-06-C): {action}")
     return "\n".join(lines)
 
 
@@ -2773,7 +2773,7 @@ def dispatch_standalone_command(
     controller: StandaloneFixtureController,
     selection: object = None,
 ) -> StandaloneResult | dict:
-    """Narrow internal dispatcher for tests and later FIXTURE-06-B admission.
+    """Narrow internal dispatcher for tests and later FIXTURE-06-C admission.
 
     There is deliberately no environment-variable public bypass. The public
     CLI never calls this entry before final qualification.
@@ -2802,7 +2802,7 @@ def run_internal_fixtures(
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
 ) -> int:
-    """Narrow internal CLI dispatch for tests and later FIXTURE-06-B admission.
+    """Narrow internal CLI dispatch for tests and later FIXTURE-06-C admission.
 
     This is never reachable from the public ``main`` dispatcher before final
     qualification and has no environment-variable bypass authority.

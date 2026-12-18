@@ -197,7 +197,7 @@ attempt/operation evidence**, and **advisory recovery guidance** as distinct
 facts. It never invokes an agent, constructs or queries a fixture provider or
 probe, contacts GitHub, acquires the runner lock, exports ambient inputs, or
 writes/rewrites journal records. The public fixture runtime gate remains closed
-until FIXTURE-06-B.
+until FIXTURE-06-C.
 
 The normal summary reports the validated declaration count, current roadmap
 requirement availability, saved workflow fixture journal status, recorded
@@ -329,7 +329,7 @@ The observation is not atomic: if an operation or referenced instance changes
 between reads, that operation is reported `UNCERTAIN` rather than a coherent
 live snapshot. Offline evidence also cannot prove current service availability
 or external tenant isolation; public fixture admission remains deferred to
-FIXTURE-06-B.
+FIXTURE-06-C.
 
 ## Standalone fixture commands and the public gate
 
@@ -339,7 +339,7 @@ state, acquires a lock, contacts a provider or accesses a Git remote. Public
 `grind fixtures check`, `start`, `stop` and `status` parse normally but stop
 with `FIXTURE_EXECUTION_UNAVAILABLE` before any state, lock or provider effect;
 guarded errors offer only the currently executable `grind fixtures list` action
-and state that runtime actions remain unavailable until FIXTURE-06-B.
+and state that runtime actions remain unavailable until FIXTURE-06-C.
 
 The internal standalone controller renders only allowlisted fixture ID,
 provider, operation/instance ID, purpose, ownership, saved instance phase,
@@ -348,7 +348,7 @@ error code. It never renders ambient configuration values, credentials,
 environment dumps, raw Podman output or traceback locals. Internal runtime
 failures print a syntactically valid `grind fixtures status --conf PATH` or
 `grind fixtures stop IDS --conf PATH` action preserving the selected config
-spelling, labelled as pending public admission until FIXTURE-06-B. Internal
+spelling, labelled as pending public admission until FIXTURE-06-C. Internal
 `status` reads the repo-wide standalone journal and calls only provider
 `inspect` on validated saved operator instances; it never acquires the
 standalone lock, reconciles, rewrites, provisions, destroys or infers a pass

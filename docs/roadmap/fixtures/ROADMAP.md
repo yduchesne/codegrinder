@@ -1,7 +1,7 @@
 # Codegrinder fixture roadmap
 
 version: 2
-roadmap-revision: fixtures-r2
+roadmap-revision: fixtures-r3
 base-branch: main
 command-timeout-seconds: 7200
 merge-mode: auto
@@ -23,10 +23,15 @@ latter is introduced by FIXTURE-04-B. Keep hosted CI credential-free. The active
 FIXTURE-04 contract is unchanged; apply the future-check amendment only between
 PR cycles after FIXTURE-04 is merged and before FIXTURE-04-B starts.
 This roadmap is separate from the sandbox roadmap; complete native fixture
-qualification (FIXTURE-06-B) before integrating the subsystem in sandbox S07/S08.
+qualification and public admission (FIXTURE-06-C) before integrating the subsystem in sandbox S07/S08.
 The approved fixtures-r1 decomposition and its acceptance transfer are recorded
 in DECOMPOSITION.md, decomposition.json and ROADMAP.fixtures-r1.md. The operator
 must admit the new definition using the original workflow checkpoint.
+The subsequent fixtures-r3 decomposition is recorded in DECOMPOSITION-06-B.md
+and decomposition-06-b.json. Earlier PR definitions are preserved verbatim
+except status annotations. References in those historical definitions to the
+FIXTURE-06-B public admission milestone now refer to its successor FIXTURE-06-C;
+do not interpret them as authority to enable admission in FIXTURE-06-B.
 -->
 
 ## FIXTURE-01: Declare fixture requirements and provider contracts
@@ -130,7 +135,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-03: Establish trusted provider inputs and isolation contracts
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Resolve the blocked provider contracts before implementing any concrete provider. Extend the provider-neutral context, journal and admission interfaces for immutable reviewed Compose inputs and explicit borrowed-service isolation as specified in architecture sections 3, 4 and 7. No Compose compiler, network probes, Podman invocation or workload integration in this PR.
@@ -177,7 +182,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-03-B: Implement authenticated readiness and borrowed external provider
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement bounded HTTP and authenticated S3 probes and the external provider against the admitted isolation contract (architecture sections 3–5). Do not provision a container or administer borrowed services. Use deterministic protocol-level test servers in this increment; the real RustFS gate begins in FIXTURE-03-D.
@@ -223,7 +228,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-03-C: Compile and validate the trusted Compose subset
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement the versioned restricted Compose compiler and normalized topology validation in architecture section 3 using the pinned source contract. This PR is read-only with respect to the runtime: no image pull, container creation or concrete owned-provider registration.
@@ -269,7 +274,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-03-D: Implement rootless Podman provisioning and mandatory runtime gate
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement the owned podman-compose provider for successful provisioning, bounded readiness and ownership-proven teardown of the restricted compiled topology. Introduce the mandatory real-runtime script and hosted quality step in this PR. Defer full crash-window qualification to FIXTURE-03-E, not ownership safety.
@@ -317,7 +322,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-03-E: Qualify owned-provider crash recovery and foreign-resource safety
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Close the concrete provider lifecycle recovery contract against the mandatory real-runtime gate. Keep the provider unavailable to public workloads.
@@ -364,7 +369,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-04: Integrate fresh fixtures with native coding adapters
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Wire FixtureManager into native CODE and CODE_FIXUP preparation/admission and the actual Pi and Codex process boundaries. No fixture access for PLAN/REPLAN/REVIEW/BLOCKER or hosted waits. Public fixture-enabled run/resume remain disabled.
@@ -411,7 +416,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-04-B: Integrate independently provisioned fixtures with VERIFY
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Integrate fresh independent VERIFY preparation and actual ordered test commands, using the existing fixture lifecycle and pinned plan. Do not use the coding attempt's service state or credentials.
@@ -462,7 +467,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-04-C: Reconcile native workflow fixture lifecycle on interruption
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Close the workflow integration recovery contract for CODE, CODE_FIXUP and VERIFY, including corrective cycles and process interruption. Do not introduce public fixture admission.
@@ -513,7 +518,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-05: Persist additive workflow fixture selection
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement workflow --fixtures syntax and per-PR-cycle selection persistence, including compatible explicit stopped-planning amendments. Selection and recovery must remain fail-closed until final runtime qualification.
@@ -564,7 +569,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-05-B: Implement standalone fixture lifecycle commands
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement standalone list/check/start/stop/status commands and their operator-owned lifecycle and recovery contract. Keep state distinct from workflow-owned instances; do not implicitly feed standalone state into VERIFY.
@@ -615,7 +620,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-06: Expose redacted fixture diagnostics and complete operator documentation
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Implement the read-only fixture explain/status diagnostics and operator documentation against existing durable evidence. This PR must not enable runtime admission.
@@ -663,25 +668,73 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - host-only: bash scripts/qualify-fixtures-e2e.sh
 - git diff --check
 
-## FIXTURE-06-B: Qualify end-to-end fixture execution and enable public admission
+## FIXTURE-06-B: Complete native fixture end-to-end qualification
 
 ### Status
 PENDING
 
 ### Goal
-Complete end-to-end qualification of the entire native fixture subsystem and only then enable public fixture-enabled execution and standalone runtime commands. No new provider or sandbox expansion.
+Complete the actual end-to-end native fixture qualification with installed Codex and Pi agents, real owned and borrowed RustFS, independent VERIFY and accumulated recovery, standalone and negative cases. Keep all public workflow fixture admission and standalone runtime commands disabled; exercise the guarded implementation through bounded non-public test seams that do not alter production admission.
 
-Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow AGENTS.md and the effective authoring guide. The detailed plan must specify exact prerequisites, independently verifiable positive and targeted negative controls, and deterministic repair/stop conditions. Codegrinder owns publication, independent verification, review and merge. Keep public fixture execution disabled unless this PR explicitly qualifies and enables it.
+Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow AGENTS.md and the effective authoring guide. The detailed plan must specify exact prerequisites, independently verifiable positive and targeted negative controls, and deterministic repair/stop conditions. Codegrinder owns publication, independent verification, review and merge. No new provider or sandbox expansion.
 
 ### Dependencies
 - FIXTURE-06
 
 ### Acceptance
-- End-to-end tests exercise both actual supported coding adapter boundaries, fresh independent VERIFY, real owned and borrowed RustFS with explicit fresh namespaces, multiple fixtures, selection/standalone noninterference, cancellation and crash recovery, negative controls and absence of secrets. Preserve scope, CI/review, attempt-budget and fixture-free behavior.
-- All mandatory real-runtime, hosted quality, local verification, packaging, coverage and security gates pass without missing infrastructure or skip-success. Confirm actual native limitations, do not claim an unperformed live Quervant pilot, and retain explicit sandbox S07/S08 integration requirements.
-- Enable public workflow fixture and standalone runtime admission only after all preceding PRs and final qualification are satisfied; enforce provider, stage, provenance, isolation, ownership and recovery guards at the public boundary. Unsupported configurations fail closed without a runtime fallback.
+- Exercise complete fixture-enabled workflows separately with each actual installed, authenticated, supported Codex and Pi coding adapter through its real process boundary. Exercise fresh independent ordered VERIFY, real owned and borrowed RustFS with explicit fresh namespaces, multiple fixtures, selection/standalone noninterference, cancellation and crash recovery, negative controls and absence of secrets. Preserve scope, CI/review, attempt-budget and fixture-free behavior. Controlled executables, mocks, separately successful connectivity probes or standalone boundary probes cannot substitute for either mandatory installed-agent workflow.
+- All mandatory real-runtime, hosted quality, local verification, packaging, coverage and security gates pass without missing infrastructure or skip-success on the closed-admission candidate. Confirm actual native limitations, do not claim an unperformed live Quervant pilot, and retain explicit sandbox S07/S08 integration requirements.
+- Complete `scripts/qualify-fixtures-e2e.sh` with the cumulative cases, including both actual installed-agent end-to-end workflows and the independently provisioned real-service and standalone controls above. Preserve all previously established mandatory case IDs and discriminating positive and negative oracles. Require collection and pass of every mandatory case, exact exit propagation and private sanitized per-case evidence including the orchestrator's version-1 result.json protocol. Migrate repaired in-scope qualification scripts to that protocol while retaining standalone operation. Host-only gates run only in independent orchestrator VERIFY; hosted CI retains the credential-free runtime gate.
+- Prove the public run/resume fixture admission and standalone runtime command gates still refuse execution; keep existing provider, stage, provenance, isolation, ownership and recovery guards intact. Non-public qualification seams must be bounded to tests and convey no runtime public override, configuration escape hatch or relaxation of sandbox/approval policy. No public fixture execution is enabled or advertised as qualified in this PR.
 
-- Complete `scripts/qualify-fixtures-e2e.sh` with end-to-end real installed Codex/Pi workflows, independent VERIFY, owned and borrowed services, selection, standalone noninterference, cancellation and recovery, positive and negative controls. All accumulated mandatory cases must collect and pass on the final candidate before enabling public admission. Hosted CI retains the credential-free runtime gate; local host gates do not run in hosted CI.
+### Allowed Paths
+- src/**
+- tests/**
+- scripts/**
+- pyproject.toml
+- uv.lock
+- README.md
+- docs/ARCHITECTURE.md
+- docs/CONFIGURATION.md
+- docs/DIAGNOSTICS.md
+- docs/GETTING_STARTED.md
+- docs/INSTALLATION.md
+- docs/SECURITY_AND_SBOM.md
+- docs/TERMINOLOGY.md
+- docs/TROUBLESHOOTING.md
+- docs/ROADMAP.md
+- grind.toml.example
+- examples/**
+- .github/workflows/python-tests.yml
+- fixtures/**
+- security/**
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- host-only: bash scripts/test-fixtures.sh
+- host-only: bash scripts/qualify-native-coding-fixtures.sh
+- host-only: bash scripts/qualify-fixtures-e2e.sh
+- git diff --check
+
+## FIXTURE-06-C: Enable and qualify public native fixture admission
+
+### Status
+PENDING
+
+### Goal
+After FIXTURE-06-B is independently qualified and merged, wire the public native workflow fixture and standalone runtime boundaries using the qualified implementation. The operator authorizes implementation and exercise of the public interfaces on the unpublished candidate before its independent VERIFY. This permits actual qualification of the final admission implementation, not release or use as a supported public capability before this PR merges. No new provider or sandbox expansion.
+
+Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow AGENTS.md and the effective authoring guide. The detailed plan must specify exact prerequisites, independently verifiable positive and targeted negative controls, and deterministic repair/stop conditions. Codegrinder owns publication, independent verification, review and merge.
+
+### Dependencies
+- FIXTURE-06-B
+
+### Acceptance
+- Wire public fixture-enabled run/resume and standalone check/start/stop/status admission only after the merged FIXTURE-06-B dependency. Enforce provider, stage, provenance, isolation, ownership and recovery guards at the public boundary and prove unsupported configurations fail closed without runtime fallback, approval weakening or a public bypass. Verify fixture-free behavior and existing read-only diagnostics remain intact.
+- On the admission-enabled candidate, rerun all accumulated mandatory end-to-end cases including actual installed Codex and Pi complete fixture-enabled workflows through the public workflow entry points, fresh independent VERIFY, real owned and borrowed RustFS with explicit fresh namespaces, multiple fixtures, selection/standalone noninterference, actual public standalone runtime commands, cancellation and crash recovery, negative controls and absence of secrets. Preserve scope, CI/review, attempt-budget and fixture-free behavior. Extend the existing end-to-end script as needed without replacing, dropping, skipping or weakening any mandatory case, oracle, evidence protocol or gate; use actual real-process/service evidence and no controlled executable substitution.
+- Qualify the final admission-enabled candidate with every mandatory real-runtime, installed-CLI, end-to-end, hosted quality, local verification, packaging, coverage and security gate; no missing infrastructure, skips or unperformed pilot claims. Independent host VERIFY must pass before publication; independent review and hosted CI must qualify the published candidate before merge. Qualification of FIXTURE-06-B is a prerequisite, not evidence that this candidate passed. Any subsequent candidate change requires fresh applicable qualification before merge; do not enable admission by a post-VERIFY edit. No release or support claim for public fixture admission before the qualified FIXTURE-06-C merge; retain sandbox S07/S08 integration prerequisites.
 
 ### Allowed Paths
 - src/**

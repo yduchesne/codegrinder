@@ -1,7 +1,7 @@
 # Target schema for FIXTURE-03 / FIXTURE-03-B.
 # This is a future contract example, not a supported configuration
 # until the corresponding implementation and qualification land.
-# No public fixture admission is enabled before FIXTURE-06-B.
+# No public fixture admission is enabled before FIXTURE-06-C.
 
 [fixtures.rustfs]
 provider = "external"
