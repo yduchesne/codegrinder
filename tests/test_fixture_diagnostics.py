@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import io
 import json
 import os
@@ -2120,3 +2121,174 @@ def test_f3_raw_render_negative_control_detects_leak():
     raw = f"    {sentinel}\n"
     with pytest.raises(AssertionError):
         assert_redacted(raw, (sentinel,))
+
+
+# ---------------------------------------------------------------------------
+# FIXUP-2 corrective evidence: malformed attempt, inconsistent selection, fd
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    ["EXECUTION-SENTINEL-STRING", ["EXECUTION-SENTINEL-LIST"], 987654321],
+    ids=["string", "list", "scalar"],
+)
+def test_f2fix_present_malformed_execution_is_invalid_not_absent(tmp_path, malformed):
+    repo, _, _ = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    base = valid_match_state(operation, records)
+    (state / "state.json").write_text(json.dumps(base), encoding="utf-8")
+    positive = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert "Attempt recorded fixture IDs: [rustfs]" in positive
+    assert "Recorded fixture operation: MATCH (recorded fixture operation)" in positive
+    assert "WARNING: manual reconciliation required" not in positive
+
+    payload = copy.deepcopy(base)
+    payload["prs"]["P1"]["execution"] = malformed
+    (state / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+    before = snapshot_tree(state)
+    fixtures = run_explain(repo, state, "-c", "fixtures", "-d")
+    state_details = run_explain(repo, state, "-c", "state", "-d")
+    all_details = run_explain(repo, state, "--all", "-d")
+    assert snapshot_tree(state) == before
+    assert "Recorded fixture operation: MATCH" not in fixtures
+    assert "Recorded fixture operation: UNCERTAIN (invalid saved attempt evidence)" in fixtures
+    assert "Attempt recorded fixture IDs: INVALID (malformed saved attempt)" in fixtures
+    assert "WARNING: manual reconciliation required" in fixtures
+    # Operation and instance records remain independently readable historical facts.
+    assert f"Operation {operation['operation_id']}" in fixtures
+    assert "Saved phase: READY (recorded; not live)" in fixtures
+    assert "PR: P1 | Stage: VERIFY | Schema: codegrinder.fixture.lifecycle/2" in fixtures
+    for output in (fixtures, state_details, all_details):
+        assert "EXECUTION-SENTINEL" not in output
+        assert "987654321" not in output
+    for output in (state_details, all_details):
+        assert "Execution status: INVALID (saved record)" in output
+
+    # A missing execution key and an explicit null remain distinct N/A controls.
+    for mode in ("absent", "null"):
+        control = copy.deepcopy(base)
+        if mode == "absent":
+            control["prs"]["P1"].pop("execution")
+        else:
+            control["prs"]["P1"]["execution"] = None
+        (state / "state.json").write_text(json.dumps(control), encoding="utf-8")
+        output = run_explain(repo, state, "-c", "fixtures", "-d")
+        assert "Attempt recorded fixture IDs: N/A (no saved attempt)" in output
+        assert "Recorded fixture operation: N/A (no saved attempt)" in output
+        assert "Recorded fixture operation: MATCH" not in output
+        assert "WARNING: manual reconciliation required" not in output
+
+
+def test_f2fix_saved_addition_omitted_from_effective_is_rejected_by_fixture_and_state_views(tmp_path):
+    repo, _, _ = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_multi_fixture_journal(
+        tmp_path, state=state, repo=repo, fixture_ids=("rustfs", "other"),
+    )
+    selection = {
+        "version": 1,
+        "cli_additions": ["other"],
+        "effective": ["rustfs", "other"],
+    }
+    base = valid_match_state(operation, records, selection=selection)
+    (state / "state.json").write_text(json.dumps(base), encoding="utf-8")
+    positive = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert "Saved PR-cycle selection: additions=[other] effective=[rustfs, other]" in positive
+    assert "Attempt recorded fixture IDs: [rustfs, other]" in positive
+    assert "Recorded fixture operation: MATCH (recorded fixture operation)" in positive
+    assert "WARNING: manual reconciliation required" not in positive
+
+    sentinel = "shadowextra"
+    payload = copy.deepcopy(base)
+    payload["prs"]["P1"]["fixture_selection"]["cli_additions"].append(sentinel)
+    (state / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+    before = snapshot_tree(state)
+    fixtures = run_explain(repo, state, "-c", "fixtures", "-d")
+    state_details = run_explain(repo, state, "-c", "state", "-d")
+    all_details = run_explain(repo, state, "--all", "-d")
+    assert snapshot_tree(state) == before
+    assert "Saved PR-cycle selection: INVALID (malformed saved fixture selection)" in fixtures
+    assert "Recorded fixture operation: MATCH" not in fixtures
+    assert "Recorded fixture operation: UNCERTAIN" in fixtures
+    assert "WARNING: manual reconciliation required" in fixtures
+    assert sentinel not in fixtures
+    assert f"Operation {operation['operation_id']}" in fixtures
+    assert "Saved fixture selection: INVALID (reconciliation required)" in state_details
+    assert sentinel not in state_details
+    assert "Saved effective fixture requirements:" not in state_details
+    assert "Saved CLI fixture additions:" not in state_details
+    assert "Saved PR-cycle selection: INVALID (malformed saved fixture selection)" in all_details
+    assert "Saved fixture selection: INVALID (reconciliation required)" in all_details
+    assert "Recorded fixture operation: MATCH" not in all_details
+    assert sentinel not in all_details
+
+
+@pytest.mark.parametrize("target_name", ["fixtures", "operations", "instances"])
+def test_f2fix_named_directory_metadata_failure_closes_descriptor(
+    tmp_path, monkeypatch, target_name,
+):
+    repo, _, _ = write_project(tmp_path / target_name)
+    state = tmp_path / target_name / "state"
+    prepare_owned_journal(tmp_path / target_name, state=state, repo=repo)
+    target = (
+        state / "fixtures" if target_name == "fixtures"
+        else state / "fixtures" / target_name
+    )
+    target_info = target.stat()
+    target_identity = (target_info.st_dev, target_info.st_ino)
+    real_open = os.open
+    real_fstat = os.fstat
+    real_close = os.close
+    captured: list[int] = []
+    faults: list[int] = []
+
+    def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if isinstance(path, str) and path == target_name and dir_fd is not None:
+            info = real_fstat(fd)
+            if (info.st_dev, info.st_ino) == target_identity:
+                captured.append(fd)
+        return fd
+
+    def fake_fstat(fd):
+        if captured and fd == captured[0] and not faults:
+            faults.append(fd)
+            raise OSError(errno.EIO, "FSTAT-FAULT-SENTINEL")
+        return real_fstat(fd)
+
+    before = snapshot_tree(state)
+    with monkeypatch.context() as patch:
+        patch.setattr(fixture_diagnostics.os, "open", fake_open)
+        patch.setattr(fixture_diagnostics.os, "fstat", fake_fstat)
+        output = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert snapshot_tree(state) == before
+    assert len(captured) == 1
+    assert faults == captured
+    expected = (
+        "Workflow fixture journal: INVALID (fixture journal directory unsafe)"
+        if target_name == "fixtures"
+        else "Workflow fixture journal: INVALID (fixture journal subdirectory unsafe)"
+    )
+    assert expected in output
+    assert "FSTAT-FAULT-SENTINEL" not in output
+    assert "Traceback" not in output
+    assert "WARNING: manual reconciliation required" in output
+    assert "Saved phase: READY" not in output
+    assert "Saved phase: CLEANED" not in output
+
+    closed = False
+    try:
+        real_fstat(captured[0])
+    except OSError as exc:
+        closed = exc.errno == errno.EBADF
+    finally:
+        if not closed:
+            try:
+                real_close(captured[0])
+            except OSError:
+                pass
+    assert closed, "opened named-directory descriptor remained open after metadata failure"

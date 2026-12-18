@@ -139,16 +139,22 @@ def union_ids(*groups: Sequence[str]) -> tuple[str, ...]:
     return tuple(result)
 
 
-def _validate_saved(entry: dict, roadmap: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    if KEY not in entry:
-        return (), union_ids(roadmap)
-    record = entry[KEY]
+def _parse_saved_record(record: object) -> tuple[tuple[str, ...], tuple[str, ...]]:
     if not isinstance(record, dict) or set(record) != {"version", "cli_additions", "effective"}:
         raise _invalid("saved fixture selection has an invalid shape")
     if type(record.get("version")) is not int or record["version"] != VERSION:
         raise _invalid("saved fixture selection version is unsupported")
     cli = _id_list(record.get("cli_additions"), label="cli_additions")
     effective = _id_list(record.get("effective"), label="effective")
+    if not set(cli).issubset(effective):
+        raise _invalid("saved effective fixture selection omits CLI additions")
+    return cli, effective
+
+
+def _validate_saved(entry: dict, roadmap: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if KEY not in entry:
+        return (), union_ids(roadmap)
+    cli, effective = _parse_saved_record(entry[KEY])
     if not cli and not roadmap:
         raise _invalid("saved fixture selection is forbidden for a fixture-free entry")
     expected = union_ids(roadmap, cli)
@@ -374,16 +380,8 @@ def any_saved_effective(state: object) -> bool:
 def saved_sets(entry: dict) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
     if not isinstance(entry, dict) or KEY not in entry:
         return ((), ())
-    record = entry[KEY]
-    if not isinstance(record, dict) or set(record) != {"version", "cli_additions", "effective"}:
-        return None
-    if type(record.get("version")) is not int or record["version"] != VERSION:
-        return None
     try:
-        return (
-            _id_list(record.get("cli_additions"), label="cli_additions"),
-            _id_list(record.get("effective"), label="effective"),
-        )
+        return _parse_saved_record(entry[KEY])
     except FixtureSelectionError:
         return None
 

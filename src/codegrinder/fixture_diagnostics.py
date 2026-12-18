@@ -149,6 +149,7 @@ class FixtureDiagnosticView:
             return True
         if any(
             pr.saved_selection_status.startswith("INVALID")
+            or pr.attempt_status.startswith("INVALID")
             or pr.operation_status.startswith("UNCERTAIN")
             for pr in self.prs
         ):
@@ -219,6 +220,7 @@ def _open_named_directory(parent_fd: int, name: str, *, private: bool) -> tuple[
         return None, "INVALID"
     if not _directory_info_ok(info, private=private):
         return None, "INVALID"
+    fd: int | None = None
     try:
         fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
         opened = os.fstat(fd)
@@ -226,9 +228,13 @@ def _open_named_directory(parent_fd: int, name: str, *, private: bool) -> tuple[
             not _directory_info_ok(opened, private=private)
             or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
         ):
-            os.close(fd)
-            return None, "INVALID"
+            raise OSError("named directory validation failed")
     except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         return None, "INVALID"
     return fd, "PRESENT"
 
@@ -1255,9 +1261,12 @@ def _saved_pr_views(
                         saved_selection_valid = True
                         saved_status = "VALID"
                 record = entry.get("execution")
-                if not isinstance(record, dict):
+                if record is None:
                     attempt_status = "N/A (no saved attempt)"
                     operation_status = "N/A (no saved attempt)"
+                elif not isinstance(record, dict):
+                    attempt_status = "INVALID (malformed saved attempt)"
+                    operation_status = "UNCERTAIN (invalid saved attempt evidence)"
                 else:
                     try:
                         admitted = fixture_selection.attempt_or_claim_fixture_ids(entry, record)

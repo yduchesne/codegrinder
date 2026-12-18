@@ -214,12 +214,19 @@ adds only allowlisted fields:
   identity, logical PR, stage, valid status, ordered fixture set and, for v2,
   the immutable claim and ordered instance evidence; a saved selection, when
   present, must also be well formed and agree with the admitted effective list.
-  Missing, incomplete or conflicting association evidence is labelled
-  `UNCERTAIN`, while recorded operation phase/error fields remain separately
-  labelled historical facts. Absent execution evidence is labelled `N/A`, never
-  an empty successful operation. A current roadmap parse failure labels the
-  requirement unavailable without suppressing independently readable saved
-  fixture evidence. A saved PR key or lifecycle PR identifier that fails the
+  A saved selection is well formed only with the exact version-1 shape, valid
+  unique identifiers and every saved `cli_additions` identifier present in the
+  saved `effective` list. That offline inclusion check is necessary but cannot
+  reconstruct historical roadmap admission and does not compare saved values
+  with the current roadmap; runtime admission retains the stronger pinned
+  roadmap-plus-additions union check. Missing, incomplete or conflicting
+  association evidence is labelled `UNCERTAIN`, while recorded operation
+  phase/error fields remain separately labelled historical facts. Absent or
+  null execution evidence is labelled `N/A`, never an empty successful
+  operation; a present non-null malformed execution is labelled `INVALID` for
+  the attempt and `UNCERTAIN` for the association. A current roadmap parse
+  failure labels the requirement unavailable without suppressing independently
+  readable saved fixture evidence. A saved PR key or lifecycle PR identifier that fails the
   shared PR identifier validator is redacted, counted separately from malformed
   fixture-record anomalies, and requires manual reconciliation.
 - Operations and instances: validated PR/stage/operation/instance IDs, schema,
