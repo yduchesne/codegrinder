@@ -12,3 +12,5 @@ aeedc46a8ad3e78fe0d93303de02f12be7f9ec86:docs/TERMINOLOGY.md:generic-api-key:294
 48f741dc7c1ca060d4fbd9cb875f869b5c3a61bb:tests/test_fixture_diagnostics.py:generic-api-key:446
 # Same reviewed synthetic redaction-test sentinel in the merged FIXTURE-05-B commit d00420c; not a credential.
 d00420cccb8359d21fb11da33094c283059594e9:tests/test_fixture_standalone.py:generic-api-key:65
+# Synthetic private-receipt redaction-test sentinel in the merged FIXTURE-06 commit; not a credential.
+9c61a4aab1e45b84667bc84c7b3164da1c2ec4a4:tests/test_fixture_diagnostics.py:generic-api-key:573

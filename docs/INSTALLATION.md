@@ -256,7 +256,7 @@ networking. Check these prerequisites as the ordinary runner user outside the
 agent sandbox; do not elevate to root or weaken policy. The runtime gate
 (`bash scripts/test-fixtures.sh`), native gate, and cumulative end-to-end gate
 (`bash scripts/qualify-fixtures-e2e.sh`) remain host-only qualification
-commands; public fixture execution is still closed until FIXTURE-06-B.
+commands; public fixture execution is still closed until FIXTURE-06-C.
 
 The fixture-aware VERIFY end-to-end gate additionally requires `uv`, the
 locked candidate environment, available loopback ports and a private writable

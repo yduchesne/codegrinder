@@ -17,7 +17,7 @@ fixture selection is persisted per PR Cycle. Public fixture-enabled `run` and
 `resume` refuse with `FIXTURE_EXECUTION_UNAVAILABLE` before workflow state or
 fixture effects. FIXTURE-05-B adds the standalone operator parser and internal
 controller: `grind fixtures list` is public and read-only, while public
-`check`, `start`, `stop` and `status` remain unavailable until FIXTURE-06-B.
+`check`, `start`, `stop` and `status` remain unavailable until FIXTURE-06-C.
 Standalone operations keep a separate repo-wide journal, lock, saved pins and
 version-3 operator receipts, and the host-only
 `scripts/qualify-fixtures-e2e.sh` gate now also requires S15-S20. FIXTURE-06

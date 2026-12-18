@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "pr_id": "FIXTURE-06-B",
+  "from_definition_sha256": "234be3c80468861bc3a3828b9fd2d119ebe6eee851820358e9078cc8ce700474",
+  "to_definition_sha256": "80cb39d93e2bff3fff3b4de80f85401c8deca1618122d100f7a574266bd0f589",
+  "groups": [
+    {
+      "original": "FIXTURE-06-B",
+      "parts": [
+        "FIXTURE-06-B",
+        "FIXTURE-06-C"
+      ],
+      "goal_rationale": "Separate complete installed-agent workflow qualification with public admission closed from implementation and qualification of public admission. Authorize candidate-only public entry point execution before independent final-candidate qualification; merge only after all original gates pass. No additional provider, sandbox expansion, or acceptance waiver.",
+      "acceptance_map": [
+        {
+          "old": 1,
+          "targets": [
+            {
+              "pr": "FIXTURE-06-B",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-06-B",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-06-C",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-06-C",
+              "acceptance": 2
+            }
+          ],
+          "rationale": "Qualify both actual installed adapter workflows, fresh independent VERIFY, owned and borrowed namespaces, multiple fixtures, selection, standalone noninterference, cancellation and crash recovery, negatives, redaction and preserved scope. Repeat on the admission-enabled public candidate."
+        },
+        {
+          "old": 2,
+          "targets": [
+            {
+              "pr": "FIXTURE-06-B",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-06-C",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Retain every local, real-runtime, installed-CLI, end-to-end, hosted quality, packaging, coverage and security gate, native limitations, no unperformed pilot claim and the sandbox prerequisites."
+        },
+        {
+          "old": 3,
+          "targets": [
+            {
+              "pr": "FIXTURE-06-B",
+              "acceptance": 4
+            },
+            {
+              "pr": "FIXTURE-06-C",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-06-C",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "The first part remains closed and independently qualifies the implementation. Only after its confirmed merge may the second part implement and exercise actual public admission on an unpublished candidate; qualify that exact implementation before publication and merge. Preserve all public guards and fail-closed refusals. No supported public release before qualified merge."
+        },
+        {
+          "old": 4,
+          "targets": [
+            {
+              "pr": "FIXTURE-06-B",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-06-B",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-06-C",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-06-C",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Complete and retain all actual installed-agent, fresh service/VERIFY, standalone, selection, cancellation/recovery and negative mandatory cases with evidence protocol, and repeat the full gated suite on the final public candidate. Keep hosted CI credential-free and host-only checks orchestrator-owned."
+        }
+      ],
+      "deferred_checks": []
+    }
+  ]
+}

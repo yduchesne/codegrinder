@@ -1238,7 +1238,7 @@ def test_t7_secrets_never_enter_journal_status_or_diagnostics(tmp_path, monkeypa
     for surface in surfaces:
         assert SECRET not in surface
     assert "grind fixtures stop probe --conf" in failure
-    assert "pending public admission until FIXTURE-06-B" in failure
+    assert "pending public admission until FIXTURE-06-C" in failure
     assert "cfg with space.toml" in failure
 
     # Provider exception text containing a secret is never echoed either.
@@ -1499,7 +1499,7 @@ def test_t5_from_configuration_and_internal_dispatcher(tmp_path):
         ["fixtures", "check", "bad!"], controller=controller, stderr=err,
     ) == 2
     assert "FIXTURE_SELECTION_INVALID" in err.getvalue()
-    assert "pending public admission until FIXTURE-06-B" in err.getvalue()
+    assert "pending public admission until FIXTURE-06-C" in err.getvalue()
     err = io.StringIO()
     assert run_internal_fixtures(
         ["fixtures", "stop", "missing", "--conf", "cfg with space.toml"],

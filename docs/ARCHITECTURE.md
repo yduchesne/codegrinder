@@ -1136,7 +1136,7 @@ The observation is deliberately non-atomic: a record that changes during the
 read makes that operation `UNCERTAIN`, and offline evidence cannot prove current
 service availability or external tenant isolation. Read-only diagnostics never
 authorize cleanup, retry, stop, or public fixture admission (deferred to
-FIXTURE-06-B). See [Diagnostics](DIAGNOSTICS.md) for the operator contract and
+FIXTURE-06-C). See [Diagnostics](DIAGNOSTICS.md) for the operator contract and
 inspection limits.
 
 ### Standalone operator lifecycle (FIXTURE-05-B)
@@ -1149,7 +1149,7 @@ exact fixture-ID validation. Only `list` is public now; runtime commands parse
 normally and stop with `FIXTURE_EXECUTION_UNAVAILABLE` before loading ambient
 inputs, creating state, acquiring any lock or contacting a provider. A narrow
 internal controller/dispatcher seam is used by deterministic tests and later
-FIXTURE-06-B admission; no environment variable is a public bypass.
+FIXTURE-06-C admission; no environment variable is a public bypass.
 
 Standalone journal state is repo-wide rather than per-roadmap: its root is
 `${XDG_STATE_HOME:-$HOME/.local/state}/codegrinder/standalone/<first 20 hex of
@@ -1209,7 +1209,7 @@ refusal and purpose-limited admission. Internal runtime diagnostics emit only
 safe IDs, provider, purpose, saved instance/operation phases, ownership, finite
 cleanup disposition, live status and allowlisted codes with valid
 `status`/`stop` recovery actions labelled pending public admission until
-FIXTURE-06-B; public guarded errors offer only `grind fixtures list`.
+FIXTURE-06-C; public guarded errors offer only `grind fixtures list`.
 
 The host-only `scripts/qualify-fixtures-e2e.sh` gate retains E1-E7 and H8-H14
 and adds S15-S20 for standalone owned check/cleanup, persistent

@@ -12,7 +12,7 @@ for internal execution, but public invocations with any effective fixture
 requirement still stop with `FIXTURE_EXECUTION_UNAVAILABLE`. FIXTURE-05-B adds
 the standalone fixture parser: `grind fixtures list` is public and read-only,
 while public `grind fixtures check`, `start`, `stop` and `status` parse normally
-but remain unavailable until FIXTURE-06-B. FIXTURE-06 adds the static,
+but remain unavailable until FIXTURE-06-C. FIXTURE-06 adds the static,
 read-only `grind explain -c fixtures` (and `-d`) view of validated declarations,
 current roadmap requirements, saved PR-cycle selection, and recorded workflow
 fixture evidence with explicit historical/unavailable/uncertain labels; it

@@ -1,5 +1,9 @@
 # Fixture roadmap decomposition: fixtures-r1 → fixtures-r2
 
+> Historical fixtures-r1 → fixtures-r2 approval. The later host-gate baseline and
+> fixtures-r2 → fixtures-r3 admission split are documented in
+> [DECOMPOSITION-06-B.md](DECOMPOSITION-06-B.md). The approval below is unchanged.
+
 ## Decision and boundaries
 
 The initial FIXTURE-03 PLAN and its BLOCKER handler stopped before coding
