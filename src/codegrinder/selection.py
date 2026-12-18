@@ -15,7 +15,7 @@ PENDING_ALIASES = frozenset({
 })
 IN_PROGRESS_ALIASES = frozenset({"in progress", "in_progress", "in-progress"})
 HOLD_STATUSES = frozenset({"BLOCKED", "FAILED", "STOPPED"})
-ROADMAP_STATUSES = frozenset({"DONE", "PENDING", "IN_PROGRESS"}) | HOLD_STATUSES
+ROADMAP_STATUSES = frozenset({"DONE", "PENDING", "IN_PROGRESS", "SUSPENDED"}) | HOLD_STATUSES
 
 
 class PRSelectionError(ValueError):
@@ -36,7 +36,7 @@ def normalize_roadmap_status(value: str) -> str:
         return "PENDING"
     if normalized in IN_PROGRESS_ALIASES:
         return "IN_PROGRESS"
-    if normalized in {"blocked", "failed", "stopped", "aborted"}:
+    if normalized in {"blocked", "failed", "stopped", "aborted", "suspended"}:
         return "STOPPED" if normalized == "aborted" else normalized.upper()
     raise PRSelectionError(f"ROADMAP_INVALID_STATUS: {value!r}")
 
@@ -44,6 +44,9 @@ def normalize_roadmap_status(value: str) -> str:
 def roadmap_hold_reason(pr: dict, entry: dict) -> str | None:
     """A roadmap hold is operator intent, not a mutation of execution state."""
     status, stage, pid = pr.get("status"), entry.get("stage"), pr["id"]
+    if (status == "SUSPENDED" and not entry.get("roadmap_suspension")
+            and not entry.get("suspension_history") and not is_completed(stage)):
+        return f"ROADMAP_SUSPENSION_UNTRACKED: {pid} requires a reviewed prerequisite insertion"
     if status in HOLD_STATUSES:
         if is_completed(stage):
             return f"ROADMAP_STATUS_CONFLICT: {pid} declared {status} but saved as complete"

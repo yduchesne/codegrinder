@@ -269,9 +269,31 @@ def prepare_pending(orch: Any, pid: str) -> None:
                        summary="Reconcile published PR with pinned newer base", reviewed_head=value["head"])
 
 
+def merge_tree(wt: Path, head: str, target: str, pr: dict) -> tuple[str, str, list[str], set[str]]:
+    """Compute a three-way candidate without modifying the worktree or branch."""
+    from .engine import git, run, validate_paths
+    merge_base = git(wt, "merge-base", "--all", head, target)
+    if not publication.sha_valid(merge_base):
+        _fail("AMBIGUOUS_MERGE_BASE")
+    result = run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                  "-z", head, target], wt, timeout=120, check=False)
+    fields = result.stdout.split("\0")
+    if (result.returncode not in (0, 1) or len(fields) < 2 or fields[-1] != ""
+            or not publication.sha_valid(fields[0])):
+        _fail("MERGE_TREE_FAILED")
+    merged, conflicts = fields[0], fields[1:-1]
+    if (bool(conflicts) != (result.returncode == 1) or len(set(conflicts)) != len(conflicts)
+            or any(not _SIMPLE_PATH.fullmatch(p) or p.startswith("/") or ".." in Path(p).parts
+                   for p in conflicts)):
+        _fail("MERGE_TREE_UNSUPPORTED")
+    delta = _paths(wt, "diff", "--no-renames", "--name-only", "-z", target, merged, "--")
+    validate_paths(delta | set(conflicts), pr["allowed_paths"])
+    return merge_base, merged, conflicts, delta
+
+
 def admit(orch: Any, pr: dict, instructions: bytes | None, *,
           on_admit: Any = None) -> None:
-    from .engine import git, run, validate_paths, modified_paths
+    from .engine import git, validate_paths, modified_paths
     pid = pr["id"]
     runner_lock.require(orch.state_dir)
     entry = orch.state["prs"].get(pid, {})
@@ -301,22 +323,7 @@ def admit(orch: Any, pr: dict, instructions: bytes | None, *,
         _fail("BASE_CHANGED_OR_REWRITTEN")
     if _ancestor(wt, target, head):
         _fail("UP_TO_DATE")
-    merge_base = git(wt, "merge-base", "--all", head, target)
-    if not publication.sha_valid(merge_base):
-        _fail("AMBIGUOUS_MERGE_BASE")
-    result = run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages",
-                  "-z", head, target], wt, timeout=120, check=False)
-    fields = result.stdout.split("\0")
-    if (result.returncode not in (0, 1) or len(fields) < 2 or fields[-1] != ""
-            or not publication.sha_valid(fields[0])):
-        _fail("MERGE_TREE_FAILED")
-    merged, conflicts = fields[0], fields[1:-1]
-    if (bool(conflicts) != (result.returncode == 1) or len(set(conflicts)) != len(conflicts)
-            or any(not _SIMPLE_PATH.fullmatch(p) or p.startswith("/") or ".." in Path(p).parts
-                   for p in conflicts)):
-        _fail("MERGE_TREE_UNSUPPORTED")
-    delta = _paths(wt, "diff", "--no-renames", "--name-only", "-z", target, merged, "--")
-    validate_paths(delta | set(conflicts), pr["allowed_paths"])
+    merge_base, merged, conflicts, delta = merge_tree(wt, head, target, pr)
     if not delta:
         _fail("NO_PR_DELTA")
     if worktree_snapshot(wt, git) != baseline or _live_pr(orch, pid, wt, head) != repository:

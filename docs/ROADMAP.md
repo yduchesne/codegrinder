@@ -351,6 +351,7 @@ as unspecified and uses its saved execution state.
 | `PENDING` | pending, planned, todo, to do, not started, not_started, open | Start the PR, or resume existing execution. |
 | `IN_PROGRESS` | in progress, in_progress, in-progress | Resume an existing saved checkpoint. Untracked in-progress work requires reconciliation. |
 | `DONE` | done, complete, completed, merged | The PR is declared complete; confirm its merge before treating it as complete. |
+| `SUSPENDED` | suspended | Retain an eligible checkpoint while new corrective prerequisites run. Requires the reviewed insertion below. |
 | `BLOCKED` | blocked | Hold this PR; do not begin or continue its execution. |
 | `FAILED` | failed | Hold this PR pending investigation and reconciliation. |
 | `STOPPED` | stopped, aborted | Hold this PR pending a deliberate decision to continue. |
@@ -453,6 +454,73 @@ identifier, title, goal, dependencies, acceptance criteria, paths,
 checks, fixture requirements, order, or shared execution metadata requires explicit
 reconciliation; adding or removing PRs also changes the definition.
 
+### Suspend a PR for corrective prerequisites
+
+Use this when the current PR needs changes that can be implemented,
+verified and merged independently on the base branch. For example, a
+failed integration check may reveal that the test harness needs a separate
+repair. The new PRs start from the base and cannot depend on code that
+exists only in the suspended worktree.
+
+1. Wait for the runner to exit at an eligible checkpoint. Keep the original
+   branch, worktree, PR, roadmap path and state directory intact.
+2. In a separate reviewed change to the same roadmap, insert a contiguous
+   chain of one or more new pending PRs immediately before the original.
+   Give each a fresh ID and all required v2 sections. The first inherits
+   the original dependencies. Each subsequent PR depends on the preceding
+   one. Set the original PR's `### Status` to `SUSPENDED` and make it
+   depend on the last fix. Each link after the first may also retain
+   the original dependencies in their original order before the new ID.
+3. Keep all existing IDs, relative order, titles, goals, acceptance criteria,
+   allowed paths, checks and fixture requirements intact. Leave downstream
+   dependencies and statuses unchanged. Earlier PRs must have confirmed
+   merges and can be marked `DONE`. The roadmap revision may advance.
+4. Merge the amendment into the configured base. From the original checkout
+   on that base branch, pull and run with the original configuration.
+
+```sh
+git pull --ff-only
+grind run --conf out/grind.toml
+```
+
+For example, if `DPOD-A` originally depended on `SETUP`, use this order.
+The table summarizes the normal Markdown sections, with each dependency
+written as a list item under `### Dependencies`.
+
+| PR | Status | Dependencies |
+| --- | --- | --- |
+| SETUP | DONE | none |
+| DPOD-FIX-A | PENDING | SETUP |
+| DPOD-FIX-B | PENDING | DPOD-FIX-A |
+| DPOD-A | SUSPENDED | DPOD-FIX-B |
+| DPOD-B | PENDING | DPOD-A |
+
+Use ordinary `run` without `--pr` or `--force` to admit the amendment
+and follow the whole chain. No correction file is required. A status
+edit alone cannot suspend a PR. The runner requires the saved roadmap
+snapshot, the committed amendment on the live base, and a verifiable
+checkpoint for the first unfinished PR. Supported cases include a blocked
+initial PLAN or REPLAN, a completed eligible VERIFY failure (including
+an operator-deferred VERIFY blocker), a recoverable interrupted coding
+turn, and stable published checkpoints eligible for base reconciliation.
+An unresolved worker, pending merge, active base reconciliation, or linked
+fixture lifecycle prevents admission. Leave the admitted roadmap unchanged
+while the corrective chain runs. Only one suspension can be active at a time.
+
+Each corrective PR uses its own budgets and normal merge policy. Failure
+of a prerequisite leaves the original PR suspended. Use its ordinary
+recovery procedure, then continue with `grind run`. After confirming the
+merges, Codegrinder incorporates the updated base into the retained worktree
+and requires fresh PLAN or REPLAN, coding, VERIFY, independent review and CI.
+Existing attempts still count. A published PR keeps its identity. Conflicts
+must be resolved within scope. A changed worktree or uncertain merge stops
+the return for investigation.
+
+The saved return consumes the annotation. No second roadmap edit is needed
+to continue. Update the original status to `DONE` when recording the
+confirmed merge. A new workflow without the saved checkpoint cannot infer
+a suspension from Markdown.
+
 ### Add future qualification checks between PR cycles
 
 After the current PR has merged and the runner has exited, but **before the
@@ -554,7 +622,7 @@ No extra flag or correction file is required when the amendment
 adds allowed paths to the stopped PR. Optional supplemental instructions
 may still be supplied.
 
-Outside the completed-prefix future-check procedure above, only explicit
+Outside the suspension and completed-prefix future-check procedures above, only explicit
 PLAN/REPLAN resume, including a finalized BLOCKER deferral, can admit a changed definition. Under the ordinary additive amendment policy,
 existing allowed paths must be retained in
 their original order; the stopped PR's goal, title, dependencies, acceptance

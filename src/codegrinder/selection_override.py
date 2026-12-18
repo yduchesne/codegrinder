@@ -30,6 +30,8 @@ def selected_pr(config: dict, state: dict, pr_id: str, *, check_dependencies: bo
         raise SelectionOverrideError(f"PR_SELECTION_NOT_FOUND: {pr_id}")
     pr = matches[0]
     entry = state["prs"].get(pr_id, {})
+    if "roadmap_suspension" in entry:
+        raise SelectionOverrideError(f"ROADMAP_SUSPENDED: {pr_id} requires ordinary grind run")
     reason = roadmap_hold_reason(pr, entry)
     if reason is not None:
         raise SelectionOverrideError(reason)
@@ -68,6 +70,10 @@ def selection_conflicts(config: dict, state: dict, selected_id: str) -> list[dic
         record = ent.get("execution")
         status = record.get("status") if isinstance(record, dict) else None
         stage = ent.get("stage", "PLAN")
+        suspension = ent.get("roadmap_suspension")
+        if (isinstance(suspension, dict) and status != "RUNNING"
+                and selected_id in suspension.get("prerequisites", [])):
+            continue
         if ent.get("superseded_by") and stage == "STOPPED" and status != "RUNNING":
             continue
         # An attempt that succeeded without moving beyond its own stage has

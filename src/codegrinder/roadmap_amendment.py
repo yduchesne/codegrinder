@@ -459,10 +459,29 @@ def prepare_future_checks(orch: Any, raw: bytes) -> FutureChecksAmendment:
     return FutureChecksAmendment(prior, raw, completed, tuple(changed))
 
 
+def verify_completed(orch: Any, completed: tuple[str, ...], head: str, code: str) -> None:
+    """Reprove saved GitHub identity and merge ancestry on the reviewed base."""
+    from . import publication
+    from .engine import run
+
+    for pid in completed:
+        pr = next(item for item in orch.config["prs"] if item["id"] == pid)
+        evidence = orch._verified_merge(pr)
+        entry = orch.state["prs"][pid]
+        if (not publication.sha_valid(entry.get("merge_commit"))
+                or entry.get("pr_number") != evidence["number"] or entry.get("pr_url") != evidence["url"]
+                or entry.get("merged_at") != evidence["mergedAt"]
+                or entry["merge_commit"] != evidence["mergeCommit"]["oid"]
+                or (entry.get("accepted_head") is not None and entry["accepted_head"] != evidence.get("headRefOid"))
+                or run(["git", "merge-base", "--is-ancestor", entry["merge_commit"], head],
+                       orch.repo, timeout=120, check=False).returncode != 0):
+            raise RoadmapAmendmentError(f"{code}_MERGE_EVIDENCE_CHANGED: {pid}")
+
+
 def admit_future_checks(orch: Any, amendment: FutureChecksAmendment) -> None:
     """Pin reviewed future checks only on ordinary run, before scheduling."""
     from . import publication, runner_lock
-    from .engine import git, run, utcnow
+    from .engine import git, utcnow
     from .roadmap_decomposition import _blob
 
     runner_lock.require(orch.state_dir)
@@ -476,17 +495,7 @@ def admit_future_checks(orch: Any, amendment: FutureChecksAmendment) -> None:
             or publication.remote_head(orch.repo, base, git) != head
             or _blob(orch, head) != amendment.current_raw):
         raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_PULL_REVIEWED_BASE_REQUIRED")
-    for pid in amendment.completed:
-        pr = next(item for item in orch.config["prs"] if item["id"] == pid)
-        evidence = orch._verified_merge(pr)
-        entry = orch.state["prs"][pid]
-        if (entry["pr_number"] != evidence["number"] or entry["pr_url"] != evidence["url"]
-                or entry["merged_at"] != evidence["mergedAt"]
-                or entry["merge_commit"] != evidence["mergeCommit"]["oid"]
-                or (entry.get("accepted_head") is not None and entry["accepted_head"] != evidence.get("headRefOid"))
-                or run(["git", "merge-base", "--is-ancestor", entry["merge_commit"], head],
-                       orch.repo, timeout=120, check=False).returncode != 0):
-            raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_MERGE_EVIDENCE_CHANGED: " + pid)
+    verify_completed(orch, amendment.completed, head, "ROADMAP_FUTURE_CHECKS")
     if (read_snapshot(orch.roadmap) != amendment.current_raw
             or publication.remote_head(orch.repo, base, git) != head):
         raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_CHANGED_DURING_ADMISSION")

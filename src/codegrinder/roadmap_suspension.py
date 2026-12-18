@@ -1,0 +1,478 @@
+"""Admit a reviewed prerequisite insertion, then return to the preserved PR Cycle.
+
+The roadmap declares scheduling intent. Only locked admission can park an
+existing checkpoint. The original entry, journal and worktree remain available
+while the prerequisites use their own independent branches and budgets.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from . import (
+    base_reconciliation as base, blocker_handler, coding_recovery, fixture_selection, hosted_ci,
+    operator_resume, publication, roadmap_amendment as amend, roadmap_decomposition, runner_lock,
+    verification_recovery,
+)
+from .prompt_artifacts import fingerprint, json_bytes, read_pinned, read_snapshot, write_once
+from .recovery import process_status, worktree_snapshot
+from .roadmap import roadmap_definition_sha256
+from .selection import HOLD_STATUSES, is_completed
+
+KEY = "roadmap_suspension"
+RETURN = "suspension_return"
+SOURCE = "roadmap_suspension"
+INSTRUCTION = b"Reassess the stopped PR against its reviewed corrective prerequisites. Preserve all gates."
+
+
+def _require(ok: object, code: str) -> None:
+    if not ok:
+        raise amend.RoadmapAmendmentError("ROADMAP_SUSPENSION_" + code)
+
+
+@dataclass(frozen=True)
+class Insertion:
+    pid: str
+    prefix: tuple[str, ...]
+    prerequisites: tuple[str, ...]
+    old: bytes
+    new: bytes
+
+
+def requested(config: dict, state: dict) -> list[str]:
+    # A consumed annotation remains in Git. It can only request another
+    # suspension if a new last prerequisite has been inserted.
+    result = []
+    for pr in config["prs"]:
+        entry = state["prs"].get(pr["id"], {})
+        if pr.get("status") != "SUSPENDED" or KEY in entry:
+            continue
+        history = entry.get("suspension_history")
+        if (isinstance(history, list) and history and isinstance(history[-1], dict)
+                and isinstance(history[-1].get("prerequisites"), list)
+                and history[-1]["prerequisites"][-1:] == pr["depends_on"][-1:]):
+            continue
+        result.append(pr["id"])
+    return result
+
+
+def _shape(old: dict, new: dict, pid: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Only insert a connected, ordered chain directly before the retained ID."""
+    shared = ("version", "base_branch", "required_checks", "command_timeout_seconds", "merge_mode")
+    _require(all(old[k] == new[k] for k in shared), "SHARED_CONTRACT_CHANGED")
+    before, after = old["prs"], new["prs"]
+    ids = [p["id"] for p in before]
+    _require(pid in ids and len(after) > len(before), "INSERTION_REQUIRED")
+    start = ids.index(pid)
+    end = start + len(after) - len(before)
+    added = after[start:end]
+    kept = after[:start] + after[end:]
+    _require([p["id"] for p in kept] == ids, "PR_ORDER_CHANGED")
+    original = before[start]
+    _require(original.get("status") in (None, "PENDING", "IN_PROGRESS", "SUSPENDED")
+             and kept[start].get("status") == "SUSPENDED", "STATUS_INVALID")
+    deps = original["depends_on"]
+    previous = None
+    for pr in [*added, kept[start]]:
+        if pr["id"] != pid:
+            _require(pr.get("status") in (None, "PENDING"), "PREREQUISITE_NOT_PENDING")
+        expected = deps if previous is None else [previous]
+        _require(pr["depends_on"] == expected or (previous is not None
+                 and pr["depends_on"] == [*deps, previous]), "DEPENDENCIES_CHANGED")
+        previous = pr["id"]
+    for index, (prior, current) in enumerate(zip(before, kept, strict=True)):
+        if index == start:
+            current = dict(current, depends_on=deps)
+        elif index < start:
+            _require(current.get("status") not in HOLD_STATUSES
+                     and current.get("status") in (prior.get("status"), "DONE"), "PREFIX_CHANGED")
+        else:
+            _require(current.get("status") == prior.get("status")
+                     and current.get("status") not in ("DONE", "IN_PROGRESS", "SUSPENDED"), "SUFFIX_CHANGED")
+        _require(amend._semantic_pr(prior) == amend._semantic_pr(current), "CONTRACT_CHANGED")
+    return tuple(ids[:start]), tuple(p["id"] for p in added)
+
+
+def prepare(orch: Any, raw: bytes) -> Insertion:
+    pending = requested(orch.config, orch.state)
+    _require(len(pending) == 1, "ONE_TARGET_REQUIRED")
+    pid = pending[0]
+    entries = orch.state["prs"]
+    _require(pid in entries and not any(KEY in e or RETURN in e for e in entries.values()),
+             "CHECKPOINT_REQUIRED")
+    prior, old, proof = amend._prior_snapshot(orch, pid)
+    _require(proof == "snapshot", "PRIOR_SNAPSHOT_REQUIRED")
+    prefix, added = _shape(old, orch.config, pid)
+    _require(set(entries) == {*prefix, pid} and all(is_completed(entries[k].get("stage"))
+             and entries[k].get("merge_commit") and entries[k].get("pr_number")
+             and entries[k].get("pr_url") and entries[k].get("merged_at") for k in prefix),
+             "COMPLETED_PREFIX_REQUIRED")
+    _require(all(e.get("execution") is None or (isinstance(e["execution"], dict)
+                 and e["execution"].get("status") != "RUNNING") for e in entries.values()),
+             "WORKER_UNRESOLVED")
+    return Insertion(pid, prefix, added, prior, raw)
+
+
+def _validate_source(orch: Any, change: Insertion) -> dict:
+    """Run the original live recovery proofs under the original contract."""
+    from .engine import git, validate_paths
+
+    pid = change.pid
+    view = copy.copy(orch)
+    view.config = amend._parse(change.old)
+    view.definition_hash = roadmap_definition_sha256(view.config)
+    entry = dict(orch.entry(pid))
+    entry.pop(KEY, None)
+    view.state = dict(orch.state, prs={**{k: orch.state["prs"][k] for k in change.prefix}, pid: entry})
+    record = entry.get("execution")
+    pr = view.config["prs"][len(change.prefix)]
+    _require(isinstance(record, dict) and record.get("status") != "RUNNING"
+             and record.get("finished_at") and record.get("merge_intent") is None
+             and not entry.get("merge_requested") and not entry.get("superseded_by")
+             and not entry.get("merge_commit") and not fixture_selection.is_fixture_linked(pr, record)
+             and not any(k in entry for k in (base.KEY, "pending_coding_recovery", "decomposition_refresh",
+                                              verification_recovery.KEY, "provider_backoff", RETURN)),
+             "UNSAFE_CHECKPOINT")
+    assert isinstance(record, dict)
+    _require(type(entry.get("attempt_counter")) is int and type(entry.get("fixups")) is int
+             and entry["fixups"] >= 0 and record.get("id") == f"{pid}-{entry['attempt_counter']:08d}"
+             and publication.read_audit(view, pid, record["id"]) == record
+             and (record.get("process") is None and record.get("launch_state") == "NOT_STARTED"
+                  or process_status(record.get("process")) == "EXITED"), "ATTEMPT_UNPROVEN")
+    wt = view.wt(pid)
+    base._require_worktree(view, pid, wt)
+    if blocker_handler.verify_deferred(entry):
+        _, event = blocker_handler._finalized(view, pid)
+        _require(event["verdict"] == "OPERATOR_REQUIRED", "DECISION_CHANGED")
+    elif verification_recovery.operator_candidate(entry):
+        verification_recovery.admit(view, pr, correction=INSTRUCTION, proof_only=True)
+    elif operator_resume.planning_resume_candidate(entry):
+        operator_resume.validate_resume(view, pid, INSTRUCTION)
+    elif coding_recovery.candidate(entry):
+        coding_recovery.admit(view, pr, proof_only=True)
+    elif hosted_ci.resume_candidate(entry):
+        hosted_ci.validate_resume(view, pid)
+    elif base.eligible_stage(entry):
+        base._source(view, pid, entry)
+        _require(not worktree_snapshot(wt, git)["dirty"], "PUBLISHED_WORKTREE_CHANGED")
+    else:
+        raise amend.RoadmapAmendmentError("ROADMAP_SUSPENSION_CHECKPOINT_NOT_ELIGIBLE")
+    for n in range(1, entry["fixups"] + 1):
+        view._load_feedback(pid, n, role="feedback_history")
+    validate_paths(base.modified_paths(view, pid, wt), pr["allowed_paths"])
+    snapshot = worktree_snapshot(wt, git)
+    if entry.get("published_head"):
+        _require(entry["published_head"] == snapshot["head"], "PUBLICATION_CHANGED")
+        base._live_pr(view, pid, wt, snapshot["head"])
+    return snapshot
+
+
+def _directory(orch: Any, pid: str) -> Path:
+    path = orch.artifact(pid) / "suspensions"
+    _require(path.resolve() == path, "PATH_INVALID")
+    return path
+
+
+def _store(orch: Any, pid: str, value: dict) -> dict:
+    raw = json_bytes(value)
+    return write_once(_directory(orch, pid) / (fingerprint(raw)["sha256"] + ".json"), raw)
+
+
+def _load(orch: Any, pid: str, pin: dict) -> dict:
+    from .prompt_artifacts import valid_fingerprint
+    _require(valid_fingerprint(pin), "PIN_INVALID")
+    value = json.loads(read_pinned(_directory(orch, pid) / (pin["sha256"] + ".json"), pin))
+    _require(isinstance(value, dict) and value.get("pr_id") == pid, "RECEIPT_INVALID")
+    return value
+
+
+def _current(orch: Any, raw: bytes, head: str) -> None:
+    from .engine import git
+    _require(publication.sha_valid(head) and read_snapshot(orch.roadmap) == raw
+             and roadmap_decomposition._blob(orch, head) == raw
+             and publication.remote_head(orch.repo, orch.config["base_branch"], git) == head,
+             "PULL_REVIEWED_BASE_REQUIRED")
+
+
+def admit(orch: Any, change: Insertion) -> None:
+    from .engine import git, run, utcnow
+
+    runner_lock.require(orch.state_dir)
+    pid = change.pid
+    _require(prepare(orch, change.new) == change and amend._parse(change.new) == orch.config, "INPUT_CHANGED")
+    head = git(orch.repo, "rev-parse", "refs/remotes/origin/" + orch.config["base_branch"])
+    _current(orch, change.new, head)
+    amend.verify_completed(orch, change.prefix, head, "ROADMAP_SUSPENSION")
+    snapshot = _validate_source(orch, change)
+    entry = orch.entry(pid)
+    if not entry.get("published_head"):
+        operator_resume._validate_publication(orch, pid, entry, "REPLAN", snapshot["head"])
+        _require(base._ancestor(orch.repo, snapshot["head"], head), "BASE_REWRITTEN")
+    repository = publication.origin_repository(orch.repo, git)
+    for added in change.prerequisites:
+        branch = orch._branch(added)
+        _require(not orch.wt(added).exists() and not orch.wt(added).is_symlink()
+                 and not git(orch.repo, "branch", "--list", branch)
+                 and publication.remote_head(orch.repo, branch, git) is None
+                 and publication.lookup_pr(orch.repo, branch, repository, run) is None, "PREREQUISITE_EXISTS")
+    _current(orch, change.new, head)
+    _require(worktree_snapshot(orch.wt(pid), git) == snapshot, "WORKTREE_CHANGED")
+    old_pin, new_pin = (amend.preserve_snapshot(orch.state_dir, raw) for raw in (change.old, change.new))
+    event = {
+        "kind": SOURCE, "pr_id": pid, "at": utcnow(), "base": head, "repository": repository,
+        "from_sha256": old_pin, "to_sha256": new_pin, "prerequisites": list(change.prerequisites),
+        "from_definition_sha256": orch.state["roadmap_definition_sha256"],
+        "to_definition_sha256": orch.definition_hash, "source_attempt_id": entry["execution"]["id"],
+        "source": _store(orch, pid, {"pr_id": pid, "checkpoint": entry, "snapshot": snapshot,
+                                     "index": git(orch.wt(pid), "write-tree")}),
+    }
+    orch.state.setdefault("roadmap_amendment_history", []).append(event)
+    orch.state.setdefault("roadmap_input_history", []).append({
+        "at": event["at"], "from_sha256": old_pin, "to_sha256": new_pin,
+    })
+    entry[KEY] = dict(event)
+    orch.state.update(roadmap_sha256=new_pin, roadmap_definition_sha256=orch.definition_hash,
+                      roadmap_revision=orch.config["revision"])
+    orch.save()
+    orch.logs.emit("ROADMAP_SUSPENSION_ACCEPTED", pr_id=pid, state="SUSPENDED", disposition="SUCCEEDED")
+
+
+def suspended(orch: Any) -> tuple[Insertion, dict] | None:
+    """Validate the parked entry before excluding it from ordinary recovery."""
+    active = [pid for pid, e in orch.state["prs"].items() if KEY in e]
+    if not active:
+        return None
+    _require(len(active) == 1, "ONE_TARGET_REQUIRED")
+    pid = active[0]
+    entry = dict(orch.entry(pid))
+    _require(isinstance(entry[KEY], dict), "ADMISSION_CHANGED")
+    event = dict(entry.pop(KEY))
+    event.pop("prepared", None)
+    _require(event.get("kind") == SOURCE and event.get("pr_id") == pid
+             and event in orch.state.get("roadmap_amendment_history", [])
+             and event["to_definition_sha256"] == orch.definition_hash == orch.state["roadmap_definition_sha256"]
+             and event["to_sha256"] == orch.hash, "ADMISSION_CHANGED")
+    source = _load(orch, pid, event["source"])
+    _require(entry == source.get("checkpoint")
+             and (entry.get("execution") or {}).get("id") == event.get("source_attempt_id"),
+             "CHECKPOINT_CHANGED")
+    old, new = (read_snapshot(amend._snapshot_path(orch.state_dir, event[k]))
+                for k in ("from_sha256", "to_sha256"))
+    _require(amend._sha(old) == event["from_sha256"] and amend._sha(new) == orch.hash
+             and amend._parse(new) == orch.config and read_snapshot(orch.roadmap) == new, "SNAPSHOT_CHANGED")
+    prefix, added = _shape(amend._parse(old), orch.config, pid)
+    _require(list(added) == event["prerequisites"], "CHAIN_CHANGED")
+    return Insertion(pid, prefix, added, old, new), source
+
+
+def guard(orch: Any, selected: str | None, force: bool) -> None:
+    parked = suspended(orch)
+    returning = [pid for pid, e in orch.state["prs"].items() if RETURN in e]
+    if returning or parked:
+        runner_lock.require(orch.state_dir)
+        _require(not force and (not returning or (not parked and len(returning) == 1 and selected is None)),
+                 "USE_ORDINARY_RUN")
+    if parked:
+        change, _ = parked
+        from .engine import git
+        event = orch.entry(change.pid)[KEY]
+        _require(publication.origin_repository(orch.repo, git) == event["repository"], "ORIGIN_CHANGED")
+        first = next((k for k in change.prerequisites if not is_completed(
+            orch.state["prs"].get(k, {}).get("stage"))), None)
+        _require(selected is None or selected == first, "USE_ORDINARY_RUN")
+
+
+def _source_tree(wt: Path, index: str) -> str:
+    """Snapshot untracked and unstaged edits without touching the real index."""
+    from .engine import run
+    staged = base._paths(wt, "diff", "--cached", "--no-renames", "--name-only", "-z")
+    unstaged = base._paths(wt, "diff", "--no-renames", "--name-only", "-z")
+    unstaged |= base._paths(wt, "ls-files", "--others", "--exclude-standard", "-z")
+    _require(not staged.intersection(unstaged), "PARTIAL_STAGING")
+    if not unstaged:
+        return index
+    with tempfile.TemporaryDirectory() as temp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(temp) / "index"))
+        run(["git", "read-tree", index], wt, env=env)
+        run(["git", "add", "--all"], wt, env=env)
+        return run(["git", "write-tree"], wt, env=env).stdout.strip()
+
+
+def _check_branch(orch: Any, pid: str, event: dict, head: str) -> None:
+    from .engine import git
+
+    wt = orch.wt(pid)
+    base._require_worktree(orch, pid, wt)
+    _require(publication.origin_repository(wt, git) == event["repository"], "ORIGIN_CHANGED")
+    if orch.entry(pid).get("published_head"):
+        base._live_pr(orch, pid, wt, head)
+    else:
+        operator_resume._validate_publication(orch, pid, orch.entry(pid), "REPLAN", head)
+
+
+def _prepare_return(orch: Any, change: Insertion, source: dict, pr: dict, target: str) -> dict:
+    from .engine import git, validate_paths
+
+    pid = change.pid
+    entry, wt = orch.entry(pid), orch.wt(pid)
+    event = entry[KEY]
+    baseline = _validate_source(orch, change)
+    _require(source["snapshot"] == baseline and git(wt, "write-tree") == source["index"], "WORKTREE_CHANGED")
+    head = baseline["head"]
+    tree = _source_tree(wt, source["index"])
+    _require(publication.sha_valid(tree), "TREE_INVALID")
+    validate_paths(base._paths(wt, "diff", "--no-renames", "--name-only", "-z", head, tree),
+                   pr["allowed_paths"])
+    # Keep the exact pre-merge content inspectable, including files added by
+    # the coder. This local object is never a parent of a published commit.
+    candidate = head if tree == git(wt, "rev-parse", "HEAD^{tree}") else git(
+        wt, "commit-tree", tree, "-p", head, "-m", "Retained candidate " + event["source_attempt_id"])
+    merge_base, merged, conflicts, _ = base.merge_tree(wt, candidate, target, pr)
+    _require(worktree_snapshot(wt, git) == baseline and git(wt, "write-tree") == source["index"],
+             "WORKTREE_CHANGED")
+    value = {
+        "pr_id": pid, "source_attempt_id": event["source_attempt_id"],
+        "source_audit": fingerprint(json_bytes(entry["execution"])), "source": event["source"],
+        "revision": entry["fixups"] + 1, "head": head, "candidate": candidate, "original_tree": tree,
+        "target": target, "tree": merged, "merge_base": merge_base, "conflicts": conflicts,
+        "base": orch.config["base_branch"], "branch": orch._branch(pid), "repository": event["repository"],
+        "number": entry.get("pr_number"), "url": entry.get("pr_url"), "roadmap": orch.definition_hash,
+        "instructions": (
+            f"Reassess {pid} after the verified merges of {', '.join(change.prerequisites)}. "
+            f"Inspect the preserved candidate {candidate}, previous attempt {event['source_attempt_id']}, "
+            f"new base {target} and conflicts {json.dumps(conflicts)}. Resolve all outstanding obligations "
+            "and preserve the corrective changes. Require fresh checks, review and CI."
+        ),
+    }
+    event["prepared"] = _store(orch, pid, value)
+    orch.save()  # before moving any ref, staging content or modifying the worktree
+    return value
+
+
+def _apply(orch: Any, pid: str, value: dict, source: dict) -> None:
+    """Replay only the exact original, staged, merged and fast-forward states."""
+    from .engine import git
+
+    wt = orch.wt(pid)
+    head, target = value["head"], value["target"]
+    before, after = value["original_tree"], value["tree"]
+    published = value["number"] is not None
+    ref = "refs/codegrinder/suspensions/" + value["source_attempt_id"]
+    saved = git(wt, "rev-parse", "--verify", "--quiet", ref, check=False)
+    if not saved:
+        git(wt, "update-ref", ref, value["candidate"], "")
+    else:
+        _require(saved == value["candidate"], "CANDIDATE_CHANGED")
+    current = worktree_snapshot(wt, git)
+    if current == source["snapshot"] and git(wt, "write-tree") == source["index"]:
+        _require(_source_tree(wt, source["index"]) == before, "WORKTREE_CHANGED")
+        git(wt, "add", "--all")
+    if base._prepared(wt, {"head": head, "tree": before}):
+        # Two-tree checkout protects local edits and untracked files. Do not
+        # replace ignored files either (including a directory/file collision).
+        changed = base._paths(wt, "diff", "--name-only", "--no-renames", "-z", before, after)
+        ignored = git(wt, "ls-files", "-z", "--others", "--ignored", "--exclude-standard").split("\0")
+        parents = {str(p) for path in changed for p in Path(path).parents}
+        _require(not any(p in changed or p in parents or any(str(d) in changed for d in Path(p).parents)
+                         for p in ignored if p), "IGNORED_FILE_CONFLICT")
+        git(wt, "read-tree", "-m", "-u", before, after)
+    if not published and base._prepared(wt, value):
+        _require(base._ancestor(wt, head, target), "BASE_REWRITTEN")
+        git(wt, "update-ref", "refs/heads/" + value["branch"], target, head)
+    expected = head if published else target
+    _require(base._prepared(wt, {"head": expected, "tree": after}), "RETURN_WORKTREE_UNCERTAIN")
+
+
+def reactivate(orch: Any, pr: dict) -> None:
+    """Only normal sequential selection may consume an admitted suspension."""
+    from .engine import git, utcnow, validate_paths
+    runner_lock.require(orch.state_dir)
+    parked = suspended(orch)
+    if parked is None or parked[0].pid != pr["id"]:
+        raise amend.RoadmapAmendmentError("ROADMAP_SUSPENSION_TARGET_INVALID")
+    change, source = parked
+    pid = change.pid
+    entry, wt = orch.entry(pid), orch.wt(pid)
+    event = entry[KEY]
+    required = change.prefix + change.prerequisites
+    _require(all(is_completed(orch.state["prs"].get(k, {}).get("stage")) for k in required),
+             "MERGES_REQUIRED")
+    for key in change.prerequisites:
+        fix = orch.state["prs"][key]
+        _require(publication.sha_valid(fix.get("accepted_head"))
+                 and fix.get("published_head") == fix["accepted_head"], "MERGE_EVIDENCE_CHANGED")
+    for step in ("plan", "code", "review"):
+        orch._check_attempt_budget(pid, step)
+    branch = orch.config["base_branch"]
+    git(orch.repo, "fetch", "--no-tags", "origin", f"refs/heads/{branch}:refs/remotes/origin/{branch}")
+    target = git(orch.repo, "rev-parse", "refs/remotes/origin/" + branch)
+    _current(orch, change.new, target)
+    _require(base._ancestor(orch.repo, event["base"], target), "BASE_REWRITTEN")
+    amend.verify_completed(orch, required, target, "ROADMAP_SUSPENSION")
+    if "prepared" not in event:
+        _prepare_return(orch, change, source, pr, target)
+    value = _load(orch, pid, event["prepared"])
+    _require(value.get("pr_id") == pid and value.get("branch") == orch._branch(pid)
+             and value.get("repository") == event["repository"]
+             and value.get("number") == entry.get("pr_number") and value.get("url") == entry.get("pr_url")
+             and all(publication.sha_valid(value.get(k)) for k in
+                     ("head", "candidate", "original_tree", "target", "tree", "merge_base"))
+             and value["source"] == event["source"] and value["roadmap"] == orch.definition_hash
+             and value["head"] == source["snapshot"]["head"] and value["target"] == target
+             and value["source_attempt_id"] == entry["execution"]["id"]
+             and value["source_audit"] == fingerprint(json_bytes(publication.read_audit(
+                 orch, pid, event["source_attempt_id"]))), "RETURN_CHANGED")
+    _check_branch(orch, pid, event, value["head"])
+    _current(orch, change.new, target)
+    _apply(orch, pid, value, source)
+    validate_paths(base._candidate_paths(wt, target), pr["allowed_paths"])
+    if value["number"] is not None:
+        # Use the same publication proof and two-parent commit protocol as
+        # --reconcile-base. The original remote HEAD remains unchanged.
+        pin = write_once(base._path(orch, pid, event["source_attempt_id"]), json_bytes(value))
+        entry[base.KEY] = {"source_attempt_id": event["source_attempt_id"], "pin": pin, "phase": "ACTIVE"}
+        findings = base._feedback(value)
+    else:
+        findings = [{"id": "ROADMAP-RETURN", "severity": "high", "file": "<repository>",
+                     "description": "The suspended candidate must incorporate its corrective prerequisites.",
+                     "required_fix": value["instructions"]}]
+    # The immutable checkpoint retains the old execution and gate results.
+    # Never feed the old failed attempt into ordinary retry after the merge.
+    for key in ("execution", "active_blocker", "stopped_reason", "accepted_head", "hosted_ci",
+                "review_observation", "merge_requested", "latest_verify_attempt"):
+        entry.pop(key, None)
+    entry.pop(KEY)
+    entry.setdefault("suspension_history", []).append({**event, "returned_at": utcnow(), "target": target})
+    entry[RETURN] = event["prepared"]
+    if not entry.get("active_plan"):
+        orch.transition(pid, "PLAN", "Corrective prerequisites merged")
+    else:
+        orch._start_replan(pid, source="base_reconciliation" if value["number"] else SOURCE,
+                           findings=findings, summary="Reassess the retained PR after corrective merges",
+                           reviewed_head=entry.get("published_head"))
+    orch.logs.emit("ROADMAP_PR_REACTIVATED", pr_id=pid, state=entry["stage"], disposition="SUCCEEDED")
+
+
+def check_return(orch: Any, pid: str) -> None:
+    """Bind the first new planning attempt to the staged candidate after a crash."""
+    runner_lock.require(orch.state_dir)
+    entry = orch.entry(pid)
+    history = entry.get("suspension_history")
+    if not isinstance(history, list) or not history or not isinstance(history[-1], dict):
+        raise amend.RoadmapAmendmentError("ROADMAP_SUSPENSION_HISTORY_INVALID")
+    event = history[-1]
+    value = _load(orch, pid, entry[RETURN])
+    head = value["head"] if value["number"] else value["target"]
+    _require(event.get("pr_id") == pid and event.get("source_attempt_id") == value.get("source_attempt_id")
+             and entry.get("stage") in ("PLAN", "REPLAN") and entry.get("execution") is None
+             and event["prepared"] == entry[RETURN] and value["roadmap"] == orch.definition_hash
+             and event["target"] == value["target"] and event["source"] == value["source"]
+             and value["source_audit"] == fingerprint(json_bytes(publication.read_audit(
+                 orch, pid, value["source_attempt_id"])))
+             and base._prepared(orch.wt(pid), {"head": head, "tree": value["tree"]}), "RETURN_CHANGED")
+    _check_branch(orch, pid, event, head)
