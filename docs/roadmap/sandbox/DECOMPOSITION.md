@@ -1,4 +1,4 @@
-# Sandbox v0.2.0 — decomposition reassessment
+# Sandbox — decomposition reassessment
 
 This is an operator-facing assessment of [the sandbox roadmap](ROADMAP.md),
 not an additional executable roadmap. The existing
@@ -35,4 +35,4 @@ independent end-to-end gate.
 These are recommendations for an explicit operator roadmap revision before
 starting, not authorization to change the executable roadmap in a coding
 attempt. Local workflow state is unavailable to a repository-only review;
-the existing roadmap remains unchanged in this PR.
+this assessment does not change the executable roadmap.

@@ -1,9 +1,10 @@
 # Sandbox architecture
 
-**Design contract — first delivery targeted for v0.2.0.** This document
+**Design contract — planned sandbox implementation.** This document
 specifies the intended architecture, not functionality already available in
 the current release. The initial implementation is scheduled in the
-[v0.2.0 sandbox roadmap](roadmap/sandbox-v0.2.0/ROADMAP.md).
+[sandbox roadmap](roadmap/sandbox/ROADMAP.md), independently of any product
+release version.
 [Architecture](ARCHITECTURE.md) remains authoritative for existing workflow
 behavior; [Terminology](TERMINOLOGY.md) defines the workflow vocabulary.
 
@@ -35,8 +36,8 @@ by silently weakening the design.
   does not upgrade the installed orchestrator.
 - Real container tests of the candidate are mandatory despite native
   execution of the outer development workflow. Implementation, qualification
-  and release preparation are self-contained in Codegrinder; no external
-  product repository is a deliverable, acceptance dependency or release
+  and packaging qualification are self-contained in Codegrinder; no external
+  product repository is a deliverable, acceptance dependency or roadmap
   prerequisite. Real authenticated harness compatibility requires separate
   controlled qualification. Do not require live model credentials or
   another repository's mutation in public CI. Do not claim production
@@ -240,7 +241,7 @@ artifact safety. The common policy is independent of the runtime selection.
 ## 7. Provider-specific configuration
 
 Separate execution mode, common policy and provider-specific settings.
-Illustrative target TOML (not understood by the pre-v0.2.0 CLI):
+Illustrative target TOML (planned configuration, not understood by the current CLI):
 
 ```toml
 [execution]
@@ -376,9 +377,9 @@ sandbox-scoped model credentials/isolated harness state if supported by
 the real harness. Be explicit about scope and lifetime, and the residual
 risk that workloads can read credentials exposed inside. A trusted
 authentication gateway is preferable where compatible, but is not an
-unconditional v0.2.0 dependency. Do not assume subscription-based Codex
-login works through a gateway or copy host login state wholesale. Verify
-actual Codex and Pi authentication mechanisms. Block unsupported methods
+unconditional dependency of the initial sandbox implementation. Do not assume
+subscription-based Codex login works through a gateway or copy host login
+state wholesale. Verify actual Codex and Pi authentication mechanisms. Block unsupported methods
 rather than expose unrelated host credentials. Agent preflight and
 periodic health checks that execute harness code must also be contained,
 in the same authorized sandbox or a separately owned policy-constrained
@@ -463,8 +464,8 @@ qualified commit, from a Codegrinder checkout. Select the new roadmap
 explicitly; do not use candidate sandbox settings in the old CLI.
 
 ```bash
-grind explain --roadmap docs/roadmap/sandbox-v0.2.0/ROADMAP.md -c roadmap
-grind run --roadmap docs/roadmap/sandbox-v0.2.0/ROADMAP.md --merge-mode auto
+grind explain --roadmap docs/roadmap/sandbox/ROADMAP.md -c roadmap
+grind run --roadmap docs/roadmap/sandbox/ROADMAP.md --merge-mode auto
 ```
 
 Use the same operator-selected configuration for both commands if needed.
@@ -520,7 +521,7 @@ termination, resource enforcement, egress, safe import, state and
 credential isolation, and crash-window recovery. Mock tests alone are
 insufficient; a broken fixture is a failure, not a pass.
 
-### Activation and release
+### Activation, packaging and operator handoff
 
 Before enabling the public sandbox execution mode, qualify both supported
 coding adapters and all agent/verification paths using the self-contained
@@ -529,15 +530,17 @@ complete roadmap execution and adversarial isolation, including owned
 service readiness and failure, correction, recovery and cleanup. Do not
 substitute mocked isolation or skipped checks for actual runtime evidence.
 
-The final release-candidate PR establishes v0.2.0 version/package consistency,
-release notes, installation and configuration documentation, upgrade and
-recovery guidance, package builds and independent wheel/sdist installation
-qualification under [Releasing](RELEASING.md). Document the supported
-runtime combinations, required local prerequisites and remaining qualification
-limits. Publish v0.2.0 only after the self-contained qualification and
-maintainer release checks pass; no agent or automatic PR merge creates
-a release tag. The operator installs the merged candidate independently
-of the pinned native orchestrator after the development workflow completes.
+The final packaging and handoff PR establishes package/runtime version
+consistency, change notes, installation and configuration documentation,
+upgrade and recovery guidance, package builds and independent wheel/sdist
+installation qualification under [Releasing](RELEASING.md). Document the
+supported runtime combinations, required local prerequisites and remaining
+qualification limits. Roadmap completion does not require a package version
+bump or a release candidate. Release scheduling, version selection and tagging
+remain separate maintainer decisions subject to the release checks; no agent
+or automatic PR merge creates a release tag. The operator installs the merged
+candidate independently of the pinned native orchestrator after the
+development workflow completes.
 
 Actual authenticated Codex/Pi compatibility must be qualified separately
 before claiming it. Such a controlled operator-run qualification can use
@@ -558,4 +561,4 @@ conflict require an explicit decision. Do not redesign the workflow or
 relax acceptance to compensate for a missing prerequisite.
 
 Future provider implementations require the same conformance suite and
-their own real security qualification. Do not implement them in v0.2.0.
+their own real security qualification. They are outside this roadmap's scope.
