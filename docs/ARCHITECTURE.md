@@ -350,6 +350,35 @@ exact original bytes and current validation. Earlier semantic pins including eit
 automatic roadmap rewrite, live status polling or status-driven worker
 cancellation is performed.
 
+### Roadmap suspension and return
+
+The [suspension procedure](ROADMAP.md#suspend-a-pr-for-corrective-prerequisites)
+uses a scheduling annotation over an existing PR Cycle. Construction
+compares the pinned snapshot to the proposed insertion. Under the runner
+lock, ordinary run verifies the old checkpoint under its original
+definition, the live base blob, earlier merges and unused corrective
+identities. One state write records the new pins, amendment history and
+`roadmap_suspension`. A private content-addressed receipt preserves the
+source checkpoint, worktree fingerprint and index tree. The saved stage
+stays intact. Recovery excludes the suspended entry only after validating
+the receipt. Explicit selection cannot advance it or skip a prerequisite.
+
+At the return boundary the runner checks budgets, revalidates merge
+identities and ancestry, and checks the retained worktree and publication.
+It computes a three-way tree with a temporary index for uncommitted work.
+The prepared receipt is durable before ref or worktree changes. The runner
+retains the original candidate under the local Git ref
+`refs/codegrinder/suspensions/<attempt-id>`. Recovery accepts only an exact
+original, staged, applied or fast-forwarded state. A partially staged path,
+collision with ignored files or a changed prepared target stops the return.
+
+An unpublished branch fast-forwards to the verified base with the candidate
+staged. Published work uses the existing two-parent base reconciliation
+protocol and retains its remote head until fresh publication. The transition
+to PLAN or REPLAN archives the suspension, retires old qualification and
+pins the return for the first fresh attempt. Only a validated READY plan
+permits coding. Historical attempts and review decisions remain available.
+
 ### Explicit blocked-planning roadmap amendment
 
 Under the runner lock the CLI resolves an omitted resume PR from the
@@ -372,8 +401,8 @@ The full parser still validates dependencies. All earlier/started and
 active non-scope contracts remain immutable under that ordinary policy.
 The separate initial-PLAN qualification amendment below permits only
 additive verification changes before implementation. Forced selection and CI resume
-cannot admit a changed definition; ordinary run only admits the narrow
-completed-prefix future-check amendment described below.
+cannot admit a changed definition. Ordinary run has two narrow admission
+paths for reviewed corrective prerequisites and completed-prefix future checks.
 
 During construction the amendment is only a candidate; saved definition
 pins remain old. Normal live planning-resume checks prove the immutable

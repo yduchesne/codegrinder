@@ -108,7 +108,7 @@ def _evidence(orch: Any, pr: dict, record: dict) -> tuple[dict, dict]:
 
 
 def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
-          on_admit: Any = None) -> None:
+          on_admit: Any = None, proof_only: bool = False) -> None:
     """Admit once under the lock, or revalidate the exact pending admission."""
     from .engine import git, validate_paths
     from .recovery_runner import RecoveryCoordinator
@@ -195,6 +195,8 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
             raise ValueError("RESUME_VERIFY_CORRECTION_FEEDBACK_CHANGED")
     for step in ("plan", "code", "review"):
         orch._check_attempt_budget(pid, step)
+    if proof_only:
+        return
     if pending is None:
         if on_admit is not None:
             on_admit(record)

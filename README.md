@@ -376,6 +376,16 @@ See [roadmap syntax](docs/ROADMAP.md#host-only-verification-checks),
 [adding future checks to an existing workflow](docs/ROADMAP.md#add-future-qualification-checks-between-pr-cycles),
 and [admitting checks after blocked initial PLAN](docs/ROADMAP.md#add-qualification-checks-after-a-blocked-initial-plan).
 
+### Run corrective PRs before returning to stopped work
+
+If a stopped PR needs a separate fix on the base branch, merge a
+[roadmap amendment with corrective prerequisites](docs/ROADMAP.md#suspend-a-pr-for-corrective-prerequisites).
+Mark the original PR `SUSPENDED`, insert the new PRs immediately before it
+and update its dependencies. After pulling the amendment, use ordinary
+`grind run` from the original checkout. Codegrinder preserves the original
+worktree and attempt counts, runs the corrective PRs, verifies their merges
+and returns to planning on the original PR before continuing downstream.
+
 ## Safety and limitations
 
 - **Unattended operation is not production-validated.** Run a disposable-repository integration pilot before enabling `merge-mode: auto`.

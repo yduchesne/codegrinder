@@ -31,7 +31,7 @@ from .step_results import StepResult
 from . import fixture_selection
 from .operator_resume import planning_resume_candidate
 from .hosted_ci import resume_candidate as ci_resume_candidate
-from .recovery_guidance import entry_hint, manual, roadmap_amendment_hint, workflow_hint
+from .recovery_guidance import RecoveryHint, entry_hint, manual, roadmap_amendment_hint, workflow_hint
 from .prompt_artifacts import PromptArtifactError, read_snapshot, valid_fingerprint
 from .prompt_templates import (
     PromptSelectionInfo, describe_prompt_inventory, describe_prompt_selections,
@@ -262,6 +262,8 @@ def _effective_status(pr: dict, entry: dict) -> str:
     stage = entry.get("stage")
     if stage is not None and not isinstance(stage, str):
         return "RECONCILIATION_REQUIRED"
+    if "roadmap_suspension" in entry:
+        return "SUSPENDED"
     reason = roadmap_hold_reason(pr, entry)
     if reason:
         if reason.startswith("ROADMAP_PR_HELD:"):
@@ -317,6 +319,10 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
         return "N/A (roadmap completed in saved state; merges not rechecked)"
     pid = selected["id"]
     record = entries.get(pid, {}).get("execution")
+    if "roadmap_suspension" in entries.get(pid, {}):
+        return f"{pid} (suspended; ordinary run must verify prerequisite merges before reactivation)"
+    if "suspension_return" in entries.get(pid, {}):
+        return f"{pid} (reactivation prepared, pending live planning admission)"
     if provider_backoff_waiting(entries.get(pid, {})):
         status = entries[pid]["provider_backoff"]["status"]
         code = "PROVIDER_BACKOFF_EXHAUSTED" if status == "EXHAUSTED" else "PROVIDER_BACKOFF_PENDING"
@@ -488,6 +494,14 @@ def _step_result(entry: dict) -> tuple[StepResult | None, bool]:
 def _entry_details(pid: str, entry: dict, config: GrindConfig, state_dir: Path | None = None) -> list[str]:
     """Render allowlisted checkpoint metadata and the bounded last review summary."""
     lines: list[str] = []
+    parked = entry.get("roadmap_suspension")
+    if isinstance(parked, dict) and isinstance(parked.get("prerequisites"), list):
+        lines.append("  SUSPENDED pending verified merges: " + ", ".join(
+            _safe_pr_identifier(k) or "INVALID" for k in parked["prerequisites"][:MAX_PR_ROWS]))
+        if "prepared" in parked:
+            lines.append("  Reactivation prepared; use ordinary grind run to verify the worktree.")
+    if isinstance(entry.get("suspension_history"), list) and entry["suspension_history"]:
+        lines.append(f"  Roadmap reactivations: {len(entry['suspension_history'])}")
     result, invalid = _step_result(entry)
     if invalid:
         lines.append("  Last recorded step result: INVALID (reconciliation required)")
@@ -839,8 +853,15 @@ def _recovery_summary(snapshot: DiagnosticSnapshot, *, full: bool) -> list[str]:
                                          legacy_roadmap_definitions(roadmap.config))
                     in {"DEFINITION_CHANGED", "LEGACY_CHANGED"}):
             candidate = workflow_hint(state, roadmap.config["prs"], attempt_limits=snapshot.config.attempt_limits)
-            hint = (roadmap_amendment_hint(candidate) if candidate.action == "plan"
-                    else manual("INPUTS_CHANGED", "Restore the pinned inputs or reconcile their changes before executing."))
+            from .roadmap_suspension import requested
+            targets = requested(roadmap.config, state)
+            if len(targets) == 1 and targets[0] in state["prs"]:
+                hint = RecoveryHint("run", "ROADMAP_SUSPENSION_PROPOSED",
+                                    "Use ordinary run to validate the reviewed prerequisite insertion.", targets[0],
+                                    eligibility="PENDING (live checks required)")
+            else:
+                hint = (roadmap_amendment_hint(candidate) if candidate.action == "plan"
+                        else manual("INPUTS_CHANGED", "Restore the pinned inputs or reconcile their changes before executing."))
         else:
             hint = manual("INPUTS_CHANGED", "Restore the pinned inputs or reconcile their changes before executing.")
     else:

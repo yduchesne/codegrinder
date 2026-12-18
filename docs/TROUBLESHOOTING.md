@@ -710,6 +710,24 @@ the pre-implementation boundary could not be established. Preserve
 the stopped workflow; do not remove required checks or fabricate evidence
 to force admission.
 
+### Refused roadmap suspension
+
+Follow the [corrective prerequisite procedure](ROADMAP.md#suspend-a-pr-for-corrective-prerequisites)
+from the original checkout. Use `grind explain -c state -d` and
+`grind explain -c roadmap -d` to inspect the checkpoint and ordering.
+
+- For `ROADMAP_SUSPENSION_INSERTION_REQUIRED` check the dependency chain
+  and ensure the new PRs appear immediately before the retained ID.
+- For `ROADMAP_SUSPENSION_PULL_REVIEWED_BASE_REQUIRED` verify that the
+  amendment was merged, then pull the configured base with `git pull --ff-only`.
+- For a changed checkpoint, worktree, publication or merge, inspect the
+  saved evidence and Git state before retrying. Preserve all edits and
+  the original worktree. Never change saved hashes to force admission.
+- If the runner stopped during return, use ordinary `grind run` again with
+  the same inputs. If a budget is exhausted, raise the applicable
+  `max_attempts` in TOML before continuing. The original cycle keeps its
+  previous usage.
+
 ### Refused future-check amendment
 
 The completed-prefix procedure is for a reviewed roadmap update before

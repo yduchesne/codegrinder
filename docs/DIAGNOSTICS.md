@@ -395,6 +395,16 @@ An accepted future-check amendment logs
 fingerprints, the verified base and the completed and changed future PRs.
 That history is not an authorization to bypass future live checks.
 
+## Inspect a roadmap suspension
+
+Use `grind explain -c roadmap -d` to compare the declared status, saved
+stage and next PR. A proposed insertion can show `ROADMAP_SUSPENSION_PROPOSED`
+before live admission. After `ROADMAP_SUSPENSION_ACCEPTED`, detailed state
+shows the prerequisite IDs and whether the return has been prepared.
+`ROADMAP_PR_REACTIVATED` records the return to planning. Detailed state
+includes a count of prior returns. Offline diagnostics cannot establish
+merge ancestry or authorize reactivation.
+
 ## Inspect operator-directed VERIFY recovery
 
 `VERIFY_RETRY_PENDING` continues to recommend ordinary run after repairing

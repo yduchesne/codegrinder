@@ -78,7 +78,7 @@ from .selection_override import (
 from .recovery import RecoveryError, process_identity, process_status, worktree_snapshot
 from .recovery_runner import RecoveryCoordinator
 from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, pending_prompt, validate_resume
-from . import roadmap_amendment, roadmap_decomposition, base_reconciliation
+from . import roadmap_amendment, roadmap_decomposition, base_reconciliation, roadmap_suspension
 from . import (
     blocker_handler, budget_recovery, coding_recovery, convergence, hosted_ci, merge_execution, parallel_review,
     protocol_retry, provider_backoff, recovery_guidance, verification_recovery, check_artifacts, verification_prompts,
@@ -460,12 +460,21 @@ class DefaultOrchestrator:
         ]
         self.pending_roadmap_amendment: roadmap_amendment.Amendment | None = None
         self.pending_future_checks: roadmap_amendment.FutureChecksAmendment | None = None
+        self.pending_suspension: roadmap_suspension.Insertion | None = None
         previous_configuration = None
         if checkpoint is not None:
             self.state = checkpoint
             input_status = roadmap_input_status(self.state, self.hash, self.definition_hash,
                                                 legacy_roadmap_definitions(self.config))
-            if input_status in {"DEFINITION_CHANGED", "LEGACY_CHANGED"} and context.roadmap_resume_pr is not None:
+            parked = any(roadmap_suspension.KEY in e or roadmap_suspension.RETURN in e
+                         for e in self.state["prs"].values())
+            if parked and input_status != "MATCH":
+                raise StopWorkflow("ROADMAP_CHANGED: restore the admitted suspension roadmap before continuing")
+            if roadmap_suspension.requested(self.config, self.state):
+                if input_status != "DEFINITION_CHANGED" or context.roadmap_resume_pr is not None:
+                    raise StopWorkflow("ROADMAP_SUSPENSION_INSERTION_REQUIRED: use ordinary run with reviewed prerequisites")
+                self.pending_suspension = roadmap_suspension.prepare(self, roadmap_bytes)
+            elif input_status in {"DEFINITION_CHANGED", "LEGACY_CHANGED"} and context.roadmap_resume_pr is not None:
                 # Stage a candidate only. Live stopped-attempt validation and
                 # the atomic resume admission own acceptance of new pins.
                 self.pending_roadmap_amendment = roadmap_amendment.prepare(
@@ -534,11 +543,13 @@ class DefaultOrchestrator:
                                 "to_sha256": self.hash})
                 self.state["roadmap_sha256"] = self.hash
             # Migrate compatible legacy pins, without changing execution evidence.
-            if self.pending_roadmap_amendment is None and self.pending_future_checks is None:
+            if self.pending_roadmap_amendment is None and self.pending_future_checks is None and self.pending_suspension is None:
                 self.state["roadmap_definition_sha256"] = self.definition_hash
         else:
             if context.roadmap_decomposition is not None:
                 raise StopWorkflow("ROADMAP_DECOMPOSITION_INITIAL_PLAN_REQUIRED: no prior checkpoint")
+            if any(p.get("status") == "SUSPENDED" for p in self.config["prs"]):
+                raise StopWorkflow("ROADMAP_SUSPENSION_UNTRACKED: use the original workflow checkpoint")
             self.state = {"roadmap_sha256": self.hash, "roadmap_definition_sha256": self.definition_hash,
                           "roadmap_input_history": [], "guide_input_history": [], "guide_sha256": self.guide_hash,
                           "roadmap_revision": self.config["revision"], "agents": self.agents,
@@ -595,7 +606,7 @@ class DefaultOrchestrator:
         self.state["guide_explicit"] = guide_selection.explicit
         self.state["guide_snapshot"] = guide_revision["snapshot"]
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        if self.pending_roadmap_amendment is None and self.pending_future_checks is None:
+        if self.pending_roadmap_amendment is None and self.pending_future_checks is None and self.pending_suspension is None:
             roadmap_amendment.preserve_snapshot(self.state_dir, roadmap_bytes)
         self.logs = WorkflowEventLogger(self.state_dir, context.logging)
         self.logs.emit("WORKFLOW_INITIALIZED", state="INITIALIZED", disposition="SUCCEEDED")
@@ -995,6 +1006,8 @@ class DefaultOrchestrator:
     def _begin_attempt(self, pid: str, stage: str) -> dict:
         ent = self.entry(pid)
         old = ent.get("execution")
+        if roadmap_suspension.RETURN in ent:
+            roadmap_suspension.check_return(self, pid)
         refresh = ent.get("decomposition_refresh")
         if refresh is not None:
             if stage != "PLAN":
@@ -1045,6 +1058,8 @@ class DefaultOrchestrator:
             "launch_state": "NOT_STARTED", "process": None, "result": None,
             "recovery": None,
         }
+        if roadmap_suspension.RETURN in ent:
+            record["suspension_return"] = ent.pop(roadmap_suspension.RETURN)
         if effective_fixtures:
             record["fixture_ids"] = list(effective_fixtures)
         if isinstance(old, dict) and old.get("stage") == stage:
@@ -2122,6 +2137,8 @@ Original guide sources in priority order:
             if (feedback.get("source") in (verification_recovery.SOURCE, blocker_handler.VERIFY_REPLAN_SOURCE)
                     and markdown.strip() == previous_plan.strip()):
                 raise PlanningBlocked("PLANNING_BLOCKED: operator VERIFY recovery requires a revised plan")
+            if feedback.get("source") == roadmap_suspension.SOURCE and markdown.strip() == previous_plan.strip():
+                raise PlanningBlocked("PLANNING_BLOCKED: roadmap suspension requires a revised plan")
             if (feedback.get("source") in ("operator_coding_recovery", "base_reconciliation")
                     and markdown.strip() == previous_plan.strip()):
                 raise PlanningBlocked("PLANNING_BLOCKED: operator coding recovery requires a revised plan"
@@ -2557,7 +2574,13 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
         validate_paths(changed, pr["allowed_paths"])
         if not changed:
             raise StopWorkflow("NO_CHANGE: PR branch has no changes")
-        if merge_context is not None and not base_reconciliation.diff_valid(wt, merge_context["target"]):
+        target = merge_context["target"] if merge_context is not None else None
+        entry = self.entry(pid)
+        if entry.get("suspension_history") and not entry.get("published_head"):
+            target = entry["suspension_history"][-1]["target"]
+            if git(wt, "rev-parse", "HEAD") != target:
+                raise StopWorkflow("ROADMAP_SUSPENSION_HEAD_CHANGED")
+        if target and not base_reconciliation.diff_valid(wt, target):
             self._record_step_result(pid, stage="VERIFY", outcome="NEGATIVE", verdict="CHECKS_FAILED")
             self._start_replan(pid, source="deterministic_checks",
                                summary="Reconciled candidate has unresolved conflict markers or invalid diff",
@@ -3083,6 +3106,8 @@ Original guide sources in priority order:
         """Journal the invocation before preparing or invoking a non-idempotent step."""
         pid = pr["id"]
         entry = self.state["prs"].get(pid, {})
+        if self.pending_suspension or roadmap_suspension.KEY in entry:
+            raise StopWorkflow("ROADMAP_SUSPENDED: use ordinary grind run")
         reason = roadmap_hold_reason(pr, entry)
         if reason is not None:
             raise StopWorkflow(reason)
@@ -3407,6 +3432,14 @@ Original guide sources in priority order:
         self.logs.emit("WORKFLOW_START", state="PREFLIGHT", disposition="STARTED")
         try:
             try:
+                if self.pending_suspension is not None:
+                    if pr_id is not None or force or planning or resume_hosted_ci or reconcile_base:
+                        raise StopWorkflow("ROADMAP_SUSPENSION_USE_ORDINARY_RUN")
+                    runner_lock.require(self.state_dir)
+                    self._check_authentication((GITHUB,), refresh=False, force=True)
+                    roadmap_suspension.admit(self, self.pending_suspension)
+                    self.pending_suspension = None
+                roadmap_suspension.guard(self, pr_id, force)
                 if self.pending_future_checks is not None:
                     if pr_id is not None or force or planning or resume_hosted_ci or reconcile_base:
                         raise StopWorkflow("ROADMAP_CHANGED: use ordinary grind run to admit future checks between PR cycles")
@@ -3605,6 +3638,9 @@ Original guide sources in priority order:
 
     def process(self, *, once=False, follow=False, wait_seconds=30,
                 max_wait_minutes=None, selected_pr_id: str | None = None):
+        if self.pending_suspension is not None:
+            raise StopWorkflow("ROADMAP_SUSPENSION_USE_ORDINARY_RUN")
+        roadmap_suspension.guard(self, selected_pr_id, False)
         if self.pending_future_checks is not None:
             raise StopWorkflow("ROADMAP_CHANGED: future checks require ordinary run admission")
         self.recover_interrupted()  # also enforced for direct engine callers
@@ -3641,6 +3677,15 @@ Original guide sources in priority order:
             elif once and current != pid:
                 print(f"ONE_PR_COMPLETE: {current}")
                 return 0
+            if roadmap_suspension.KEY in self.entry(pid):
+                try:
+                    roadmap_suspension.reactivate(self, pr)
+                except (StopWorkflow, OutcomeBlocked, SelectionOverrideError, publication.PublicationError,
+                        RecoveryError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    print(f"STOP: {exc}", file=sys.stderr)
+                    self._print_recovery(pid, error=exc)
+                    return 2
+                continue
             if self.entry(pid)["stage"] == "BLOCKED":
                 try:
                     if budget_recovery.admit(self, pid):
@@ -3702,7 +3747,8 @@ Original guide sources in priority order:
                     except (ValueError, RuntimeError, OSError, SelectionOverrideError,
                             RecoveryError, KeyError, TypeError, subprocess.TimeoutExpired) as retry_error:
                         print(f"Provider backoff refused: {safe_error_code(retry_error)}", file=sys.stderr)
-                if (self.entry(pid).get("decomposition_refresh") is not None
+                if (roadmap_suspension.RETURN in self.entry(pid)
+                        or self.entry(pid).get("decomposition_refresh") is not None
                         or verification_recovery.KEY in self.entry(pid)
                         or blocker_handler.VERIFY_REPLAN_KEY in self.entry(pid)
                         or (blocker_handler.verify_context(self.entry(pid))

@@ -167,6 +167,10 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                                         and not is_completed(raw_stage)):
         return manual("INVALID_STAGE", "Saved stage is invalid; reconcile the checkpoint.", pid)
     stage = raw_stage
+    if "roadmap_suspension" in entry or "suspension_return" in entry:
+        return RecoveryHint("run", "ROADMAP_SUSPENDED" if "roadmap_suspension" in entry else "ROADMAP_RETURN_PENDING",
+                            "Use ordinary run to finish the corrective prerequisites and revalidate the retained PR.",
+                            pid, stage, "PENDING (live checks required)")
     record = entry.get("execution")
     if record is not None and (not isinstance(record, dict) or not isinstance(record.get("status"), str)
                                or record.get("status") not in STATUSES
@@ -458,7 +462,7 @@ def infer_resume_pr(state: dict | None, *, ci: bool = False) -> str:
             validate_pr_identifier(pid)
         except ValueError as exc:
             raise ValueError("RESUME_SELECTION_STATE_INVALID: invalid saved PR identifier") from exc
-        if entry.get("stage") != "STOPPED":
+        if entry.get("stage") != "STOPPED" or "roadmap_suspension" in entry:
             continue
         hint = entry_hint(pid, entry)
         if hint.action in ("plan", "ci", "coding"):

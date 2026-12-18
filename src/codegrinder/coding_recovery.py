@@ -140,7 +140,7 @@ def _worktree(orch: Any, pr: dict, entry: dict) -> dict:
 
 
 def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
-          on_admit: Any = None) -> None:
+          on_admit: Any = None, proof_only: bool = False) -> None:
     """Under the runner lock, retain the old journal and admit exactly one continuation."""
     pid = pr["id"]
     entry = orch.entry(pid)
@@ -219,6 +219,8 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
                 raise ValueError("CODING_RECOVERY_REPLAN_CHANGED")
     if entry["fixups"] and entry.get("active_feedback") != f"feedback-{entry['fixups']}.json":
         raise ValueError("CODING_RECOVERY_FEEDBACK_MISMATCH")
+    if proof_only:
+        return
     if not resumed:
         if on_admit is not None:
             on_admit(record)

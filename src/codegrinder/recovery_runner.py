@@ -15,7 +15,7 @@ from typing import Any, NoReturn
 from .interfaces import CodingResult
 from . import (
     base_reconciliation, blocker_handler, coding_recovery, config_history, hosted_ci, merge_execution,
-    parallel_review, protocol_retry, provider_backoff, publication, verification_recovery,
+    parallel_review, protocol_retry, provider_backoff, publication, verification_recovery, roadmap_suspension,
 )
 from .coding_reports import CodingReportError, verified_report
 from .fixture_coding import cleaned_pre_admission_retry
@@ -1399,11 +1399,17 @@ class RecoveryCoordinator:
             from .engine import StopWorkflow
 
             raise StopWorkflow(str(exc)) from None
+        parked = roadmap_suspension.suspended(self.c)
         self._reconcile_workflow_fixtures()
         for pr in self.c.config["prs"]:
             pid = pr["id"]
             ent = self.c.state["prs"].get(pid, {})
             record = ent.get("execution")
+            if parked and pid == parked[0].pid:
+                continue
+            if roadmap_suspension.RETURN in ent:
+                roadmap_suspension.check_return(self.c, pid)
+                continue
             ref = ent.get(base_reconciliation.KEY)
             if isinstance(ref, dict) and ref.get("phase") == "PREPARED":
                 base_reconciliation.prepare_pending(self.c, pid)
