@@ -1297,6 +1297,57 @@ def test_selection_helper_validation_edges(tmp_path):
         fixture_selection.prepare_for_transition(orch, "MISSING")
 
 
+def test_f2fix_saved_sets_enforces_cli_addition_inclusion():
+    assert fixture_selection.saved_sets({}) == ((), ())
+    assert fixture_selection.saved_sets({"fixture_selection": {}}) is None
+    valid = {"fixture_selection": {
+        "version": 1,
+        "cli_additions": ["other"],
+        "effective": ["rustfs", "other"],
+    }}
+    assert fixture_selection.saved_sets(valid) == (("other",), ("rustfs", "other"))
+    assert fixture_selection.validate_entry(valid, ("rustfs",)) == (
+        ("other",), ("rustfs", "other"),
+    )
+    # A legitimate addition already present in roadmap requirements is valid.
+    repeated = {"fixture_selection": {
+        "version": 1, "cli_additions": ["rustfs"], "effective": ["rustfs"],
+    }}
+    assert fixture_selection.saved_sets(repeated) == (("rustfs",), ("rustfs",))
+    assert fixture_selection.validate_entry(repeated, ("rustfs",)) == (
+        ("rustfs",), ("rustfs",),
+    )
+    omitted = {"fixture_selection": {
+        "version": 1,
+        "cli_additions": ["other", "shadowextra"],
+        "effective": ["rustfs", "other"],
+    }}
+    assert fixture_selection.saved_sets(omitted) is None
+    with pytest.raises(FixtureSelectionError):
+        fixture_selection.validate_entry(omitted, ("rustfs",))
+    # Duplicate, malformed-ID and current-roadmap-drift controls stay distinct.
+    duplicate = {"fixture_selection": {
+        "version": 1,
+        "cli_additions": ["other", "other"],
+        "effective": ["rustfs", "other"],
+    }}
+    assert fixture_selection.saved_sets(duplicate) is None
+    malformed = {"fixture_selection": {
+        "version": 1,
+        "cli_additions": ["BAD"],
+        "effective": ["rustfs", "BAD"],
+    }}
+    assert fixture_selection.saved_sets(malformed) is None
+    assert fixture_selection.saved_sets(valid) == (("other",), ("rustfs", "other"))
+    with pytest.raises(FixtureSelectionError):
+        fixture_selection.validated_effective(valid, ("rustfs", "extra-requirement"))
+    from codegrinder import recovery_guidance
+
+    hint = recovery_guidance.entry_hint("P1", {"stage": "WAIT_MERGE", **omitted})
+    assert hint.fixture_cli_additions == ()
+    assert hint.fixture_effective == ()
+
+
 def test_selection_callback_and_state_validation_edges(tmp_path):
     specs = _specs(["cache"])
     roadmap = _write_roadmap(tmp_path / "roadmap.md")

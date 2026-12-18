@@ -32,7 +32,7 @@ See [Diagnostics](DIAGNOSTICS.md) for category selection and detail options.
 CLI flag. The authoring guide is discovered automatically unless an explicit
 path is selected. Execution initiates real agent and GitHub actions.
 
-## Fixture declarations and workflow selection (FIXTURE-02 through FIXTURE-05; public execution not yet available)
+## Fixture declarations and workflow selection (FIXTURE-02 through FIXTURE-06; public execution not yet available)
 
 Named `[fixtures.<id>]` definitions and optional roadmap `### Fixtures`
 requirements have strict static validation. FIXTURE-02 adds an internal
@@ -72,6 +72,56 @@ Fixture-free configurations are unaffected. The
 [fixture architecture](FIXTURE_ARCHITECTURE.md) contains validated Compose and
 external RustFS examples, provider contracts, selection semantics and
 standalone lifecycle commands.
+
+FIXTURE-06 adds the read-only `grind explain -c fixtures` diagnostic category.
+The normal view reports validated declaration count, current roadmap
+requirement availability, saved workflow fixture journal status, recorded
+operation/instance counts, anomalies and truncation; `-d` adds allowlisted
+declaration fields, distinct current versus saved PR selection facts, recorded
+operation/instance phases, ownership, finite cleanup dispositions, safe error
+codes and validated provenance fingerprints. It reads only local declarations,
+parsed roadmap requirements, saved state selection and the bounded private
+`fixtures/operations` and `fixtures/instances` records under the workflow state
+root. It never reads `fixtures/private`, provider snapshots, receipts, logs,
+prompts or raw check output, never follows symlinks, and never constructs a
+provider, probes a service, acquires a lock, invokes an agent, contacts GitHub
+or writes journal/state evidence. Its summaries distinguish current
+declarations, current roadmap requirements, saved PR-cycle selection, recorded
+attempt/operation evidence and saved phases; `READY`/`CLEANED` saved records
+are historical, not live observation or cleanup authority. An absent workflow
+state or a wholly uninitialized fixture journal is shown as `N/A` without a
+fixture warning only when no independently validated recorded operation lacks
+saved attempt evidence; a validated operation whose PR has absent state, no
+saved PR entry, or absent/null execution has an `UNCERTAIN` association and a
+manual reconciliation warning. A partial journal with one missing required
+subdirectory, or malformed, displaced, duplicate, mixed-schema, oversized or
+over-limit evidence, is shown as `INVALID`/`UNCERTAIN`/`TRUNCATED` with a manual
+reconciliation warning. A record changing between reads is reported `UNCERTAIN` rather than
+an atomic snapshot. Diagnostic output never renders credentials, ambient environment
+values, literal configuration values, source paths, handle internals, namespace
+values, host ports, process identity or raw error text. The `--all` selection
+includes one fixtures section after state. Use `grind fixtures list` for the
+static sorted ID/provider list; public `fixtures check`, `start`, `stop` and
+`status` remain closed with `FIXTURE_EXECUTION_UNAVAILABLE` until FIXTURE-06-B.
+
+The reviewed fixture contract is deliberately narrow: the owned provider
+supports only the reviewed restricted Compose subset compiled from the
+digest-pinned RustFS image input
+`docker.io/rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`.
+Borrowed `external` definitions support only `s3-bucket` isolation (with exact
+readiness/export pins and a dedicated disposable endpoint/tenant namespace) or
+read-only `probe-only` observation with no workload exports; `probe-only` is
+never admitted to `CODE`, `CODE_FIXUP`, `VERIFY` or any workload. A dedicated
+disposable endpoint and credentials are required for `s3-bucket` work; native
+coding/VERIFY workloads also require approved host/workspace-write network
+connectivity to the provisioned or borrowed loopback/service endpoint. These
+contracts do not provide an OS-level sandbox or arbitrary network isolation,
+and a fixture set is never implicitly reused across VERIFY or later attempts:
+each fixture-requiring Step Attempt must validate and prepare its own fresh
+operation/instances (or isolated borrowed namespace). The external Quervant
+pilot has not been performed; the documented Quervant configuration is a
+target example, not qualification evidence. Public fixture admission remains
+pending FIXTURE-06-B.
 
 External definitions may include a strict `settings.isolation` table:
 
@@ -156,7 +206,14 @@ This support is internal only. Public `run`/`resume` fixture execution remains
 unavailable and probe-only remains a direct read-only observation mode rather
 than workflow admission. FIXTURE-06-B owns any later public admission. Never
 store credential values in TOML or pass them on command lines; transient
-fixture connection environments are not configuration.
+fixture connection environments are not configuration. Standalone operator
+fixture ownership is separate from workflow Step Attempts: standalone records
+cannot prove workflow ownership, workspace fixture verification never consumes
+standalone records, and an operator-owned standalone instance is not an
+implicit VERIFY fixture or reusable workflow fixture. Internal standalone
+status is the only explicit live inspection path and renders validated purpose,
+operation/instance saved phase, ownership, finite cleanup disposition, safe
+error code and live status; the public status command remains unavailable.
 
 ### Standalone operator fixture commands (FIXTURE-05-B)
 

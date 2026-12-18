@@ -20,7 +20,15 @@ controller: `grind fixtures list` is public and read-only, while public
 `check`, `start`, `stop` and `status` remain unavailable until FIXTURE-06-B.
 Standalone operations keep a separate repo-wide journal, lock, saved pins and
 version-3 operator receipts, and the host-only
-`scripts/qualify-fixtures-e2e.sh` gate now also requires S15-S20.
+`scripts/qualify-fixtures-e2e.sh` gate now also requires S15-S20. FIXTURE-06
+adds the read-only `grind explain -c fixtures` (and `-d`) diagnostic category
+for validated declarations, current versus saved requirements and recorded
+workflow fixture evidence with explicit historical/uncertain labels; it is
+offline, never reads private fixture storage or contacts providers, and never
+authorizes cleanup or retry. The reviewed fixture subset remains the restricted
+Compose/RustFS and external `s3-bucket`/`probe-only` contract with a dedicated
+disposable endpoint and fresh per-attempt operations; the external Quervant
+pilot has not been performed.
 
 The separate [assessment architecture](docs/ASSESSMENT_ARCHITECTURE.md) and
 [assessment roadmap](docs/roadmap/assessment/ROADMAP.md) describe the planned
@@ -71,7 +79,7 @@ your first real PR. For failures, use
 - [Getting started](docs/GETTING_STARTED.md) — practical, complete first-PR walkthrough and official CLI references
 - [Installation](docs/INSTALLATION.md) — `uv` installation plus each external CLI's installation, authentication, upgrades and uninstall
 - [Roadmaps](docs/ROADMAP.md) — product-version planning, PR identifiers, execution order and the roadmap format, including [host-only verification](docs/ROADMAP.md#host-only-verification-checks)
-- [Diagnostics](docs/DIAGNOSTICS.md) — workflow overview, diagnostic categories, detailed inspection and troubleshooting commands
+- [Diagnostics](docs/DIAGNOSTICS.md) — workflow overview, diagnostic categories including read-only fixture inspection, detailed inspection and troubleshooting commands
 - [Configuration](docs/CONFIGURATION.md) — `grind.toml`, models, providers, defaults, paths, overrides and logging
 - [Troubleshooting](docs/TROUBLESHOOTING.md) — authentication, models, verification failures, recovery and concurrency
 - [Terminology](docs/TERMINOLOGY.md) — authoritative definitions of Workflow, PR Cycle, Correction Cycle, Step, Step Attempt, stages, and outcomes

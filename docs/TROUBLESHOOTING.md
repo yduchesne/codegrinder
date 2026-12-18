@@ -898,6 +898,83 @@ and changed current inputs or missing original pins. A missing, skipped,
 xfailed or malformed mandatory case fails the gate. Public fixture-enabled
 `run`/`resume` remains disabled and reports `FIXTURE_EXECUTION_UNAVAILABLE`.
 
+## Inspecting saved fixture evidence and uncertain records
+
+Use the existing read-only diagnostic command, with the same checkout,
+configuration and roadmap options as the intended workflow:
+
+```bash
+grind explain -c fixtures
+grind explain -c fixtures -d
+grind explain --all -d
+```
+
+`grind explain -c fixtures -d` shows distinct current declarations, current
+roadmap requirements, saved PR-cycle selection, recorded attempt/operation
+evidence, saved lifecycle phases, ownership, finite cleanup disposition, safe
+error codes and validated v1/v2 provenance fingerprints. It is offline: it
+never contacts a provider or service, reads `fixtures/private`, provider
+receipts/snapshots, logs or prompts, acquires the runner lock, or writes/repairs
+journal records. Saved `READY` and `CLEANED` phases are historical records, not
+live observation, cleanup proof or permission to retry. The public
+`grind fixtures status` and `grind fixtures stop` commands remain unavailable
+until FIXTURE-06-B; only internal tests/operator seams can inspect validated
+standalone instances through the bounded provider contract, and standalone
+records are separate from workflow fixtures.
+
+A fixture warning appears when the view contains invalid, uncertain or
+truncated journal, state or PR evidence; an invalid or uncertain saved
+association; pending or retained cleanup; or an invalid, missing-subdirectory,
+displaced, duplicate, orphan, symlinked, non-private, oversized or over-limit
+record. A recorded launch alone does not warn. A validated operation with a
+clean, complete matching saved attempt can be warning-free and labelled
+`MATCH`; a validated older operation with an otherwise clean, structurally
+usable later fixture-free current attempt can also be warning-free while
+remaining unmatched as `N/A (no matching fixture operation record)`. That later
+attempt proves neither the historical operation, its cleanup nor live service
+availability. A journal-only operation with missing state, no saved PR entry,
+absent execution or null execution has an `N/A` attempt label but an
+`UNCERTAIN (recorded operation lacks saved attempt evidence)` association and
+requires advisory reconciliation while its recorded historical phase remains
+visible. A validated operation with present malformed execution has an
+`INVALID` attempt label and an `UNCERTAIN (invalid saved attempt evidence)`
+association (summarized as `UNCERTAIN (recorded operation has invalid saved
+attempt evidence)`) and likewise warns. Absent state or an uninitialized
+fixture journal is quiet only without independently validated operation
+evidence that lacks a saved attempt. A clean recorded `ACTIVE` view may display
+`Workload launched: true` without that warning when its journal, selection and
+association evidence is otherwise valid, including when a matching saved
+attempt proves the operation or when a structurally usable later fixture-free
+attempt leaves it unmatched; a saved readiness failure or cleanup-pending phase
+warns when it meets those conditions, such as retaining pending cleanup, not
+merely because it carries an error code. Saved phases,
+errors and launch facts remain historical records, not live observation, and
+the warning is advisory. When
+the warning is present, preserve the private fixture journal, attempt
+journals, receipts and candidate worktree; never edit protected journals or
+receipts to manufacture `CLEANED`, `READY`, a new pin or a clean association.
+For an eligible workflow checkpoint, follow the existing advisory Recovery
+section and its exact runnable command; for fixture-specific cleanup/retry,
+resolve the recorded cause through the documented workflow/provider contract
+under the normal runner lock. Do not invoke provider commands by hand, delete
+resources by name, or assume an attempt's old fixture operation can be reused
+for a new VERIFY or correction.
+
+A record that changes between diagnostic reads is an incomplete `UNCERTAIN`
+offline observation. Preserve the private fixture and attempt evidence and the
+candidate; inspect `grind explain -c state -d` and independently establish
+whether the original runner or process remains active without changing it;
+repeat the read-only `grind explain -c fixtures -d` after activity has settled;
+and if a workflow is actually interrupted or stopped, follow its advisory
+Recovery section and the documented locked reconciliation. The changed
+diagnostic read alone does not authorize interrupting or killing a worker. A
+malformed saved selection is reported `INVALID`
+without echoing its contents, and a current roadmap parse failure labels only
+the current requirement unavailable without hiding independently readable saved
+fixture evidence. The external Quervant pilot has not been performed, and
+offline fixture evidence cannot prove current service availability or external
+tenant isolation.
+
 ## Workflow fixture selection and amendment recovery
 
 `grind run --fixtures IDS` and `grind resume --fixtures IDS` accept one
@@ -955,10 +1032,13 @@ from HEAD/TOML. Reconciliation recovers only proven newly created owned
 resources from the original pinned spec/context and fresh provider inspection;
 it never replays external probes or a start. A committed `READY` standalone
 start survives restart and is not automatically cleaned. Internal diagnostics
-print only safe IDs, provider, phase, ownership, live status and allowlisted
-codes, plus a syntactically valid `grind fixtures status --conf PATH` or
+print only safe IDs, provider, purpose, saved instance and operation phases,
+ownership, finite cleanup disposition, live status and allowlisted codes, plus
+a syntactically valid `grind fixtures status --conf PATH` or
 `grind fixtures stop IDS --conf PATH` recovery action labelled pending public
 admission until FIXTURE-06-B; never paste credentials or raw provider output.
+A live `READY` is a bounded provider observation, not admission or cleanup
+proof; malformed/uncertain records and external providers show live `UNKNOWN`.
 
 The extended host-only `bash scripts/qualify-fixtures-e2e.sh` gate retains
 E1-E7 and H8-H14 and additionally requires S15-S20 for standalone owned

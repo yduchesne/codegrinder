@@ -26,7 +26,7 @@ the commit; developers must resolve findings rather than bypass them.
 | pytest | Unit and mock-adapter integration tests | At least 85% statement+branch-aware coverage |
 
 The CI full-history scan reads `security/.gitleaksignore`, which contains
-**five exact historical fingerprints**, all for proven non-secret values:
+**seven exact historical fingerprints**, all for proven non-secret values:
 
 - the synthetic redaction sentinel committed at
   `tests/test_fixture_lifecycle.py:41` in the frozen FIXTURE-02 candidate;
@@ -37,11 +37,18 @@ The CI full-history scan reads `security/.gitleaksignore`, which contains
   `tests/test_fixture_e2e_report.py:1756` in the frozen FIXTURE-05 candidate
   `80dbe2c7d9c2374b6e4af590cc61adec9fea57f5`;
 - the same synthetic E2E boundary-redaction sentinel carried by the merged
-  FIXTURE-05 commit `6ac98f6f2df6e8ef07d89bf0e049d30022338cd5`; and
+  FIXTURE-05 commit `6ac98f6f2df6e8ef07d89bf0e049d30022338cd5`;
 - the synthetic redaction-test sentinel at
   `tests/test_fixture_standalone.py:63` in the frozen FIXTURE-05-B candidate
   `8a456365095d21ebecf12737dbd8700fb451d6d7`, which asserts that fixture
-  diagnostics never disclose test-only values.
+  diagnostics never disclose test-only values;
+- the synthetic redaction-test sentinel at
+  `tests/test_fixture_diagnostics.py:446` in the FIXTURE-06 candidate
+  `48f741dc7c1ca060d4fbd9cb875f869b5c3a61bb`, which asserts that fixture
+  diagnostics never disclose test-only values; and
+- the same reviewed synthetic redaction-test sentinel at
+  `tests/test_fixture_standalone.py:65` in the merged FIXTURE-05-B commit
+  `d00420cccb8359d21fb11da33094c283059594e9`.
 
 None of these values is a credential. Each ignore entry is commit-, file-, line-,
 rule- and fingerprint-specific; no wildcard, file-wide, rule-wide or
@@ -98,6 +105,25 @@ A Node.js deprecation warning is **not** by itself proof of a confirmed
 vulnerability in Codegrinder. Investigate its producing action and
 upgrade/pin supported upstream code; do not suppress the warning to
 make CI appear clean.
+
+## Fixture diagnostics and secret handling
+
+`grind explain -c fixtures` is an offline, read-only diagnostic. It renders only
+validated allowlisted declaration and lifecycle fields, never ambient
+credential values, literal configuration values, source paths, handle internals,
+namespace values, host ports, process identity, provider receipts, snapshots,
+logs, prompts or raw error text. It does not read `fixtures/private`, construct
+providers, probe services, acquire locks, write journal records or change state;
+malformed or uncertain records produce sanitized issue counts/codes and a
+manual reconciliation warning rather than raw payload disclosure. Internal
+standalone status renders only validated purpose/phase/ownership/cleanup/error
+and a bounded live enum, never raw provider output or credentials. Borrowed
+`s3-bucket` use requires dedicated disposable endpoint credentials and a fresh
+namespace; `probe-only` exports no workload values. Transient fixture
+connection environments remain private to the admitted child and are never
+persisted or rendered. These controls narrow disclosure and accidental effects;
+they are not a substitute for host/network isolation, and the external Quervant
+pilot has not been performed.
 
 ## Security boundaries
 

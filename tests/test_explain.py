@@ -317,6 +317,32 @@ class TestExplain(unittest.TestCase):
         self.assertIn("from_attempt=2 (one-based): adapter=codex", output)
         self.assertIn("model=gpt-6-sol reasoning_effort=high", output)
 
+    def test_explain_fixtures_category_help_and_lazy_collection(self):
+        self.conf.write_text(
+            self.conf.read_text(encoding="utf-8")
+            + '\n[fixtures.probe]\nprovider = "external"\n'
+              '[fixtures.probe.settings]\nenvironment = ["PROBE_URL"]\n'
+              '[fixtures.probe.readiness]\ntype = "http"\nendpoint = "${env.PROBE_URL}"\n',
+            encoding="utf-8",
+        )
+        output = self.run_explain("-c", "fixtures", "-d")
+        self.assertIn("Fixture diagnostics (fixtures)", output)
+        self.assertIn("Definitions: 1 validated declaration(s)", output)
+        self.assertIn("probe | provider=external", output)
+        self.assertIn("Live fixture observation: NOT_PERFORMED", output)
+        self.assertFalse((self.state / "fixtures").exists())
+        with patch("codegrinder.fixture_diagnostics.collect_fixture_view",
+                   side_effect=AssertionError("must not collect fixture view")):
+            self.assertIn("Workflow overview", self.run_explain())
+            self.assertIn("Configuration diagnostics (config)", self.run_explain("-c", "config"))
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()) as help_output:
+            cli.parser().parse_args(["explain", "--help"])
+        self.assertIn("fixtures", help_output.getvalue())
+        all_views = self.run_explain("--all", "-d")
+        self.assertEqual(1, all_views.count("Fixture diagnostics (fixtures)"))
+        self.assertLess(all_views.index("State diagnostics (state)"),
+                        all_views.index("Fixture diagnostics (fixtures)"))
+
     def test_root_and_explain_help(self):
         for tokens in (["--help"], ["explain", "--help"], ["explain", "-h"]):
             with self.subTest(tokens=tokens), \
@@ -685,6 +711,60 @@ class TestExplain(unittest.TestCase):
         self.assertIn("Roadmap parsing: INVALID", output)
         self.assertRegex(output, "line [0-9]+: invalid PR identifier")
         self.assertEqual(before, (self.state / "state.json").read_bytes())
+
+
+    def test_repro_invalid_saved_pr_identifiers_redacted_across_views(self):
+        sentinel = "SAVED-PR-SENTINEL..BAD"
+        reserved = "SAVED-PR-SENTINEL-force-12345678"
+        unsafe = "ATTEMPTS/PR-SENTINEL"
+        self.saved({
+            "PR-001": {"stage": "PLAN"},
+            sentinel: {
+                "stage": "STOPPED",
+                "branch": "INVALID-ROW-DETAIL-SENTINEL",
+                "history": [{"at": "2026-12-17T12:00:00Z",
+                             "from": "REVIEW", "to": "STOPPED"}],
+            },
+            reserved: {"stage": "STOPPED", "branch": "INVALID-RESERVED-DETAIL"},
+            unsafe: {"stage": "STOPPED", "branch": "INVALID-UNSAFE-DETAIL"},
+        })
+        attempts = self.state / "attempts"
+        attempts.mkdir(parents=True)
+        bad = attempts / "ATTEMPTS-PR-SENTINEL..BAD"
+        bad.mkdir()
+        (bad / "INVALID-CHILD-SENTINEL.json").write_text("{}", encoding="utf-8")
+        bad_reserved = attempts / "ATTEMPTS-PR-SENTINEL-force-12345678"
+        bad_reserved.mkdir()
+        (bad_reserved / "INVALID-RESERVED-CHILD.json").write_text("{}", encoding="utf-8")
+        good = attempts / "PR-001"
+        good.mkdir()
+        (good / "PR-001-00000001.json").write_text(
+            json.dumps({
+                "id": "PR-001-00000001", "pr_id": "PR-001", "stage": "PLAN",
+                "status": "RUNNING",
+            }), encoding="utf-8")
+        for args in ((), ("-d",), ("-c", "state"), ("-c", "state", "-d"),
+                     ("-a", "-d")):
+            with self.subTest(args=args):
+                output = self.run_explain(*args)
+                for forbidden in (
+                    sentinel, reserved, "ATTEMPTS-PR-SENTINEL", "ATTEMPTS/PR-SENTINEL",
+                    "INVALID-ROW-DETAIL-SENTINEL", "INVALID-RESERVED-DETAIL",
+                    "INVALID-UNSAFE-DETAIL", "INVALID-CHILD-SENTINEL",
+                    "INVALID-RESERVED-CHILD",
+                ):
+                    self.assertNotIn(forbidden, output)
+                self.assertIn(
+                    "Invalid saved PR identifiers: 3 (redacted; reconciliation required)",
+                    output,
+                )
+                self.assertIn("PR-001", output)
+        detailed = self.run_explain("-c", "state", "-d")
+        self.assertIn("INVALID (saved PR identifier): DIRECTORY (present)", detailed)
+        self.assertNotIn("INVALID-CHILD-SENTINEL", detailed)
+        self.assertNotIn("INVALID-RESERVED-CHILD", detailed)
+        self.assertIn("PR-001-00000001.json", detailed)
+        self.assertIn("Last PR: PR-001", detailed)
 
 
 if __name__ == "__main__":
