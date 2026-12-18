@@ -940,6 +940,11 @@ def _saved_selection_summary(view: FixtureDiagnosticView) -> str:
         return "INVALID (invalid saved PR identifier)"
     if any(status.startswith("INVALID") for status in statuses):
         return "INVALID (malformed or unavailable saved selection)"
+    if view.pr_rows_truncated:
+        return (
+            f"TRUNCATED (first {MAX_PR_ROWS} PR rows; "
+            "omitted PR evidence not summarized)"
+        )
     if not statuses or all(status.startswith("N/A (no saved") for status in statuses):
         return "N/A (no saved fixture selections)"
     return f"PRESENT ({len(statuses)} PR row(s))"

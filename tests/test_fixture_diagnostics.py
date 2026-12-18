@@ -2512,3 +2512,340 @@ def test_review3_f1_invalid_saved_state_is_not_absent_fixture_selection(
     assert "    INVALID (saved workflow state; PR rows unavailable)" not in detailed
     assert_recorded_journal_facts(detailed)
     assert "State file status: PRESENT" in state_details
+
+
+# ---------------------------------------------------------------------------
+# FIXUP-4 corrective evidence: bounded PR rows cannot hide invalid evidence
+# ---------------------------------------------------------------------------
+
+
+def _forbid_explain_effects(monkeypatch) -> None:
+    for module, name in (
+        (engine, "single_runner"),
+        (engine, "DefaultOrchestrator"),
+        (fixture_lifecycle, "FixtureManager"),
+        (fixture_lifecycle, "FixtureRecovery"),
+        (fixture_lifecycle, "_provider_call"),
+        (fixture_lifecycle, "_provider_status"),
+        (fixture_probes, "probe_health"),
+        (fixture_probes, "probe_s3_list"),
+        (fixture_probes, "probe_s3_head_absent"),
+        (cli, "single_runner"),
+        (cli, "DefaultOrchestrator"),
+    ):
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, _forbidden_fixture_effect)
+    for method in ("require_runner_lock", "write_operation", "write_instance",
+                   "private_directory", "_ensure_root", "new_instance_id"):
+        monkeypatch.setattr(FixtureStore, method, _forbidden_fixture_effect, raising=False)
+
+
+def test_review4_f1_over_limit_pr_rows_require_reconciliation(tmp_path, monkeypatch):
+    repo, conf, _roadmap = write_project(tmp_path)
+    config = load_config(conf, cwd=repo)
+    no_roadmap_config = replace(config, roadmap_path=None)
+    guide = repo / "guide.md"
+    state = tmp_path / "state"
+    _, _, _store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    state_file = state / "state.json"
+    state_file.write_text(json.dumps(valid_match_state(operation, records)), encoding="utf-8")
+    _forbid_explain_effects(monkeypatch)
+
+    def explain(category_config, category_roadmap, *, details=False,
+                all_categories=False, categories=None):
+        return diagnostics.explain(
+            category_config,
+            repo=repo,
+            state_dir=state,
+            roadmap=category_roadmap,
+            guide=guide,
+            categories=None if all_categories else categories,
+            all_categories=all_categories,
+            details=details,
+        )
+
+    def assert_recorded_journal_facts(output: str) -> None:
+        assert "Workflow fixture journal: PRESENT" in output
+        assert (
+            "Workflow operations: 1 recorded; instances: 1 recorded; "
+            "anomalies: 0; truncation: none"
+        ) in output
+        assert f"Operation {operation['operation_id']}" in output
+        assert "Saved phase: READY (recorded; not live)" in output
+        assert f"instance={records[0]['instance_id']}" in output
+
+    # Positive control: valid P1 selection and journal correlate without
+    # truncation or reconciliation warnings.
+    before = snapshot_tree(state)
+    valid_concise = explain(no_roadmap_config, None, categories=("fixtures",))
+    assert snapshot_tree(state) == before
+    valid_detailed = explain(
+        no_roadmap_config, None, categories=("fixtures",), details=True,
+    )
+    assert snapshot_tree(state) == before
+    valid_all = explain(
+        no_roadmap_config, None, all_categories=True, details=True,
+    )
+    assert snapshot_tree(state) == before
+    for output in (valid_concise, valid_detailed, valid_all):
+        assert "Saved PR fixture selections: PRESENT (1 PR row(s))" in output
+        assert "WARNING: manual reconciliation required" not in output
+    assert "Recorded fixture operation: MATCH (recorded fixture operation)" in valid_detailed
+    assert "recorded phase=READY" in valid_detailed
+    assert "Saved PR fixture selections: PRESENT (1 PR row(s))" in valid_all
+    assert_recorded_journal_facts(valid_detailed)
+    assert_recorded_journal_facts(valid_all)
+
+    sentinel = "OMITTED-PR-SELECTION-SECRET-SENTINEL"
+    entries = {f"P{index:04d}": {} for index in range(999)}
+    entries["P1"] = {}
+    entries["Z9999"] = {
+        "stage": "CODE",
+        "fixture_selection": {
+            "version": 1, "cli_additions": [sentinel], "effective": [],
+        },
+    }
+    assert len(entries) == 1001
+    state_file.write_text(json.dumps({"prs": entries}), encoding="utf-8")
+    saved, read_status = diagnostic_state._read_state(state)
+    assert saved is not None
+    assert read_status == "PRESENT"
+    assert len(saved["prs"]) == 1001
+    view = fixture_diagnostics.collect_fixture_view(
+        state_dir=state,
+        specs=config.fixtures,
+        roadmap_config=None,
+        roadmap_status="N/A (roadmap not configured)",
+        state=saved,
+        state_status=read_status,
+    )
+    assert len(view.prs) == 1000
+    assert all(pr.pr_id != "Z9999" for pr in view.prs)
+    assert view.pr_rows_truncated is True
+
+    before = snapshot_tree(state)
+    concise = explain(no_roadmap_config, None, categories=("fixtures",))
+    assert snapshot_tree(state) == before
+    detailed = explain(
+        no_roadmap_config, None, categories=("fixtures",), details=True,
+    )
+    assert snapshot_tree(state) == before
+    all_details = explain(
+        no_roadmap_config, None, all_categories=True, details=True,
+    )
+    assert snapshot_tree(state) == before
+    exact_summary = (
+        "Saved PR fixture selections: TRUNCATED "
+        "(first 1000 PR rows; omitted PR evidence not summarized)"
+    )
+    for output in (concise, detailed, all_details):
+        assert exact_summary in output
+        assert "WARNING: manual reconciliation required" in output
+        assert "Saved PR fixture selections: N/A" not in output
+        assert "Saved PR fixture selections: PRESENT (1000 PR row(s))" not in output
+        assert sentinel not in output
+        assert "Recorded fixture operation: MATCH" not in output
+    for output in (detailed, all_details):
+        assert "    TRUNCATED (first 1000 PR rows)" in output
+        assert "    Z9999" not in output
+        assert_recorded_journal_facts(output)
+    assert view.requires_reconciliation is True
+
+    # An omitted valid selection gets the same conservative incomplete display.
+    entries["Z9999"] = {
+        "stage": "CODE",
+        "fixture_selection": {
+            "version": 1, "cli_additions": [], "effective": ["rustfs"],
+        },
+    }
+    state_file.write_text(json.dumps({"prs": entries}), encoding="utf-8")
+    saved, read_status = diagnostic_state._read_state(state)
+    assert read_status == "PRESENT"
+    view = fixture_diagnostics.collect_fixture_view(
+        state_dir=state,
+        specs=config.fixtures,
+        roadmap_config=None,
+        roadmap_status="N/A (roadmap not configured)",
+        state=saved,
+        state_status=read_status,
+    )
+    assert len(view.prs) == 1000 and view.pr_rows_truncated is True
+    before = snapshot_tree(state)
+    concise = explain(no_roadmap_config, None, categories=("fixtures",))
+    detailed = explain(
+        no_roadmap_config, None, categories=("fixtures",), details=True,
+    )
+    all_details = explain(
+        no_roadmap_config, None, all_categories=True, details=True,
+    )
+    assert snapshot_tree(state) == before
+    for output in (concise, detailed, all_details):
+        assert exact_summary in output
+        assert "WARNING: manual reconciliation required" in output
+        assert "Saved PR fixture selections: N/A" not in output
+        assert "Saved PR fixture selections: PRESENT (1000 PR row(s))" not in output
+        assert "Saved PR-cycle selection: additions=[none] effective=[rustfs]" not in output
+        assert "Recorded fixture operation: MATCH" not in output
+    for output in (detailed, all_details):
+        assert "    TRUNCATED (first 1000 PR rows)" in output
+        assert "    Z9999" not in output
+        assert_recorded_journal_facts(output)
+    assert view.requires_reconciliation is True
+
+    # A visible invalid selection retains precedence over the truncation summary
+    # while the bounded-row marker and reconciliation warning remain present.
+    entries["P1"] = {
+        "stage": "CODE",
+        "fixture_selection": {
+            "version": 1, "cli_additions": [sentinel], "effective": [],
+        },
+    }
+    entries["Z9999"] = {}
+    state_file.write_text(json.dumps({"prs": entries}), encoding="utf-8")
+    saved, read_status = diagnostic_state._read_state(state)
+    assert read_status == "PRESENT"
+    before = snapshot_tree(state)
+    concise = explain(no_roadmap_config, None, categories=("fixtures",))
+    detailed = explain(
+        no_roadmap_config, None, categories=("fixtures",), details=True,
+    )
+    all_details = explain(
+        no_roadmap_config, None, all_categories=True, details=True,
+    )
+    assert snapshot_tree(state) == before
+    invalid_summary = (
+        "Saved PR fixture selections: INVALID "
+        "(malformed or unavailable saved selection)"
+    )
+    for output in (concise, detailed, all_details):
+        assert invalid_summary in output
+        assert "Saved PR fixture selections: TRUNCATED" not in output
+        assert "WARNING: manual reconciliation required" in output
+        assert sentinel not in output
+    for output in (detailed, all_details):
+        assert "    TRUNCATED (first 1000 PR rows)" in output
+        assert "Saved PR-cycle selection: INVALID (malformed saved fixture selection)" in output
+        assert_recorded_journal_facts(output)
+
+
+def test_review4_f1_exact_limit_controls_retain_absent_and_present(tmp_path, monkeypatch):
+    repo, conf, _roadmap = write_project(tmp_path)
+    config = load_config(conf, cwd=repo)
+    no_roadmap_config = replace(config, roadmap_path=None)
+    guide = repo / "guide.md"
+    state = tmp_path / "state"
+    _, _, _store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    base_p1 = valid_match_state(operation, records)["prs"]["P1"]
+    state_file = state / "state.json"
+    _forbid_explain_effects(monkeypatch)
+
+    def explain(*, details=False, all_categories=False):
+        return diagnostics.explain(
+            no_roadmap_config,
+            repo=repo,
+            state_dir=state,
+            roadmap=None,
+            guide=guide,
+            categories=None if all_categories else ("fixtures",),
+            all_categories=all_categories,
+            details=details,
+        )
+
+    cases = (
+        (
+            "999-visible-valid",
+            998,
+            copy.deepcopy(base_p1),
+            "Saved PR fixture selections: PRESENT (999 PR row(s))",
+            True,
+        ),
+        (
+            "1000-visible-valid",
+            999,
+            copy.deepcopy(base_p1),
+            "Saved PR fixture selections: PRESENT (1000 PR row(s))",
+            True,
+        ),
+        (
+            "1000-no-selection",
+            999,
+            {},
+            "Saved PR fixture selections: N/A (no saved fixture selections)",
+            False,
+        ),
+    )
+    for label, filler_count, p1_entry, expected_summary, expected_match in cases:
+        entries = {f"P{index:04d}": {} for index in range(filler_count)}
+        entries["P1"] = p1_entry
+        assert len(entries) in (999, 1000), label
+        state_file.write_text(json.dumps({"prs": entries}), encoding="utf-8")
+        saved, read_status = diagnostic_state._read_state(state)
+        assert read_status == "PRESENT", label
+        view = fixture_diagnostics.collect_fixture_view(
+            state_dir=state,
+            specs=config.fixtures,
+            roadmap_config=None,
+            roadmap_status="N/A (roadmap not configured)",
+            state=saved,
+            state_status=read_status,
+        )
+        assert len(view.prs) == len(entries), label
+        assert view.pr_rows_truncated is False, label
+        assert view.requires_reconciliation is False, label
+        before = snapshot_tree(state)
+        concise = explain()
+        detailed = explain(details=True)
+        all_details = explain(all_categories=True, details=True)
+        assert snapshot_tree(state) == before, label
+        for output in (concise, detailed, all_details):
+            assert expected_summary in output, label
+            assert "WARNING: manual reconciliation required" not in output, label
+        for output in (detailed, all_details):
+            if expected_match:
+                assert (
+                    "Recorded fixture operation: MATCH (recorded fixture operation)"
+                    in output
+                ), label
+            else:
+                assert "Recorded fixture operation: MATCH" not in output, label
+            assert "    TRUNCATED (first 1000 PR rows)" not in output, label
+            assert (
+                "Workflow operations: 1 recorded; instances: 1 recorded; "
+                "anomalies: 0; truncation: none"
+            ) in output, label
+
+
+def test_review4_f1_roadmap_only_union_truncation_is_generic(tmp_path):
+    def collect(count):
+        roadmap_config = {
+            "prs": [{"id": f"R{index:04d}"} for index in range(count)],
+        }
+        return fixture_diagnostics.collect_fixture_view(
+            state_dir=None,
+            specs={},
+            roadmap_config=roadmap_config,
+            roadmap_status="VALID",
+            state=None,
+            state_status="N/A (no repository or roadmap)",
+        )
+
+    over = collect(1001)
+    assert len(over.prs) == 1000
+    assert over.pr_rows_truncated is True
+    assert over.saved_state_status.startswith("N/A")
+    assert over.requires_reconciliation is True
+    assert diagnostics._saved_selection_summary(over) == (
+        "TRUNCATED (first 1000 PR rows; omitted PR evidence not summarized)"
+    )
+
+    exact = collect(1000)
+    assert len(exact.prs) == 1000
+    assert exact.pr_rows_truncated is False
+    assert exact.requires_reconciliation is False
+    assert diagnostics._saved_selection_summary(exact) == (
+        "N/A (no saved fixture selections)"
+    )

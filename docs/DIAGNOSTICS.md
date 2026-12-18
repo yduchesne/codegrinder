@@ -212,7 +212,18 @@ state and no available PR rows, detailed output reports
 it retains the row's invalid saved-selection, attempt and operation labels.
 Whole-state invalidity never changes independently validated journal status,
 anomaly counts or recorded operation/instance facts: those remain separately
-validated historical facts. Detailed output adds only allowlisted fields:
+validated historical facts. Detailed fixture PR rows represent a bounded union
+of current-roadmap and saved-state identifiers. More than 1,000 identifiers
+produces the fixed incomplete-display summary
+`TRUNCATED (first 1000 PR rows; omitted PR evidence not summarized)` and a
+fixture reconciliation warning even when the omitted rows cannot be classified
+as malformed, valid or present. Visible invalid selections, invalid whole saved
+state and invalid saved PR identifiers retain precedence over that summary; at
+1,000 or fewer identifiers the genuine absent, present or invalid summary
+still applies. The truncated-display warning makes no verdict about unseen rows,
+leaves independently validated workflow journal facts and the separate journal
+truncation field unchanged, and grants no recovery or public runtime authority.
+Detailed output adds only allowlisted fields:
 
 - Declarations: validated fixture ID, provider, startup timeout, readiness
   type, isolation mode, and export/environment **names or counts**. Raw TOML

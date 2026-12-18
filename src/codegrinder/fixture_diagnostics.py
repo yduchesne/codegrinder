@@ -133,7 +133,7 @@ class FixtureDiagnosticView:
     @property
     def requires_reconciliation(self) -> bool:
         if (self.invalid or self.truncated or self.concurrent_change or self.issues
-                or self.invalid_pr_identifiers
+                or self.pr_rows_truncated or self.invalid_pr_identifiers
                 or self.saved_state_status.startswith("INVALID")
                 or self.journal_status.startswith(("INVALID", "TRUNCATED", "UNCERTAIN"))):
             return True
