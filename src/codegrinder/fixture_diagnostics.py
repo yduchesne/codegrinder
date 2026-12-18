@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from pathlib import Path
 
 from . import fixture_selection, fixture_workflow
 from .diagnostic_state import _safe_pr_identifier
+from .recovery import RecoveryError, validate_attempt
 from .fixture_lifecycle import (
     SCHEMA_V1,
     SCHEMA_V2,
@@ -41,6 +43,14 @@ MAX_FIXTURE_RECORD_BYTES = 1024 * 1024
 MAX_FIXTURE_DIRECTORY_ENTRIES = 500
 MAX_FIXTURE_RECORDS = 1000
 MAX_PR_ROWS = 1000
+_ATTEMPT_ABSENT = "ABSENT"
+_ATTEMPT_INVALID = "INVALID"
+_ATTEMPT_USABLE = "USABLE"
+_ATTEMPT_STAGES = frozenset({
+    "PLAN", "BLOCKER", "CODE", "VERIFY", "PUBLISH", "WAIT_CI",
+    "REVIEW", "REPLAN", "CODE_FIXUP", "FIXUP", "WAIT_MERGE",
+})
+_ATTEMPT_NUMERIC_SUFFIX = re.compile(r"[0-9]{8,}")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
@@ -130,12 +140,13 @@ class FixtureDiagnosticView:
     saved_state_status: str
     invalid_pr_identifiers: int = 0
     missing_association: bool = False
+    malformed_saved_attempt: bool = False
 
     @property
     def requires_reconciliation(self) -> bool:
         if (self.invalid or self.truncated or self.concurrent_change or self.issues
                 or self.pr_rows_truncated or self.invalid_pr_identifiers
-                or self.missing_association
+                or self.missing_association or self.malformed_saved_attempt
                 or self.saved_state_status.startswith("INVALID")
                 or self.journal_status.startswith(("INVALID", "TRUNCATED", "UNCERTAIN"))):
             return True
@@ -201,6 +212,27 @@ def _safe_error_code(value: object) -> str | None:
 
 def _safe_token(value: object) -> str | None:
     return value if isinstance(value, str) and _SAFE_TOKEN.fullmatch(value) else None
+
+
+def _attempt_shape(entry: Mapping, pid: str) -> str:
+    """Classify saved attempt evidence using only offline shape rules."""
+    if "execution" not in entry or entry.get("execution") is None:
+        return _ATTEMPT_ABSENT
+    record = entry.get("execution")
+    if not isinstance(record, dict):
+        return _ATTEMPT_INVALID
+    try:
+        validate_attempt(record, pid)
+    except (RecoveryError, TypeError):
+        return _ATTEMPT_INVALID
+    if record.get("stage") not in _ATTEMPT_STAGES:
+        return _ATTEMPT_INVALID
+    attempt_id = record.get("id")
+    if not isinstance(attempt_id, str) or not attempt_id.startswith(pid + "-"):
+        return _ATTEMPT_INVALID
+    if _ATTEMPT_NUMERIC_SUFFIX.fullmatch(attempt_id[len(pid) + 1:]) is None:
+        return _ATTEMPT_INVALID
+    return _ATTEMPT_USABLE
 
 
 def _safe_instance_id(value: object) -> str | None:
@@ -1197,11 +1229,12 @@ def _missing_saved_attempt_prs(
     state: dict | None,
     state_status: str,
 ) -> frozenset[str]:
-    """Return validated operation PR IDs lacking saved attempt evidence.
+    """Return validated operation PR IDs with absent or null saved attempt evidence.
 
     Only operations in the independently validated journal evidence mapping are
     considered. Invalid saved state and invalid journals retain their stronger
-    dispositions and never enter this decision.
+    dispositions and never enter this decision. Present malformed attempts are
+    classified separately rather than converted to absence.
     """
     if not evidence or state_status.startswith("INVALID"):
         return frozenset()
@@ -1215,11 +1248,36 @@ def _missing_saved_attempt_prs(
             missing.add(pid)
             continue
         entry = state_entries.get(pid)
-        if not isinstance(entry, dict):
-            missing.add(pid)
-        elif "execution" not in entry or entry.get("execution") is None:
+        if not isinstance(entry, dict) or _attempt_shape(entry, pid) == _ATTEMPT_ABSENT:
             missing.add(pid)
     return frozenset(missing)
+
+
+def _malformed_saved_attempt_prs(
+    *,
+    evidence: Mapping[str, _ValidatedOperationEvidence],
+    state: dict | None,
+    state_status: str,
+) -> frozenset[str]:
+    """Return validated operation PR IDs with present malformed attempt evidence.
+
+    Only operations in the independently validated journal evidence mapping and
+    readable saved PR entries participate. Invalid whole saved state, absent
+    entries and absent/null executions belong to stronger or separate decisions.
+    """
+    if not evidence or state_status.startswith("INVALID"):
+        return frozenset()
+    if not (state_status == "PRESENT" and isinstance(state, dict)
+            and isinstance(state.get("prs"), dict)):
+        return frozenset()
+    state_entries = state["prs"]
+    malformed: set[str] = set()
+    for operation_id in sorted(evidence):
+        pid = evidence[operation_id].operation["pr_id"]
+        entry = state_entries.get(pid)
+        if isinstance(entry, dict) and _attempt_shape(entry, pid) == _ATTEMPT_INVALID:
+            malformed.add(pid)
+    return frozenset(malformed)
 
 
 def _saved_pr_views(
@@ -1301,14 +1359,15 @@ def _saved_pr_views(
                         cli_ids, effective = sets
                         saved_selection_valid = True
                         saved_status = "VALID"
-                record = entry.get("execution")
-                if record is None:
+                shape = _attempt_shape(entry, pid)
+                if shape == _ATTEMPT_ABSENT:
                     attempt_status = "N/A (no saved attempt)"
                     operation_status = "N/A (no saved attempt)"
-                elif not isinstance(record, dict):
+                elif shape == _ATTEMPT_INVALID:
                     attempt_status = "INVALID (malformed saved attempt)"
                     operation_status = "UNCERTAIN (invalid saved attempt evidence)"
                 else:
+                    record = entry["execution"]
                     try:
                         admitted = fixture_selection.attempt_or_claim_fixture_ids(entry, record)
                     except fixture_selection.FixtureSelectionError:
@@ -1422,6 +1481,11 @@ def collect_fixture_view(
         state=state,
         state_status=state_status,
     )
+    malformed_saved_attempt = _malformed_saved_attempt_prs(
+        evidence=evidence,
+        state=state,
+        state_status=state_status,
+    )
     prs, pr_rows_truncated, invalid_pr_identifiers = _saved_pr_views(
         roadmap_config=roadmap_config,
         roadmap_status=roadmap_status,
@@ -1454,4 +1518,5 @@ def collect_fixture_view(
         saved_state_status=state_status,
         invalid_pr_identifiers=invalid_pr_identifiers,
         missing_association=bool(missing_association),
+        malformed_saved_attempt=bool(malformed_saved_attempt),
     )

@@ -207,35 +207,41 @@ association: an unreadable, malformed or structurally invalid `state.json` is
 summarized as `INVALID (saved workflow state)` and triggers fixture
 reconciliation. Missing state, uninitialized state or valid saved state with
 no fixture selection remains `N/A (no saved fixture selections)` only when no
-independently validated recorded operation for those PRs lacks saved attempt
-evidence. When a validated operation's PR has absent state, no saved PR entry,
-or an absent/null `execution`, the summary is
-`UNCERTAIN (recorded operation lacks saved attempt evidence)` and the view
-warns without relabelling the valid journal `INVALID` or incrementing its
-anomaly count. A genuinely valid saved selection can still be summarized as
-`PRESENT (N PR row(s))` alongside that uncertain detailed association and
-warning. With invalid saved state and no available PR rows, detailed output
-reports `INVALID (saved workflow state; PR rows unavailable)`; with a valid
-roadmap row it retains the row's invalid saved-selection, attempt and operation
-labels. Whole-state invalidity never changes independently validated journal
-status, anomaly counts or recorded operation/instance facts: those remain
-separately validated historical facts. Detailed fixture PR rows represent a
-bounded union of current-roadmap identifiers, saved-state identifiers and,
-unless saved state is invalid, validated recorded-operation PR identifiers not
-already present, in that priority order. The union and missing-association
-decision are computed before applying the row limit, so an operation-only PR
-is visible within the bound and an affected omitted row still triggers the
-reconciliation warning. More than 1,000 identifiers produces the fixed
-incomplete-display summary
+independently validated recorded operation for those PRs has absent, null or
+present malformed saved attempt evidence. When a validated
+operation's PR has absent state, no saved PR entry, or an absent/null
+`execution`, the summary is
+`UNCERTAIN (recorded operation lacks saved attempt evidence)`. When a validated
+operation's PR has a present malformed `execution`, the summary is
+`UNCERTAIN (recorded operation has invalid saved attempt evidence)`; that
+malformed-evidence label takes precedence over the absent/null uncertainty
+label when both aggregate conditions apply. Both views warn without
+relabelling the valid journal `INVALID` or incrementing its anomaly count. A
+genuinely valid saved selection can still be summarized as `PRESENT (N PR
+row(s))` alongside that uncertain detailed association and warning. With
+invalid saved state and no available PR rows, detailed output reports
+`INVALID (saved workflow state; PR rows unavailable)`; with a valid roadmap row
+it retains the row's invalid saved-selection, attempt and operation labels.
+Whole-state invalidity never changes independently validated journal status,
+anomaly counts or recorded operation/instance facts: those remain separately
+validated historical facts. Detailed fixture PR rows represent a bounded union
+of current-roadmap identifiers, saved-state identifiers and, unless saved
+state is invalid, validated recorded-operation PR identifiers not already
+present, in that priority order. The union, missing-association and
+malformed-attempt decisions are computed before applying the row limit, so an
+operation-only PR is visible within the bound and an affected omitted row
+still triggers the reconciliation warning. More than 1,000 identifiers
+produces the fixed incomplete-display summary
 `TRUNCATED (first 1000 PR rows; omitted PR evidence not summarized)` and a
 fixture reconciliation warning even when the omitted rows cannot be classified
 as malformed, valid or present. Visible invalid selections, invalid whole saved
-state and invalid saved PR identifiers retain precedence over that summary; at
-1,000 or fewer identifiers the genuine absent, present, uncertain or invalid
-summary still applies. The truncated-display warning makes no verdict about
-unseen rows, leaves independently validated workflow journal facts and the
-separate journal truncation field unchanged, and grants no recovery or public
-runtime authority. Detailed output adds only allowlisted fields:
+state and invalid saved PR identifiers retain precedence over that summary and
+over the uncertainty labels; at 1,000 or fewer identifiers the genuine absent,
+present, uncertain or invalid summary still applies. The truncated-display
+warning makes no verdict about unseen rows, leaves independently validated
+workflow journal facts and the separate journal truncation field unchanged,
+and grants no recovery or public runtime authority. Detailed output adds only
+allowlisted fields:
 
 - Declarations: validated fixture ID, provider, startup timeout, readiness
   type, isolation mode, and export/environment **names or counts**. Raw TOML
@@ -259,11 +265,18 @@ runtime authority. Detailed output adds only allowlisted fields:
   never an empty successful operation; when a separately validated recorded
   operation exists for that PR, the association is
   `UNCERTAIN (recorded operation lacks saved attempt evidence)` and the view
-  warns. A present non-null malformed execution is labelled `INVALID` for the
-  attempt and `UNCERTAIN` for the association; a differing non-null current
-  execution is never promoted to `MATCH` merely from PR identity or phase. A
-  current roadmap parse failure labels the requirement unavailable without
-  suppressing independently readable saved fixture evidence. A saved PR key or lifecycle PR identifier that fails the
+  warns. A present non-null execution is structurally usable only when it has
+  the logged PR identity, a valid status, an admitted string attempt stage and
+  a canonical PR-plus-eight-or-more-digit attempt identifier; a usable later
+  fixture-free `CODE` or `REVIEW` attempt remains an unmatched historical
+  operation rather than malformed merely because its identifier differs. A
+  present non-null malformed execution is labelled `INVALID` for the attempt
+  and `UNCERTAIN (invalid saved attempt evidence)` for the association, without
+  displaying fixture IDs or deriving a matching operation phase from that
+  untrusted attempt; a differing non-null current execution is never promoted
+  to `MATCH` merely from PR identity or phase. A current roadmap parse failure
+  labels the requirement unavailable without suppressing independently readable
+  saved fixture evidence. A saved PR key or lifecycle PR identifier that fails the
   shared PR identifier validator is redacted, counted separately from malformed
   fixture-record anomalies, and requires manual reconciliation.
 - Operations and instances: validated PR/stage/operation/instance IDs, schema,

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import platform
+import re
 import shutil
 from collections import Counter
 from dataclasses import dataclass
@@ -58,6 +59,9 @@ CATEGORY_DESCRIPTIONS = {
 }
 MAX_ROADMAP_BYTES = 16 * 1024 * 1024
 MAX_PR_ROWS = 1000
+_ATTEMPT_STATUSES = frozenset({
+    "RUNNING", "SUCCEEDED", "FAILED", "INTERRUPTED", "RECOVERED", "SUPERSEDED",
+})
 
 
 def _path_label(path: Path | None) -> str:
@@ -564,12 +568,32 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig, state_dir: Path |
     record = entry.get("execution")
     if isinstance(record, dict):
         status = record.get("status")
+        raw_id = record.get("id")
+        if raw_id is None:
+            attempt_label = "UNKNOWN"
+        elif (isinstance(raw_id, str)
+              and re.fullmatch(re.escape(pid) + r"-[0-9]{8,}", raw_id) is not None):
+            attempt_label = safe_text(raw_id)
+        else:
+            attempt_label = "INVALID (saved attempt)"
+        raw_stage = record.get("stage")
+        stage_label = (
+            safe_text(raw_stage)
+            if isinstance(raw_stage, str) and raw_stage in STAGES
+            else ("UNKNOWN" if raw_stage is None else "INVALID (saved attempt)")
+        )
+        if status is None:
+            status_label = "UNKNOWN"
+        elif isinstance(status, str) and status in _ATTEMPT_STATUSES:
+            status_label = safe_text(status)
+        else:
+            status_label = "INVALID (saved record)"
         recovery = record.get("recovery") or {}
         decision = recovery.get("decision", "N/A") if isinstance(recovery, dict) else "N/A"
         lines.extend([
-            f"  Attempt: {safe_text(record.get('id', 'UNKNOWN'))}",
-            f"  Attempt step: {safe_text(record.get('stage', 'UNKNOWN'))}",
-            f"  Execution status: {safe_text(status or 'UNKNOWN')}",
+            f"  Attempt: {attempt_label}",
+            f"  Attempt step: {stage_label}",
+            f"  Execution status: {status_label}",
             f"  Recovery disposition: {safe_text(decision)}",
         ])
         if isinstance(recovery, dict) and recovery.get("reason") is not None:
@@ -946,6 +970,8 @@ def _saved_selection_summary(view: FixtureDiagnosticView) -> str:
             "omitted PR evidence not summarized)"
         )
     if not statuses or all(status.startswith("N/A (no saved") for status in statuses):
+        if view.malformed_saved_attempt:
+            return "UNCERTAIN (recorded operation has invalid saved attempt evidence)"
         if view.missing_association:
             return "UNCERTAIN (recorded operation lacks saved attempt evidence)"
         return "N/A (no saved fixture selections)"
