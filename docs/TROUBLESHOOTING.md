@@ -926,18 +926,28 @@ A fixture warning appears when the view contains invalid, uncertain or
 truncated journal, state or PR evidence; an invalid or uncertain saved
 association; pending or retained cleanup; or an invalid, missing-subdirectory,
 displaced, duplicate, orphan, symlinked, non-private, oversized or over-limit
-record. A recorded launch is warning-free only when complete matching saved
-attempt evidence accompanies the validated operation; a journal-only operation
-with missing state, no saved PR entry, or absent/null execution has an `N/A`
-attempt label but an `UNCERTAIN (recorded operation lacks saved attempt
-evidence)` association and requires advisory reconciliation while its recorded
-historical phase remains visible. Absent state or an uninitialized fixture
-journal is quiet only without independently validated operation evidence that
-lacks a saved attempt. A clean recorded `ACTIVE` view may display
+record. A recorded launch alone does not warn. A validated operation with a
+clean, complete matching saved attempt can be warning-free and labelled
+`MATCH`; a validated older operation with an otherwise clean, structurally
+usable later fixture-free current attempt can also be warning-free while
+remaining unmatched as `N/A (no matching fixture operation record)`. That later
+attempt proves neither the historical operation, its cleanup nor live service
+availability. A journal-only operation with missing state, no saved PR entry,
+absent execution or null execution has an `N/A` attempt label but an
+`UNCERTAIN (recorded operation lacks saved attempt evidence)` association and
+requires advisory reconciliation while its recorded historical phase remains
+visible. A validated operation with present malformed execution has an
+`INVALID` attempt label and an `UNCERTAIN (invalid saved attempt evidence)`
+association (summarized as `UNCERTAIN (recorded operation has invalid saved
+attempt evidence)`) and likewise warns. Absent state or an uninitialized
+fixture journal is quiet only without independently validated operation
+evidence that lacks a saved attempt. A clean recorded `ACTIVE` view may display
 `Workload launched: true` without that warning when its journal, selection and
-association evidence is otherwise valid; a saved readiness failure or
-cleanup-pending phase warns when it meets those conditions, such as retaining
-pending cleanup, not merely because it carries an error code. Saved phases,
+association evidence is otherwise valid, including when a matching saved
+attempt proves the operation or when a structurally usable later fixture-free
+attempt leaves it unmatched; a saved readiness failure or cleanup-pending phase
+warns when it meets those conditions, such as retaining pending cleanup, not
+merely because it carries an error code. Saved phases,
 errors and launch facts remain historical records, not live observation, and
 the warning is advisory. When
 the warning is present, preserve the private fixture journal, attempt

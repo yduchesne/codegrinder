@@ -4035,3 +4035,284 @@ def test_review7_f1_malformed_summary_precedes_missing_association_label(
     assert "recorded operation lacks saved attempt evidence" in detailed
     assert "Attempt recorded fixture IDs: INVALID (malformed saved attempt)" in detailed
     assert "Saved phase: READY (recorded; not live)" in detailed
+
+
+# ---------------------------------------------------------------------------
+# Review-8 corrective evidence: ACTIVE recorded launch association controls
+# ---------------------------------------------------------------------------
+
+
+def _write_active_operation_records(
+    store: FixtureStore,
+    operation: dict,
+    records: list[dict],
+) -> tuple[dict, dict]:
+    active_operation = {
+        **operation,
+        "phase": FixturePhase.ACTIVE.value,
+        "workload": {
+            "launched": True,
+            "process": {
+                "pid": 4321,
+                "boot_id": "00000000-0000-0000-0000-000000000000",
+                "start_ticks": "1",
+            },
+        },
+        "error": None,
+    }
+    active_instance = {
+        **records[0],
+        "phase": FixturePhase.READY.value,
+        "cleanup": None,
+        "error": None,
+    }
+    _atomic_bytes(
+        store.operation_path(operation["operation_id"]),
+        _fixture_record_bytes(active_operation),
+    )
+    _atomic_bytes(
+        store.instance_path(records[0]["instance_id"]),
+        _fixture_record_bytes(active_instance),
+    )
+    return active_operation, active_instance
+
+
+def test_review8_f1_active_operation_later_fixture_free_attempt_is_warning_free(
+    tmp_path, monkeypatch,
+):
+    repo, conf, _roadmap = write_project(tmp_path)
+    config = load_config(conf, cwd=repo)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    _write_active_operation_records(store, operation, records)
+    payload = {
+        "prs": {
+            "P1": {
+                "stage": "CODE",
+                "execution": {
+                    "id": "P1-00000002",
+                    "pr_id": "P1",
+                    "stage": "CODE",
+                    "status": "RUNNING",
+                },
+            },
+        },
+    }
+    (state / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+    _forbid_explain_effects(monkeypatch)
+    saved, read_status = diagnostic_state._read_state(state)
+    assert read_status == "PRESENT"
+    before = snapshot_tree(state)
+    view = fixture_diagnostics.collect_fixture_view(
+        state_dir=state,
+        specs=config.fixtures,
+        roadmap_config=None,
+        roadmap_status="N/A (roadmap not configured)",
+        state=saved,
+        state_status=read_status,
+    )
+    # Establish valid journal, state and recorded ACTIVE evidence before the
+    # association oracle; only a usable later fixture-free attempt may receive
+    # the unmatched historical exception.
+    assert view.saved_state_status == "PRESENT"
+    assert view.journal_status == "PRESENT"
+    assert len(view.operations) == 1
+    assert len(view.instances) == 1
+    assert view.issues == 0
+    assert view.operations[0].operation_id == operation["operation_id"]
+    assert view.operations[0].phase == FixturePhase.ACTIVE.value
+    assert view.operations[0].workload_launched is True
+    assert len(view.prs) == 1
+    assert view.prs[0].pr_id == "P1"
+    assert view.prs[0].attempt_status == "N/A (no recorded fixture IDs)"
+    assert view.prs[0].attempt_fixture_ids == ()
+    assert view.prs[0].operation_status == (
+        "N/A (no matching fixture operation record)"
+    )
+    assert view.missing_association is False
+    assert view.malformed_saved_attempt is False
+    assert view.requires_reconciliation is False
+    assert diagnostics._saved_selection_summary(view) == (
+        "N/A (no saved fixture selections)"
+    )
+    concise = run_explain(repo, state, "-c", "fixtures")
+    detailed = run_explain(repo, state, "-c", "fixtures", "-d")
+    all_details = run_explain(repo, state, "--all", "-d")
+    assert snapshot_tree(state) == before
+    for output in (concise, detailed, all_details):
+        assert "Workflow fixture journal: PRESENT" in output
+        assert (
+            "Workflow operations: 1 recorded; instances: 1 recorded; "
+            "anomalies: 0; truncation: none"
+        ) in output
+        assert "Live fixture observation: NOT_PERFORMED" in output
+        assert "Saved PR fixture selections: N/A (no saved fixture selections)" in output
+        assert "WARNING: manual reconciliation required" not in output
+        assert "Recorded fixture operation: MATCH" not in output
+        assert "Recorded fixture operation: UNCERTAIN" not in output
+        assert "recorded operation lacks saved attempt evidence" not in output
+        assert "invalid saved attempt evidence" not in output
+    for output in (detailed, all_details):
+        assert "Saved phase: ACTIVE (recorded; not live)" in output
+        assert "Workload launched: true" in output
+        assert f"Operation {operation['operation_id']}" in output
+        assert f"instance={records[0]['instance_id']}" in output
+        assert (
+            "Attempt recorded fixture IDs: N/A (no recorded fixture IDs)"
+            in output
+        )
+        assert "Attempt recorded fixture IDs: [rustfs]" not in output
+        assert (
+            "Recorded fixture operation: N/A (no matching fixture operation record)"
+            in output
+        )
+
+
+@pytest.mark.parametrize("case", [
+    "matching",
+    "absent-execution",
+    "null-execution",
+    "malformed-present",
+])
+def test_review8_f1_active_operation_association_controls(
+    tmp_path, monkeypatch, case,
+):
+    repo, conf, _roadmap = write_project(tmp_path)
+    config = load_config(conf, cwd=repo)
+    state = tmp_path / "state"
+    _, _, store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    active_operation, active_instance = _write_active_operation_records(
+        store, operation, records,
+    )
+    if case == "matching":
+        payload = valid_match_state(active_operation, [active_instance])
+    elif case == "absent-execution":
+        payload = {"prs": {"P1": {"stage": "CODE"}}}
+    elif case == "null-execution":
+        payload = {"prs": {"P1": {"stage": "CODE", "execution": None}}}
+    else:
+        assert case == "malformed-present"
+        payload = {
+            "prs": {
+                "P1": {
+                    "stage": "CODE",
+                    "execution": {"status": "RUNNING"},
+                },
+            },
+        }
+    (state / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+    _forbid_explain_effects(monkeypatch)
+    saved, read_status = diagnostic_state._read_state(state)
+    assert read_status == "PRESENT"
+    before = snapshot_tree(state)
+    view = fixture_diagnostics.collect_fixture_view(
+        state_dir=state,
+        specs=config.fixtures,
+        roadmap_config=None,
+        roadmap_status="N/A (roadmap not configured)",
+        state=saved,
+        state_status=read_status,
+    )
+    assert view.saved_state_status == "PRESENT", case
+    assert view.journal_status == "PRESENT", case
+    assert len(view.operations) == 1, case
+    assert len(view.instances) == 1, case
+    assert view.issues == 0, case
+    assert view.operations[0].phase == FixturePhase.ACTIVE.value, case
+    assert view.operations[0].workload_launched is True, case
+    assert view.operations[0].operation_id == operation["operation_id"], case
+    assert len(view.prs) == 1, case
+    assert view.prs[0].pr_id == "P1", case
+    if case == "matching":
+        assert view.prs[0].attempt_status == "VALID", case
+        assert view.prs[0].attempt_fixture_ids == ("rustfs",), case
+        assert view.prs[0].operation_status == (
+            "MATCH (recorded fixture operation)"
+        ), case
+        assert view.missing_association is False, case
+        assert view.malformed_saved_attempt is False, case
+        assert view.requires_reconciliation is False, case
+        assert diagnostics._saved_selection_summary(view) == (
+            "PRESENT (1 PR row(s))"
+        ), case
+    elif case in ("absent-execution", "null-execution"):
+        assert view.prs[0].attempt_status == "N/A (no saved attempt)", case
+        assert view.prs[0].attempt_fixture_ids == (), case
+        assert view.prs[0].operation_status == (
+            "UNCERTAIN (recorded operation lacks saved attempt evidence)"
+        ), case
+        assert view.missing_association is True, case
+        assert view.malformed_saved_attempt is False, case
+        assert view.requires_reconciliation is True, case
+        assert diagnostics._saved_selection_summary(view) == (
+            "UNCERTAIN (recorded operation lacks saved attempt evidence)"
+        ), case
+    else:
+        assert view.prs[0].attempt_status == (
+            "INVALID (malformed saved attempt)"
+        ), case
+        assert view.prs[0].attempt_fixture_ids == (), case
+        assert view.prs[0].operation_status == (
+            "UNCERTAIN (invalid saved attempt evidence)"
+        ), case
+        assert view.missing_association is False, case
+        assert view.malformed_saved_attempt is True, case
+        assert view.requires_reconciliation is True, case
+        assert diagnostics._saved_selection_summary(view) == (
+            "UNCERTAIN (recorded operation has invalid saved attempt evidence)"
+        ), case
+    concise = run_explain(repo, state, "-c", "fixtures")
+    detailed = run_explain(repo, state, "-c", "fixtures", "-d")
+    all_details = run_explain(repo, state, "--all", "-d")
+    assert snapshot_tree(state) == before, case
+    for output in (concise, detailed, all_details):
+        assert "Workflow fixture journal: PRESENT" in output, case
+        assert (
+            "Workflow operations: 1 recorded; instances: 1 recorded; "
+            "anomalies: 0; truncation: none"
+        ) in output, case
+        assert "Live fixture observation: NOT_PERFORMED" in output, case
+        if case == "matching":
+            assert "Saved PR fixture selections: PRESENT (1 PR row(s))" in output, case
+            assert "WARNING: manual reconciliation required" not in output, case
+            assert "Recorded fixture operation: UNCERTAIN" not in output, case
+        else:
+            assert "WARNING: manual reconciliation required" in output, case
+            assert "Recorded fixture operation: MATCH" not in output, case
+            expected_summary = (
+                "UNCERTAIN (recorded operation has invalid saved attempt evidence)"
+                if case == "malformed-present"
+                else "UNCERTAIN (recorded operation lacks saved attempt evidence)"
+            )
+            assert f"Saved PR fixture selections: {expected_summary}" in output, case
+            if case == "malformed-present":
+                assert "recorded operation lacks saved attempt evidence" not in output, case
+            else:
+                assert "invalid saved attempt evidence" not in output, case
+    for output in (detailed, all_details):
+        assert "Saved phase: ACTIVE (recorded; not live)" in output, case
+        assert "Workload launched: true" in output, case
+        assert f"Operation {operation['operation_id']}" in output, case
+        if case == "matching":
+            assert "Attempt recorded fixture IDs: [rustfs]" in output, case
+            assert (
+                "Recorded fixture operation: MATCH (recorded fixture operation)"
+                in output
+            ), case
+        elif case in ("absent-execution", "null-execution"):
+            assert "Attempt recorded fixture IDs: N/A (no saved attempt)" in output, case
+            assert (
+                "Recorded fixture operation: UNCERTAIN "
+                "(recorded operation lacks saved attempt evidence)"
+                in output
+            ), case
+        else:
+            assert "Attempt recorded fixture IDs: INVALID (malformed saved attempt)" in output, case
+            assert (
+                "Recorded fixture operation: UNCERTAIN (invalid saved attempt evidence)"
+                in output
+            ), case
