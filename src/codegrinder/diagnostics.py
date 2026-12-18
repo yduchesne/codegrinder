@@ -934,6 +934,8 @@ def _fixture_names(names: Sequence[str]) -> str:
 
 def _saved_selection_summary(view: FixtureDiagnosticView) -> str:
     statuses = [pr.saved_selection_status for pr in view.prs]
+    if view.saved_state_status.startswith("INVALID"):
+        return "INVALID (saved workflow state)"
     if view.invalid_pr_identifiers:
         return "INVALID (invalid saved PR identifier)"
     if any(status.startswith("INVALID") for status in statuses):
@@ -1001,7 +1003,10 @@ def _fixtures_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[s
             )
         lines.append("  Current and saved PR fixture evidence (distinct facts)")
         if not view.prs:
-            lines.append("    N/A (no roadmap or saved PR rows)")
+            if view.saved_state_status.startswith("INVALID"):
+                lines.append("    INVALID (saved workflow state; PR rows unavailable)")
+            else:
+                lines.append("    N/A (no roadmap or saved PR rows)")
         for pr in view.prs:
             lines.append(f"    {safe_text(pr.pr_id)}")
             if pr.current_requirement is not None:

@@ -14,7 +14,15 @@ from pathlib import Path
 
 import pytest
 
-from codegrinder import cli, diagnostics, engine, fixture_diagnostics, fixture_lifecycle, fixture_probes
+from codegrinder import (
+    cli,
+    diagnostic_state,
+    diagnostics,
+    engine,
+    fixture_diagnostics,
+    fixture_lifecycle,
+    fixture_probes,
+)
 from codegrinder.atomic_store import _atomic_bytes
 from codegrinder.config import load_config
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
@@ -2292,3 +2300,215 @@ def test_f2fix_named_directory_metadata_failure_closes_descriptor(
             except OSError:
                 pass
     assert closed, "opened named-directory descriptor remained open after metadata failure"
+
+# ---------------------------------------------------------------------------
+# FIXUP-3 corrective evidence: whole-state invalidity is not absent selection
+# ---------------------------------------------------------------------------
+
+
+def test_review3_f1_invalid_saved_state_is_not_absent_fixture_selection(
+    tmp_path, monkeypatch,
+):
+    repo, conf, roadmap = write_project(tmp_path)
+    config = load_config(conf, cwd=repo)
+    no_roadmap_config = replace(config, roadmap_path=None)
+    guide = repo / "guide.md"
+    state = tmp_path / "state"
+    _, _, _store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    base = valid_match_state(operation, records)
+    state_file = state / "state.json"
+    instance_id = records[0]["instance_id"]
+    provenance = _sha256(operation["trusted_selection"])
+    source_commit = operation["trusted_selection"]["commit"]
+
+    for module, name in (
+        (fixture_lifecycle, "_provider_call"),
+        (fixture_lifecycle, "_provider_status"),
+        (fixture_lifecycle, "FixtureRecovery"),
+        (fixture_probes, "probe_health"),
+        (fixture_probes, "probe_s3_list"),
+        (fixture_probes, "probe_s3_head_absent"),
+    ):
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, _forbidden_fixture_effect)
+
+    def explain(category_config, category_roadmap, *, details=False,
+                all_categories=False, categories=None):
+        return diagnostics.explain(
+            category_config,
+            repo=repo,
+            state_dir=state,
+            roadmap=category_roadmap,
+            guide=guide,
+            categories=None if all_categories else categories,
+            all_categories=all_categories,
+            details=details,
+        )
+
+    def assert_recorded_journal_facts(output: str) -> None:
+        assert "Workflow fixture journal: PRESENT" in output
+        assert (
+            "Workflow operations: 1 recorded; instances: 1 recorded; "
+            "anomalies: 0; truncation: none"
+        ) in output
+        assert f"Operation {operation['operation_id']}" in output
+        assert "Saved phase: READY (recorded; not live)" in output
+        assert f"instance={instance_id}" in output
+        assert f"provenance_sha256={provenance}" in output
+        assert f"commit={source_commit}" in output
+
+    # Valid saved matching P1 evidence with no configured roadmap remains fully
+    # visible; the current roadmap unavailability is reported separately.
+    state_file.write_text(json.dumps(base), encoding="utf-8")
+    assert diagnostic_state._read_state(state)[1] == "PRESENT"
+    before = snapshot_tree(state)
+    valid_concise = explain(
+        no_roadmap_config, None, categories=("fixtures",),
+    )
+    valid_detailed = explain(
+        no_roadmap_config, None, categories=("fixtures",), details=True,
+    )
+    valid_all = explain(
+        no_roadmap_config, None, all_categories=True, details=True,
+    )
+    assert snapshot_tree(state) == before
+    for output in (valid_concise, valid_detailed, valid_all):
+        assert "Saved PR fixture selections: PRESENT (1 PR row(s))" in output
+        assert "WARNING: manual reconciliation required" not in output
+    for output in (valid_detailed, valid_all):
+        assert "Recorded fixture operation: MATCH (recorded fixture operation)" in output
+    assert "Current roadmap fixture requirements: N/A (roadmap not configured)" in valid_detailed
+    assert "Current roadmap requirement: N/A (roadmap not configured)" in valid_detailed
+    assert "    P1" in valid_detailed
+    assert "Saved PR-cycle selection: additions=[none] effective=[rustfs]" in valid_detailed
+    assert "Attempt recorded fixture IDs: [rustfs]" in valid_detailed
+    assert_recorded_journal_facts(valid_detailed)
+
+    sentinel = "SAVED-STATE-SECRET-SENTINEL"
+    invalid_cases = (
+        (
+            "malformed-json",
+            '{"prs": {"P1": {"secret": "' + sentinel + '"',
+            "INVALID (state unreadable, unsafe, malformed or oversized)",
+        ),
+        (
+            "prs-list",
+            json.dumps({"prs": [{"id": "P1", "secret": sentinel}]}),
+            "INVALID (state structure)",
+        ),
+        (
+            "non-dict-entry",
+            json.dumps({"prs": {"P1": sentinel}}),
+            "INVALID (PR entries)",
+        ),
+    )
+
+    for label, raw_state, expected_status in invalid_cases:
+        state_file.write_text(raw_state, encoding="utf-8")
+        saved, read_status = diagnostic_state._read_state(state)
+        assert saved is None, label
+        assert read_status == expected_status, label
+        assert read_status.startswith("INVALID"), label
+        before = snapshot_tree(state)
+        journal_before = snapshot_tree(state / "fixtures")
+        concise = explain(no_roadmap_config, None, categories=("fixtures",))
+        detailed = explain(
+            no_roadmap_config, None, categories=("fixtures",), details=True,
+        )
+        all_details = explain(
+            no_roadmap_config, None, all_categories=True, details=True,
+        )
+        state_details = explain(
+            no_roadmap_config, None, categories=("state",), details=True,
+        )
+        assert snapshot_tree(state) == before, label
+        assert snapshot_tree(state / "fixtures") == journal_before, label
+        # The defect oracle: invalid whole state must not collapse into an
+        # absent selection or omit fixture reconciliation.
+        assert "Saved PR fixture selections: INVALID (saved workflow state)" in concise, label
+        for output in (concise, detailed, all_details):
+            assert "Saved PR fixture selections: INVALID (saved workflow state)" in output, label
+            assert "N/A (no saved fixture selections)" not in output, label
+            assert "WARNING: manual reconciliation required" in output, label
+            assert "Recorded fixture operation: MATCH" not in output, label
+            assert sentinel not in output, label
+        for output in (detailed, all_details):
+            assert (
+                "    INVALID (saved workflow state; PR rows unavailable)" in output
+            ), label
+            assert "    N/A (no roadmap or saved PR rows)" not in output, label
+            assert_recorded_journal_facts(output)
+        assert f"State file status: {expected_status}" in state_details, label
+        assert f"State file status: {expected_status}" in all_details, label
+
+    # Invalid whole state with a valid roadmap P1 row retains PR row labels
+    # without inventing a MATCH or suppressing recorded journal facts.
+    for label, raw_state, expected_status in invalid_cases:
+        state_file.write_text(raw_state, encoding="utf-8")
+        assert diagnostic_state._read_state(state)[1] == expected_status, label
+        concise = explain(config, roadmap, categories=("fixtures",))
+        detailed = explain(config, roadmap, categories=("fixtures",), details=True)
+        all_details = explain(config, roadmap, all_categories=True, details=True)
+        state_details = explain(config, roadmap, categories=("state",), details=True)
+        for output in (concise, detailed, all_details):
+            assert "Saved PR fixture selections: INVALID (saved workflow state)" in output, label
+            assert "WARNING: manual reconciliation required" in output, label
+            assert "Recorded fixture operation: MATCH" not in output, label
+            assert sentinel not in output, label
+        assert "    P1" in detailed, label
+        assert "Current roadmap requirement: rustfs" in detailed, label
+        assert "Saved PR-cycle selection: INVALID (saved workflow state)" in detailed, label
+        assert "Attempt recorded fixture IDs: INVALID (saved workflow state)" in detailed, label
+        assert "Recorded fixture operation: INVALID (saved workflow state)" in detailed, label
+        assert "    N/A (no roadmap or saved PR rows)" not in detailed, label
+        assert_recorded_journal_facts(detailed)
+        assert f"State file status: {expected_status}" in state_details, label
+        assert f"State file status: {expected_status}" in all_details, label
+
+    # Missing state.json and valid empty saved PR rows remain genuinely absent,
+    # not invalid-state reconciliation.
+    state_file.unlink()
+    assert diagnostic_state._read_state(state)[1] == "NOT_STARTED"
+    concise = explain(no_roadmap_config, None, categories=("fixtures",))
+    detailed = explain(
+        no_roadmap_config, None, categories=("fixtures",), details=True,
+    )
+    all_details = explain(
+        no_roadmap_config, None, all_categories=True, details=True,
+    )
+    state_details = explain(
+        no_roadmap_config, None, categories=("state",), details=True,
+    )
+    for output in (concise, detailed, all_details):
+        assert "Saved PR fixture selections: N/A (no saved fixture selections)" in output
+        assert "Saved PR fixture selections: INVALID" not in output
+        assert "WARNING: manual reconciliation required" not in output
+        assert "Recorded fixture operation: MATCH" not in output
+    assert "    N/A (no roadmap or saved PR rows)" in detailed
+    assert "    INVALID (saved workflow state; PR rows unavailable)" not in detailed
+    assert_recorded_journal_facts(detailed)
+    assert "State file status: NOT_STARTED" in state_details
+
+    state_file.write_text(json.dumps({"prs": {}}), encoding="utf-8")
+    assert diagnostic_state._read_state(state)[1] == "PRESENT"
+    concise = explain(no_roadmap_config, None, categories=("fixtures",))
+    detailed = explain(
+        no_roadmap_config, None, categories=("fixtures",), details=True,
+    )
+    all_details = explain(
+        no_roadmap_config, None, all_categories=True, details=True,
+    )
+    state_details = explain(
+        no_roadmap_config, None, categories=("state",), details=True,
+    )
+    for output in (concise, detailed, all_details):
+        assert "Saved PR fixture selections: N/A (no saved fixture selections)" in output
+        assert "Saved PR fixture selections: INVALID" not in output
+        assert "WARNING: manual reconciliation required" not in output
+        assert "Recorded fixture operation: MATCH" not in output
+    assert "    N/A (no roadmap or saved PR rows)" in detailed
+    assert "    INVALID (saved workflow state; PR rows unavailable)" not in detailed
+    assert_recorded_journal_facts(detailed)
+    assert "State file status: PRESENT" in state_details

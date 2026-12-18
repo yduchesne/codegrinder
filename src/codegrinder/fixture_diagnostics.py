@@ -127,12 +127,14 @@ class FixtureDiagnosticView:
     concurrent_change: bool
     operation_files: int
     instance_files: int
+    saved_state_status: str
     invalid_pr_identifiers: int = 0
 
     @property
     def requires_reconciliation(self) -> bool:
         if (self.invalid or self.truncated or self.concurrent_change or self.issues
                 or self.invalid_pr_identifiers
+                or self.saved_state_status.startswith("INVALID")
                 or self.journal_status.startswith(("INVALID", "TRUNCATED", "UNCERTAIN"))):
             return True
         if any(
@@ -1400,5 +1402,6 @@ def collect_fixture_view(
         concurrent_change=concurrent_change,
         operation_files=operation_files,
         instance_files=instance_files,
+        saved_state_status=state_status,
         invalid_pr_identifiers=invalid_pr_identifiers,
     )

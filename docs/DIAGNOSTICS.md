@@ -201,8 +201,18 @@ until FIXTURE-06-B.
 
 The normal summary reports the validated declaration count, current roadmap
 requirement availability, saved workflow fixture journal status, recorded
-operation/instance counts, anomaly count and truncation state. Detailed output
-adds only allowlisted fields:
+operation/instance counts, anomaly count and truncation state. Saved state
+validity is distinct from fixture selection absence: an unreadable, malformed
+or structurally invalid `state.json` is summarized as
+`INVALID (saved workflow state)` and triggers fixture reconciliation, while
+missing state, uninitialized state or valid saved state with no fixture
+selection remains `N/A (no saved fixture selections)`. With invalid saved
+state and no available PR rows, detailed output reports
+`INVALID (saved workflow state; PR rows unavailable)`; with a valid roadmap row
+it retains the row's invalid saved-selection, attempt and operation labels.
+Whole-state invalidity never changes independently validated journal status,
+anomaly counts or recorded operation/instance facts: those remain separately
+validated historical facts. Detailed output adds only allowlisted fields:
 
 - Declarations: validated fixture ID, provider, startup timeout, readiness
   type, isolation mode, and export/environment **names or counts**. Raw TOML
