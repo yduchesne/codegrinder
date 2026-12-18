@@ -922,21 +922,35 @@ until FIXTURE-06-B; only internal tests/operator seams can inspect validated
 standalone instances through the bounded provider contract, and standalone
 records are separate from workflow fixtures.
 
-When the view reports a saved readiness failure, cleanup pending/failure,
-launched workload, missing/changed pin, malformed or displaced/duplicate/orphan
-record, mixed schema, symlink, non-private or oversized file, or a truncated
-directory, it adds a prominent **manual reconciliation required** warning.
-Preserve the private fixture journal, attempt journals, receipts and candidate
-worktree; never edit protected journals or receipts to manufacture `CLEANED`,
-`READY`, a new pin or a clean association. For an eligible workflow checkpoint,
-follow the existing advisory Recovery section and its exact runnable command;
-for fixture-specific cleanup/retry, resolve the recorded cause through the
-documented workflow/provider contract under the normal runner lock. Do not
-invoke provider commands by hand, delete resources by name, or assume an
-attempt's old fixture operation can be reused for a new VERIFY or correction.
-A record that changes between diagnostic reads is reported `UNCERTAIN`; stop
-the active workflow and re-run the read-only command rather than treating the
-view as an atomic snapshot. A malformed saved selection is reported `INVALID`
+A fixture warning appears when the view contains invalid, uncertain or
+truncated journal, state or PR evidence; an invalid or uncertain saved
+association; pending or retained cleanup; or an invalid, missing-subdirectory,
+displaced, duplicate, orphan, symlinked, non-private, oversized or over-limit
+record. A clean recorded `ACTIVE` view may display `Workload launched: true`
+without that warning when its journal, selection and association evidence is
+otherwise valid; a saved readiness failure or cleanup-pending phase warns when
+it meets those conditions, such as retaining pending cleanup, not merely
+because it carries an error code. Saved phases, errors and launch facts remain
+historical records, not live observation, and the warning is advisory. When
+the warning is present, preserve the private fixture journal, attempt
+journals, receipts and candidate worktree; never edit protected journals or
+receipts to manufacture `CLEANED`, `READY`, a new pin or a clean association.
+For an eligible workflow checkpoint, follow the existing advisory Recovery
+section and its exact runnable command; for fixture-specific cleanup/retry,
+resolve the recorded cause through the documented workflow/provider contract
+under the normal runner lock. Do not invoke provider commands by hand, delete
+resources by name, or assume an attempt's old fixture operation can be reused
+for a new VERIFY or correction.
+
+A record that changes between diagnostic reads is an incomplete `UNCERTAIN`
+offline observation. Preserve the private fixture and attempt evidence and the
+candidate; inspect `grind explain -c state -d` and independently establish
+whether the original runner or process remains active without changing it;
+repeat the read-only `grind explain -c fixtures -d` after activity has settled;
+and if a workflow is actually interrupted or stopped, follow its advisory
+Recovery section and the documented locked reconciliation. The changed
+diagnostic read alone does not authorize interrupting or killing a worker. A
+malformed saved selection is reported `INVALID`
 without echoing its contents, and a current roadmap parse failure labels only
 the current requirement unavailable without hiding independently readable saved
 fixture evidence. The external Quervant pilot has not been performed, and

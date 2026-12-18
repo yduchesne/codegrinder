@@ -653,6 +653,16 @@ def test_t4_distinct_missing_invalid_and_conflicting_outputs(tmp_path):
     )
     assert "N/A (workflow state directory not initialized)" in no_fixture
 
+    uninitialized_state = tmp_path / "uninitialized-state"
+    uninitialized_state.mkdir(mode=0o700)
+    uninitialized = diagnostics.explain(
+        config, repo=repo, state_dir=uninitialized_state, roadmap=roadmap,
+        guide=guide, categories=("fixtures",), details=True,
+    )
+    assert "Workflow fixture journal: N/A (fixture journal not initialized)" in uninitialized
+    for absent in (no_state, no_fixture, uninitialized):
+        assert "WARNING: manual reconciliation required for fixture evidence" not in absent
+
     empty_state = tmp_path / "empty-state"
     (empty_state / "fixtures" / "operations").mkdir(parents=True, mode=0o700)
     (empty_state / "fixtures" / "instances").mkdir(parents=True, mode=0o700)
@@ -665,6 +675,7 @@ def test_t4_distinct_missing_invalid_and_conflicting_outputs(tmp_path):
         categories=("fixtures",), details=True,
     )
     assert "PRESENT (empty)" in emptied
+    assert "WARNING: manual reconciliation required for fixture evidence" not in emptied
     assert "PASS" not in emptied and "Saved phase: READY" not in emptied
 
     no_roadmap_config = replace(config, roadmap_path=None)
@@ -1229,6 +1240,9 @@ def test_t8_saved_phases_codes_and_no_recovery_authority(tmp_path, monkeypatch):
             assert "Saved phase: ACTIVE (recorded; not live)" in output
             assert "Workload launched: true" in output
             assert "Live fixture observation: NOT_PERFORMED" in output
+            assert "Workflow fixture journal: PRESENT" in output
+            assert "anomalies: 0; truncation: none" in output
+            assert "WARNING: manual reconciliation required for fixture evidence" not in output
         elif label == "missing-pin":
             assert "Saved phase: UNCERTAIN (recorded; not live)" in output
             assert "Error code: FIXTURE_RECORD_INVALID" in output

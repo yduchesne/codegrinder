@@ -88,11 +88,13 @@ provider, probes a service, acquires a lock, invokes an agent, contacts GitHub
 or writes journal/state evidence. Its summaries distinguish current
 declarations, current roadmap requirements, saved PR-cycle selection, recorded
 attempt/operation evidence and saved phases; `READY`/`CLEANED` saved records
-are historical, not live observation or cleanup authority. Malformed, missing,
-displaced, duplicate, mixed-schema, oversized or over-limit evidence is shown
-as `INVALID`/`UNCERTAIN`/`TRUNCATED` with a manual reconciliation warning, and
-a record changing between reads is reported `UNCERTAIN` rather than an atomic
-snapshot. Diagnostic output never renders credentials, ambient environment
+are historical, not live observation or cleanup authority. An absent workflow
+state or a wholly uninitialized fixture journal is shown as `N/A` without a
+fixture warning; a partial journal with one missing required subdirectory, or
+malformed, displaced, duplicate, mixed-schema, oversized or over-limit evidence,
+is shown as `INVALID`/`UNCERTAIN`/`TRUNCATED` with a manual reconciliation
+warning. A record changing between reads is reported `UNCERTAIN` rather than
+an atomic snapshot. Diagnostic output never renders credentials, ambient environment
 values, literal configuration values, source paths, handle internals, namespace
 values, host ports, process identity or raw error text. The `--all` selection
 includes one fixtures section after state. Use `grind fixtures list` for the
