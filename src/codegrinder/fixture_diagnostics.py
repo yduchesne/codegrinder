@@ -129,11 +129,13 @@ class FixtureDiagnosticView:
     instance_files: int
     saved_state_status: str
     invalid_pr_identifiers: int = 0
+    missing_association: bool = False
 
     @property
     def requires_reconciliation(self) -> bool:
         if (self.invalid or self.truncated or self.concurrent_change or self.issues
                 or self.pr_rows_truncated or self.invalid_pr_identifiers
+                or self.missing_association
                 or self.saved_state_status.startswith("INVALID")
                 or self.journal_status.startswith(("INVALID", "TRUNCATED", "UNCERTAIN"))):
             return True
@@ -1189,6 +1191,37 @@ def _operation_matches_attempt(
     return True
 
 
+def _missing_saved_attempt_prs(
+    *,
+    evidence: Mapping[str, _ValidatedOperationEvidence],
+    state: dict | None,
+    state_status: str,
+) -> frozenset[str]:
+    """Return validated operation PR IDs lacking saved attempt evidence.
+
+    Only operations in the independently validated journal evidence mapping are
+    considered. Invalid saved state and invalid journals retain their stronger
+    dispositions and never enter this decision.
+    """
+    if not evidence or state_status.startswith("INVALID"):
+        return frozenset()
+    state_entries: dict | None = None
+    if state_status == "PRESENT" and isinstance(state, dict) and isinstance(state.get("prs"), dict):
+        state_entries = state["prs"]
+    missing: set[str] = set()
+    for operation_id in sorted(evidence):
+        pid = evidence[operation_id].operation["pr_id"]
+        if state_entries is None:
+            missing.add(pid)
+            continue
+        entry = state_entries.get(pid)
+        if not isinstance(entry, dict):
+            missing.add(pid)
+        elif "execution" not in entry or entry.get("execution") is None:
+            missing.add(pid)
+    return frozenset(missing)
+
+
 def _saved_pr_views(
     *,
     roadmap_config: dict | None,
@@ -1197,6 +1230,7 @@ def _saved_pr_views(
     state_status: str,
     operations: Sequence[FixtureOperationView],
     evidence: Mapping[str, _ValidatedOperationEvidence],
+    missing_association: frozenset[str] = frozenset(),
 ) -> tuple[tuple[FixturePRView, ...], bool, int]:
     current = _current_requirements(roadmap_config)
     current_status = _roadmap_requirement_status(roadmap_status)
@@ -1217,6 +1251,11 @@ def _saved_pr_views(
             if pid is None:
                 invalid_saved_pr_keys += 1
                 continue
+            if pid not in ordered_ids:
+                ordered_ids.append(pid)
+    if not state_status.startswith("INVALID"):
+        for operation_id in sorted(evidence):
+            pid = evidence[operation_id].operation["pr_id"]
             if pid not in ordered_ids:
                 ordered_ids.append(pid)
     truncated = len(ordered_ids) > MAX_PR_ROWS
@@ -1332,6 +1371,10 @@ def _saved_pr_views(
             saved_status = "N/A (no saved state)"
             attempt_status = "N/A (no saved state)"
             operation_status = "N/A (no saved state)"
+        if pid in missing_association:
+            operation_status = (
+                "UNCERTAIN (recorded operation lacks saved attempt evidence)"
+            )
         views.append(FixturePRView(
             pr_id=pid,
             current_requirement=requirement,
@@ -1374,6 +1417,11 @@ def collect_fixture_view(
         concurrent_change,
         evidence,
     ) = _scan_workflow_journal(state_dir)
+    missing_association = _missing_saved_attempt_prs(
+        evidence=evidence,
+        state=state,
+        state_status=state_status,
+    )
     prs, pr_rows_truncated, invalid_pr_identifiers = _saved_pr_views(
         roadmap_config=roadmap_config,
         roadmap_status=roadmap_status,
@@ -1381,6 +1429,7 @@ def collect_fixture_view(
         state_status=state_status,
         operations=operations,
         evidence=evidence,
+        missing_association=missing_association,
     )
     instances = tuple(
         instance
@@ -1404,4 +1453,5 @@ def collect_fixture_view(
         instance_files=instance_files,
         saved_state_status=state_status,
         invalid_pr_identifiers=invalid_pr_identifiers,
+        missing_association=bool(missing_association),
     )

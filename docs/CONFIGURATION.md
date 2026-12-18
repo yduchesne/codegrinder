@@ -90,10 +90,13 @@ declarations, current roadmap requirements, saved PR-cycle selection, recorded
 attempt/operation evidence and saved phases; `READY`/`CLEANED` saved records
 are historical, not live observation or cleanup authority. An absent workflow
 state or a wholly uninitialized fixture journal is shown as `N/A` without a
-fixture warning; a partial journal with one missing required subdirectory, or
-malformed, displaced, duplicate, mixed-schema, oversized or over-limit evidence,
-is shown as `INVALID`/`UNCERTAIN`/`TRUNCATED` with a manual reconciliation
-warning. A record changing between reads is reported `UNCERTAIN` rather than
+fixture warning only when no independently validated recorded operation lacks
+saved attempt evidence; a validated operation whose PR has absent state, no
+saved PR entry, or absent/null execution has an `UNCERTAIN` association and a
+manual reconciliation warning. A partial journal with one missing required
+subdirectory, or malformed, displaced, duplicate, mixed-schema, oversized or
+over-limit evidence, is shown as `INVALID`/`UNCERTAIN`/`TRUNCATED` with a manual
+reconciliation warning. A record changing between reads is reported `UNCERTAIN` rather than
 an atomic snapshot. Diagnostic output never renders credentials, ambient environment
 values, literal configuration values, source paths, handle internals, namespace
 values, host ports, process identity or raw error text. The `--all` selection

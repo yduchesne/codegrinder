@@ -946,6 +946,8 @@ def _saved_selection_summary(view: FixtureDiagnosticView) -> str:
             "omitted PR evidence not summarized)"
         )
     if not statuses or all(status.startswith("N/A (no saved") for status in statuses):
+        if view.missing_association:
+            return "UNCERTAIN (recorded operation lacks saved attempt evidence)"
         return "N/A (no saved fixture selections)"
     return f"PRESENT ({len(statuses)} PR row(s))"
 

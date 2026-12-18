@@ -1121,6 +1121,9 @@ def test_t8_saved_phases_codes_and_no_recovery_authority(tmp_path, monkeypatch):
         tmp_path, state=state, repo=repo,
     )
     instance = records[0]
+    (state / "state.json").write_text(
+        json.dumps(valid_match_state(operation, records)), encoding="utf-8",
+    )
 
     def forbidden(*_args, **_kwargs):
         raise AssertionError("recovery effect attempted")
@@ -1242,6 +1245,7 @@ def test_t8_saved_phases_codes_and_no_recovery_authority(tmp_path, monkeypatch):
             assert "Live fixture observation: NOT_PERFORMED" in output
             assert "Workflow fixture journal: PRESENT" in output
             assert "anomalies: 0; truncation: none" in output
+            assert "Recorded fixture operation: MATCH (recorded fixture operation)" in output
             assert "WARNING: manual reconciliation required for fixture evidence" not in output
         elif label == "missing-pin":
             assert "Saved phase: UNCERTAIN (recorded; not live)" in output
@@ -1850,8 +1854,14 @@ def test_f1_saved_additions_are_a_separate_recorded_fact(tmp_path):
     output = run_explain(repo, state, "-c", "fixtures", "-d")
     assert "Saved PR-cycle selection: additions=[extra] effective=[rustfs, extra]" in output
     assert "Attempt recorded fixture IDs: N/A (no saved attempt)" in output
-    assert "Recorded fixture operation: N/A (no saved attempt)" in output
+    assert (
+        "Recorded fixture operation: UNCERTAIN "
+        "(recorded operation lacks saved attempt evidence)"
+    ) in output
+    assert "Recorded fixture operation: N/A (no saved attempt)" not in output
     assert "Recorded fixture operation: MATCH" not in output
+    assert "WARNING: manual reconciliation required" in output
+    assert "Saved PR fixture selections: PRESENT (1 PR row(s))" in output
 
 
 # ---------------------------------------------------------------------------
@@ -2200,9 +2210,13 @@ def test_f2fix_present_malformed_execution_is_invalid_not_absent(tmp_path, malfo
         (state / "state.json").write_text(json.dumps(control), encoding="utf-8")
         output = run_explain(repo, state, "-c", "fixtures", "-d")
         assert "Attempt recorded fixture IDs: N/A (no saved attempt)" in output
-        assert "Recorded fixture operation: N/A (no saved attempt)" in output
+        assert (
+            "Recorded fixture operation: UNCERTAIN "
+            "(recorded operation lacks saved attempt evidence)"
+        ) in output
+        assert "Recorded fixture operation: N/A (no saved attempt)" not in output
         assert "Recorded fixture operation: MATCH" not in output
-        assert "WARNING: manual reconciliation required" not in output
+        assert "WARNING: manual reconciliation required" in output
 
 
 def test_f2fix_saved_addition_omitted_from_effective_is_rejected_by_fixture_and_state_views(tmp_path):
@@ -2481,10 +2495,11 @@ def test_review3_f1_invalid_saved_state_is_not_absent_fixture_selection(
         assert f"State file status: {expected_status}" in state_details, label
         assert f"State file status: {expected_status}" in all_details, label
 
-    # Missing state.json and valid empty saved PR rows remain genuinely absent,
-    # not invalid-state reconciliation.
+    # A present valid operation with missing state.json is uncertain association,
+    # not clean absence; operation-derived PR rows remain visible.
     state_file.unlink()
     assert diagnostic_state._read_state(state)[1] == "NOT_STARTED"
+    before = snapshot_tree(state)
     concise = explain(no_roadmap_config, None, categories=("fixtures",))
     detailed = explain(
         no_roadmap_config, None, categories=("fixtures",), details=True,
@@ -2495,18 +2510,34 @@ def test_review3_f1_invalid_saved_state_is_not_absent_fixture_selection(
     state_details = explain(
         no_roadmap_config, None, categories=("state",), details=True,
     )
+    assert snapshot_tree(state) == before
     for output in (concise, detailed, all_details):
-        assert "Saved PR fixture selections: N/A (no saved fixture selections)" in output
+        assert (
+            "Saved PR fixture selections: UNCERTAIN "
+            "(recorded operation lacks saved attempt evidence)"
+        ) in output
         assert "Saved PR fixture selections: INVALID" not in output
-        assert "WARNING: manual reconciliation required" not in output
+        assert "Saved PR fixture selections: N/A (no saved fixture selections)" not in output
+        assert "WARNING: manual reconciliation required" in output
         assert "Recorded fixture operation: MATCH" not in output
-    assert "    N/A (no roadmap or saved PR rows)" in detailed
-    assert "    INVALID (saved workflow state; PR rows unavailable)" not in detailed
-    assert_recorded_journal_facts(detailed)
+    for output in (detailed, all_details):
+        assert "    P1" in output
+        assert (
+            "Recorded fixture operation: UNCERTAIN "
+            "(recorded operation lacks saved attempt evidence)"
+        ) in output
+        assert "Saved PR-cycle selection: N/A (no saved state)" in output
+        assert "Attempt recorded fixture IDs: N/A (no saved state)" in output
+        assert "    N/A (no roadmap or saved PR rows)" not in output
+        assert "    INVALID (saved workflow state; PR rows unavailable)" not in output
+        assert_recorded_journal_facts(output)
     assert "State file status: NOT_STARTED" in state_details
 
+    # A present state with no PR entry for the valid operation is likewise
+    # uncertain, with the operation-derived row visible.
     state_file.write_text(json.dumps({"prs": {}}), encoding="utf-8")
     assert diagnostic_state._read_state(state)[1] == "PRESENT"
+    before = snapshot_tree(state)
     concise = explain(no_roadmap_config, None, categories=("fixtures",))
     detailed = explain(
         no_roadmap_config, None, categories=("fixtures",), details=True,
@@ -2517,14 +2548,90 @@ def test_review3_f1_invalid_saved_state_is_not_absent_fixture_selection(
     state_details = explain(
         no_roadmap_config, None, categories=("state",), details=True,
     )
+    assert snapshot_tree(state) == before
+    for output in (concise, detailed, all_details):
+        assert (
+            "Saved PR fixture selections: UNCERTAIN "
+            "(recorded operation lacks saved attempt evidence)"
+        ) in output
+        assert "Saved PR fixture selections: INVALID" not in output
+        assert "Saved PR fixture selections: N/A (no saved fixture selections)" not in output
+        assert "WARNING: manual reconciliation required" in output
+        assert "Recorded fixture operation: MATCH" not in output
+    for output in (detailed, all_details):
+        assert "    P1" in output
+        assert (
+            "Recorded fixture operation: UNCERTAIN "
+            "(recorded operation lacks saved attempt evidence)"
+        ) in output
+        assert "Saved PR-cycle selection: N/A (no saved PR entry)" in output
+        assert "Attempt recorded fixture IDs: N/A (no saved PR entry)" in output
+        assert "    N/A (no roadmap or saved PR rows)" not in output
+        assert "    INVALID (saved workflow state; PR rows unavailable)" not in output
+        assert_recorded_journal_facts(output)
+    assert "State file status: PRESENT" in state_details
+
+    # A genuinely empty journal with absent state or empty saved PR rows stays
+    # clean absence without a fixture warning.
+    empty_journal = tmp_path / "empty-journal"
+    for directory in (
+        empty_journal,
+        empty_journal / "fixtures",
+        empty_journal / "fixtures" / "operations",
+        empty_journal / "fixtures" / "instances",
+    ):
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        directory.chmod(0o700)
+    state = empty_journal
+    assert diagnostic_state._read_state(state)[1] == "NOT_STARTED"
+    before = snapshot_tree(state)
+    concise = explain(no_roadmap_config, None, categories=("fixtures",))
+    detailed = explain(
+        no_roadmap_config, None, categories=("fixtures",), details=True,
+    )
+    all_details = explain(
+        no_roadmap_config, None, all_categories=True, details=True,
+    )
+    state_details = explain(
+        no_roadmap_config, None, categories=("state",), details=True,
+    )
+    assert snapshot_tree(state) == before
     for output in (concise, detailed, all_details):
         assert "Saved PR fixture selections: N/A (no saved fixture selections)" in output
+        assert "Saved PR fixture selections: UNCERTAIN" not in output
         assert "Saved PR fixture selections: INVALID" not in output
         assert "WARNING: manual reconciliation required" not in output
         assert "Recorded fixture operation: MATCH" not in output
     assert "    N/A (no roadmap or saved PR rows)" in detailed
     assert "    INVALID (saved workflow state; PR rows unavailable)" not in detailed
-    assert_recorded_journal_facts(detailed)
+    assert "Workflow fixture journal: PRESENT (empty)" in detailed
+    assert "State file status: NOT_STARTED" in state_details
+
+    (empty_journal / "state.json").write_text(
+        json.dumps({"prs": {}}), encoding="utf-8",
+    )
+    assert diagnostic_state._read_state(state)[1] == "PRESENT"
+    before = snapshot_tree(state)
+    concise = explain(no_roadmap_config, None, categories=("fixtures",))
+    detailed = explain(
+        no_roadmap_config, None, categories=("fixtures",), details=True,
+    )
+    all_details = explain(
+        no_roadmap_config, None, all_categories=True, details=True,
+    )
+    state_details = explain(
+        no_roadmap_config, None, categories=("state",), details=True,
+    )
+    assert snapshot_tree(state) == before
+    for output in (concise, detailed, all_details):
+        assert "Saved PR fixture selections: N/A (no saved fixture selections)" in output
+        assert "Saved PR fixture selections: UNCERTAIN" not in output
+        assert "Saved PR fixture selections: INVALID" not in output
+        assert "WARNING: manual reconciliation required" not in output
+        assert "Recorded fixture operation: MATCH" not in output
+    assert "    N/A (no roadmap or saved PR rows)" in detailed
+    assert "    INVALID (saved workflow state; PR rows unavailable)" not in detailed
+    assert "Workflow fixture journal: PRESENT (empty)" in detailed
     assert "State file status: PRESENT" in state_details
 
 
@@ -2757,11 +2864,11 @@ def test_review4_f1_exact_limit_controls_retain_absent_and_present(tmp_path, mon
     state_file = state / "state.json"
     _forbid_explain_effects(monkeypatch)
 
-    def explain(*, details=False, all_categories=False):
+    def explain(*, details=False, all_categories=False, state_dir=state):
         return diagnostics.explain(
             no_roadmap_config,
             repo=repo,
-            state_dir=state,
+            state_dir=state_dir,
             roadmap=None,
             guide=guide,
             categories=None if all_categories else ("fixtures",),
@@ -2775,24 +2882,39 @@ def test_review4_f1_exact_limit_controls_retain_absent_and_present(tmp_path, mon
             998,
             copy.deepcopy(base_p1),
             "Saved PR fixture selections: PRESENT (999 PR row(s))",
-            True,
+            False,
+            False,
+            "MATCH",
         ),
         (
             "1000-visible-valid",
             999,
             copy.deepcopy(base_p1),
             "Saved PR fixture selections: PRESENT (1000 PR row(s))",
-            True,
+            False,
+            False,
+            "MATCH",
         ),
         (
-            "1000-no-selection",
+            "1000-operation-without-execution",
             999,
             {},
-            "Saved PR fixture selections: N/A (no saved fixture selections)",
-            False,
+            "Saved PR fixture selections: UNCERTAIN "
+            "(recorded operation lacks saved attempt evidence)",
+            True,
+            True,
+            "MISSING",
         ),
     )
-    for label, filler_count, p1_entry, expected_summary, expected_match in cases:
+    for (
+        label,
+        filler_count,
+        p1_entry,
+        expected_summary,
+        expected_reconciliation,
+        expected_warning,
+        expected_operation,
+    ) in cases:
         entries = {f"P{index:04d}": {} for index in range(filler_count)}
         entries["P1"] = p1_entry
         assert len(entries) in (999, 1000), label
@@ -2809,7 +2931,8 @@ def test_review4_f1_exact_limit_controls_retain_absent_and_present(tmp_path, mon
         )
         assert len(view.prs) == len(entries), label
         assert view.pr_rows_truncated is False, label
-        assert view.requires_reconciliation is False, label
+        assert view.missing_association is expected_reconciliation, label
+        assert view.requires_reconciliation is expected_reconciliation, label
         before = snapshot_tree(state)
         concise = explain()
         detailed = explain(details=True)
@@ -2817,20 +2940,74 @@ def test_review4_f1_exact_limit_controls_retain_absent_and_present(tmp_path, mon
         assert snapshot_tree(state) == before, label
         for output in (concise, detailed, all_details):
             assert expected_summary in output, label
-            assert "WARNING: manual reconciliation required" not in output, label
+            if expected_warning:
+                assert "WARNING: manual reconciliation required" in output, label
+            else:
+                assert "WARNING: manual reconciliation required" not in output, label
         for output in (detailed, all_details):
-            if expected_match:
+            if expected_operation == "MATCH":
                 assert (
                     "Recorded fixture operation: MATCH (recorded fixture operation)"
                     in output
                 ), label
+                assert "Recorded fixture operation: UNCERTAIN" not in output, label
             else:
+                assert (
+                    "Recorded fixture operation: UNCERTAIN "
+                    "(recorded operation lacks saved attempt evidence)"
+                ) in output, label
                 assert "Recorded fixture operation: MATCH" not in output, label
+                assert "Saved PR-cycle selection: N/A (no saved fixture selection)" in output, label
+                assert "Attempt recorded fixture IDs: N/A (no saved attempt)" in output, label
             assert "    TRUNCATED (first 1000 PR rows)" not in output, label
             assert (
                 "Workflow operations: 1 recorded; instances: 1 recorded; "
                 "anomalies: 0; truncation: none"
             ) in output, label
+
+    # With no fixture journal at all, the same 1,000-row empty-selection state
+    # remains genuinely absent rather than uncertain.
+    no_journal_state = tmp_path / "no-journal-state"
+    no_journal_state.mkdir(mode=0o700)
+    no_journal_state.chmod(0o700)
+    entries = {f"P{index:04d}": {} for index in range(999)}
+    entries["P1"] = {}
+    assert len(entries) == 1000
+    (no_journal_state / "state.json").write_text(
+        json.dumps({"prs": entries}), encoding="utf-8",
+    )
+    saved, read_status = diagnostic_state._read_state(no_journal_state)
+    assert read_status == "PRESENT"
+    view = fixture_diagnostics.collect_fixture_view(
+        state_dir=no_journal_state,
+        specs=config.fixtures,
+        roadmap_config=None,
+        roadmap_status="N/A (roadmap not configured)",
+        state=saved,
+        state_status=read_status,
+    )
+    assert len(view.prs) == len(entries)
+    assert view.pr_rows_truncated is False
+    assert view.missing_association is False
+    assert view.requires_reconciliation is False
+    before = snapshot_tree(no_journal_state)
+    concise = explain(state_dir=no_journal_state)
+    detailed = explain(details=True, state_dir=no_journal_state)
+    all_details = explain(all_categories=True, details=True, state_dir=no_journal_state)
+    assert snapshot_tree(no_journal_state) == before
+    for output in (concise, detailed, all_details):
+        assert "Saved PR fixture selections: N/A (no saved fixture selections)" in output
+        assert "Saved PR fixture selections: UNCERTAIN" not in output
+        assert "WARNING: manual reconciliation required" not in output
+        assert "Recorded fixture operation: MATCH" not in output
+    for output in (detailed, all_details):
+        assert "Workflow fixture journal: N/A (fixture journal not initialized)" in output
+        assert (
+            "Workflow operations: 0 recorded; instances: 0 recorded; "
+            "anomalies: 0; truncation: none"
+        ) in output
+        assert "Recorded fixture operation: UNCERTAIN" not in output
+        assert "    TRUNCATED (first 1000 PR rows)" not in output
 
 
 def test_review4_f1_roadmap_only_union_truncation_is_generic(tmp_path):
@@ -2863,3 +3040,273 @@ def test_review4_f1_roadmap_only_union_truncation_is_generic(tmp_path):
     assert diagnostics._saved_selection_summary(exact) == (
         "N/A (no saved fixture selections)"
     )
+
+
+def test_review6_f1_operation_without_saved_attempt_is_uncertain(tmp_path, monkeypatch):
+    repo, _, _ = write_project(tmp_path)
+    state = tmp_path / "state"
+    _, _, _store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    _forbid_explain_effects(monkeypatch)
+    assert not (state / "state.json").exists()
+
+    before = snapshot_tree(state)
+    detailed = run_explain(repo, state, "-c", "fixtures", "-d")
+    assert snapshot_tree(state) == before
+
+    # The valid journal and its recorded historical phase are still visible.
+    assert "Workflow fixture journal: PRESENT" in detailed
+    assert (
+        "Workflow operations: 1 recorded; instances: 1 recorded; "
+        "anomalies: 0; truncation: none"
+    ) in detailed
+    assert "Saved phase: READY (recorded; not live)" in detailed
+    assert "Live fixture observation: NOT_PERFORMED" in detailed
+    assert f"Operation {operation['operation_id']}" in detailed
+    assert f"instance={records[0]['instance_id']}" in detailed
+
+    # The valid operation lacks saved attempt evidence: association is
+    # uncertain, not clean absence, and requires advisory reconciliation.
+    assert (
+        "Recorded fixture operation: UNCERTAIN "
+        "(recorded operation lacks saved attempt evidence)"
+    ) in detailed
+    assert "Attempt recorded fixture IDs: N/A (no saved state)" in detailed
+    assert "Saved PR-cycle selection: N/A (no saved state)" in detailed
+    assert "WARNING: manual reconciliation required" in detailed
+    concise = run_explain(repo, state, "-c", "fixtures")
+    all_details = run_explain(repo, state, "--all", "-d")
+    assert snapshot_tree(state) == before
+    for output in (concise, all_details):
+        assert "Saved PR fixture selections: UNCERTAIN (recorded operation lacks saved attempt evidence)" in output
+        assert "WARNING: manual reconciliation required for fixture evidence" in output
+    assert "Workflow fixture journal: PRESENT" in all_details
+
+
+def test_review6_f1_missing_association_production_variants(tmp_path, monkeypatch):
+    cases = (
+        "absent-state",
+        "no-pr-entry",
+        "absent-execution",
+        "null-execution",
+    )
+    for mode in cases:
+        case_dir = tmp_path / mode
+        case_dir.mkdir()
+        repo, _, _ = write_project(case_dir)
+        state = case_dir / "state"
+        _, _, _store, operation, records = prepare_owned_journal(
+            case_dir, state=state, repo=repo,
+        )
+        state_file = state / "state.json"
+        if mode == "no-pr-entry":
+            state_file.write_text(json.dumps({"prs": {}}), encoding="utf-8")
+        elif mode in ("absent-execution", "null-execution"):
+            payload = valid_match_state(operation, records)
+            if mode == "absent-execution":
+                payload["prs"]["P1"].pop("execution")
+            else:
+                payload["prs"]["P1"]["execution"] = None
+            state_file.write_text(json.dumps(payload), encoding="utf-8")
+        else:
+            assert not state_file.exists()
+
+        with monkeypatch.context() as patch:
+            _forbid_explain_effects(patch)
+            before = snapshot_tree(state)
+            concise = run_explain(repo, state, "-c", "fixtures")
+            detailed = run_explain(repo, state, "-c", "fixtures", "-d")
+            all_details = run_explain(repo, state, "--all", "-d")
+            assert snapshot_tree(state) == before, mode
+
+        for output in (concise, detailed, all_details):
+            assert "Workflow fixture journal: PRESENT" in output, mode
+            assert (
+                "Workflow operations: 1 recorded; instances: 1 recorded; "
+                "anomalies: 0; truncation: none"
+            ) in output, mode
+            assert "Live fixture observation: NOT_PERFORMED" in output, mode
+            assert "WARNING: manual reconciliation required" in output, mode
+            assert "Recorded fixture operation: MATCH" not in output, mode
+            if mode in ("absent-state", "no-pr-entry"):
+                assert (
+                    "Saved PR fixture selections: UNCERTAIN "
+                    "(recorded operation lacks saved attempt evidence)"
+                ) in output, mode
+            else:
+                assert (
+                    "Saved PR fixture selections: PRESENT (1 PR row(s))"
+                ) in output, mode
+                assert "Saved PR fixture selections: UNCERTAIN" not in output, mode
+        for output in (detailed, all_details):
+            assert "    P1" in output, mode
+            assert "Saved phase: READY (recorded; not live)" in output, mode
+            assert (
+                "Recorded fixture operation: UNCERTAIN "
+                "(recorded operation lacks saved attempt evidence)"
+            ) in output, mode
+            if mode == "absent-state":
+                assert "Saved PR-cycle selection: N/A (no saved state)" in output, mode
+                assert "Attempt recorded fixture IDs: N/A (no saved state)" in output, mode
+            elif mode == "no-pr-entry":
+                assert "Saved PR-cycle selection: N/A (no saved PR entry)" in output, mode
+                assert "Attempt recorded fixture IDs: N/A (no saved PR entry)" in output, mode
+            else:
+                assert (
+                    "Saved PR-cycle selection: additions=[none] effective=[rustfs]"
+                ) in output, mode
+                assert "Attempt recorded fixture IDs: N/A (no saved attempt)" in output, mode
+
+
+def test_review6_f1_operation_row_visible_without_roadmap_or_state(
+    tmp_path, monkeypatch,
+):
+    repo, conf, _roadmap = write_project(tmp_path)
+    config = load_config(conf, cwd=repo)
+    no_roadmap_config = replace(config, roadmap_path=None)
+    guide = repo / "guide.md"
+    state = tmp_path / "state"
+    _, _, _store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    _forbid_explain_effects(monkeypatch)
+    assert not (state / "state.json").exists()
+    before = snapshot_tree(state)
+    concise = diagnostics.explain(
+        no_roadmap_config,
+        repo=repo,
+        state_dir=state,
+        roadmap=None,
+        guide=guide,
+        categories=("fixtures",),
+    )
+    detailed = diagnostics.explain(
+        no_roadmap_config,
+        repo=repo,
+        state_dir=state,
+        roadmap=None,
+        guide=guide,
+        categories=("fixtures",),
+        details=True,
+    )
+    all_details = diagnostics.explain(
+        no_roadmap_config,
+        repo=repo,
+        state_dir=state,
+        roadmap=None,
+        guide=guide,
+        all_categories=True,
+        details=True,
+    )
+    assert snapshot_tree(state) == before
+    for output in (concise, detailed, all_details):
+        assert (
+            "Saved PR fixture selections: UNCERTAIN "
+            "(recorded operation lacks saved attempt evidence)"
+        ) in output
+        assert "WARNING: manual reconciliation required" in output
+        assert "Workflow fixture journal: PRESENT" in output
+        assert "Recorded fixture operation: MATCH" not in output
+    for output in (detailed, all_details):
+        assert "    P1" in output
+        assert "Current roadmap fixture requirements: N/A (roadmap not configured)" in output
+        assert "Current roadmap requirement: N/A (roadmap not configured)" in output
+        assert (
+            "Recorded fixture operation: UNCERTAIN "
+            "(recorded operation lacks saved attempt evidence)"
+        ) in output
+        assert "Saved PR-cycle selection: N/A (no saved state)" in output
+        assert "Attempt recorded fixture IDs: N/A (no saved state)" in output
+        assert "    N/A (no roadmap or saved PR rows)" not in output
+        assert "Saved phase: READY (recorded; not live)" in output
+        assert f"Operation {operation['operation_id']}" in output
+
+
+def test_review6_f1_newer_fixture_free_execution_keeps_history_without_match(
+    tmp_path, monkeypatch,
+):
+    repo, conf, _roadmap = write_project(tmp_path)
+    config = load_config(conf, cwd=repo)
+    no_roadmap_config = replace(config, roadmap_path=None)
+    guide = repo / "guide.md"
+    state = tmp_path / "state"
+    _, _, _store, operation, records = prepare_owned_journal(
+        tmp_path, state=state, repo=repo,
+    )
+    payload = {
+        "prs": {
+            "P1": {
+                "stage": "CODE",
+                "execution": {
+                    "id": "P1-CODE-00000002",
+                    "pr_id": "P1",
+                    "stage": "CODE",
+                    "status": "RUNNING",
+                },
+            },
+        },
+    }
+    (state / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+    _forbid_explain_effects(monkeypatch)
+    saved, read_status = diagnostic_state._read_state(state)
+    assert read_status == "PRESENT"
+    view = fixture_diagnostics.collect_fixture_view(
+        state_dir=state,
+        specs=config.fixtures,
+        roadmap_config=None,
+        roadmap_status="N/A (roadmap not configured)",
+        state=saved,
+        state_status=read_status,
+    )
+    assert view.missing_association is False
+    assert view.requires_reconciliation is False
+    assert len(view.prs) == 1
+    assert view.prs[0].pr_id == "P1"
+    assert view.prs[0].operation_status == "N/A (no matching fixture operation record)"
+    before = snapshot_tree(state)
+    concise = diagnostics.explain(
+        no_roadmap_config,
+        repo=repo,
+        state_dir=state,
+        roadmap=None,
+        guide=guide,
+        categories=("fixtures",),
+    )
+    detailed = diagnostics.explain(
+        no_roadmap_config,
+        repo=repo,
+        state_dir=state,
+        roadmap=None,
+        guide=guide,
+        categories=("fixtures",),
+        details=True,
+    )
+    all_details = diagnostics.explain(
+        no_roadmap_config,
+        repo=repo,
+        state_dir=state,
+        roadmap=None,
+        guide=guide,
+        all_categories=True,
+        details=True,
+    )
+    assert snapshot_tree(state) == before
+    for output in (concise, detailed, all_details):
+        assert "Saved PR fixture selections: N/A (no saved fixture selections)" in output
+        assert "WARNING: manual reconciliation required" not in output
+        assert "Recorded fixture operation: MATCH" not in output
+        assert "recorded operation lacks saved attempt evidence" not in output
+        assert "Workflow fixture journal: PRESENT" in output
+        assert (
+            "Workflow operations: 1 recorded; instances: 1 recorded; "
+            "anomalies: 0; truncation: none"
+        ) in output
+    for output in (detailed, all_details):
+        assert "Saved phase: READY (recorded; not live)" in output
+        assert f"Operation {operation['operation_id']}" in output
+        assert "Saved PR-cycle selection: N/A (no saved fixture selection)" in output
+        assert "Attempt recorded fixture IDs: N/A (no recorded fixture IDs)" in output
+        assert (
+            "Recorded fixture operation: N/A (no matching fixture operation record)"
+        ) in output
