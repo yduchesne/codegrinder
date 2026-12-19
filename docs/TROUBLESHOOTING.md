@@ -946,14 +946,68 @@ treat partial `check-N.json` files as a verdict. A prelaunch VERIFY failure with
 proven `CLEANED` resources can use a fresh VERIFY attempt and new fixture
 operation; the old operation is never reused.
 
-The host-only `bash scripts/qualify-fixtures-e2e.sh` gate retains E1-E7 and
+The host-only `bash scripts/qualify-fixtures-e2e.sh` gate retains E1-E7,
 requires H8-H14 for normal two-fixture coding/VERIFY, negative VERIFY through
 REPLAN/CODE_FIXUP/fresh VERIFY, cancellation before and after launch, crash and
 restart at durable boundaries with missing-handle and foreign-resource controls,
 pending-result positive/negative proof versus incomplete or altered evidence,
-and changed current inputs or missing original pins. A missing, skipped,
-xfailed or malformed mandatory case fails the gate. Public fixture-enabled
-`run`/`resume` remains disabled and reports `FIXTURE_EXECUTION_UNAVAILABLE`.
+and changed current inputs or missing original pins, requires S15-S20 for
+standalone ownership/refusal controls, and requires N21/N22 for the complete
+installed Codex and Pi owned-fixture workflows (22 mandatory cases). N21/N22
+need installed `codex`/`pi` binaries, successful `codex login status` and
+`pi auth check --provider deepseek --model deepseek-flash --json`, the
+supported default models, approved Codex workspace-write networking, rootless
+Podman 4.9.3, the pinned RustFS digest, the locked `uv` environment, loopback
+ports and a private writable evidence directory. The helper emits a bounded
+sanitized frame through the installed agent's real shell-tool boundary (no
+controlled substitute executable); the host correlates the exact command and
+terminal native result in the private attempt transcript and persists the
+private receipt after validation. Protected Git metadata under Codex
+`workspace-write` is why the helper does not write `.git`; it is not proof
+of the historical missing-receipt cause. The helper follows observed parent
+edges through PID 1 to PID 0 or the pytest boundary and records parent PID and
+PID namespace identity; unreadable, cyclic or truncated chains are incomplete.
+Codex provenance additionally requires the bounded live host observer anchored
+at the admitted process to map local ancestor PIDs through PID namespace
+identity and `NSpid` to a continuous host parent chain reaching the exact
+admitted process and exact installed Codex executable, including a distinct
+namespace Codex process when present; same-namespace Codex uses the same proof
+without requiring numeric PID equality across namespaces. Discovery fails
+closed on unreadable entries or exceeded bounds, and the observer re-reads only
+the identified helper-to-admitted chain so an unrelated sibling exit does not
+invalidate a stable chain; helper or ancestor exit, reparenting, an unjoined or
+unfinished snapshot and raw non-witness dictionaries fail closed as incomplete,
+and an empty or non-NUL-terminated command-line observation cannot prove
+credential absence or helper/chain identity. The historical N21
+predicate and process tree remain unknown because the retained case receipt did
+not identify them and the transient native transcript was not preserved. A
+missing/duplicate/retried helper invocation or receipt, missing/raced/
+contradictory host witness, ambiguous or contradictory terminal result,
+malformed or truncated frame, failed host persistence, changed source outside
+the exact allowed edit, missing/duplicate fixture export, wrong S3 status,
+controlled fake executable/ancestor, stale or wrong process identity,
+reused/swapped bucket, skipped or reordered check, or failed cleanup is a case
+failure, never a pass.
+Failed mandatory cases retain only an allowlisted failure code,
+repository-relative source location, allowlisted safe process-form context and
+bounded native-evidence summary fields, including any validated closed ordered
+static `failure_ids` from a correlated failed frame, and when present the closed
+`native_witness` status/namespace-mode/reason tokens; raw reports, argv, process
+trees, environment values, credentials, transcript output, traceback locals and
+child output are never persisted. Static IDs and witness tokens are
+observations for the next investigation, not proof of a source or environmental
+cause. A complete correlated single helper failure or missing/raced/incomplete
+host witness without independent source-defect evidence is classified
+`UNKNOWN`/`GATE_RESULT_UNCLASSIFIED` (`FIXTURE_NATIVE_WITNESS_INCOMPLETE` for
+the latter); validated S3 transport and host-persistence failures keep their
+existing environmental reasons and independent post-success
+source/ownership/process assertions including complete contradictory provenance
+remain test failures. A missing,
+skipped, xfailed, errored, duplicated or malformed mandatory case fails the
+gate. Public
+fixture-enabled `run`/`resume` remains disabled and reports
+`FIXTURE_EXECUTION_UNAVAILABLE`; no public fixture admission is enabled and the
+external Quervant pilot has not been performed.
 
 ## Inspecting saved fixture evidence and uncertain records
 

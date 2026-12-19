@@ -222,13 +222,67 @@ proof fails closed rather than being skipped.
 
 FIXTURE-04's internal native coding boundary is not a public CLI feature. It is
 exercised deterministically in the ordinary test suite and, for local feature
-acceptance, through the installed Codex and Pi CLIs. Those local probes require
-an authenticated selected model, the installed `codex`/`pi` binaries and the
-operator's approved Codex workspace-write network configuration. They use a
-random non-secret marker and a fixture health URL only; no fixture credential is
-given to the probe. Missing authentication, CLI, model, policy, Podman or the
-pinned image fails the qualification rather than being skipped, and hosted CI
-does not claim those actual-CLI observations.
+acceptance, through the installed Codex and Pi CLIs. The native CLI gate covers
+the separate connectivity/denial probes; the cumulative end-to-end gate adds two
+complete installed-agent owned-fixture workflows (N21 for Codex and N22 for Pi)
+in addition to the deterministic controlled-process controls. Each installed
+workflow requires its actual default adapter identity and a successful real
+`PreflightTask` for the selected model before any fixture effect. The installed
+agent receives only the declared fixture exports, edits exactly one allowed
+`src/qualified.py`, and invokes the copied safe helper once with the candidate
+test Python executable. The helper returns one bounded sanitized envelope via
+the installed agent's real shell-tool stdout; no controlled substitute is used
+for N21/N22. The host harness correlates that exact command and terminal native
+result in the private attempt transcript and then writes the private receipt
+itself. The helper never writes Git metadata, which is necessary because
+Codex's protected-path policy keeps `.git` descendants read-only under
+`workspace-write`; that boundary explains the design constraint without proving
+the cause of any historical failure. Failed helper validation frames retain
+only the closed ordered static `failure_ids` checks that were actually
+evaluated, and those IDs are diagnostic observations rather than proof of a
+source or environment cause; a correlated single helper failure without
+independent source-defect evidence is classified `UNKNOWN`, while the
+historical N21 predicate and process tree remain unknown because its transient
+native transcript and historical process tree were not preserved. The helper
+traverses observed parents through PID 1 to PID 0 or the verified pytest
+boundary and records each entry's parent PID and PID namespace identity; an
+unreadable, cyclic or truncated chain is incomplete, not success. For Codex, a
+bounded live host observer anchored at the journaled admitted process discovers
+the admitted descendant tree (failing closed on unreadable entries or exceeded
+bounds), re-reads only the identified helper-to-admitted chain and its
+parent-child edges so an unrelated sibling exit is not treated as a chain race,
+and requires stop-and-join completion before its one-use witness object is
+accepted; a still-running or unfinished snapshot is an incomplete `RACE`, and a
+raw dictionary witness is rejected. The observer maps the helper-reported local
+ancestry through PID namespace identity and the matching `NSpid` level to
+continuous host parent edges reaching the exact admitted process and exact
+installed Codex executable, including a namespace-launched Codex ancestor that
+may be a distinct process; same-namespace Codex uses the same proof without
+comparing numeric PIDs across namespaces. Incomplete or non-NUL-terminated
+command-line observations cannot prove credential absence or establish helper
+or host provenance. The private in-memory witness is consumed before receipt
+persistence, and missing, raced or contradictory observations fail closed
+(`FIXTURE_NATIVE_WITNESS_INCOMPLETE` as `UNKNOWN`, or
+`FIXTURE_PROCESS_IDENTITY_INVALID` when a complete observation proves the
+contradiction). Pi retains its installed
+`@earendil-works/pi-coding-agent` manifest `bin.pi` launcher, its
+shebang-selected Node interpreter, and (when observable) the launcher script,
+or the unchanged Pi invocation plus validated JSON completion when process
+title hides the script. A controlled executable, fake report, generic Node
+interpreter, absent/duplicate/retried helper call, receipt-like narration,
+contradictory terminal exit, malformed or truncated frame, host persistence
+failure, wrong S3 status, missing/duplicate export or swapped bucket fails. A
+fresh ordered two-fixture VERIFY then creates/observes
+new buckets independently and records both checks as PASS. Required host
+prerequisites are a non-root Linux runner, rootless Podman 4.9.3 with `crun`,
+`uidmap`, `slirp4netns` and `fuse-overlayfs`, subordinate UID/GID mappings, the
+pinned RustFS digest, the locked candidate `uv` environment, available loopback
+ports, a private writable evidence directory, installed `codex` and `pi`, exact
+authentication (`codex login status` and `pi auth check --provider deepseek
+--model deepseek-flash --json`), the supported default models, and approved
+Codex workspace-write networking. Missing authentication, CLI, model, policy,
+Podman or the pinned image fails the qualification rather than being skipped,
+and hosted CI does not claim those actual-CLI observations.
 
 ## Host-only qualification prerequisites
 
@@ -258,22 +312,27 @@ agent sandbox; do not elevate to root or weaken policy. The runtime gate
 (`bash scripts/qualify-fixtures-e2e.sh`) remain host-only qualification
 commands; public fixture execution is still closed until FIXTURE-06-C.
 
-The fixture-aware VERIFY end-to-end gate additionally requires `uv`, the
-locked candidate environment, available loopback ports and a private writable
-evidence directory. It runs only `tests/test_fixture_verify_e2e.py` through
-the mandatory-case gate:
+The fixture-aware VERIFY end-to-end gate additionally requires the installed
+authenticated `codex` and `pi` CLIs and their supported default models
+(validated with `codex login status` and `pi auth check --provider deepseek
+--model deepseek-flash --json`), approved Codex workspace-write networking,
+`uv`, the locked candidate environment, available loopback ports and a private
+writable evidence directory. It runs only `tests/test_fixture_verify_e2e.py`
+through the mandatory-case gate:
 
 ```bash
 bash scripts/qualify-fixtures-e2e.sh
 ```
 
-The script retains E1-E7 and H8-H14 and additionally requires S15-S20 for the
-standalone owned check/cleanup, persistent start/status/restart/stop,
-multi-fixture failure and recovery, workflow non-interference, external
-probe-only refusal and crash/foreign-resource qualification. The script fails
-closed on a missing prerequisite, an empty required-case list, a missing node
-ID, duplicate or malformed result, skip, xfail, error, failure or timeout. Its
-overall deadline includes prerequisite checks, pytest, reporting and cleanup. The default is 7000 seconds. An override through
+The script retains E1-E7 and H8-H14, requires S15-S20 for the standalone owned
+check/cleanup, persistent start/status/restart/stop, multi-fixture failure and
+recovery, workflow non-interference, external probe-only refusal and
+crash/foreign-resource qualification, and requires N21/N22 for the complete
+installed Codex and Pi owned CODE -> fresh ordered VERIFY workflows (all 22
+mandatory cases). The script fails closed on a missing prerequisite, an empty
+required-case list, a missing node ID, duplicate or malformed result, skip,
+xfail, error, failure or timeout. Its overall deadline includes prerequisite
+checks, pytest, reporting and cleanup. The default is 7000 seconds. An override through
 `CODEGRINDER_FIXTURE_VERIFY_E2E_TIMEOUT` must be an integer from 1 through 7100
 seconds, reserving bounded time for process kill, reporting and cleanup inside
 the roadmap's 7200-second command timeout. It prints case IDs, pass/fail status,
@@ -281,9 +340,11 @@ receipt paths and, for a failed case, a bounded sanitized diagnostic summary:
 pytest phase, allowlisted exception type, literal-free failure reason, a
 repository-relative source file and line (or a labelled fallback location), and
 validated fixture phase/error code when available. Failed mode-0600 receipts
-retain the same allowlisted fields; missing or malformed diagnostics are
-reported as `DIAGNOSTIC_UNAVAILABLE` and fail the gate rather than being
-fabricated. Raw pytest output, raw JUnit failure text and transient diagnostic
+retain the same allowlisted fields, including any validated static
+`failure_ids` and, when present, the closed `native_witness` tokens (status,
+namespace mode and safe reason code); missing or malformed diagnostics are reported as
+`DIAGNOSTIC_UNAVAILABLE` and fail the gate rather than being fabricated. Raw
+pytest output, raw JUnit failure text and transient diagnostic
 intermediates remain in a private transient directory and are not final
 evidence. Set `CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE` only when a specific
 private evidence directory is required. That override must be a real, empty,
