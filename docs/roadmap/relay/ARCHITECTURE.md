@@ -24,7 +24,7 @@ flowchart TB
     end
 ```
 
-A local MCP client discovers and calls tools and may use their structured results for agentic reasoning. The relay daemon is itself the MCP server: it accepts authenticated requests using Streamable HTTP on a configured address and TCP port and maps them onto a transport-independent local service layer. It does not own Workflow state or tie child lifetimes to MCP connections. A local agentic harness or external infrastructure such as Codex Remote may consume the relay through its own local MCP client, but Codegrinder neither implements nor provisions that infrastructure. There is no product-specific integration, hosted tunnel, ChatGPT plugin or remote-client qualification in this roadmap.
+A local MCP client discovers and calls tools and may use their structured results for agentic reasoning. The relay daemon is itself the MCP server: it accepts authenticated requests using Streamable HTTP on a configured address and TCP port and maps them onto a transport-independent local service layer. It does not own Workflow state or tie child lifetimes to MCP connections. A local agentic harness or external infrastructure such as Codex Remote may consume the relay through its own local MCP client, but Codegrinder neither implements nor provisions that infrastructure. A separate optional service installation utility for an existing Codex Remote installation is described in section 1.2; it is not part of the relay runtime or transport. There is no product-specific relay integration, hosted tunnel, ChatGPT plugin or remote-client relay qualification.
 
 Required local entry point (new command, not existing syntax):
 
@@ -49,21 +49,42 @@ Each setting is independently overridable in the relay's own configuration, not 
 
 ### 1.1. Supported systemd deployment (R-06, R-13)
 
-Ship a `codegrinder-relay.service` user-unit template, a separate relay configuration example, and an installation/removal shell utility. Proposed source paths: `examples/codegrinder-relay.service`, `examples/relay.toml`, and `scripts/relay-systemd.sh`. Include these assets in the supported distribution or provide an explicit candidate-matched retrieval/installation procedure; do not require an operator to hand-author a unit. The intended operator interface is:
+Ship a `codegrinder-relay.service` user-unit template, a separate relay configuration example, and an installation/removal shell utility. Proposed source paths: `examples/codegrinder-relay.service`, `examples/relay.toml`, and `scripts/sysd-codegrinder-setup.sh`. Include these assets in the supported distribution or provide an explicit candidate-matched retrieval/installation procedure; do not require an operator to hand-author a unit. The standard operator setup interface is `sysd-codegrinder-setup.sh [--help | --install | --uninstall | --status]`. All operator-facing systemd setup utilities use the `sysd-<component>-setup.sh` naming convention and identical mutually exclusive options. No arguments prints help; unknown or conflicting options fail. The read-only status action reports unit installation, enablement and runtime state (including known daemon health), without changing state or requiring the service to be started. The intended operator interface is:
 
 ```bash
-# Proposed syntax (the implementation PR defines and documents the interface).
-bash scripts/relay-systemd.sh install
+# Standard setup-script interface.
+bash scripts/sysd-codegrinder-setup.sh --help
+bash scripts/sysd-codegrinder-setup.sh --install
 systemctl --user enable --now codegrinder-relay.service
-systemctl --user status codegrinder-relay.service
+bash scripts/sysd-codegrinder-setup.sh --status
 journalctl --user -u codegrinder-relay.service
 systemctl --user restart codegrinder-relay.service
-bash scripts/relay-systemd.sh uninstall
+bash scripts/sysd-codegrinder-setup.sh --uninstall
 ```
 
 The unit uses `Type=simple` and calls the resolved absolute installed `grind` executable with `relay` (and an explicit configuration path when needed); no backgrounding, shell activation, sudo or root service. Preserve the chosen user/XDG context, required native provider/fixture environment and paths without embedding credentials in the unit. Log to the user journal. Use bounded daemon restart-on-failure and shutdown handling; a relay crash may restart the daemon but must not restart or cancel an admitted job. The per-operation units in section 4 are not child processes of the relay daemon's unit and must not be stopped or restarted by service dependencies, installer or uninstaller.
 
-The installer validates the installed CLI, executable/config paths and user-manager prerequisites before changing anything; render/verify the unit safely (including paths with spaces and systemd escaping), install it into the user's systemd unit directory, and reload the user daemon. Do not overwrite unknown units or configuration, modify system-wide services, enable linger, activate the relay automatically, or install credentials automatically. Install is idempotent; starting/enabling is explicit. Provide clear help and nonzero failures with actionable diagnostics, preserving unrelated files/units and avoiding partial installation where possible. Uninstall is idempotent, stops/disables the managed relay unit if installed, removes that unit and reloads the user manager; it does not uninstall Codegrinder, delete relay configuration, keys, audit/state/output or stop independently supervised jobs. Preserve foreground operation. Document upgrades/reinstallation when the installed executable path changes. Explain user-manager availability after logout and explicit operator-managed linger where required; availability after reboot also depends on valid local configuration, credentials and the configured listener address. The service installs and manages the relay only; no client or remote-access infrastructure is installed or controlled.
+The installer validates the installed CLI, executable/config paths and user-manager prerequisites before changing anything; render/verify the unit safely (including paths with spaces and systemd escaping), install it into the user's systemd unit directory, and reload the user daemon. Do not overwrite unknown units or configuration, modify system-wide services, enable linger, activate the relay automatically, or install credentials automatically. Install is idempotent; starting/enabling is explicit. Provide clear help and nonzero failures with actionable diagnostics, preserving unrelated files/units and avoiding partial installation where possible. Uninstall is idempotent, stops/disables the managed relay unit if installed, removes that unit and reloads the user manager; it does not uninstall Codegrinder, delete relay configuration, keys, audit/state/output or stop independently supervised jobs. Preserve foreground operation. Document upgrades/reinstallation when the installed executable path changes. Explain user-manager availability after logout and explicit operator-managed linger where required; availability after reboot also depends on valid local configuration, credentials and the configured listener address. This service and its installer manage only the relay; the optional Codex Remote service has a separate unit and installer.
+
+### 1.2. Optional Codex Remote systemd deployment (R-14)
+
+Ship a separate `codex-remote.service` user-unit template and installation/removal shell utility (proposed `examples/codex-remote.service` and `scripts/sysd-codex-remote-setup.sh`). These wrap an existing supported Codex CLI with Remote Control already authenticated and paired by the operator. Both services can be installed or removed independently on each development host; neither unit has a systemd dependency that starts, stops or restarts the other, nor a dependency on any running grind Workflow. No additional relay configuration or MCP registration is required to install the Codex service.
+
+The standard operator interface is `sysd-codex-remote-setup.sh [--help | --install | --uninstall | --status]`, matching the relay setup script, including help on no arguments and rejection of invalid combinations:
+
+```bash
+bash scripts/sysd-codex-remote-setup.sh --help
+bash scripts/sysd-codex-remote-setup.sh --install
+systemctl --user enable --now codex-remote.service
+bash scripts/sysd-codex-remote-setup.sh --status
+journalctl --user -u codex-remote.service
+systemctl --user restart codex-remote.service
+bash scripts/sysd-codex-remote-setup.sh --uninstall
+```
+
+Use the existing non-root Codex account context: resolve the installed executable, preserve HOME, the effective CODEX_HOME (including explicit overrides), necessary PATH and existing credential/pairing state without copying secrets into the unit. At implementation planning, validate the supported CLI's current Remote Control lifecycle and pairing persistence; prefer a supported foreground entry point with direct systemd supervision if it preserves the paired host identity, otherwise use the supported native daemon start/stop lifecycle with appropriate unit semantics. Do not assume that a successful start command or an active oneshot unit proves the underlying daemon is healthy; the read-only `--status` action distinguishes service-manager state from actual Remote Control health (or explicitly unknown/unavailable health), and documents limitations on crash restart. Refuse unsupported versions, conflicting unmanaged units or competing daemon instances rather than silently replacing or migrating them.
+
+Installation is opt-in, repeatable, validates prerequisites, writes only its own user unit and reloads the user manager. Service activation and linger are explicit operator actions. Uninstall stops/disables and removes only the managed service, reloads the user manager, and preserves the Codex binary, configuration, authentication, pairing and session data as well as the relay and independently supervised Workflow jobs. Warn that stopping Codex Remote can interrupt Codex-owned sessions or work; it must not interrupt independently supervised grind processes. Do not automate login, pairing, logout, unpairing, account setup or firewall/tunnel provisioning. Document multi-host setup, safe migration from existing manual service operation, reboot/logout prerequisites, upgrades, and supported native troubleshooting.
 
 ## 2. Workflow registration and read path (R-01, R-02, R-07, R-11)
 
@@ -122,4 +143,4 @@ Protocol reference (verify the applicable version when implementing):
 
 - [MCP documentation](https://modelcontextprotocol.io/): protocol, transport and security contracts.
 
-Automated local qualification is mandatory, including real Linux process/unit ownership, installed-service lifecycle (including the installer/uninstaller), configurable listener and authentication, and a real installed CLI with disposable Workflow state. Demonstrate interoperability via an independent standards-compatible MCP client. Use disposable local credentials, never production provider credentials. Qualification ends at the relay service boundary and makes no assertion about a particular remote or mobile client.
+Automated local qualification is mandatory, including real Linux process/unit ownership, installed-service lifecycle (including the installer/uninstaller), configurable listener and authentication, and a real installed CLI with disposable Workflow state. Demonstrate interoperability via an independent standards-compatible MCP client. Use disposable local credentials, never production provider credentials. Relay qualification ends at the relay service boundary and makes no assertion about a particular remote or mobile client. Separately verify the optional Codex Remote installer/unit lifecycle using a disposable actual user manager and deterministic CLI substitute; document a live check on a voluntarily paired development host (restart, logout/reboot and reconnect without re-pairing). Substitute tests are not evidence of live pairing continuity. No production credentials or live account are required for the automated gates.
