@@ -23,12 +23,14 @@ coverage and fixture gates remain in force. New host-only gates belong to
 independent VERIFY and require retained pass evidence on the actual candidate.
 For all new repository-owned qualification scripts implement the version-1
 CODEGRINDER_CHECK_ARTIFACT_DIR/result.json contract and standalone operation.
-Delivery is limited to the standalone relay, authenticated MCP interface,
+Relay delivery is limited to the standalone relay, authenticated MCP interface,
 local configuration and systemd integration. Independent real local MCP and
-installed-host process/service qualification is mandatory; no ChatGPT plugin,
-external tunnel, remote infrastructure, AI harness installation or account/
-mobile acceptance is in scope. An external client may use the MCP interface
-without becoming a Codegrinder dependency.
+installed-host process/service qualification is mandatory. RELAY-09 is separate
+optional convenience tooling for systemd deployment of an existing Codex Remote
+installation, with no relay dependency; it may be selected independently. No
+ChatGPT plugin, external tunnel, new remote infrastructure, AI harness binary
+installation or account/mobile acceptance is in scope for relay qualification.
+An external client may use MCP without becoming a Codegrinder dependency.
 -->
 
 ## RELAY-01: Establish registry and read-only Workflow inspection
@@ -234,14 +236,14 @@ Deliver first-class service-manager deployment of the existing foreground relay 
 - RELAY-06
 
 ### Acceptance
-- Ship a `codegrinder-relay.service` user-unit template, sample relay configuration and at least one shell script (proposed `scripts/relay-systemd.sh install|uninstall`) with help and actionable errors. Assets are obtainable for the exact installed Codegrinder candidate; docs describe supported installation from source or distribution. Unit invokes the same foreground `grind relay` entry point, with an absolute selected executable path and optional absolute config path, non-root identity, journal logging, bounded daemon failure restart and graceful stop. No shell activation, secrets in unit files, implicit root installation, automatic linger or external connectivity provisioning.
-- Installation validates prerequisites and paths, installs/reloads only its managed user unit, is repeatable, and does not enable/start without an explicit operator action; provide explicit start/stop/restart/enable/disable, status, journal, logout/linger, upgrade/reinstall instructions. Preserve existing relay configuration, keys, unrelated units and files; refuse conflicting unmanaged units. Uninstallation is repeatable, stops/disables/removes only the managed relay service and reloads the user manager; never deletes the installed CLI, configuration, credentials, state, audit/output, or interrupts independent jobs/Workflows. Document that the script installs/manages the relay only, preserves configured listener address/port and does not install or control any AI harness or remote infrastructure.
-- Test CLI/path validation, rendering and systemd escaping (including spaces), script help, repeat install/uninstall, explicit activation, ownership conflicts, missing manager, failure cleanup and no unrelated modification. Implement `scripts/qualify-relay-systemd.sh` as independent host VERIFY with actual non-root systemd user manager, installed candidate, disposable unit/config/evidence and unrelated sentinel; install twice, start with a disposable explicitly configured listener address/port and observe authenticated readiness and logs, verify the listener settings survive restart/reinstall, stop/restart and uninstall twice while an owned long-lived job and an independent process keep running, verify preserved state/config and foreground operation. Fail when manager prerequisites or ownership evidence are missing. Clean only owned test resources; never modify the operator's live service or automatically enable linger.
+- Ship a `codegrinder-relay.service` user-unit template, sample relay configuration and the required `scripts/sysd-codegrinder-setup.sh [--help | --install | --uninstall | --status]` utility. Accept exactly one option, show help on no arguments, reject unknown or conflicting options with actionable nonzero errors, and make status read-only with installation, enablement, runtime and known health reported distinctly. Assets are obtainable for the exact installed Codegrinder candidate; docs describe supported installation from source or distribution. Unit invokes the same foreground `grind relay` entry point, with an absolute selected executable path and optional absolute config path, non-root identity, journal logging, bounded daemon failure restart and graceful stop. No shell activation, secrets in unit files, implicit root installation, automatic linger or external connectivity provisioning.
+- Installation validates prerequisites and paths, installs/reloads only its managed user unit, is repeatable, and does not enable/start without an explicit operator action; provide explicit start/stop/restart/enable/disable, status, journal, logout/linger, upgrade/reinstall instructions. Preserve existing relay configuration, keys, unrelated units and files; refuse conflicting unmanaged units. Uninstallation is repeatable, stops/disables/removes only the managed relay service and reloads the user manager; never deletes the installed CLI, configuration, credentials, state, audit/output, or interrupts independent jobs/Workflows. Document that the script installs/manages the relay only, preserves configured listener address/port and does not install or control any AI harness or remote infrastructure; the optional Codex Remote service is handled independently in RELAY-09.
+- Test CLI/path validation, rendering and systemd escaping (including spaces), setup-script help/no arguments, invalid/conflicting options, read-only status before/after installation and service lifecycle, repeat install/uninstall, explicit activation, ownership conflicts, missing manager, failure cleanup and no unrelated modification. Implement `scripts/qualify-relay-systemd.sh` as independent host VERIFY with actual non-root systemd user manager, installed candidate, disposable unit/config/evidence and unrelated sentinel; install twice, start with a disposable explicitly configured listener address/port and observe authenticated readiness and logs, verify the listener settings survive restart/reinstall, stop/restart and uninstall twice while an owned long-lived job and an independent process keep running, verify preserved state/config and foreground operation. Fail when manager prerequisites or ownership evidence are missing. Clean only owned test resources; never modify the operator's live service or automatically enable linger.
 
 ### Allowed Paths
 - examples/codegrinder-relay.service
 - examples/relay.toml
-- scripts/relay-systemd.sh
+- scripts/sysd-codegrinder-setup.sh
 - scripts/qualify-relay-systemd.sh
 - tests/**
 - pyproject.toml
@@ -254,7 +256,7 @@ Deliver first-class service-manager deployment of the existing foreground relay 
 - uv sync --locked --group dev
 - uv run --no-sync pre-commit run --all-files
 - uv run --no-sync pytest
-- bash -n scripts/relay-systemd.sh
+- bash -n scripts/sysd-codegrinder-setup.sh
 - bash -n scripts/qualify-relay-systemd.sh
 - host-only: bash scripts/qualify-relay-systemd.sh
 - git diff --check
@@ -265,13 +267,13 @@ Deliver first-class service-manager deployment of the existing foreground relay 
 pending
 
 ### Goal
-Qualify the integrated installed CLI, configurable MCP listener and Linux daemon/job lifecycle locally, and deliver the client-neutral relay operator guide (R-01–R-13). Use real installed grind and relay processes, an independent standards-compatible MCP client, disposable Workflow inputs and deterministic agent/provider substitutes for the automated gate. No AI harness, ChatGPT plugin, vendor-specific remote integration, external account or mobile-client qualification is in scope.
+Qualify the integrated installed CLI, configurable MCP listener and Linux daemon/job lifecycle locally, and deliver the client-neutral relay operator guide (R-01–R-13). Use real installed grind and relay processes, an independent standards-compatible MCP client, disposable Workflow inputs and deterministic agent/provider substitutes for the automated gate. No AI harness, ChatGPT plugin, vendor-specific remote integration, external account or mobile-client qualification is in scope for this PR; RELAY-09 is independent.
 
 ### Dependencies
 - RELAY-07
 
 ### Acceptance
-- Provide a current operator guide with foreground `grind relay` launch, the shipped systemd user service configuration and install/uninstall script running the same foreground command, user-manager/lifecycle prerequisites, private config, multiple Workflows, independently configurable bind address/port (defaults `127.0.0.1:8765`), credential provisioning/rotation/revocation, TLS requirements for non-loopback, host command risks, operation handling, evidence and safe recovery. Provide a generic local MCP connection example and troubleshooting for bind conflicts, authentication and discovery. Note that an operator-managed local AI harness or infrastructure such as Codex Remote can consume the standard MCP API; do not provide vendor-specific installation, remote pairing or account setup. Keep `grind.toml` default roadmap and workflow adapter config unchanged.
+- Provide a current operator guide with foreground `grind relay` launch, the shipped systemd user service configuration and install/uninstall script running the same foreground command, user-manager/lifecycle prerequisites, private config, multiple Workflows, independently configurable bind address/port (defaults `127.0.0.1:8765`), credential provisioning/rotation/revocation, TLS requirements for non-loopback, host command risks, operation handling, evidence and safe recovery. Provide a generic local MCP connection example and troubleshooting for bind conflicts, authentication and discovery. Note that an operator-managed local AI harness or infrastructure such as Codex Remote can consume the standard MCP API; do not provide vendor-specific installation in this PR (see RELAY-09), remote pairing automation or account setup. Keep `grind.toml` default roadmap and workflow adapter config unchanged.
 - Automated CI continues existing quality gates and qualifies packaged relay CLI entry point for both isolated wheel and sdist installs. Add real local `scripts/qualify-relay-e2e.sh` as independent host VERIFY: install exact candidate in private environment, run `grind relay` in foreground under controlled harness, exercise the actual authenticated MCP server on the default and independently overridden bind/port settings using an independent client in an isolated test context (never stop an existing listener or commandeer its port), observe two disposable Workflows including already-running standalone grind, inspect a controlled stopped attempt, issue a harmless real host diagnostic/authorized fixture-free repair and correction, resume with actual CLI and verify new Step Attempt. Use an offline deterministic harness and disposable Git/evidence; do not claim live Codex/Pi/GitHub qualification from substitutions.
 - The real host gate proves disconnect/reconnect, independent daemon shutdown/restart while owned background Workflow/job runs, denial of conflicting start and stale/replayed recovery, correct operation/exit evidence and cleanup/retention, no disruption to unrelated/external runner or host resources. Execute existing process and systemd installation/removal qualifications again, require all prescribed evidence, fail for missing host user manager/unsupported runtime. Never perform actions against production repositories or real account credentials. Require local installed-host and systemd evidence plus all repository CI gates before declaring relay delivery; no vendor account, plugin, tunnel or remote-client acceptance gate.
 
@@ -299,4 +301,40 @@ Qualify the integrated installed CLI, configurable MCP listener and Linux daemon
 - host-only: bash scripts/qualify-relay-processes.sh
 - host-only: bash scripts/qualify-relay-systemd.sh
 - host-only: bash scripts/qualify-relay-e2e.sh
+- git diff --check
+
+## RELAY-09: Ship optional Codex Remote systemd installer and uninstaller
+
+### Status
+pending
+
+### Goal
+Provide separately installable Linux systemd user-service tooling for an existing authenticated and paired Codex Remote installation (R-14; architecture section 1.2). This is an operator convenience, not an adapter or relay integration. It has no dependency on the relay implementation and may be selected independently.
+
+### Dependencies
+- none
+
+### Acceptance
+- Ship a `codex-remote.service` user-unit template and the required `scripts/sysd-codex-remote-setup.sh [--help | --install | --uninstall | --status]` utility, matching the common setup-script convention in R-14 and architecture section 1.1. Accept exactly one option; no arguments displays help; unknown/conflicting options fail with actionable nonzero errors. The read-only status action reports installed/enabled/runtime state separately from native daemon health, explicitly identifying unknown/unavailable health. At planning time verify the current supported Codex CLI Remote Control lifecycle, appropriate systemd unit type and pairing-state behavior using upstream documentation/source; use the supported foreground path if suitable or native managed-daemon start/stop with correct health semantics. Document supported CLI versions/limitations; refuse an unsupported CLI, unresolved executable or conflicting unmanaged daemon/unit with actionable diagnostics. Preserve the existing non-root user's HOME, effective CODEX_HOME, required PATH, credentials and pairing identity; use resolved paths, safe systemd escaping and journal logging. Do not install/update Codex, perform login or pairing, or embed secrets in a unit.
+- Installation is opt-in and idempotent, installs/reloads only its own user unit, and does not start/enable it or enable linger without explicit operator action. Uninstallation is idempotent, stops/disables and removes only the managed unit, reloads the manager, and preserves the Codex binary, configuration, authentication, pairing and session data. No dependency or lifecycle coupling with the relay service or independently supervised grind Workflows. Document host-by-host installation, safe transition from manual operation, explicit start/stop/restart/enable/disable, actual daemon health (not merely active systemd status), journal, logout/boot and operator-managed linger, upgrades and removal. Warn that stopping/restarting Codex Remote may interrupt Codex-owned work; document how to confirm mobile reconnect without re-pairing on the already paired host.
+- Test help/no arguments, invalid/conflicting options, read-only status before/after install and service lifecycle, prerequisite/path validation, rendering including paths with spaces, repeat install/uninstall, unmanaged conflicts, missing manager, explicit activation, native start/stop behavior or foreground supervision, and preservation of state and unrelated services. Provide `scripts/qualify-codex-remote-systemd.sh` as independent host VERIFY using an actual non-root systemd user manager and disposable deterministic Codex CLI substitute; prove managed unit start/stop/restart, restart policy or documented native daemon behavior, persistent user context, explicit enable/disable, removal and unrelated sentinel survival. Retain qualification evidence using the existing result contract. Do not touch real Codex credentials or pairings, live services or active jobs. Provide a separate documented manual acceptance procedure on an operator-approved paired host to verify reconnect after restart and reboot, including any version-specific limitations; do not claim actual paired-host continuity from substitute tests. No real account, mobile client or external network is mandatory for automated qualification, and relay delivery does not depend on this item.
+
+### Allowed Paths
+- examples/codex-remote.service
+- scripts/sysd-codex-remote-setup.sh
+- scripts/qualify-codex-remote-systemd.sh
+- tests/**
+- pyproject.toml
+- README.md
+- docs/INSTALLATION.md
+- docs/TROUBLESHOOTING.md
+- docs/CODEX_REMOTE.md
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- bash -n scripts/sysd-codex-remote-setup.sh
+- bash -n scripts/qualify-codex-remote-systemd.sh
+- host-only: bash scripts/qualify-codex-remote-systemd.sh
 - git diff --check
