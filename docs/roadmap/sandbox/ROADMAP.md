@@ -1,7 +1,7 @@
-# Codegrinder sandbox roadmap — v0.2.0
+# Codegrinder sandbox roadmap
 
 version: 2
-roadmap-revision: sandbox-v0.2.0-r1
+roadmap-revision: sandbox-r2
 base-branch: main
 command-timeout-seconds: 7200
 merge-mode: auto
@@ -14,11 +14,13 @@ This preparatory documentation PR is an external prerequisite and must be
 merged before starting. Maintain this roadmap and the architecture as
 operator-owned documents. All implementation PRs refer to the architecture;
 no agent may change either document to satisfy an acceptance criterion.
-Product target v0.2.0; version: 2 is the roadmap file format.
+This roadmap is independent of product releases; version: 2 is the roadmap
+file format.
 The pinned existing CLI orchestrates natively; the candidate is tested in
 its locked development environment. Implementation and qualification are
-self-contained within Codegrinder. Release tagging is a separate operator
-action; external project adoption is not part of the roadmap.
+self-contained within Codegrinder. Release scheduling, version selection and
+tagging are separate maintainer decisions; external project adoption is not
+part of the roadmap.
 -->
 
 ## S01: Extract execution abstraction and audit native self-hosting
@@ -465,13 +467,13 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - bash scripts/test-sandbox.sh
 - git diff --check
 
-## S11: Prepare v0.2.0 release candidate
+## S11: Qualify sandbox packaging and operator handoff
 
 ### Status
 PENDING
 
 ### Goal
-Prepare the self-contained Codegrinder v0.2.0 release candidate: version metadata, packaging, release notes, operator documentation and independent installation qualification. Release tagging remains an explicit maintainer action after the roadmap completes.
+Qualify self-contained Codegrinder packaging and operator handoff for the sandbox implementation: package/runtime version consistency, change notes, operator documentation and independent installation qualification. Release scheduling, version selection and tagging remain separate maintainer decisions.
 
 Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especially sections 1, 7, 10–13. Treat the complete architecture as binding; do not amend it or this roadmap. Follow AGENTS.md and the current authoring guide. The detailed plan must specify focused tests, exact prerequisites and decision/stop conditions; the existing orchestrator owns publication, independent verification, review and merge.
 
@@ -479,7 +481,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - S10
 
 ### Acceptance
-- Prepare matching v0.2.0 package metadata and runtime version, release notes and refreshed lockfile if necessary; preserve the native and real sandbox qualification gates.
+- Verify matching package metadata and runtime version, document the sandbox changes and refresh the lockfile if necessary; preserve the native and real sandbox qualification gates. Roadmap completion does not require a package version bump or a release candidate.
 - Document supported sandbox prerequisites and configuration, installation and explicit upgrade independently of the pinned native orchestrator, recovery/rollback, remaining live-authentication qualification limits and maintainer release actions.
 - Build the wheel and source distribution and qualify independent installation of each, including CLI entry points, packaged resources and version consistency, through the existing quality job and release procedure; do not create or move a Git release tag.
 

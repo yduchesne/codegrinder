@@ -274,7 +274,7 @@ authorization; `OPERATOR_REQUIRED` is a successful functional deferral,
 not an execution failure. Each handler invocation consumes its independent
 Step Attempt budget and preserves its pinned decision and raw artifacts.
 
-## Sandbox terms (planned v0.2.0)
+## Sandbox terms (planned)
 
 These are design terms, not a claim of implemented functionality. The
 [Sandbox architecture](SANDBOX_ARCHITECTURE.md) defines the normative

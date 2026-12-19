@@ -8,7 +8,7 @@ define orchestrator-managed test services. FIXTURE-01 adds declarations and
 provider contracts; actual fixture-enabled execution remains disabled until
 qualified. The checked-in `grind.toml` selects this roadmap for native
 self-hosting with automatic merge and automatic authoring-guide discovery.
-The separate [sandbox roadmap](docs/roadmap/sandbox-v0.2.0/ROADMAP.md) will
+The separate [sandbox roadmap](docs/roadmap/sandbox/ROADMAP.md) will
 integrate the qualified fixture subsystem.
 
 FIXTURE-05 adds `--fixtures IDS` parsing to `grind run` and `grind resume`.
@@ -94,7 +94,7 @@ your first real PR. For failures, use
 - [Terminology](docs/TERMINOLOGY.md) — authoritative definitions of Workflow, PR Cycle, Correction Cycle, Step, Step Attempt, stages, and outcomes
 - [Architecture](docs/ARCHITECTURE.md) — step outcomes, interfaces, lifecycle, durable state and recovery
 - [Sandbox architecture](docs/SANDBOX_ARCHITECTURE.md) — planned provider contracts, security boundaries and lifecycle
-- [Sandbox v0.2.0 roadmap](docs/roadmap/sandbox-v0.2.0/ROADMAP.md) — planned implementation and qualification
+- [Sandbox roadmap](docs/roadmap/sandbox/ROADMAP.md) — planned implementation and qualification
 - [Releasing](docs/RELEASING.md) — maintainer versioning, CI gates, Git-tag releases and rollback
 - [Security and SBOM](docs/SECURITY_AND_SBOM.md) — development checks and supply-chain controls
 
