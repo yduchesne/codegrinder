@@ -1595,11 +1595,14 @@ def _fake_podman_uv(tmp_path: Path, pytest_body: str) -> tuple[Path, Path]:
         "esac\n"
     )
     podman.chmod(0o755)
+    _write_agent_precheck_stubs(bin_dir)
     uv = bin_dir / "uv"
     uv.write_text(
         "#!/usr/bin/env bash\n"
         "if [[ \"$1\" == sync ]]; then exit 0; fi\n"
         "if [[ \"$1\" == run ]] && [[ \"$*\" == *' -c '* ]]; then exit 0; fi\n"
+        "if [[ -n \"${E2E_UV_SECRET:-}\" ]]; then printf '%s\\n' \"$E2E_UV_SECRET\"; fi\n"
+        "if [[ -n \"${E2E_PYTEST_MARKER:-}\" ]]; then printf 'pytest entered\\n' > \"$E2E_PYTEST_MARKER\"; fi\n"
         f"{pytest_body}\n"
     )
     uv.chmod(0o755)
@@ -1611,23 +1614,40 @@ def test_gate_script_absent_variable_retains_standalone_evidence(tmp_path):
 
     standalone = _protocol_dir(tmp_path, "standalone")
     bin_dir, podman = _fake_podman_uv(tmp_path, "exit 1")
+    precheck_log = tmp_path / "agent-prechecks.log"
+    pytest_marker = tmp_path / "pytest-entered"
+    secret = "secret-e2e-standalone-sentinel"
     environment = _script_environment(
         tmp_path, None,
         PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
         CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE=str(standalone),
         CODEGRINDER_PODMAN=str(podman),
+        E2E_AGENT_PRECHECK_LOG=str(precheck_log),
+        E2E_AGENT_AUTH_OUTPUT=secret,
+        E2E_UV_SECRET=secret,
+        E2E_PYTEST_MARKER=str(pytest_marker),
     )
     result = subprocess.run(
         ["bash", str(ROOT / "scripts" / "qualify-fixtures-e2e.sh")],
         cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 1, (result.stdout, result.stderr)
+    logged = precheck_log.read_text(encoding="utf-8").splitlines()
+    assert "codex login status" in logged
+    assert "pi auth check --provider deepseek --model deepseek-flash --json" in logged
+    assert pytest_marker.exists()
     names = sorted(item.name for item in standalone.iterdir())
     assert "case-01.json" in names
     assert "summary.json" in names
     assert "result.json" not in names
     assert "classification.json" not in names
+    first = json.loads((standalone / "case-01.json").read_text(encoding="utf-8"))
+    assert first["status"] == "not-run"
     assert check_artifacts.result(standalone, 1)["status"] == "ABSENT"
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in standalone.iterdir()
+    )
+    assert secret not in result.stdout + result.stderr + retained
 
 
 def test_gate_script_timeout_exit_emits_exact_124_report(tmp_path):
@@ -1635,16 +1655,27 @@ def test_gate_script_timeout_exit_emits_exact_124_report(tmp_path):
 
     artifact = _protocol_dir(tmp_path, "artifacts")
     bin_dir, podman = _fake_podman_uv(tmp_path, "exit 124")
+    precheck_log = tmp_path / "agent-prechecks.log"
+    pytest_marker = tmp_path / "pytest-entered"
+    secret = "secret-e2e-timeout-sentinel"
     environment = _script_environment(
         tmp_path, artifact,
         PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
         CODEGRINDER_PODMAN=str(podman),
+        E2E_AGENT_PRECHECK_LOG=str(precheck_log),
+        E2E_AGENT_AUTH_OUTPUT=secret,
+        E2E_UV_SECRET=secret,
+        E2E_PYTEST_MARKER=str(pytest_marker),
     )
     result = subprocess.run(
         ["bash", str(ROOT / "scripts" / "qualify-fixtures-e2e.sh")],
         cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 124, (result.stdout, result.stderr)
+    logged = precheck_log.read_text(encoding="utf-8").splitlines()
+    assert "codex login status" in logged
+    assert "pi auth check --provider deepseek --model deepseek-flash --json" in logged
+    assert pytest_marker.exists()
     oracle = check_artifacts.result(artifact, 124)
     assert oracle["status"] == "VALID"
     assert oracle["report"] == {
@@ -1653,6 +1684,17 @@ def test_gate_script_timeout_exit_emits_exact_124_report(tmp_path):
         "exit_code": 124,
         "reason_code": "GATE_TIMEOUT",
     }
+    receipts = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted(artifact.glob("case-*.json"))
+    ]
+    assert receipts
+    assert all(receipt["status"] != "pass" for receipt in receipts)
+    assert "PASS " not in result.stdout + result.stderr
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert secret not in result.stdout + result.stderr + retained
 
 def _fake_success_tools(
     tmp_path: Path, artifact: Path, *, fail_report_write: bool = False,
@@ -1679,6 +1721,7 @@ def _fake_success_tools(
         "esac\n"
     )
     podman.chmod(0o755)
+    _write_agent_precheck_stubs(bin_dir)
     uv = bin_dir / "uv"
     uv.write_text(
         f"#!{sys.executable}\n"
@@ -1689,6 +1732,12 @@ def _fake_success_tools(
         "if args[:2] == ['run', '--no-sync'] and ' -c ' in ' ' + ' '.join(args) + ' ':\n"
         "    sys.exit(0)\n"
         "if 'pytest' in args:\n"
+        "    marker = os.environ.get('E2E_PYTEST_MARKER')\n"
+        "    if marker:\n"
+        "        pathlib.Path(marker).write_text('pytest entered', encoding='utf-8')\n"
+        "    secret = os.environ.get('E2E_UV_SECRET')\n"
+        "    if secret:\n"
+        "        print(secret)\n"
         "    junit = next(a.split('=', 1)[1] for a in args if a.startswith('--junitxml='))\n"
         "    required = []\n"
         "    index = 0\n"
@@ -1732,19 +1781,34 @@ def test_gate_script_success_writes_pass_result_exit_zero(tmp_path):
 
     artifact = _protocol_dir(tmp_path, "artifacts")
     bin_dir, podman = _fake_success_tools(tmp_path, artifact)
+    precheck_log = tmp_path / "agent-prechecks.log"
+    pytest_marker = tmp_path / "pytest-entered"
+    secret = "secret-e2e-success-sentinel"
     environment = _script_environment(
         tmp_path, artifact,
         PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
         CODEGRINDER_PODMAN=str(podman),
+        E2E_AGENT_PRECHECK_LOG=str(precheck_log),
+        E2E_AGENT_AUTH_OUTPUT=secret,
+        E2E_UV_SECRET=secret,
+        E2E_PYTEST_MARKER=str(pytest_marker),
     )
     result = subprocess.run(
         ["bash", str(ROOT / "scripts" / "qualify-fixtures-e2e.sh")],
         cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
+    logged = precheck_log.read_text(encoding="utf-8").splitlines()
+    assert "codex login status" in logged
+    assert "pi auth check --provider deepseek --model deepseek-flash --json" in logged
+    assert pytest_marker.exists()
     names = {item.name for item in artifact.iterdir()}
     assert "summary.json" in names
-    assert "case-01.json" in names
+    expected_cases = {f"case-{index:02d}.json" for index in range(1, 23)}
+    assert expected_cases <= names
+    summary = json.loads((artifact / "summary.json").read_text(encoding="utf-8"))
+    assert len(summary) == 22
+    assert all(item["status"] == "pass" for item in summary)
     oracle = check_artifacts.result(artifact, 0)
     assert oracle["status"] == "VALID"
     assert oracle["report"] == {
@@ -1753,6 +1817,10 @@ def test_gate_script_success_writes_pass_result_exit_zero(tmp_path):
         "exit_code": 0,
         "reason_code": "ALL_REQUIRED_CASES_PASSED",
     }
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert secret not in result.stdout + result.stderr + retained
 
 
 def test_gate_script_zero_exit_report_write_failure_is_nonzero_without_report(tmp_path):
@@ -1760,10 +1828,17 @@ def test_gate_script_zero_exit_report_write_failure_is_nonzero_without_report(tm
 
     artifact = _protocol_dir(tmp_path, "artifacts")
     bin_dir, podman = _fake_success_tools(tmp_path, artifact, fail_report_write=True)
+    precheck_log = tmp_path / "agent-prechecks.log"
+    pytest_marker = tmp_path / "pytest-entered"
+    secret = "secret-e2e-report-sentinel"
     environment = _script_environment(
         tmp_path, artifact,
         PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
         CODEGRINDER_PODMAN=str(podman),
+        E2E_AGENT_PRECHECK_LOG=str(precheck_log),
+        E2E_AGENT_AUTH_OUTPUT=secret,
+        E2E_UV_SECRET=secret,
+        E2E_PYTEST_MARKER=str(pytest_marker),
     )
     try:
         result = subprocess.run(
@@ -1772,8 +1847,21 @@ def test_gate_script_zero_exit_report_write_failure_is_nonzero_without_report(tm
         )
         assert result.returncode != 0, (result.stdout, result.stderr)
         assert "check result report could not be written" in result.stderr
+        logged = precheck_log.read_text(encoding="utf-8").splitlines()
+        assert "codex login status" in logged
+        assert "pi auth check --provider deepseek --model deepseek-flash --json" in logged
+        assert pytest_marker.exists()
+        assert "case-01.json" in {item.name for item in artifact.iterdir()}
+        assert "summary.json" in {item.name for item in artifact.iterdir()}
+        summary = json.loads((artifact / "summary.json").read_text(encoding="utf-8"))
+        assert len(summary) == 22
+        assert all(item["status"] == "pass" for item in summary)
         assert not (artifact / "result.json").exists()
         assert check_artifacts.result(artifact, 0)["status"] == "ABSENT"
+        retained = "\n".join(
+            path.read_text(encoding="utf-8") for path in artifact.iterdir()
+        )
+        assert secret not in result.stdout + result.stderr + retained
     finally:
         artifact.chmod(0o700)
 
@@ -1789,7 +1877,7 @@ E2E_MODULES = (
 
 
 def _write_agent_precheck_stubs(bin_dir: Path) -> None:
-    """Install deterministic authenticated CLI stubs for copied gate tests."""
+    """Install deterministic authenticated CLI stubs for synthetic gate tests."""
     for name in ("codex", "pi"):
         script = bin_dir / name
         script.write_text(textwrap.dedent(f"""\
@@ -1800,13 +1888,77 @@ def _write_agent_precheck_stubs(bin_dir: Path) -> None:
             if log:
                 with open(log, 'a', encoding='utf-8') as handle:
                     handle.write({name!r} + ' ' + ' '.join(args) + '\\n')
-            if {name!r} == 'codex' and args[:2] == ['login', 'status']:
+            auth_output = os.environ.get('E2E_AGENT_AUTH_OUTPUT')
+            if auth_output:
+                sys.stdout.write(auth_output + '\\n')
+            if {name!r} == 'codex' and args == ['login', 'status']:
                 sys.exit(int(os.environ.get('E2E_CODEX_LOGIN_EXIT', '0')))
-            if {name!r} == 'pi' and args[:1] == ['auth']:
+            if {name!r} == 'pi' and args == [
+                'auth', 'check', '--provider', 'deepseek',
+                '--model', 'deepseek-flash', '--json',
+            ]:
                 sys.exit(int(os.environ.get('E2E_PI_AUTH_EXIT', '0')))
-            sys.exit(0)
+            sys.exit(1)
         """), encoding="utf-8")
         script.chmod(0o755)
+
+
+def test_agent_precheck_stubs_require_exact_probes_and_reject_unexpected_calls(
+    tmp_path,
+):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_agent_precheck_stubs(bin_dir)
+    log = tmp_path / "agent-prechecks.log"
+    environment = dict(os.environ)
+    environment["E2E_AGENT_PRECHECK_LOG"] = str(log)
+    environment.pop("E2E_CODEX_LOGIN_EXIT", None)
+    environment.pop("E2E_PI_AUTH_EXIT", None)
+    environment["E2E_AGENT_AUTH_OUTPUT"] = "secret-e2e-auth-sentinel"
+
+    expected = (
+        ("codex", ["login", "status"]),
+        ("pi", [
+            "auth", "check", "--provider", "deepseek",
+            "--model", "deepseek-flash", "--json",
+        ]),
+    )
+    for name, args in expected:
+        result = subprocess.run(
+            [str(bin_dir / name), *args], env=environment,
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0
+    for name, args in (
+        ("codex", ["login", "status", "--extra"]),
+        ("codex", ["exec", "hello"]),
+        ("pi", ["auth", "check", "--provider", "other"]),
+        ("pi", ["auth", "check", "--provider", "deepseek"]),
+    ):
+        result = subprocess.run(
+            [str(bin_dir / name), *args], env=environment,
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode != 0
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "codex login status",
+        "pi auth check --provider deepseek --model deepseek-flash --json",
+        "codex login status --extra",
+        "codex exec hello",
+        "pi auth check --provider other",
+        "pi auth check --provider deepseek",
+    ]
+    for variable, name, args in (
+        ("E2E_CODEX_LOGIN_EXIT", *expected[0]),
+        ("E2E_PI_AUTH_EXIT", *expected[1]),
+    ):
+        failing = dict(environment)
+        failing[variable] = "1"
+        result = subprocess.run(
+            [str(bin_dir / name), *args], env=failing,
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 1
 
 
 def _make_e2e_gate_case(base: Path) -> Path:
