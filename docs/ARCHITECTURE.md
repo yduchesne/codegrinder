@@ -89,6 +89,16 @@ A rejection never sends review findings straight to coding. Instead the orchestr
 
 The CLI statically validates **all** configured routes at load time and preflights the **currently selected built-in adapter** at the journaled stage boundary immediately before each agent admission, including fixed-adapter configurations. Legacy fixed-adapter library integrations may retain startup preflight. Codex checks login and makes an ephemeral read-only model probe; Pi checks authentication and runs a no-tools/no-session model probe, rejecting unexpected provider/model substitution. Recognized transient provider failures and model probe timeouts at any agent stage enter a durable, bounded exponential backoff window before admission; all other failures stop without model substitution. Model probe deadlines are configurable independently from coding. A failed preflight before any agent admission/launch can be retried only after locked journal, admission, worktree and pinned handoff reconciliation; automatic recovery uses the same proof before probing and again before restoring the stage. Legacy `STOPPED` preflight checkpoints can be recovered by that same proof; failed journals are preserved, and no attempt budget is reset. `grind explain` performs **none** of these agent or GitHub operations.
 
+Explicit provider insufficient-balance evidence is a non-transient environmental failure
+(`PROVIDER_CREDIT_EXHAUSTED`), outside provider backoff. A subsequent ordinary
+run can reconcile the stopped coding attempt after replenishment, including
+legacy Pi assistant failures with the exact recognized terminal evidence.
+Recovery reparses the attempt-local transcript against the historical
+identity and settled root-agent contract, records a receipt without changing
+the old audit, and applies the same locked worktree, input, budget and
+qualification checks as other coding recovery. Unknown terminal errors
+remain stopped.
+
 ## Attempt Routing and selected-adapter recovery
 
 **Attempt Routing** is Codegrinder's deterministic mapping from the

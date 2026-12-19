@@ -1458,7 +1458,8 @@ class RecoveryCoordinator:
                         continue
                     self.retry_failed_stage(pr, record)
                 continue
-            if coding_recovery.candidate(ent) or "pending_coding_recovery" in ent:
+            if (coding_recovery.candidate(ent) or coding_recovery.legacy_credit_candidate(ent)
+                    or "pending_coding_recovery" in ent):
                 if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
                     from .engine import AttemptBudgetBlocked, StopWorkflow
                     try:

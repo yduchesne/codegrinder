@@ -138,7 +138,7 @@ def validate_failed_invocation(orch: Any, pid: str, step: str) -> dict:
     # the original protocol-only admission requirement.
     categories = {"PROTOCOL"}
     if step == "code" and stage in ("CODE", "CODE_FIXUP"):
-        if code == "PI_TIMEOUT":
+        if code in ("PI_TIMEOUT", "PROVIDER_CREDIT_EXHAUSTED"):
             categories = {"ENVIRONMENT"}
         elif code == "CODEX_CODING_TIMEOUT":
             categories.add("ENVIRONMENT")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import re
@@ -51,6 +52,13 @@ def classify_provider_error(value: object) -> str | None:
         return None
     identifiers = {error[k].lower() for k in ("type", "code") if isinstance(error.get(k), str)}
     message = error.get("message")
+    # DeepSeek's explicit billing envelope is not a transient outage. Require
+    # the exact status, identifier and balance message; never infer billing from
+    # an HTTP status alone, assistant prose or a conflicting provider error.
+    if (status == 402 and identifiers == {"insufficient_balance_error"}
+            and isinstance(message, str)
+            and re.fullmatch(r"Insufficient Balance(?: \(request_id: [A-Za-z0-9_-]+\))?", message.strip())):
+        return "PROVIDER_CREDIT_EXHAUSTED"
     if (any(any(term in item for term in ("quota", "balance", "billing", "credit", "payment", "auth",
                                                        "safety", "policy", "moderation", "content_filter", "refusal"))
             for item in identifiers)
@@ -84,6 +92,8 @@ class PiCompletionError(PiAdapterError):
         self.code = code
         self.provider_failure = provider_failure
         prefix = "PI_MESSAGE_AFTER_SETTLED" if code == "AFTER_SETTLED" else "PI_INCOMPLETE"
+        if provider_failure == "PROVIDER_CREDIT_EXHAUSTED":
+            prefix = provider_failure
         super().__init__(f"{prefix}: {code}")
 
 
@@ -209,6 +219,35 @@ def validate_pi_events(text: str, *, provider: str | None = None, model: str | N
         if line.strip():
             completion.observe(decode_pi_event(line))
     return completion.finish()
+
+
+def credit_failure_from_transcript(raw: bytes, *, provider: str, model: str) -> str | None:
+    """Verify bounded root terminal evidence without invoking an agent.
+
+    Legacy failed transcripts are private attempt artifacts, not successful
+    reports. Require the same completion/settlement contract as live Pi.
+    """
+    if len(raw) > 128 * 1024 * 1024:
+        return None
+    completion = PiCompletion(expected_provider=provider, expected_model=model)
+    count = 0
+    try:
+        for line in io.BytesIO(raw):
+            line = line.removesuffix(b"\n")
+            if len(line) > 4 * 1024 * 1024:
+                return None
+            if line.strip():
+                count += 1
+                if count > 1_000_000:
+                    return None
+                completion.observe(decode_pi_event(line.decode("utf-8")))
+        completion.finish()
+    except PiCompletionError as exc:
+        if exc.provider_failure == "PROVIDER_CREDIT_EXHAUSTED":
+            return exc.code
+    except (PiAdapterError, UnicodeError, ValueError, RecursionError):
+        pass
+    return None
 
 
 @dataclass(frozen=True)

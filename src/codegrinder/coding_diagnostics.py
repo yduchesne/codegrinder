@@ -256,6 +256,10 @@ def diagnose(directory: Path, pid: str, *, attempt: str | None = None,
         report["progress"] = str(directory / "artifacts" / label / (stem + ".progress.jsonl"))
         raw = _read_relative(directory, ("artifacts", label, stem + ".stdout"), MAX_TRANSCRIPT_BYTES)
         report.update(_terminal_notice(identity["adapter"], raw))
+        if identity["adapter"] == "pi" and report["classification"] == "RESTRICTION_UNDETERMINED":
+            from .adapters.pi import credit_failure_from_transcript
+            if credit_failure_from_transcript(raw, provider=identity["provider"], model=identity["model"]):
+                report["classification"] = "PROVIDER_CREDIT_EXHAUSTED"
         report["evidence_status"] = "LOCAL_TRANSCRIPT_OBSERVED"
     except (OSError, ValueError, TypeError, RecursionError):
         report["evidence_status"] = "MISSING_INVALID_OR_UNSAFE_EVIDENCE"

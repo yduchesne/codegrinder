@@ -20,6 +20,7 @@ from .selection_override import selected_pr, selection_conflicts
 
 TRANSIENT_CODES = frozenset({"PROVIDER_UNAVAILABLE", "PROVIDER_RATE_LIMITED", "PROVIDER_TIMEOUT",
                              "PROVIDER_CONNECTION_FAILED"})
+CREDIT_EXHAUSTED = "PROVIDER_CREDIT_EXHAUSTED"
 CODING_STAGES = frozenset({"CODE", "CODE_FIXUP"})
 AGENT_STEPS = {"PLAN": "plan", "REPLAN": "plan", "CODE": "code",
                "CODE_FIXUP": "code", "REVIEW": "review", "BLOCKER": "blocker"}
@@ -78,7 +79,7 @@ def _metadata(record: object) -> dict | None:
     if value is None:
         return None
     allowed = (PREFLIGHT_TRANSIENT_CODES if record.get("launch_state") == "NOT_STARTED"
-               else TRANSIENT_CODES if record["stage"] in CODING_STAGES else frozenset())
+               else TRANSIENT_CODES | {CREDIT_EXHAUSTED} if record["stage"] in CODING_STAGES else frozenset())
     if (not isinstance(value, dict) or set(value) != {"code", "identity", "stop_reason"}
             or not isinstance(value.get("code"), str) or value["code"] not in allowed
             or not isinstance(value.get("identity"), dict) or not value["identity"]
@@ -86,7 +87,8 @@ def _metadata(record: object) -> dict | None:
                    for k, v in value["identity"].items())
             or not isinstance(value.get("stop_reason"), str)):
         raise ValueError("RECOVERY_PROVIDER_BACKOFF_METADATA_INVALID")
-    return value
+    # A credit failure is recorded for coding recovery, never a backoff window.
+    return None if value["code"] == CREDIT_EXHAUSTED else value
 
 
 def _valid_time(value: object) -> bool:
@@ -127,7 +129,7 @@ def waiting(entry: dict) -> bool:
 
 def failure_evidence(orch: Any, pid: str, adapter: Any, code: str, stop_reason: str) -> None:
     """Save sanitized adapter evidence before the ordinary failed journal closes."""
-    if (supports(adapter) and code in TRANSIENT_CODES
+    if (supports(adapter) and code in TRANSIENT_CODES | {CREDIT_EXHAUSTED}
             and orch.entry(pid).get("stage") in CODING_STAGES):
         record = orch.entry(pid).get("execution")
         if isinstance(record, dict) and record.get("status") == "RUNNING":

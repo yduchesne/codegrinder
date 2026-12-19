@@ -21,6 +21,7 @@ _HINTS = {
     "PI_PROBE_MISSING_SETTLED": "Pi's event stream ended without agent_settled; inspect CLI protocol compatibility or incomplete execution.",
     "PI_PROBE_ABORTED": "Pi explicitly reported that the probe was aborted.",
     "PI_PROBE_RETRY_OR_RUN_PENDING": "Pi's terminal event conflicts with unfinished agent work or a pending retry.",
+    "PROVIDER_CREDIT_EXHAUSTED": "Replenish the selected provider account balance, then run again; waiting will not restore credits.",
     "PROVIDER_UNAVAILABLE": "The selected provider returned a transient server error.",
     "PROVIDER_RATE_LIMITED": "The selected provider reported temporary rate limiting.",
     "PROVIDER_TIMEOUT": "The selected provider reported a request timeout.",

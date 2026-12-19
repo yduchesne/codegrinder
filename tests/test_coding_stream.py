@@ -15,7 +15,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from codegrinder.adapters.pi import PiAdapter, PiAdapterError, PiCompletionError, classify_provider_error
+from codegrinder.adapters.pi import (PiAdapter, PiAdapterError, PiCompletionError, classify_provider_error,
+                                     credit_failure_from_transcript)
 from codegrinder.interfaces import CodingResult, CodingTask, PreflightTask
 from codegrinder.preflight import preflight_failure_message
 
@@ -176,6 +177,33 @@ class TestPiStream(unittest.TestCase):
         self.assertIn("transient server error", hint)
         self.assertNotIn("PRIVATE_DIAGNOSTIC", hint)
 
+    def test_credit_transcript_requires_exact_root_completion(self):
+        error = {"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "error", "provider": self.adapter.provider,
+            "model": self.adapter.model,
+            "errorMessage": '402: {"type":"insufficient_balance_error","message":"Insufficient Balance"}',
+        }}
+        settled = line({"type": "agent_settled", "aborted": False})
+        output = line(error) + settled
+        kwargs = {"provider": self.adapter.provider, "model": self.adapter.model}
+        self.assertEqual("ASSISTANT_NOT_SUCCESSFUL", credit_failure_from_transcript(output, **kwargs))
+        for invalid in (
+            line(error), line({**error, "parentToolCallId": "child"}) + settled,
+            line(error) + line({"type": "agent_settled", "aborted": True}),
+            output + line({"type": "agent_start"}),
+            b"bad JSON\n" + output,
+            line({**error, "message": {**error["message"], "provider": "other"}}) + settled,
+            line(error) + line({"type": "auto_retry_end", "success": False,
+                               "finalError": '503: {"type":"service_unavailable_error"}'}) + settled,
+        ):
+            self.assertIsNone(credit_failure_from_transcript(invalid, **kwargs))
+        auth = subprocess.CompletedProcess([], 0, "", "")
+        probe = subprocess.CompletedProcess([], 0, output.decode(), "")
+        with patch("codegrinder.adapters.pi.subprocess.run", side_effect=[auth, probe]):
+            result = self.adapter.preflight(PreflightTask(self.root, "code", 30))
+        self.assertEqual("PROVIDER_CREDIT_EXHAUSTED", result.code)
+        self.assertIn("Replenish", preflight_failure_message("code", self.adapter.identity(), result.code))
+
     def test_provider_error_classification_is_conservative(self):
         for status in (500, 502, 503, 504):
             self.assertEqual("PROVIDER_UNAVAILABLE", classify_provider_error(
@@ -184,7 +212,15 @@ class TestPiStream(unittest.TestCase):
             '429: {"error":{"type":"rate_limit_error"}}'))
         self.assertEqual("PROVIDER_TIMEOUT", classify_provider_error(
             '408: {"type":"request_timeout"}'))
+        self.assertEqual("PROVIDER_CREDIT_EXHAUSTED", classify_provider_error(
+            '402: {"message":"Insufficient Balance (request_id: test-id)",'
+            '"type":"insufficient_balance_error","param":null,"code":"insufficient_balance_error"}'))
         for value in (
+            '402: {"type":"insufficient_balance_error","message":"This content was flagged for possible cybersecurity risk."}',
+            '402: {"type":"insufficient_balance_error","code":"policy_violation","message":"Insufficient Balance"}',
+            '402: {"type":"billing_error","message":"Insufficient Balance"}',
+            '429: {"type":"insufficient_balance_error","message":"Insufficient Balance"}',
+            '402: insufficient balance',
             '429: {"type":"insufficient_quota"}',
             '429: {"type":"rate_limit_error","message":"insufficient balance"}',
             '401: {"type":"authentication_error"}',
