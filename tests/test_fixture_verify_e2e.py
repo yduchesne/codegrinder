@@ -6,10 +6,15 @@ The ordinary deterministic suite is covered by ``tests/test_fixture_verify.py``.
 """
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import hashlib
 import http.client
+import io
 import json
 import os
+import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -21,9 +26,10 @@ from pathlib import Path
 
 import pytest
 
-from codegrinder import engine, fixture_lifecycle, fixture_podman
-from codegrinder.adapters.pi import PiAdapter
-from codegrinder.coding_reports import verified_report
+from codegrinder import cli, engine, fixture_lifecycle, fixture_podman
+from codegrinder.adapters.codex_coding import CodexCodingAdapter
+from codegrinder.adapters.pi import PiAdapter, validate_pi_events
+from codegrinder.coding_reports import CodingReportError, verified_report
 from codegrinder.coding_settings import BackoffSettings, CodingSettings
 from codegrinder.fixture_coding import FixtureRuntime
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
@@ -46,6 +52,7 @@ from codegrinder.fixture_standalone import (
     render_status,
 )
 from codegrinder.fixture_verify import PENDING_KEY
+from codegrinder.interfaces import PreflightTask
 from codegrinder.recovery import process_status
 from codegrinder.recovery_runner import RecoveryCoordinator
 
@@ -56,6 +63,33 @@ from fixture_owned_coding_cli import (
     FIXTURE_SPECS_ENV,
     PROBE_RECEIPT_ENV,
     write_owned_coding_cli,
+)
+from fixture_native_agent_task import (
+    FIXTURE_SPECS as NATIVE_AGENT_SPECS,
+    HELPER_FAILURE_CODES,
+    HELPER_FAILURE_IDS,
+    MAX_FAILURE_IDS,
+    MAX_NS_PID_LEVELS,
+    MAX_WITNESS_PARENT_EDGES,
+    MAX_WITNESS_PROCESSES,
+    MAX_WITNESS_THREADS,
+    S3_TRANSPORT_FAILURE_CODE,
+    AgentTaskError,
+    HelperFrameError,
+    HostWitness,
+    _decode_cmdline,
+    _proc_cmdline_raw,
+    _proc_cwd,
+    _proc_exe,
+    _proc_namespace,
+    _proc_nspid,
+    _proc_stat,
+    _write_receipt_exclusive,
+    parse_helper_frame,
+    read_native_receipt,
+    receipt_path as native_agent_receipt_path,
+    resolve_installed_pi_witness,
+    validate_native_agent_receipt,
 )
 from fixture_podman_support import make_repo, spec_for
 from fixture_runtime_support import (
@@ -113,6 +147,8 @@ REQUIRED_CASES = (
     "test_s18_standalone_workflow_noninterference",
     "test_s19_standalone_external_probe_only",
     "test_s20_standalone_crash_and_foreign_refusal",
+    "test_n21_installed_codex_complete_owned_workflow",
+    "test_n22_installed_pi_complete_owned_workflow",
 )
 
 
@@ -206,7 +242,8 @@ def _s3_script(path: Path, prefix: str, *, result: Path | None = None,
 def _s3_head_script(path: Path, prefix: str, *, result: Path | None = None,
                     start_marker: Path | None = None,
                     sequence: Path | None = None, label: str = "",
-                    bucket_observation: Path | None = None) -> Path:
+                    bucket_observation: Path | None = None,
+                    create_first: bool = False) -> Path:
     """Write a stable head-bucket check source with separate observation files."""
     tests_dir = ROOT / "tests"
     lines = [
@@ -223,8 +260,14 @@ def _s3_head_script(path: Path, prefix: str, *, result: Path | None = None,
         "    os.environ[prefix + 'ENDPOINT'], os.environ[prefix + 'REGION'],",
         "    os.environ[prefix + 'ACCESS_KEY'], os.environ[prefix + 'SECRET_KEY'],",
         ")",
-        "status = client.head_bucket(bucket)",
     ])
+    if create_first:
+        lines.extend([
+            "create_status = client.create_bucket(bucket)",
+            "if create_status not in (200, 204):",
+            "    raise SystemExit(23)",
+        ])
+    lines.append("status = client.head_bucket(bucket)")
     if bucket_observation is not None:
         lines.extend([
             "if status == 200:",
@@ -1093,12 +1136,18 @@ def test_e7_gate_rejects_missing_skipped_xfailed_empty(tmp_path):
     assert "scripts/fixture_e2e_report.py" in script
     assert "fixture_e2e_diagnostics" in script
     assert "--diagnostics" in script
+    assert "command -v codex" in script and "command -v pi" in script
+    assert "codex login status" in script
+    assert "pi auth check --provider deepseek --model deepseek-flash --json" in script
     cases = [
         ("missing", "def test_present():\n    assert True\n", "test_absent", False),
         ("skip", "import pytest\n\ndef test_skips():\n    pytest.skip('not qualified')\n",
          "test_skips", False),
         ("xfail", "import pytest\n\n@pytest.mark.xfail\ndef test_xfails():\n    assert False\n",
          "test_xfails", False),
+        ("error", "import pytest\n\n@pytest.fixture\ndef broken():\n"
+         "    raise RuntimeError('setup failure')\n\ndef test_errors(broken):\n    assert True\n",
+         "test_errors", False),
         ("failure", "def test_fails():\n    assert False\n", "test_fails", False),
         ("pass", "def test_passes():\n    assert True\n", "test_passes", True),
     ]
@@ -2975,6 +3024,2167 @@ def test_h14_workflow_cancellation_before_and_after_launch(tmp_path, monkeypatch
             if cleanup_error is None:
                 cleanup_error = exc
         _raise_preserving_primary(original_error, cleanup_error)
+
+# ---------------------------------------------------------------------------
+# FIXTURE-06-B installed Codex/Pi complete owned workflow qualification (N21-N22)
+# ---------------------------------------------------------------------------
+
+
+_NATIVE_AGENT_HELPER = ROOT / "tests" / "fixture_native_agent_task.py"
+
+
+def _assert_native_verify_pair(
+    metadata: list[dict],
+    sequence_text: str,
+    first_bucket: str | None,
+    second_bucket: str | None,
+    records: list[dict],
+    prior_records: list[dict],
+) -> None:
+    """Validate exactly two ordered fresh VERIFY bucket observations."""
+    assert len(metadata) == 2, "both mandatory VERIFY checks must be recorded once"
+    for index, item in enumerate(metadata):
+        assert item["index"] == index
+        assert item["classification"] == "PASS"
+        assert item["exit_code"] == 0
+        assert item.get("execution_scope") != "host-only"
+    assert sequence_text == "12", "ordered VERIFY checks must each execute once in order"
+    assert len(records) == 2 and len(prior_records) == 2
+    assert first_bucket and second_bucket
+    assert first_bucket != second_bucket
+    _assert_owned_bucket_binding(
+        records[0], first_bucket, prior_record=prior_records[0],
+    )
+    _assert_owned_bucket_binding(
+        records[1], second_bucket, prior_record=prior_records[1],
+    )
+
+
+def _resolve_installed_cli(name: str, case: Path) -> str:
+    resolved = shutil.which(name)
+    assert isinstance(resolved, str) and resolved, f"installed {name} executable is unavailable"
+    path = Path(resolved)
+    real = Path(os.path.realpath(path))
+    assert path.is_file() and os.access(path, os.X_OK), f"installed {name} is not executable"
+    assert real != Path(os.path.realpath(sys.executable)), (
+        f"{name} resolved to the test Python executable"
+    )
+    assert not real.is_relative_to(Path(os.path.realpath(case))), (
+        f"{name} resolved inside the synthetic case"
+    )
+    return str(path)
+
+
+def _assert_verified_coding_report(
+    result,
+    artifacts: Path,
+    *,
+    pr_id: str,
+    phase: str,
+    fixup_number: int,
+    attempt_id: str,
+) -> str:
+    """Validate the attempt-bound report; agent wording is not an oracle."""
+    try:
+        report = verified_report(
+            result, artifacts, pr_id=pr_id, phase=phase,
+            fixup_number=fixup_number, attempt_id=attempt_id,
+        )
+    except CodingReportError as exc:
+        error = AssertionError("coding report validation failed")
+        error.code = "FIXTURE_QUALIFICATION_FAILED"
+        error.process_form = "UNCLASSIFIED"
+        raise error from exc
+    if not isinstance(report, str) or not report.strip():
+        error = AssertionError("coding report must be nonempty")
+        error.code = "FIXTURE_QUALIFICATION_FAILED"
+        error.process_form = "UNCLASSIFIED"
+        raise error
+    return report
+
+
+def _pi_fallback_evidence(
+    adapter,
+    expected_identity: dict[str, str],
+    code_result,
+    case: Path,
+    witness: dict[str, str],
+) -> dict:
+    """Independently validate unchanged Pi invocation and persisted JSON completion."""
+    def fail(message: str) -> None:
+        error = AssertionError(message)
+        error.code = "FIXTURE_PROCESS_IDENTITY_INVALID"
+        error.process_form = "PI_NODE_HIDDEN_SCRIPT"
+        raise error
+
+    if type(adapter) is not PiAdapter:
+        fail("installed Pi adapter type mismatch")
+    session_dir = case / "state" / "pi-sessions" / "P1"
+    argv = adapter._coding_argv(session_dir)
+    expected_arguments = [
+        "--mode", "json", "--provider", expected_identity["provider"],
+        "--model", expected_identity["model"],
+        "--thinking", expected_identity["reasoning_effort"],
+        "--session-dir", str(session_dir),
+    ]
+    if not isinstance(argv, list) or len(argv) != 1 + len(expected_arguments):
+        fail("installed Pi invocation arguments mismatch")
+    if argv[0] != adapter.executable or argv[1:] != expected_arguments:
+        fail("installed Pi invocation arguments mismatch")
+    executable = argv[0]
+    if not isinstance(executable, str) or not executable or "\0" in executable:
+        fail("installed Pi invocation executable is invalid")
+    if os.path.isabs(executable):
+        resolved = os.path.realpath(executable)
+    else:
+        located = shutil.which(executable)
+        if not located:
+            fail("installed Pi invocation executable is unavailable")
+        resolved = os.path.realpath(located)
+    if resolved != witness["script"]:
+        fail("installed Pi invocation executable mismatch")
+    try:
+        stdout_path = Path(code_result.stdout_path)
+        progress_path = Path(code_result.progress_path)
+        stdout_text = stdout_path.read_text(encoding="utf-8")
+        if len(stdout_text.encode("utf-8")) > 128 * 1024 * 1024:
+            fail("installed Pi completion evidence is too large")
+        assistant = validate_pi_events(
+            stdout_text, provider=expected_identity["provider"],
+            model=expected_identity["model"],
+        )
+        if assistant.get("stopReason") != "stop":
+            fail("installed Pi completion stop reason mismatch")
+        if (
+            assistant.get("provider") is not None
+            and assistant.get("provider") != expected_identity["provider"]
+        ):
+            fail("installed Pi completion provider mismatch")
+        if (
+            assistant.get("model") is not None
+            and assistant.get("model") != expected_identity["model"]
+        ):
+            fail("installed Pi completion model mismatch")
+        progress_events = [
+            json.loads(line)
+            for line in progress_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        error = AssertionError("installed Pi completion evidence is unavailable")
+        error.code = "FIXTURE_PROCESS_IDENTITY_INVALID"
+        error.process_form = "PI_NODE_HIDDEN_SCRIPT"
+        raise error from exc
+    if not any(
+        isinstance(item, dict) and item.get("event_type") == "tool_started"
+        for item in progress_events
+    ):
+        fail("installed Pi completion has no tool execution")
+    if type(code_result.event_count) is not int or code_result.event_count < 1:
+        fail("installed Pi validated completion evidence mismatch")
+    if type(code_result.tool_calls) is not int or code_result.tool_calls < 1:
+        fail("installed Pi validated completion evidence mismatch")
+    return {
+        "adapter": "pi",
+        "invocation": {
+            "executable": executable,
+            "arguments": list(argv[1:]),
+        },
+        "completion": {
+            "validated": True,
+            "provider": expected_identity["provider"],
+            "model": expected_identity["model"],
+            "stop_reason": assistant.get("stopReason"),
+            "event_count": code_result.event_count,
+            "tool_calls": code_result.tool_calls,
+        },
+    }
+
+
+class _CodexHostWitnessObserver:
+    """Bounded read-only observer of the admitted Codex process tree."""
+
+    def __init__(
+        self,
+        *,
+        checkout_root: Path,
+        helper_script: Path,
+        nonce: str,
+        interpreter: str,
+        secrets: list[str],
+        poll_interval: float = 0.02,
+    ) -> None:
+        self._checkout_root = Path(checkout_root)
+        self._helper_script = str(helper_script)
+        self._nonce = nonce
+        self._interpreter = interpreter
+        self._secrets = secrets
+        self._interval = min(max(float(poll_interval), 0.001), 0.05)
+        self._lock = threading.Lock()
+        self._admitted_event = threading.Event()
+        self._stop = threading.Event()
+        self._admitted_identity: dict | None = None
+        self._attempt_id: str | None = None
+        self._deadline: float | None = None
+        self._observations: dict[tuple, dict] = {}
+        self._admitted_record: dict | None = None
+        self._no_candidate_reason: str | None = None
+        self._candidate_incomplete_reason: str | None = None
+        self._multiple_candidates = False
+        self._poll_active = False
+        self._snapshot_unfinished = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def record_admitted(self, identity: object, attempt_id: object) -> None:
+        with self._lock:
+            if (
+                isinstance(identity, dict)
+                and type(identity.get("pid")) is int
+                and identity["pid"] > 0
+                and isinstance(identity.get("boot_id"), str)
+                and isinstance(identity.get("start_ticks"), str)
+                and isinstance(attempt_id, str)
+                and attempt_id
+            ):
+                self._admitted_identity = dict(identity)
+                self._attempt_id = attempt_id
+                self._deadline = time.monotonic() + 905.0
+            else:
+                self._no_candidate_reason = "PROC_UNAVAILABLE"
+            self._admitted_event.set()
+
+    def stop_and_join(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        self._admitted_event.set()
+        self._thread.join(timeout=timeout)
+
+    def witness(self) -> HostWitness:
+        with self._lock:
+            incomplete_witness = (
+                self._thread.is_alive()
+                or self._poll_active
+                or self._snapshot_unfinished
+            )
+            if incomplete_witness:
+                observations: list[dict] = []
+                incomplete_reason: str | None = "RACE"
+            else:
+                observations = [dict(item) for item in self._observations.values()]
+                incomplete_reason = None
+                if not observations:
+                    incomplete_reason = (
+                        self._candidate_incomplete_reason
+                        or self._no_candidate_reason
+                        or "NO_HELPER"
+                    )
+            admitted = self._admitted_record
+            data: dict[str, object] = {
+                "version": 1,
+                "attempt_id": self._attempt_id or "",
+                "admitted": admitted if admitted is not None else {},
+                "expected": {
+                    "interpreter": self._interpreter,
+                    "helper_script": self._helper_script,
+                    "nonce": self._nonce,
+                    "checkout_root": os.path.realpath(self._checkout_root),
+                },
+                "observations": observations,
+                "incomplete_reason": incomplete_reason,
+            }
+        return HostWitness(data)
+
+    def _run(self) -> None:
+        try:
+            while not self._stop.is_set():
+                if not self._admitted_event.wait(timeout=self._interval):
+                    continue
+                if self._stop.is_set():
+                    break
+                with self._lock:
+                    admitted = dict(self._admitted_identity) if self._admitted_identity else None
+                    deadline = self._deadline
+                if admitted is None:
+                    break
+                if deadline is not None and time.monotonic() > deadline:
+                    with self._lock:
+                        self._no_candidate_reason = self._no_candidate_reason or "LIMIT_REACHED"
+                    break
+                with self._lock:
+                    self._poll_active = True
+                try:
+                    self._poll_once(admitted)
+                finally:
+                    with self._lock:
+                        self._poll_active = False
+                if self._stop.wait(self._interval):
+                    break
+        except BaseException:
+            with self._lock:
+                self._snapshot_unfinished = True
+
+    def _helper_script_matches(
+        self, args: list[str], cwd: str, expected_script_real: str,
+    ) -> bool:
+        if not isinstance(cwd, str) or not cwd:
+            return False
+        for value in args[1:1 + 32]:
+            if (
+                not isinstance(value, str)
+                or not value
+                or value.startswith("-")
+                or "\0" in value
+            ):
+                continue
+            candidate = Path(value)
+            if not candidate.is_absolute():
+                candidate = Path(cwd) / candidate
+            try:
+                if os.path.realpath(candidate) == expected_script_real:
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def _read_record(
+        self, pid: int, boot_id: str, expected_script_real: str,
+        checkout_real: str,
+    ) -> tuple[dict | None, str | None, bool]:
+        try:
+            ppid, start_ticks = _proc_stat(pid)
+        except (OSError, ValueError, IndexError):
+            return None, "RACE", False
+        exe = _proc_exe(pid)
+        if not exe:
+            return None, "PROC_UNAVAILABLE", False
+        namespace = _proc_namespace(pid)
+        if not namespace:
+            return None, "PROC_UNAVAILABLE", False
+        nspid = _proc_nspid(pid)
+        if nspid is None:
+            return None, "PROC_UNAVAILABLE", False
+        if len(nspid) > MAX_NS_PID_LEVELS:
+            return None, "LIMIT_REACHED", False
+        cwd = _proc_cwd(pid)
+        raw, complete = _proc_cmdline_raw(pid)
+        args = _decode_cmdline(raw) if complete else []
+        credential = any(
+            isinstance(secret, str) and secret and secret.encode("utf-8") in raw
+            for secret in self._secrets
+        )
+        script_match = bool(complete) and self._helper_script_matches(
+            args, cwd, expected_script_real,
+        )
+        if script_match:
+            helper_argv_match = args == [
+                self._interpreter, self._helper_script, self._nonce,
+            ]
+            cwd_match = bool(cwd) and os.path.realpath(cwd) == checkout_real
+            record_cwd: str | None = cwd if cwd else None
+        else:
+            helper_argv_match = False
+            cwd_match = False
+            record_cwd = None
+        record = {
+            "pid": pid,
+            "ppid": ppid,
+            "boot_id": boot_id,
+            "start_ticks": start_ticks,
+            "exe": exe,
+            "namespace": namespace,
+            "nspid": list(nspid),
+            "cwd": record_cwd,
+            "cmdline_complete": bool(complete),
+            "credential_in_argv": credential,
+            "helper_argv_match": helper_argv_match,
+            "cwd_match": cwd_match,
+        }
+        return record, None, script_match
+
+    def _parent_children_contains(self, parent_pid: int, child_pid: int) -> bool:
+        task_dir = Path(f"/proc/{parent_pid}/task")
+        try:
+            tids = sorted(task_dir.iterdir(), key=lambda item: item.name)
+        except OSError:
+            return False
+        if len(tids) > MAX_WITNESS_THREADS:
+            return False
+        for tid_dir in tids:
+            try:
+                content = (tid_dir / "children").read_text(encoding="utf-8")
+            except OSError:
+                return False
+            for token in content.split():
+                if token.isdigit() and int(token) == child_pid:
+                    return True
+        return False
+
+    def _helper_chain(
+        self, records: dict[int, dict], helper_pid: int, root_pid: int,
+    ) -> list[dict] | None:
+        chain: list[dict] = []
+        seen: set[int] = set()
+        current = records.get(helper_pid)
+        while current is not None:
+            pid = current["pid"]
+            if pid in seen:
+                return None
+            seen.add(pid)
+            chain.append(current)
+            if pid == root_pid:
+                return chain
+            parent = records.get(current["ppid"])
+            if parent is None:
+                return None
+            current = parent
+        return None
+
+    def _recheck_snapshot(
+        self, records: dict[int, dict], helper_pid: int, root_pid: int,
+        boot_id: str,
+    ) -> bool:
+        chain = self._helper_chain(records, helper_pid, root_pid)
+        if chain is None:
+            return False
+        time.sleep(0.003)
+        for record in chain:
+            pid = record["pid"]
+            try:
+                ppid, start_ticks = _proc_stat(pid)
+            except (OSError, ValueError, IndexError):
+                return False
+            if (
+                ppid != record["ppid"]
+                or start_ticks != record["start_ticks"]
+                or _proc_namespace(pid) != record["namespace"]
+                or boot_id != record["boot_id"]
+            ):
+                return False
+        for index in range(len(chain) - 1):
+            child = chain[index]
+            parent = chain[index + 1]
+            if parent["pid"] != child["ppid"]:
+                return False
+            if not self._parent_children_contains(parent["pid"], child["pid"]):
+                return False
+        return True
+
+    def _collect_snapshot(
+        self, root_pid: int, boot_id: str,
+    ) -> tuple[dict[int, dict] | None, str | None, set[int]]:
+        expected_script_real = os.path.realpath(self._helper_script)
+        checkout_real = os.path.realpath(self._checkout_root)
+        records: dict[int, dict] = {}
+        candidates: set[int] = set()
+        queue = [root_pid]
+        edges: set[tuple[int, int]] = set()
+        descendants = 0
+        while queue:
+            pid = queue.pop(0)
+            if pid in records:
+                continue
+            record, failure, is_candidate = self._read_record(
+                pid, boot_id, expected_script_real, checkout_real,
+            )
+            if record is None:
+                return None, failure or "PROC_UNAVAILABLE", set()
+            records[pid] = record
+            if is_candidate:
+                candidates.add(pid)
+            task_dir = Path(f"/proc/{pid}/task")
+            try:
+                tids = sorted(task_dir.iterdir(), key=lambda item: item.name)
+            except OSError:
+                return None, "RACE", set()
+            if len(tids) > MAX_WITNESS_THREADS:
+                return None, "LIMIT_REACHED", set()
+            for tid_dir in tids:
+                try:
+                    content = (tid_dir / "children").read_text(encoding="utf-8")
+                except OSError:
+                    return None, "RACE", set()
+                for token in content.split():
+                    if not token.isdigit():
+                        continue
+                    child = int(token)
+                    edge = (pid, child)
+                    if edge not in edges:
+                        edges.add(edge)
+                        if len(edges) > MAX_WITNESS_PARENT_EDGES:
+                            return None, "LIMIT_REACHED", set()
+                        if child not in records:
+                            descendants += 1
+                            if descendants > MAX_WITNESS_PROCESSES:
+                                return None, "LIMIT_REACHED", set()
+                            queue.append(child)
+        return records, None, candidates
+
+    def _poll_once(self, admitted: dict) -> None:
+        try:
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(
+                encoding="utf-8",
+            ).strip()
+        except OSError:
+            with self._lock:
+                self._no_candidate_reason = "PROC_UNAVAILABLE"
+            return
+        if not boot_id:
+            with self._lock:
+                self._no_candidate_reason = "PROC_UNAVAILABLE"
+            return
+        root_pid = admitted["pid"]
+        records, failure, candidates = self._collect_snapshot(root_pid, boot_id)
+        if records is None:
+            with self._lock:
+                if not self._observations:
+                    self._no_candidate_reason = failure or "PROC_UNAVAILABLE"
+            return
+        root = records.get(root_pid)
+        if root is None:
+            return
+        if (
+            root["boot_id"] != admitted.get("boot_id")
+            or root["start_ticks"] != admitted.get("start_ticks")
+        ):
+            with self._lock:
+                if not self._observations:
+                    self._no_candidate_reason = "PROCESS_IDENTITY_MISMATCH"
+            return
+        with self._lock:
+            if self._admitted_record is None:
+                self._admitted_record = dict(root)
+            admitted_public = dict(root)
+        del admitted_public
+        if not candidates:
+            if any(not record["cmdline_complete"] for record in records.values()):
+                with self._lock:
+                    if not self._observations:
+                        self._no_candidate_reason = "ARGV_INCOMPLETE"
+            return
+        if len(candidates) > 1:
+            with self._lock:
+                self._multiple_candidates = True
+        for helper_pid in sorted(candidates):
+            chain = self._helper_chain(records, helper_pid, root_pid)
+            if chain is None or not self._recheck_snapshot(
+                records, helper_pid, root_pid, boot_id,
+            ):
+                with self._lock:
+                    if not self._observations:
+                        self._candidate_incomplete_reason = "RACE"
+                continue
+            processes = [dict(record) for record in chain]
+            helper_record = records[helper_pid]
+            key = (
+                helper_pid,
+                helper_record["boot_id"],
+                helper_record["start_ticks"],
+                helper_record["namespace"],
+            )
+            observation = {
+                "helper_pid": helper_pid,
+                "processes": processes,
+            }
+            with self._lock:
+                existing = self._observations.get(key)
+                if existing is None:
+                    self._observations[key] = observation
+                    self._candidate_incomplete_reason = None
+                elif any(
+                    not item["cmdline_complete"]
+                    for item in existing.get("processes", [])
+                ) and all(item["cmdline_complete"] for item in processes):
+                    self._observations[key] = observation
+
+
+def _install_codex_witness_observer(orchestrator, observer, coding_id: str) -> None:
+    """Wrap this orchestrator's launch callback after durable process recording."""
+    original = orchestrator._coding_started
+
+    def wrapped(pid: str, child_pid: int) -> None:
+        original(pid, child_pid)
+        attempt = orchestrator.entry(pid).get("execution")
+        if isinstance(attempt, dict) and attempt.get("id") == coding_id:
+            observer.record_admitted(attempt.get("process"), attempt.get("id"))
+
+    orchestrator._coding_started = wrapped
+
+
+def _observed_process_form(
+    adapter_kind: str, receipt: dict, identity: dict,
+) -> str:
+    ancestry = receipt.get("ancestry")
+    if isinstance(ancestry, list):
+        for entry in ancestry:
+            if not isinstance(entry, dict):
+                continue
+            if (
+                entry.get("pid") == identity.get("pid")
+                and entry.get("boot_id") == identity.get("boot_id")
+                and entry.get("start_ticks") == identity.get("start_ticks")
+            ):
+                if adapter_kind == "codex":
+                    # Unvalidated ancestry alone never establishes native
+                    # executable provenance; only the host witness does.
+                    return "UNCLASSIFIED"
+                return (
+                    "PI_NODE_HIDDEN_SCRIPT"
+                    if entry.get("script") is None
+                    else "PI_NODE_INSTALLED_SCRIPT"
+                )
+    return "UNCLASSIFIED"
+
+
+def _assert_installed_agent_binding(
+    receipt: dict,
+    operation: dict,
+    attempt: dict,
+    *,
+    adapter_kind: str,
+    checkout_root: Path,
+    expected_nonce: str,
+    records: list[dict],
+    expected_executable: str,
+    expected_identity: dict[str, str],
+    pi_witness: dict[str, str] | None,
+    pi_fallback: dict | None,
+    secrets: tuple[str, ...] | list[str],
+    host_witness: object = None,
+    expected_attempt_id: str | None = None,
+    expected_helper_command: str | None = None,
+) -> None:
+    assert attempt["id"] == operation["operation_id"]
+    assert attempt["launch_state"] == "LAUNCHED"
+    assert attempt["process"] == operation["workload"]["process"]
+    assert process_status(operation["workload"]["process"]) == "EXITED"
+    expected_interpreter = None
+    expected_helper_script = None
+    if isinstance(expected_helper_command, str) and expected_helper_command:
+        try:
+            parts = shlex.split(expected_helper_command)
+        except ValueError:
+            parts = []
+        if len(parts) == 3:
+            expected_interpreter, expected_helper_script = parts[0], parts[1]
+    validate_native_agent_receipt(
+        receipt,
+        adapter_kind=adapter_kind,
+        expected_nonce=expected_nonce,
+        records=records,
+        expected_process_identity=attempt["process"],
+        expected_executables=(
+            {os.path.realpath(expected_executable)}
+            if adapter_kind == "codex" else None
+        ),
+        checkout_root=checkout_root,
+        secrets=secrets,
+        expected_pi_witness=pi_witness,
+        pi_fallback_evidence=pi_fallback,
+        expected_identity=expected_identity,
+        host_witness=host_witness,
+        expected_attempt_id=expected_attempt_id,
+        expected_helper_interpreter=expected_interpreter,
+        expected_helper_script=expected_helper_script,
+    )
+    for item, record in zip(receipt["fixtures"], records):
+        assert item["endpoint_identity"] == _owned_endpoint(record)
+        _assert_owned_bucket_binding(record, item["bucket"])
+
+
+
+_NATIVE_STREAM_MAX_BYTES = 128 * 1024 * 1024
+_NATIVE_EVENT_MAX_BYTES = 4 * 1024 * 1024
+_NATIVE_EVENT_MAX_COUNT = 1_000_000
+_NATIVE_EMPTY_ACCEPTANCE_ERRORS = frozenset({
+    "FIXTURE_NATIVE_EVIDENCE_MISSING",
+    "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+    "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+    "FIXTURE_VALIDATION_FAILED",
+    "FIXTURE_OWNERSHIP_INVALID",
+    "FIXTURE_QUALIFICATION_FAILED",
+    "FIXTURE_ENDPOINT_INVALID",
+})
+
+
+@dataclasses.dataclass(frozen=True)
+class NativeHelperEvidence:
+    evidence_complete: bool
+    match_count: str
+    terminal_outcome: str
+    terminal_exit_code: int | None
+    helper_failure_code: str | None
+    payload: dict | None
+    reason_code: str | None = None
+    failure_ids: tuple[str, ...] = ()
+
+
+class _NativeStreamProblem(Exception):
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+_HELPER_FAILURE_ID_POSITIONS = {
+    value: index for index, value in enumerate(HELPER_FAILURE_IDS)
+}
+
+
+def _validated_failure_ids(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, list) or len(value) > MAX_FAILURE_IDS:
+        return None
+    previous = -1
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            return None
+        position = _HELPER_FAILURE_ID_POSITIONS.get(item)
+        if position is None or position <= previous:
+            return None
+        previous = position
+        result.append(item)
+    return tuple(result)
+
+
+def _native_evidence_dict(
+    evidence: NativeHelperEvidence | None, host_persistence: str,
+) -> dict[str, object]:
+    failure_code = evidence.helper_failure_code if evidence is not None else None
+    if failure_code not in HELPER_FAILURE_CODES:
+        failure_code = None
+    raw_ids: list[object] = []
+    if evidence is not None and isinstance(evidence.failure_ids, tuple):
+        raw_ids = list(evidence.failure_ids)
+    validated_ids = _validated_failure_ids(raw_ids)
+    failure_ids = list(validated_ids) if validated_ids is not None else []
+    if failure_ids and not (
+        evidence is not None
+        and evidence.evidence_complete
+        and evidence.match_count == "ONE"
+        and evidence.terminal_outcome == "FAILURE"
+        and failure_code is not None
+    ):
+        failure_ids = []
+    return {
+        "evidence_complete": (
+            "INCOMPLETE" if evidence is None or not evidence.evidence_complete
+            else "COMPLETE"
+        ),
+        "helper_match_count": (
+            evidence.match_count if evidence is not None else "UNKNOWN"
+        ),
+        "terminal_outcome": (
+            evidence.terminal_outcome if evidence is not None else "UNKNOWN"
+        ),
+        "terminal_exit_code": (
+            evidence.terminal_exit_code if evidence is not None else None
+        ),
+        "helper_failure_code": failure_code,
+        "host_persistence": host_persistence,
+        "failure_ids": failure_ids,
+    }
+
+
+def _raise_native_failure(
+    message: str,
+    *,
+    code: str,
+    evidence: NativeHelperEvidence | None = None,
+    host_persistence: str = "NOT_ATTEMPTED",
+    process_form: str | None = None,
+) -> None:
+    error = AssertionError(message)
+    error.code = code
+    if process_form is not None:
+        error.process_form = process_form
+    if evidence is not None:
+        error.native_evidence = _native_evidence_dict(evidence, host_persistence)
+    raise error
+
+
+def _observed_native_process_form(
+    adapter_kind: str,
+    payload: dict | None,
+    expected_process_identity: dict,
+) -> str:
+    if adapter_kind == "codex":
+        # Native executable provenance is only asserted after the independent
+        # host witness validates the exact relationship.
+        return "UNCLASSIFIED"
+    if isinstance(payload, dict):
+        observed = _observed_process_form(adapter_kind, payload, expected_process_identity)
+        if observed != "UNCLASSIFIED":
+            return observed
+    return "UNCLASSIFIED"
+
+
+def _validated_process_form(
+    adapter_kind: str,
+    payload: dict | None,
+    expected_process_identity: dict,
+) -> str:
+    if adapter_kind == "codex":
+        return "CODEX_NATIVE_EXECUTABLE"
+    if isinstance(payload, dict):
+        return _observed_process_form(
+            adapter_kind, payload, expected_process_identity,
+        )
+    return "UNCLASSIFIED"
+
+
+def _strict_native_json(line: str) -> object:
+    def reject_constant(value: str) -> None:
+        raise ValueError(value)
+
+    def reject_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate")
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(
+            line,
+            parse_constant=reject_constant,
+            object_pairs_hook=reject_duplicates,
+        )
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE") from exc
+
+
+def _read_native_stream(path: Path) -> tuple[list[dict], str]:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE") from exc
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_size > _NATIVE_STREAM_MAX_BYTES
+        ):
+            raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _NATIVE_STREAM_MAX_BYTES:
+                raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    except _NativeStreamProblem:
+        raise
+    except OSError as exc:
+        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE") from exc
+    finally:
+        os.close(descriptor)
+    if not raw or not raw.endswith(b"\n"):
+        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+    events: list[dict] = []
+    for line in raw[:-1].split(b"\n"):
+        if len(line) > _NATIVE_EVENT_MAX_BYTES:
+            raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+        if not line.strip():
+            continue
+        try:
+            decoded = line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE") from exc
+        event = _strict_native_json(decoded)
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+        events.append(event)
+        if len(events) > _NATIVE_EVENT_MAX_COUNT:
+            raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+    if not events:
+        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE") from exc
+    return events, text
+
+
+def _helper_command_matches(command: object, expected_command: str) -> bool:
+    if not isinstance(command, str) or not command:
+        return False
+    if command == expected_command:
+        return True
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return False
+    return parts in (
+        ["bash", "-lc", expected_command],
+        ["/bin/bash", "-lc", expected_command],
+    )
+
+
+def _validate_represented_cwd(
+    mapping: dict, event: dict, checkout_root: Path,
+) -> None:
+    for container in (mapping, event):
+        for key in ("cwd", "workdir"):
+            if key not in container:
+                continue
+            value = container[key]
+            if (
+                not isinstance(value, str)
+                or not value
+                or "\0" in value
+                or len(value) > 4096
+                or os.path.realpath(value) != os.path.realpath(checkout_root)
+            ):
+                raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+
+
+def _codex_stream_is_complete(events: list[dict]) -> bool:
+    if any(event.get("type") in {"turn.failed", "error"} for event in events):
+        return False
+    thread_starts = [event for event in events if event.get("type") == "thread.started"]
+    if len(thread_starts) != 1:
+        return False
+    terminals = [
+        index for index, event in enumerate(events)
+        if event.get("type") == "turn.completed"
+    ]
+    if len(terminals) != 1 or terminals[0] != len(events) - 1:
+        return False
+    return any(
+        event.get("type") == "item.completed"
+        and isinstance(event.get("item"), dict)
+        and event["item"].get("type") == "agent_message"
+        and isinstance(event["item"].get("text"), str)
+        and bool(event["item"]["text"].strip())
+        for event in events
+    )
+
+
+def _pi_stream_is_complete(
+    events: list[dict], text: str, expected_identity: dict[str, str],
+) -> bool:
+    try:
+        validate_pi_events(
+            text,
+            provider=expected_identity.get("provider"),
+            model=expected_identity.get("model"),
+        )
+    except Exception:
+        return False
+    root_settled = [
+        index for index, event in enumerate(events)
+        if event.get("type") == "agent_settled"
+        and event.get("parentToolCallId") is None
+    ]
+    if len(root_settled) != 1 or root_settled[0] != len(events) - 1:
+        return False
+    return events[root_settled[0]].get("aborted") is not True
+
+
+def _failed_helper_code(
+    payload: dict | None, expected_nonce: str, *,
+    expect_success: bool,
+) -> tuple[dict | None, str | None, tuple[str, ...], str | None]:
+    """Return (success payload, failure code, failure IDs, reason code)."""
+    if payload is None:
+        return None, None, (), None
+    nonce = payload.get("nonce")
+    if nonce != expected_nonce:
+        return None, None, (), "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS"
+    if expect_success:
+        if (
+            payload.get("completed") is not True
+            or "failure_code" in payload
+            or "failure_ids" in payload
+        ):
+            return None, None, (), "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS"
+        return payload, None, (), None
+    if payload.get("completed") is not False:
+        return None, None, (), "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS"
+    code = payload.get("failure_code")
+    if not isinstance(code, str) or code not in HELPER_FAILURE_CODES:
+        return None, None, (), None
+    failure_ids = _validated_failure_ids(payload.get("failure_ids", []))
+    if failure_ids is None:
+        return None, None, (), "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS"
+    return None, code, failure_ids, None
+
+
+def _parse_terminal_frame(output: object) -> tuple[dict | None, str | None]:
+    if output is None:
+        return None, "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE"
+    try:
+        payload = parse_helper_frame(output)
+    except HelperFrameError as exc:
+        return None, exc.code
+    except Exception:
+        return None, "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS"
+    return payload, None
+
+
+def _collect_codex_helper_evidence(
+    events: list[dict],
+    *,
+    expected_command: str,
+    expected_nonce: str,
+    checkout_root: Path,
+) -> NativeHelperEvidence:
+    starts: dict[str, dict] = {}
+    completed: set[str] = set()
+    matched_ids: list[str] = []
+    terminals: dict[str, tuple[str, dict]] = {}
+    try:
+        for event in events:
+            kind = event.get("type")
+            if kind == "item.updated":
+                item = event.get("item")
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == "command_execution"
+                ):
+                    item_id = item.get("id")
+                    if not isinstance(item_id, str) or not item_id:
+                        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                    if item_id in completed or item_id not in starts:
+                        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                continue
+            if kind not in {"item.started", "item.completed", "item.failed"}:
+                continue
+            item = event.get("item")
+            if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+                raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+            if item["type"] != "command_execution":
+                continue
+            item_id = item.get("id")
+            if not isinstance(item_id, str) or not item_id:
+                raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+            if kind == "item.started":
+                if item_id in starts or item_id in completed:
+                    raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                command = item.get("command")
+                if not isinstance(command, str):
+                    raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                _validate_represented_cwd(item, event, checkout_root)
+                matched = _helper_command_matches(command, expected_command)
+                starts[item_id] = {"command": command, "matched": matched}
+                if matched:
+                    matched_ids.append(item_id)
+            else:
+                if item_id not in starts or item_id in completed:
+                    raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                start = starts[item_id]
+                completed.add(item_id)
+                completion_command = item.get("command")
+                if completion_command is not None and completion_command != start["command"]:
+                    raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                _validate_represented_cwd(item, event, checkout_root)
+                if start["matched"]:
+                    terminals[item_id] = (kind, item)
+        if set(starts) != completed:
+            raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+    except _NativeStreamProblem:
+        return NativeHelperEvidence(
+            False, "UNKNOWN", "UNKNOWN", None, None, None,
+            "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+        )
+    if len(matched_ids) == 0:
+        return NativeHelperEvidence(True, "ZERO", "UNKNOWN", None, None, None, None)
+    if len(matched_ids) > 1:
+        return NativeHelperEvidence(
+            True, "MULTIPLE", "UNKNOWN", None, None, None,
+            "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+        )
+    item_id = matched_ids[0]
+    kind, item = terminals.get(item_id, ("", {}))
+    status = item.get("status")
+    exit_code = item.get("exit_code")
+    if exit_code is not None and type(exit_code) is not int:
+        return NativeHelperEvidence(
+            True, "ONE", "UNKNOWN", None, None, None,
+            "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+        )
+    if kind == "item.failed" or status == "failed":
+        outcome = "FAILURE"
+    elif kind == "item.completed" and status == "completed":
+        if exit_code is None:
+            outcome = "UNKNOWN"
+        elif exit_code == 0:
+            outcome = "SUCCESS"
+        else:
+            outcome = "FAILURE"
+    else:
+        outcome = "UNKNOWN"
+    output_value = item.get("output")
+    aggregated_value = item.get("aggregated_output")
+    if output_value is not None and not isinstance(output_value, str):
+        return NativeHelperEvidence(
+            True, "ONE", "UNKNOWN", exit_code, None, None,
+            "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+        )
+    if aggregated_value is not None and not isinstance(aggregated_value, str):
+        return NativeHelperEvidence(
+            True, "ONE", "UNKNOWN", exit_code, None, None,
+            "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+        )
+    if (
+        output_value is not None and aggregated_value is not None
+        and output_value != aggregated_value
+    ):
+        return NativeHelperEvidence(
+            True, "ONE", "UNKNOWN", exit_code, None, None,
+            "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+        )
+    output = output_value if output_value is not None else aggregated_value
+    if outcome == "SUCCESS":
+        if not isinstance(output, str):
+            return NativeHelperEvidence(
+                True, "ONE", "UNKNOWN", 0, None, None,
+                "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+            )
+        payload, frame_reason = _parse_terminal_frame(output)
+        if payload is None:
+            return NativeHelperEvidence(
+                True, "ONE", "UNKNOWN", 0, None, None,
+                frame_reason or "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+            )
+        success_payload, failure_code, failure_ids, reason = _failed_helper_code(
+            payload, expected_nonce, expect_success=True,
+        )
+        if success_payload is None:
+            return NativeHelperEvidence(
+                True, "ONE", "UNKNOWN", 0, failure_code, None,
+                reason or "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+            )
+        return NativeHelperEvidence(
+            True, "ONE", "SUCCESS", 0, None, success_payload, None,
+        )
+    if outcome == "FAILURE":
+        payload = None
+        frame_reason = None
+        if isinstance(output, str):
+            payload, frame_reason = _parse_terminal_frame(output)
+        failed_payload, failure_code, failure_ids, reason = _failed_helper_code(
+            payload, expected_nonce, expect_success=False,
+        )
+        del failed_payload
+        if reason is not None:
+            return NativeHelperEvidence(
+                True, "ONE", "FAILURE", exit_code, None, None, reason,
+            )
+        return NativeHelperEvidence(
+            True, "ONE", "FAILURE", exit_code, failure_code, None, None,
+            failure_ids=failure_ids,
+        )
+    return NativeHelperEvidence(
+        True, "ONE", "UNKNOWN", exit_code, None, None,
+        "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+    )
+
+
+def _pi_content_text(result: object) -> tuple[str | None, bool]:
+    if isinstance(result, str):
+        return result, True
+    if not isinstance(result, dict):
+        return None, False
+    content = result.get("content")
+    if not isinstance(content, list) or not content:
+        return None, False
+    parts: list[str] = []
+    for item in content:
+        if (
+            not isinstance(item, dict)
+            or item.get("type") != "text"
+            or not isinstance(item.get("text"), str)
+        ):
+            return None, False
+        parts.append(item["text"])
+    return "".join(parts), True
+
+
+def _collect_pi_helper_evidence(
+    events: list[dict],
+    *,
+    expected_command: str,
+    expected_nonce: str,
+    checkout_root: Path,
+) -> NativeHelperEvidence:
+    starts: dict[str, dict] = {}
+    ended: set[str] = set()
+    matched_ids: list[str] = []
+    terminals: dict[str, dict] = {}
+    try:
+        for event in events:
+            kind = event.get("type")
+            if kind not in {
+                "tool_execution_start", "tool_execution_update",
+                "tool_execution_end",
+            }:
+                continue
+            if event.get("parentToolCallId") is not None:
+                if kind == "tool_execution_start" and event.get("toolName") == "bash":
+                    args = event.get("args")
+                    if isinstance(args, dict) and _helper_command_matches(
+                        args.get("command"), expected_command,
+                    ):
+                        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS")
+                continue
+            tool_id = event.get("toolCallId")
+            if not isinstance(tool_id, str) or not tool_id:
+                raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+            tool_name = event.get("toolName")
+            if not isinstance(tool_name, str) or not tool_name:
+                raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+            if kind == "tool_execution_start":
+                if tool_id in starts or tool_id in ended:
+                    raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                command = None
+                matched = False
+                if tool_name == "bash":
+                    args = event.get("args")
+                    if (
+                        not isinstance(args, dict)
+                        or set(args) - {"command", "timeout"}
+                        or not isinstance(args.get("command"), str)
+                    ):
+                        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                    timeout = args.get("timeout")
+                    if timeout is not None and (
+                        type(timeout) is not int or timeout <= 0 or timeout > 3_600_000
+                    ):
+                        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                    command = args["command"]
+                    matched = _helper_command_matches(command, expected_command)
+                _validate_represented_cwd(event, event, checkout_root)
+                starts[tool_id] = {
+                    "tool": tool_name, "command": command, "matched": matched,
+                }
+                if matched:
+                    matched_ids.append(tool_id)
+            elif kind == "tool_execution_update":
+                if tool_id not in starts or tool_id in ended:
+                    raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                start = starts[tool_id]
+                if tool_name != start["tool"]:
+                    raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                if tool_name == "bash":
+                    args = event.get("args")
+                    if (
+                        not isinstance(args, dict)
+                        or set(args) - {"command", "timeout"}
+                        or args.get("command") != start["command"]
+                    ):
+                        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                    timeout = args.get("timeout")
+                    if timeout is not None and (
+                        type(timeout) is not int or timeout <= 0 or timeout > 3_600_000
+                    ):
+                        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+            else:
+                if tool_id not in starts or tool_id in ended:
+                    raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                start = starts[tool_id]
+                if tool_name != start["tool"]:
+                    raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                ended.add(tool_id)
+                if start["matched"]:
+                    if type(event.get("isError")) is not bool:
+                        raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+                    terminals[tool_id] = event
+        if set(starts) != ended:
+            raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
+    except _NativeStreamProblem:
+        return NativeHelperEvidence(
+            False, "UNKNOWN", "UNKNOWN", None, None, None,
+            "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+        )
+    if len(matched_ids) == 0:
+        return NativeHelperEvidence(True, "ZERO", "UNKNOWN", None, None, None, None)
+    if len(matched_ids) > 1:
+        return NativeHelperEvidence(
+            True, "MULTIPLE", "UNKNOWN", None, None, None,
+            "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+        )
+    event = terminals[matched_ids[0]]
+    is_error = event.get("isError")
+    result = event.get("result")
+    numeric_exit: int | None = None
+    terminal_output: str | None = None
+    reason: str | None = None
+    if isinstance(result, dict):
+        if "isError" in result:
+            if type(result["isError"]) is not bool or result["isError"] is not is_error:
+                return NativeHelperEvidence(
+                    True, "ONE", "UNKNOWN", None, None, None,
+                    "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+                )
+        structured = result.get("structuredContent")
+        if structured is not None:
+            if not isinstance(structured, dict):
+                return NativeHelperEvidence(
+                    True, "ONE", "UNKNOWN", None, None, None,
+                    "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+                )
+            if "exit_code" in structured:
+                value = structured["exit_code"]
+                if type(value) is not int:
+                    return NativeHelperEvidence(
+                        True, "ONE", "UNKNOWN", None, None, None,
+                        "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+                    )
+                numeric_exit = value
+            if "truncated" in structured and type(structured["truncated"]) is not bool:
+                return NativeHelperEvidence(
+                    True, "ONE", "UNKNOWN", numeric_exit, None, None,
+                    "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+                )
+            if structured.get("truncated") is True:
+                return NativeHelperEvidence(
+                    True, "ONE", "UNKNOWN", numeric_exit, None, None,
+                    "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+                )
+            if "output" in structured:
+                if not isinstance(structured["output"], str):
+                    return NativeHelperEvidence(
+                        True, "ONE", "UNKNOWN", numeric_exit, None, None,
+                        "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+                    )
+                terminal_output = structured["output"]
+        if "exit_code" in result:
+            value = result["exit_code"]
+            if type(value) is not int:
+                return NativeHelperEvidence(
+                    True, "ONE", "UNKNOWN", None, None, None,
+                    "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+                )
+            if numeric_exit is not None and numeric_exit != value:
+                return NativeHelperEvidence(
+                    True, "ONE", "UNKNOWN", None, None, None,
+                    "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+                )
+            numeric_exit = value
+    elif isinstance(result, str):
+        terminal_output = result
+    else:
+        return NativeHelperEvidence(
+            True, "ONE", "UNKNOWN", None, None, None,
+            "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+        )
+    content_text, content_ok = _pi_content_text(result)
+    if terminal_output is None:
+        if not content_ok:
+            return NativeHelperEvidence(
+                True, "ONE", "UNKNOWN", numeric_exit, None, None,
+                "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+            )
+        terminal_output = content_text
+    if is_error is False:
+        if numeric_exit is not None and numeric_exit != 0:
+            return NativeHelperEvidence(
+                True, "ONE", "UNKNOWN", numeric_exit, None, None,
+                "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+            )
+        outcome = "SUCCESS"
+    else:
+        if numeric_exit is not None and numeric_exit == 0:
+            return NativeHelperEvidence(
+                True, "ONE", "UNKNOWN", numeric_exit, None, None,
+                "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+            )
+        outcome = "FAILURE"
+    if outcome == "SUCCESS":
+        payload, frame_reason = _parse_terminal_frame(terminal_output)
+        if payload is None:
+            return NativeHelperEvidence(
+                True, "ONE", "UNKNOWN", numeric_exit, None, None,
+                frame_reason or "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+            )
+        success_payload, failure_code, failure_ids, reason = _failed_helper_code(
+            payload, expected_nonce, expect_success=True,
+        )
+        if success_payload is None:
+            return NativeHelperEvidence(
+                True, "ONE", "UNKNOWN", numeric_exit, failure_code, None,
+                reason or "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+            )
+        return NativeHelperEvidence(
+            True, "ONE", "SUCCESS", numeric_exit, None, success_payload, None,
+        )
+    payload = None
+    if isinstance(terminal_output, str):
+        payload, _frame_reason = _parse_terminal_frame(terminal_output)
+    _failed_payload, failure_code, failure_ids, reason = _failed_helper_code(
+        payload, expected_nonce, expect_success=False,
+    )
+    if reason is not None:
+        return NativeHelperEvidence(
+            True, "ONE", "FAILURE", numeric_exit, None, None, reason,
+        )
+    return NativeHelperEvidence(
+        True, "ONE", "FAILURE", numeric_exit, failure_code, None, None,
+        failure_ids=failure_ids,
+    )
+
+
+def _collect_native_helper_evidence(
+    code_result,
+    *,
+    adapter_kind: str,
+    attempt_id: str,
+    expected_command: str,
+    expected_nonce: str,
+    checkout_root: Path,
+    expected_identity: dict[str, str],
+) -> NativeHelperEvidence:
+    if (
+        code_result.attempt_id != attempt_id
+        or code_result.adapter != expected_identity.get("adapter")
+        or code_result.model != expected_identity.get("model")
+    ):
+        return NativeHelperEvidence(
+            False, "UNKNOWN", "UNKNOWN", None, None, None,
+            "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+        )
+    path_value = getattr(code_result, "stdout_path", "")
+    if not isinstance(path_value, str) or not path_value:
+        return NativeHelperEvidence(
+            False, "UNKNOWN", "UNKNOWN", None, None, None,
+            "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+        )
+    try:
+        events, text = _read_native_stream(Path(path_value))
+    except _NativeStreamProblem as exc:
+        return NativeHelperEvidence(
+            False, "UNKNOWN", "UNKNOWN", None, None, None, exc.code,
+        )
+    if adapter_kind == "codex":
+        if not _codex_stream_is_complete(events):
+            return NativeHelperEvidence(
+                False, "UNKNOWN", "UNKNOWN", None, None, None,
+                "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+            )
+        return _collect_codex_helper_evidence(
+            events,
+            expected_command=expected_command,
+            expected_nonce=expected_nonce,
+            checkout_root=checkout_root,
+        )
+    if adapter_kind == "pi":
+        if not _pi_stream_is_complete(events, text, expected_identity):
+            return NativeHelperEvidence(
+                False, "UNKNOWN", "UNKNOWN", None, None, None,
+                "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+            )
+        return _collect_pi_helper_evidence(
+            events,
+            expected_command=expected_command,
+            expected_nonce=expected_nonce,
+            checkout_root=checkout_root,
+        )
+    return NativeHelperEvidence(
+        False, "UNKNOWN", "UNKNOWN", None, None, None,
+        "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+    )
+
+
+def _require_native_helper_success(
+    evidence: NativeHelperEvidence,
+    *,
+    adapter_kind: str,
+    expected_process_identity: dict,
+) -> dict:
+    process_form = _observed_native_process_form(
+        adapter_kind, evidence.payload, expected_process_identity,
+    )
+    if not evidence.evidence_complete:
+        _raise_native_failure(
+            "native helper evidence is incomplete",
+            code="FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+            evidence=evidence,
+            process_form=process_form,
+        )
+    if evidence.match_count != "ONE":
+        if evidence.match_count == "ZERO":
+            code = "FIXTURE_NATIVE_EVIDENCE_MISSING"
+        elif evidence.match_count == "MULTIPLE":
+            code = "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS"
+        else:
+            code = "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE"
+        _raise_native_failure(
+            "native helper command correlation did not establish one execution",
+            code=code,
+            evidence=evidence,
+            process_form=process_form,
+        )
+    if evidence.terminal_outcome == "FAILURE":
+        failure_code = evidence.helper_failure_code
+        if failure_code == S3_TRANSPORT_FAILURE_CODE:
+            code = S3_TRANSPORT_FAILURE_CODE
+        elif failure_code in {
+            "FIXTURE_VALIDATION_FAILED",
+            "FIXTURE_QUALIFICATION_FAILED",
+            "FIXTURE_ENDPOINT_INVALID",
+        }:
+            code = "FIXTURE_VALIDATION_FAILED"
+        elif evidence.reason_code in {
+            "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+            "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+        }:
+            code = evidence.reason_code
+        else:
+            code = "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE"
+        _raise_native_failure(
+            "native helper command failed",
+            code=code,
+            evidence=evidence,
+            process_form=process_form,
+        )
+    if evidence.terminal_outcome != "SUCCESS":
+        _raise_native_failure(
+            "native helper terminal outcome is unknown",
+            code=(
+                evidence.reason_code
+                if evidence.reason_code in {
+                    "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+                    "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+                }
+                else "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE"
+            ),
+            evidence=evidence,
+            process_form=process_form,
+        )
+    if evidence.payload is None:
+        _raise_native_failure(
+            "native helper success payload is unavailable",
+            code=evidence.reason_code or "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+            evidence=evidence,
+            process_form=process_form,
+        )
+    return evidence.payload
+
+
+def _native_agent_prompt(helper_path: Path, nonce: str) -> tuple[str, str]:
+    source = f'QUALIFIED = "{nonce}"\n'
+    command = _native_helper_command(helper_path, nonce)
+    prompt = (
+        "Work only in the current repository. Follow these steps in order:\n\n"
+        "1. Create only `src/qualified.py` whose bytes are the single line\n\n"
+        f"QUALIFIED = \"{nonce}\"\n\n"
+        "followed by exactly one newline (LF). Do not create or modify any other "
+        "repository file.\n\n"
+        "2. After creating that exact file, use the installed agent's shell tool to "
+        "run this exact Python helper command exactly once from the repository root:\n\n"
+        f"{command}\n\n"
+        "3. Report completion only after the helper exits with status zero. The helper "
+        "prints its validated result envelope to stdout; do not fabricate, copy or "
+        "alter that evidence. On a nonzero exit, report the failure without retrying "
+        "and without editing or creating any receipt. Do not invoke the helper more "
+        "than once."
+    )
+    return prompt, source
+
+
+def _native_helper_command(helper_path: Path, nonce: str) -> str:
+    return shlex.join([sys.executable, str(helper_path), nonce])
+
+
+def _assert_native_no_preexisting_receipt(
+    checkout_root: Path,
+    *,
+    evidence: NativeHelperEvidence | None,
+    adapter_kind: str,
+    expected_process_identity: dict,
+) -> None:
+    path = native_agent_receipt_path(checkout_root)
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        _raise_native_failure(
+            "native agent receipt path cannot be inspected",
+            code="FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+            evidence=evidence,
+            process_form=_observed_native_process_form(
+                adapter_kind,
+                evidence.payload if evidence else None,
+                expected_process_identity,
+            ),
+        )
+    _raise_native_failure(
+        "preexisting native agent receipt is not accepted",
+        code="FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+        evidence=evidence,
+        process_form=_observed_native_process_form(
+            adapter_kind,
+            evidence.payload if evidence else None,
+            expected_process_identity,
+        ),
+    )
+
+
+def _assert_native_source_scope(
+    repo,
+    checkout_root: Path,
+    *,
+    base_commit: str,
+    expected_source: str,
+    evidence: NativeHelperEvidence,
+    adapter_kind: str,
+    expected_process_identity: dict,
+) -> None:
+    process_form = _observed_native_process_form(
+        adapter_kind, evidence.payload, expected_process_identity,
+    )
+
+    def fail(message: str) -> None:
+        _raise_native_failure(
+            message,
+            code="FIXTURE_OWNERSHIP_INVALID",
+            evidence=evidence,
+            process_form=process_form,
+        )
+
+    if repo.git("rev-parse", "HEAD").decode("utf-8").strip() != base_commit:
+        fail("synthetic repository HEAD changed")
+    changed, status_text = _repo_changed_paths(repo)
+    if changed != {"src/qualified.py"}:
+        fail(f"unexpected repository changes: {status_text}")
+    if not all(path.startswith("src/") for path in changed):
+        fail("repository change escaped src/")
+    qualified = checkout_root / "src" / "qualified.py"
+    if qualified.read_bytes() != expected_source.encode("utf-8"):
+        fail("qualified source bytes mismatch")
+    if repo.git("diff", "--name-only").decode("utf-8").splitlines() != []:
+        fail("unstaged repository diff is not empty")
+    if repo.git("diff", "--cached", "--name-only").decode("utf-8").splitlines() != []:
+        fail("staged repository diff is not empty")
+    try:
+        repo.git(
+            "diff", "--exit-code", "--",
+            "fixture_native_agent_task.py", "fixtures/rustfs/compose.yaml",
+        )
+    except subprocess.CalledProcessError:
+        fail("helper or compose file was modified")
+
+
+def _persist_native_agent_receipt(
+    checkout_root: Path,
+    payload: dict,
+    *,
+    evidence: NativeHelperEvidence,
+    adapter_kind: str,
+    expected_process_identity: dict,
+    process_form: str | None = None,
+) -> dict:
+    if process_form is None:
+        process_form = _observed_native_process_form(
+            adapter_kind, evidence.payload, expected_process_identity,
+        )
+    try:
+        _write_receipt_exclusive(checkout_root, payload)
+    except (AgentTaskError, OSError):
+        error = AssertionError("host could not persist native agent receipt")
+        error.code = "FIXTURE_HOST_PERSISTENCE_FAILED"
+        error.process_form = process_form
+        error.native_evidence = _native_evidence_dict(evidence, "FAILED")
+        raise error from None
+    try:
+        stored = read_native_receipt(checkout_root)
+    except (AssertionError, OSError):
+        error = AssertionError("host could not verify persisted native agent receipt")
+        error.code = "FIXTURE_HOST_PERSISTENCE_FAILED"
+        error.process_form = process_form
+        error.native_evidence = _native_evidence_dict(evidence, "FAILED")
+        raise error from None
+    if stored != payload:
+        error = AssertionError("persisted native agent receipt changed")
+        error.code = "FIXTURE_HOST_PERSISTENCE_FAILED"
+        error.process_form = process_form
+        error.native_evidence = _native_evidence_dict(evidence, "FAILED")
+        raise error
+    return stored
+
+
+def _accept_and_persist_native_agent_evidence(
+    *,
+    repo,
+    code_result,
+    attempt_id: str,
+    adapter_kind: str,
+    expected_command: str,
+    expected_nonce: str,
+    checkout_root: Path,
+    expected_identity: dict[str, str],
+    expected_process_identity: dict,
+    base_commit: str,
+    expected_source: str,
+    validate_payload,
+) -> tuple[dict, NativeHelperEvidence]:
+    _assert_native_no_preexisting_receipt(
+        checkout_root,
+        evidence=None,
+        adapter_kind=adapter_kind,
+        expected_process_identity=expected_process_identity,
+    )
+    evidence = _collect_native_helper_evidence(
+        code_result,
+        adapter_kind=adapter_kind,
+        attempt_id=attempt_id,
+        expected_command=expected_command,
+        expected_nonce=expected_nonce,
+        checkout_root=checkout_root,
+        expected_identity=expected_identity,
+    )
+    process_form = _observed_native_process_form(
+        adapter_kind, evidence.payload, expected_process_identity,
+    )
+    try:
+        payload = _require_native_helper_success(
+            evidence,
+            adapter_kind=adapter_kind,
+            expected_process_identity=expected_process_identity,
+        )
+        _assert_native_source_scope(
+            repo, checkout_root,
+            base_commit=base_commit,
+            expected_source=expected_source,
+            evidence=evidence,
+            adapter_kind=adapter_kind,
+            expected_process_identity=expected_process_identity,
+        )
+        _assert_native_no_preexisting_receipt(
+            checkout_root,
+            evidence=evidence,
+            adapter_kind=adapter_kind,
+            expected_process_identity=expected_process_identity,
+        )
+        validate_payload(payload, evidence)
+        process_form = _validated_process_form(
+            adapter_kind, payload, expected_process_identity,
+        )
+        _assert_native_no_preexisting_receipt(
+            checkout_root,
+            evidence=evidence,
+            adapter_kind=adapter_kind,
+            expected_process_identity=expected_process_identity,
+        )
+        stored = _persist_native_agent_receipt(
+            checkout_root,
+            payload,
+            evidence=evidence,
+            adapter_kind=adapter_kind,
+            expected_process_identity=expected_process_identity,
+            process_form=process_form,
+        )
+        return stored, evidence
+    except AssertionError as error:
+        if not getattr(error, "code", None):
+            error.code = evidence.reason_code or "FIXTURE_OWNERSHIP_INVALID"
+        if not getattr(error, "process_form", None):
+            error.process_form = process_form
+        if not getattr(error, "native_evidence", None):
+            error.native_evidence = _native_evidence_dict(evidence, "NOT_ATTEMPTED")
+        raise
+
+
+def _check_native_agent_receipt(receipt: dict) -> dict:
+    if (
+        receipt.get("completed") is False
+        and receipt.get("failure_code") == S3_TRANSPORT_FAILURE_CODE
+    ):
+        error = AssertionError("native agent S3 transport failed")
+        error.code = S3_TRANSPORT_FAILURE_CODE
+        raise error
+    return receipt
+
+
+def _read_native_agent_receipt(checkout_root: Path) -> dict:
+    return _check_native_agent_receipt(read_native_receipt(checkout_root))
+
+
+def _repo_changed_paths(repo) -> tuple[set[str], str]:
+    status = repo.git("status", "--porcelain", "--untracked-files=all").decode("utf-8")
+    changed = set()
+    for line in status.splitlines():
+        if not line.strip():
+            continue
+        path = line[3:]
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        changed.add(path)
+    return changed, status
+
+
+def _assert_closed_public_fixture_boundary(
+    case: Path,
+    repo,
+    specs: dict,
+    roadmap: Path,
+    guide: Path,
+    monkeypatch,
+) -> None:
+    guard_state = case / "public-guard-state"
+    provider_calls: list[str] = []
+    monkeypatch.setattr(
+        FixtureManager, "prepare_v2",
+        lambda *args, **kwargs: provider_calls.append("prepare"),
+    )
+    for method in ("provision", "await_ready", "destroy"):
+        monkeypatch.setattr(
+            PodmanComposeFixtureProvider, method,
+            lambda *args, _method=method, **kwargs: provider_calls.append(_method),
+        )
+    for method in ("check", "start", "stop", "status"):
+        monkeypatch.setattr(
+            StandaloneFixtureController, method,
+            lambda *args, _method=method, **kwargs: provider_calls.append(_method),
+        )
+    with pytest.raises(engine.StopWorkflow, match="FIXTURE_EXECUTION_UNAVAILABLE"):
+        engine.DefaultOrchestrator(engine.WorkflowContext(
+            repo.root, roadmap, guard_state, guide=guide, fixture_specs=specs,
+        ))
+    with pytest.raises(engine.StopWorkflow, match="FIXTURE_EXECUTION_UNAVAILABLE"):
+        engine.DefaultOrchestrator(engine.WorkflowContext(
+            repo.root, roadmap, guard_state, guide=guide,
+            fixture_selection=("rustfs",),
+        ))
+    assert not guard_state.exists()
+    assert provider_calls == []
+    monkeypatch.setattr(cli, "standalone_state_directory", lambda _repo: guard_state)
+    for command in (
+        ["fixtures", "check", "rustfs"],
+        ["fixtures", "start", "rustfs"],
+        ["fixtures", "stop", "rustfs"],
+        ["fixtures", "status"],
+    ):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert cli.main(command) == 2
+        assert "FIXTURE_EXECUTION_UNAVAILABLE" in err.getvalue()
+        assert "grind fixtures list" in err.getvalue()
+    assert not guard_state.exists()
+    assert provider_calls == []
+
+
+def _run_installed_agent_workflow(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    name: str,
+    adapter,
+    expected_identity: dict[str, str],
+) -> None:
+    context = {
+        "code": "FIXTURE_QUALIFICATION_FAILED",
+        "process_form": "UNCLASSIFIED",
+    }
+    try:
+        _run_installed_agent_workflow_body(
+            tmp_path, monkeypatch, name=name, adapter=adapter,
+            expected_identity=expected_identity, context=context,
+        )
+    except AssertionError as error:
+        if not getattr(error, "code", None):
+            error.code = context["code"]
+        if not getattr(error, "process_form", None):
+            error.process_form = context["process_form"]
+        raise
+
+
+def _run_installed_agent_workflow_body(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    name: str,
+    adapter,
+    expected_identity: dict[str, str],
+    context: dict[str, str],
+) -> None:
+    assert_runtime()
+    _patch_scope(monkeypatch)
+    adapter_kind = expected_identity["adapter"]
+    assert adapter_kind in {"codex", "pi"}
+    assert adapter.identity() == expected_identity
+    assert [item for item in NATIVE_AGENT_SPECS] == [
+        ("rustfs", "RUSTFS_"), ("edge", "EDGE_"),
+    ]
+    case = tmp_path / name
+    case.mkdir()
+    repo = make_repo(case)
+    shutil.copyfile(_NATIVE_AGENT_HELPER, repo.root / "fixture_native_agent_task.py")
+    (repo.root / "fixture_native_agent_task.py").chmod(0o644)
+    repo.commit("add native agent qualification task helper")
+    base_commit = repo.git("rev-parse", "HEAD").decode("utf-8").strip()
+
+    specs = {
+        "rustfs": spec_for("rustfs", export_prefix="RUSTFS_"),
+        "edge": spec_for("edge", export_prefix="EDGE_"),
+    }
+    for spec in specs.values():
+        for export_name in spec.exports:
+            monkeypatch.delenv(export_name, raising=False)
+    for control in ("CODEGRINDER_FIXTURE_PROBE_MARKER", "CODEGRINDER_FIXTURE_PROBE_URL"):
+        monkeypatch.delenv(control, raising=False)
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([str(ROOT / "tests"), str(ROOT / "src")]),
+    )
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv(
+        "CODEGRINDER_CHECK_ARTIFACT_DIR", str(case / "stale-check-artifacts"),
+    )
+
+    installed_executable = _resolve_installed_cli(adapter.executable, case)
+    pi_witness = None
+    if adapter_kind == "pi":
+        pi_witness = resolve_installed_pi_witness(installed_executable)
+    preflight = adapter.preflight(PreflightTask(
+        repo=repo.root, phase="code", timeout_seconds=90,
+    ))
+    assert preflight.ok, f"installed {adapter.executable} preflight failed: {preflight.code}"
+
+    provider = PodmanComposeFixtureProvider(runner=SubprocessPodmanRunner())
+    secrets = _capture_generated_secrets(provider)
+    runtime = _owned_runtime(case, repo, provider)
+    nonce = os.urandom(16).hex()
+    helper_path = repo.root / "fixture_native_agent_task.py"
+    expected_command = _native_helper_command(helper_path, nonce)
+    _assert_native_no_preexisting_receipt(
+        repo.root, evidence=None, adapter_kind=adapter_kind,
+        expected_process_identity={},
+    )
+    prompt, expected_source = _native_agent_prompt(helper_path, nonce)
+    first_bucket = case / "verify-rustfs-bucket"
+    second_bucket = case / "verify-edge-bucket"
+    first_result = case / "verify-rustfs-result"
+    second_result = case / "verify-edge-result"
+    sequence = case / "verify-sequence"
+    first_script = _s3_script(
+        case / "check-rustfs.py", "RUSTFS_", result=first_result,
+        sequence=sequence, label="1", bucket_observation=first_bucket,
+    )
+    second_script = _s3_head_script(
+        case / "check-edge.py", "EDGE_", result=second_result,
+        sequence=sequence, label="2", bucket_observation=second_bucket,
+        create_first=True,
+    )
+    checks = [f"{sys.executable} {first_script}", f"{sys.executable} {second_script}"]
+    settings = CodingSettings(
+        timeout_seconds=900, backoff=BackoffSettings(enabled=False),
+    )
+    orchestrator = _workflow_orchestrator(
+        case, repo, specs, runtime, adapter, checks, ["rustfs", "edge"],
+        coding_settings=settings,
+    )
+    coding_id = _begin(orchestrator, repo.root, "CODE")
+    observer = None
+    host_witness = None
+    try:
+        if adapter_kind == "codex":
+            observer = _CodexHostWitnessObserver(
+                checkout_root=repo.root,
+                helper_script=helper_path,
+                nonce=nonce,
+                interpreter=sys.executable,
+                secrets=secrets,
+            )
+            _install_codex_witness_observer(orchestrator, observer, coding_id)
+        with engine.single_runner(case / "state"):
+            code_result = orchestrator._coding(repo.root, "P1", "code", prompt)
+    finally:
+        if observer is not None:
+            observer.stop_and_join()
+            host_witness = observer.witness()
+    code_attempt = orchestrator.entry("P1")["execution"]
+    _finish(orchestrator)
+
+    context["code"] = "FIXTURE_QUALIFICATION_FAILED"
+    assert code_result.adapter == expected_identity["adapter"]
+    assert code_result.model == expected_identity["model"]
+    assert code_result.status == "COMPLETED" and code_result.exit_code == 0
+    assert code_result.attempt_id == coding_id
+    _assert_verified_coding_report(
+        code_result, orchestrator.artifact("P1"), pr_id="P1", phase="code",
+        fixup_number=0, attempt_id=coding_id,
+    )
+    assert code_result.tool_calls >= 1, "installed agent must perform a tool call"
+    context["code"] = "FIXTURE_PROCESS_IDENTITY_INVALID"
+    entry = orchestrator.entry("P1")
+    admissions = [
+        item for item in entry["step_attempt_admissions"]
+        if item["attempt_id"] == coding_id
+    ]
+    assert len(admissions) == 1
+    assert admissions[0]["stage"] == "CODE"
+    assert admissions[0]["step"] == "code"
+    assert admissions[0]["number"] == 1
+    assert admissions[0]["agent_identity"] == expected_identity
+    assert entry["step_attempt_counts"]["code"] == 1
+    assert code_attempt["id"] == coding_id
+    assert code_attempt["agent_identity"] == expected_identity
+    assert code_attempt["launch_state"] == "LAUNCHED"
+
+    context["code"] = "FIXTURE_OWNERSHIP_INVALID"
+    store = FixtureStore(case / "state")
+    coding_op = store.read_operation(coding_id)
+    assert coding_op is not None
+    coding_records = [store.read_instance(item) for item in coding_op["instance_ids"]]
+    assert all(record is not None for record in coding_records)
+    _assert_owned_operation_records(
+        coding_op, coding_records, ["rustfs", "edge"], stage="CODE",
+    )
+    for record in coding_records:
+        _assert_owned_resources_absent(record)
+
+    def validate_payload(payload, _evidence):
+        context["process_form"] = "UNCLASSIFIED"
+        pi_fallback = None
+        if adapter_kind == "pi":
+            pi_fallback = _pi_fallback_evidence(
+                adapter, expected_identity, code_result, case, pi_witness,
+            )
+        context["code"] = "FIXTURE_PROCESS_IDENTITY_INVALID"
+        _assert_installed_agent_binding(
+            payload, coding_op, code_attempt,
+            adapter_kind=adapter_kind,
+            checkout_root=repo.root, expected_nonce=nonce,
+            records=coding_records, expected_executable=installed_executable,
+            expected_identity=expected_identity, pi_witness=pi_witness,
+            pi_fallback=pi_fallback,
+            secrets=secrets,
+            host_witness=host_witness,
+            expected_attempt_id=coding_id,
+            expected_helper_command=expected_command,
+        )
+        context["process_form"] = _validated_process_form(
+            adapter_kind, payload, code_attempt["process"],
+        )
+
+    agent_receipt, native_evidence = _accept_and_persist_native_agent_evidence(
+        repo=repo,
+        code_result=code_result,
+        attempt_id=coding_id,
+        adapter_kind=adapter_kind,
+        expected_command=expected_command,
+        expected_nonce=nonce,
+        checkout_root=repo.root,
+        expected_identity=expected_identity,
+        expected_process_identity=code_attempt["process"],
+        base_commit=base_commit,
+        expected_source=expected_source,
+        validate_payload=validate_payload,
+    )
+    del native_evidence
+    context["process_form"] = _validated_process_form(
+        adapter_kind, agent_receipt, code_attempt["process"],
+    )
+    _check_native_agent_receipt(agent_receipt)
+    context["code"] = "FIXTURE_PROCESS_IDENTITY_INVALID"
+    receipt_file = native_agent_receipt_path(repo.root)
+    assert receipt_file.stat().st_mode & 0o077 == 0
+    assert receipt_file.parent.stat().st_mode & 0o077 == 0
+    context["code"] = "FIXTURE_OWNERSHIP_INVALID"
+    code_observations = [item["bucket"] for item in agent_receipt["fixtures"]]
+    assert len(set(code_observations)) == 2
+    with pytest.raises(AssertionError, match="owned bucket mismatch"):
+        _assert_owned_bucket_binding(coding_records[0], code_observations[1])
+
+    verify_id = _begin(orchestrator, repo.root, "VERIFY")
+    _verify(orchestrator, repo.root)
+    verify_attempt = orchestrator.entry("P1")["execution"]
+    _finish(orchestrator)
+    assert orchestrator.entry("P1")["stage"] == "PUBLISH"
+    assert orchestrator.entry("P1")["latest_verify_attempt"] == verify_id
+    assert verify_id != coding_id
+    verify_op = store.read_operation(verify_id)
+    assert verify_op is not None
+    verify_records = [store.read_instance(item) for item in verify_op["instance_ids"]]
+    assert all(record is not None for record in verify_records)
+    _assert_owned_operation_records(
+        verify_op, verify_records, ["rustfs", "edge"], stage="VERIFY",
+    )
+    assert verify_attempt["id"] == verify_id
+    assert verify_attempt["launch_state"] == "LAUNCHED"
+    assert verify_attempt["process"] == verify_op["workload"]["process"]
+    assert process_status(verify_op["workload"]["process"]) == "EXITED"
+    for record in verify_records:
+        _assert_owned_resources_absent(record)
+
+    verify_dir = case / "state" / "artifacts" / "P1" / f"verify-{verify_id}"
+    metadata_paths = sorted(verify_dir.glob("check-*.json"))
+    assert [path.name for path in metadata_paths] == ["check-0.json", "check-1.json"]
+    metadata = [json.loads(path.read_text(encoding="utf-8")) for path in metadata_paths]
+    first_observed = first_bucket.read_text(encoding="utf-8")
+    second_observed = second_bucket.read_text(encoding="utf-8")
+    _assert_native_verify_pair(
+        metadata, sequence.read_text(encoding="utf-8"),
+        first_observed, second_observed, verify_records, coding_records,
+    )
+    assert first_result.read_text(encoding="utf-8") in ("200", "204")
+    assert second_result.read_text(encoding="utf-8") == "200"
+    with pytest.raises(AssertionError, match="owned bucket mismatch"):
+        _assert_owned_bucket_binding(
+            verify_records[0], second_observed, prior_record=coding_records[0],
+        )
+    with pytest.raises(AssertionError, match="owned bucket mismatch"):
+        _assert_native_verify_pair(
+            metadata, sequence.read_text(encoding="utf-8"),
+            second_observed, first_observed, verify_records, coding_records,
+        )
+    all_instance_ids = [
+        record["instance_id"] for record in [*coding_records, *verify_records]
+    ]
+    assert len(set(all_instance_ids)) == 4
+    assert len({*code_observations, first_observed, second_observed}) == 4
+    assert verify_op["operation_id"] == verify_id
+    for record in verify_records:
+        assert record["instance_id"] not in coding_op["instance_ids"]
+        assert "cg-" + record["instance_id"] not in code_observations
+
+    assert len(secrets) == 8
+    assert len(set(secrets)) == 8
+    _assert_secrets_not_persisted(
+        secrets, case / "state", repo.root / ".git" / "codegrinder-agent",
+    )
+    for secret in secrets:
+        assert secret not in (repo.root / "src" / "qualified.py").read_text(encoding="utf-8")
+    for path in (case / "state").rglob("*"):
+        if path.is_file():
+            assert path.stat().st_mode & 0o077 == 0, f"state file is not private: {path}"
+
+    _assert_closed_public_fixture_boundary(
+        case, repo, specs, case / "roadmap.md", case / "guide.md", monkeypatch,
+    )
+
+
+def test_n21_installed_codex_complete_owned_workflow(tmp_path, monkeypatch):
+    _run_installed_agent_workflow(
+        tmp_path, monkeypatch,
+        name="n21-codex",
+        adapter=CodexCodingAdapter(),
+        expected_identity={
+            "adapter": "codex", "model": "gpt-6-sol", "reasoning_effort": "high",
+        },
+    )
+
+
+def test_n22_installed_pi_complete_owned_workflow(tmp_path, monkeypatch):
+    _run_installed_agent_workflow(
+        tmp_path, monkeypatch,
+        name="n22-pi",
+        adapter=PiAdapter(),
+        expected_identity={
+            "adapter": "pi", "provider": "deepseek",
+            "model": "deepseek-flash", "reasoning_effort": "high",
+        },
+    )
+
 
 # ---------------------------------------------------------------------------
 # FIXTURE-05-B standalone lifecycle host qualification (S15-S20)

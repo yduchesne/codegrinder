@@ -51,6 +51,8 @@ required_tests=(
   "tests/test_fixture_verify_e2e.py::test_s18_standalone_workflow_noninterference"
   "tests/test_fixture_verify_e2e.py::test_s19_standalone_external_probe_only"
   "tests/test_fixture_verify_e2e.py::test_s20_standalone_crash_and_foreign_refusal"
+  "tests/test_fixture_verify_e2e.py::test_n21_installed_codex_complete_owned_workflow"
+  "tests/test_fixture_verify_e2e.py::test_n22_installed_pi_complete_owned_workflow"
 )
 
 fail() {
@@ -322,6 +324,15 @@ run_bounded uv sync --locked --group dev >/dev/null 2>&1 \
   || fail "the locked candidate environment could not be synchronized"
 run_bounded uv run --no-sync python -c 'import codegrinder, pytest' >/dev/null 2>&1 \
   || fail "the locked candidate environment cannot import codegrinder and pytest"
+
+# Installed coding adapters and authenticated selected models are mandatory for
+# N21/N22. Never print authentication output or credentials into the gate.
+command -v codex >/dev/null 2>&1 || fail "codex is not installed"
+command -v pi >/dev/null 2>&1 || fail "pi is not installed"
+run_bounded codex login status >/dev/null 2>&1 \
+  || fail "codex authentication is unavailable"
+run_bounded pi auth check --provider deepseek --model deepseek-flash --json >/dev/null 2>&1 \
+  || fail "pi authentication/model is unavailable"
 
 if (( ! artifact_dir_set )); then
   if [[ -n "${CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE:-}" ]]; then
