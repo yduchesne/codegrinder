@@ -36,6 +36,13 @@ read-only, agent-driven roadmap assessment and preventive initial-plan gate.
 This is not yet an available CLI command. The fixture roadmap remains the
 checked-in self-hosting default.
 
+The [core metrics roadmap](docs/roadmap/metrics/CORE.md) plans local JSONL
+attempt history, LLM usage/cost accounting, size-based file rollover and
+`grind metrics` terminal visualization. These are planned capabilities, not
+currently available CLI behavior. The later [Prometheus and Grafana roadmap](docs/roadmap/metrics/GRAFANA.md)
+captures export and default-dashboard requirements; it is provisional, must
+be revised before execution, and deliberately holds every PR as `STOPPED`.
+
 ## Installation from GitHub
 
 Codegrinder is distributed directly from GitHub through `uv`. **No PyPI publication or registry credentials are needed.** Install Python first:
@@ -79,6 +86,8 @@ your first real PR. For failures, use
 - [Getting started](docs/GETTING_STARTED.md) — practical, complete first-PR walkthrough and official CLI references
 - [Installation](docs/INSTALLATION.md) — `uv` installation plus each external CLI's installation, authentication, upgrades and uninstall
 - [Roadmaps](docs/ROADMAP.md) — product-version planning, PR identifiers, execution order and the roadmap format, including [host-only verification](docs/ROADMAP.md#host-only-verification-checks)
+- [Core metrics roadmap](docs/roadmap/metrics/CORE.md) — planned local attempt records, accounting, rollover and CLI visualization
+- [Prometheus and Grafana roadmap](docs/roadmap/metrics/GRAFANA.md) — provisional future export and convenience dashboards; revision required before execution
 - [Diagnostics](docs/DIAGNOSTICS.md) — workflow overview, diagnostic categories including read-only fixture inspection, detailed inspection and troubleshooting commands
 - [Configuration](docs/CONFIGURATION.md) — `grind.toml`, models, providers, defaults, paths, overrides and logging
 - [Troubleshooting](docs/TROUBLESHOOTING.md) — authentication, models, verification failures, recovery and concurrency
