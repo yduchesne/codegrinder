@@ -23,12 +23,12 @@ coverage and fixture gates remain in force. New host-only gates belong to
 independent VERIFY and require retained pass evidence on the actual candidate.
 For all new repository-owned qualification scripts implement the version-1
 CODEGRINDER_CHECK_ARTIFACT_DIR/result.json contract and standalone operation.
-External operator acceptance (private OpenAI tunnel and actual ChatGPT
-conversation, including independent foreground relay and worker lifetimes)
-is specified in REQUIREMENTS.md. It is distinct from hosted CI and must be
-completed before declaring remote product delivery. It is not proof supplied
-by a fake client or a coding agent, and requires no real account credentials
-in CI. Check intended account eligibility with a harmless proof early.
+Delivery is limited to the standalone relay, authenticated MCP interface,
+local configuration and systemd integration. Independent real local MCP and
+installed-host process/service qualification is mandatory; no ChatGPT plugin,
+external tunnel, remote infrastructure, AI harness installation or account/
+mobile acceptance is in scope. An external client may use the MCP interface
+without becoming a Codegrinder dependency.
 -->
 
 ## RELAY-01: Establish registry and read-only Workflow inspection
@@ -187,21 +187,21 @@ Implement typed start/resume and owned Workflow interruption using the existing 
 - uv run --no-sync pytest
 - git diff --check
 
-## RELAY-06: Deliver the foreground relay daemon and private MCP interface
+## RELAY-06: Deliver the foreground relay daemon and configurable MCP interface
 
 ### Status
 pending
 
 ### Goal
-Expose the implemented relay capabilities through the foreground `grind relay` daemon itself, using an authenticated loopback MCP endpoint with Streamable HTTP over TLS (R-06, R-09, R-10; architecture sections 1, 3, 6). Implement the CLI/service startup and shutdown, local trust and tool schemas, without introducing public hosting, a second model, bespoke tunnel infrastructure or a local chat UI.
+Expose the implemented relay capabilities through the foreground `grind relay` daemon itself, using an authenticated standard Streamable HTTP MCP endpoint (R-06, R-09, R-10; architecture sections 1, 3, 6). Implement CLI/service startup and shutdown, independently configurable bind address and port, local trust and tool schemas, without introducing hosted access, product-specific client integrations, a second model or a chat UI.
 
 ### Dependencies
 - RELAY-05
 
 ### Acceptance
-- `grind relay` starts the long-lived daemon in the foreground with separate relay configuration, optional explicit `--conf`, actionable help/readiness/error output and one-instance ownership; it neither starts a Workflow nor daemonizes itself. Graceful Ctrl-C/shutdown stops accepting work, flushes relay state and leaves owned jobs/independent grind processes unaffected. Restart reconnects to existing operation records. Unit tests exercise default/explicit config, bad endpoint, duplicate daemon and shutdown behavior.
-- Bind only loopback HTTPS, verify a dedicated mutual TLS trust root and authorized client identity, map it to explicit local grant policy and fail closed for missing/untrusted/revoked identities. No credentials in tool results, logs, examples or Git; state/output quotas and policy checks are enforced by the service. Validate dependency compatibility with Python 3.14, lockfile, packaged installation, security/SBOM and documented OpenAI tunnel client HTTP/mTLS integration before selecting the MCP implementation.
-- Real local MCP client tests exercise discovery and tool invocation with typed schemas, read-only annotations only on true reads, malformed/oversized requests, policy denials and revoked credentials, bounded concurrent calls, output cursors, disconnect/reconnect, durable operation ID and no accidental cancellation on request timeout. Direct loopback protocol tests use ephemeral local credentials and real TLS; deterministic CI uses disposable data and no external account. Reject non-loopback/anonymous listeners and keep transport details outside workflow engine. Service has no authority to bypass existing runner/recovery guards.
+- `grind relay` starts the long-lived daemon in the foreground with separate relay configuration, optional explicit `--conf`, actionable help/readiness/error output and one-instance ownership; it neither starts a Workflow nor daemonizes itself. Graceful Ctrl-C/shutdown stops accepting work, flushes relay state and leaves owned jobs/independent grind processes unaffected. Restart reconnects to existing operation records. Unit tests exercise default/explicit config, independent address and port overrides, bad endpoint, duplicate daemon and shutdown behavior.
+- Define separate bind-address and port settings in relay configuration with defaults `127.0.0.1` and `8765`; prove actual default and explicit listen endpoints, IPv4/IPv6 where supported, rejection of invalid addresses and ports outside 1–65535 and actionable address-in-use failure without silent fallback. Plain HTTP is permitted only on loopback; explicit non-loopback (including wildcard) requires valid TLS configuration and operator-managed network restrictions. Fail closed before binding on invalid TLS or missing required authentication. Require bearer credentials mapped to explicit local grant policy on every MCP request/session, reject missing/invalid/revoked credentials and unsafe Origin/Host requests; no credentials in tool results, logs, examples or Git. Validate dependency compatibility with Python 3.14, lockfile, packaged installation, security/SBOM and standard Streamable HTTP interoperability before selecting the MCP implementation.
+- Real local MCP client tests exercise discovery and tool invocation with typed schemas, read-only annotations only on true reads, malformed/oversized requests, policy denials and revoked credentials, bounded concurrent calls, output cursors, disconnect/reconnect, durable operation ID and no accidental cancellation on request timeout. Direct protocol tests use ephemeral local credentials and real loopback HTTP; exercise actual TLS on an explicitly configured non-loopback test endpoint in an isolated environment and prove unsafe plain HTTP and anonymous listeners are refused. Deterministic CI uses disposable data and no external account. Keep transport details outside the workflow engine. Service has no authority to bypass existing runner/recovery guards.
 
 ### Allowed Paths
 - src/codegrinder/relay/**
@@ -234,9 +234,9 @@ Deliver first-class service-manager deployment of the existing foreground relay 
 - RELAY-06
 
 ### Acceptance
-- Ship a `codegrinder-relay.service` user-unit template, sample relay configuration and at least one shell script (proposed `scripts/relay-systemd.sh install|uninstall`) with help and actionable errors. Assets are obtainable for the exact installed Codegrinder candidate; docs describe supported installation from source or distribution. Unit invokes the same foreground `grind relay` entry point, with an absolute selected executable path and optional absolute config path, non-root identity, journal logging, bounded daemon failure restart and graceful stop. No shell activation, secrets in unit files, implicit root installation, automatic linger or remote access.
-- Installation validates prerequisites and paths, installs/reloads only its managed user unit, is repeatable, and does not enable/start without an explicit operator action; provide explicit start/stop/restart/enable/disable, status, journal, logout/linger, upgrade/reinstall instructions. Preserve existing relay configuration, keys, unrelated units and files; refuse conflicting unmanaged units. Uninstallation is repeatable, stops/disables/removes only the managed relay service and reloads the user manager; never deletes the installed CLI, configuration, credentials, state, audit/output, or interrupts independent jobs/Workflows. Document that the separately configured tunnel is not installed or controlled by this script.
-- Test CLI/path validation, rendering and systemd escaping (including spaces), script help, repeat install/uninstall, explicit activation, ownership conflicts, missing manager, failure cleanup and no unrelated modification. Implement `scripts/qualify-relay-systemd.sh` as independent host VERIFY with actual non-root systemd user manager, installed candidate, disposable unit/config/evidence and unrelated sentinel; install twice, start and observe authenticated readiness and logs, stop/restart and uninstall twice while an owned long-lived job and an independent process keep running, verify preserved state/config and foreground operation. Fail when manager prerequisites or ownership evidence are missing. Clean only owned test resources; never modify the operator's live service or automatically enable linger.
+- Ship a `codegrinder-relay.service` user-unit template, sample relay configuration and at least one shell script (proposed `scripts/relay-systemd.sh install|uninstall`) with help and actionable errors. Assets are obtainable for the exact installed Codegrinder candidate; docs describe supported installation from source or distribution. Unit invokes the same foreground `grind relay` entry point, with an absolute selected executable path and optional absolute config path, non-root identity, journal logging, bounded daemon failure restart and graceful stop. No shell activation, secrets in unit files, implicit root installation, automatic linger or external connectivity provisioning.
+- Installation validates prerequisites and paths, installs/reloads only its managed user unit, is repeatable, and does not enable/start without an explicit operator action; provide explicit start/stop/restart/enable/disable, status, journal, logout/linger, upgrade/reinstall instructions. Preserve existing relay configuration, keys, unrelated units and files; refuse conflicting unmanaged units. Uninstallation is repeatable, stops/disables/removes only the managed relay service and reloads the user manager; never deletes the installed CLI, configuration, credentials, state, audit/output, or interrupts independent jobs/Workflows. Document that the script installs/manages the relay only, preserves configured listener address/port and does not install or control any AI harness or remote infrastructure.
+- Test CLI/path validation, rendering and systemd escaping (including spaces), script help, repeat install/uninstall, explicit activation, ownership conflicts, missing manager, failure cleanup and no unrelated modification. Implement `scripts/qualify-relay-systemd.sh` as independent host VERIFY with actual non-root systemd user manager, installed candidate, disposable unit/config/evidence and unrelated sentinel; install twice, start with a disposable explicitly configured listener address/port and observe authenticated readiness and logs, verify the listener settings survive restart/reinstall, stop/restart and uninstall twice while an owned long-lived job and an independent process keep running, verify preserved state/config and foreground operation. Fail when manager prerequisites or ownership evidence are missing. Clean only owned test resources; never modify the operator's live service or automatically enable linger.
 
 ### Allowed Paths
 - examples/codegrinder-relay.service
@@ -254,25 +254,26 @@ Deliver first-class service-manager deployment of the existing foreground relay 
 - uv sync --locked --group dev
 - uv run --no-sync pre-commit run --all-files
 - uv run --no-sync pytest
-- bash -n scripts/relay-systemd.sh scripts/qualify-relay-systemd.sh
+- bash -n scripts/relay-systemd.sh
+- bash -n scripts/qualify-relay-systemd.sh
 - host-only: bash scripts/qualify-relay-systemd.sh
 - git diff --check
 
-## RELAY-08: Qualify installed relay and document private ChatGPT operation
+## RELAY-08: Qualify installed relay and document local MCP operation
 
 ### Status
 pending
 
 ### Goal
-Qualify the integrated installed CLI and Linux daemon/job lifecycle locally, and deliver operator setup and recovery instructions for Secure MCP Tunnel and ChatGPT (R-01–R-13). Use real installed grind and relay processes, actual MCP/TLS protocol, disposable Workflow inputs and deterministic agent/provider substitutes for the automated gate. Keep the separate real account-dependent ChatGPT acceptance gate explicit. No claim of a successful remote user interaction before that operator-owned demonstration.
+Qualify the integrated installed CLI, configurable MCP listener and Linux daemon/job lifecycle locally, and deliver the client-neutral relay operator guide (R-01–R-13). Use real installed grind and relay processes, an independent standards-compatible MCP client, disposable Workflow inputs and deterministic agent/provider substitutes for the automated gate. No AI harness, ChatGPT plugin, vendor-specific remote integration, external account or mobile-client qualification is in scope.
 
 ### Dependencies
 - RELAY-07
 
 ### Acceptance
-- Provide a current operator guide with foreground `grind relay` launch, the shipped systemd user service configuration and install/uninstall script running the same foreground command, user-manager/lifecycle prerequisites, private config, multiple Workflows, grant/trust model, TLS/tunnel setup/revocation, host command risks, operation handling, evidence and safe recovery. Explain optional phone compatibility check and what to do when account permissions/tunnel support are unavailable. Keep `grind.toml` default roadmap and workflow adapter config unchanged. Document separate operator-owned external acceptance steps and how to record actual pass/fail/unavailable without credentials or unverified success claims.
-- Automated CI continues existing quality gates and qualifies packaged relay CLI entry point for both isolated wheel and sdist installs. Add real local `scripts/qualify-relay-e2e.sh` as independent host VERIFY: install exact candidate in private environment, run `grind relay` in foreground under controlled harness, use real authenticated MCP client, observe two disposable Workflows including already-running standalone grind, inspect a controlled stopped attempt, issue a harmless real host diagnostic/authorized fixture-free repair and correction, resume with actual CLI and verify new Step Attempt. Use an offline deterministic harness and disposable Git/evidence; do not claim live Codex/Pi/GitHub qualification from substitutions.
-- The real host gate proves disconnect/reconnect, independent daemon shutdown/restart while owned background Workflow/job runs, denial of conflicting start and stale/replayed recovery, correct operation/exit evidence and cleanup/retention, no disruption to unrelated/external runner or host resources. Execute existing process and systemd installation/removal qualifications again, require all prescribed evidence, fail for missing host user manager/unsupported runtime. Never perform actions against production repositories or real account credentials. Explicitly distinguish code/CI/local-host qualification from the actual ChatGPT-to-tunnel-to-daemon acceptance; deliver release readiness only after operator acceptance of the latter.
+- Provide a current operator guide with foreground `grind relay` launch, the shipped systemd user service configuration and install/uninstall script running the same foreground command, user-manager/lifecycle prerequisites, private config, multiple Workflows, independently configurable bind address/port (defaults `127.0.0.1:8765`), credential provisioning/rotation/revocation, TLS requirements for non-loopback, host command risks, operation handling, evidence and safe recovery. Provide a generic local MCP connection example and troubleshooting for bind conflicts, authentication and discovery. Note that an operator-managed local AI harness or infrastructure such as Codex Remote can consume the standard MCP API; do not provide vendor-specific installation, remote pairing or account setup. Keep `grind.toml` default roadmap and workflow adapter config unchanged.
+- Automated CI continues existing quality gates and qualifies packaged relay CLI entry point for both isolated wheel and sdist installs. Add real local `scripts/qualify-relay-e2e.sh` as independent host VERIFY: install exact candidate in private environment, run `grind relay` in foreground under controlled harness, exercise the actual authenticated MCP server on the default and independently overridden bind/port settings using an independent client in an isolated test context (never stop an existing listener or commandeer its port), observe two disposable Workflows including already-running standalone grind, inspect a controlled stopped attempt, issue a harmless real host diagnostic/authorized fixture-free repair and correction, resume with actual CLI and verify new Step Attempt. Use an offline deterministic harness and disposable Git/evidence; do not claim live Codex/Pi/GitHub qualification from substitutions.
+- The real host gate proves disconnect/reconnect, independent daemon shutdown/restart while owned background Workflow/job runs, denial of conflicting start and stale/replayed recovery, correct operation/exit evidence and cleanup/retention, no disruption to unrelated/external runner or host resources. Execute existing process and systemd installation/removal qualifications again, require all prescribed evidence, fail for missing host user manager/unsupported runtime. Never perform actions against production repositories or real account credentials. Require local installed-host and systemd evidence plus all repository CI gates before declaring relay delivery; no vendor account, plugin, tunnel or remote-client acceptance gate.
 
 ### Allowed Paths
 - src/codegrinder/relay/**
