@@ -8,6 +8,8 @@ from __future__ import annotations
 from typing import Any
 
 from . import config_history, protocol_retry, publication
+from .provider_backoff import CREDIT_EXHAUSTED
+from .prompt_artifacts import fingerprint, read_snapshot
 from .coding_reports import report_path
 from .operator_resume import _validate_publication, validate_prompt
 from .recovery import worktree_snapshot
@@ -18,6 +20,8 @@ _STOPS = {
     "PiCompletionError: PI_INCOMPLETE: RETRY_OR_RUN_PENDING": ("pi", "PI_INCOMPLETE"),
     "PiCompletionError: PI_INCOMPLETE: RETRY_FAILED": ("pi", "PI_INCOMPLETE"),
     "PiCompletionError: PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL": ("pi", "PI_INCOMPLETE"),
+    "PiCompletionError: PROVIDER_CREDIT_EXHAUSTED: ASSISTANT_NOT_SUCCESSFUL": ("pi", CREDIT_EXHAUSTED),
+    "PiCompletionError: PROVIDER_CREDIT_EXHAUSTED: RETRY_FAILED": ("pi", CREDIT_EXHAUSTED),
     "PiAdapterError: CODING_REPORT_EMPTY": ("pi", "CODING_REPORT_EMPTY"),
     "CodexCodingError: CODEX_CODING_REPORT_MISSING": ("codex", "CODEX_CODING_REPORT_MISSING"),
     "PiAdapterError: PI_TIMEOUT": ("pi", "PI_TIMEOUT"),
@@ -33,7 +37,10 @@ _OPERATOR_STOPS = {
 }
 
 
-def _candidate(entry: dict, stops: dict) -> bool:
+_ASSISTANT_FAILURE = "PiCompletionError: PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL"
+
+
+def _candidate(entry: dict, stops: dict, *, legacy_credit: bool = False) -> bool:
     record = entry.get("execution")
     pending = entry.get("pending_coding_recovery")
     reason = pending.get("reason") if isinstance(pending, dict) else entry.get("stopped_reason")
@@ -47,12 +54,54 @@ def _candidate(entry: dict, stops: dict) -> bool:
             # terminal policy rejection. Do not reinterpret contradictory evidence.
             and (record.get("reason_code") not in ("PI_TIMEOUT", "CODEX_CODING_TIMEOUT")
                  or record.get("provider_failure") is None)
-            and (reason != "PiCompletionError: PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL"
+            and (record["reason_code"] != CREDIT_EXHAUSTED
+                 or isinstance(record.get("provider_failure"), dict)
+                 and record["provider_failure"].get("code") == CREDIT_EXHAUSTED
+                 and record["provider_failure"].get("stop_reason") == reason)
+            and (reason != _ASSISTANT_FAILURE
+                 or legacy_credit and record.get("provider_failure") is None
                  or isinstance(record.get("provider_failure"), dict)
                  and record["provider_failure"].get("stop_reason") == reason
                  and record["provider_failure"].get("code") in (
                      "PROVIDER_UNAVAILABLE", "PROVIDER_RATE_LIMITED", "PROVIDER_TIMEOUT", "PROVIDER_CONNECTION_FAILED",
+                     CREDIT_EXHAUSTED,
                  )))
+
+
+def legacy_credit_candidate(entry: dict) -> bool:
+    """Shape only: an older terminal failure needs private transcript proof."""
+    record = entry.get("execution")
+    return (isinstance(record, dict) and record.get("provider_failure") is None
+            and _candidate(entry, {_ASSISTANT_FAILURE: _STOPS[_ASSISTANT_FAILURE]}, legacy_credit=True))
+
+
+def credit_failure(entry: dict) -> bool:
+    record = entry.get("execution")
+    info = record.get("provider_failure") if isinstance(record, dict) else None
+    return isinstance(info, dict) and info.get("code") == CREDIT_EXHAUSTED
+
+
+def _credit_proof(orch: Any, pid: str, entry: dict, revision: int, reason: str) -> dict:
+    """Reparse the exact attempt's root Pi events; never trust prose or a status alone."""
+    from .adapters.pi import credit_failure_from_transcript
+
+    record = entry["execution"]
+    identity = config_history.historical_agent(orch.state, record, "code")
+    info = record.get("provider_failure")
+    if (identity.get("adapter") != "pi"
+            or info is not None and info != {
+                "code": CREDIT_EXHAUSTED, "identity": identity, "stop_reason": reason}):
+        raise ValueError("CODING_CREDIT_IDENTITY_MISMATCH")
+    phase = "fixup" if record["stage"] == "CODE_FIXUP" else "code"
+    path = orch.artifact(pid) / f"{phase}-{revision}-{record['id']}.stdout"
+    if path.resolve() != path:
+        raise ValueError("CODING_CREDIT_TRANSCRIPT_INVALID")
+    data = read_snapshot(path, limit=128 * 1024 * 1024)
+    subtype = credit_failure_from_transcript(data, provider=identity["provider"], model=identity["model"])
+    if (subtype is not None and (reason == f"PiCompletionError: {CREDIT_EXHAUSTED}: {subtype}"
+                                or reason == _ASSISTANT_FAILURE and subtype == "ASSISTANT_NOT_SUCCESSFUL")):
+        return {"code": CREDIT_EXHAUSTED, "transcript": fingerprint(data)}
+    raise ValueError("CODING_CREDIT_EXHAUSTION_NOT_PROVEN")
 
 
 def operator_candidate(entry: dict) -> bool:
@@ -147,7 +196,7 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
     explicit = operator_candidate(entry)
     if explicit and correction is None:
         raise ValueError("RESUME_CODING_CORRECTION_REQUIRED: inspect the failure and supply revised instructions")
-    if not (candidate(entry) or explicit):
+    if not (candidate(entry) or explicit or legacy_credit_candidate(entry)):
         raise ValueError("CODING_RECOVERY_STOP_INVALID")
     if correction is not None and not explicit:
         raise ValueError("RESUME_CODING_CORRECTION_UNEXPECTED")
@@ -181,6 +230,9 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
             raise ValueError("CODING_RECOVERY_CORRECTION_INVALID")
         correction_text = validate_prompt(correction).decode("utf-8")
     _check_inputs(orch, pid, entry, manifest, revision, stops[reason][0])
+    credit = None
+    if credit_failure(entry) or legacy_credit_candidate(entry):
+        credit = _credit_proof(orch, pid, entry, revision, reason)
     current = _worktree(orch, pr, entry)
     changed = current != record["baseline"]
     replan = changed or operator
@@ -189,6 +241,8 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
         orch._check_attempt_budget(pid, "plan")
     orch._check_attempt_budget(pid, "review")
     admission = {"attempt_id": aid, "reason": reason, "snapshot": current, "target": target}
+    if credit is not None:
+        admission["credit_exhaustion"] = credit
     source = "interrupted_coding"
     summary = _summary(record)
     findings = _findings()

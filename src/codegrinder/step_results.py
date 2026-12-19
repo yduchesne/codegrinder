@@ -118,6 +118,8 @@ def execution_error(exc: Exception) -> tuple[str, str]:
         return "PROTOCOL", code
     if code == "ADAPTER_PREFLIGHT_FAILED":
         return preflight_failure_category(preflight_failure_reason(msg) or "UNKNOWN_ERROR"), code
+    if code == "PROVIDER_CREDIT_EXHAUSTED":
+        return "ENVIRONMENT", code
     if code.startswith((
         "PI_FAILED", "PI_LAUNCH", "PI_TIMEOUT", "CODEX_FAILED", "CODEX_CODING_TIMEOUT",
         "COMMAND_FAILED", "CI_STATUS_UNAVAILABLE", "ADAPTER_PREFLIGHT",

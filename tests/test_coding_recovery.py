@@ -33,6 +33,10 @@ CODEX_EMPTY = "CodexCodingError: CODEX_CODING_REPORT_MISSING"
 CODEX_TURN_FAILED = "CodexCodingError: CODEX_CODING_TURN_FAILED"
 ABORTED = "PiCompletionError: PI_INCOMPLETE: ABORTED"
 PI_TIMEOUT = "PiAdapterError: PI_TIMEOUT"
+ASSISTANT_FAILURE = "PiCompletionError: PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL"
+CREDIT = "PiCompletionError: PROVIDER_CREDIT_EXHAUSTED: ASSISTANT_NOT_SUCCESSFUL"
+BALANCE_ERROR = ('402: {"message":"Insufficient Balance (request_id: test-id)",'
+                 '"type":"insufficient_balance_error","param":null,"code":"insufficient_balance_error"}')
 CODEX_TIMEOUT = "CodexCodingError: CODEX_CODING_TIMEOUT"
 
 
@@ -138,6 +142,11 @@ class Scenario:
             events = (event({"type": "thread.started", "thread_id": "failed-thread"})
                       + event({"type": "turn.started"})
                       + event({"type": "turn.failed", "error": {"message": failure_message}}))
+        elif reason in (CREDIT, ASSISTANT_FAILURE):
+            events = (line({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "error", "provider": self.coder.provider,
+                "model": self.coder.model, "errorMessage": failure_message,
+            }}) + line({"type": "agent_settled", "aborted": False}))
         elif reason == ABORTED:
             events = line({"type": "agent_settled", "aborted": True})
         elif reason in (PI_TIMEOUT, CODEX_TIMEOUT):
@@ -207,6 +216,104 @@ def test_run_continues_same_pr(scenario, reason, published, partial):
     assert (scenario.wt / "src/file.py").read_text().splitlines() == expected
     if published:
         assert engine.git(scenario.wt, "rev-parse", "HEAD^") == before["published_head"]
+
+
+@pytest.mark.parametrize("legacy,published,partial", [
+    (False, False, False), (False, True, True), (True, True, False), (True, True, True),
+])
+def test_provider_credit_exhaustion_recovery(scenario, legacy, published, partial):
+    # Model the actual previous adapter version, without rewriting its audit.
+    scenario.context = replace(scenario.context, coding_settings=CodingSettings(BackoffSettings(enabled=True)))
+    if legacy:
+        with patch("codegrinder.adapters.pi.classify_provider_error", return_value=None):
+            before = scenario.stop(ASSISTANT_FAILURE, published=published, partial=partial,
+                                   failure_message=BALANCE_ERROR)
+    else:
+        before = scenario.stop(CREDIT, published=published, partial=partial,
+                               failure_message=BALANCE_ERROR)
+    record = before["execution"]
+    assert "provider_backoff" not in before
+    assert record["reason_code"] == ("PI_INCOMPLETE" if legacy else "PROVIDER_CREDIT_EXHAUSTED")
+    assert record["step_result"]["failure_category"] == ("PROTOCOL" if legacy else "ENVIRONMENT")
+    hint = recovery_guidance.entry_hint(PID, before)
+    if legacy:
+        assert record.get("provider_failure") is None
+        assert hint.code == "PI_TERMINAL_EVIDENCE_REQUIRED"
+    else:
+        assert record["provider_failure"]["code"] == "PROVIDER_CREDIT_EXHAUSTED"
+        assert hint.code == "PROVIDER_CREDIT_EXHAUSTED"
+        assert hint.command() == "grind run"
+    from codegrinder.coding_diagnostics import diagnose
+    diagnostic = diagnose(scenario.context.state_dir, PID)
+    assert diagnostic["classification"] == "PROVIDER_CREDIT_EXHAUSTED"
+    assert diagnostic["admission"] == "NO_AUTHORIZATION"
+    assert diagnostic["provider_notice"] is None
+    assert "test-id" not in json.dumps(diagnostic)
+    audit = scenario.audit.read_bytes()
+    # Even with exponential backoff enabled, billing recovery must never sleep/probe in a backoff window.
+    scenario.context = replace(scenario.context, coding_settings=CodingSettings(BackoffSettings(enabled=True)))
+    again = scenario.worker()
+    with patch.object(provider_backoff, "await_provider", side_effect=AssertionError("billing backoff")):
+        assert again.run() == 0
+    entry = again.entry(PID)
+    assert entry["stage"] == "DONE"
+    assert scenario.audit.read_bytes() == audit
+    assert entry["step_attempt_counts"]["code"] == before["step_attempt_counts"]["code"] + 1
+    assert entry["step_attempt_counts"]["plan"] == before["step_attempt_counts"]["plan"] + int(partial)
+    assert [r["stage"] for r in entry["step_results"][len(before["step_results"]):]] == (
+        (["REPLAN"] if partial else []) + ["CODE_FIXUP" if published else "CODE",
+                                          "VERIFY", "PUBLISH", "REVIEW", "WAIT_CI", "WAIT_MERGE"])
+    expected = (["published"] if published else []) + (["partial"] if partial else []) + ["finished"]
+    assert (scenario.wt / "src/file.py").read_text().splitlines() == expected
+
+
+@pytest.mark.parametrize("modify", [False, True])
+def test_interrupted_credit_admission_revalidates_transcript(scenario, modify):
+    with patch("codegrinder.adapters.pi.classify_provider_error", return_value=None):
+        before = scenario.stop(ASSISTANT_FAILURE, published=True, partial=True, failure_message=BALANCE_ERROR)
+    audit = scenario.audit.read_bytes()
+    admitted = scenario.worker()
+    admitted.recover_interrupted()
+    assert admitted.entry(PID)["stage"] == "REPLAN"
+    receipt = admitted.entry(PID)["pending_coding_recovery"]["credit_exhaustion"]
+    transcript = admitted.artifact(PID) / f"fixup-1-{before['execution']['id']}.stdout"
+    assert receipt["transcript"]["size_bytes"] == transcript.stat().st_size
+    if modify:
+        # Still valid terminal evidence, but no longer the bytes already admitted.
+        with transcript.open("ab") as output:
+            output.write(b"\n")
+    again = scenario.worker()
+    assert again.run() == (2 if modify else 0)
+    assert again.entry(PID)["step_attempt_counts"]["code"] == before["step_attempt_counts"]["code"] + int(not modify)
+    assert scenario.audit.read_bytes() == audit
+
+
+@pytest.mark.parametrize("failure", [
+    '402: {"type":"policy_violation","message":"Insufficient Balance"}',
+    '402: {"type":"insufficient_balance_error","message":"This content was flagged for possible cybersecurity risk."}',
+    "unknown error",
+])
+def test_unproven_legacy_credit_failure_cannot_resume(scenario, failure):
+    before = scenario.stop(ASSISTANT_FAILURE, failure_message=failure)
+    audit = scenario.audit.read_bytes()
+    again = scenario.worker()
+    assert again.run() == 2
+    assert again.entry(PID)["stage"] == "STOPPED"
+    assert again.entry(PID)["step_attempt_counts"] == before["step_attempt_counts"]
+    assert scenario.audit.read_bytes() == audit
+
+
+def test_legacy_credit_missing_transcript_cannot_resume(scenario):
+    with patch("codegrinder.adapters.pi.classify_provider_error", return_value=None):
+        before = scenario.stop(ASSISTANT_FAILURE, failure_message=BALANCE_ERROR)
+    worker = scenario.workers[-1]
+    (worker.artifact(PID) / f"code-0-{before['execution']['id']}.stdout").unlink()
+    audit = scenario.audit.read_bytes()
+    again = scenario.worker()
+    assert again.run() == 2
+    assert again.entry(PID)["stage"] == "STOPPED"
+    assert again.entry(PID)["step_attempt_counts"] == before["step_attempt_counts"]
+    assert scenario.audit.read_bytes() == audit
 
 
 @pytest.mark.parametrize("reason,published,partial,legacy", [

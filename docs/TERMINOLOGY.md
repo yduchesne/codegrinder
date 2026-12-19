@@ -155,6 +155,12 @@ failure can enter **provider backoff**, a durable, elapsed-time-bounded
 wait with exponential retry delays and no automatic provider substitution.
 Normal locked evidence checks still govern continuation.
 
+**Provider credit exhaustion** (`PROVIDER_CREDIT_EXHAUSTED`): A positively
+identified provider insufficient-balance rejection. Distinct from transient
+provider backoff, it requires operator replenishment and a fresh ordinary
+run with the usual recovery and qualification evidence checks; it does not
+authorize a retry of an unknown terminal failure.
+
 
 **Reasoning effort** (`reasoning_effort`): Codegrinder's shared,
 vendor-neutral configuration key for how much reasoning an agent is

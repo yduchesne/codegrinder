@@ -90,6 +90,7 @@ package never authenticates them.
 | `PI_PROBE_*` | Pi terminal evidence is missing, aborted, invalid, still retrying, or otherwise inconsistent | The suffix identifies the failed completion check; inspect the actual terminal events |
 | `MODEL_THINKING_MISMATCH` | Pi reported a different effective thinking level | Check the reported level and the selected model's reasoning settings |
 | `MODEL_SELECTION_MISMATCH` | Pi responded with a different provider/model than requested | Choose an **exact** available ID; Pi can resolve fuzzy names, but Codegrinder refuses substitutions |
+| `PROVIDER_CREDIT_EXHAUSTED` | Explicit provider insufficient-balance response | Replenish credits, then repeat normal execution; no automatic backoff |
 | `MODEL_PROBE_TIMEOUT` | Model probe timed out after the authentication check | Automatically wait for bounded backoff when enabled; inspect connectivity/provider availability and system load if exhausted; do not assume coding failed |
 | `AUTHENTICATION_CHECK_TIMEOUT` | Authentication subprocess timed out before model probing | Inspect the CLI authentication command separately |
 | `HARNESS_EXECUTION_FAILED` | Agent subprocess could not execute | Check executable permissions, working environment, and OS diagnostics |
@@ -166,7 +167,7 @@ the two; exit code alone is not the step-outcome taxonomy.
 ### Recover a failed coding attempt
 
 Run `grind explain` in the original checkout. If it shows
-`CODING_RECOVERY_PENDING`, restore provider availability if necessary and
+`CODING_RECOVERY_PENDING` or `PROVIDER_CREDIT_EXHAUSTED`, restore provider availability or balance if necessary and
 run `grind run`. Keep the existing state, worktree, PR and original guide
 file. With the roadmap configured in `grind.toml`, no other arguments are
 needed when the [saved guide can be verified](CONFIGURATION.md#reusing-a-guide-on-restart).
@@ -177,6 +178,7 @@ one of these outcomes.
 
 | Saved error | What happened |
 | --- | --- |
+| `PROVIDER_CREDIT_EXHAUSTED` | Pi received a recognized explicit insufficient-balance response; replenish credits before restarting. |
 | `PI_INCOMPLETE: RETRY_FAILED` | Pi ended its retry sequence unsuccessfully. Raw provider details stay in private artifacts. |
 | `PI_INCOMPLETE: RETRY_OR_RUN_PENDING` | Older versions also reported exhausted retries this way. Codegrinder must establish that the process exited. |
 | `CODING_REPORT_EMPTY` from Pi or `CODEX_CODING_REPORT_MISSING` from Codex | The agent did not return a usable final report. Local edits may still exist. |
@@ -195,6 +197,43 @@ attempt-based routing still applies. If a budget is exhausted, increase
 the affected step's `max_attempts` within the supported limits and run again.
 A repeated coding failure stops for another operator restart. There is no
 automatic provider switch based on the error.
+
+#### Resume after provider credit exhaustion
+
+An explicit Pi/DeepSeek HTTP 402 response with the
+`insufficient_balance_error` identifier and matching insufficient-balance
+message is `PROVIDER_CREDIT_EXHAUSTED`, an environmental failure, not a
+transient provider outage or a rejected implementation. It stops without
+automatic backoff, provider substitution or a corrective prompt. A
+preflight credit failure also stops without consuming an agent attempt.
+
+Replenish the provider account and resume with the original checkout,
+configuration, roadmap, worktree and state:
+
+```bash
+grind run --conf out/grind.toml
+```
+
+Use the configuration file appropriate to your workflow; no
+`grind resume`, prompt, `--force`, or state edits are required. An older
+`PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL` checkpoint without classified
+provider metadata may report `PI_TERMINAL_EVIDENCE_REQUIRED`. Run
+`grind diagnose --pr PR_ID --local-only` (with the original configuration)
+to inspect the retained terminal evidence. If diagnostics report
+`PROVIDER_CREDIT_EXHAUSTED`, replenish and run as above.
+
+Under the runner lock, recovery checks the original failed journal and
+historical agent identity, process exit, pinned inputs and worktree/PR
+identity as usual. It reparses the attempt-specific private Pi stdout
+through the root completion contract, requiring the same terminal failure
+and explicit recognized provider error. This does not execute the transcript
+or contact the provider. Historical transcripts were not originally pinned;
+the admitted recovery receipt records the observed transcript digest and
+size, revalidated if recovery itself is interrupted. Old journals remain
+unchanged. Missing, malformed, contradictory, unrecognized, or non-root
+terminal evidence cannot authorize credit recovery. Other provider
+restrictions remain subject to the existing safeguards. A new attempt still
+requires ordinary budget and qualification gates.
 
 #### Resume after a coding deadline expires
 

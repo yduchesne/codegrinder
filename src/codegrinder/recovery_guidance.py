@@ -279,6 +279,11 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
     if coding_recovery.candidate(entry):
         message = ("After resolving the coding failure, run again. Preserve the worktree and state. "
                    "Codegrinder retries coding against the same plan or replans partial edits.")
+        if coding_recovery.credit_failure(entry):
+            return RecoveryHint("run", "PROVIDER_CREDIT_EXHAUSTED",
+                                "Replenish the provider balance, then run again. Preserve state and the worktree; "
+                                "the original terminal evidence must be revalidated. No automatic backoff.",
+                                pid, stage, "PENDING (live coding recovery checks required)")
         if isinstance(record, dict) and record.get("reason_code") in ("PI_TIMEOUT", "CODEX_CODING_TIMEOUT"):
             message = ("The coding invocation exceeded its local deadline. Inspect the retained failure; "
                        "if needed increase steps.code.timeout_seconds in grind.toml (or your --conf file), "
@@ -286,6 +291,11 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                        "Codegrinder retries the same plan or replans partial edits; no provider failover.")
         return RecoveryHint("run", "CODING_RECOVERY_PENDING", message,
                             pid, stage, "PENDING (run must verify the failed coding attempt, PR and worktree)")
+    if coding_recovery.legacy_credit_candidate(entry):
+        return manual("PI_TERMINAL_EVIDENCE_REQUIRED",
+                      "Inspect the private terminal evidence. If it explicitly reports insufficient provider balance, "
+                      "replenish credits and run again; ordinary run validates the exact historical transcript before "
+                      "admitting recovery. Unknown failures remain stopped.", pid, stage)
     if protocol_retry.candidate(entry):
         return RecoveryHint("run", "PROTOCOL_RETRY_PENDING",
                             "Retry normal execution; the rejected structured response is preserved and the same stage is revalidated.",

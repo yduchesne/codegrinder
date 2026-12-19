@@ -489,3 +489,11 @@ above that threshold logs `CONVERGENCE_REASSESSMENT` with its Correction Cycle
 number. The threshold is not a pass/fail result or an additional agent attempt.
 Inspect the pinned feedback, review-plan and plan-attempt artifacts for the actual
 source-backed diagnosis and corrective design.
+
+
+For Pi coding attempts, `grind diagnose --pr PR_ID --local-only` can report
+`PROVIDER_CREDIT_EXHAUSTED` when retained root terminal events establish
+the recognized insufficient-balance response, including legacy checkpoints.
+This reports a provider billing classification without echoing the raw
+message, request ID or other private transcript content. It remains advisory
+only (`NO_AUTHORIZATION`); ordinary locked recovery revalidates the evidence.
