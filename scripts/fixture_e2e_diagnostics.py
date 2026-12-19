@@ -24,10 +24,26 @@ from fixture_e2e_schema import (
     EXCEPTION_TYPES,
     FIXTURE_ERROR_CODES,
     FIXTURE_PHASES,
+    HELPER_FAILURE_CODES,
+    HELPER_FAILURE_ID_POSITIONS,
     MAX_DIAGNOSTIC_BYTES,
+    MAX_FAILURE_IDS,
     MAX_FRAMES,
     MAX_REASON_CHARS,
     MAX_SOURCE_LINE,
+    NATIVE_EVIDENCE_COMPLETENESS,
+    NATIVE_EVIDENCE_KEYS,
+    NATIVE_EXIT_CODE_MAX,
+    NATIVE_EXIT_CODE_MIN,
+    NATIVE_HELPER_MATCH_COUNTS,
+    NATIVE_PERSISTENCE_STATES,
+    NATIVE_TERMINAL_OUTCOMES,
+    NATIVE_WITNESS_KEYS,
+    NATIVE_WITNESS_NAMESPACE_MODES,
+    NATIVE_WITNESS_REASON_CODES,
+    NATIVE_WITNESS_STATUSES,
+    PROCESS_FORMS,
+    native_witness_combination_valid,
     REPOSITORY_ROOTS,
 )
 from fixture_child_diagnostics import (
@@ -249,6 +265,99 @@ def _valid_code(value: object) -> str | None:
     return value if isinstance(value, str) and value in FIXTURE_ERROR_CODES else None
 
 
+def _valid_process_form(value: object) -> str | None:
+    return value if isinstance(value, str) and value in PROCESS_FORMS else None
+
+
+def _valid_failure_ids(value: object) -> list[str] | None:
+    if not isinstance(value, list) or len(value) > MAX_FAILURE_IDS:
+        return None
+    previous = -1
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            return None
+        position = HELPER_FAILURE_ID_POSITIONS.get(item)
+        if position is None or position <= previous:
+            return None
+        previous = position
+        result.append(item)
+    return result
+
+
+def _valid_native_evidence(value: object) -> dict[str, object] | None:
+    if not isinstance(value, dict) or set(value) != NATIVE_EVIDENCE_KEYS:
+        return None
+    if not isinstance(value["evidence_complete"], str) or (
+        value["evidence_complete"] not in NATIVE_EVIDENCE_COMPLETENESS
+    ):
+        return None
+    if not isinstance(value["helper_match_count"], str) or (
+        value["helper_match_count"] not in NATIVE_HELPER_MATCH_COUNTS
+    ):
+        return None
+    if not isinstance(value["terminal_outcome"], str) or (
+        value["terminal_outcome"] not in NATIVE_TERMINAL_OUTCOMES
+    ):
+        return None
+    if not isinstance(value["host_persistence"], str) or (
+        value["host_persistence"] not in NATIVE_PERSISTENCE_STATES
+    ):
+        return None
+    exit_code = value["terminal_exit_code"]
+    if exit_code is not None and (
+        type(exit_code) is not int
+        or not NATIVE_EXIT_CODE_MIN <= exit_code <= NATIVE_EXIT_CODE_MAX
+    ):
+        return None
+    failure_code = value["helper_failure_code"]
+    if failure_code is not None and (
+        not isinstance(failure_code, str)
+        or failure_code not in HELPER_FAILURE_CODES
+    ):
+        return None
+    failure_ids = _valid_failure_ids(value["failure_ids"])
+    if failure_ids is None:
+        return None
+    if failure_ids and (
+        value["evidence_complete"] != "COMPLETE"
+        or value["helper_match_count"] != "ONE"
+        or value["terminal_outcome"] != "FAILURE"
+        or failure_code is None
+    ):
+        return None
+    return {
+        "evidence_complete": str(value["evidence_complete"]),
+        "helper_match_count": str(value["helper_match_count"]),
+        "terminal_outcome": str(value["terminal_outcome"]),
+        "terminal_exit_code": exit_code,
+        "helper_failure_code": failure_code,
+        "host_persistence": str(value["host_persistence"]),
+        "failure_ids": failure_ids,
+    }
+
+
+def _valid_native_witness(value: object) -> dict[str, str] | None:
+    if not isinstance(value, dict) or set(value) != NATIVE_WITNESS_KEYS:
+        return None
+    status = value["status"]
+    mode = value["namespace_mode"]
+    reason = value["reason_code"]
+    if not isinstance(status, str) or status not in NATIVE_WITNESS_STATUSES:
+        return None
+    if not isinstance(mode, str) or mode not in NATIVE_WITNESS_NAMESPACE_MODES:
+        return None
+    if not isinstance(reason, str) or reason not in NATIVE_WITNESS_REASON_CODES:
+        return None
+    if not native_witness_combination_valid(status, mode, reason):
+        return None
+    return {
+        "status": status,
+        "namespace_mode": mode,
+        "reason_code": reason,
+    }
+
+
 def _operation_evidence(item: pytest.Item) -> tuple[str | None, str | None]:
     case = item.funcargs.get("case")
     attempt_id = item.funcargs.get("attempt_id")
@@ -294,6 +403,9 @@ def _build_record(
         reason = override
     exception_type = _exception_type(exc)
     fixture_phase, error_code = _lifecycle_evidence(exc, item)
+    process_form = _valid_process_form(getattr(exc, "process_form", None))
+    native_evidence = _valid_native_evidence(getattr(exc, "native_evidence", None))
+    native_witness = _valid_native_witness(getattr(exc, "native_witness", None))
     case_id = report.nodeid.rsplit("::", 1)[-1]
     if _CASE_ID.fullmatch(case_id) is None:
         raise RuntimeError("case identity is invalid")
@@ -309,8 +421,13 @@ def _build_record(
         "frames": [{"file": name, "line": number} for name, number in frames],
         "fixture_phase": fixture_phase,
         "error_code": error_code,
+        "process_form": process_form,
         "cause": _cause_record(item, exc),
     }
+    if native_evidence is not None:
+        record["native_evidence"] = native_evidence
+    if native_witness is not None:
+        record["native_witness"] = native_witness
     if child is not None:
         record["child"] = child.payload()
     return record
@@ -352,6 +469,33 @@ def _safe_summary(record: dict[str, object]) -> str:
         parts.append(f"fixture_phase={record.get('fixture_phase')}")
     if record.get("error_code") is not None:
         parts.append(f"error_code={record.get('error_code')}")
+    if record.get("process_form") is not None:
+        parts.append(f"process_form={record.get('process_form')}")
+    native = record.get("native_evidence")
+    if isinstance(native, dict):
+        failure_ids = native.get("failure_ids")
+        ids_text = (
+            ",".join(failure_ids)
+            if isinstance(failure_ids, list) and failure_ids else "NONE"
+        )
+        parts.append(
+            "native_evidence="
+            f"{native.get('evidence_complete')},"
+            f"{native.get('helper_match_count')},"
+            f"{native.get('terminal_outcome')},"
+            f"exit={native.get('terminal_exit_code')},"
+            f"helper={native.get('helper_failure_code')},"
+            f"persistence={native.get('host_persistence')},"
+            f"failure_ids={ids_text}"
+        )
+    witness = record.get("native_witness")
+    if isinstance(witness, dict):
+        parts.append(
+            "native_witness="
+            f"{witness.get('status')},"
+            f"{witness.get('namespace_mode')},"
+            f"{witness.get('reason_code')}"
+        )
     cause = record.get("cause")
     if isinstance(cause, dict):
         parts.append(f"cause_exception={cause.get('exception_type')}")

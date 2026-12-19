@@ -36,12 +36,28 @@ from fixture_e2e_schema import (
     EXCEPTION_TYPES,
     FIXTURE_ERROR_CODES,
     FIXTURE_PHASES,
+    HELPER_FAILURE_CODES,
+    HELPER_FAILURE_ID_POSITIONS,
     MAX_DIAGNOSTIC_BYTES,
+    MAX_FAILURE_IDS,
     MAX_FRAMES,
     MAX_GATE_SECONDS,
     MAX_REASON_CHARS,
     MAX_RECEIPT_SUMMARY_CHARS,
     MAX_SOURCE_LINE,
+    NATIVE_EVIDENCE_COMPLETENESS,
+    NATIVE_EVIDENCE_KEYS,
+    NATIVE_EXIT_CODE_MAX,
+    NATIVE_EXIT_CODE_MIN,
+    NATIVE_HELPER_MATCH_COUNTS,
+    NATIVE_PERSISTENCE_STATES,
+    NATIVE_TERMINAL_OUTCOMES,
+    NATIVE_WITNESS_KEYS,
+    NATIVE_WITNESS_NAMESPACE_MODES,
+    NATIVE_WITNESS_REASON_CODES,
+    NATIVE_WITNESS_STATUSES,
+    PROCESS_FORMS,
+    native_witness_combination_valid,
     REPOSITORY_ROOTS,
 )
 
@@ -72,13 +88,26 @@ _ENVIRONMENT_DIAGNOSTIC_CODES = {
     "FIXTURE_PROVIDER_UNAVAILABLE": "GATE_PREREQUISITE_FAILED",
     "FIXTURE_SOURCE_UNAVAILABLE": "GATE_PREREQUISITE_FAILED",
     "FIXTURE_CONFIG_INVALID": "GATE_PREREQUISITE_FAILED",
+    "FIXTURE_S3_TRANSPORT_FAILURE": "GATE_PREREQUISITE_FAILED",
+    "FIXTURE_HOST_PERSISTENCE_FAILED": "GATE_REPORT_FAILED",
     "FIXTURE_WORKLOAD_LAUNCH_FAILED": "GATE_PROCESS_FAILURE",
     "FIXTURE_TIMEOUT": "GATE_TIMEOUT",
     "FIXTURE_INTERRUPTED": "GATE_SIGNALED",
 }
+_UNKNOWN_DIAGNOSTIC_CODES = frozenset({
+    "FIXTURE_AGENT_RECEIPT_MISSING",
+    "FIXTURE_NATIVE_EVIDENCE_MISSING",
+    "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+    "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+    "FIXTURE_NATIVE_WITNESS_INCOMPLETE",
+})
 _RECORD_KEYS = frozenset({
     "case_id", "node_id", "phase", "exception_type", "reason", "location",
     "file", "line", "frames", "fixture_phase", "error_code",
+})
+_OPTIONAL_RECORD_KEYS = frozenset({
+    "process_form", "native_evidence", "cause", "child",
+    "native_witness",
 })
 _SAFE_STDOUT = re.compile(r"[^A-Za-z0-9_ .(){}\[\],:;=+\-*/%<>!&|^~?@#\\]")
 
@@ -98,6 +127,24 @@ class CauseDiagnostic:
 
 
 @dataclass(frozen=True)
+class NativeEvidence:
+    evidence_complete: str
+    helper_match_count: str
+    terminal_outcome: str
+    terminal_exit_code: int | None
+    helper_failure_code: str | None
+    host_persistence: str
+    failure_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class NativeWitness:
+    status: str
+    namespace_mode: str
+    reason_code: str
+
+
+@dataclass(frozen=True)
 class Diagnostic:
     node_id: str
     case_id: str
@@ -110,8 +157,11 @@ class Diagnostic:
     frames: tuple[tuple[str, int], ...]
     fixture_phase: str | None
     error_code: str | None
+    process_form: str | None = None
+    native_evidence: NativeEvidence | None = None
     cause: CauseDiagnostic | None = None
     child: ChildDiagnostic | None = None
+    native_witness: NativeWitness | None = None
 
 
 @dataclass(frozen=True)
@@ -291,11 +341,98 @@ def _validate_cause(value: object) -> CauseDiagnostic | None:
     return CauseDiagnostic(exception_type, reason, location, file, line, tuple(frames))
 
 
+def _validate_failure_ids(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list) or len(value) > MAX_FAILURE_IDS:
+        raise ReportError("diagnostic failure IDs are malformed")
+    previous = -1
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ReportError("diagnostic failure IDs are malformed")
+        position = HELPER_FAILURE_ID_POSITIONS.get(item)
+        if position is None or position <= previous:
+            raise ReportError("diagnostic failure IDs are invalid or out of order")
+        previous = position
+        result.append(item)
+    return tuple(result)
+
+
+def _validate_native_evidence(value: object) -> NativeEvidence | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != NATIVE_EVIDENCE_KEYS:
+        raise ReportError("diagnostic native evidence is malformed")
+    if not isinstance(value["evidence_complete"], str) or (
+        value["evidence_complete"] not in NATIVE_EVIDENCE_COMPLETENESS
+    ):
+        raise ReportError("diagnostic native evidence completeness is invalid")
+    if not isinstance(value["helper_match_count"], str) or (
+        value["helper_match_count"] not in NATIVE_HELPER_MATCH_COUNTS
+    ):
+        raise ReportError("diagnostic helper match count is invalid")
+    if not isinstance(value["terminal_outcome"], str) or (
+        value["terminal_outcome"] not in NATIVE_TERMINAL_OUTCOMES
+    ):
+        raise ReportError("diagnostic terminal outcome is invalid")
+    if not isinstance(value["host_persistence"], str) or (
+        value["host_persistence"] not in NATIVE_PERSISTENCE_STATES
+    ):
+        raise ReportError("diagnostic host persistence is invalid")
+    exit_code = value["terminal_exit_code"]
+    if exit_code is not None and (
+        type(exit_code) is not int
+        or not NATIVE_EXIT_CODE_MIN <= exit_code <= NATIVE_EXIT_CODE_MAX
+    ):
+        raise ReportError("diagnostic terminal exit code is invalid")
+    failure_code = value["helper_failure_code"]
+    if failure_code is not None and (
+        not isinstance(failure_code, str)
+        or failure_code not in HELPER_FAILURE_CODES
+    ):
+        raise ReportError("diagnostic helper failure code is invalid")
+    failure_ids = _validate_failure_ids(value["failure_ids"])
+    if failure_ids and (
+        value["evidence_complete"] != "COMPLETE"
+        or value["helper_match_count"] != "ONE"
+        or value["terminal_outcome"] != "FAILURE"
+        or failure_code is None
+    ):
+        raise ReportError("diagnostic failure IDs contradict native evidence")
+    return NativeEvidence(
+        evidence_complete=value["evidence_complete"],
+        helper_match_count=value["helper_match_count"],
+        terminal_outcome=value["terminal_outcome"],
+        terminal_exit_code=exit_code,
+        helper_failure_code=failure_code,
+        host_persistence=value["host_persistence"],
+        failure_ids=failure_ids,
+    )
+
+
+def _validate_native_witness(value: object) -> NativeWitness | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != NATIVE_WITNESS_KEYS:
+        raise ReportError("diagnostic native witness is malformed")
+    status = value["status"]
+    mode = value["namespace_mode"]
+    reason = value["reason_code"]
+    if not isinstance(status, str) or status not in NATIVE_WITNESS_STATUSES:
+        raise ReportError("diagnostic native witness status is invalid")
+    if not isinstance(mode, str) or mode not in NATIVE_WITNESS_NAMESPACE_MODES:
+        raise ReportError("diagnostic native witness namespace mode is invalid")
+    if not isinstance(reason, str) or reason not in NATIVE_WITNESS_REASON_CODES:
+        raise ReportError("diagnostic native witness reason code is invalid")
+    if not native_witness_combination_valid(status, mode, reason):
+        raise ReportError("diagnostic native witness combination is invalid")
+    return NativeWitness(status, mode, reason)
+
+
 def _validate_record(data: object, required: Mapping[str, str]) -> Diagnostic:
     if (
         not isinstance(data, dict)
         or not _RECORD_KEYS <= set(data)
-        or not set(data) <= _RECORD_KEYS | {"cause", "child"}
+        or not set(data) <= _RECORD_KEYS | _OPTIONAL_RECORD_KEYS
     ):
         raise ReportError("diagnostic record is malformed")
     node_id = data["node_id"]
@@ -339,6 +476,13 @@ def _validate_record(data: object, required: Mapping[str, str]) -> Diagnostic:
         not isinstance(error_code, str) or error_code not in FIXTURE_ERROR_CODES
     ):
         raise ReportError("diagnostic fixture error code is not allowlisted")
+    process_form = data.get("process_form")
+    if process_form is not None and (
+        not isinstance(process_form, str) or process_form not in PROCESS_FORMS
+    ):
+        raise ReportError("diagnostic process form is not allowlisted")
+    native_evidence = _validate_native_evidence(data.get("native_evidence"))
+    native_witness = _validate_native_witness(data.get("native_witness"))
     cause = _validate_cause(data.get("cause"))
     child: ChildDiagnostic | None = None
     if "child" in data:
@@ -360,8 +504,11 @@ def _validate_record(data: object, required: Mapping[str, str]) -> Diagnostic:
         frames=tuple(frames),
         fixture_phase=fixture_phase,
         error_code=error_code,
+        process_form=process_form,
+        native_evidence=native_evidence,
         cause=cause,
         child=child,
+        native_witness=native_witness,
     )
 
 
@@ -500,6 +647,26 @@ def classify_gate(
                     "ENVIRONMENT_FAILURE",
                     _ENVIRONMENT_DIAGNOSTIC_CODES[diagnostic.error_code],
                 )
+        for receipt in receipts:
+            diagnostic = receipt.diagnostic
+            if (
+                receipt.status in ("fail", "error")
+                and diagnostic is not None
+                and diagnostic.error_code in _UNKNOWN_DIAGNOSTIC_CODES
+            ):
+                return GateClassification("UNKNOWN", "GATE_RESULT_UNCLASSIFIED")
+        for receipt in receipts:
+            diagnostic = receipt.diagnostic
+            if receipt.status not in ("fail", "error") or diagnostic is None:
+                continue
+            native = diagnostic.native_evidence
+            if (
+                native is not None
+                and native.evidence_complete == "COMPLETE"
+                and native.helper_match_count == "ONE"
+                and native.terminal_outcome == "FAILURE"
+            ):
+                return GateClassification("UNKNOWN", "GATE_RESULT_UNCLASSIFIED")
         if _verified_assertion_failure(receipts):
             return GateClassification("TEST_FAILURE", "REQUIRED_CASE_ASSERTION_FAILED")
         return GateClassification("UNKNOWN", "GATE_RESULT_UNCLASSIFIED")
@@ -712,6 +879,26 @@ def _diagnostic_body(receipt: CaseReceipt) -> dict[str, object] | None:
         "fixture_phase": diagnostic.fixture_phase,
         "error_code": diagnostic.error_code,
     }
+    if diagnostic.process_form is not None:
+        body["process_form"] = diagnostic.process_form
+    if diagnostic.native_evidence is not None:
+        native = diagnostic.native_evidence
+        body["native_evidence"] = {
+            "evidence_complete": native.evidence_complete,
+            "helper_match_count": native.helper_match_count,
+            "terminal_outcome": native.terminal_outcome,
+            "terminal_exit_code": native.terminal_exit_code,
+            "helper_failure_code": native.helper_failure_code,
+            "host_persistence": native.host_persistence,
+            "failure_ids": list(native.failure_ids),
+        }
+    if diagnostic.native_witness is not None:
+        witness = diagnostic.native_witness
+        body["native_witness"] = {
+            "status": witness.status,
+            "namespace_mode": witness.namespace_mode,
+            "reason_code": witness.reason_code,
+        }
     if diagnostic.cause is not None:
         cause = diagnostic.cause
         body["cause"] = {
@@ -774,6 +961,27 @@ def _stdout_diagnostic(receipt: CaseReceipt) -> str:
         parts.append("fixture_phase=" + diagnostic.fixture_phase)
     if diagnostic.error_code is not None:
         parts.append("error_code=" + diagnostic.error_code)
+    if diagnostic.process_form is not None:
+        parts.append("process_form=" + diagnostic.process_form)
+    if diagnostic.native_evidence is not None:
+        native = diagnostic.native_evidence
+        ids_text = ",".join(native.failure_ids) if native.failure_ids else "NONE"
+        parts.append(
+            "native_evidence="
+            f"{native.evidence_complete},"
+            f"{native.helper_match_count},"
+            f"{native.terminal_outcome},"
+            f"exit={native.terminal_exit_code},"
+            f"helper={native.helper_failure_code},"
+            f"persistence={native.host_persistence},"
+            f"failure_ids={ids_text}"
+        )
+    if diagnostic.native_witness is not None:
+        witness = diagnostic.native_witness
+        parts.append(
+            "native_witness="
+            f"{witness.status},{witness.namespace_mode},{witness.reason_code}"
+        )
     if diagnostic.cause is not None:
         cause = diagnostic.cause
         parts.extend([

@@ -1079,11 +1079,100 @@ operation/admission/launch/result/cleanup boundaries with missing-handle and
 foreign-resource controls, complete versus incomplete or altered VERIFY result
 evidence, changed current inputs with missing original pins, and workflow-owned
 VERIFY cancellation before admission and after durable launch with fresh
-restart refusal and no replay (H14). The gate reports its aggregate exit
-through the version-1 check result protocol when `CODEGRINDER_CHECK_ARTIFACT_DIR`
-is supplied and remains fail-closed; public fixture admission remains disabled.
-A kill between OS spawn and durable identity still has no trustworthy automatic
-cleanup proof and is retained for manual reconciliation.
+restart refusal and no replay (H14). N21 and N22 add the two installed-agent
+acceptance workflows: the actual default Codex and Pi CLIs pass their real
+preflight, run one journaled owned-fixture CODE attempt after qualification,
+receive only the declared fixture exports, create one exact allowed
+`src/qualified.py` source edit, and execute a copied test-owned helper exactly
+once with the candidate Python executable. The helper reads only the two
+declared owned export sets, performs one signed bucket creation and HeadBucket
+per fixture, records safe fixture/endpoint/status/boolean observations, process
+ancestry (including observed parent PID and PID namespace identity) and
+executable identity, and emits one bounded, strictly framed, sanitized
+versioned result envelope through the installed agent's real shell-tool stdout;
+no controlled substitute executable is used for N21/N22. The helper's bounded
+ancestry traversal follows observed parent edges through PID 1 to PID 0 or the
+verified pytest boundary, with cycle and depth limits, and treats incomplete or
+unreadable observations as incomplete rather than success. The helper never
+creates or writes the receipt path: the host qualification harness
+correlates the exact helper command and its terminal native tool result from
+the current attempt's private JSONL transcript, validates the envelope and
+source scope, and only then persists the single private create-exclusive
+receipt inside the synthetic checkout. Keeping the receipt out of the agent's
+sandbox results from Codex's protected Git-metadata policy (`.git` descendants
+are read-only under `workspace-write`), not from a claim that this policy
+caused the historical missing-receipt failure. For Codex, the host starts one
+bounded, read-only, attempt-owned observer before coding, anchored after the
+durable launch callback at the journaled admitted process identity. While the
+helper is live the observer polls only that process's bounded descendants with
+`/proc/<pid>/task/*/children`, failing closed on unreadable entries or exceeded
+bounds; once a complete poll identifies a helper candidate it re-reads only
+that helper-to-admitted chain, including the admitted process and its
+parent-child edges, so an unrelated sibling exiting does not invalidate a
+stable chain while helper or ancestor exit, reparenting or chain identity
+change remains raced. The observer must be stopped and joined, and a
+still-running or unfinished snapshot yields an incomplete `RACE` witness that
+is never used for a receipt. The observer then correlates the helper-reported
+local ancestry entries by PID namespace identity and the matching `NSpid`
+level to host process identities, requiring consistent boot/start identity and
+continuous host parent edges through the namespace Codex ancestor and any
+launch intermediary to the exact admitted process. Both the admitted process
+and the namespace Codex ancestor must resolve to the exact installed Codex
+executable outside the synthetic case; a similarly named unrelated process or a
+bare namespace-local PID 1 is not accepted, and same-namespace Codex uses the
+same host proof without assuming numeric PID equality across namespaces. The
+helper invocation is bound to the exact interpreter, script path, nonce,
+synthetic checkout working directory and attempt, and observed command lines
+are inspected in memory for credentials only (including host-side parent
+segments hidden from the helper's namespace) without retaining raw arguments.
+An empty, unreadable, over-limit or non-NUL-terminated `/proc` command-line
+vector is incomplete and cannot establish credential absence, a helper
+candidate from decoded arguments or the host chain. The validator accepts only
+the observer's one-use in-memory witness object, not a raw dictionary, and the
+in-memory witness is consumed before exclusive receipt persistence;
+missing, raced, incomplete or multiple observations fail closed as
+`FIXTURE_NATIVE_WITNESS_INCOMPLETE` (`UNKNOWN`), while a complete independently
+observed contradiction uses the existing `FIXTURE_PROCESS_IDENTITY_INVALID`
+test-failure path. The declared installed CLI process must
+match the journaled admitted process identity; Codex must match its exact
+resolved native executable. Pi must match the installed
+`@earendil-works/pi-coding-agent` package manifest mapping `bin.pi` to the
+resolved launcher, the shebang-selected Node interpreter, and the observed
+launcher script when present. If Pi's process title hides the script argument,
+the package/interpreter identity, unchanged actual `PiAdapter` invocation and
+validated persisted Pi JSON completion are all required together; a generic
+Node interpreter is never accepted. A controlled executable, helper claim,
+missing/duplicate export, wrong S3 status, reused or swapped bucket, changed
+source outside `src/**`, or missing ordered check is rejected. Each installed
+workflow then runs a fresh two-fixture VERIFY attempt
+with both ordered checks recorded once as PASS, new instance IDs/buckets, and
+independent bucket observations matching those records. The gate reports its
+aggregate exit through the version-1 check result protocol when
+`CODEGRINDER_CHECK_ARTIFACT_DIR` is supplied and remains fail-closed; public
+fixture admission remains disabled and no live Quervant pilot is claimed.
+Failed mandatory N21/N22 assertions retain only an allowlisted failure code,
+repository-relative source location, allowlisted safe process-form context and
+bounded native-evidence summary fields (evidence completeness, helper match
+count, terminal outcome, validated numeric exit when available, safe helper
+failure code, host persistence state and, for a correlated failed frame, the
+closed ordered static `failure_ids` checks that were actually evaluated) and,
+when available on a failed N21/N22 case, a closed `native_witness` summary
+containing only its status, namespace mode and reason code; raw reports, argv,
+process trees, environment values, credentials, transcript output and child
+output are never persisted. The static IDs and failure codes are observations
+for diagnosis, not proof of a source or environmental cause. A complete,
+correlated single helper failure without independent source-defect evidence is
+classified `UNKNOWN`/`GATE_RESULT_UNCLASSIFIED`; an unreadable, missed or raced
+host witness is likewise `UNKNOWN` with `FIXTURE_NATIVE_WITNESS_INCOMPLETE`,
+validated S3 transport and host-persistence failures keep their existing
+environmental reasons, and independent post-success ownership/source/process
+assertions including complete contradictory provenance remain test failures.
+The historical N21 predicate and process tree remain unknown: the retained case
+receipt did not identify the tree and the transient native transcript was not
+preserved. A missing, duplicate, retried, unmatched or ambiguous helper
+execution is never accepted from narration, an unrelated tool call or the outer
+coding exit code. A kill between OS spawn and durable identity still has no
+trustworthy automatic cleanup proof and is retained for manual reconciliation.
 
 ### Additive workflow fixture selection (FIXTURE-05)
 
@@ -1250,12 +1339,21 @@ cleanup disposition, live status and allowlisted codes with valid
 `status`/`stop` recovery actions labelled pending public admission until
 FIXTURE-06-C; public guarded errors offer only `grind fixtures list`.
 
-The host-only `scripts/qualify-fixtures-e2e.sh` gate retains E1-E7 and H8-H14
-and adds S15-S20 for standalone owned check/cleanup, persistent
+The host-only `scripts/qualify-fixtures-e2e.sh` gate retains E1-E7 and H8-H14,
+adds S15-S20 for standalone owned check/cleanup, persistent
 start/status/restart/stop, multi-fixture failure and recovery, workflow
-non-interference, external probe-only and crash/foreign refusal, while
-preserving its supplied artifact-directory `result.json` contract and private
-sanitized receipts. Those remain pending until independent orchestrator VERIFY.
+non-interference, external probe-only and crash/foreign refusal, and requires
+N21/N22 for the complete installed Codex and Pi owned CODE -> fresh ordered
+VERIFY workflows. Its prerequisites include installed authenticated default
+`codex` and `pi` CLIs (checked with `codex login status` and
+`pi auth check --provider deepseek --model deepseek-flash --json`), the
+supported adapter models, approved Codex workspace-write networking, rootless
+Podman 4.9.3, the pinned RustFS digest, the locked `uv` environment, available
+loopback ports and a private writable evidence directory. It preserves its
+supplied artifact-directory `result.json` contract and private sanitized
+receipts. Those remain pending until independent orchestrator VERIFY. Public
+workflow/standalone fixture admission remains closed until FIXTURE-06-C, and
+S07/S08 continue to depend on FIXTURE-06-C rather than this closed-admission PR.
 
 ## Concurrency: running several `grind` instances
 

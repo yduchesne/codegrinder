@@ -39,6 +39,33 @@ NAME_ONE = "test_e1_owned_verify_order_and_independence"
 NAME_TWO = "test_e2_borrowed_fresh_namespace"
 SOURCE_FILE = "tests/test_fixture_verify_e2e.py"
 SANITIZER_SENTINEL = "secret-sanitizer-sentinel"
+REQUIRED_CASE_NAMES = (
+    "test_e1_owned_verify_order_and_independence",
+    "test_e2_borrowed_fresh_namespace",
+    "test_e3_missing_prerequisite_blocks_checks",
+    "test_e4_occupied_namespace_blocks_checks",
+    "test_e5_wrong_credentials_blocks_checks",
+    "test_e6_cleanup_failure_propagates",
+    "test_e7_gate_rejects_missing_skipped_xfailed_empty",
+    "test_h8_workflow_code_and_fresh_ordered_verify_two_owned_fixtures",
+    "test_h9_verify_negative_replan_fixup_and_fresh_verify",
+    "test_h10_cancellation_before_and_after_launch",
+    "test_h11_crash_restart_boundaries_and_foreign_control",
+    "test_h12_verify_result_recovery_and_altered_evidence",
+    "test_h13_changed_inputs_and_missing_original_pin",
+    "test_h14_workflow_cancellation_before_and_after_launch",
+    "test_s15_standalone_owned_check_and_cleanup",
+    "test_s16_standalone_start_status_restart_stop",
+    "test_s17_standalone_multi_failure_and_recovery",
+    "test_s18_standalone_workflow_noninterference",
+    "test_s19_standalone_external_probe_only",
+    "test_s20_standalone_crash_and_foreign_refusal",
+    "test_n21_installed_codex_complete_owned_workflow",
+    "test_n22_installed_pi_complete_owned_workflow",
+)
+REQUIRED_NODE_IDS = tuple(
+    f"tests/test_fixture_verify_e2e.py::{name}" for name in REQUIRED_CASE_NAMES
+)
 
 
 def _raise_repository_cause():
@@ -337,6 +364,7 @@ def test_reporter_missing_and_malformed_diagnostics_are_unavailable(tmp_path):
     ("line.json", {"line": 0}),
     ("frames.json", {"frames": []}),
     ("reason.json", {"reason": "line\nwith\nnewline"}),
+    ("process_form.json", {"process_form": "SECRET_PROCESS_FORM"}),
 ])
 def test_reporter_rejects_malformed_or_foreign_diagnostics(tmp_path, name, overrides):
     diagnostics_dir = tmp_path / "diagnostics"
@@ -779,6 +807,203 @@ def test_classification_requires_verified_call_assertion_diagnostic(exception_ty
     )
 
 
+def _write_real_junit(path: Path, failing: str | None) -> None:
+    cases = [
+        (name, "fail" if name == failing else "pass", 0.5)
+        for name in REQUIRED_CASE_NAMES
+    ]
+    _write_junit(path, cases)
+
+
+@pytest.mark.parametrize((
+    "label", "failing", "error_code", "aggregate_exit", "outcome", "reason_code",
+), [
+    (
+        "pass", None, None, 0,
+        "PASS", "ALL_REQUIRED_CASES_PASSED",
+    ),
+    (
+        "missing", "test_n21_installed_codex_complete_owned_workflow",
+        "FIXTURE_AGENT_RECEIPT_MISSING", 1,
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    ),
+    (
+        "transport", "test_n21_installed_codex_complete_owned_workflow",
+        "FIXTURE_S3_TRANSPORT_FAILURE", 1,
+        "ENVIRONMENT_FAILURE", "GATE_PREREQUISITE_FAILED",
+    ),
+    (
+        "ownership", "test_n21_installed_codex_complete_owned_workflow",
+        "FIXTURE_OWNERSHIP_INVALID", 1,
+        "TEST_FAILURE", "REQUIRED_CASE_ASSERTION_FAILED",
+    ),
+])
+def test_22_case_report_classifies_agent_receipt_outcomes(
+    tmp_path, capsys, label, failing, error_code, aggregate_exit, outcome,
+    reason_code,
+):
+    script = (ROOT / "scripts" / "qualify-fixtures-e2e.sh").read_text()
+    assert len(REQUIRED_NODE_IDS) == 22
+    for node in REQUIRED_NODE_IDS:
+        assert f'"{node}"' in script
+    evidence = _protocol_dir(tmp_path, f"evidence-{label}")
+    diagnostics_dir = tmp_path / f"diagnostics-{label}"
+    diagnostics_dir.mkdir(mode=0o700)
+    diagnostics_dir.chmod(0o700)
+    junit = tmp_path / f"junit-{label}.xml"
+    _write_real_junit(junit, failing)
+    if failing is not None and error_code is not None:
+        node = f"tests/test_fixture_verify_e2e.py::{failing}"
+        _write_diagnostic(
+            diagnostics_dir, node, "call",
+            error_code=error_code,
+            reason="assert native agent receipt",
+        )
+    outcomes, duplicates = report.read_outcomes(junit, REQUIRED_NODE_IDS)
+    parsed = report.read_diagnostics(diagnostics_dir, REQUIRED_NODE_IDS)
+    receipts = report.build_receipts(
+        REQUIRED_NODE_IDS, outcomes, duplicates, aggregate_exit, parsed,
+    )
+    assert len(receipts) == 22
+    assert report.classify_gate(receipts, aggregate_exit) == (
+        report.GateClassification(outcome, reason_code)
+    )
+    work = _protocol_dir(tmp_path, f"work-{label}")
+    classification = work / "classification.json"
+    result = report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), str(aggregate_exit), *REQUIRED_NODE_IDS,
+    ])
+    assert result == aggregate_exit
+    assert classification.stat().st_mode & 0o077 == 0
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1, "outcome": outcome, "reason_code": reason_code,
+    }
+    capsys.readouterr()
+    assert report.main([
+        "classification-read", "--file", str(classification),
+    ]) == 0
+    assert capsys.readouterr().out.strip() == f"{outcome} {reason_code}"
+    assert len(list(evidence.glob("case-*.json"))) == 22
+    summary = json.loads((evidence / "summary.json").read_text(encoding="utf-8"))
+    assert len(summary) == 22
+    if failing is not None:
+        index = REQUIRED_CASE_NAMES.index(failing) + 1
+        receipt = json.loads(
+            (evidence / f"case-{index:02d}.json").read_text(encoding="utf-8"),
+        )
+        assert receipt["status"] == "fail"
+        assert receipt["diagnostic"]["status"] == "AVAILABLE"
+        assert receipt["diagnostic"]["error_code"] == error_code
+        assert receipt["diagnostic"]["location"] == "repository"
+        assert receipt["diagnostic"]["file"] == SOURCE_FILE
+        assert "secret" not in json.dumps(receipt)
+    assert report.main([
+        "final-result", "--directory", str(evidence),
+        "--outcome", outcome, "--reason-code", reason_code,
+        "--exit-code", str(aggregate_exit),
+    ]) == 0
+    _assert_copied_final_result(
+        evidence, outcome=outcome, reason_code=reason_code,
+        exit_code=aggregate_exit,
+    )
+
+
+@pytest.mark.parametrize(("error_code", "expected_outcome", "expected_reason"), [
+    (
+        "FIXTURE_AGENT_RECEIPT_MISSING",
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    ),
+    (
+        "FIXTURE_S3_TRANSPORT_FAILURE",
+        "ENVIRONMENT_FAILURE", "GATE_PREREQUISITE_FAILED",
+    ),
+])
+def test_pre_fix_broad_assertion_rule_misclassified_receipt_failures(
+    error_code, expected_outcome, expected_reason,
+):
+    diagnostic = report.Diagnostic(
+        node_id=NODE_TWO, case_id=NAME_TWO, phase="call",
+        exception_type="AssertionError", reason="raise AssertionError ( )",
+        location="repository", file=SOURCE_FILE, line=10,
+        frames=((SOURCE_FILE, 10),), fixture_phase=None, error_code=error_code,
+    )
+    receipts = [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, "fail", 1.0, diagnostic),
+    ]
+    # The pre-fix classifier had no environment mapping for either new code
+    # and fell through to the broad call-assertion rule, which would have
+    # wrongly returned TEST_FAILURE.  The predicate still matches if reached
+    # before the safe code mappings.
+    pre_fix_environment_codes = {
+        code: reason
+        for code, reason in report._ENVIRONMENT_DIAGNOSTIC_CODES.items()
+        if code != "FIXTURE_S3_TRANSPORT_FAILURE"
+    }
+    assert error_code not in pre_fix_environment_codes
+    assert report._verified_assertion_failure(receipts) is True
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        expected_outcome, expected_reason,
+    )
+    assert report.classify_gate(receipts, 0) == report.GateClassification(
+        "ENVIRONMENT_FAILURE", "GATE_EVIDENCE_INVALID",
+    )
+
+
+@pytest.mark.parametrize(("error_code", "outcome", "reason_code"), [
+    (
+        "FIXTURE_AGENT_RECEIPT_MISSING",
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    ),
+    (
+        "FIXTURE_S3_TRANSPORT_FAILURE",
+        "ENVIRONMENT_FAILURE", "GATE_PREREQUISITE_FAILED",
+    ),
+])
+def test_diagnostics_plugin_and_reporter_preserve_agent_receipt_codes(
+    tmp_path, capsys, error_code, outcome, reason_code,
+):
+    secret = "secret-agent-receipt-sentinel"
+    source = (
+        "def test_agent_failure():\n"
+        f"    error = AssertionError({secret!r})\n"
+        f"    error.code = {error_code!r}\n"
+        "    raise error\n"
+    )
+    result, junit, diagnostics_dir = _run_plugin(
+        tmp_path, source, ["test_agent_failure"],
+    )
+    assert result.returncode != 0
+    assert secret not in result.stdout + result.stderr
+    record = json.loads(
+        (diagnostics_dir / "test_agent_failure.call.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    assert record["error_code"] == error_code
+    assert secret not in json.dumps(record)
+    evidence = _protocol_dir(tmp_path, "evidence")
+    work = _protocol_dir(tmp_path, "work")
+    classification = work / "classification.json"
+    node = "test_gate_case.py::test_agent_failure"
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), str(result.returncode), node,
+    ]) != 0
+    capsys.readouterr()
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1, "outcome": outcome, "reason_code": reason_code,
+    }
+    receipt = json.loads(
+        (evidence / "case-01.json").read_text(encoding="utf-8"),
+    )
+    assert receipt["diagnostic"]["error_code"] == error_code
+    assert secret not in json.dumps(receipt)
+
+
 def test_report_cli_emits_private_classification_and_finalizer_accepts_it(
     tmp_path, capsys,
 ):
@@ -1105,6 +1330,7 @@ def test_gate_script_reports_cleanup_failure_as_environment_failure(tmp_path):
         "esac\n"
     )
     podman.chmod(0o755)
+    _write_agent_precheck_stubs(bin_dir)
     uv = bin_dir / "uv"
     uv.write_text(
         "#!/usr/bin/env bash\n"
@@ -1174,6 +1400,7 @@ def test_gate_script_writer_failure_leaves_no_report_and_nonzero(tmp_path):
         "esac\n"
     )
     podman.chmod(0o755)
+    _write_agent_precheck_stubs(bin_dir)
     uv = bin_dir / "uv"
     uv.write_text(
         "#!/usr/bin/env bash\n"
@@ -1199,6 +1426,79 @@ def test_gate_script_writer_failure_leaves_no_report_and_nonzero(tmp_path):
     assert "check result report could not be written" in result.stderr
     assert not (artifact / "result.json").exists()
     assert check_artifacts.result(artifact, 1)["status"] == "ABSENT"
+
+
+def test_gate_script_declares_installed_agent_prerequisites():
+    script = (ROOT / "scripts" / "qualify-fixtures-e2e.sh").read_text()
+    for name in (
+        "test_n21_installed_codex_complete_owned_workflow",
+        "test_n22_installed_pi_complete_owned_workflow",
+    ):
+        assert f"test_fixture_verify_e2e.py::{name}" in script
+    assert 'command -v codex >/dev/null 2>&1' in script
+    assert 'command -v pi >/dev/null 2>&1' in script
+    assert 'run_bounded codex login status >/dev/null 2>&1' in script
+    assert (
+        'run_bounded pi auth check --provider deepseek --model deepseek-flash --json '
+        '>/dev/null 2>&1'
+    ) in script
+    assert 'fail "codex authentication is unavailable"' in script
+    assert 'fail "pi authentication/model is unavailable"' in script
+
+
+@pytest.mark.parametrize(("variable", "message"), [
+    ("E2E_CODEX_LOGIN_EXIT", "codex authentication is unavailable"),
+    ("E2E_PI_AUTH_EXIT", "pi authentication/model is unavailable"),
+])
+def test_copied_e2e_gate_missing_authenticated_model_fails_before_pytest(
+    tmp_path, variable, message,
+):
+    case = _make_e2e_gate_case(tmp_path)
+    artifact = _protocol_dir(tmp_path, "artifacts")
+    pytest_marker = case / "pytest-entered"
+    precheck_log = case / "agent-prechecks.log"
+    result = _run_copied_e2e_gate(
+        case, artifact=artifact,
+        E2E_PYTEST_MARKER=str(pytest_marker),
+        E2E_AGENT_PRECHECK_LOG=str(precheck_log),
+        **{variable: "1"},
+    )
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert message in result.stderr
+    assert not pytest_marker.exists()
+    assert sorted(item.name for item in artifact.iterdir()) == ["result.json"]
+    _assert_copied_final_result(
+        artifact, outcome="ENVIRONMENT_FAILURE",
+        reason_code="GATE_PREREQUISITE_FAILED", exit_code=1,
+    )
+    logged = precheck_log.read_text(encoding="utf-8").splitlines()
+    assert "codex login status" in logged
+    pi_line = "pi auth check --provider deepseek --model deepseek-flash --json"
+    if variable == "E2E_PI_AUTH_EXIT":
+        assert pi_line in logged
+    else:
+        assert pi_line not in logged
+
+
+def test_copied_e2e_gate_authenticated_prechecks_precede_passing_pytest(tmp_path):
+    case = _make_e2e_gate_case(tmp_path)
+    artifact = _protocol_dir(tmp_path, "artifacts")
+    pytest_marker = case / "pytest-entered"
+    precheck_log = case / "agent-prechecks.log"
+    result = _run_copied_e2e_gate(
+        case, artifact=artifact,
+        E2E_PYTEST_MARKER=str(pytest_marker),
+        E2E_AGENT_PRECHECK_LOG=str(precheck_log),
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert pytest_marker.exists()
+    _assert_copied_final_result(
+        artifact, outcome="PASS", reason_code="ALL_REQUIRED_CASES_PASSED",
+        exit_code=0,
+    )
+    logged = precheck_log.read_text(encoding="utf-8").splitlines()
+    assert "codex login status" in logged
+    assert "pi auth check --provider deepseek --model deepseek-flash --json" in logged
 
 
 def test_gate_script_declares_protocol_environment_and_finalizer():
@@ -1488,6 +1788,27 @@ E2E_MODULES = (
 )
 
 
+def _write_agent_precheck_stubs(bin_dir: Path) -> None:
+    """Install deterministic authenticated CLI stubs for copied gate tests."""
+    for name in ("codex", "pi"):
+        script = bin_dir / name
+        script.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import os, sys
+            args = sys.argv[1:]
+            log = os.environ.get('E2E_AGENT_PRECHECK_LOG')
+            if log:
+                with open(log, 'a', encoding='utf-8') as handle:
+                    handle.write({name!r} + ' ' + ' '.join(args) + '\\n')
+            if {name!r} == 'codex' and args[:2] == ['login', 'status']:
+                sys.exit(int(os.environ.get('E2E_CODEX_LOGIN_EXIT', '0')))
+            if {name!r} == 'pi' and args[:1] == ['auth']:
+                sys.exit(int(os.environ.get('E2E_PI_AUTH_EXIT', '0')))
+            sys.exit(0)
+        """), encoding="utf-8")
+        script.chmod(0o755)
+
+
 def _make_e2e_gate_case(base: Path) -> Path:
     case = base / "e2e-gate"
     for directory in (case / "scripts", case / "tests", case / "bin"):
@@ -1637,6 +1958,7 @@ def _make_e2e_gate_case(base: Path) -> Path:
         sys.exit(0)
     """), encoding="utf-8")
     uv.chmod(0o755)
+    _write_agent_precheck_stubs(case / "bin")
     return case
 
 
@@ -2564,3 +2886,955 @@ def test_classification_maps_evidenced_environment_diagnostic_codes():
         assert report.classify_gate(receipts, 1) == report.GateClassification(
             "ENVIRONMENT_FAILURE", reason,
         )
+
+
+def test_reporter_accepts_and_prints_allowlisted_agent_process_form(tmp_path):
+    diagnostics_dir = tmp_path / "diagnostics"
+    _write_body(
+        diagnostics_dir, "agent.json",
+        _diagnostic_body(
+            NODE_TWO, "call",
+            reason="assert installed Pi interpreter identity mismatch",
+            error_code="FIXTURE_PROCESS_IDENTITY_INVALID",
+            process_form="PI_NODE_HIDDEN_SCRIPT",
+        ),
+    )
+    parsed = report.read_diagnostics(diagnostics_dir, (NODE_ONE, NODE_TWO))
+    diagnostic = parsed[NODE_TWO]["call"]
+    assert diagnostic.error_code == "FIXTURE_PROCESS_IDENTITY_INVALID"
+    assert diagnostic.process_form == "PI_NODE_HIDDEN_SCRIPT"
+    evidence = _protocol_dir(tmp_path, "evidence")
+    junit = tmp_path / "junit.xml"
+    _write_junit(junit, [(NAME_ONE, "pass", 1.0), (NAME_TWO, "fail", 1.0)])
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        str(evidence), str(junit), "1", NODE_ONE, NODE_TWO,
+    ]) == 1
+    receipt = json.loads((evidence / "case-02.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["error_code"] == "FIXTURE_PROCESS_IDENTITY_INVALID"
+    assert receipt["diagnostic"]["process_form"] == "PI_NODE_HIDDEN_SCRIPT"
+
+
+def test_diagnostics_plugin_retains_safe_agent_code_and_process_form(tmp_path):
+    source = (
+        "def test_agent_failure():\n"
+        "    secret = 'secret-agent-message'\n"
+        "    error = AssertionError(secret)\n"
+        "    error.code = 'FIXTURE_PROCESS_IDENTITY_INVALID'\n"
+        "    error.process_form = 'PI_NODE_HIDDEN_SCRIPT'\n"
+        "    raise error\n"
+        "\n"
+        "def test_invalid_metadata_is_dropped():\n"
+        "    error = AssertionError('secret-invalid-message')\n"
+        "    error.code = 'SECRET_CODE'\n"
+        "    error.process_form = 'SECRET_PROCESS_FORM'\n"
+        "    raise error\n"
+    )
+    required = ["test_agent_failure", "test_invalid_metadata_is_dropped"]
+    result, junit, diagnostics_dir = _run_plugin(tmp_path, source, required)
+    assert result.returncode != 0
+    assert "secret-" not in result.stdout + result.stderr
+    agent = json.loads(
+        (diagnostics_dir / "test_agent_failure.call.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    invalid = json.loads(
+        (diagnostics_dir / "test_invalid_metadata_is_dropped.call.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    assert agent["error_code"] == "FIXTURE_PROCESS_IDENTITY_INVALID"
+    assert agent["process_form"] == "PI_NODE_HIDDEN_SCRIPT"
+    assert invalid["error_code"] is None
+    assert invalid["process_form"] is None
+    assert "SECRET_" not in json.dumps([agent, invalid])
+    assert "secret-" not in json.dumps([agent, invalid])
+    evidence = _protocol_dir(tmp_path, "evidence")
+    work = _protocol_dir(tmp_path, "work")
+    classification = work / "classification.json"
+    required_nodes = [f"test_gate_case.py::{name}" for name in required]
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), str(result.returncode), *required_nodes,
+    ]) != 0
+    receipt = json.loads((evidence / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["error_code"] == "FIXTURE_PROCESS_IDENTITY_INVALID"
+    assert receipt["diagnostic"]["process_form"] == "PI_NODE_HIDDEN_SCRIPT"
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "outcome": "TEST_FAILURE",
+        "reason_code": "REQUIRED_CASE_ASSERTION_FAILED",
+    }
+
+
+def _native_evidence_body(**overrides: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "evidence_complete": "COMPLETE",
+        "helper_match_count": "ONE",
+        "terminal_outcome": "SUCCESS",
+        "terminal_exit_code": 0,
+        "helper_failure_code": None,
+        "host_persistence": "NOT_ATTEMPTED",
+        "failure_ids": [],
+    }
+    body.update(overrides)
+    return body
+
+
+def test_reporter_accepts_and_prints_allowlisted_native_evidence(tmp_path, capsys):
+    evidence = _protocol_dir(tmp_path, "evidence")
+    diagnostics_dir = tmp_path / "diagnostics"
+    junit = tmp_path / "junit.xml"
+    _write_junit(junit, [(NAME_ONE, "pass", 1.0), (NAME_TWO, "fail", 1.0)])
+    body = _native_evidence_body(
+        helper_failure_code="FIXTURE_S3_TRANSPORT_FAILURE",
+        terminal_outcome="FAILURE",
+        terminal_exit_code=23,
+        host_persistence="FAILED",
+    )
+    _write_diagnostic(
+        diagnostics_dir, NODE_TWO, "call",
+        error_code="FIXTURE_HOST_PERSISTENCE_FAILED",
+        native_evidence=body,
+    )
+    parsed = report.read_diagnostics(diagnostics_dir, (NODE_ONE, NODE_TWO))
+    native = parsed[NODE_TWO]["call"].native_evidence
+    assert native == report.NativeEvidence(
+        evidence_complete="COMPLETE",
+        helper_match_count="ONE",
+        terminal_outcome="FAILURE",
+        terminal_exit_code=23,
+        helper_failure_code="FIXTURE_S3_TRANSPORT_FAILURE",
+        host_persistence="FAILED",
+    )
+    result = report.main([
+        "--diagnostics", str(diagnostics_dir),
+        str(evidence), str(junit), "1", NODE_ONE, NODE_TWO,
+    ])
+    assert result == 1
+    receipt = json.loads((evidence / "case-02.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["native_evidence"] == body
+    assert receipt["diagnostic"]["error_code"] == "FIXTURE_HOST_PERSISTENCE_FAILED"
+    out = capsys.readouterr().out
+    assert (
+        "native_evidence=COMPLETE,ONE,FAILURE,exit=23,"
+        "helper=FIXTURE_S3_TRANSPORT_FAILURE,persistence=FAILED"
+    ) in out
+    assert "secret" not in out
+
+
+@pytest.mark.parametrize(("name", "overrides"), [
+    ("missing-key.json", {"evidence_complete": "COMPLETE"}),
+    ("extra-key.json", {**_native_evidence_body(), "extra": True}),
+    ("complete.json", {"evidence_complete": "MAYBE"}),
+    ("count.json", {"helper_match_count": "TWO"}),
+    ("terminal.json", {"terminal_outcome": "PASS"}),
+    ("persistence.json", {"host_persistence": "UNKNOWN"}),
+    ("exit-bool.json", {"terminal_exit_code": True}),
+    ("exit-range.json", {"terminal_exit_code": 999}),
+    ("helper.json", {"helper_failure_code": "SECRET_HELPER_CODE"}),
+    (
+        "ids-on-success.json",
+        {"failure_ids": ["RUSTFS_ENDPOINT_MISSING"]},
+    ),
+    (
+        "ids-incomplete.json",
+        {
+            "evidence_complete": "INCOMPLETE", "terminal_outcome": "FAILURE",
+            "terminal_exit_code": 23,
+            "helper_failure_code": "FIXTURE_VALIDATION_FAILED",
+            "failure_ids": ["RUSTFS_ENDPOINT_MISSING"],
+        },
+    ),
+    (
+        "ids-no-code.json",
+        {
+            "terminal_outcome": "FAILURE", "terminal_exit_code": 23,
+            "helper_failure_code": None,
+            "failure_ids": ["RUSTFS_ENDPOINT_MISSING"],
+        },
+    ),
+])
+def test_reporter_rejects_malformed_native_evidence(tmp_path, name, overrides):
+    diagnostics_dir = tmp_path / "diagnostics"
+    value = dict(overrides)
+    if name == "missing-key.json":
+        value = _native_evidence_body()
+        value.pop("helper_match_count")
+    _write_body(
+        diagnostics_dir, name,
+        _diagnostic_body(NODE_ONE, "call", native_evidence=value),
+    )
+    with pytest.raises(report.ReportError):
+        report.read_diagnostics(diagnostics_dir, (NODE_ONE,))
+
+
+@pytest.mark.parametrize(("error_code", "outcome", "reason_code"), [
+    ("FIXTURE_NATIVE_EVIDENCE_MISSING", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("FIXTURE_HOST_PERSISTENCE_FAILED", "ENVIRONMENT_FAILURE", "GATE_REPORT_FAILED"),
+    ("FIXTURE_S3_TRANSPORT_FAILURE", "ENVIRONMENT_FAILURE", "GATE_PREREQUISITE_FAILED"),
+    ("FIXTURE_OWNERSHIP_INVALID", "TEST_FAILURE", "REQUIRED_CASE_ASSERTION_FAILED"),
+])
+def test_22_case_report_classifies_native_evidence_outcomes(
+    tmp_path, capsys, error_code, outcome, reason_code,
+):
+    evidence = _protocol_dir(tmp_path, f"evidence-{error_code}")
+    diagnostics_dir = tmp_path / f"diagnostics-{error_code}"
+    diagnostics_dir.mkdir(mode=0o700)
+    diagnostics_dir.chmod(0o700)
+    junit = tmp_path / f"junit-{error_code}.xml"
+    failing = "test_n21_installed_codex_complete_owned_workflow"
+    _write_real_junit(junit, failing)
+    node = f"tests/test_fixture_verify_e2e.py::{failing}"
+    _write_diagnostic(
+        diagnostics_dir, node, "call",
+        error_code=error_code,
+        reason="assert native helper evidence",
+        native_evidence=_native_evidence_body(),
+    )
+    outcomes, duplicates = report.read_outcomes(junit, REQUIRED_NODE_IDS)
+    parsed = report.read_diagnostics(diagnostics_dir, REQUIRED_NODE_IDS)
+    receipts = report.build_receipts(
+        REQUIRED_NODE_IDS, outcomes, duplicates, 1, parsed,
+    )
+    assert len(receipts) == 22
+    assert report.classify_gate(receipts, 1) == (
+        report.GateClassification(outcome, reason_code)
+    )
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        str(evidence), str(junit), "1", *REQUIRED_NODE_IDS,
+    ]) == 1
+    index = REQUIRED_CASE_NAMES.index(failing) + 1
+    receipt = json.loads(
+        (evidence / f"case-{index:02d}.json").read_text(encoding="utf-8"),
+    )
+    assert receipt["diagnostic"]["native_evidence"]["helper_match_count"] == "ONE"
+    assert receipt["diagnostic"]["error_code"] == error_code
+    capsys.readouterr()
+
+
+def test_diagnostics_plugin_retains_only_allowlisted_native_evidence(tmp_path):
+    source = (
+        "def test_valid_native_evidence():\n"
+        "    error = AssertionError('secret-native-message')\n"
+        "    error.code = 'FIXTURE_NATIVE_EVIDENCE_MISSING'\n"
+        "    error.native_evidence = {\n"
+        "        'evidence_complete': 'COMPLETE',\n"
+        "        'helper_match_count': 'ZERO',\n"
+        "        'terminal_outcome': 'UNKNOWN',\n"
+        "        'terminal_exit_code': None,\n"
+        "        'helper_failure_code': None,\n"
+        "        'host_persistence': 'NOT_ATTEMPTED',\n"
+        "        'failure_ids': [],\n"
+        "    }\n"
+        "    raise error\n"
+        "\n"
+        "def test_invalid_native_evidence():\n"
+        "    error = AssertionError('secret-native-message')\n"
+        "    error.code = 'FIXTURE_NATIVE_EVIDENCE_MISSING'\n"
+        "    error.native_evidence = {\n"
+        "        'evidence_complete': 'COMPLETE',\n"
+        "        'helper_match_count': 'secret-unbounded-value',\n"
+        "        'terminal_outcome': 'UNKNOWN',\n"
+        "        'terminal_exit_code': None,\n"
+        "        'helper_failure_code': 'SECRET_FAILURE_CODE',\n"
+        "        'host_persistence': 'NOT_ATTEMPTED',\n"
+        "        'failure_ids': [],\n"
+        "    }\n"
+        "    raise error\n"
+    )
+    required = ["test_valid_native_evidence", "test_invalid_native_evidence"]
+    result, junit, diagnostics_dir = _run_plugin(tmp_path, source, required)
+    assert result.returncode != 0
+    valid = json.loads(
+        (diagnostics_dir / "test_valid_native_evidence.call.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    invalid = json.loads(
+        (diagnostics_dir / "test_invalid_native_evidence.call.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    assert valid["native_evidence"] == _native_evidence_body(
+        helper_match_count="ZERO", terminal_outcome="UNKNOWN",
+        terminal_exit_code=None,
+    )
+    assert "native_evidence" not in invalid
+    retained = json.dumps([valid, invalid])
+    assert "secret-" not in retained
+    assert "secret-" not in result.stdout + result.stderr
+    assert "secret-" not in junit.read_text(encoding="utf-8")
+
+
+def test_failure_id_vocabulary_matches_helper_producer():
+    import fixture_e2e_schema as schema
+
+    spec = importlib.util.spec_from_file_location(
+        "fixture_native_agent_task_vocabulary_probe",
+        ROOT / "tests" / "fixture_native_agent_task.py",
+    )
+    assert spec is not None and spec.loader is not None
+    producer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(producer)
+    assert tuple(schema.HELPER_FAILURE_IDS) == tuple(producer.HELPER_FAILURE_IDS)
+    assert schema.MAX_FAILURE_IDS == producer.MAX_FAILURE_IDS
+    assert len(schema.HELPER_FAILURE_IDS) <= schema.MAX_FAILURE_IDS
+
+
+@pytest.mark.parametrize("failing", REQUIRED_CASE_NAMES[-2:])
+def test_22_case_failed_helper_ids_classify_unknown_and_retain_private_report(
+    tmp_path, capsys, failing,
+):
+    from codegrinder import check_artifacts
+
+    evidence = _protocol_dir(tmp_path, f"ids-evidence-{failing}")
+    diagnostics_dir = tmp_path / f"ids-diagnostics-{failing}"
+    diagnostics_dir.mkdir(mode=0o700)
+    diagnostics_dir.chmod(0o700)
+    junit = tmp_path / f"ids-junit-{failing}.xml"
+    _write_real_junit(junit, failing)
+    node = f"tests/test_fixture_verify_e2e.py::{failing}"
+    failure_ids = ["RUSTFS_ENDPOINT_MISSING", "PROBE_CONTROL_PRESENT"]
+    secret = "secret-native-frame-command-and-credential"
+    _write_diagnostic(
+        diagnostics_dir, node, "call",
+        error_code="FIXTURE_VALIDATION_FAILED",
+        reason="raise AssertionError ( )",
+        native_evidence=_native_evidence_body(
+            terminal_outcome="FAILURE",
+            terminal_exit_code=23,
+            helper_failure_code="FIXTURE_VALIDATION_FAILED",
+            failure_ids=failure_ids,
+        ),
+    )
+    outcomes, duplicates = report.read_outcomes(junit, REQUIRED_NODE_IDS)
+    parsed = report.read_diagnostics(diagnostics_dir, REQUIRED_NODE_IDS)
+    receipts = report.build_receipts(
+        REQUIRED_NODE_IDS, outcomes, duplicates, 1, parsed,
+    )
+    assert len(receipts) == 22
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    )
+    work = _protocol_dir(tmp_path, f"ids-work-{failing}")
+    classification = work / "classification.json"
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), "1", *REQUIRED_NODE_IDS,
+    ]) == 1
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "outcome": "UNKNOWN",
+        "reason_code": "GATE_RESULT_UNCLASSIFIED",
+    }
+    index = REQUIRED_CASE_NAMES.index(failing) + 1
+    receipt_path = evidence / f"case-{index:02d}.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["status"] == "fail"
+    assert receipt["diagnostic"]["error_code"] == "FIXTURE_VALIDATION_FAILED"
+    assert receipt["diagnostic"]["native_evidence"]["failure_ids"] == failure_ids
+    serialized = json.dumps(receipt)
+    for forbidden in (secret, "RUSTFS_ACCESS_KEY", "python ", "/bin", "Traceback"):
+        assert forbidden not in serialized
+    captured = capsys.readouterr()
+    assert f"FAIL {failing}" in captured.out
+    assert (
+        "failure_ids=RUSTFS_ENDPOINT_MISSING,PROBE_CONTROL_PRESENT"
+        in captured.out
+    )
+    assert secret not in captured.out + captured.err
+    assert report.main([
+        "final-result", "--directory", str(evidence),
+        "--outcome", "UNKNOWN", "--reason-code", "GATE_RESULT_UNCLASSIFIED",
+        "--exit-code", "1",
+    ]) == 0
+    oracle = check_artifacts.result(evidence, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "UNKNOWN",
+        "exit_code": 1,
+        "reason_code": "GATE_RESULT_UNCLASSIFIED",
+    }
+
+
+@pytest.mark.parametrize((
+    "label", "error_code", "native_overrides", "expected",
+), [
+    (
+        "validation", "FIXTURE_VALIDATION_FAILED",
+        {
+            "terminal_outcome": "FAILURE", "terminal_exit_code": 23,
+            "helper_failure_code": "FIXTURE_VALIDATION_FAILED",
+            "failure_ids": ["RUSTFS_ENDPOINT_MISSING"],
+        },
+        ("UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ),
+    (
+        "qualification", "FIXTURE_QUALIFICATION_FAILED",
+        {
+            "terminal_outcome": "FAILURE", "terminal_exit_code": 23,
+            "helper_failure_code": "FIXTURE_QUALIFICATION_FAILED",
+            "failure_ids": [],
+        },
+        ("UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ),
+    (
+        "endpoint", "FIXTURE_ENDPOINT_INVALID",
+        {
+            "terminal_outcome": "FAILURE", "terminal_exit_code": 23,
+            "helper_failure_code": "FIXTURE_ENDPOINT_INVALID",
+            "failure_ids": ["RUSTFS_ENDPOINT_INVALID"],
+        },
+        ("UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ),
+    (
+        "bootstrap", "FIXTURE_HELPER_BOOTSTRAP_FAILED",
+        {
+            "terminal_outcome": "FAILURE", "terminal_exit_code": 24,
+            "helper_failure_code": "FIXTURE_HELPER_BOOTSTRAP_FAILED",
+            "failure_ids": [],
+        },
+        ("UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ),
+    (
+        "ownership-post-success", "FIXTURE_OWNERSHIP_INVALID",
+        {
+            "terminal_outcome": "SUCCESS", "terminal_exit_code": 0,
+            "helper_failure_code": None, "failure_ids": [],
+        },
+        ("TEST_FAILURE", "REQUIRED_CASE_ASSERTION_FAILED"),
+    ),
+    (
+        "process-post-success", "FIXTURE_PROCESS_IDENTITY_INVALID",
+        {
+            "terminal_outcome": "SUCCESS", "terminal_exit_code": 0,
+            "helper_failure_code": None, "failure_ids": [],
+        },
+        ("TEST_FAILURE", "REQUIRED_CASE_ASSERTION_FAILED"),
+    ),
+    (
+        "s3-transport", "FIXTURE_S3_TRANSPORT_FAILURE",
+        {
+            "terminal_outcome": "FAILURE", "terminal_exit_code": 23,
+            "helper_failure_code": "FIXTURE_S3_TRANSPORT_FAILURE",
+            "failure_ids": [],
+        },
+        ("ENVIRONMENT_FAILURE", "GATE_PREREQUISITE_FAILED"),
+    ),
+    (
+        "host-persistence", "FIXTURE_HOST_PERSISTENCE_FAILED",
+        {
+            "terminal_outcome": "SUCCESS", "terminal_exit_code": 0,
+            "helper_failure_code": None, "host_persistence": "FAILED",
+            "failure_ids": [],
+        },
+        ("ENVIRONMENT_FAILURE", "GATE_REPORT_FAILED"),
+    ),
+])
+def test_22_case_reporter_classifies_helper_failure_vs_independent_evidence(
+    tmp_path, capsys, label, error_code, native_overrides, expected,
+):
+    failing = "test_n21_installed_codex_complete_owned_workflow"
+    evidence = _protocol_dir(tmp_path, f"classify-evidence-{label}")
+    diagnostics_dir = tmp_path / f"classify-diagnostics-{label}"
+    diagnostics_dir.mkdir(mode=0o700)
+    diagnostics_dir.chmod(0o700)
+    junit = tmp_path / f"classify-junit-{label}.xml"
+    _write_real_junit(junit, failing)
+    node = f"tests/test_fixture_verify_e2e.py::{failing}"
+    _write_diagnostic(
+        diagnostics_dir, node, "call",
+        error_code=error_code,
+        reason="raise AssertionError ( )",
+        native_evidence=_native_evidence_body(**native_overrides),
+    )
+    outcomes, duplicates = report.read_outcomes(junit, REQUIRED_NODE_IDS)
+    parsed = report.read_diagnostics(diagnostics_dir, REQUIRED_NODE_IDS)
+    receipts = report.build_receipts(
+        REQUIRED_NODE_IDS, outcomes, duplicates, 1, parsed,
+    )
+    assert len(receipts) == 22
+    assert report.classify_gate(receipts, 1) == report.GateClassification(*expected)
+    work = _protocol_dir(tmp_path, f"classify-work-{label}")
+    classification = work / "classification.json"
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), "1", *REQUIRED_NODE_IDS,
+    ]) == 1
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1, "outcome": expected[0], "reason_code": expected[1],
+    }
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("bad_ids", [
+    "RUSTFS_ENDPOINT_MISSING",
+    ["PROBE_CONTROL_PRESENT", "RUSTFS_ENDPOINT_MISSING"],
+    ["PROBE_CONTROL_PRESENT", "PROBE_CONTROL_PRESENT"],
+    ["SECRET_FAILURE_ID"],
+    [123],
+    ["RUSTFS_ENDPOINT_MISSING"] * 41,
+])
+def test_reporter_rejects_malformed_failure_ids(tmp_path, bad_ids):
+    diagnostics_dir = tmp_path / "diagnostics"
+    _write_body(
+        diagnostics_dir, "bad-ids.json",
+        _diagnostic_body(
+            NODE_ONE, "call",
+            native_evidence=_native_evidence_body(failure_ids=bad_ids),
+        ),
+    )
+    with pytest.raises(report.ReportError):
+        report.read_diagnostics(diagnostics_dir, (NODE_ONE,))
+
+
+def test_reporter_rejects_missing_failure_ids_key(tmp_path):
+    diagnostics_dir = tmp_path / "diagnostics"
+    value = _native_evidence_body()
+    value.pop("failure_ids")
+    _write_body(
+        diagnostics_dir, "missing-ids.json",
+        _diagnostic_body(NODE_ONE, "call", native_evidence=value),
+    )
+    with pytest.raises(report.ReportError):
+        report.read_diagnostics(diagnostics_dir, (NODE_ONE,))
+
+
+def test_diagnostics_plugin_retains_only_validated_failure_ids(tmp_path):
+    source = (
+        "def test_valid_failure_ids():\n"
+        "    error = AssertionError('secret-failure-ids')\n"
+        "    error.code = 'FIXTURE_VALIDATION_FAILED'\n"
+        "    error.native_evidence = {\n"
+        "        'evidence_complete': 'COMPLETE',\n"
+        "        'helper_match_count': 'ONE',\n"
+        "        'terminal_outcome': 'FAILURE',\n"
+        "        'terminal_exit_code': 23,\n"
+        "        'helper_failure_code': 'FIXTURE_VALIDATION_FAILED',\n"
+        "        'host_persistence': 'NOT_ATTEMPTED',\n"
+        "        'failure_ids': [\n"
+        "            'RUSTFS_ENDPOINT_MISSING',\n"
+        "            'PROBE_CONTROL_PRESENT',\n"
+        "        ],\n"
+        "    }\n"
+        "    raise error\n"
+        "\n"
+        "def test_invalid_failure_ids():\n"
+        "    error = AssertionError('secret-failure-ids')\n"
+        "    error.code = 'FIXTURE_VALIDATION_FAILED'\n"
+        "    error.native_evidence = {\n"
+        "        'evidence_complete': 'COMPLETE',\n"
+        "        'helper_match_count': 'ONE',\n"
+        "        'terminal_outcome': 'FAILURE',\n"
+        "        'terminal_exit_code': 23,\n"
+        "        'helper_failure_code': 'FIXTURE_VALIDATION_FAILED',\n"
+        "        'host_persistence': 'NOT_ATTEMPTED',\n"
+        "        'failure_ids': [\n"
+        "            'PROBE_CONTROL_PRESENT',\n"
+        "            'RUSTFS_ENDPOINT_MISSING',\n"
+        "        ],\n"
+        "    }\n"
+        "    raise error\n"
+    )
+    required = ["test_valid_failure_ids", "test_invalid_failure_ids"]
+    result, junit, diagnostics_dir = _run_plugin(tmp_path, source, required)
+    assert result.returncode != 0
+    valid = json.loads(
+        (diagnostics_dir / "test_valid_failure_ids.call.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    invalid = json.loads(
+        (diagnostics_dir / "test_invalid_failure_ids.call.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    assert valid["native_evidence"]["failure_ids"] == [
+        "RUSTFS_ENDPOINT_MISSING", "PROBE_CONTROL_PRESENT",
+    ]
+    assert "native_evidence" not in invalid
+    retained = json.dumps([valid, invalid])
+    assert "secret-failure-ids" not in retained
+    assert "secret-failure-ids" not in result.stdout + result.stderr
+    assert "secret-failure-ids" not in junit.read_text(encoding="utf-8")
+
+
+def _native_witness_body(
+    *,
+    status: str = "INCOMPLETE",
+    namespace_mode: str = "UNKNOWN",
+    reason_code: str = "RACE",
+) -> dict[str, object]:
+    return {
+        "status": status,
+        "namespace_mode": namespace_mode,
+        "reason_code": reason_code,
+    }
+
+
+def test_reporter_accepts_prints_and_persists_allowlisted_native_witness(
+    tmp_path, capsys,
+):
+    evidence = _protocol_dir(tmp_path, "evidence")
+    diagnostics_dir = tmp_path / "diagnostics"
+    junit = tmp_path / "junit.xml"
+    _write_junit(junit, [(NAME_ONE, "pass", 1.0), (NAME_TWO, "fail", 1.0)])
+    witness = _native_witness_body(
+        status="INCOMPLETE", namespace_mode="UNKNOWN", reason_code="RACE",
+    )
+    _write_diagnostic(
+        diagnostics_dir, NODE_TWO, "call",
+        error_code="FIXTURE_NATIVE_WITNESS_INCOMPLETE",
+        native_evidence=_native_evidence_body(),
+        native_witness=witness,
+    )
+    result = report.main([
+        "--diagnostics", str(diagnostics_dir),
+        str(evidence), str(junit), "1", NODE_ONE, NODE_TWO,
+    ])
+    assert result == 1
+    captured = capsys.readouterr()
+    assert "native_witness=INCOMPLETE,UNKNOWN,RACE" in captured.out
+    receipt = json.loads(
+        (evidence / "case-02.json").read_text(encoding="utf-8"),
+    )
+    assert receipt["diagnostic"]["native_witness"] == witness
+
+
+@pytest.mark.parametrize(("name", "witness"), [
+    ("extra.json", {**_native_witness_body(), "extra": "secret-witness"}),
+    ("missing.json", {"status": "CONFIRMED", "namespace_mode": "SAME"}),
+    ("status.json", _native_witness_body(status="SECRET_STATUS")),
+    ("mode.json", _native_witness_body(namespace_mode="SECRET_MODE")),
+    ("reason.json", _native_witness_body(reason_code="SECRET_REASON")),
+    ("type.json", _native_witness_body(status="CONFIRMED") | {"reason_code": 1}),
+    ("confirmed-mode.json", _native_witness_body(
+        status="CONFIRMED", namespace_mode="UNKNOWN", reason_code="NONE",
+    )),
+    ("confirmed-reason.json", _native_witness_body(
+        status="CONFIRMED", namespace_mode="SAME", reason_code="RACE",
+    )),
+    ("confirmed-unknown-mode.json", _native_witness_body(
+        status="CONFIRMED", namespace_mode="UNKNOWN", reason_code="NONE",
+    )),
+    ("missing-mode.json", _native_witness_body(
+        status="MISSING", namespace_mode="SAME", reason_code="NO_HELPER",
+    )),
+    ("missing-reason.json", _native_witness_body(
+        status="MISSING", namespace_mode="UNKNOWN", reason_code="RACE",
+    )),
+    ("incomplete-mode.json", _native_witness_body(
+        status="INCOMPLETE", namespace_mode="NESTED", reason_code="RACE",
+    )),
+    ("incomplete-reason.json", _native_witness_body(
+        status="INCOMPLETE", namespace_mode="UNKNOWN",
+        reason_code="COMMAND_MISMATCH",
+    )),
+    ("incomplete-none.json", _native_witness_body(
+        status="INCOMPLETE", namespace_mode="UNKNOWN", reason_code="NONE",
+    )),
+    ("contradictory-mode.json", _native_witness_body(
+        status="CONTRADICTORY", namespace_mode="NESTED",
+        reason_code="PARENT_CHAIN_MISMATCH",
+    )),
+    ("contradictory-reason.json", _native_witness_body(
+        status="CONTRADICTORY", namespace_mode="UNKNOWN", reason_code="RACE",
+    )),
+    ("contradictory-none.json", _native_witness_body(
+        status="CONTRADICTORY", namespace_mode="UNKNOWN", reason_code="NONE",
+    )),
+])
+def test_reporter_rejects_malformed_native_witness(tmp_path, name, witness):
+    diagnostics_dir = tmp_path / "diagnostics"
+    _write_body(
+        diagnostics_dir, name,
+        _diagnostic_body(NODE_ONE, "call", native_witness=witness),
+    )
+    with pytest.raises(report.ReportError):
+        report.read_diagnostics(diagnostics_dir, (NODE_ONE,))
+
+
+@pytest.mark.parametrize(("status", "mode", "reason"), [
+    ("CONFIRMED", "SAME", "NONE"),
+    ("CONFIRMED", "NESTED", "NONE"),
+    ("MISSING", "UNKNOWN", "NO_HELPER"),
+    ("INCOMPLETE", "UNKNOWN", "PROC_UNAVAILABLE"),
+    ("INCOMPLETE", "UNKNOWN", "LIMIT_REACHED"),
+    ("INCOMPLETE", "UNKNOWN", "RACE"),
+    ("INCOMPLETE", "UNKNOWN", "ARGV_INCOMPLETE"),
+    ("CONTRADICTORY", "UNKNOWN", "MULTIPLE"),
+    ("CONTRADICTORY", "UNKNOWN", "COMMAND_MISMATCH"),
+    ("CONTRADICTORY", "UNKNOWN", "CWD_MISMATCH"),
+    ("CONTRADICTORY", "UNKNOWN", "PID_NAMESPACE_MISMATCH"),
+    ("CONTRADICTORY", "UNKNOWN", "PARENT_CHAIN_MISMATCH"),
+    ("CONTRADICTORY", "UNKNOWN", "PROCESS_IDENTITY_MISMATCH"),
+    ("CONTRADICTORY", "UNKNOWN", "EXECUTABLE_MISMATCH"),
+    ("CONTRADICTORY", "UNKNOWN", "CREDENTIAL_IN_ARGV"),
+])
+def test_reporter_accepts_valid_native_witness_combinations(
+    tmp_path, status, mode, reason,
+):
+    diagnostics_dir = tmp_path / f"diagnostics-{status}-{mode}-{reason}"
+    witness = _native_witness_body(
+        status=status, namespace_mode=mode, reason_code=reason,
+    )
+    _write_body(
+        diagnostics_dir, f"{status}-{reason}.json",
+        _diagnostic_body(NODE_ONE, "call", native_witness=witness),
+    )
+    parsed = report.read_diagnostics(diagnostics_dir, (NODE_ONE,))
+    retained = parsed[NODE_ONE]["call"].native_witness
+    assert retained == report.NativeWitness(status, mode, reason)
+
+
+def test_diagnostics_plugin_retains_only_allowlisted_native_witness(tmp_path):
+    source = (
+        "def test_valid_native_witness():\n"
+        "    error = AssertionError('secret-witness-message')\n"
+        "    error.code = 'FIXTURE_NATIVE_WITNESS_INCOMPLETE'\n"
+        "    error.native_witness = {\n"
+        "        'status': 'CONTRADICTORY',\n"
+        "        'namespace_mode': 'UNKNOWN',\n"
+        "        'reason_code': 'PARENT_CHAIN_MISMATCH',\n"
+        "    }\n"
+        "    raise error\n"
+        "\n"
+        "def test_invalid_native_witness():\n"
+        "    error = AssertionError('secret-witness-message')\n"
+        "    error.code = 'FIXTURE_NATIVE_WITNESS_INCOMPLETE'\n"
+        "    error.native_witness = {\n"
+        "        'status': 'CONFIRMED',\n"
+        "        'namespace_mode': 'NESTED',\n"
+        "        'reason_code': 'SECRET_REASON',\n"
+        "        'raw_cmdline': ['secret-raw-command'],\n"
+        "    }\n"
+        "    raise error\n"
+        "\n"
+        "def test_invalid_native_witness_combination():\n"
+        "    error = AssertionError('secret-witness-message')\n"
+        "    error.code = 'FIXTURE_NATIVE_WITNESS_INCOMPLETE'\n"
+        "    error.native_witness = {\n"
+        "        'status': 'CONTRADICTORY',\n"
+        "        'namespace_mode': 'NESTED',\n"
+        "        'reason_code': 'PARENT_CHAIN_MISMATCH',\n"
+        "    }\n"
+        "    raise error\n"
+    )
+    required = [
+        "test_valid_native_witness", "test_invalid_native_witness",
+        "test_invalid_native_witness_combination",
+    ]
+    result, junit, diagnostics_dir = _run_plugin(tmp_path, source, required)
+    assert result.returncode != 0
+    valid = json.loads(
+        (diagnostics_dir / "test_valid_native_witness.call.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    invalid = json.loads(
+        (diagnostics_dir / "test_invalid_native_witness.call.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    combination = json.loads(
+        (diagnostics_dir / "test_invalid_native_witness_combination.call.json")
+        .read_text(encoding="utf-8")
+    )
+    assert valid["native_witness"] == {
+        "status": "CONTRADICTORY",
+        "namespace_mode": "UNKNOWN",
+        "reason_code": "PARENT_CHAIN_MISMATCH",
+    }
+    assert "native_witness" not in invalid
+    assert "native_witness" not in combination
+    retained = json.dumps([valid, invalid]) + result.stdout + result.stderr
+    assert "secret-witness-message" not in retained
+    assert "secret-raw-command" not in retained
+    assert "SECRET_REASON" not in retained
+    assert "secret-witness-message" not in junit.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("failing", REQUIRED_CASE_NAMES[-2:])
+def test_22_case_incomplete_host_witness_stays_unknown(tmp_path, capsys, failing):
+    evidence = _protocol_dir(tmp_path, f"witness-evidence-{failing}")
+    diagnostics_dir = tmp_path / f"witness-diagnostics-{failing}"
+    diagnostics_dir.mkdir(mode=0o700)
+    diagnostics_dir.chmod(0o700)
+    junit = tmp_path / f"witness-junit-{failing}.xml"
+    _write_real_junit(junit, failing)
+    node = f"tests/test_fixture_verify_e2e.py::{failing}"
+    _write_diagnostic(
+        diagnostics_dir, node, "call",
+        error_code="FIXTURE_NATIVE_WITNESS_INCOMPLETE",
+        reason="assert installed Codex host process provenance is not established",
+        native_evidence=_native_evidence_body(),
+        native_witness=_native_witness_body(
+            status="INCOMPLETE", namespace_mode="UNKNOWN", reason_code="RACE",
+        ),
+    )
+    outcomes, duplicates = report.read_outcomes(junit, REQUIRED_NODE_IDS)
+    parsed = report.read_diagnostics(diagnostics_dir, REQUIRED_NODE_IDS)
+    receipts = report.build_receipts(
+        REQUIRED_NODE_IDS, outcomes, duplicates, 1, parsed,
+    )
+    assert len(receipts) == 22
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    )
+    classification = _protocol_dir(tmp_path, f"witness-work-{failing}") / "classification.json"
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), "1", *REQUIRED_NODE_IDS,
+    ]) == 1
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "outcome": "UNKNOWN",
+        "reason_code": "GATE_RESULT_UNCLASSIFIED",
+    }
+    assert "diagnostic=" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("failing", REQUIRED_CASE_NAMES[-2:])
+def test_22_case_contradictory_host_witness_is_test_failure(
+    tmp_path, capsys, failing,
+):
+    evidence = _protocol_dir(tmp_path, f"contradict-evidence-{failing}")
+    diagnostics_dir = tmp_path / f"contradict-diagnostics-{failing}"
+    diagnostics_dir.mkdir(mode=0o700)
+    diagnostics_dir.chmod(0o700)
+    junit = tmp_path / f"contradict-junit-{failing}.xml"
+    _write_real_junit(junit, failing)
+    node = f"tests/test_fixture_verify_e2e.py::{failing}"
+    _write_diagnostic(
+        diagnostics_dir, node, "call",
+        error_code="FIXTURE_PROCESS_IDENTITY_INVALID",
+        reason="assert installed Codex host process provenance is not established",
+        native_evidence=_native_evidence_body(),
+        native_witness=_native_witness_body(
+            status="CONTRADICTORY", namespace_mode="UNKNOWN",
+            reason_code="EXECUTABLE_MISMATCH",
+        ),
+    )
+    outcomes, duplicates = report.read_outcomes(junit, REQUIRED_NODE_IDS)
+    parsed = report.read_diagnostics(diagnostics_dir, REQUIRED_NODE_IDS)
+    receipts = report.build_receipts(
+        REQUIRED_NODE_IDS, outcomes, duplicates, 1, parsed,
+    )
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        "TEST_FAILURE", "REQUIRED_CASE_ASSERTION_FAILED",
+    )
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        str(evidence), str(junit), "1", *REQUIRED_NODE_IDS,
+    ]) == 1
+    index = REQUIRED_CASE_NAMES.index(failing) + 1
+    receipt = json.loads(
+        (evidence / f"case-{index:02d}.json").read_text(encoding="utf-8"),
+    )
+    assert receipt["diagnostic"]["native_witness"]["status"] == "CONTRADICTORY"
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("failing", REQUIRED_CASE_NAMES[-2:])
+def test_22_case_correlated_failed_helper_stays_unknown_with_witness(
+    tmp_path, capsys, failing,
+):
+    evidence = _protocol_dir(tmp_path, f"failed-helper-evidence-{failing}")
+    diagnostics_dir = tmp_path / f"failed-helper-diagnostics-{failing}"
+    diagnostics_dir.mkdir(mode=0o700)
+    diagnostics_dir.chmod(0o700)
+    junit = tmp_path / f"failed-helper-junit-{failing}.xml"
+    _write_real_junit(junit, failing)
+    node = f"tests/test_fixture_verify_e2e.py::{failing}"
+    _write_diagnostic(
+        diagnostics_dir, node, "call",
+        error_code="FIXTURE_VALIDATION_FAILED",
+        reason="assert native helper command failed",
+        native_evidence=_native_evidence_body(
+            terminal_outcome="FAILURE",
+            terminal_exit_code=23,
+            helper_failure_code="FIXTURE_VALIDATION_FAILED",
+            failure_ids=["INSTALLED_AGENT_ANCESTRY_NOT_ESTABLISHED"],
+        ),
+        native_witness=_native_witness_body(
+            status="MISSING", namespace_mode="UNKNOWN", reason_code="NO_HELPER",
+        ),
+    )
+    outcomes, duplicates = report.read_outcomes(junit, REQUIRED_NODE_IDS)
+    parsed = report.read_diagnostics(diagnostics_dir, REQUIRED_NODE_IDS)
+    receipts = report.build_receipts(
+        REQUIRED_NODE_IDS, outcomes, duplicates, 1, parsed,
+    )
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    )
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        str(evidence), str(junit), "1", *REQUIRED_NODE_IDS,
+    ]) == 1
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("failing", REQUIRED_CASE_NAMES[-2:])
+@pytest.mark.parametrize(("error_code", "outcome", "reason_code"), [
+    (
+        "FIXTURE_S3_TRANSPORT_FAILURE",
+        "ENVIRONMENT_FAILURE", "GATE_PREREQUISITE_FAILED",
+    ),
+    (
+        "FIXTURE_HOST_PERSISTENCE_FAILED",
+        "ENVIRONMENT_FAILURE", "GATE_REPORT_FAILED",
+    ),
+])
+def test_22_case_validated_environment_failures_with_witness(
+    tmp_path, failing, error_code, outcome, reason_code,
+):
+    diagnostics_dir = tmp_path / f"env-diagnostics-{failing}-{error_code}"
+    diagnostics_dir.mkdir(mode=0o700)
+    diagnostics_dir.chmod(0o700)
+    junit = tmp_path / f"env-junit-{failing}-{error_code}.xml"
+    _write_real_junit(junit, failing)
+    node = f"tests/test_fixture_verify_e2e.py::{failing}"
+    _write_diagnostic(
+        diagnostics_dir, node, "call",
+        error_code=error_code,
+        native_evidence=_native_evidence_body(
+            terminal_outcome=(
+                "FAILURE" if error_code == "FIXTURE_S3_TRANSPORT_FAILURE"
+                else "SUCCESS"
+            ),
+            terminal_exit_code=(
+                23 if error_code == "FIXTURE_S3_TRANSPORT_FAILURE" else 0
+            ),
+            helper_failure_code=(
+                error_code if error_code == "FIXTURE_S3_TRANSPORT_FAILURE"
+                else None
+            ),
+            host_persistence=(
+                "FAILED"
+                if error_code == "FIXTURE_HOST_PERSISTENCE_FAILED"
+                else "NOT_ATTEMPTED"
+            ),
+        ),
+        native_witness=_native_witness_body(
+            status="CONFIRMED", namespace_mode="NESTED", reason_code="NONE",
+        ),
+    )
+    outcomes, duplicates = report.read_outcomes(junit, REQUIRED_NODE_IDS)
+    parsed = report.read_diagnostics(diagnostics_dir, REQUIRED_NODE_IDS)
+    receipts = report.build_receipts(
+        REQUIRED_NODE_IDS, outcomes, duplicates, 1, parsed,
+    )
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        outcome, reason_code,
+    )
