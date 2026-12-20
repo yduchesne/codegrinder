@@ -27,11 +27,52 @@ Relay delivery is limited to the standalone relay, authenticated MCP interface,
 local configuration and systemd integration. Independent real local MCP and
 installed-host process/service qualification is mandatory. RELAY-09 is separate
 optional convenience tooling for systemd deployment of an existing Codex Remote
-installation, with no relay dependency; it may be selected independently. No
+installation, with no relay dependency. Deliver RELAY-09 first in roadmap order
+so operators can remotely monitor, troubleshoot and resume independent grind
+processes using Codex Remote before any relay implementation. Any future
+Codex Remote capability that can operate without the relay belongs before
+relay-dependent work; preserve independent component contracts. The PR
+identifiers remain stable; document order determines execution priority. No
 ChatGPT plugin, external tunnel, new remote infrastructure, AI harness binary
 installation or account/mobile acceptance is in scope for relay qualification.
 An external client may use MCP without becoming a Codegrinder dependency.
 -->
+
+## RELAY-09: Ship optional Codex Remote systemd installer and uninstaller
+
+### Status
+pending
+
+### Goal
+Provide separately installable Linux systemd user-service tooling for an existing authenticated and paired Codex Remote installation (R-14; architecture section 1.2). This is an operator convenience, not an adapter or relay integration. It has no dependency on the relay implementation and is the first delivery item: enable remote monitoring, troubleshooting and resumption of standalone grind processes through the existing Codex Remote host connection before implementing the relay. No relay listener or MCP registration is needed. Any future independently operable Codex Remote functionality must also precede relay-dependent work.
+
+### Dependencies
+- none
+
+### Acceptance
+- Ship a `codex-remote.service` user-unit template and the required `scripts/sysd-codex-remote-setup.sh [--help | --install | --uninstall | --status]` utility, matching the common setup-script convention in R-14 and architecture section 1.1. Accept exactly one option; no arguments displays help; unknown/conflicting options fail with actionable nonzero errors. The read-only status action reports installed/enabled/runtime state separately from native daemon health, explicitly identifying unknown/unavailable health. At planning time verify the current supported Codex CLI Remote Control lifecycle, appropriate systemd unit type and pairing-state behavior using upstream documentation/source; use the supported foreground path if suitable or native managed-daemon start/stop with correct health semantics. Document supported CLI versions/limitations; refuse an unsupported CLI, unresolved executable or conflicting unmanaged daemon/unit with actionable diagnostics. Preserve the existing non-root user's HOME, effective CODEX_HOME, required PATH, credentials and pairing identity; use resolved paths, safe systemd escaping and journal logging. Do not install/update Codex, perform login or pairing, or embed secrets in a unit.
+- Installation is opt-in and idempotent, installs/reloads only its own user unit, and does not start/enable it or enable linger without explicit operator action. Uninstallation is idempotent, stops/disables and removes only the managed unit, reloads the manager, and preserves the Codex binary, configuration, authentication, pairing and session data. No dependency or lifecycle coupling with the relay service or independently supervised grind Workflows. Document host-by-host installation, safe transition from manual operation, explicit start/stop/restart/enable/disable, actual daemon health (not merely active systemd status), journal, logout/boot and operator-managed linger, upgrades and removal. Warn that stopping/restarting Codex Remote may interrupt Codex-owned work; document how to confirm mobile reconnect without re-pairing on the already paired host.
+- Test help/no arguments, invalid/conflicting options, read-only status before/after install and service lifecycle, prerequisite/path validation, rendering including paths with spaces, repeat install/uninstall, unmanaged conflicts, missing manager, explicit activation, native start/stop behavior or foreground supervision, and preservation of state and unrelated services. Provide `scripts/qualify-codex-remote-systemd.sh` as independent host VERIFY using an actual non-root systemd user manager and disposable deterministic Codex CLI substitute; prove managed unit start/stop/restart, restart policy or documented native daemon behavior, persistent user context, explicit enable/disable, removal and unrelated sentinel survival. Retain qualification evidence using the existing result contract. Do not touch real Codex credentials or pairings, live services or active jobs. Provide a separate documented manual acceptance procedure on an operator-approved paired host to verify reconnect after restart and reboot, including any version-specific limitations; do not claim actual paired-host continuity from substitute tests. No real account, mobile client or external network is mandatory for automated qualification, and relay delivery does not depend on this item.
+
+### Allowed Paths
+- examples/codex-remote.service
+- scripts/sysd-codex-remote-setup.sh
+- scripts/qualify-codex-remote-systemd.sh
+- tests/**
+- pyproject.toml
+- README.md
+- docs/INSTALLATION.md
+- docs/TROUBLESHOOTING.md
+- docs/CODEX_REMOTE.md
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- bash -n scripts/sysd-codex-remote-setup.sh
+- bash -n scripts/qualify-codex-remote-systemd.sh
+- host-only: bash scripts/qualify-codex-remote-systemd.sh
+- git diff --check
 
 ## RELAY-01: Establish registry and read-only Workflow inspection
 
@@ -301,40 +342,4 @@ Qualify the integrated installed CLI, configurable MCP listener and Linux daemon
 - host-only: bash scripts/qualify-relay-processes.sh
 - host-only: bash scripts/qualify-relay-systemd.sh
 - host-only: bash scripts/qualify-relay-e2e.sh
-- git diff --check
-
-## RELAY-09: Ship optional Codex Remote systemd installer and uninstaller
-
-### Status
-pending
-
-### Goal
-Provide separately installable Linux systemd user-service tooling for an existing authenticated and paired Codex Remote installation (R-14; architecture section 1.2). This is an operator convenience, not an adapter or relay integration. It has no dependency on the relay implementation and may be selected independently.
-
-### Dependencies
-- none
-
-### Acceptance
-- Ship a `codex-remote.service` user-unit template and the required `scripts/sysd-codex-remote-setup.sh [--help | --install | --uninstall | --status]` utility, matching the common setup-script convention in R-14 and architecture section 1.1. Accept exactly one option; no arguments displays help; unknown/conflicting options fail with actionable nonzero errors. The read-only status action reports installed/enabled/runtime state separately from native daemon health, explicitly identifying unknown/unavailable health. At planning time verify the current supported Codex CLI Remote Control lifecycle, appropriate systemd unit type and pairing-state behavior using upstream documentation/source; use the supported foreground path if suitable or native managed-daemon start/stop with correct health semantics. Document supported CLI versions/limitations; refuse an unsupported CLI, unresolved executable or conflicting unmanaged daemon/unit with actionable diagnostics. Preserve the existing non-root user's HOME, effective CODEX_HOME, required PATH, credentials and pairing identity; use resolved paths, safe systemd escaping and journal logging. Do not install/update Codex, perform login or pairing, or embed secrets in a unit.
-- Installation is opt-in and idempotent, installs/reloads only its own user unit, and does not start/enable it or enable linger without explicit operator action. Uninstallation is idempotent, stops/disables and removes only the managed unit, reloads the manager, and preserves the Codex binary, configuration, authentication, pairing and session data. No dependency or lifecycle coupling with the relay service or independently supervised grind Workflows. Document host-by-host installation, safe transition from manual operation, explicit start/stop/restart/enable/disable, actual daemon health (not merely active systemd status), journal, logout/boot and operator-managed linger, upgrades and removal. Warn that stopping/restarting Codex Remote may interrupt Codex-owned work; document how to confirm mobile reconnect without re-pairing on the already paired host.
-- Test help/no arguments, invalid/conflicting options, read-only status before/after install and service lifecycle, prerequisite/path validation, rendering including paths with spaces, repeat install/uninstall, unmanaged conflicts, missing manager, explicit activation, native start/stop behavior or foreground supervision, and preservation of state and unrelated services. Provide `scripts/qualify-codex-remote-systemd.sh` as independent host VERIFY using an actual non-root systemd user manager and disposable deterministic Codex CLI substitute; prove managed unit start/stop/restart, restart policy or documented native daemon behavior, persistent user context, explicit enable/disable, removal and unrelated sentinel survival. Retain qualification evidence using the existing result contract. Do not touch real Codex credentials or pairings, live services or active jobs. Provide a separate documented manual acceptance procedure on an operator-approved paired host to verify reconnect after restart and reboot, including any version-specific limitations; do not claim actual paired-host continuity from substitute tests. No real account, mobile client or external network is mandatory for automated qualification, and relay delivery does not depend on this item.
-
-### Allowed Paths
-- examples/codex-remote.service
-- scripts/sysd-codex-remote-setup.sh
-- scripts/qualify-codex-remote-systemd.sh
-- tests/**
-- pyproject.toml
-- README.md
-- docs/INSTALLATION.md
-- docs/TROUBLESHOOTING.md
-- docs/CODEX_REMOTE.md
-
-### Checks
-- uv sync --locked --group dev
-- uv run --no-sync pre-commit run --all-files
-- uv run --no-sync pytest
-- bash -n scripts/sysd-codex-remote-setup.sh
-- bash -n scripts/qualify-codex-remote-systemd.sh
-- host-only: bash scripts/qualify-codex-remote-systemd.sh
 - git diff --check
