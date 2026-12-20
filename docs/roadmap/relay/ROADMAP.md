@@ -36,9 +36,18 @@ processes using Codex Remote before any relay implementation. Any future
 Codex Remote capability that can operate without the relay belongs before
 relay-dependent work; preserve independent component contracts. The PR
 identifiers remain stable; document order determines execution priority.
-After RELAY-09, deliver RELAY-10 through RELAY-10-B as an independent core
-correctness change: checkout-wide exclusion while retaining per-roadmap history. No
-ChatGPT plugin, external tunnel, new remote infrastructure, AI harness binary
+Deliver automatic post-OS-reboot recovery next, before relay-dependent work
+(R-18, R-19). RELAY-09-A provides optional Windows/WSL2 boot tooling; then
+RELAY-10 through RELAY-10-B establish checkout-wide exclusion while retaining
+per-roadmap history, RELAY-01/01-A and RELAY-05 extract shared pure Python
+invocation/inspection/execution APIs, and RELAY-11 through RELAY-11-C deliver
+durable opted-in execution intent, locked prior-boot recovery, systemd boot
+integration and independent installed-host qualification. These are all core or
+operator-side capabilities that do not require a relay or MCP listener, or a
+connected Codex Remote. Do not defer proof of checkout exclusivity until relay.
+No automatic worker restart, generic command replay, operator-held Workflow
+resume or new Workflow selection is implied by post-reboot recovery.
+No ChatGPT plugin, external tunnel, new remote infrastructure, AI harness binary
 installation or account/mobile acceptance is in scope for relay qualification.
 An external client may use MCP without becoming a Codegrinder dependency.
 The CLI and MCP tools share the same transport-independent Python application
@@ -47,6 +56,14 @@ wrapping or a second workflow engine. Independent worker execution is retained.
 R-16 requires a versioned persistent operation protocol, file registry and
 transient systemd user worker supervision; no live worker IPC service.
 R-17 requires checkout-wide execution exclusion for all invocation paths.
+R-18 requires explicitly armed, prior-OS-boot interruption recovery into the
+same authorized ordinary run invocation, with exact existing recovery and
+budget guards. R-19 is optional host-side WSL boot integration; no Windows
+auto-login or reboot of a production or CI host. These capabilities are not
+relay operation retries, and an old relay operation is never redispatched.
+PowerShell substitute tests require a supported pwsh; actual Windows Task
+Scheduler/WSL startup and real host reboot procedures are separate operator
+qualification on disposable hosts, not simulated proof or CI account needs.
 Sizing: each PR has one dominant architectural concern, focused tests and
 explicit non-goals in addition to the existing repository-wide gates. Suffix
 items are independent planned PRs, not correction cycles. The original IDs
@@ -73,7 +90,7 @@ applies. Substitution-based tests are not live provider/host evidence.
 pending
 
 ### Goal
-Provide separately installable Linux systemd user-service tooling for an existing authenticated and paired Codex Remote installation (R-14; architecture section 1.2). **Operator prerequisite:** assume that, before work on this PR starts, the operator has already installed the supported Codex CLI/Remote Control, authenticated and paired the intended development host. The implementation must preserve that setup. Installing Codex, account authentication and pairing are not coding-agent tasks, acceptance actions, or required live credentials in its environment. This is an operator convenience, not an adapter or relay integration. It has no dependency on the relay implementation and is the first delivery item: enable remote monitoring, troubleshooting and resumption of standalone grind processes through the existing Codex Remote host connection before implementing the relay. No relay listener or MCP registration is needed. Any future independently operable Codex Remote functionality must also precede relay-dependent work.
+Provide separately installable Linux systemd user-service tooling for an existing authenticated and paired Codex Remote installation (R-14; architecture section 2). **Operator prerequisite:** assume that, before work on this PR starts, the operator has already installed the supported Codex CLI/Remote Control, authenticated and paired the intended development host. The implementation must preserve that setup. Installing Codex, account authentication and pairing are not coding-agent tasks, acceptance actions, or required live credentials in its environment. This is an operator convenience, not an adapter or relay integration. It has no dependency on the relay implementation and is the first delivery item: enable remote monitoring, troubleshooting and resumption of standalone grind processes through the existing Codex Remote host connection before implementing the relay. No relay listener or MCP registration is needed. Any future independently operable Codex Remote functionality must also precede relay-dependent work.
 
 ### Dependencies
 - none
@@ -103,13 +120,47 @@ Provide separately installable Linux systemd user-service tooling for an existin
 - host-only: bash scripts/qualify-codex-remote-systemd.sh
 - git diff --check
 
+## RELAY-09-A: Provide optional Windows/WSL2 startup and keep-alive tooling
+
+### Status
+pending
+
+### Goal
+Provide an independent host-side convenience for Windows development hosts (R-19; architecture 3; after RELAY-09, before any relay work). Start the operator's existing WSL2 distribution automatically following Windows startup, before interactive login, and keep it alive; leave native Linux services and their activation to separate systemd installers. This requires neither relay functionality nor a working recovery service. It does not install or pair Codex, create a WSL distribution, configure Windows login, or implement Workflow recovery.
+
+### Dependencies
+- RELAY-09
+
+### Acceptance
+- Ship `scripts/wsl-codegrinder-setup.ps1`, a native PowerShell script with mutually exclusive `-Help | -Install | -Uninstall | -Status` actions (no arguments displays help) and validated explicit distribution/account configuration for management. Document required supported Windows, WSL2 release, existing distribution registered to the intended Windows account, systemd-enabled Linux distribution, existing Linux account, and installed/paired Codex Remote plus systemd integration as operator prerequisites. Validate supported commands and actual user/distribution registration; do not create accounts/distributions, install or update WSL/Codex, authenticate, pair, or request credentials from a coding agent or CI.
+- On explicit install create only a uniquely identified managed Windows Scheduled Task (initially disabled; preserve existing explicit activation state on idempotent reinstall), under the Windows user owning the distribution, at system startup with a documented boot delay, noninteractive execution without a required interactive desktop login, persistent foreground WSL command using the intended non-root Linux user (e.g. `/usr/bin/sleep infinity` via `wsl.exe --distribution ... --user ... --exec`), no execution time limit, bounded restart-on-failure and no parallel task instances. Validate actual task configuration and safe argument quoting for spaces and special characters. Do not use SYSTEM, automatic Windows login, unnecessary elevation, shell interpolation or plaintext/stored script credentials; use supported Windows Task Scheduler security mechanisms operated locally by the operator. Installation of the managed Windows task is opt-in; do not separately start, enable or modify systemd services, alter power settings, or start unrelated distros. Document correct account context and version constraints, including older WSL noninteractive startup limitations.
+- Installation/update is explicit and idempotent, refuses an unowned conflicting task; status is read-only, does not start a stopped distribution, and distinguishes installed/enabled/task state from actual guest/daemon health or unknown. Uninstall/disable removes or stops only the owned task after safely quiescing its keep-alive invocation. Stopping the last persistent WSL client may shut down all guest services; refuse to stop an active owned task if active or unknown Workflow/service state cannot be shown safely quiescent. Provide an explicit operator-controlled quiescence/verification procedure, not a mere warning or force-kill; never terminate a distribution, unrelated tasks or running Workflows. Preserve user profiles, distribution and credentials. Document explicit task enable/disable and safe shutdown, power-management prerequisites, logout versus reboot, how separately installed/explicitly enabled Linux services and user linger behave, and how to verify WSL startup and Codex Remote reconnection before interactive Windows login. Native Linux deployment does not depend on this script.
+- Validate syntax and exercise actions against deterministic substituted scheduler/WSL boundaries using the standalone qualification script; test invalid options, account/distribution mismatches, quoting, conflict and ownership, idempotent install/status/uninstall, waiting/restart/no parallel instances, and no automatic Linux service activation or destructive action. No live account or credential, actual Windows restart or Windows task mutation on the CI/development host. A supported pwsh is an operator-provided qualification-host prerequisite, not assumed installed by the coding agent; the standalone check may use deterministic cross-platform substitutions on Linux and implements the result-v1 contract. Missing prerequisites fail with an actionable diagnostic rather than claiming a pass. Document a distinct operator-controlled pre-login real Windows startup/reboot acceptance procedure on an already configured disposable host; collect actual task/guest logs and remote reconnection separately from mock evidence. Run equivalent real isolated Task Scheduler smoke testing on an available disposable Windows test environment, not a production host, and distinguish unavailable Windows evidence from a pass. Do not infer actual Windows or pairing continuity from substituted tests.
+
+### Allowed Paths
+- scripts/wsl-codegrinder-setup.ps1
+- scripts/qualify-wsl-codegrinder-setup.ps1
+- tests/**
+- README.md
+- docs/INSTALLATION.md
+- docs/TROUBLESHOOTING.md
+- docs/CODEX_REMOTE.md
+- docs/WSL.md
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- host-only: pwsh -NoProfile -NonInteractive -File scripts/qualify-wsl-codegrinder-setup.ps1
+- git diff --check
+
 ## RELAY-10: Establish canonical checkout identity and durable lock primitive
 
 ### Status
 pending
 
 ### Goal
-Define the local checkout identity, exclusive lock and durable ownership-record primitive (R-17; architecture 1.4). No change to live grind execution admission; stale-owner proof and activation belong to RELAY-10-A/B.
+Define the local checkout identity, exclusive lock and durable ownership-record primitive (R-17; architecture 5). No change to live grind execution admission; stale-owner proof and activation belong to RELAY-10-A/B.
 
 ### Dependencies
 - none
@@ -138,7 +189,7 @@ Define the local checkout identity, exclusive lock and durable ownership-record 
 pending
 
 ### Goal
-Establish fail-closed stale-owner reconciliation on the lock primitive, independently of CLI activation (R-17; architecture 1.4). Reuse established attempt, fixture and process recovery evidence; no new Workflow recovery policy or state migration.
+Establish fail-closed stale-owner reconciliation on the lock primitive, independently of CLI activation (R-17; architecture 5). Reuse established attempt, fixture and process recovery evidence; no new Workflow recovery policy or state migration.
 
 ### Dependencies
 - RELAY-10
@@ -214,7 +265,7 @@ Activate the qualified checkout lock and stale-owner prerequisite in every exist
 pending
 
 ### Goal
-Extract only repository/CWD/configuration/roadmap/guide/state and checkout identity resolution from CLI-specific code into a transport-independent application API (R-07, R-15, R-17; architecture 1.3–2). No new relay configuration/registry or diagnostic reshaping.
+Extract only repository/CWD/configuration/roadmap/guide/state and checkout identity resolution from CLI-specific code into a transport-independent application API (R-07, R-15, R-17; architecture 4, 5 and 8). No new relay configuration/registry or diagnostic reshaping.
 
 ### Dependencies
 - RELAY-10-B
@@ -255,7 +306,7 @@ Extract only repository/CWD/configuration/roadmap/guide/state and checkout ident
 pending
 
 ### Goal
-Extract the shared read-only diagnostic data and structured results used by grind explain/diagnose and relay inspection (R-01, R-02, R-15; architecture 2). Use RELAY-01 resolved context; no registration, evidence pagination, daemon or execution.
+Extract the shared read-only diagnostic data and structured results used by grind explain/diagnose and relay inspection (R-01, R-02, R-15; architecture 8). Use RELAY-01 resolved context; no registration, evidence pagination, daemon or execution.
 
 ### Dependencies
 - RELAY-01
@@ -289,16 +340,239 @@ Extract the shared read-only diagnostic data and structured results used by grin
 - uv run --no-sync pytest
 - git diff --check
 
+## RELAY-05: Extract shared typed Python execution and admission API
+
+### Status
+pending
+
+### Goal
+Move existing CLI-only context/adapter assembly, invocation validation, stopped-PR inference and locked dispatch to a shared transport-independent API (R-05, R-11, R-15, R-17; architecture 4, 5 and 14). Pure core extraction with CLI parity, completed as an independent prerequisite of R-18 post-boot recovery before relay work, no relay/systemd/MCP worker integration.
+
+### Dependencies
+- RELAY-10-B
+- RELAY-01-A
+
+### Acceptance
+- Reuse RELAY-01 resolution and RELAY-10 group admission (checkout lock first, Workflow lock second), DefaultOrchestrator and existing recovery/context/adapter factory; normal run, explicit PR/force rules, planning correction, CI, base reconciliation, decomposition and resume use shared typed execution requests/results. Preserve existing CLI option, error/exit, prompt-file, output, config, recovery, fixture, review/CI/merge and attempt-budget behavior; no duplicated engine, new gate or global daemon state.
+- Define an internal locked pre-admission checkpoint validation seam for the later typed worker, comparing expected exact Workflow input/state/attempt identity under both locks before effects; ordinary CLI need not supply a relay checkpoint. Do not expose typed force to relay. Tests compare manual CLI and direct API across all existing modes, exact correction bytes, denied/stale input and locked race, active conflicting roadmaps, prior survivor and independent checkouts. Existing state/history unchanged. No live provider accounts or import of relay/MCP/systemd into core.
+
+### Allowed Paths
+- src/codegrinder/cli.py
+- src/codegrinder/config.py
+- src/codegrinder/engine.py
+- src/codegrinder/interfaces.py
+- src/codegrinder/runner_lock.py
+- src/codegrinder/repository_lock.py
+- src/codegrinder/recovery.py
+- src/codegrinder/recovery_guidance.py
+- src/codegrinder/diagnostics.py
+- src/codegrinder/diagnostic_state.py
+- src/codegrinder/application/execution.py
+- src/codegrinder/application/execution/**
+- src/codegrinder/application/admission.py
+- src/codegrinder/application/admission/**
+- src/codegrinder/application/types.py
+- src/codegrinder/application/types/**
+- src/codegrinder/application/context.py
+- src/codegrinder/application/context/**
+- src/codegrinder/application/__init__.py
+- docs/ARCHITECTURE.md
+- docs/CONFIGURATION.md
+- docs/DIAGNOSTICS.md
+- docs/TROUBLESHOOTING.md
+- docs/TERMINOLOGY.md
+- tests/**
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- git diff --check
+
+## RELAY-11: Persist explicit Workflow execution intent for boot recovery
+
+### Status
+pending
+
+### Goal
+Introduce a transport-independent, owner-private, versioned durable intent registry and hooks in the shared application execution API (R-18; architecture 6.1). This is the first core recovery slice, not a relay operation registry or a boot dispatcher. No automatic execution, service, listener, or retry policy yet.
+
+### Dependencies
+- RELAY-10-B
+- RELAY-05
+
+### Acceptance
+- Provide a documented explicit opt-in at ordinary run/resume admission (proposed `--recover-on-reboot`) and explicit operator disarm/cancel and read-only intent status commands; default is no boot recovery, existing invocation defaults and exit semantics remain unchanged. At most one active intent per canonical checkout independent of roadmap/config/Workflow state roots. Store privately in a stable per-user recovery discovery location that does not fragment with project/XDG state-root overrides; persist the exact canonical checkout, original resolved invocation CWD/config/roadmap/guide/state paths and input revision/identity, authorized nonsecret execution choices, run scope and pinned interrupted invocation/PR/attempt/checkpoint identity, safe immutable input evidence/references where necessary, process/boot identity and generation. Reuse the checkout-owner proof and existing Workflow history; never persist secrets, environment credentials or unvalidated shell command strings; provider/host credentials are obtained through existing local mechanisms at recovery time. Missing or changed prerequisites and unrepresentable/ambiguous invocation options must be visible and ineligible, not silently defaulted.
+- Durably arm and bind an eligible intent under checkout then Workflow admission locks before any admitted effects; only explicit opt-in after admission validation can create or supersede a claim. Make writes atomic, durable, owner-private and revisioned; reject stale generations, unsafe aliases, missing/corrupt state, multiple active claims or symlink escapes. Record clean completion, explicit STOP, operator cancellation/disarm and incompatible or nonrecoverable dispositions durably before release where controllable, and respect native terminal evidence if the final intent update did not survive. A deliberate interrupt must durably disarm before issuing its controlled signal; a generic signal, process exit or missing terminal write alone neither proves operator intent nor a reboot. Disarm must work while the Workflow is active: use a short intent-record atomic compare-and-update/revision lock, without waiting on the long-held execution locks; whenever all locks are needed take checkout, then Workflow, then this short record lock, and never acquire execution locks while holding the short record lock. A stale worker may not re-arm a newer disarm; failed or ambiguous disarm may not be presented as guaranteed cancellation. Preserve explicit operator STOP semantics and qualify command syntax, state visibility and concurrent disarm. Existing ordinary invocation that has not opted in must not inherit stale authorization for new work.
+- Persist explicit intent status and original run scope across interruptions and crashes without issuing another invocation on this PR; ordinary CLI hooks call the same shared API that subsequent typed workers will use. Record immutable attempt/checkpoint identities only as supported by the actual existing recovery contracts (no new workflow engine or persisted-state history rewrite). Document opt-in/disarm, state ownership/privacy, correction-prompt artifact handling and limits, conflict and audit evidence, and how a controlled STOP differs from hard interruption. Test disposable CLI and API across run/resume modes, denial before arm, partial writes, crashes/terminal update windows, opt-out, cancellation, duplicate checkout across roots, privacy/credentials, stale/corrupt evidence, changed config, and unchanged ordinary behavior. No scanning/starting all known repositories.
+
+### Allowed Paths
+- src/codegrinder/cli.py
+- src/codegrinder/interfaces.py
+- src/codegrinder/engine.py
+- src/codegrinder/repository_lock.py
+- src/codegrinder/recovery.py
+- src/codegrinder/application/execution.py
+- src/codegrinder/application/execution/**
+- src/codegrinder/application/admission.py
+- src/codegrinder/application/admission/**
+- src/codegrinder/application/types.py
+- src/codegrinder/application/types/**
+- src/codegrinder/application/__init__.py
+- src/codegrinder/boot_recovery/__init__.py
+- src/codegrinder/boot_recovery/intent.py
+- src/codegrinder/boot_recovery/intent/**
+- docs/ARCHITECTURE.md
+- docs/CONFIGURATION.md
+- docs/RECOVERY.md
+- docs/TROUBLESHOOTING.md
+- docs/TERMINOLOGY.md
+- tests/**
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- git diff --check
+
+## RELAY-11-A: Reconcile and admit only eligible prior-boot interrupted Workflows
+
+### Status
+pending
+
+### Goal
+Implement a transport-independent eligibility decision and typed recovery-worker execution path over the durable opt-in records (R-18; architecture 6.2). Consume the shared ordinary run/checkpoint API, not text parsing, relay operation IDs or a second recovery engine. No public systemd units or boot scheduling in this slice.
+
+### Dependencies
+- RELAY-11
+
+### Acceptance
+- Discover only valid still-armed records from the private intent registry; resolve current versus recorded OS boot identity, ownership and exact interrupted Workflow invocation with native evidence. Confirm an actual recorded prior-boot identity differs from current boot identity and a durably still-armed intent identifies an interrupted active invocation (e.g. RUNNING/WAIT_CI/WAIT_MERGE evidence under existing guards), no observed conflicting cancellation/completion, no live/unknown prior owner and compatible checkpoint/inputs. No causal inference that a particular signal was caused by reboot is required: the positive boot transition and durable still-armed interrupted checkpoint are the eligibility evidence. Native recovery must still pass every guard. Reconcile existing attempts and side effects exactly as ordinary `grind run` recovery; preserve partial edits/REPLAN, verify external publication and CI/merge status as required, and reuse existing guards including prior-owner/fixtures, retry/backoff windows, attempt budgets, verify/review/merge rules. Refuse deliberate STOP, completed, disarmed/cancelled, ambiguous, corrupt or incompatible state; no automatic opening of a new operator retry window, replay of explicit resume/force/correction flags, generic command execution, or selection of unrelated work.
+- Produce a stable revision/boot-specific dispatch ticket tied to exact intent and interrupted invocation; atomically claim the new boot before effects, enforce checkout then Workflow locking, revalidate ticket, intent and authoritative checkpoint under both locks inside the independent typed worker, and run the shared API directly once. If reconciliation establishes the originally authorized invocation finished, record completion without selecting the next PR; only advance within the original ongoing authorized run scope if existing contracts allow. Never select a different roadmap or begin work solely because it is pending. Ensure reboots with actual CI/merge waits reconcile using the same durable state, not arbitrary agent-memory replay.
+- Concurrent ordinary/manual contenders and a duplicated coordinator or worker must not cause duplicate effects or override the latest operator decision. Refuse stale generation and same-boot reactivation after uncertain dispatch; fail closed after claim/crash uncertainty rather than blindly retrying or reopening exhausted budgets. A validated worker can establish current boot and ownership for later eligible reboot only after native admission and record it durably. Use private typed execution contracts and observable structured decision/claim/result/audit evidence; no public listener, live worker IPC or dependency on systemd, Codex Remote or relay. Test eligibility matrix, changed versus same boot, proof/liveness uncertainty, duplicate same-boot and concurrent lock races, explicit STOP/cancel/complete, original run scope and final-PR reconciliation, held/budget and changed config, worker claim/crash windows, preserving immutable input/evidence and native recovery behavior with deterministic real core execution seams and disposable process/checkout tests.
+
+### Allowed Paths
+- src/codegrinder/boot_recovery/__init__.py
+- src/codegrinder/boot_recovery/intent.py
+- src/codegrinder/boot_recovery/intent/**
+- src/codegrinder/boot_recovery/eligibility.py
+- src/codegrinder/boot_recovery/eligibility/**
+- src/codegrinder/boot_recovery/dispatch.py
+- src/codegrinder/boot_recovery/dispatch/**
+- src/codegrinder/boot_recovery/worker.py
+- src/codegrinder/boot_recovery/worker/**
+- src/codegrinder/application/execution.py
+- src/codegrinder/application/execution/**
+- src/codegrinder/application/admission.py
+- src/codegrinder/application/admission/**
+- src/codegrinder/application/types.py
+- src/codegrinder/application/types/**
+- src/codegrinder/engine.py
+- src/codegrinder/recovery.py
+- src/codegrinder/recovery_runner.py
+- src/codegrinder/repository_lock.py
+- docs/ARCHITECTURE.md
+- docs/RECOVERY.md
+- docs/TROUBLESHOOTING.md
+- tests/**
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- git diff --check
+
+## RELAY-11-B: Ship independent systemd boot recovery service and installer
+
+### Status
+pending
+
+### Goal
+Bind the qualified prior-boot intent/eligibility/typed worker contracts to an actual non-root Linux systemd user manager, and ship separate opt-in install/uninstall tooling (R-18; architecture 6.3). The boot coordinator reconciles armed records and admits distinct independent recovery worker instances; no relay, Codex Remote or generic transient job supervisor dependency.
+
+### Dependencies
+- RELAY-11-A
+
+### Acceptance
+- Ship `codegrinder-recovery.service` (boot coordinator) and `codegrinder-recovery@.service` (one independent worker instance per validated safe intent ID). Invoke installed candidate private typed entry points; validate unit-instance IDs and escape paths/arguments safely, do not accept arbitrary executable or shell requests. Coordinator launches only tickets eligible under the RELAY-11-A contract; unit start acceptance is not evidence of Workflow resumption. Worker revalidates exact revision/boot/identity under both locks and records its actual disposition. Start workers separately through the user manager without lifecycle dependency on coordinator, Codex Remote or future relay. Use `Restart=no` for workers; never loop or blindly restart on nonzero exit; same-boot retry after uncertain start is forbidden. Coordinator independently exits/restarts without terminating already admitted workers. No root elevation, no duplicate generic transient process supervisor or reuse/replay of relay operation IDs; relay may observe these processes but cannot claim them.
+- Ship `scripts/sysd-codegrinder-recovery-setup.sh [--help | --install | --uninstall | --status]`, standard exactly-one-option/help/error semantics, read-only installed/enablement/runtime/decision/actual worker status or unknown. Validate installed Codegrinder/executable paths, user manager and ownership; install/reload only its own coordinator and worker template, idempotent, no start/enable/linger changes without explicit operator action. Uninstall disables/stops coordinator and removes only owned setup files after safe operator quiescence; refuse if independently executing recovery workers would be interrupted or orphaned unsafely. Never erase intent/history, stop independent Workflows, Codex Remote/relay or unrelated units. Provide explicit activation/deactivation, linger, prerequisites and expected scope, status/journal, disarm/cancel and safe removal instructions. Native Linux user-manager boot and WSL2 use same service; Windows Task Scheduler is separate convenience, not a service dependency.
+- Unit tests with deterministic manager substitution cover action parsing, unsupported/missing manager/unit ownership, safe unit rendering, independent lifecycle, ticket validation, ambiguous start/reporting and state preservation; standalone scoped real-user-manager qualification proves install/start/stop/restart/enable/disable/uninstall and independent disposable worker/unrelated sentinel lifecycle using private records, no live account or actual production boot. Do not substitute manager proof with mock evidence. More extensive installed host prior-boot recovery scenarios belong to RELAY-11-C. This is not the relay operation protocol or its transient D-Bus supervisor.
+
+### Allowed Paths
+- src/codegrinder/boot_recovery/__init__.py
+- src/codegrinder/boot_recovery/systemd.py
+- src/codegrinder/boot_recovery/systemd/**
+- src/codegrinder/boot_recovery/dispatch.py
+- src/codegrinder/boot_recovery/dispatch/**
+- src/codegrinder/boot_recovery/worker.py
+- src/codegrinder/boot_recovery/worker/**
+- examples/codegrinder-recovery.service
+- examples/codegrinder-recovery@.service
+- scripts/sysd-codegrinder-recovery-setup.sh
+- scripts/qualify-codegrinder-recovery-systemd.sh
+- tests/**
+- pyproject.toml
+- README.md
+- docs/INSTALLATION.md
+- docs/RECOVERY.md
+- docs/TROUBLESHOOTING.md
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- bash -n scripts/sysd-codegrinder-recovery-setup.sh
+- bash -n scripts/qualify-codegrinder-recovery-systemd.sh
+- host-only: bash scripts/qualify-codegrinder-recovery-systemd.sh
+- git diff --check
+
+## RELAY-11-C: Qualify installed unattended post-boot recovery independently of relay
+
+### Status
+pending
+
+### Goal
+Qualify R-18 (architecture 6.4) and document R-19 end-to-end operator acceptance on disposable hosts. This is a standalone delivery gate before relay-dependent PRs, with real installed CLI/worker/manager evidence and no live external account, MCP listener, relay daemon, Codex Remote connection or production reboot.
+
+### Dependencies
+- RELAY-11-B
+- RELAY-09-A
+
+### Acceptance
+- Extend independent host qualification with `scripts/qualify-codegrinder-boot-recovery.sh` against the exact candidate installed in an isolated environment using real systemd user-manager units, real disposable checkouts and actual typed execution/CLI/worker paths. Build/install candidate wheel and verify candidate-matched coordinator, worker-template and setup/qualification script assets either packaged as documented or retrieved from the exact candidate source distribution/commit by an explicitly documented, provenance-checked procedure; no fallback to unversioned main, source-tree import or future relay packaging PR. Verify the operator can locate and use the matching assets after normal installation. Use deterministic offline agent/provider/GitHub substitutes only at external system boundaries. Terminate only owned fixture processes to create real interruption windows, simulate a changed boot identity through an isolated reviewed/test-only evidence seam without altering host boot identity or rebooting it, and run actual coordinator/worker service paths; prove only opted-in prior-boot interrupted invocations reach native `run` recovery and exact checkpoint reconciliation, not an operator STOP or unrelated new PR. Prove actual independently supervised worker identity/lifetime and recorded progress/terminal results, not mocked service or runner success.
+- Cover interruption during agent attempt with retained partial edits, WAIT_CI/WAIT_MERGE, terminal reconciliation without next-PR selection, exhausted retry/attempt budgets, operator cancellation and STOP, no active opt-in, changed/missing inputs, foreign/corrupt evidence, live or unknown survivor, parallel contenders across distinct roadmaps/config/state roots, independent checkout concurrency, duplicate coordinator/worker, same-boot uncertain launch, and a later eligible prior-boot claim. Assert existing engine recovery guards and lock ordering, no generic/relay-owned operation replay, no automatic worker restart, no changes to unrelated jobs, states or credentials. Re-run actual service lifecycle gate and required repository quality checks; retain evidence using version-1 result contract; missing mandatory evidence fails. This simulated boot-ID component plus actual processes/systemd does not prove actual OS reboot behavior.
+- Document separate operator-controlled qualification on an already configured disposable native Linux host and Windows/WSL2 host: explicit opt-in and service/linger enablement, task setup for Windows, create disposable authorized running/interrupted and deliberately stopped Workflows, reboot under controlled conditions, verify started before interactive login via recorded boot/task/journal/intent/checkpoint evidence, confirm exact eligible continuation without operator commands and no start of stopped/unarmed work. If operator also configured paired Codex Remote, verify its independent reconnect after startup; pairing and actual OpenAI connectivity are not core recovery qualification gates. Record OS/WSL/systemd/Codex versions, caveats and evidence, and distinguish an unperformed real-reboot procedure from actual proof. No CI or production reboot. No live provider/account requirement. Scope is qualification and operator instructions; if evidence exposes an out-of-scope correctness defect, record it and stop the affected gate for reviewed scope correction; do not silently weaken acceptance. Ordinary in-scope harness defects may be fixed.
+
+### Allowed Paths
+- scripts/qualify-codegrinder-boot-recovery.sh
+- tests/**
+- README.md
+- docs/RECOVERY.md
+- docs/WSL.md
+- docs/INSTALLATION.md
+- docs/GETTING_STARTED.md
+- docs/TROUBLESHOOTING.md
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- bash -n scripts/qualify-codegrinder-boot-recovery.sh
+- host-only: bash scripts/qualify-codegrinder-recovery-systemd.sh
+- host-only: bash scripts/qualify-codegrinder-boot-recovery.sh
+- git diff --check
+
 ## RELAY-01-B: Implement the separate relay configuration and Workflow registry
 
 ### Status
 pending
 
 ### Goal
-Build strict operator-owned local relay configuration and registry over the shared invocation and inspection APIs (R-07, R-17; architecture 2). No public listener, file editing, command or Workflow control.
+Build strict operator-owned local relay configuration and registry over the shared invocation and inspection APIs (R-07, R-17; architecture 8). No public listener, file editing, command or Workflow control.
 
 ### Dependencies
 - RELAY-01-A
+- RELAY-11-C
 
 ### Acceptance
 - Define default private XDG relay config/state paths, stable registered Workflow IDs, explicit invocation CWD/repository/config/roadmap/guide/options and structured lookup. Validate/re-resolve via application resolution, refuse invalid, missing, ambiguous or aliased Workflow identities and detect config/identity changes; separate multiple roadmap histories within one checkout while retaining single checkout execution authority. Do not alter project grind.toml.
@@ -330,7 +604,7 @@ Build strict operator-owned local relay configuration and registry over the shar
 pending
 
 ### Goal
-Implement deny-default operator-owned grant policy and stable operation/Workflow visibility contracts (R-10; architecture 3), before making evidence or mutations remotely accessible. No network authentication listener or command/file effects.
+Implement deny-default operator-owned grant policy and stable operation/Workflow visibility contracts (R-10; architecture 9), before making evidence or mutations remotely accessible. No network authentication listener or command/file effects.
 
 ### Dependencies
 - RELAY-01-B
@@ -366,7 +640,7 @@ Implement deny-default operator-owned grant policy and stable operation/Workflow
 pending
 
 ### Goal
-Implement authorized Workflow evidence reads using existing inspection and safe path resolution contracts (R-02, R-07, R-10; architecture 2–3). No generic host writes, provider assessment or execution.
+Implement authorized Workflow evidence reads using existing inspection and safe path resolution contracts (R-02, R-07, R-10; architecture 8–10). No generic host writes, provider assessment or execution.
 
 ### Dependencies
 - RELAY-02
@@ -402,7 +676,7 @@ Implement authorized Workflow evidence reads using existing inspection and safe 
 pending
 
 ### Goal
-Provide explicit host-maintenance file access with safe path resolution and expected-digest mutation (R-04, R-10; architecture 3). Reuse RELAY-02 policy and RELAY-02-A safe path machinery; do not alter engine, execute commands or expose network tools.
+Provide explicit host-maintenance file access with safe path resolution and expected-digest mutation (R-04, R-10; architecture 9 and 10.2). Reuse RELAY-02 policy and RELAY-02-A safe path machinery; do not alter engine, execute commands or expose network tools.
 
 ### Dependencies
 - RELAY-02-A
@@ -441,7 +715,7 @@ Provide explicit host-maintenance file access with safe path resolution and expe
 pending
 
 ### Goal
-Establish the file-based durable operation registry and atomic authorization/idempotency boundary (R-06, R-08, R-10, R-16; architecture 4.2). No worker launch, lifecycle reconciliation or retention yet.
+Establish the file-based durable operation registry and atomic authorization/idempotency boundary (R-06, R-08, R-10, R-16; architecture 11). No worker launch, lifecycle reconciliation or retention yet.
 
 ### Dependencies
 - RELAY-02-B
@@ -479,7 +753,7 @@ Establish the file-based durable operation registry and atomic authorization/ide
 pending
 
 ### Goal
-Add the versioned persistent worker protocol and transition rules on the registry (R-16; architecture 4.2–4.4). Use synthetic execution/manager evidence only; real interpretation/dispatch in RELAY-04 group.
+Add the versioned persistent worker protocol and transition rules on the registry (R-16; architecture 11–13). Use synthetic execution/manager evidence only; real interpretation/dispatch in RELAY-04 group.
 
 ### Dependencies
 - RELAY-03
@@ -517,7 +791,7 @@ Add the versioned persistent worker protocol and transition rules on the registr
 pending
 
 ### Goal
-Implement operation output and audit retention contracts on the durable registry (R-08, R-10, R-16; architecture 4.2). No systemd launch, worker runtime or Workflow mutations.
+Implement operation output and audit retention contracts on the durable registry (R-08, R-10, R-16; architecture 11). No systemd launch, worker runtime or Workflow mutations.
 
 ### Dependencies
 - RELAY-03-A
@@ -558,7 +832,7 @@ Implement operation output and audit retention contracts on the durable registry
 pending
 
 ### Goal
-Implement the ProcessSupervisor abstraction and SystemdProcessSupervisor backend (R-16; architecture 4.1 and 4.3). Real service-manager boundary for private already-admitted deterministic qualification workers, not general host execution or full reconnect/reconciliation.
+Implement the ProcessSupervisor abstraction and SystemdProcessSupervisor backend (R-16; architecture 12.1 and 13.1). Real service-manager boundary for private already-admitted deterministic qualification workers, not general host execution or full reconnect/reconciliation.
 
 ### Dependencies
 - RELAY-03-B
@@ -649,7 +923,7 @@ Implement the real command-worker runtime using the registry/protocol and actual
 pending
 
 ### Goal
-Connect the durable registry/command worker and real supervisor into operation reconciliation (R-06, R-08, R-16; architecture 4.3–4.5). No typed Workflow execution or MCP daemon.
+Connect the durable registry/command worker and real supervisor into operation reconciliation (R-06, R-08, R-16; architecture 12–13). No typed Workflow execution or MCP daemon.
 
 ### Dependencies
 - RELAY-04-A
@@ -690,55 +964,6 @@ Connect the durable registry/command worker and real supervisor into operation r
 - host-only: bash scripts/qualify-relay-processes.sh
 - git diff --check
 
-## RELAY-05: Extract shared typed Python execution and admission API
-
-### Status
-pending
-
-### Goal
-Move existing CLI-only context/adapter assembly, invocation validation, stopped-PR inference and locked dispatch to a shared transport-independent API (R-05, R-11, R-15, R-17; architecture 1.3–1.4/5). Pure core extraction with CLI parity, no relay/systemd/MCP worker integration.
-
-### Dependencies
-- RELAY-10-B
-- RELAY-01-A
-
-### Acceptance
-- Reuse RELAY-01 resolution and RELAY-10 group admission (checkout lock first, Workflow lock second), DefaultOrchestrator and existing recovery/context/adapter factory; normal run, explicit PR/force rules, planning correction, CI, base reconciliation, decomposition and resume use shared typed execution requests/results. Preserve existing CLI option, error/exit, prompt-file, output, config, recovery, fixture, review/CI/merge and attempt-budget behavior; no duplicated engine, new gate or global daemon state.
-- Define an internal locked pre-admission checkpoint validation seam for the later typed worker, comparing expected exact Workflow input/state/attempt identity under both locks before effects; ordinary CLI need not supply a relay checkpoint. Do not expose typed force to relay. Tests compare manual CLI and direct API across all existing modes, exact correction bytes, denied/stale input and locked race, active conflicting roadmaps, prior survivor and independent checkouts. Existing state/history unchanged. No live provider accounts or import of relay/MCP/systemd into core.
-
-### Allowed Paths
-- src/codegrinder/cli.py
-- src/codegrinder/config.py
-- src/codegrinder/engine.py
-- src/codegrinder/interfaces.py
-- src/codegrinder/runner_lock.py
-- src/codegrinder/repository_lock.py
-- src/codegrinder/recovery.py
-- src/codegrinder/recovery_guidance.py
-- src/codegrinder/diagnostics.py
-- src/codegrinder/diagnostic_state.py
-- src/codegrinder/application/execution.py
-- src/codegrinder/application/execution/**
-- src/codegrinder/application/admission.py
-- src/codegrinder/application/admission/**
-- src/codegrinder/application/types.py
-- src/codegrinder/application/types/**
-- src/codegrinder/application/context.py
-- src/codegrinder/application/context/**
-- src/codegrinder/application/__init__.py
-- docs/ARCHITECTURE.md
-- docs/CONFIGURATION.md
-- docs/DIAGNOSTICS.md
-- docs/TROUBLESHOOTING.md
-- docs/TERMINOLOGY.md
-- tests/**
-
-### Checks
-- uv sync --locked --group dev
-- uv run --no-sync pre-commit run --all-files
-- uv run --no-sync pytest
-- git diff --check
-
 ## RELAY-05-A: Dispatch typed Workflow start and owned interruption
 
 ### Status
@@ -749,12 +974,13 @@ Wire the independent Python Workflow worker to the shared execution API and alre
 
 ### Dependencies
 - RELAY-05
+- RELAY-11-C
 - RELAY-04-B
 
 ### Acceptance
-- Require Workflow-control grant, exact registered identity/CWD/config/roadmap/candidate, unique request operation and observed checkpoint token. Durable request/claim/start/result, verified transient unit and actual locked checkpoint comparison use existing APIs before effects. Independently supervised worker calls the shared Python API directly; no human-facing grind subprocess, cli.main, shell interpolation, text parser or Workflow execution in daemon. No typed force or bypass of native guards.
+- Require Workflow-control grant, exact registered identity/CWD/config/roadmap/candidate, unique request operation and observed checkpoint token. Durable request/claim/start/result, verified transient unit and actual locked checkpoint comparison use existing APIs before effects. Independently supervised worker calls the shared Python API directly; no human-facing grind subprocess, cli.main, shell interpolation, text parser or Workflow execution in daemon. No typed force or bypass of native guards. Reuse R-18 shared intent hooks only after explicit authorized opt-in for this exact Workflow invocation; default off. On explicit owned interruption durably disarm that invocation before control, as ordinary CLI cancellation requires. A later eligible boot recovery is a new independent native Workflow recovery invocation, never redispatch or continuation of the prior relay operation; old relay evidence remains unchanged. Generic commands never acquire implicit boot-recovery authorization.
 - Distinguish request accepted, worker started, admission passed, actual new Attempt, STOP, complete, interruption or unknown; use native evidence not exit code alone. Monitor external manually started grind without adopting ownership; only verified owned Workflow worker can be interrupted via supervisor. Preserve process environment isolation, checkout exclusivity across roadmap/config/state variants and independent checkout concurrency.
-- Deterministic direct worker/shared API tests and real disposable CLI race tests cover valid start, stale checkpoint under both locks, held/invalid/unauthorized requests, cross-profile visibility, manual contender, lost reply, interruption and no duplicate/restart. Use deterministic engine/adapters at external boundaries, no live accounts. Preserve all previous safety checks; no resume-specific policy yet.
+- Deterministic direct worker/shared API tests and real disposable CLI race tests cover valid start, stale checkpoint under both locks, held/invalid/unauthorized requests, cross-profile visibility, manual contender, lost reply, interruption with durable disarm, explicit opt-in versus default off, later independent recovery and unchanged old relay evidence, and no duplicate/restart. Use deterministic engine/adapters at external boundaries, no live accounts. Preserve all previous safety checks; no resume-specific policy yet.
 
 ### Allowed Paths
 - src/codegrinder/relay/__init__.py
@@ -791,14 +1017,14 @@ Wire the independent Python Workflow worker to the shared execution API and alre
 pending
 
 ### Goal
-Extend the qualified Workflow worker with existing recovery modes (R-05, R-11, R-15–R-17; architecture 5). No new recovery rules, force or cooperative control; complete private service interface before MCP.
+Extend the qualified Workflow worker with existing recovery modes (R-05, R-11, R-15–R-17; architecture 14). No new recovery rules, force or cooperative control; complete private service interface before MCP.
 
 ### Dependencies
 - RELAY-05-A
 
 ### Acceptance
-- Implement native eligible resume/run-for-interrupted recovery, planning correction, CI and base-reconciliation selection through RELAY-05 shared execution API. Pin private immutable correction bytes/digest and exact observed checkpoint and registered candidate/input identity; final comparison under checkout then Workflow lock before existing recovery admission. Advisory RecoveryHint is not authorization. Invalid, held, stale, incompatible or noneligible requests refuse; never alter state, reset budgets, override checks/adapters or erase evidence.
-- Tests exercise each supported recovery disposition and ordinary manual CLI equivalence on disposable saved states; compare exact correction bytes/CLI prompt-file semantics, stale check race, changed config, competing different roadmaps/config/state roots, external runner and surviving/unknown prior owner, denied grant, lost reply/dedup, STOP and new recorded Attempt. Verify actual worker path uses API and not terminal parsing/engine-in-daemon; no production repos or live provider evidence. Preserve supervisor and restart contracts.
+- Implement native eligible resume/run-for-interrupted recovery, planning correction, CI and base-reconciliation selection through RELAY-05 shared execution API. Pin private immutable correction bytes/digest and exact observed checkpoint and registered candidate/input identity; final comparison under checkout then Workflow lock before existing recovery admission. Advisory RecoveryHint is not authorization. An explicitly authorized opt-in on a typed recovery uses the same R-18 durable intent/admission hooks; boot recovery of an actually interrupted admitted invocation follows ordinary run reconciliation, never automatic replay of this resume request, correction flags or old operation. A deliberate STOP or cancellation disarms the intent; no override of the core prior-boot rules. Invalid, held, stale, incompatible or noneligible requests refuse; never alter state, reset budgets, override checks/adapters or erase evidence.
+- Tests exercise each supported recovery disposition and ordinary manual CLI equivalence on disposable saved states; compare exact correction bytes/CLI prompt-file semantics, stale check race, changed config, competing different roadmaps/config/state roots, external runner and surviving/unknown prior owner, denied grant, lost reply/dedup, STOP and new recorded Attempt, authorization/opt-in versus default off, and no cross-boot replay of relay recovery request. Verify actual worker path uses API and not terminal parsing/engine-in-daemon; no production repos or live provider evidence. Preserve supervisor and restart contracts.
 
 ### Allowed Paths
 - src/codegrinder/relay/__init__.py
@@ -874,7 +1100,7 @@ Build the long-lived daemon lifecycle over existing private services (R-06, R-15
 pending
 
 ### Goal
-Qualify the foreground grind relay command and secure configurable local MCP transport (R-06, R-09, R-10, R-13; architecture 1/3/6). No Workflow or host tool bindings yet; the endpoint initially exposes only authenticated protocol discovery with no user operation tools.
+Qualify the foreground grind relay command and secure configurable local MCP transport (R-06, R-09, R-10, R-13; architecture 7, 9 and 15). No Workflow or host tool bindings yet; the endpoint initially exposes only authenticated protocol discovery with no user operation tools.
 
 ### Dependencies
 - RELAY-06
@@ -930,7 +1156,7 @@ Qualify the foreground grind relay command and secure configurable local MCP tra
 pending
 
 ### Goal
-Expose only typed read tools over authenticated MCP using existing application/service functions (R-01, R-02, R-07–R-10, R-15; architecture 6). No mutating tool registration or business rule duplication.
+Expose only typed read tools over authenticated MCP using existing application/service functions (R-01, R-02, R-07–R-10, R-15; architecture 15). No mutating tool registration or business rule duplication.
 
 ### Dependencies
 - RELAY-06-A
@@ -967,14 +1193,14 @@ Expose only typed read tools over authenticated MCP using existing application/s
 pending
 
 ### Goal
-Expose remaining authorized typed mutation tools using only already-qualified relay services (R-03–R-06, R-08–R-12, R-15–R-17; architecture 6). No engine changes, new tool execution paths or vendor integration.
+Expose remaining authorized typed mutation tools using only already-qualified relay services (R-03–R-06, R-08–R-12, R-15–R-18; architecture 15). No engine changes, new tool execution paths or vendor integration.
 
 ### Dependencies
 - RELAY-06-B
 
 ### Acceptance
-- Bind edit_file, execute_command/start_background_command/interrupt_command, start_workflow/resume_workflow/interrupt_workflow to existing service operations; bounded output and typed results distinguish denial/admission from actual execution. Generic commands never marked read-only. Enforce per-request authentication/current grant/ownership, exact checkpoint token and idempotency semantics; tool output is data, not permission to add tools, invoke commands or override guardrails. No workflow CLI spawning, parsing, or duplicated recovery rules.
-- Tests use real standard MCP list/call and deterministic external boundary data, malformed/oversized inputs, policy denial/revocation, command/file constraints, bounded concurrent calls, durable operation IDs, lost responses, replay and disconnect/timeout without accidental cancellation. Agent-owned deterministic protocol tests may use standard client in-process transport if sandbox sockets are unavailable; actual HTTP/TLS remains independently required in host VERIFY. Extend local host MCP gate for harmless disposable authorized host operation and typed Workflow service binding with no production repo or provider account; preserve mandatory listener and read verification. Full installed Workflow E2E is RELAY-08-A/B.
+- Bind edit_file, execute_command/start_background_command/interrupt_command, start_workflow/resume_workflow/interrupt_workflow to existing service operations; bounded output and typed results distinguish denial/admission from actual execution. Generic commands never marked read-only. Expose only the existing explicitly authorized opt-in for R-18 on typed start/resume, default off, not implicit from remote access or MCP registration. Typed owned interruption uses the disarm contract; never replay generic commands, old relay operation IDs or recovery flags at boot. Enforce per-request authentication/current grant/ownership, exact checkpoint token and idempotency semantics; tool output is data, not permission to add tools, invoke commands or override guardrails. No workflow CLI spawning, parsing, or duplicated recovery rules.
+- Tests use real standard MCP list/call and deterministic external boundary data, malformed/oversized inputs, policy denial/revocation, command/file constraints, explicit opt-in versus default off and denied boot-recovery authorization, bounded concurrent calls, durable operation IDs, lost responses, replay and disconnect/timeout without accidental cancellation. Agent-owned deterministic protocol tests may use standard client in-process transport if sandbox sockets are unavailable; actual HTTP/TLS remains independently required in host VERIFY. Extend local host MCP gate for harmless disposable authorized host operation and typed Workflow service binding with no production repo or provider account; preserve mandatory listener and read verification. Full installed Workflow E2E is RELAY-08-A/B.
 
 ### Allowed Paths
 - src/codegrinder/relay/__init__.py
@@ -1004,7 +1230,7 @@ Expose remaining authorized typed mutation tools using only already-qualified re
 pending
 
 ### Goal
-Deliver first-class service-manager deployment of the existing foreground relay daemon, with shipped unit/configuration assets and repeatable installation/removal tooling (R-06, R-13; architecture section 1.1). Limit scope to Linux systemd user-unit setup, lifecycle, packaging and qualification; do not change Workflow supervision or redesign the relay transport.
+Deliver first-class service-manager deployment of the existing foreground relay daemon, with shipped unit/configuration assets and repeatable installation/removal tooling (R-06, R-13; architecture section 7.3). Limit scope to Linux systemd user-unit setup, lifecycle, packaging and qualification; do not change Workflow supervision or redesign the relay transport.
 
 ### Dependencies
 - RELAY-06-C
@@ -1043,7 +1269,7 @@ Deliver first-class service-manager deployment of the existing foreground relay 
 pending
 
 ### Goal
-Qualify supported isolated wheel/sdist installations and candidate-matched service assets using existing packaging/CI, not a new packaging framework (R-06, R-13, R-15; architecture 1.1/7). No integrated Workflow runtime or engine change.
+Qualify supported isolated wheel/sdist installations and candidate-matched service assets using existing packaging/CI, not a new packaging framework (R-06, R-13, R-15; architecture 7.3 and 16). No integrated Workflow runtime or engine change.
 
 ### Dependencies
 - RELAY-07
@@ -1079,7 +1305,7 @@ Qualify supported isolated wheel/sdist installations and candidate-matched servi
 pending
 
 ### Goal
-Prove actual installed daemon, worker and shared API on the normal monitor/repair/resume path (R-01–R-13, R-15–R-17; architecture 7). Integration tests and evidence only, no runtime redesign; failure/restart matrix belongs to RELAY-08-B.
+Prove actual installed daemon, worker and shared API on the normal monitor/repair/resume path (R-01–R-13, R-15–R-17; architecture 16). Integration tests and evidence only, no runtime redesign; failure/restart matrix belongs to RELAY-08-B.
 
 ### Dependencies
 - RELAY-08
@@ -1110,14 +1336,14 @@ Prove actual installed daemon, worker and shared API on the normal monitor/repai
 pending
 
 ### Goal
-Complete integrated adverse/failure and lifecycle verification plus final operator guide (R-01–R-13, R-15–R-17). Extend the real installed E2E harness (no arguments executes all nominal and adverse cases); no runtime redesign, new functionality or external/mobile vendor qualification.
+Complete integrated adverse/failure and lifecycle verification plus final operator guide (R-01–R-13, R-15–R-18). Extend the real installed E2E harness (no arguments executes all nominal and adverse cases); no runtime redesign, new functionality or external/mobile vendor qualification.
 
 ### Dependencies
 - RELAY-08-A
 
 ### Acceptance
 - Extend scripts/qualify-relay-e2e.sh with independent daemon disconnect/reconnect/shutdown/restart while owned background command/Workflow runs and completion while relay offline; recover exact original operation ID/unit/invocation and actual durable exit after unit unload, missing/ambiguous result UNKNOWN with no redispatch, stale/replayed recovery and no cancellation on client timeout. Test deterministic boot change without rebooting live host, explicit verified interrupt and unrelated worker survival. Use real installed candidate, actual systemd user manager, standard authenticated local client and disposable offline Workflow data; verify real boundary evidence, not just substitute state.
-- Prove checkout exclusion for same checkout distinct roadmap/config/state-root and manual/relay contender, independent checkout concurrency, manually launched Workflow observational only, no unrelated resource disruption, output/audit retention and safe cleanup. Re-execute nominal case and scoped actual supervisor, command worker, process-reconciliation, MCP listener and systemd installer gates against the exact final candidate using existing standalone/result.json contract. Missing prerequisites/ambiguous mandatory evidence fails; never weaken checks. Final real gate requires all scoped evidence, CI and independent review. No provider credentials or account/mobile dependency.
+- Prove checkout exclusion for same checkout distinct roadmap/config/state-root and manual/relay contender, independent checkout concurrency, manually launched Workflow observational only, no unrelated resource disruption, output/audit retention and safe cleanup. Re-execute nominal case and scoped actual boot-recovery, recovery-service, supervisor, command worker, process-reconciliation, MCP listener and systemd installer gates against the exact final candidate using existing standalone/result.json contract. Prove relay-owned old-operation evidence is never replayed and any opt-in native recovery remains independent under the established R-18 guarantees. Actual Windows/WSL reboot and remote pairing are operator acceptance procedures, not relay gates. Missing prerequisites/ambiguous mandatory evidence fails; never weaken checks. Final real gate requires all scoped evidence, CI and independent review. No provider credentials or account/mobile dependency.
 - Finalize generic operator guide for foreground/setup, private config and registration, credentials provisioning/rotation/revocation and TLS/network policy, local generic MCP connection, service health/journal, host-command risk, owned versus manual work, lock exclusivity, reboot/logout, operation evidence and safe recovery. Reference Codex Remote as an independent optional local harness with its own setup guide; no vendor integration or active grind.toml change. If evidence requires a production-code change outside scope, stop the affected gate for reviewed scope correction with the failing evidence; continue safe independent authorized tests/docs, correct ordinary in-scope harness defects, and never waive or mark an unpassed gate successful.
 
 ### Allowed Paths
@@ -1136,6 +1362,8 @@ Complete integrated adverse/failure and lifecycle verification plus final operat
 - uv run --no-sync pytest
 - uv run --no-sync grind relay --help
 - bash -n scripts/qualify-relay-e2e.sh
+- host-only: bash scripts/qualify-codegrinder-recovery-systemd.sh
+- host-only: bash scripts/qualify-codegrinder-boot-recovery.sh
 - host-only: bash scripts/qualify-relay-supervisor.sh
 - host-only: bash scripts/qualify-relay-command-worker.sh
 - host-only: bash scripts/qualify-relay-processes.sh
