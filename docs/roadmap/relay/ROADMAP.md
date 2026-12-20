@@ -36,6 +36,9 @@ identifiers remain stable; document order determines execution priority. No
 ChatGPT plugin, external tunnel, new remote infrastructure, AI harness binary
 installation or account/mobile acceptance is in scope for relay qualification.
 An external client may use MCP without becoming a Codegrinder dependency.
+The CLI and MCP tools share the same transport-independent Python application
+API (R-15); incremental extraction in RELAY-01 and RELAY-05, not CLI subprocess
+wrapping or a second workflow engine. Independent worker execution is retained.
 -->
 
 ## RELAY-09: Ship optional Codex Remote systemd installer and uninstaller
@@ -74,30 +77,33 @@ Provide separately installable Linux systemd user-service tooling for an existin
 - host-only: bash scripts/qualify-codex-remote-systemd.sh
 - git diff --check
 
-## RELAY-01: Establish registry and read-only Workflow inspection
+## RELAY-01: Establish shared Python inspection API and Workflow registry
 
 ### Status
 pending
 
 ### Goal
-Implement validated operator-owned relay configuration, canonical registered Workflow identity, and structured offline status/recovery snapshots (requirements R-01, R-07, R-11; architecture section 2). Reuse the existing configuration, diagnostic snapshot, state directory and recovery guidance. Keep this PR internal: no MCP listener, command execution, daemon lifecycle or Workflow mutations.
+Implement validated operator-owned relay configuration, canonical registered Workflow identity, and structured offline status/recovery snapshots via a shared transport-independent Python application API (R-01, R-07, R-11, R-15; architecture sections 1.3 and 2). Reuse the existing configuration, diagnostic snapshot, state directory and recovery guidance. Extract only the existing CLI-specific resolution and inspection behavior needed by both frontends; leave execution/admission extraction to RELAY-05. Keep this PR internal: no MCP listener, command execution, daemon lifecycle or Workflow mutations.
 
 ### Dependencies
 - none
 
 ### Acceptance
-- Strict relay configuration defines a separate default XDG config/state location, stable registered Workflow IDs, explicit absolute resolved repository/CWD/configuration/roadmap and invocation options; invalid or aliased identities, missing inputs, ambiguous selection and path errors are refused with actionable sanitized diagnostics. Existing grind.toml validation/identity and CLI behavior are preserved.
+- Strict relay configuration defines a separate default XDG config/state location, stable registered Workflow IDs, explicit absolute resolved repository/CWD/configuration/roadmap and invocation options; invalid or aliased identities, missing inputs, ambiguous selection and path errors are refused with actionable sanitized diagnostics. Existing grind.toml validation/identity and CLI behavior are preserved. Extract shared repository/CWD/configuration/roadmap/guide/state resolution into the application layer (proposed `src/codegrinder/application/`), using explicit paths and a single canonical implementation, with the CLI delegating to it. No daemon-global chdir/environment/umask mutation.
 - Structured, timestamped inspection identifies the correct registered Workflow, current/last saved PR, stage, Step Attempt, historical adapter and known CI/review disposition. It distinguishes absent/corrupt/unsupported state, observed active, stopped, completed and unknown worker situations; offline data cannot claim fresh external observations. No state writes, provider invocation, network calls or runner-lock acquisition during inspection.
-- Reuse RecoveryHint as bounded advisory structured guidance; test two distinct repositories and two roadmaps in one repository, configuration changes, held/stopped/active/missing/invalid cases, and concurrent independent runner inspection without ownership or mutation. Evidence must distinguish observed process ownership from a stale recorded PID. Public explain output and existing recovery tests remain compatible.
+- Reuse RecoveryHint as bounded advisory structured guidance; test two distinct repositories and two roadmaps in one repository, configuration changes, held/stopped/active/missing/invalid cases, and concurrent independent runner inspection without ownership or mutation. Evidence must distinguish observed process ownership from a stale recorded PID. Public explain output and existing recovery tests remain compatible; CLI explain and relay inspection use the same structured Python inspection functions, not a CLI call or text parser. Exercise direct application API and CLI parity, explicit invocation CWD with config elsewhere, and absence of relay/MCP dependencies in core.
 
 ### Allowed Paths
 - src/codegrinder/relay/**
+- src/codegrinder/application/**
 - src/codegrinder/cli.py
+- src/codegrinder/config.py
 - src/codegrinder/diagnostics.py
 - src/codegrinder/diagnostic_state.py
 - src/codegrinder/recovery_guidance.py
 - tests/**
 - docs/RELAY.md
+- docs/ARCHITECTURE.md
 - examples/relay.toml
 
 ### Checks
@@ -193,25 +199,27 @@ Implement the Linux job execution and reconciliation backend using independently
 - host-only: bash scripts/qualify-relay-processes.sh
 - git diff --check
 
-## RELAY-05: Integrate typed Workflow control and recovery admission
+## RELAY-05: Share Python execution API and integrate typed Workflow control
 
 ### Status
 pending
 
 ### Goal
-Implement typed start/resume and owned Workflow interruption using the existing installed grind CLI and normal admission controls, including exact checkpoint validation (R-05, R-07, R-11, R-12; architecture section 5). Add only the minimal shared CLI/admission seam needed to eliminate stale-checkpoint races. No separate workflow engine, new adapter, or root or forced execution path.
+Implement typed start/resume and owned Workflow interruption using the same Python application API as the CLI and normal admission controls (R-05, R-07, R-11, R-12, R-15; architecture sections 1.3 and 5). Extract existing CLI context/adapter assembly, invocation validation, stopped-PR inference and locked execution/admission into shared typed functions that call DefaultOrchestrator through its existing contract. Wire the independent Python worker to the shared API using the existing job supervisor. No human-facing CLI subprocess wrapper, separate workflow engine, new adapter, or root or forced execution path.
 
 ### Dependencies
 - RELAY-04
 
 ### Acceptance
-- Typed requests resolve the exact registered repository/CWD/configuration/roadmap and installed grind identity; require Workflow-control grant, operation request ID, observed checkpoint token, and correct existing recovery options. Use normal run, planning correction, CI and base-reconciliation modes where eligible; pass bounded immutable correction text by private prompt file and retain digest, not shell-interpolated arguments. Invalid, stale, incompatible or held requests produce a structured refusal.
-- Final checkpoint compare and admission use the authoritative single_runner lock with existing state/provenance and recovery checks, including races with independently started grind. Never modify state to clear a blocker, bypass budgets or checks, change adapter identity, or claim resume success before observed worker/admission/attempt evidence. Monitor independently started workers without assuming ownership; cancel only the relay-owned Workflow job, preserving existing interruption semantics.
-- Tests exercise valid recovery modes and exact invocation options, ordinary manual CLI and adapter regression, same-Workflow concurrent admission, distinct Workflows, stale state/configuration, concurrent external runner, denied control/grant, lost reply retries, interruption and credible status/attempt reporting. Exercise real CLI admission against disposable saved states where feasible; prove the stale check cannot race a competing admission. No live provider credentials or network calls in unit/CI tests.
+- Typed requests resolve the exact registered repository/CWD/configuration/roadmap and installed Codegrinder candidate identity; require Workflow-control grant, operation request ID, observed checkpoint token, and correct existing recovery options. Use normal run, planning correction, CI and base-reconciliation modes where eligible; pass the exact bounded immutable correction bytes from private retained evidence to the shared API, preserving digest and existing CLI prompt-file semantics, not shell-interpolated arguments. Worker is a separately supervised process using the exact registered invocation context; typed API does not invoke the human-facing CLI, and engine execution never runs inside the relay daemon. Invalid, stale, incompatible or held requests produce a structured refusal.
+- Both ordinary CLI and Python worker call the same shared execution/admission API, with final checkpoint compare and admission using the authoritative single_runner lock with existing state/provenance and recovery checks, including races with independently started grind. Never modify state to clear a blocker, bypass budgets or checks, change adapter identity, or claim resume success before observed worker/admission/attempt evidence. Monitor independently started workers without assuming ownership; cancel only the relay-owned Workflow job, preserving existing interruption semantics.
+- Tests exercise valid recovery modes and exact invocation options, ordinary manual CLI and adapter regression, same-Workflow concurrent admission, distinct Workflows, stale state/configuration, concurrent external runner, denied control/grant, lost reply retries, interruption and credible status/attempt reporting. Exercise direct API, independently supervised worker and real CLI admission against disposable saved states, proving equivalent native validation, recovery dispositions and CLI behavior including exit codes; prove the stale check cannot race a competing admission. Include an architectural regression test ensuring typed workflow dispatch never invokes cli.main, launches the human-facing grind CLI, or parses terminal text, and that daemon-global environment/CWD/umask are not changed. No live provider credentials or network calls in unit/CI tests.
 
 ### Allowed Paths
 - src/codegrinder/relay/**
+- src/codegrinder/application/**
 - src/codegrinder/cli.py
+- src/codegrinder/config.py
 - src/codegrinder/engine.py
 - src/codegrinder/interfaces.py
 - src/codegrinder/recovery_guidance.py
@@ -220,6 +228,7 @@ Implement typed start/resume and owned Workflow interruption using the existing 
 - src/codegrinder/runner_lock.py
 - tests/**
 - docs/RELAY.md
+- docs/ARCHITECTURE.md
 - docs/CONFIGURATION.md
 - docs/DIAGNOSTICS.md
 - docs/TROUBLESHOOTING.md
@@ -236,7 +245,7 @@ Implement typed start/resume and owned Workflow interruption using the existing 
 pending
 
 ### Goal
-Expose the implemented relay capabilities through the foreground `grind relay` daemon itself, using an authenticated standard Streamable HTTP MCP endpoint (R-06, R-09, R-10; architecture sections 1, 3, 6). Implement CLI/service startup and shutdown, independently configurable bind address and port, local trust and tool schemas, without introducing hosted access, product-specific client integrations, a second model or a chat UI.
+Expose the implemented relay capabilities through the foreground `grind relay` daemon itself, using an authenticated standard Streamable HTTP MCP endpoint (R-06, R-09, R-10; architecture sections 1, 3, 6). Implement CLI/service startup and shutdown, independently configurable bind address and port, local trust and tool schemas as a thin adapter over the already implemented relay services/shared Python API (R-15), without introducing hosted access, product-specific client integrations, a second model or a chat UI.
 
 ### Dependencies
 - RELAY-05
@@ -244,7 +253,7 @@ Expose the implemented relay capabilities through the foreground `grind relay` d
 ### Acceptance
 - `grind relay` starts the long-lived daemon in the foreground with separate relay configuration, optional explicit `--conf`, actionable help/readiness/error output and one-instance ownership; it neither starts a Workflow nor daemonizes itself. Graceful Ctrl-C/shutdown stops accepting work, flushes relay state and leaves owned jobs/independent grind processes unaffected. Restart reconnects to existing operation records. Unit tests exercise default/explicit config, independent address and port overrides, bad endpoint, duplicate daemon and shutdown behavior.
 - Define separate bind-address and port settings in relay configuration with defaults `127.0.0.1` and `8765`; prove actual default and explicit listen endpoints, IPv4/IPv6 where supported, rejection of invalid addresses and ports outside 1–65535 and actionable address-in-use failure without silent fallback. Plain HTTP is permitted only on loopback; explicit non-loopback (including wildcard) requires valid TLS configuration and operator-managed network restrictions. Fail closed before binding on invalid TLS or missing required authentication. Require bearer credentials mapped to explicit local grant policy on every MCP request/session, reject missing/invalid/revoked credentials and unsafe Origin/Host requests; no credentials in tool results, logs, examples or Git. Validate dependency compatibility with Python 3.14, lockfile, packaged installation, security/SBOM and standard Streamable HTTP interoperability before selecting the MCP implementation.
-- Real local MCP client tests exercise discovery and tool invocation with typed schemas, read-only annotations only on true reads, malformed/oversized requests, policy denials and revoked credentials, bounded concurrent calls, output cursors, disconnect/reconnect, durable operation ID and no accidental cancellation on request timeout. Direct protocol tests use ephemeral local credentials and real loopback HTTP; exercise actual TLS on an explicitly configured non-loopback test endpoint in an isolated environment and prove unsafe plain HTTP and anonymous listeners are refused. Deterministic CI uses disposable data and no external account. Keep transport details outside the workflow engine. Service has no authority to bypass existing runner/recovery guards.
+- Real local MCP client tests exercise discovery and tool invocation with typed schemas, read-only annotations only on true reads, malformed/oversized requests, policy denials and revoked credentials, bounded concurrent calls, output cursors, disconnect/reconnect, durable operation ID and no accidental cancellation on request timeout. Direct protocol tests use ephemeral local credentials and real loopback HTTP; exercise actual TLS on an explicitly configured non-loopback test endpoint in an isolated environment and prove unsafe plain HTTP and anonymous listeners are refused. Deterministic CI uses disposable data and no external account. Keep transport details outside the workflow engine. MCP handlers bind validated typed inputs to shared application/service operations and serialize structured results; no CLI parsing, subprocess-based Workflow implementation or duplicated business rules. Service has no authority to bypass existing runner/recovery guards.
 
 ### Allowed Paths
 - src/codegrinder/relay/**
@@ -308,14 +317,14 @@ Deliver first-class service-manager deployment of the existing foreground relay 
 pending
 
 ### Goal
-Qualify the integrated installed CLI, configurable MCP listener and Linux daemon/job lifecycle locally, and deliver the client-neutral relay operator guide (R-01–R-13). Use real installed grind and relay processes, an independent standards-compatible MCP client, disposable Workflow inputs and deterministic agent/provider substitutes for the automated gate. No AI harness, ChatGPT plugin, vendor-specific remote integration, external account or mobile-client qualification is in scope for this PR; RELAY-09 is independent.
+Qualify the integrated installed CLI, configurable MCP listener and Linux daemon/job lifecycle locally, and deliver the client-neutral relay operator guide (R-01–R-13, R-15). Use real installed grind and relay processes, an independent standards-compatible MCP client, disposable Workflow inputs and deterministic agent/provider substitutes for the automated gate. No AI harness, ChatGPT plugin, vendor-specific remote integration, external account or mobile-client qualification is in scope for this PR; RELAY-09 is independent.
 
 ### Dependencies
 - RELAY-07
 
 ### Acceptance
 - Provide a current operator guide with foreground `grind relay` launch, the shipped systemd user service configuration and install/uninstall script running the same foreground command, user-manager/lifecycle prerequisites, private config, multiple Workflows, independently configurable bind address/port (defaults `127.0.0.1:8765`), credential provisioning/rotation/revocation, TLS requirements for non-loopback, host command risks, operation handling, evidence and safe recovery. Provide a generic local MCP connection example and troubleshooting for bind conflicts, authentication and discovery. Note that an operator-managed local AI harness or infrastructure such as Codex Remote can consume the standard MCP API; do not provide vendor-specific installation in this PR (see RELAY-09), remote pairing automation or account setup. Keep `grind.toml` default roadmap and workflow adapter config unchanged.
-- Automated CI continues existing quality gates and qualifies packaged relay CLI entry point for both isolated wheel and sdist installs. Add real local `scripts/qualify-relay-e2e.sh` as independent host VERIFY: install exact candidate in private environment, run `grind relay` in foreground under controlled harness, exercise the actual authenticated MCP server on the default and independently overridden bind/port settings using an independent client in an isolated test context (never stop an existing listener or commandeer its port), observe two disposable Workflows including already-running standalone grind, inspect a controlled stopped attempt, issue a harmless real host diagnostic/authorized fixture-free repair and correction, resume with actual CLI and verify new Step Attempt. Use an offline deterministic harness and disposable Git/evidence; do not claim live Codex/Pi/GitHub qualification from substitutions.
+- Automated CI continues existing quality gates and qualifies packaged relay CLI entry point for both isolated wheel and sdist installs. Add real local `scripts/qualify-relay-e2e.sh` as independent host VERIFY: install exact candidate in private environment, run `grind relay` in foreground under controlled harness, exercise the actual authenticated MCP server on the default and independently overridden bind/port settings using an independent client in an isolated test context (never stop an existing listener or commandeer its port), observe two disposable Workflows including already-running standalone grind, inspect a controlled stopped attempt, issue a harmless real host diagnostic/authorized fixture-free repair and correction, resume through the actual independently supervised Python worker calling the shared application API and verify a new Step Attempt; compare equivalent ordinary CLI results on disposable inputs. Verify that typed MCP actions do not depend on parsing terminal output or spawning the human-facing grind CLI. Use an offline deterministic harness and disposable Git/evidence; do not claim live Codex/Pi/GitHub qualification from substitutions.
 - The real host gate proves disconnect/reconnect, independent daemon shutdown/restart while owned background Workflow/job runs, denial of conflicting start and stale/replayed recovery, correct operation/exit evidence and cleanup/retention, no disruption to unrelated/external runner or host resources. Execute existing process and systemd installation/removal qualifications again, require all prescribed evidence, fail for missing host user manager/unsupported runtime. Never perform actions against production repositories or real account credentials. Require local installed-host and systemd evidence plus all repository CI gates before declaring relay delivery; no vendor account, plugin, tunnel or remote-client acceptance gate.
 
 ### Allowed Paths
