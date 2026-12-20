@@ -1,6 +1,6 @@
 # Codegrinder relay architecture
 
-> Proposed design for the [relay requirements](REQUIREMENTS.md). This document describes the target; existing Codegrinder contracts remain authoritative. The implementation sequence is in [ROADMAP.md](ROADMAP.md).
+> Proposed design for the [relay requirements](REQUIREMENTS.md). This document describes the target; existing Codegrinder contracts remain authoritative. The implementation sequence is in [ROADMAP.md](ROADMAP.md): first deliver the independent Codex Remote systemd setup utility in section 1.2, then implement the relay.
 
 ## 1. Components and execution boundary
 
@@ -68,7 +68,7 @@ The installer validates the installed CLI, executable/config paths and user-mana
 
 ### 1.2. Optional Codex Remote systemd deployment (R-14)
 
-Ship a separate `codex-remote.service` user-unit template and installation/removal shell utility (proposed `examples/codex-remote.service` and `scripts/sysd-codex-remote-setup.sh`). These wrap an existing supported Codex CLI with Remote Control already authenticated and paired by the operator. Both services can be installed or removed independently on each development host; neither unit has a systemd dependency that starts, stops or restarts the other, nor a dependency on any running grind Workflow. No additional relay configuration or MCP registration is required to install the Codex service.
+Ship a separate `codex-remote.service` user-unit template and installation/removal shell utility (proposed `examples/codex-remote.service` and `scripts/sysd-codex-remote-setup.sh`). These wrap an existing supported Codex CLI with Remote Control already authenticated and paired by the operator. Deliver this utility before the relay implementation so an operator can use the already supported remote host connection to inspect, troubleshoot and resume standalone grind processes. Future Codex Remote functionality that can operate independently of the relay must also precede relay-dependent work; do not introduce any dependency on relay runtime or MCP registration. Both services can be installed or removed independently on each development host; neither unit has a systemd dependency that starts, stops or restarts the other, nor a dependency on any running grind Workflow. No additional relay configuration or MCP registration is required to install the Codex service.
 
 The standard operator interface is `sysd-codex-remote-setup.sh [--help | --install | --uninstall | --status]`, matching the relay setup script, including help on no arguments and rejection of invalid combinations:
 
