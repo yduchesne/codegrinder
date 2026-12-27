@@ -48,7 +48,7 @@ CLASSIFICATIONS = frozenset({"PASS", "NEGATIVE", "ENVIRONMENT", "UNKNOWN"})
 _REASONS = frozenset({
     "CHECK_PASSED", "CHECK_FAILED", "COVERAGE_BELOW_THRESHOLD",
     "VERIFY_ENVIRONMENT_FAILURE", "VERIFY_CHECK_UNCLASSIFIED",
-    "VERIFY_RUNNER_FAILED",
+    "VERIFY_RUNNER_FAILED", "VERIFY_CHECK_TIMEOUT",
 })
 _SECRET_PLACEHOLDER = "[REDACTED]"
 
@@ -357,7 +357,7 @@ def read_check_artifacts(
         if version == MANIFEST_VERSION and record.get("exit_code") is None:
             if (
                 record["classification"] != "ENVIRONMENT"
-                or record["reason"] not in ("VERIFY_RUNNER_FAILED", "VERIFY_ENVIRONMENT_FAILURE")
+                or record["reason"] not in ("VERIFY_RUNNER_FAILED", "VERIFY_ENVIRONMENT_FAILURE", "VERIFY_CHECK_TIMEOUT")
             ):
                 raise FixtureVerifyError(
                     "FIXTURE_VALIDATION_FAILED: runner failure evidence is inconsistent"

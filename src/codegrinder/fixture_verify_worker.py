@@ -60,14 +60,13 @@ def _read_manifest(path: Path) -> dict:
     return value
 
 
-def _pump(process: subprocess.Popen[bytes], timeout_seconds: int) -> tuple[bytes, bytes, bool]:
+def _pump(process: subprocess.Popen[bytes], deadline: float) -> tuple[bytes, bytes, str | None]:
     """Drain both pipes with fixed bounds and a hard per-command deadline."""
     selector = selectors.DefaultSelector()
     stdout = bytearray()
     stderr = bytearray()
     stdout_count = 0
     stderr_count = 0
-    timed_out = False
     overflow = False
     assert process.stdout is not None and process.stderr is not None
     try:
@@ -75,12 +74,10 @@ def _pump(process: subprocess.Popen[bytes], timeout_seconds: int) -> tuple[bytes
         os.set_blocking(process.stderr.fileno(), False)
         selector.register(process.stdout, selectors.EVENT_READ, "stdout")
         selector.register(process.stderr, selectors.EVENT_READ, "stderr")
-        deadline = time.monotonic() + max(1, timeout_seconds)
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                timed_out = True
-                break
+                return bytes(stdout), bytes(stderr), "VERIFY_CHECK_TIMEOUT"
             for key, _events in selector.select(min(0.1, remaining)):
                 pipe = key.fileobj
                 try:
@@ -108,7 +105,7 @@ def _pump(process: subprocess.Popen[bytes], timeout_seconds: int) -> tuple[bytes
                 break
     finally:
         selector.close()
-    return bytes(stdout), bytes(stderr), timed_out or overflow
+    return bytes(stdout), bytes(stderr), "VERIFY_RUNNER_FAILED" if overflow else None
 
 
 def _run_check(command: str, cwd: str, timeout_seconds: int, *,
@@ -128,8 +125,9 @@ def _run_check(command: str, cwd: str, timeout_seconds: int, *,
         )
     except (OSError, ValueError):
         return None, b"", b"", "VERIFY_RUNNER_FAILED"
+    deadline = time.monotonic() + timeout_seconds
     try:
-        stdout, stderr, failed = _pump(process, timeout_seconds)
+        stdout, stderr, failed = _pump(process, deadline)
     except _CaptureFailure:
         try:
             process.kill()
@@ -152,9 +150,9 @@ def _run_check(command: str, cwd: str, timeout_seconds: int, *,
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        return None, stdout, stderr, "VERIFY_RUNNER_FAILED"
+        return None, stdout, stderr, failed
     try:
-        process.wait(timeout=5)
+        process.wait(timeout=max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         try:
             process.kill()
@@ -164,7 +162,7 @@ def _run_check(command: str, cwd: str, timeout_seconds: int, *,
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        return None, stdout, stderr, "VERIFY_RUNNER_FAILED"
+        return None, stdout, stderr, "VERIFY_CHECK_TIMEOUT"
     return process.returncode, stdout, stderr, None
 
 

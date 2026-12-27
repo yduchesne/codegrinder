@@ -1577,6 +1577,24 @@ flowchart TD
   C -->|anything conflicting| S
 ```
 
+### Verification command deadlines
+
+Ordinary VERIFY uses a separate process session per command. The runner
+records its Linux process identity, drains both pipes incrementally into
+private attempt files (128 MiB per stream) and checks authentication against
+the same monotonic deadline. Closing both pipes early cannot bypass the
+deadline. At expiry it sends TERM to the owned group, escalates to KILL
+if necessary and checks group exit with bounded waits, even when the shell
+has already exited. The failed step records `VERIFY_CHECK_TIMEOUT`,
+`ENVIRONMENT`, no exit status and no functional verdict. Recovery checks
+live exit again. An output-limit failure remains a runner error.
+
+The fixture worker retains its existing supervised group and bounded
+redaction boundary. Its deadline also covers the wait after pipe EOF.
+The fixture manager retains ownership of any surviving descendants.
+Neither an incomplete result nor an unproven cleanup permits ordinary
+timeout retry for a fixture-linked attempt.
+
 ### Recovery decision matrix
 
 This table summarizes the *implemented* conservative outcomes. Rows are evaluated only after checkpoint/journal integrity and prior-process safety have been established. An ambiguous branch always stops; a “retry” does not mean the system ignores identity or worktree checks.
@@ -1591,6 +1609,7 @@ This table summarizes the *implemented* conservative outcomes. Rows are evaluate
 | Interrupted `PLAN`/`REPLAN` while process launch is uncertain | `LAUNCHING` but no process identity | **STOP** |
 | Interrupted `CODE` or `CODE_FIXUP`, trusted successful `CodingResult` | Same attempt/PR/phase/model; successful exit; validated allowed paths and HEAD | Record result and resume at `VERIFY`; **do not recode** |
 | Coding not launched | `NOT_STARTED` with identical baseline snapshot | Retry coding |
+| Incomplete ordinary `VERIFY` check | Locked retry proof for the failed attempt, unchanged candidate, active plan, coding report, scope and publication. Check the saved process group for exit and bind timeout metadata to its journal. [Older runner stops](TROUBLESHOOTING.md#retry-an-incomplete-verification-check) require a separate evidence check. | Ordinary `grind run` allocates a fresh VERIFY and repeats every gate. It preserves the original failure and cannot authorize a corrective plan or pass from partial output. |
 | Failed completed `VERIFY` command (`VERIFY_CHECK_UNCLASSIFIED` or eligible `VERIFY_ENVIRONMENT_FAILURE`) | Matching full failed journal and result history, unchanged branch/worktree, intact pinned plan and successful coding journal/report; no agent admission during VERIFY, no roadmap hold | Restore VERIFY on ordinary `grind run`, run the exact checks again under a new attempt; pass → PUBLISH, recognized negative → REPLAN, unresolved → STOP. Preserve all prior evidence and attempt counts. |
 | Coding process exited, no valid result, *partial changed* worktree | Known exited process; same HEAD; every changed file is in allowed scope | Keep partial edits; create recovery feedback; enter `REPLAN` before any further coding |
 | Failed `CODE` or `CODE_FIXUP` with a [recognized terminal error](TROUBLESHOOTING.md#recover-a-failed-coding-attempt) | Exact stopped reason, failed journal, unsuccessful step result, confirmed exit, admission history, pinned inputs, in-scope worktree and verified publication | On the next ordinary run, retry coding if the original snapshot matches. Preserve changes and allocate one corrective plan if it differs. Require a new report in either case. |

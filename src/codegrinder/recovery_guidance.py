@@ -16,7 +16,7 @@ from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
 from .recovery import (
     preflight_retry_candidate, process_status, publication_recovery_candidate,
-    verification_retry_candidate, initial_publication_retry_candidate,
+    incomplete_check_index, verification_retry_candidate, initial_publication_retry_candidate,
 )
 from .selection import is_completed, roadmap_hold_reason
 from .step_results import StepResult
@@ -319,6 +319,19 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
             return RecoveryHint("run", "VERIFY_BLOCKER_PENDING",
                                 "Continue the admitted verification investigation or correction; preserve the candidate and artifacts.",
                                 pid, stage, "PENDING (live source and decision validation required)")
+    index = incomplete_check_index(entry)
+    if index is not None and record is not None:
+        if record.get("process") is not None:
+            status = observed if observed is not None else process_status(record["process"])
+            if status == "ACTIVE":
+                return RecoveryHint("wait", "PREVIOUS_PROCESS_ACTIVE",
+                                    "Wait for the previous check process group to exit, then inspect again.", pid, stage)
+            if status != "EXITED":
+                return manual("RECOVERY_BLOCKED", "Reconcile the previous check process identity.", pid, stage)
+        return RecoveryHint("run", "VERIFY_RETRY_PENDING",
+                            f"Inspect CHECK-{index} ({record['reason_code']}) and confirm no check is still running. "
+                            "Normal run revalidates the unchanged candidate and repeats every check from the start.",
+                            pid, stage, "PENDING (locked incomplete-check reconciliation required)")
     if verification_retry_candidate(entry):
         message = "Correct the verification environment or diagnose the failed check, then retry normal execution."
         if verification_recovery.operator_candidate(entry):

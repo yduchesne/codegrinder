@@ -407,6 +407,13 @@ merge ancestry or authorize reactivation.
 
 ## Inspect operator-directed VERIFY recovery
 
+For an incomplete ordinary check, detailed state identifies the check index,
+the saved `VERIFY_CHECK_TIMEOUT` or legacy `VERIFY_RUNNER_FAILED` code and
+`exit_code=N/A`. A `VERIFY_RETRY_PENDING` hint means the recorded shape is
+eligible for locked inspection. It conveys no test verdict and does not
+authorize `resume --prompt-file`. See
+[Retry an incomplete verification check](TROUBLESHOOTING.md#retry-an-incomplete-verification-check).
+
 `VERIFY_RETRY_PENDING` continues to recommend ordinary run after repairing
 the environment or diagnosing a completed command failure. For a
 completed unclassified or environment-classified check with a recorded

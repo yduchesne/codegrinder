@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 from pathlib import Path
 from typing import Callable
@@ -145,9 +146,44 @@ def preflight_retry_candidate(entry: dict) -> bool:
     )
 
 
-# Only completed deterministic commands with a known nonzero outcome can
-# retry this way. A launch/runner failure or timeout is not such evidence.
+# Completed commands and incomplete checks have distinct evidence contracts.
 VERIFY_RETRY_CODES = frozenset({"VERIFY_CHECK_UNCLASSIFIED", "VERIFY_ENVIRONMENT_FAILURE"})
+
+
+def incomplete_check_index(entry: dict) -> int | None:
+    """Offline hint only. A bare runner failure is never enough to retry."""
+    record = entry.get("execution")
+    if (not isinstance(record, dict) or record.get("stage") != "VERIFY"
+            or record.get("status") != "FAILED" or entry.get("stage") not in ("STOPPED", "VERIFY")
+            or record.get("fixture_ids") or record.get("fixture_operation") is not None
+            or entry.get("superseded_by") or entry.get("base_reconciliation") is not None):
+        return None
+    reason = record.get("reason_code")
+    if reason == "VERIFY_CHECK_TIMEOUT":
+        failure = record.get("verify_failure")
+        if (isinstance(failure, dict) and failure.get("reason") == reason
+                and type(failure.get("index")) is int and failure["index"] >= 0
+                and failure.get("exit_code", False) is None and "metadata" in failure
+                and record.get("launch_state") == "LAUNCHED" and record.get("process")):
+            return failure["index"]
+    if reason == "VERIFY_RUNNER_FAILED" and "verify_failure" not in record:
+        # Original runners only identified the failed check in the stop detail.
+        history = entry.get("history")
+        if not isinstance(history, list) or not history or not isinstance(history[-1], dict):
+            return None
+        if entry["stage"] == "VERIFY":
+            if (len(history) < 2 or history[-1].get("from") != "STOPPED"
+                    or history[-1].get("to") != "VERIFY"
+                    or history[-1].get("reason") != f"RECOVERY_VERIFY_RETRY: {record.get('id')}"):
+                return None
+            history = history[:-1]
+        stop = history[-1]
+        if isinstance(stop, dict) and stop.get("from") == "VERIFY" and stop.get("to") == "STOPPED":
+            match = re.match(r"(?:StepExecutionError: )?VERIFY_RUNNER_FAILED: CHECK-([0-9]{1,9}) "
+                             r"\(roadmap Checks\[\1\]\) exit_code=N/A; ", str(stop.get("reason")))
+            if match:
+                return int(match[1])
+    return None
 
 
 def verification_retry_candidate(entry: dict) -> bool:
@@ -158,7 +194,7 @@ def verification_retry_candidate(entry: dict) -> bool:
         and record.get("status") == "FAILED"
         and record.get("stage") == "VERIFY"
         and isinstance(record.get("reason_code"), str)
-        and record["reason_code"] in VERIFY_RETRY_CODES
+        and (record["reason_code"] in VERIFY_RETRY_CODES or incomplete_check_index(entry) is not None)
         and entry.get("stage") in ("STOPPED", "VERIFY")
     )
 

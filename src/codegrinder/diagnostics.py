@@ -24,7 +24,7 @@ from .roadmap import (RoadmapFormatError, parse_roadmap, roadmap_definition_sha2
                       legacy_roadmap_definitions)
 from .selection import PRSelectionError, SequentialPRSelector, is_completed, roadmap_hold_reason
 from .provider_backoff import waiting as provider_backoff_waiting
-from .recovery import (preflight_retry_candidate, process_status, verification_retry_candidate,
+from .recovery import (preflight_retry_candidate, process_status, verification_retry_candidate, incomplete_check_index,
                        publication_recovery_candidate)
 from .preflight import preflight_failure_reason, safe_preflight_code
 from .step_results import StepResult
@@ -642,7 +642,10 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig, state_dir: Path |
                 lines.append(f"  Preflight failure reason: {safe_preflight_code(code)}")
         if verification_retry_candidate(entry):
             evidence = record.get("verify_failure")
-            if isinstance(evidence, dict) and type(evidence.get("index")) is int and type(evidence.get("exit_code")) is int:
+            index = incomplete_check_index(entry)
+            if index is not None:
+                lines.append(f"  Incomplete verification: CHECK-{index} {record['reason_code']} exit_code=N/A")
+            elif isinstance(evidence, dict) and type(evidence.get("index")) is int and type(evidence.get("exit_code")) is int:
                 lines.append(f"  Failed verification: CHECK-{evidence['index']} exit_code={evidence['exit_code']}")
         hint = entry_hint(pid, entry, observed=observed)
     else:
