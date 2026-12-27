@@ -1,6 +1,6 @@
 # Fixture architecture
 
-**Normative design** for FIXTURE-01 through FIXTURE-06-C (roadmap revision fixtures-r3). See the
+**Normative design** for FIXTURE-01 through FIXTURE-08 (roadmap revision fixtures-r4). See the
 [fixture implementation roadmap](roadmap/fixtures/ROADMAP.md).
 FIXTURE-01 and FIXTURE-02 establish static declarations, provider-neutral
 contracts and durable lifecycle management. Subsequent increments implement
@@ -654,3 +654,65 @@ do not release or advertise it beforehand. Unsupported inputs must still
 fail closed without bypass or fallback.
 Sandbox roadmap S07/S08 consume the qualified subsystem only after
 FIXTURE-06-C merges, and add isolation-specific wiring and tests.
+
+## 10. Resource auditing and recovery after public admission
+
+The following work is planned for fixtures-r4. It leaves the FIXTURE-06-C
+admission contract and the prerequisites for sandbox S07/S08 unchanged.
+
+### FIXTURE-07 — Observe resources across attempts
+
+The orchestrator compares a small, private inventory taken before each
+native coding or verification attempt with the resources still present
+after cleanup. A test harness or an exploratory command may start services
+outside the fixture manager. For example, a port helper can keep a worktree
+open even after its launching shell exits. Such a helper may predate the
+failed check. Record when it was seen and what links it to the worktree,
+the workload or the container. Keep the cause of the failure separate.
+
+Limit inspection to the local account and relevant resources. Bound time,
+record count and output size. Keep boot identity and process start time
+with any PID used for correlation. Collect only allowlisted metadata.
+Never collect raw command lines, environments, credentials or full runtime
+inspection dumps. An unavailable optional runtime leaves a gap in coverage.
+An incomplete scan cannot establish that required cleanup succeeded.
+Do not introduce a Podman prerequisite for ordinary fixture-free work.
+
+The ownership rules in sections 5 and 7 still apply. The audit grants
+no new teardown authority. A harness remains responsible for its services.
+An unlabelled container, a newly observed port or a matching working
+directory alone cannot authorize adoption, termination or deletion.
+The manager may clean up only its own resources under the existing rules.
+
+### FIXTURE-08 — Explain a refusal and recheck before retry
+
+Report a specific reason and the affected attempt at the stop. An explicit
+read-only inspection can refresh local evidence and group related processes
+and containers. Show all conflicts in one pass within documented limits,
+identify any omissions and distinguish saved facts from live observations.
+Keep sensitive evidence out of ordinary logs. Preserve the existing offline
+fixture views and the behavior of coding-failure diagnostics.
+
+For example, a worktree may have a port forwarder plus an independent
+timeout wrapper, client and monitor. Resolving the first conflict leaves
+the others to be checked. Explain whether each resource belongs to the
+attempt, conflicts with safe reuse, is demonstrably unrelated or remains
+uncertain. A pre-existing process can still be using the worktree.
+Diagnosis never grants permission to retry. The runner checks again under
+its lock, including for legacy attempts without a saved process identity.
+Retain the original stop, worktree and evidence whenever safety is unclear.
+
+### Transition from fixtures-r3
+
+Finish FIXTURE-06-C with the original roadmap and checkout. Confirm the
+merge into main, successful reconciliation of the completed workflow and
+runner exit before adopting fixtures-r4. Keep the r3 snapshot, manifests,
+worktrees and state intact. The checks-only amendment cannot add PR IDs.
+
+Before starting r4, synchronize the status annotations through FIXTURE-06-C
+to `DONE` only for confirmed merges. Use a separate clean checkout of
+the reviewed r4 revision so the configured roadmap starts with its own
+workflow state. Retain the required configuration and guide options. Check
+`grind explain -c roadmap -d` first. Ordinary `grind run` must verify the
+prior GitHub merges before selecting FIXTURE-07. If an earlier entry is
+unresolved, return to the original workflow and reconcile it there.
