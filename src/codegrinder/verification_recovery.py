@@ -294,11 +294,35 @@ def validate_blocker_source(orch: Any, pr: dict, record: dict, context: dict | N
     return evidence
 
 
-def _legacy_idle(worktree: Path, directory: Path) -> bool:
+def _outside_attempt(pid: int, start: datetime, finish: datetime) -> bool:
+    """Rule out a protected process only when its start is outside VERIFY."""
+    from .recovery import process_identity
+
+    try:
+        ticks = process_identity(pid)["start_ticks"]
+        if not ticks or not ticks.isdecimal():
+            return False
+        hz = os.sysconf("SC_CLK_TCK")
+        boot = next(line for line in Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime "))
+        epoch = int(boot.split()[1])
+        if hz <= 0 or epoch <= 0:
+            return False
+        # btime is truncated to seconds, process start to whole clock ticks.
+        # Treat any overlap with the attempt as ambiguous.
+        earliest = epoch + int(ticks) / hz
+        latest = epoch + 1 + (int(ticks) + 1) / hz
+        return latest < start.timestamp() or earliest > finish.timestamp()
+    except (OSError, ValueError, IndexError, StopIteration, OverflowError):
+        return False
+
+
+def _legacy_idle(worktree: Path, directory: Path, start: datetime, finish: datetime) -> bool:
     """Legacy checks had no stored PID. Check the owned Linux worktree for users.
 
     Never read command lines or environments, and never signal an inferred PID.
-    A surviving user or an inaccessible same-user process requires inspection.
+    Always check visible users, including processes launched after the stop.
+    Protected processes that could have started during VERIFY require inspection.
     """
     for proc in Path("/proc").iterdir():
         if not proc.name.isdecimal():
@@ -306,10 +330,19 @@ def _legacy_idle(worktree: Path, directory: Path) -> bool:
         try:
             if proc.stat().st_uid != os.getuid() or proc.name == str(os.getpid()):
                 continue
+            protected = False
             for link in ("cwd", "exe"):
-                target = (proc / link).readlink()
-                if target.is_relative_to(worktree) or target.is_relative_to(directory):
-                    return False
+                try:
+                    target = (proc / link).readlink()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except PermissionError:
+                    protected = True
+                else:
+                    if target.is_relative_to(worktree) or target.is_relative_to(directory):
+                        return False
+            if protected and not _outside_attempt(int(proc.name), start, finish):
+                return False
         except (FileNotFoundError, ProcessLookupError):
             continue  # reaped process or zombie
     return True
@@ -370,10 +403,11 @@ def validate_incomplete(orch: Any, pr: dict, record: dict, index: int) -> None:
         # The old runner stored neither a process identity nor verify_failure.
         # Require the complete historical diagnostic and timeout-shaped evidence.
         # The duration is a lower bound only. Do not rewrite the original reason.
-        elapsed = (datetime.fromisoformat(record["finished_at"])
-                   - datetime.fromisoformat(record["started_at"])).total_seconds()
-        if (elapsed < timeout or any(os.path.lexists(path) for path in (stdout, stderr))
-                or any(directory.iterdir()) or not _legacy_idle(wt, directory)):
+        start = datetime.fromisoformat(record["started_at"])
+        finish = datetime.fromisoformat(record["finished_at"])
+        if (start.tzinfo is None or finish.tzinfo is None or (finish - start).total_seconds() < timeout
+                or any(os.path.lexists(path) for path in (stdout, stderr))
+                or any(directory.iterdir()) or not _legacy_idle(wt, directory, start, finish)):
             raise ValueError("ambiguous legacy verification failure")
     expected = {
         "index": index, "command": check_command(declaration), "exit_code": None,

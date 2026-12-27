@@ -350,8 +350,10 @@ ordinary check with its exact attempt-scoped diagnostic, matching private
 command metadata, empty artifact directory, no output files, and a recorded
 VERIFY duration at least as long as the configured deadline. The old runner
 recorded no check PID. Codegrinder checks for same-user processes working
-in or running from the dedicated worktree or check directory. This cannot
-prove the absence of a detached external service. Confirm quiescence before
+in or running from the dedicated worktree or check directory. A protected
+process whose paths Linux will not disclose blocks recovery unless its
+start time falls clearly outside the saved VERIFY interval. These checks
+cannot prove the absence of a detached external service. Confirm quiescence before
 running again. Codegrinder keeps the original failure classification.
 A bare runner error, conflicting evidence or a live workload requires
 reconciliation. [Fixture-aware checks](#fixture-aware-verify-failures) keep

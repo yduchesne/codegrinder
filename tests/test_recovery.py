@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -1004,12 +1005,41 @@ class TestRecovery(unittest.TestCase):
             self.reconcile(self.resumed(), snapshot=BASELINE)
 
     def test_legacy_worktree_busy_probe_never_terminates_the_process(self):
+        start = datetime.fromtimestamp(1000, UTC)
+        finish = datetime.fromtimestamp(2000, UTC)
         with subprocess.Popen(["sleep", "30"], cwd=self.wt) as process:
             try:
-                self.assertFalse(verification_recovery._legacy_idle(self.wt, self.worker.artifact(self.pid)))
+                self.assertFalse(verification_recovery._legacy_idle(
+                    self.wt, self.worker.artifact(self.pid), start, finish))
                 self.assertIsNone(process.poll())
             finally:
                 process.kill()
+
+    def test_legacy_protected_process_requires_unambiguous_start_outside_attempt(self):
+        start = datetime.fromtimestamp(1000, UTC)
+        finish = datetime.fromtimestamp(2000, UTC)
+        proc = self.repo / "proc"
+        (proc / "1129").mkdir(parents=True)
+        (proc / "stat").write_text("btime 500\n")
+
+        def idle():
+            return verification_recovery._legacy_idle(self.wt, self.worker.artifact(self.pid), start, finish)
+
+        with (patch.object(verification_recovery, "Path", side_effect=lambda p: self.repo / p.lstrip("/")),
+              patch.object(Path, "readlink", side_effect=PermissionError) as readlink,
+              patch("codegrinder.recovery.process_identity") as identity,
+              patch.object(os, "sysconf", return_value=100)):
+            for ticks, expected in (("100", True), ("49999", False), ("60000", False),
+                                    ("150000", False), ("160000", True), (None, False)):
+                with self.subTest(ticks=ticks):
+                    identity.return_value = {"start_ticks": ticks}
+                    self.assertEqual(expected, idle())
+            identity.return_value = {"start_ticks": "100"}
+            (proc / "stat").write_text("missing boot time\n")
+            self.assertFalse(idle())
+            (proc / "stat").write_text("btime 500\n")
+            readlink.side_effect = [PermissionError(), self.wt / "bin"]
+            self.assertFalse(idle())
 
     def test_verify_runner_failure_not_automatically_retried(self):
         self.stopped_verification(code="VERIFY_RUNNER_FAILED")
