@@ -671,6 +671,11 @@ If Codegrinder stops at `MAX_ATTEMPTS_REACHED`, consult the printed **Recovery**
 <a id="correct-an-unclassified-verification-failure"></a>
 ## Correct a diagnosed verification failure
 
+For a timed-out check, preserve the worktree and inspect
+`grind explain -c state -d`. Follow the
+[verification timeout procedure](TROUBLESHOOTING.md#retry-an-incomplete-verification-check)
+before retrying with ordinary `grind run` and your original options.
+
 When a completed VERIFY command stops as `VERIFY_CHECK_UNCLASSIFIED` or
 `VERIFY_ENVIRONMENT_FAILURE`, read the private check metadata and
 stdout/stderr paths reported by the stop. For an actual environmental

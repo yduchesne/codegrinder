@@ -309,9 +309,57 @@ output. For review responses, inspect the private
 `artifacts/<PR>/review-attempts/<attempt>/response.json` under the state
 directory.
 
+### Retry an incomplete verification check
+
+A `VERIFY_CHECK_TIMEOUT` means the runner reached the configured
+`command-timeout-seconds` before it had a complete result. A check returning
+exit 124 or dying from a signal follows the existing exit-status rules.
+A launch, output-limit or capture error remains `VERIFY_RUNNER_FAILED`.
+None of these conditions establishes a test or coverage verdict.
+
+1. Inspect the affected attempt and stop any competing invocation. For example,
+   from the original checkout when using `out/grind.toml`, run
+
+   ```bash
+   grind explain -c state -d --conf out/grind.toml
+   ```
+
+2. Use the reported `artifacts/<PR-ID>/verify-<attempt-id>/check-N.json`.
+   Ordinary checks stream to private `check-N.stdout` and `check-N.stderr`
+   files. Inspect the last output locally. It may contain sensitive data and
+   the program may still have buffered output when it stopped. The metadata
+   records the deadline, process identity and whether the group exited during
+   cleanup. Confirm that no work from this check remains active, including
+   tools that may have detached from its session. Investigate the cause.
+3. If recovery shows `VERIFY_RETRY_PENDING`, use the displayed ordinary run
+   command with the original options, for example
+
+   ```bash
+   grind run --conf out/grind.toml
+   ```
+
+The runner rechecks the failed attempt, process exit, unchanged worktree,
+coding report, plan, allowed paths and any published PR under the runner lock.
+It starts a fresh VERIFY attempt at check zero, including every host-only
+gate. The old evidence stays in place. A repeated timeout stops again.
+No correction prompt, force selection or state edit is needed.
+
+Older versions reported `VERIFY_RUNNER_FAILED` with `exit_code=N/A` and
+could lose both streams. A narrow compatibility path accepts a stopped
+ordinary check with its exact attempt-scoped diagnostic, matching private
+command metadata, empty artifact directory, no output files, and a recorded
+VERIFY duration at least as long as the configured deadline. The old runner
+recorded no check PID. Codegrinder checks for same-user processes working
+in or running from the dedicated worktree or check directory. This cannot
+prove the absence of a detached external service. Confirm quiescence before
+running again. Codegrinder keeps the original failure classification.
+A bare runner error, conflicting evidence or a live workload requires
+reconciliation. [Fixture-aware checks](#fixture-aware-verify-failures) keep
+their separate ownership, redaction and cleanup requirements.
+
 ### Resume after a completed verification-command failure
 
-Run `grind explain -c state -d` and check for a `VERIFY_RETRY_PENDING` candidate in the roadmap diagnostics. After correcting the environment or upgrading Codegrinder's classifier, execute ordinary `grind run` from the same checkout with the same pinned inputs. The locked recovery checks the old failed attempt, completed coding journal/report, plan and worktree fingerprint, plus admission history. Legacy `STOPPED` checkpoints with `VERIFY_CHECK_UNCLASSIFIED` are eligible. A completed-command `VERIFY_ENVIRONMENT_FAILURE` is eligible only with a recorded ordinary nonzero exit status, not signal/timeout termination. Legacy environment failures without a saved exit code and runner/timeout failures require separate reconciliation. The old failed verdict is never reclassified from saved logs alone. The orchestrator executes the checks again on the existing candidate; a newly recognized coverage failure triggers REPLAN with concrete feedback, and the corrective agent must pass all unmarked mandatory local checks in the same invocation; declared host-only checks run again during independent VERIFY. No prior code or planning is discarded. A persistent ambiguous failure stops again rather than looping automatically. Holds and inconsistent evidence still block recovery.
+Run `grind explain -c state -d` and check for a `VERIFY_RETRY_PENDING` candidate in the roadmap diagnostics. After correcting the environment or upgrading Codegrinder's classifier, execute ordinary `grind run` from the same checkout with the same pinned inputs. The locked recovery checks the old failed attempt, completed coding journal/report, plan and worktree fingerprint, plus admission history. Legacy `STOPPED` checkpoints with `VERIFY_CHECK_UNCLASSIFIED` are eligible. A completed-command `VERIFY_ENVIRONMENT_FAILURE` is eligible only with a recorded ordinary nonzero exit status, not signal/timeout termination. Legacy environment failures without a saved exit code require separate reconciliation. For a check deadline or an older runner failure, see [Retry an incomplete verification check](#retry-an-incomplete-verification-check). The old failed verdict is never reclassified from saved logs alone. The orchestrator executes the checks again on the existing candidate; a newly recognized coverage failure triggers REPLAN with concrete feedback, and the corrective agent must pass all unmarked mandatory local checks in the same invocation; declared host-only checks run again during independent VERIFY. No prior code or planning is discarded. A persistent ambiguous failure stops again rather than looping automatically. Holds and inconsistent evidence still block recovery.
 
 Each new verification attempt retains `check-N.json` (exact command, exit code, classification and output paths), `check-N.stdout` and `check-N.stderr` in its own `artifacts/<PR-ID>/verify-<attempt-id>/` directory. For a runner failure, an exit status or output file may not exist. The diagnostic names the check and the relevant paths; keep credentials out of roadmap commands and redact sensitive output before sharing. Older `check-N.*` files are preserved. `grind explain` does not run checks or certify recovery readiness.
 
@@ -866,7 +914,7 @@ operation. No check child starts in these cases, so do not treat a missing
 `check-N.json` as a test failure or rerun a check command by hand against
 fixture credentials.
 
-After checks start, `VERIFY_RUNNER_FAILED`,
+After checks start, `VERIFY_CHECK_TIMEOUT`, `VERIFY_RUNNER_FAILED`,
 `VERIFY_ENVIRONMENT_FAILURE` and `VERIFY_CHECK_UNCLASSIFIED` stop the ordered
 sequence rather than authorizing source edits. Recognized assertion and
 coverage-floor failures retain their existing `CHECKS_FAILED` feedback and

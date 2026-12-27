@@ -1,4 +1,4 @@
-"""Explicit corrective planning after an eligible completed VERIFY failure.
+"""Recovery of incomplete VERIFY checks and explicit corrective planning.
 
 No failure is reclassified as a negative or passing verdict. The operator
 authorizes a new plan, not a replacement candidate or a skipped gate.
@@ -6,6 +6,10 @@ authorizes a new plan, not a replacement candidate or a skipped gate.
 from __future__ import annotations
 
 import json
+import os
+import stat
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from . import base_reconciliation, check_artifacts, publication, runner_lock
@@ -288,3 +292,112 @@ def validate_blocker_source(orch: Any, pr: dict, record: dict, context: dict | N
     if context is not None and context.get("verify_evidence") != evidence:
         raise ValueError("VERIFY_BLOCKER_EVIDENCE_CHANGED")
     return evidence
+
+
+def _legacy_idle(worktree: Path, directory: Path) -> bool:
+    """Legacy checks had no stored PID. Check the owned Linux worktree for users.
+
+    Never read command lines or environments, and never signal an inferred PID.
+    A surviving user or an inaccessible same-user process requires inspection.
+    """
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            if proc.stat().st_uid != os.getuid() or proc.name == str(os.getpid()):
+                continue
+            for link in ("cwd", "exe"):
+                target = (proc / link).readlink()
+                if target.is_relative_to(worktree) or target.is_relative_to(directory):
+                    return False
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # reaped process or zombie
+    return True
+
+
+def validate_incomplete(orch: Any, pr: dict, record: dict, index: int) -> None:
+    """Prove a fresh, full VERIFY is admissible. Never infer a check verdict."""
+    from .engine import git, validate_paths
+    from .fixture_selection import is_fixture_linked
+    from .recovery import process_status
+    from .verify_runner import detail
+
+    runner_lock.require(orch.state_dir)
+    pid = pr["id"]
+    entry = orch.entry(pid)
+    selected_pr(orch.config, orch.state, pid)
+    head = record["baseline"]["head"]
+    if (not publication.sha_valid(head) or not record.get("finished_at")
+            or entry.get("execution") != record or entry.get("active_blocker") is not None
+            or KEY in entry or base_reconciliation.KEY in entry or is_fixture_linked(pr, record)
+            or orch._fixture_requirements(pid)
+            or any(item["pr_id"] != pid for item in selection_conflicts(orch.config, orch.state, pid))
+            or record["step_result"].get("failure_category") != "ENVIRONMENT"
+            or not 0 <= index < len(pr["checks"])):
+        raise ValueError("invalid verification retry context")
+    wt = orch.wt(pid)
+    declaration = pr["checks"][index]
+    base = orch.artifact(pid) / f"verify-{record['id']}" / f"check-{index}"
+    directory = check_artifacts.path_for(base)
+    check_artifacts._private_directory(base.parent)
+    check_artifacts._private_directory(directory)
+    meta_path = base.with_suffix(".json")
+    stdout, stderr = base.with_suffix(".stdout"), base.with_suffix(".stderr")
+    info = meta_path.lstat()
+    if info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+        raise ValueError("unsafe check metadata")
+    raw = read_snapshot(meta_path, limit=1024 * 1024)
+    meta = json.loads(raw, object_pairs_hook=check_artifacts._unique_object)
+    reason = record["reason_code"]
+    fields: dict[str, Any] = {"artifact_dir": str(directory)}
+    timeout = orch.config["command_timeout_seconds"]
+    if reason == "VERIFY_CHECK_TIMEOUT":
+        identity = record["process"]
+        if (record["verify_failure"] != {"index": index, "exit_code": None, "reason": reason,
+                                        "metadata": fingerprint(raw)}
+                or not isinstance(identity, dict) or process_status(identity) != "EXITED"
+                or not isinstance(meta, dict) or type(meta.get("process_group_exited")) is not bool
+                or type(meta.get("timeout_seconds")) is not int):
+            raise ValueError("unconfirmed process exit or mismatched timeout")
+        fields.update(timeout_seconds=timeout, process=identity,
+                      process_group_exited=meta["process_group_exited"])
+        for path in (stdout, stderr):
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != os.getuid() or info.st_mode & 0o077):
+                raise ValueError("unsafe check output")
+    else:
+        # The old runner stored neither a process identity nor verify_failure.
+        # Require the complete historical diagnostic and timeout-shaped evidence.
+        # The duration is a lower bound only. Do not rewrite the original reason.
+        elapsed = (datetime.fromisoformat(record["finished_at"])
+                   - datetime.fromisoformat(record["started_at"])).total_seconds()
+        if (elapsed < timeout or any(os.path.lexists(path) for path in (stdout, stderr))
+                or any(directory.iterdir()) or not _legacy_idle(wt, directory)):
+            raise ValueError("ambiguous legacy verification failure")
+    expected = {
+        "index": index, "command": check_command(declaration), "exit_code": None,
+        "classification": "ENVIRONMENT", "reason": reason, **fields,
+        "stdout_path": str(stdout), "stderr_path": str(stderr),
+        **({"execution_scope": "host-only"} if is_host_only_check(declaration) else {}),
+    }
+    if (meta != expected or type(meta["index"]) is not int
+            or any(os.path.lexists(base.parent / f"check-{n}.json")
+                   for n in range(index + 1, len(pr["checks"])))):
+        raise ValueError("mismatched incomplete check")
+    history = entry["history"]
+    # A crash after restoring VERIFY must re-prove the original stop too.
+    if history and history[-1].get("reason") == f"RECOVERY_VERIFY_RETRY: {record['id']}":
+        history = history[:-1]
+    if entry["stage"] == "STOPPED" or reason == "VERIFY_RUNNER_FAILED" or (
+            history and history[-1].get("to") == "STOPPED"):
+        stop = history[-1].get("reason") if history else None
+        if (not isinstance(stop, str) or stop.removeprefix("StepExecutionError: ")
+                != f"{reason}: {detail(base, index, None, fields)}"):
+            raise ValueError("mismatched stop detail")
+    if git(wt, "ls-files", "--unmerged"):
+        raise ValueError("unmerged paths")
+    paths = base_reconciliation.modified_paths(orch, pid, wt)
+    paths.update(filter(None, git(wt, "diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")))
+    validate_paths(paths, pr["allowed_paths"])
+    _validate_publication(orch, pid, entry, "REPLAN" if entry.get("published_head") else "PLAN", head)

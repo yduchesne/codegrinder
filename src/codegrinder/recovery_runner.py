@@ -35,6 +35,7 @@ from .selection import roadmap_hold_reason
 from .recovery import (
     RecoveryError, preflight_retry_candidate, process_status, validate_attempt, worktree_snapshot,
     verification_retry_candidate, publication_recovery_candidate, initial_publication_retry_candidate,
+    incomplete_check_index,
 )
 
 
@@ -621,7 +622,9 @@ class RecoveryCoordinator:
             if not verification_recovery.blocker_source(record) or entry.get("execution") != record:
                 raise StopWorkflow("VERIFY_BLOCKER_SOURCE_INVALID")
         verify_retry = verification_retry_candidate(entry)
+        incomplete = incomplete_check_index(entry) if verify_retry else None
         retry_code = record["reason_code"]
+        timed_out = incomplete is not None and retry_code == "VERIFY_CHECK_TIMEOUT"
         retry_event = "RECOVERY_VERIFY_RETRY" if verify_retry else "RECOVERY_PREFLIGHT_RETRY"
 
         def refuse(code: str) -> NoReturn:
@@ -636,9 +639,9 @@ class RecoveryCoordinator:
         if ((stage not in steps and not verify_retry) or type(counter) is not int or counter < 1
                 or attempt_id != f"{pid}-{counter:08d}" or record.get("pr_id") != pid
                 or record.get("stage_after") != stage
-                or record.get("launch_state") != "NOT_STARTED"
+                or record.get("launch_state") != ("LAUNCHED" if timed_out else "NOT_STARTED")
                 or not {"process", "result", "recovery"}.issubset(record)
-                or record.get("process") is not None or record.get("result") is not None
+                or (record.get("process") is not None) != timed_out or record.get("result") is not None
                 or record.get("recovery") is not None
                 or any(key in record for key in ("attempt_budget", "selected_adapter",
                                                  "matched_from_attempt", "prompt_input",
@@ -717,7 +720,7 @@ class RecoveryCoordinator:
                 refuse("RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN")
         if counts != actual:
             refuse("RECOVERY_PREFLIGHT_ADMISSION_UNPROVEN")
-        if verify_retry:
+        if verify_retry and incomplete is None:
             # Legacy unclassified stops have no saved exit status. A legacy
             # environment stop could represent signal/timeout termination, so
             # do not infer a repeatable completed command from that alone.
@@ -828,6 +831,11 @@ class RecoveryCoordinator:
             except (CodingReportError, PromptArtifactError, StopWorkflow, OSError, ValueError,
                     TypeError, KeyError, RuntimeError):
                 refuse("RECOVERY_VERIFY_CODING_EVIDENCE_INVALID")
+            if incomplete is not None:
+                try:
+                    verification_recovery.validate_incomplete(self.c, pr, record, incomplete)
+                except (OSError, RuntimeError, TypeError, KeyError, ValueError, subprocess.TimeoutExpired):
+                    refuse("RECOVERY_VERIFY_CHECK_EVIDENCE_INVALID")
             # Never trust old coverage output as a current verdict. Re-run all
             # configured checks on the unchanged candidate under a new attempt.
         if verify_correction or verify_source is not None or proof_only:
@@ -1518,6 +1526,9 @@ class RecoveryCoordinator:
             if record["stage"] in ("REVIEW", "WAIT_CI") and any(
                     record.get(key) != audited.get(key) for key in ("review_observation", "review_stop", "rejected_ci", "hosted_ci", "hosted_ci_findings", "structured_response", "pending_replan")):
                 self.block(pid, "RECOVERY_PARALLEL_EVIDENCE_MISMATCH")
+            if (record["stage"] == "VERIFY" and not self._fixture_verify_linked(pid, pr, record)
+                    and any(record.get(key) != audited.get(key) for key in ("launch_state", "process"))):
+                self.block(pid, "RECOVERY_VERIFY_PROCESS_MISMATCH")
             if record["stage"] == "PUBLISH" and (
                     record.get("baseline") != audited.get("baseline")
                     or record.get("worktree") != audited.get("worktree")

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from .atomic_store import atomic_json
-from . import runner_lock, fixture_selection
+from . import runner_lock, fixture_selection, verify_runner
 from .roadmap import (
     parse_roadmap, roadmap_definition_sha256, roadmap_input_status, legacy_roadmap_definitions,
     check_command, is_host_only_check, validate_check_commands,
@@ -207,7 +207,14 @@ def validate_roadmap(config: dict):
 def run(command: list[str], cwd: Path, *, timeout: int = 1800, stdin: str | None = None,
         output_base: Path | None = None, check: bool = True,
         on_health_check: Callable[[], None] | None = None, health_interval_seconds: int = 300,
-        env: dict[str, str] | None = None):
+        env: dict[str, str] | None = None,
+        verify_started: Callable[[dict], None] | None = None):
+    if verify_started is not None:
+        assert output_base is not None and not check and stdin is None
+        return verify_runner.run_check(
+            command, cwd, output_base, timeout=timeout, env=env, health=on_health_check,
+            interval=health_interval_seconds, started=verify_started,
+        )
     if on_health_check is None:
         result = subprocess.run(command, cwd=str(cwd), input=stdin, text=True,
                                 capture_output=True, timeout=timeout, check=False, env=env)
@@ -2622,22 +2629,37 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                 self.logs.emit("CHECK_FINISH", pr_id=pid, step=f"check-{n}", state="VERIFY",
                                disposition=classification, error_code=code if classification != "PASS" else None,
                                exit_code=rc, level="INFO" if classification == "PASS" else "ERROR")
-                return (f"CHECK-{n} (roadmap Checks[{n}]) exit_code={rc if rc is not None else 'N/A'}; "
-                        f"command and result={json.dumps(str(metadata_path))}; "
-                        f"stdout={json.dumps(str(stdout_path))}; stderr={json.dumps(str(stderr_path))}"
-                        + (f"; artifacts={json.dumps(artifact_fields['artifact_dir'])}" if artifact_fields else ""))
+                return verify_runner.detail(base, n, rc, artifact_fields)
+
+            def started(identity: dict) -> None:
+                if attempt_id is not None:
+                    self._update_attempt(pid, launch_state="LAUNCHED", process=identity)
+
             try:
                 env = None
                 if attempt_id is not None:
                     directory = check_artifacts.create(base)
                     artifact_fields = {"artifact_dir": str(directory)}
                     env = {**os.environ, check_artifacts.ENV: str(directory)}
+                    self._update_attempt(pid, launch_state="LAUNCHING")
                 res = run(["bash", "-lc", check], wt, timeout=self.config["command_timeout_seconds"],
-                          check=False, output_base=base, env=env, **self._health_options(pid))
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                detail = diagnostic(None, "ENVIRONMENT", "VERIFY_RUNNER_FAILED")
-                raise StepExecutionError("VERIFY_RUNNER_FAILED", "ENVIRONMENT", detail) from exc
+                          check=False, output_base=base, env=env, verify_started=started,
+                          **self._health_options(pid))
+            except (verify_runner.CheckTimeout, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                code = "VERIFY_RUNNER_FAILED"
+                if isinstance(exc, verify_runner.CheckTimeout):
+                    code = "VERIFY_CHECK_TIMEOUT"
+                    artifact_fields.update(timeout_seconds=self.config["command_timeout_seconds"],
+                                           process=exc.identity, process_group_exited=exc.cleaned)
+                detail = diagnostic(None, "ENVIRONMENT", code)
+                if attempt_id is not None:
+                    self._update_attempt(pid, verify_failure={
+                        "index": n, "exit_code": None, "reason": code,
+                        "metadata": fingerprint(read_snapshot(metadata_path)),
+                    })
+                raise StepExecutionError(code, "ENVIRONMENT", detail) from exc
             if attempt_id is not None:
+                self._update_attempt(pid, launch_state="NOT_STARTED", process=None)
                 artifact_fields = check_artifacts.fields(base, res.returncode)
             protocol = artifact_fields.get("check_protocol", {"status": "ABSENT"})
             classification = check_artifacts.classify(

@@ -1377,7 +1377,7 @@ def test_fixture_verify_worker_bounded_child_helpers(tmp_path):
         f"{sys.executable} -c \"import time; time.sleep(5)\"", str(tmp_path), 1,
     )
     assert exit_code is None
-    assert failure == "VERIFY_RUNNER_FAILED"
+    assert failure == "VERIFY_CHECK_TIMEOUT"
     with pytest.raises(SystemExit):
         worker._read_manifest(tmp_path / "absent")
 
@@ -1899,3 +1899,31 @@ def test_t17_proven_exited_cleanup_with_quiesce_interrupt_propagates(
     )
     assert all(item.get("to") != "PUBLISH" for item in entry.get("history", []))
     assert "latest_verify_attempt" not in entry
+
+
+@pytest.mark.parametrize("close_streams", [False, True])
+def test_fixture_check_timeout_keeps_partial_output_redacted_and_stops(
+        tmp_path, monkeypatch, close_streams):
+    from codegrinder.recovery import verification_retry_candidate
+
+    sentinel = "private-fixture-test-value"
+    marker = tmp_path / "later-check"
+    command = _py(
+        "import os,time; "
+        "os.write(1, b'first ' + os.environ['FIXTURE_SECRET_KEY'].encode()); "
+        "os.write(2, b'second ' + os.environ['FIXTURE_SECRET_KEY'].encode()); "
+        + ("os.close(1); os.close(2); " if close_streams else "")
+        + "time.sleep(15)"
+    )
+    orch, aid, error, _, _ = _run_fixture_verify_case(
+        tmp_path, monkeypatch, "fixture-deadline", ["exec " + command, _check_marker(marker)],
+        ambient_update={"FIXTURE_SECRET_KEY": sentinel}, timeout=1,
+    )
+    assert error is not None and error.code == "VERIFY_CHECK_TIMEOUT"
+    assert not marker.exists()
+    folder = orch.artifact("P1") / f"verify-{aid}"
+    metadata = json.loads((folder / "check-0.json").read_bytes())
+    assert metadata["reason"] == "VERIFY_CHECK_TIMEOUT" and metadata["exit_code"] is None
+    assert (folder / "check-0.stdout").read_text() == "first [REDACTED]"
+    assert (folder / "check-0.stderr").read_text().endswith("second [REDACTED]")
+    assert not verification_retry_candidate(orch.entry("P1"))

@@ -24,7 +24,7 @@ EDITED = {"head": "abc123", "dirty": True, "fingerprint": "after", "path_count":
 
 
 class TestRecovery(unittest.TestCase):
-    def setUp(self, *, host_only=False):
+    def setUp(self, *, host_only=False, pid="PR-001", legacy_runner=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -32,7 +32,11 @@ class TestRecovery(unittest.TestCase):
         self.repo.mkdir()
         (self.repo / ".git").mkdir()
         self.roadmap = root / "roadmap.md"
-        roadmap = SAMPLE.read_text()
+        roadmap = SAMPLE.read_text().replace("PR-001", pid)
+        if legacy_runner:
+            roadmap = roadmap.replace("command-timeout-seconds: 3600", "command-timeout-seconds: 7200")
+            roadmap = roadmap.replace("- REPLACE_WITH_REAL_TEST_COMMAND",
+                                      "- first\n- host-only: second\n- cargo llvm-cov --fail-under-lines 85\n- fourth", 1)
         if host_only:
             roadmap = roadmap.replace("- REPLACE_WITH_REAL_TEST_COMMAND",
                                       "- host-only: ./build.sh --intg", 1)
@@ -45,7 +49,7 @@ class TestRecovery(unittest.TestCase):
         self.worker = engine.Controller(
             self.repo, self.roadmap, self.state, self.guide, coder=self.coder
         )
-        self.pid = "PR-001"
+        self.pid = pid
         self.wt = self.worker.wt(self.pid)
         self.wt.mkdir(parents=True, exist_ok=True)
         (self.wt / ".git").write_text("gitdir: fake")
@@ -84,7 +88,7 @@ class TestRecovery(unittest.TestCase):
         )
         digest = persist_report(path, f"Verified completed implementation for {attempt_id}")
         return CodingResult(
-            "PR-001", "code", "pi", "test-model", "COMPLETED", 0, 12.4, 8, 3, 0,
+            self.pid, "code", "pi", "test-model", "COMPLETED", 0, 12.4, 8, 3, 0,
             "s-123", "out", "err", "progress", attempt_id, str(path), digest,
         )
 
@@ -673,8 +677,7 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual("STOPPED", resumed.entry(self.pid)["stage"])
         self.coder.execute.assert_not_called()
 
-    def stopped_verification(self, *, stopped=True, code="VERIFY_CHECK_UNCLASSIFIED"):
-        """Create the legacy durable shape of an actually completed CODE + failed VERIFY."""
+    def ready_for_verification(self):
         self.begin("PLAN")
         self.worker._admit_agent_attempt(self.pid, "plan")
         plan = ("## Scope\n" + "Verified implementation design. " * 18
@@ -694,6 +697,10 @@ class TestRecovery(unittest.TestCase):
         self.worker._record_step_result(self.pid, stage="CODE", outcome="POSITIVE", verdict="COMPLETED")
         self.worker.transition(self.pid, "VERIFY")
         self.worker._finish_attempt(self.pid, "SUCCEEDED")
+
+    def stopped_verification(self, *, stopped=True, code="VERIFY_CHECK_UNCLASSIFIED"):
+        """Create the legacy durable shape of an actually completed CODE + failed VERIFY."""
+        self.ready_for_verification()
         failed = self.begin("VERIFY")
         failed["baseline"] = dict(EDITED)
         self.worker._record_step_result(self.pid, stage="VERIFY", execution_status="FAILED",
@@ -820,6 +827,189 @@ class TestRecovery(unittest.TestCase):
                     self.retry_preflight(resumed, snapshot=EDITED)
                 self.assertEqual("STOPPED", resumed.entry(self.pid)["stage"])
                 self.coder.execute.assert_not_called()
+
+    def legacy_runner_stop(self):
+        """Published fixup, third check, no streams or verify_failure (D06-PRE-A0)."""
+        self.setUp(pid="D06-PRE-A0", legacy_runner=True)
+        pid, worker = self.pid, self.worker
+        entry = worker.entry(pid)
+        head = "a" * 40
+        entry.update(attempt_counter=34, fixups=1, published_head=head, pr_number=193,
+                     pr_url="https://example.invalid/test/repo/pull/193")
+        self.begin("REPLAN")
+        worker._admit_agent_attempt(pid, "plan")
+        plan = ("## Scope\n" + "Verified implementation design. " * 18
+                + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions\n")
+        worker._persist_handoff(pid, "plan-fixup-1.md", plan.encode())
+        entry["active_plan"] = "plan-fixup-1.md"
+        worker._record_step_result(pid, stage="REPLAN", outcome="POSITIVE", verdict="READY")
+        worker.transition(pid, "CODE_FIXUP")
+        worker._finish_attempt(pid, "SUCCEEDED")
+        coding = self.begin("CODE_FIXUP", launched=True)
+        worker._admit_agent_attempt(pid, "code")
+        report = report_path(worker.artifact(pid), phase="fixup", fixup_number=1, attempt_id=coding["id"])
+        result = asdict(self.coding_result(coding["id"]))
+        result.update(phase="fixup", final_report_path=str(report),
+                      final_report_sha256=persist_report(report, "Complete fixup"))
+        coding["result"] = result
+        entry.update(coding_results=[result], latest_coding_attempt=coding["id"])
+        worker._record_step_result(pid, stage="CODE_FIXUP", outcome="POSITIVE", verdict="COMPLETED")
+        worker.transition(pid, "VERIFY")
+        worker._finish_attempt(pid, "SUCCEEDED")
+        record = self.begin("VERIFY")
+        record["baseline"] = dict(EDITED, head=head)
+        record["started_at"] = "2026-12-26T17:33:00+00:00"
+        self.assertEqual("D06-PRE-A0-00000037", record["id"])
+        base = worker._check_output_base(pid, 2, record["id"])
+        directory = check_artifacts.create(base)
+        code = "VERIFY_RUNNER_FAILED"
+        meta = {
+            "classification": "ENVIRONMENT", "index": 2, "reason": code,
+            "command": worker.config["prs"][0]["checks"][2], "exit_code": None,
+            "stdout_path": str(base.with_suffix(".stdout")), "stderr_path": str(base.with_suffix(".stderr")),
+            "artifact_dir": str(directory),
+        }
+        engine.atomic_json(base.with_suffix(".json"), meta)
+        worker._record_step_result(pid, stage="VERIFY", execution_status="FAILED",
+                                   failure_category="ENVIRONMENT", error_code=code)
+        with patch.object(engine, "utcnow", return_value="2026-12-26T19:33:04+00:00"):
+            worker._finish_attempt(pid, "FAILED", code)
+            worker.stop(pid, f'StepExecutionError: {code}: CHECK-2 (roadmap Checks[2]) exit_code=N/A; '
+                        f'command and result="{base}.json"; stdout="{base}.stdout"; stderr="{base}.stderr"; '
+                        f'artifacts="{directory}"')
+        info = dict(number=193, url=entry["pr_url"], headRefOid=head, headRefName=f"prflow/{pid}",
+                    baseRefName="main", state="OPEN", isCrossRepository=False)
+        return record, base, info
+
+    def test_d06_legacy_runner_retry_rechecks_open_pr_then_restarts_all_checks(self):
+        record, base, info = self.legacy_runner_stop()
+        old_journal = self.worker._attempt_path(self.pid, record["id"])
+        old = old_journal.read_bytes(), base.with_suffix(".json").read_bytes()
+        hint = engine.recovery_guidance.entry_hint(self.pid, self.worker.entry(self.pid))
+        self.assertEqual("grind run --conf out/grind.toml", hint.command(("--conf", "out/grind.toml")))
+        self.assertFalse(verification_recovery.operator_candidate(self.worker.entry(self.pid)))
+        snapshot = record["baseline"]
+        for _ in range(2):  # including a crash after the stage was restored
+            worker = self.resumed()
+            with self.verify_correction_context(snapshot, remote=snapshot["head"]), \
+                    patch.object(publication, "lookup_pr", return_value=info) as lookup:
+                worker.recover_interrupted()
+                lookup.assert_called_once()
+                self.assertEqual("VERIFY", worker.entry(self.pid)["stage"])
+        counts = dict(worker.entry(self.pid)["step_attempt_counts"])
+        with (patch.object(worker, "prepare", return_value=(self.wt, info["headRefName"])),
+              patch.object(engine, "worktree_snapshot", return_value=snapshot),
+              patch.object(engine, "modified_paths", return_value={"src/file.py"}),
+              patch.object(engine, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run):
+            worker.advance(worker.config["prs"][0])
+        entry = worker.entry(self.pid)
+        self.assertEqual([c.args[0][-1] for c in run.call_args_list],
+                         [check_command(d) for d in worker.config["prs"][0]["checks"]])
+        self.assertEqual(entry["latest_verify_attempt"], "D06-PRE-A0-00000038")
+        self.assertEqual("PUBLISH", entry["stage"])
+        self.assertEqual((193, snapshot["head"], 1, counts),
+                         (entry["pr_number"], entry["published_head"], entry["fixups"], entry["step_attempt_counts"]))
+        self.assertEqual(old, (old_journal.read_bytes(), base.with_suffix(".json").read_bytes()))
+        self.assertFalse(base.with_suffix(".stdout").exists())
+        self.coder.execute.assert_not_called()
+
+    def test_legacy_runner_stop_refuses_incomplete_or_conflicting_proof(self):
+        for fault in ("lock", "duration", "scope", "output", "metadata", "command", "pr", "active", "symlink"):
+            with self.subTest(fault=fault):
+                record, base, info = self.legacy_runner_stop()
+                snapshot = record["baseline"]
+                meta_path = base.with_suffix(".json")
+                if fault == "duration":
+                    record["started_at"] = record["finished_at"]
+                    self.worker._save_attempt(self.pid)
+                if fault == "scope":
+                    info["baseRefName"] = "other"
+                if fault == "pr":
+                    info["headRefOid"] = "b" * 40
+                if fault == "output":
+                    base.with_suffix(".stdout").touch()
+                if fault == "metadata":
+                    meta_path.unlink()
+                if fault == "command":
+                    engine.atomic_json(meta_path, dict(json.loads(meta_path.read_bytes()), command="true"))
+                if fault == "symlink":
+                    meta_path.rename(base)
+                    meta_path.symlink_to(base)
+                resumed = self.resumed()
+                with self.verify_correction_context(snapshot, remote=snapshot["head"]), \
+                        patch.object(publication, "lookup_pr", return_value=info), \
+                        patch.object(verification_recovery, "_legacy_idle", return_value=fault != "active"), \
+                        contextlib.ExitStack() as stack:
+                    if fault == "lock":
+                        stack.enter_context(patch.object(engine.runner_lock, "require",
+                                                         side_effect=engine.runner_lock.RunnerLockError()))
+                    with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_VERIFY_CHECK_EVIDENCE_INVALID"):
+                        resumed.recover_interrupted()
+                self.assertEqual("STOPPED", resumed.entry(self.pid)["stage"])
+
+    def test_new_check_timeout_is_typed_preserves_logs_and_revalidates_exit(self):
+        self.ready_for_verification()
+        worker, pid = self.worker, self.pid
+        pr = worker.config["prs"][0]
+        pr["checks"] = ["printf private-output; printf private-error >&2; exec sleep 30", "false"]
+        worker.config["command_timeout_seconds"] = 1
+        snapshot = dict(EDITED, head="a"*40)
+        with (patch.object(worker, "prepare", return_value=(self.wt, f"prflow/{pid}")),
+              patch.object(engine, "worktree_snapshot", return_value=snapshot),
+              patch.object(engine, "modified_paths", return_value={"src/file.py"}),
+              self.assertRaisesRegex(engine.StepExecutionError, "VERIFY_CHECK_TIMEOUT") as exc):
+            worker.advance(pr)
+        worker.stop(pid, f"StepExecutionError: {exc.exception}")
+        entry = worker.entry(pid)
+        record = entry["execution"]
+        base = worker._check_output_base(pid, 0, record["id"])
+        meta = json.loads(base.with_suffix(".json").read_bytes())
+        self.assertTrue(meta["process_group_exited"])
+        self.assertEqual(1, meta["timeout_seconds"])
+        self.assertEqual(record["process"], meta["process"])
+        self.assertIsNone(meta["exit_code"])
+        self.assertEqual("ENVIRONMENT", record["step_result"]["failure_category"])
+        self.assertIsNone(record["step_result"]["verdict"])
+        self.assertFalse((base.parent / "check-1.json").exists())
+        self.assertEqual("private-output", base.with_suffix(".stdout").read_text())
+        self.assertEqual("private-error", base.with_suffix(".stderr").read_text())
+        self.assertNotIn("private-", json.dumps(entry))
+        self.assertFalse(verification_recovery.operator_candidate(entry))
+        hint = engine.recovery_guidance.entry_hint(pid, entry)
+        self.assertEqual("VERIFY_RETRY_PENDING", hint.code)
+        self.assertIn("CHECK-0", hint.message)
+        self.assertIsNone(engine.recovery_guidance.entry_hint(pid, entry, observed="ACTIVE").command())
+        self.assertIsNone(engine.recovery_guidance.entry_hint(pid, entry, observed="UNKNOWN").command())
+        with self.verify_correction_context(snapshot):
+            original = base.with_suffix(".json").read_bytes()
+            base.with_suffix(".json").write_bytes(original + b" ")
+            with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_VERIFY_CHECK_EVIDENCE_INVALID"):
+                worker.recover_interrupted()
+            base.with_suffix(".json").write_bytes(original)
+            for status in ("ACTIVE", "UNKNOWN"):
+                with patch("codegrinder.recovery.process_status", return_value=status), \
+                        self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_VERIFY_CHECK_EVIDENCE_INVALID"):
+                    worker.recover_interrupted()
+                self.assertEqual("STOPPED", entry["stage"])
+            worker.recover_interrupted()
+            self.assertEqual("VERIFY", entry["stage"])
+            worker.recover_interrupted()
+            self.assertNotEqual(record["id"], worker._begin_attempt(pid, "VERIFY")["id"])
+        self.coder.execute.assert_not_called()
+
+    def test_crash_before_verify_launch_identity_is_not_a_safe_retry(self):
+        self.begin("VERIFY")
+        self.worker._update_attempt(self.pid, launch_state="LAUNCHING")
+        with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_AGENT_PROCESS_UNKNOWN"):
+            self.reconcile(self.resumed(), snapshot=BASELINE)
+
+    def test_legacy_worktree_busy_probe_never_terminates_the_process(self):
+        with subprocess.Popen(["sleep", "30"], cwd=self.wt) as process:
+            try:
+                self.assertFalse(verification_recovery._legacy_idle(self.wt, self.worker.artifact(self.pid)))
+                self.assertIsNone(process.poll())
+            finally:
+                process.kill()
 
     def test_verify_runner_failure_not_automatically_retried(self):
         self.stopped_verification(code="VERIFY_RUNNER_FAILED")
