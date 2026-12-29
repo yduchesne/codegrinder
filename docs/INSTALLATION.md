@@ -306,11 +306,25 @@ The native CLI gate (`bash scripts/qualify-native-coding-fixtures.sh`)
 requires the same pinned Podman/RustFS prerequisites, a writable rootless
 runtime directory and UID/GID mappings, installed authenticated Codex and Pi
 CLIs, the required selected model access, and approved Codex workspace-write
-networking. Check these prerequisites as the ordinary runner user outside the
-agent sandbox; do not elevate to root or weaken policy. The runtime gate
+networking. It exercises the six registered native-boundary cases with real
+installed CLIs and keeps raw JUnit/pytest output, diagnostics, request witnesses
+and closed per-subcall observation sidecars in bounded transient private scratch.
+When `CODEGRINDER_CHECK_ARTIFACT_DIR` is supplied it validates that canonical
+pre-created empty private directory before preflight, removes the variable from
+the pytest/native-child environment, and retains sanitized ordered
+`case-01.json` through `case-06.json` receipts plus the version-1
+`result.json`; when absent it retains private standalone sanitized receipts and
+cleans transient raw files. Diagnostic evidence never alters the probe command,
+native matchers, sandbox policy or six case oracles, and an unproved native
+failure remains `UNKNOWN` rather than being declared a source defect. Check
+these prerequisites as the ordinary runner user outside the agent sandbox; do
+not elevate to root or weaken policy. The runtime gate
 (`bash scripts/test-fixtures.sh`), native gate, and cumulative end-to-end gate
 (`bash scripts/qualify-fixtures-e2e.sh`) remain host-only qualification
-commands; public fixture execution is still closed until FIXTURE-06-C.
+commands. The FIXTURE-06-C candidate implements public fixture-enabled
+`grind run`/eligible `resume` and public `grind fixtures check`/`start`/`stop`/
+`status`; it becomes a supported capability only after independent host
+VERIFY, review, hosted CI and the qualified FIXTURE-06-C merge.
 
 The fixture-aware VERIFY end-to-end gate additionally requires the installed
 authenticated `codex` and `pi` CLIs and their supported default models
@@ -327,9 +341,12 @@ bash scripts/qualify-fixtures-e2e.sh
 The script retains E1-E7 and H8-H14, requires S15-S20 for the standalone owned
 check/cleanup, persistent start/status/restart/stop, multi-fixture failure and
 recovery, workflow non-interference, external probe-only refusal and
-crash/foreign-resource qualification, and requires N21/N22 for the complete
-installed Codex and Pi owned CODE -> fresh ordered VERIFY workflows (all 22
-mandatory cases). The script fails closed on a missing prerequisite, an empty
+crash/foreign-resource qualification, requires N21/N22 for the complete
+installed Codex and Pi owned CODE -> fresh ordered VERIFY workflows, and
+requires P23-P29 for public Codex/Pi run, retained additive resume plus
+ordinary run crash continuation, borrowed RustFS fresh/occupied/wrong-credential
+controls, public standalone lifecycle, crash/foreign refusal and fail-closed
+secret-free diagnostics (all 29 mandatory cases). The script fails closed on a missing prerequisite, an empty
 required-case list, a missing node ID, duplicate or malformed result, skip,
 xfail, error, failure or timeout. Its overall deadline includes prerequisite
 checks, pytest, reporting and cleanup. The default is 7000 seconds. An override through
@@ -367,7 +384,13 @@ their complete prerequisites and mandatory cases. Actual verification
 runs from the managed candidate worktree with the locked candidate
 dependencies; do not manually run commands against the primary
 checkout and present the results as candidate qualification.
-No model credentials are required by the hosted quality job. See
+No model credentials are required by the hosted quality job. Public owned
+fixture commands require native non-root rootless Podman 4.9.3 with the pinned
+RustFS digest; borrowed `s3-bucket` commands require a dedicated disposable
+endpoint and its declared ambient credentials; standalone ownership remains
+separate from workflow fixtures, and S07/S08 integration and the external
+Quervant pilot remain unperformed prerequisites beyond the qualified
+FIXTURE-06-C merge. See
 [host-only verification failures](TROUBLESHOOTING.md#host-only-verification-failures).
 
 ## Upgrade, switch revisions, and uninstall

@@ -39,7 +39,6 @@ from codegrinder.fixture_lifecycle import (
 )
 from codegrinder.fixture_standalone import (
     PURPOSE_START,
-    StandaloneFixtureController,
     StandaloneStore,
     render_status,
     standalone_state_directory,
@@ -491,9 +490,6 @@ def test_t2_list_and_explain_have_no_forbidden_effects(tmp_path, monkeypatch):
     for method in ("require_runner_lock", "write_operation", "write_instance",
                    "private_directory", "_ensure_root", "new_instance_id"):
         monkeypatch.setattr(original_store, method, forbidden, raising=False)
-    for method in ("status", "check", "start", "stop", "reconcile"):
-        if hasattr(StandaloneFixtureController, method):
-            monkeypatch.setattr(StandaloneFixtureController, method, forbidden)
     monkeypatch.setattr(fixture_lifecycle, "_provider_status", forbidden, raising=False)
     monkeypatch.setattr(fixture_lifecycle, "_provider_call", forbidden, raising=False)
 
@@ -508,14 +504,20 @@ def test_t2_list_and_explain_have_no_forbidden_effects(tmp_path, monkeypatch):
                      ("-c", "config"), ()):
             output = run_explain(repo, state, *args)
             assert "STOP:" not in output
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            assert cli.main(["fixtures", "status"]) == 2
-        assert "FIXTURE_EXECUTION_UNAVAILABLE" in err.getvalue()
+        # Public status is read-only and stop refuses a missing record
+        # without acquiring a lease, writing state or consulting providers.
+        standalone_state = tmp_path / "standalone"
+        monkeypatch.setattr(cli, "_repo_root", lambda: repo)
+        monkeypatch.setattr(cli, "standalone_state_directory", lambda _repo: standalone_state)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert cli.main(["fixtures", "status"]) == 0
+        assert "No standalone fixture records." in out.getvalue()
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             assert cli.main(["fixtures", "stop", "rustfs"]) == 2
-        assert "FIXTURE_EXECUTION_UNAVAILABLE" in err.getvalue()
+        assert "FIXTURE_OPERATION_NOT_FOUND" in err.getvalue()
+        assert not standalone_state.exists()
     finally:
         os.chdir(previous)
     assert snapshot_tree(state) == before
@@ -1358,7 +1360,7 @@ def test_t9_internal_status_bounded_inspection_and_unknown_controls(tmp_path):
     assert ext_status["fixtures"][0]["live_status"] == "UNKNOWN"
 
 
-def test_t10_renderer_cleanup_disposition_and_public_gate_unchanged(tmp_path):
+def test_t10_renderer_cleanup_disposition_and_public_gate_unchanged(tmp_path, monkeypatch):
     repo = make_repo(tmp_path)
     specs = owned_specs("alpha")
     state = tmp_path / "render-state"
@@ -1390,10 +1392,14 @@ def test_t10_renderer_cleanup_disposition_and_public_gate_unchanged(tmp_path):
         cli.parser().parse_args(["fixtures", "--help"])
     assert raised.value.code == 0
     assert "status" in help_out.getvalue()
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-        assert cli.main(["fixtures", "status"]) == 2
-    assert "FIXTURE_EXECUTION_UNAVAILABLE" in err.getvalue()
+    state_home = tmp_path / "public-state-home"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+    monkeypatch.setattr(cli, "_repo_root", lambda: repo.root)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert cli.main(["fixtures", "status"]) == 0
+    assert "No standalone fixture records." in out.getvalue()
+    assert not state_home.exists()
 
 
 # ---------------------------------------------------------------------------

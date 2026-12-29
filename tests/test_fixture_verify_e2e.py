@@ -13,6 +13,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -26,12 +27,12 @@ from pathlib import Path
 
 import pytest
 
-from codegrinder import cli, engine, fixture_lifecycle, fixture_podman
+from codegrinder import check_artifacts, cli, engine, fixture_lifecycle, fixture_podman
 from codegrinder.adapters.codex_coding import CodexCodingAdapter
 from codegrinder.adapters.pi import PiAdapter, validate_pi_events
 from codegrinder.coding_reports import CodingReportError, verified_report
 from codegrinder.coding_settings import BackoffSettings, CodingSettings
-from codegrinder.fixture_coding import FixtureRuntime
+from codegrinder.fixture_coding import FixtureRuntime, select_trusted_base
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
 from codegrinder.fixture_external import ExternalFixtureProvider
 from codegrinder.fixture_lifecycle import (
@@ -50,6 +51,7 @@ from codegrinder.fixture_standalone import (
     StandaloneFixtureController,
     StandaloneStore,
     render_status,
+    standalone_state_directory,
 )
 from codegrinder.fixture_verify import PENDING_KEY
 from codegrinder.interfaces import PreflightTask
@@ -91,7 +93,7 @@ from fixture_native_agent_task import (
     resolve_installed_pi_witness,
     validate_native_agent_receipt,
 )
-from fixture_podman_support import make_repo, spec_for
+from fixture_podman_support import GitRepo, make_repo, spec_for
 from fixture_runtime_support import (
     FaultRunner,
     HarnessRustFS,
@@ -113,6 +115,28 @@ from fixture_runtime_support import (
     scratch_path,
     unique_ports,
     unique_suffix,
+)
+from fixture_e2e_schema import (
+    FIXTURE_ERROR_CODES,
+    PUBLIC_CHECK_REASONS,
+    PUBLIC_INVOCATION_UNAVAILABLE,
+    WORKFLOW_STOP_CODES,
+    normalize_workflow_observation,
+    parse_workflow_stop_code,
+    validate_native_command_shape,
+    validate_public_check_observation,
+    validate_public_invocation,
+    validate_public_workflow_failure,
+    workflow_attempt_id_valid,
+)
+from fixture_public_invocation_observer import (
+    PublicInvocationObserver,
+    combine_parent_child_invocation,
+    public_state_summary,
+)
+from fixture_child_diagnostics import (
+    ChildDiagnosticError,
+    read_child_diagnostic,
 )
 from test_fixture_verify import (
     _begin,
@@ -149,11 +173,31 @@ REQUIRED_CASES = (
     "test_s20_standalone_crash_and_foreign_refusal",
     "test_n21_installed_codex_complete_owned_workflow",
     "test_n22_installed_pi_complete_owned_workflow",
+    "test_p23_public_run_installed_codex",
+    "test_p24_public_run_installed_pi",
+    "test_p25_public_resume_retained_and_crash_continuation",
+    "test_p26_public_borrowed_rustfs_fresh_namespace_and_controls",
+    "test_p27_public_standalone_owned_lifecycle_and_noninterference",
+    "test_p28_public_cancellation_crash_reconciliation_refusals",
+    "test_p29_public_fail_closed_guards_and_secret_free_diagnostics",
 )
 
 
 _WORKFLOW_CHILD_EXIT_ATTRIBUTE = "workflow_child_exit_code"
+_WORKFLOW_OBSERVATION_ATTRIBUTE = "workflow_observation"
+_WORKFLOW_ATTEMPT_ID_ATTRIBUTE = "workflow_attempt_id"
 _CHILD_DIAGNOSTIC_PATH_ATTRIBUTE = "child_diagnostic_path"
+_CHILD_DIAGNOSTIC_SNAPSHOT_ATTRIBUTE = "child_diagnostic_snapshot"
+_PUBLIC_INVOCATION_ATTRIBUTE = "public_invocation"
+_PUBLIC_INVOCATION_SNAPSHOT_ATTRIBUTE = "public_invocation_snapshot"
+
+
+def _attach_public_invocation(error: BaseException, value: object) -> None:
+    normalized = validate_public_invocation(value)
+    if normalized is None:
+        normalized = dict(PUBLIC_INVOCATION_UNAVAILABLE)
+    setattr(error, _PUBLIC_INVOCATION_ATTRIBUTE, normalized)
+    setattr(error, _PUBLIC_INVOCATION_SNAPSHOT_ATTRIBUTE, dict(normalized))
 
 
 def _workflow_child_exit_error(
@@ -166,6 +210,58 @@ def _workflow_child_exit_error(
     if isinstance(diagnostic_path, Path):
         setattr(error, _CHILD_DIAGNOSTIC_PATH_ATTRIBUTE, str(diagnostic_path))
     return error
+
+
+def _require_public_workflow_interrupt(
+    code: object, diagnostic_path: Path | None = None, *,
+    expected_attempt_id: str | None = None,
+    plan_state_dir: Path | None = None,
+    plan_baseline: dict[str, object] | None = None,
+) -> None:
+    """Require the exact public CLI interrupt return with safe child evidence."""
+    if type(code) is not int or code != 130:
+        error = _workflow_child_exit_error(code, diagnostic_path)
+        if plan_state_dir is not None or plan_baseline is not None:
+            if isinstance(plan_state_dir, Path):
+                failure = _public_plan_stop_failure_observation(
+                    plan_state_dir, "P1", plan_baseline, code,
+                    diagnostic_path,
+                )
+            else:
+                failure = {
+                    "correlation_status": "INVALID",
+                    "workflow_stage": None,
+                    "attempt_id": None,
+                    "stop_code": None,
+                    "step_stage": None,
+                    "step_verdict": None,
+                }
+            setattr(error, _PUBLIC_FAILURE_ATTRIBUTE, failure)
+        raise error
+    if expected_attempt_id is None:
+        return
+    if not workflow_attempt_id_valid(expected_attempt_id):
+        raise _workflow_child_exit_error(code, diagnostic_path)
+    if not isinstance(diagnostic_path, Path):
+        raise _workflow_child_exit_error(code, diagnostic_path)
+    try:
+        diagnostic = read_child_diagnostic(
+            diagnostic_path, expected_exit_code=130,
+        )
+    except ChildDiagnosticError:
+        raise _workflow_child_exit_error(code, diagnostic_path) from None
+    if (
+        diagnostic.status != "AVAILABLE"
+        or diagnostic.record_type != "return"
+        or diagnostic.attempt_id != expected_attempt_id
+    ):
+        raise _workflow_child_exit_error(code, diagnostic_path)
+
+
+def _assert_no_check_metadata(verify_dir: Path) -> None:
+    """Reject check metadata for an interrupted, unadmitted VERIFY attempt."""
+    matches = sorted(verify_dir.glob("check-*.json"))
+    assert not matches, "interrupted VERIFY attempt retained check metadata"
 
 
 def _external_runtime(case: Path, repo, provider, ambient) -> FixtureRuntime:
@@ -482,6 +578,18 @@ def _owned_client(manager: FixtureManager, record: dict) -> IndependentS3:
     )
 
 
+_OWNED_INSTANCE_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def _owned_bucket_identity(record: dict) -> str:
+    """Return the derived owned bucket for one valid owned record."""
+    assert record["provider"] == "podman-compose"
+    assert record["namespace"] is None
+    instance_id = record["instance_id"]
+    assert isinstance(instance_id, str) and _OWNED_INSTANCE_ID.fullmatch(instance_id)
+    return "cg-" + instance_id
+
+
 def _assert_owned_bucket_binding(
     record: dict,
     observed_bucket: str,
@@ -489,23 +597,16 @@ def _assert_owned_bucket_binding(
     prior_record: dict | None = None,
 ) -> None:
     """Check an actual child bucket observation against owned identity."""
-    assert record["provider"] == "podman-compose"
-    assert record["namespace"] is None
-    instance_id = record["instance_id"]
-    assert isinstance(instance_id, str) and instance_id
-    expected_bucket = "cg-" + instance_id
+    expected_bucket = _owned_bucket_identity(record)
     if observed_bucket != expected_bucket:
         raise AssertionError(
             "owned bucket mismatch: "
             f"observed={observed_bucket!r} expected={expected_bucket!r}"
         )
     if prior_record is not None:
-        assert prior_record["provider"] == "podman-compose"
-        assert prior_record["namespace"] is None
-        prior_instance_id = prior_record["instance_id"]
-        assert isinstance(prior_instance_id, str) and prior_instance_id
-        assert prior_instance_id != instance_id
-        assert "cg-" + prior_instance_id != expected_bucket
+        prior_bucket = _owned_bucket_identity(prior_record)
+        assert prior_record["instance_id"] != record["instance_id"]
+        assert prior_bucket != expected_bucket
 
 
 def _owned_endpoint(record: dict) -> str:
@@ -588,6 +689,67 @@ def _assert_owned_operation_records(
     assert len(set(instance_ids)) == len(instance_ids)
     assert len(set(all_names)) == len(all_names)
     assert len(set(all_host_ports)) == len(all_host_ports)
+
+
+def _assert_public_owned_bucket_bindings(
+    coding_records: list[dict],
+    verify_records: list[dict],
+    coding_buckets: list[str],
+    verify_buckets: list[str],
+) -> None:
+    """Reusable owned CODE/VERIFY bucket, identity and binding oracle."""
+    all_records = [*coding_records, *verify_records]
+    assert all(isinstance(record, dict) for record in all_records)
+    derived = [_owned_bucket_identity(record) for record in all_records]
+    instance_ids = [record["instance_id"] for record in all_records]
+    assert len(set(instance_ids)) == len(instance_ids)
+    assert len(set(derived)) == len(derived)
+    coding_ids = {record["instance_id"] for record in coding_records}
+    verify_ids = {record["instance_id"] for record in verify_records}
+    assert coding_ids.isdisjoint(verify_ids)
+    assert len(coding_buckets) == len(coding_records)
+    assert len(verify_buckets) == len(verify_records)
+    assert all(
+        isinstance(bucket, str) and bucket
+        for bucket in [*coding_buckets, *verify_buckets]
+    )
+    assert len({*coding_buckets, *verify_buckets}) == len(all_records)
+    for record, bucket in zip(coding_records, coding_buckets):
+        _assert_owned_bucket_binding(record, bucket)
+    for record, prior, bucket in zip(
+        verify_records, coding_records, verify_buckets,
+    ):
+        _assert_owned_bucket_binding(record, bucket, prior_record=prior)
+
+
+def _assert_public_owned_bucket_oracle_controls(
+    coding_records: list[dict],
+    verify_records: list[dict],
+    coding_buckets: list[str],
+    verify_buckets: list[str],
+) -> None:
+    """Synthetic negative controls: duplicate owned IDs and buckets must fail."""
+    duplicate_id = dict(coding_records[1])
+    duplicate_id["instance_id"] = coding_records[0]["instance_id"]
+    duplicate_records = [coding_records[0], duplicate_id]
+    with pytest.raises(AssertionError):
+        _assert_public_owned_bucket_bindings(
+            duplicate_records,
+            [],
+            ["cg-" + record["instance_id"] for record in duplicate_records],
+            [],
+        )
+    with pytest.raises(AssertionError):
+        _assert_public_owned_bucket_bindings(
+            coding_records[:1],
+            verify_records[:1],
+            coding_buckets[:1],
+            coding_buckets[:1],
+        )
+    with pytest.raises(AssertionError, match="owned bucket mismatch"):
+        _assert_owned_bucket_binding(
+            verify_records[0], verify_buckets[1] if len(verify_buckets) > 1 else coding_buckets[0],
+        )
 
 
 def _assert_owned_resources_absent(record: dict) -> None:
@@ -1338,15 +1500,108 @@ class _WorkflowCleanupError(AssertionError):
     """The test cannot prove safe test-owned cleanup and must retain evidence."""
 
 
+def _workflow_state_snapshot(
+    case: Path, pr_id: str, *, state_dir: Path | None = None,
+) -> dict[str, object]:
+    """Extract only bounded, allowlisted workflow/attempt/code fields."""
+    location = state_dir if state_dir is not None else case / "state"
+    snapshot: dict[str, object] = {
+        "stage": None, "attempt_id": None, "codes": {},
+    }
+    try:
+        state = json.loads(
+            (location / "state.json").read_text(encoding="utf-8"),
+        )
+    except (OSError, ValueError, UnicodeError):
+        return snapshot
+    if not isinstance(state, dict):
+        return snapshot
+    prs = state.get("prs")
+    entry = prs.get(pr_id) if isinstance(prs, dict) else None
+    if not isinstance(entry, dict):
+        return snapshot
+    execution = entry.get("execution")
+    stage: str | None = None
+    for candidate in (
+        execution.get("stage") if isinstance(execution, dict) else None,
+        entry.get("stage"),
+    ):
+        if isinstance(candidate, str) and candidate in engine.STAGES:
+            stage = candidate
+            break
+    attempt_id = None
+    if isinstance(execution, dict):
+        candidate = execution.get("id")
+        if workflow_attempt_id_valid(candidate):
+            attempt_id = candidate
+    candidates: dict[str, object] = {}
+    if isinstance(execution, dict):
+        failure = execution.get("fixture_verify_failure")
+        if isinstance(failure, dict):
+            candidates["fixture_verify_failure"] = failure.get("code")
+        pre_admission = execution.get("fixture_pre_admission_failure")
+        if isinstance(pre_admission, dict):
+            candidates["fixture_pre_admission_failure"] = pre_admission.get("code")
+        candidates["reason_code"] = execution.get("reason_code")
+        step_result = execution.get("step_result")
+        if isinstance(step_result, dict):
+            candidates["step_result_error_code"] = step_result.get("error_code")
+        if isinstance(attempt_id, str) and attempt_id:
+            try:
+                operation = FixtureStore(location).read_operation(attempt_id)
+            except Exception:
+                operation = None
+            if isinstance(operation, dict):
+                failure = operation.get("error")
+                if isinstance(failure, dict):
+                    candidates["operation_error"] = failure.get("code")
+    last_result = entry.get("last_step_result")
+    if isinstance(last_result, dict):
+        candidates["last_step_result_error_code"] = last_result.get("error_code")
+    for field in ("stopped_reason", "blocked_reason"):
+        raw_reason = entry.get(field)
+        if not isinstance(raw_reason, str):
+            continue
+        token = raw_reason
+        for prefix in ("StopWorkflow: ", "StepExecutionError: "):
+            if token.startswith(prefix):
+                token = token[len(prefix):]
+        candidates[field] = token.split(":", 1)[0].strip()
+    step_results = entry.get("step_results")
+    if isinstance(step_results, list):
+        for index, result in enumerate(step_results):
+            if isinstance(result, dict) and result.get("error_code") is not None:
+                candidates[f"step_result_{index}"] = result.get("error_code")
+    codes: dict[str, str | None] = {}
+    for key, candidate in candidates.items():
+        codes[key] = (
+            candidate
+            if isinstance(candidate, str) and candidate in FIXTURE_ERROR_CODES
+            else None
+        )
+    snapshot["stage"] = stage
+    snapshot["attempt_id"] = attempt_id
+    snapshot["codes"] = codes
+    return snapshot
+
+
+def _workflow_state_baseline(
+    case: Path, pr_id: str = "P1", *, state_dir: Path | None = None,
+) -> dict[str, object]:
+    return _workflow_state_snapshot(case, pr_id, state_dir=state_dir)
+
+
 def _workflow_launch_observation(
     case: Path, marker: Path, *, expected_attempt_id: str | None = None,
     expected_pr_id: str = "P1", expected_stage: str = "VERIFY",
+    state_dir: Path | None = None,
 ) -> tuple[tuple[str, dict, dict, dict] | None, str]:
     """Return one validated post-launch observation or its rejection reason.
 
     The one-shot marker, workflow state, exact attempt/operation association,
     durable process identity and liveness are all independent requirements.
     """
+    location = state_dir if state_dir is not None else case / "state"
     try:
         metadata = marker.lstat()
     except FileNotFoundError:
@@ -1364,7 +1619,7 @@ def _workflow_launch_observation(
             return None, "marker-invalid"
     except OSError:
         return None, "marker-invalid"
-    state_file = case / "state" / "state.json"
+    state_file = location / "state.json"
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -1390,7 +1645,7 @@ def _workflow_launch_observation(
     if not isinstance(process, dict):
         return None, "process-invalid"
     try:
-        operation = FixtureStore(case / "state").read_operation(attempt_id)
+        operation = FixtureStore(location).read_operation(attempt_id)
     except fixture_lifecycle.FixtureLifecycleError:
         return None, "operation-invalid"
     if operation is None:
@@ -1414,43 +1669,244 @@ def _workflow_launch_observation(
     return (attempt_id, process, operation, record), "ok"
 
 
+def _workflow_early_exit_state_fields(
+    case: Path, pr_id: str, *, state_dir: Path | None = None,
+    baseline: dict[str, object] | None = None,
+    child_diagnostic: object = None,
+    expected_attempt_id: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Return stage, current error code and current attempt identity.
+
+    Historical saved fields never become the current cause unless they differ
+    from the pre-invocation baseline or a validated current child record
+    reports them.  ``stage`` is only allowlisted observation context.
+    """
+    current = _workflow_state_snapshot(case, pr_id, state_dir=state_dir)
+    stage = current.get("stage") if isinstance(current.get("stage"), str) else None
+    current_attempt = (
+        current.get("attempt_id")
+        if isinstance(current.get("attempt_id"), str) else None
+    )
+    attempt_id: str | None = None
+    error_code: str | None = None
+    if (
+        child_diagnostic is not None
+        and getattr(child_diagnostic, "status", None) == "AVAILABLE"
+    ):
+        child_attempt = getattr(child_diagnostic, "attempt_id", None)
+        child_matches = (
+            expected_attempt_id is None
+            or child_attempt == expected_attempt_id
+        )
+        if child_matches:
+            child_stage = getattr(child_diagnostic, "workflow_stage", None)
+            if isinstance(child_stage, str) and child_stage in engine.STAGES:
+                stage = child_stage
+            if (
+                isinstance(child_attempt, str)
+                and workflow_attempt_id_valid(child_attempt)
+            ):
+                attempt_id = child_attempt
+            child_code = getattr(child_diagnostic, "error_code", None)
+            if isinstance(child_code, str) and child_code in FIXTURE_ERROR_CODES:
+                error_code = child_code
+    current_attempt_allowed = (
+        expected_attempt_id is None
+        or current_attempt == expected_attempt_id
+    )
+    if baseline is not None:
+        if (
+            attempt_id is None
+            and current_attempt is not None
+            and current_attempt != baseline.get("attempt_id")
+            and current_attempt_allowed
+        ):
+            attempt_id = current_attempt
+        if error_code is None and current_attempt_allowed:
+            baseline_codes = baseline.get("codes")
+            current_codes = current.get("codes")
+            if isinstance(current_codes, dict):
+                if not isinstance(baseline_codes, dict):
+                    baseline_codes = {}
+                for key, candidate in current_codes.items():
+                    if (
+                        isinstance(candidate, str)
+                        and candidate in FIXTURE_ERROR_CODES
+                        and baseline_codes.get(key) != candidate
+                    ):
+                        error_code = candidate
+                        break
+    return stage, error_code, attempt_id
+
+
 def _wait_workflow_launch_and_marker(
     case: Path, marker: Path, child: subprocess.Popen[str],
     timeout: float = 180.0, *, expected_attempt_id: str | None = None,
-    diagnostic_path: Path | None = None,
+    expected_pr_id: str = "P1", diagnostic_path: Path | None = None,
+    state_dir: Path | None = None, baseline_state: dict[str, object] | None = None,
+    public_invocation_id: str | None = None,
+    public_invocation_fixtures: tuple[str, ...] = (),
+    public_invocation_expected_next_id: str | None = None,
 ) -> tuple[str, dict, dict, dict]:
     deadline = time.monotonic() + timeout
     last_reason = "marker-missing"
+    location = state_dir if state_dir is not None else case / "state"
     while True:
         if child.poll() is not None:
-            child.communicate()
+            try:
+                child.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                try:
+                    child.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
             code = child.returncode
+            bounded_observation = normalize_workflow_observation(last_reason)
             error = AssertionError(
                 "workflow child exited before launch marker "
-                f"(observation={last_reason}): {code}"
+                f"(observation={bounded_observation}): {code}"
             )
             if type(code) is int and -255 <= code <= 255:
                 setattr(error, _WORKFLOW_CHILD_EXIT_ATTRIBUTE, code)
+            setattr(
+                error, _WORKFLOW_OBSERVATION_ATTRIBUTE, bounded_observation,
+            )
             path = diagnostic_path
             if path is None:
                 candidate = getattr(child, "child_diagnostic_path", None)
                 if isinstance(candidate, Path):
                     path = candidate
-            if isinstance(path, Path):
-                setattr(error, _CHILD_DIAGNOSTIC_PATH_ATTRIBUTE, str(path))
+            child_diagnostic = None
+            if expected_attempt_id is not None:
+                correlation, child_diagnostic = _read_public_child_correlation(
+                    path if isinstance(path, Path) else None,
+                    code if type(code) is int else 0,
+                    expected_attempt_id,
+                    expected_stage="VERIFY",
+                )
+                public_failure = _public_child_exit_failure_observation(
+                    location, expected_pr_id, expected_attempt_id,
+                    correlation, child_diagnostic, baseline_state,
+                )
+                setattr(error, _PUBLIC_FAILURE_ATTRIBUTE, public_failure)
+                setattr(
+                    error, _PUBLIC_CHECK_ATTRIBUTE,
+                    _public_check_observation(
+                        location, expected_pr_id, expected_attempt_id, index=0,
+                    ),
+                )
+                if correlation in ("CURRENT", "STALE") and isinstance(path, Path):
+                    setattr(
+                        error, _CHILD_DIAGNOSTIC_PATH_ATTRIBUTE, str(path),
+                    )
+                    if (
+                        child_diagnostic is not None
+                        and getattr(child_diagnostic, "status", None) == "AVAILABLE"
+                    ):
+                        setattr(
+                            error, _CHILD_DIAGNOSTIC_SNAPSHOT_ATTRIBUTE,
+                            child_diagnostic.payload(),
+                        )
+                if public_invocation_id is not None:
+                    marker_status = {
+                        "marker-missing": "MISSING",
+                        "marker-invalid": "INVALID",
+                        "marker-insecure": "INVALID",
+                        "marker-duplicate": "INVALID",
+                    }.get(last_reason, "UNAVAILABLE")
+                    revalidated = None
+                    if isinstance(path, Path) and type(code) is int:
+                        try:
+                            revalidated = read_child_diagnostic(
+                                path, expected_exit_code=code,
+                            )
+                        except ChildDiagnosticError:
+                            revalidated = None
+                    child_invocation = None
+                    if revalidated is not None and revalidated.status == "AVAILABLE":
+                        if (
+                            child_diagnostic is not None
+                            and getattr(child_diagnostic, "status", None) == "AVAILABLE"
+                            and revalidated.payload() != child_diagnostic.payload()
+                        ):
+                            child_invocation = None
+                        else:
+                            child_invocation = revalidated.public_invocation
+                    after_summary = public_state_summary(
+                        location, expected_pr_id,
+                        public_invocation_expected_next_id or expected_attempt_id,
+                        tuple(public_invocation_fixtures),
+                    )
+                    combined = combine_parent_child_invocation(
+                        child_invocation,
+                        invocation_id=public_invocation_id,
+                        actual_exit_code=code if type(code) is int else None,
+                        after_summary=after_summary,
+                        expected_fixtures=tuple(public_invocation_fixtures),
+                        pr_id=expected_pr_id,
+                        expected_next_attempt_id=(
+                            public_invocation_expected_next_id
+                            or expected_attempt_id
+                        ),
+                        marker_status=marker_status,
+                        marker_attempt_id=None,
+                        signal_sent=False,
+                        signal_target_current=False,
+                    )
+                    _attach_public_invocation(error, combined)
+                child_for_fields = (
+                    child_diagnostic if correlation == "CURRENT" else None
+                )
+            else:
+                if isinstance(path, Path):
+                    setattr(
+                        error, _CHILD_DIAGNOSTIC_PATH_ATTRIBUTE, str(path),
+                    )
+                    if type(code) is int:
+                        try:
+                            child_diagnostic = read_child_diagnostic(
+                                path, expected_exit_code=code,
+                            )
+                        except ChildDiagnosticError:
+                            child_diagnostic = None
+                child_for_fields = child_diagnostic
+            stage, error_code, attempt_id = _workflow_early_exit_state_fields(
+                case, expected_pr_id, state_dir=location,
+                baseline=baseline_state,
+                child_diagnostic=child_for_fields,
+                expected_attempt_id=expected_attempt_id,
+            )
+            if stage is not None:
+                setattr(error, "workflow_stage", stage)
+            if error_code is not None:
+                setattr(error, "code", error_code)
+            if (
+                attempt_id is not None
+                and (
+                    expected_attempt_id is None
+                    or attempt_id == expected_attempt_id
+                )
+            ):
+                setattr(error, _WORKFLOW_ATTEMPT_ID_ATTRIBUTE, attempt_id)
             raise error
         observation, reason = _workflow_launch_observation(
             case, marker, expected_attempt_id=expected_attempt_id,
+            expected_pr_id=expected_pr_id, state_dir=state_dir,
         )
         if observation is not None:
             return observation
         last_reason = reason
+        bounded_last_reason = normalize_workflow_observation(last_reason)
         if reason not in _WORKFLOW_LAUNCH_WAIT_REASONS:
-            raise AssertionError(f"workflow launch boundary rejected: {reason}")
+            raise AssertionError(
+                "workflow launch boundary rejected: "
+                f"{bounded_last_reason}"
+            )
         if time.monotonic() >= deadline:
             raise AssertionError(
                 "timed out waiting for workflow launch and check marker: "
-                f"{last_reason}"
+                f"{bounded_last_reason}"
             )
         time.sleep(0.05)
 
@@ -1520,12 +1976,12 @@ def _quiesce_exact_identity(identity: object, timeout: float = 10.0) -> str:
 
 def _workflow_cleanup_target(
     case: Path, *, expected_attempt_id: str | None = None,
-    expected_pr_id: str = "P1",
+    expected_pr_id: str = "P1", state_dir: Path | None = None,
 ) -> tuple[str | None, dict | None]:
     """Read only the pinned workflow attempt and operation without effects."""
-    state_dir = case / "state"
-    state_file = state_dir / "state.json"
-    store = FixtureStore(state_dir)
+    location = state_dir if state_dir is not None else case / "state"
+    state_file = location / "state.json"
+    store = FixtureStore(location)
     try:
         operation_paths = store.operation_paths()
     except fixture_lifecycle.FixtureLifecycleError as exc:
@@ -1745,20 +2201,249 @@ def _cleanup_proven_uncertain_workflow(
         )
 
 
+def _assert_no_fixture_lifecycle_evidence(location: Path) -> None:
+    """Prove the fixture journal is absent or entirely empty without effects."""
+    store = FixtureStore(location)
+    try:
+        operations = store.operation_paths()
+        instances = store.instance_paths()
+    except fixture_lifecycle.FixtureLifecycleError as exc:
+        raise _WorkflowCleanupError(
+            f"fixture journal cannot be inspected safely: {exc}"
+        ) from None
+    if operations or instances:
+        raise _WorkflowCleanupError(
+            "fixture lifecycle records require recovery before teardown"
+        )
+    root = location / "fixtures"
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise _WorkflowCleanupError(
+            f"fixture lifecycle root cannot be inspected safely: {exc}"
+        ) from None
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_mode & 0o077
+    ):
+        raise _WorkflowCleanupError("fixture lifecycle root is unsafe or malformed")
+    try:
+        entries = sorted(root.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        raise _WorkflowCleanupError(
+            f"fixture lifecycle root cannot be scanned safely: {exc}"
+        ) from None
+    for entry in entries:
+        if entry.name not in {"operations", "instances", "private"}:
+            raise _WorkflowCleanupError(
+                "fixture lifecycle evidence requires recovery before teardown"
+            )
+        try:
+            child_info = entry.lstat()
+        except OSError as exc:
+            raise _WorkflowCleanupError(
+                f"fixture lifecycle directory cannot be inspected safely: {exc}"
+            ) from None
+        if (
+            stat.S_ISLNK(child_info.st_mode)
+            or not stat.S_ISDIR(child_info.st_mode)
+            or child_info.st_mode & 0o077
+        ):
+            raise _WorkflowCleanupError(
+                "fixture lifecycle directory is unsafe or malformed"
+            )
+        try:
+            if any(entry.iterdir()):
+                raise _WorkflowCleanupError(
+                    "fixture lifecycle evidence requires recovery before teardown"
+                )
+        except OSError as exc:
+            raise _WorkflowCleanupError(
+                f"fixture lifecycle directory cannot be scanned safely: {exc}"
+            ) from None
+
+
+def _cleanup_completed_pre_verify_plan_stop(
+    location: Path, *, expected_attempt_id: str | None = None,
+) -> bool:
+    """Allow only a proven completed blocked PLAN stop with no fixtures.
+
+    Returns True when this exact P28-only condition is satisfied and the
+    caller must not run fixture recovery. Returns False when the pinned
+    execution is VERIFY so the existing strict cleanup path handles it.
+    """
+    state_file = location / "state.json"
+    try:
+        info = state_file.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _WorkflowCleanupError(
+            f"workflow state cannot be inspected safely: {exc}"
+        ) from None
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_size > 1024 * 1024
+    ):
+        raise _WorkflowCleanupError("workflow state is unsafe or malformed")
+    try:
+        descriptor = os.open(
+            state_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            raw = os.read(descriptor, 1024 * 1024 + 1)
+        finally:
+            os.close(descriptor)
+        if len(raw) > 1024 * 1024:
+            raise ValueError("state exceeds bound")
+        state = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_unique_json_object,
+        )
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        raise _WorkflowCleanupError(
+            "workflow state cannot be inspected safely"
+        ) from None
+    if not isinstance(state, dict):
+        raise _WorkflowCleanupError("workflow state is malformed")
+    prs = state.get("prs")
+    entry = prs.get("P1") if isinstance(prs, dict) else None
+    if not isinstance(entry, dict):
+        raise _WorkflowCleanupError(
+            "workflow PR entry is missing or malformed"
+        )
+    execution = entry.get("execution")
+    if not isinstance(execution, dict):
+        raise _WorkflowCleanupError("workflow execution record is malformed")
+    stage = execution.get("stage")
+    if stage == "VERIFY":
+        return False
+    if stage != "PLAN":
+        raise _WorkflowCleanupError(
+            "workflow attempt stage is not a completed pre-VERIFY PLAN stop: "
+            f"{stage}"
+        )
+    counter = entry.get("attempt_counter")
+    if type(counter) is not int or counter < 1:
+        raise _WorkflowCleanupError(
+            "workflow attempt counter is missing or malformed"
+        )
+    attempt_id = execution.get("id")
+    expected_id = f"P1-{counter:08d}"
+    if (
+        not workflow_attempt_id_valid(attempt_id)
+        or attempt_id != expected_id
+        or execution.get("pr_id") != "P1"
+        or (
+            expected_attempt_id is not None
+            and attempt_id != expected_attempt_id
+        )
+    ):
+        raise _WorkflowCleanupError(
+            "workflow attempt identity conflicts with the completed PLAN attempt"
+        )
+    if execution.get("status") != "SUCCEEDED":
+        raise _WorkflowCleanupError(
+            "completed PLAN attempt status is not SUCCEEDED"
+        )
+    if entry.get("stage") != "STOPPED":
+        raise _WorkflowCleanupError("completed PLAN attempt is not stopped")
+    blocker = execution.get("planning_blocker")
+    stopped_reason = entry.get("stopped_reason")
+    if (
+        not isinstance(blocker, str)
+        or not blocker.startswith("PLANNING_BLOCKED:")
+        or not isinstance(stopped_reason, str)
+        or not stopped_reason.startswith("PLANNING_BLOCKED:")
+    ):
+        raise _WorkflowCleanupError(
+            "completed PLAN stop evidence is missing or conflicting"
+        )
+    for key in (
+        "fixture_verify_admission", PENDING_KEY, "fixture_verify_failure",
+        "fixture_operation_claim", "fixture_operation",
+        "fixture_pre_admission_failure",
+    ):
+        if key in execution:
+            raise _WorkflowCleanupError(
+                "VERIFY or fixture lifecycle evidence exists for the PLAN attempt"
+            )
+    launch_state = execution.get("launch_state")
+    process = execution.get("process")
+    if launch_state != "LAUNCHED" or not isinstance(process, dict):
+        raise _WorkflowCleanupError(
+            "saved planner process is missing or malformed"
+        )
+    status = process_status(process)
+    if status != "EXITED":
+        raise _WorkflowCleanupError(
+            f"saved planner process is not proven exited: {status}"
+        )
+    verify_dir = location / "artifacts" / "P1" / f"verify-{attempt_id}"
+    try:
+        verify_dir.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise _WorkflowCleanupError(
+            "VERIFY evidence cannot be inspected safely"
+        ) from exc
+    else:
+        raise _WorkflowCleanupError(
+            "VERIFY artifacts exist for the stopped PLAN attempt"
+        )
+    audit_path = location / "attempts" / "P1" / f"{attempt_id}.json"
+    try:
+        audit_info = audit_path.lstat()
+    except OSError:
+        raise _WorkflowCleanupError(
+            "PLAN attempt journal is missing or unreadable"
+        ) from None
+    if (
+        stat.S_ISLNK(audit_info.st_mode)
+        or not stat.S_ISREG(audit_info.st_mode)
+        or audit_info.st_size > 1024 * 1024
+    ):
+        raise _WorkflowCleanupError(
+            "PLAN attempt journal is unsafe or malformed"
+        )
+    result_status, step_stage, step_verdict = _public_attempt_step_result(
+        location, "P1", attempt_id, require_current=True,
+    )
+    if (result_status, step_stage, step_verdict) != (
+        "VALID", "PLAN", "BLOCKED",
+    ):
+        raise _WorkflowCleanupError(
+            "completed PLAN step result does not agree with state and journal"
+        )
+    _assert_no_fixture_lifecycle_evidence(location)
+    return True
+
+
 def _cleanup_workflow_after_case(
     case: Path, child: subprocess.Popen[str] | None, *,
     expected_attempt_id: str | None = None, recover=None,
-    quiesce_timeout: float = 10.0,
+    quiesce_timeout: float = 10.0, state_dir: Path | None = None,
+    allow_pre_verify_plan_stop: bool = False,
 ) -> None:
     """Stop the test child and recover only its pinned, proven-owned fixtures."""
     if child is not None:
         _terminate_workflow_child(child)
+    location = state_dir if state_dir is not None else case / "state"
+    if allow_pre_verify_plan_stop:
+        if _cleanup_completed_pre_verify_plan_stop(
+            location, expected_attempt_id=expected_attempt_id,
+        ):
+            return
     attempt_id, identity = _workflow_cleanup_target(
-        case, expected_attempt_id=expected_attempt_id,
+        case, expected_attempt_id=expected_attempt_id, state_dir=location,
     )
     if attempt_id is None:
         return
-    store = FixtureStore(case / "state")
+    store = FixtureStore(location)
     operation = store.read_operation(attempt_id)
     if operation is None:
         return
@@ -1773,7 +2458,7 @@ def _cleanup_workflow_after_case(
 
     if recover is None:
         results = _recover_owned_e2e(
-            case / "state", operation_id=attempt_id, quiesce=quiesce,
+            location, operation_id=attempt_id, quiesce=quiesce,
         )
     else:
         results = recover(case, attempt_id, quiesce)
@@ -1837,8 +2522,10 @@ def _wait_exited(identity: object, timeout: float = 120.0) -> None:
         time.sleep(0.05)
 
 
-def _forget_worktree(repo_root: Path, name: str) -> None:
-    wt = repo_root.parent / "state" / "worktrees" / name
+def _forget_worktree(
+    repo_root: Path, name: str, *, worktree: Path | None = None,
+) -> None:
+    wt = worktree if worktree is not None else repo_root.parent / "state" / "worktrees" / name
     if wt.exists():
         subprocess.run(
             ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt)],
@@ -3109,6 +3796,8 @@ def _pi_fallback_evidence(
     code_result,
     case: Path,
     witness: dict[str, str],
+    *,
+    state_dir: Path | None = None,
 ) -> dict:
     """Independently validate unchanged Pi invocation and persisted JSON completion."""
     def fail(message: str) -> None:
@@ -3119,7 +3808,7 @@ def _pi_fallback_evidence(
 
     if type(adapter) is not PiAdapter:
         fail("installed Pi adapter type mismatch")
-    session_dir = case / "state" / "pi-sessions" / "P1"
+    session_dir = (state_dir if state_dir is not None else case / "state") / "pi-sessions" / "P1"
     argv = adapter._coding_argv(session_dir)
     expected_arguments = [
         "--mode", "json", "--provider", expected_identity["provider"],
@@ -3346,6 +4035,34 @@ class _CodexHostWitnessObserver:
                 continue
         return False
 
+    def _helper_argv_matches(
+        self, args: list[str], cwd: str | None,
+        expected_script_real: str, checkout_real: str,
+    ) -> bool:
+        """Accept only the exact absolute or checkout-relative helper form."""
+        if len(args) != 3:
+            return False
+        if args[0] != self._interpreter or args[2] != self._nonce:
+            return False
+        script = args[1]
+        if script == self._helper_script:
+            return True
+        if not isinstance(cwd, str) or not cwd:
+            return False
+        try:
+            if os.path.realpath(cwd) != checkout_real:
+                return False
+            relative = Path(expected_script_real).relative_to(
+                Path(checkout_real),
+            )
+        except (OSError, ValueError):
+            return False
+        if not relative.parts or any(
+            part in ("", ".", "..") for part in relative.parts
+        ):
+            return False
+        return script == relative.as_posix()
+
     def _read_record(
         self, pid: int, boot_id: str, expected_script_real: str,
         checkout_real: str,
@@ -3376,9 +4093,9 @@ class _CodexHostWitnessObserver:
             args, cwd, expected_script_real,
         )
         if script_match:
-            helper_argv_match = args == [
-                self._interpreter, self._helper_script, self._nonce,
-            ]
+            helper_argv_match = bool(complete) and self._helper_argv_matches(
+                args, cwd, expected_script_real, checkout_real,
+            )
             cwd_match = bool(cwd) and os.path.realpath(cwd) == checkout_real
             record_cwd: str | None = cwd if cwd else None
         else:
@@ -3716,6 +4433,7 @@ class NativeHelperEvidence:
     payload: dict | None
     reason_code: str | None = None
     failure_ids: tuple[str, ...] = ()
+    command_shape: dict[str, object] | None = None
 
 
 class _NativeStreamProblem(Exception):
@@ -3764,7 +4482,7 @@ def _native_evidence_dict(
         and failure_code is not None
     ):
         failure_ids = []
-    return {
+    result: dict[str, object] = {
         "evidence_complete": (
             "INCOMPLETE" if evidence is None or not evidence.evidence_complete
             else "COMPLETE"
@@ -3782,6 +4500,16 @@ def _native_evidence_dict(
         "host_persistence": host_persistence,
         "failure_ids": failure_ids,
     }
+    shape = validate_native_command_shape(
+        evidence.command_shape
+    ) if (
+        evidence is not None
+        and evidence.command_shape is not None
+        and evidence.match_count != "ONE"
+    ) else None
+    if shape is not None:
+        result["command_shape"] = shape
+    return result
 
 
 def _raise_native_failure(
@@ -4028,6 +4756,180 @@ def _parse_terminal_frame(output: object) -> tuple[dict | None, str | None]:
     return payload, None
 
 
+_COMMAND_SHAPE_MAX_CHARS = 16 * 1024
+_COMMAND_SHAPE_BOOLEAN_KEYS = (
+    "interpreter_exact",
+    "nonce_literal_present",
+    "nonce_separate_argument",
+    "extra_shell_syntax",
+    "terminal_seen",
+    "frame_parseable_completed",
+)
+_SHELL_PUNCTUATION = frozenset({
+    ";", ";;", "&", "&&", "|", "||", "|&", "(", ")", "<", ">",
+    "<<", ">>", "<&", ">&", "<>", "&>", "&>>", "$",
+})
+_ASSIGNMENT_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_EXPANSION_SYNTAX = re.compile(r"\$(?:[A-Za-z_0-9{(@*#?$!-])")
+
+
+def _command_shape_unknown() -> dict[str, object]:
+    return {
+        "expected_path_references": "UNKNOWN",
+        **{key: None for key in _COMMAND_SHAPE_BOOLEAN_KEYS},
+    }
+
+
+def _command_shape_references(references: str) -> dict[str, object]:
+    return {
+        "expected_path_references": references,
+        **{key: None for key in _COMMAND_SHAPE_BOOLEAN_KEYS},
+    }
+
+
+def _bounded_shape_tokens(command: str) -> list[str] | None:
+    if not isinstance(command, str) or not command or (
+        len(command) > _COMMAND_SHAPE_MAX_CHARS
+    ):
+        return None
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = "#"
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _command_has_extra_shell_syntax(command: str, tokens: list[str]) -> bool:
+    if "\n" in command or "\r" in command:
+        return True
+    if re.search(r"(^|\s)#", command):
+        return True
+    if _EXPANSION_SYNTAX.search(command):
+        return True
+    if any(token in _SHELL_PUNCTUATION for token in tokens):
+        return True
+    if any("`" in token for token in tokens):
+        return True
+    if any(_ASSIGNMENT_TOKEN.match(token) for token in tokens):
+        return True
+    return False
+
+
+def _codex_shape_output(item: dict) -> str | None:
+    output = item.get("output")
+    aggregated = item.get("aggregated_output")
+    if (
+        isinstance(output, str) and isinstance(aggregated, str)
+        and output != aggregated
+    ):
+        return None
+    if isinstance(output, str):
+        return output
+    if isinstance(aggregated, str):
+        return aggregated
+    return None
+
+
+def _pi_shape_output(event: dict) -> str | None:
+    result = event.get("result")
+    if isinstance(result, str):
+        return result
+    if not isinstance(result, dict):
+        return None
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict) and isinstance(structured.get("output"), str):
+        return structured["output"]
+    content_text, content_ok = _pi_content_text(result)
+    return content_text if content_ok else None
+
+
+def _command_shape_observation(
+    *,
+    expected_command: str,
+    expected_nonce: str,
+    top_level_calls: list[tuple[str, bool, str | None]],
+    nested_commands: list[str],
+) -> dict[str, object]:
+    try:
+        expected_tokens = shlex.split(expected_command)
+    except ValueError:
+        return _command_shape_unknown()
+    if (
+        len(expected_tokens) != 3
+        or expected_tokens[2] != expected_nonce
+        or not os.path.isabs(expected_tokens[1])
+    ):
+        return _command_shape_unknown()
+    expected_interpreter, expected_path, _ = expected_tokens
+    top_references = 0
+    nested_references = 0
+    malformed = False
+    related: list[tuple[str, list[str], bool, str | None]] = []
+    for command, terminal_seen, terminal_output in top_level_calls:
+        if not isinstance(command, str):
+            return _command_shape_unknown()
+        if len(command) > _COMMAND_SHAPE_MAX_CHARS:
+            return _command_shape_unknown()
+        tokens = _bounded_shape_tokens(command)
+        if tokens is None:
+            if expected_path in command:
+                malformed = True
+            continue
+        occurrences = tokens.count(expected_path)
+        if occurrences:
+            top_references += occurrences
+            related.append((command, tokens, terminal_seen, terminal_output))
+    for command in nested_commands:
+        if not isinstance(command, str):
+            return _command_shape_unknown()
+        if len(command) > _COMMAND_SHAPE_MAX_CHARS:
+            return _command_shape_unknown()
+        tokens = _bounded_shape_tokens(command)
+        if tokens is None:
+            if expected_path in command:
+                malformed = True
+            continue
+        nested_references += tokens.count(expected_path)
+    if malformed:
+        return _command_shape_unknown()
+    if top_references + nested_references == 0:
+        return _command_shape_references("NONE")
+    if nested_references:
+        if top_references + nested_references == 1:
+            return _command_shape_unknown()
+        return _command_shape_references("MULTIPLE")
+    if top_references > 1 or len(related) != 1:
+        return _command_shape_references("MULTIPLE")
+    command, tokens, terminal_seen, terminal_output = related[0]
+    frame_parseable_completed = False
+    if terminal_seen and isinstance(terminal_output, str):
+        try:
+            payload = parse_helper_frame(terminal_output)
+        except Exception:
+            payload = None
+        if (
+            isinstance(payload, dict)
+            and payload.get("nonce") == expected_nonce
+            and payload.get("completed") is True
+        ):
+            frame_parseable_completed = True
+    return {
+        "expected_path_references": "ONE",
+        "interpreter_exact": expected_interpreter in tokens,
+        "nonce_literal_present": bool(
+            expected_nonce in command or expected_nonce in tokens
+        ),
+        "nonce_separate_argument": expected_nonce in tokens,
+        "extra_shell_syntax": _command_has_extra_shell_syntax(
+            command, tokens,
+        ),
+        "terminal_seen": terminal_seen,
+        "frame_parseable_completed": frame_parseable_completed,
+    }
+
+
 def _collect_codex_helper_evidence(
     events: list[dict],
     *,
@@ -4039,6 +4941,7 @@ def _collect_codex_helper_evidence(
     completed: set[str] = set()
     matched_ids: list[str] = []
     terminals: dict[str, tuple[str, dict]] = {}
+    all_terminals: dict[str, tuple[str, dict]] = {}
     try:
         for event in events:
             kind = event.get("type")
@@ -4084,6 +4987,7 @@ def _collect_codex_helper_evidence(
                 if completion_command is not None and completion_command != start["command"]:
                     raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
                 _validate_represented_cwd(item, event, checkout_root)
+                all_terminals[item_id] = (kind, item)
                 if start["matched"]:
                     terminals[item_id] = (kind, item)
         if set(starts) != completed:
@@ -4092,13 +4996,32 @@ def _collect_codex_helper_evidence(
         return NativeHelperEvidence(
             False, "UNKNOWN", "UNKNOWN", None, None, None,
             "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+            command_shape=_command_shape_unknown(),
         )
+    top_level_calls = []
+    for item_id, start in starts.items():
+        terminal = all_terminals.get(item_id)
+        top_level_calls.append((
+            start["command"],
+            terminal is not None,
+            _codex_shape_output(terminal[1]) if terminal is not None else None,
+        ))
+    shape = _command_shape_observation(
+        expected_command=expected_command,
+        expected_nonce=expected_nonce,
+        top_level_calls=top_level_calls,
+        nested_commands=[],
+    )
     if len(matched_ids) == 0:
-        return NativeHelperEvidence(True, "ZERO", "UNKNOWN", None, None, None, None)
+        return NativeHelperEvidence(
+            True, "ZERO", "UNKNOWN", None, None, None, None,
+            command_shape=shape,
+        )
     if len(matched_ids) > 1:
         return NativeHelperEvidence(
             True, "MULTIPLE", "UNKNOWN", None, None, None,
             "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+            command_shape=_command_shape_references("MULTIPLE"),
         )
     item_id = matched_ids[0]
     kind, item = terminals.get(item_id, ("", {}))
@@ -4218,6 +5141,8 @@ def _collect_pi_helper_evidence(
     ended: set[str] = set()
     matched_ids: list[str] = []
     terminals: dict[str, dict] = {}
+    all_terminals: dict[str, dict] = {}
+    nested_commands: list[str] = []
     try:
         for event in events:
             kind = event.get("type")
@@ -4229,6 +5154,10 @@ def _collect_pi_helper_evidence(
             if event.get("parentToolCallId") is not None:
                 if kind == "tool_execution_start" and event.get("toolName") == "bash":
                     args = event.get("args")
+                    if isinstance(args, dict) and isinstance(
+                        args.get("command"), str,
+                    ):
+                        nested_commands.append(args["command"])
                     if isinstance(args, dict) and _helper_command_matches(
                         args.get("command"), expected_command,
                     ):
@@ -4292,6 +5221,8 @@ def _collect_pi_helper_evidence(
                 if tool_name != start["tool"]:
                     raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
                 ended.add(tool_id)
+                if start["tool"] == "bash":
+                    all_terminals[tool_id] = event
                 if start["matched"]:
                     if type(event.get("isError")) is not bool:
                         raise _NativeStreamProblem("FIXTURE_NATIVE_EVIDENCE_INCOMPLETE")
@@ -4302,13 +5233,34 @@ def _collect_pi_helper_evidence(
         return NativeHelperEvidence(
             False, "UNKNOWN", "UNKNOWN", None, None, None,
             "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+            command_shape=_command_shape_unknown(),
         )
+    top_level_calls = []
+    for tool_id, start in starts.items():
+        if start["tool"] != "bash":
+            continue
+        terminal = all_terminals.get(tool_id)
+        top_level_calls.append((
+            start["command"],
+            terminal is not None,
+            _pi_shape_output(terminal) if terminal is not None else None,
+        ))
+    shape = _command_shape_observation(
+        expected_command=expected_command,
+        expected_nonce=expected_nonce,
+        top_level_calls=top_level_calls,
+        nested_commands=nested_commands,
+    )
     if len(matched_ids) == 0:
-        return NativeHelperEvidence(True, "ZERO", "UNKNOWN", None, None, None, None)
+        return NativeHelperEvidence(
+            True, "ZERO", "UNKNOWN", None, None, None, None,
+            command_shape=shape,
+        )
     if len(matched_ids) > 1:
         return NativeHelperEvidence(
             True, "MULTIPLE", "UNKNOWN", None, None, None,
             "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+            command_shape=_command_shape_references("MULTIPLE"),
         )
     event = terminals[matched_ids[0]]
     is_error = event.get("isError")
@@ -4449,24 +5401,28 @@ def _collect_native_helper_evidence(
         return NativeHelperEvidence(
             False, "UNKNOWN", "UNKNOWN", None, None, None,
             "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+            command_shape=_command_shape_unknown(),
         )
     path_value = getattr(code_result, "stdout_path", "")
     if not isinstance(path_value, str) or not path_value:
         return NativeHelperEvidence(
             False, "UNKNOWN", "UNKNOWN", None, None, None,
             "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+            command_shape=_command_shape_unknown(),
         )
     try:
         events, text = _read_native_stream(Path(path_value))
     except _NativeStreamProblem as exc:
         return NativeHelperEvidence(
             False, "UNKNOWN", "UNKNOWN", None, None, None, exc.code,
+            command_shape=_command_shape_unknown(),
         )
     if adapter_kind == "codex":
         if not _codex_stream_is_complete(events):
             return NativeHelperEvidence(
                 False, "UNKNOWN", "UNKNOWN", None, None, None,
                 "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+                command_shape=_command_shape_unknown(),
             )
         return _collect_codex_helper_evidence(
             events,
@@ -4479,6 +5435,7 @@ def _collect_native_helper_evidence(
             return NativeHelperEvidence(
                 False, "UNKNOWN", "UNKNOWN", None, None, None,
                 "FIXTURE_NATIVE_EVIDENCE_INCOMPLETE",
+                command_shape=_command_shape_unknown(),
             )
         return _collect_pi_helper_evidence(
             events,
@@ -4489,6 +5446,7 @@ def _collect_native_helper_evidence(
     return NativeHelperEvidence(
         False, "UNKNOWN", "UNKNOWN", None, None, None,
         "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+        command_shape=_command_shape_unknown(),
     )
 
 
@@ -4568,7 +5526,34 @@ def _require_native_helper_success(
     return evidence.payload
 
 
-def _native_agent_prompt(helper_path: Path, nonce: str) -> tuple[str, str]:
+def _native_command_instruction(adapter_kind: str, helper_command: str) -> str:
+    """One shared exact-command instruction for inherited and public tasks."""
+    if adapter_kind == "pi":
+        tool_clause = (
+            "one top-level native `bash` call whose `args.command` is the "
+            "literal command verbatim"
+        )
+    elif adapter_kind == "codex":
+        tool_clause = (
+            "one native `command_execution` whose `command` is the literal "
+            "command verbatim"
+        )
+    else:
+        raise ValueError("unsupported native adapter kind")
+    return (
+        f"After the exact `src/qualified.py` edit, make {tool_clause}: "
+        f"`{helper_command}`. The qualifying command must be the entire tool "
+        "command: no variable expansion, assignment, shell wrapper beyond the "
+        "matcher's already admitted narrow forms, chaining, pipe, redirection, "
+        "comments, status echo, nonce computation or retry. The tool's terminal "
+        "result supplies status and output; any other needed operation uses a "
+        "separate call. Invoke the helper exactly once from the repository root."
+    )
+
+
+def _native_agent_prompt(
+    helper_path: Path, nonce: str, adapter_kind: str,
+) -> tuple[str, str]:
     source = f'QUALIFIED = "{nonce}"\n'
     command = _native_helper_command(helper_path, nonce)
     prompt = (
@@ -4577,9 +5562,7 @@ def _native_agent_prompt(helper_path: Path, nonce: str) -> tuple[str, str]:
         f"QUALIFIED = \"{nonce}\"\n\n"
         "followed by exactly one newline (LF). Do not create or modify any other "
         "repository file.\n\n"
-        "2. After creating that exact file, use the installed agent's shell tool to "
-        "run this exact Python helper command exactly once from the repository root:\n\n"
-        f"{command}\n\n"
+        "2. " + _native_command_instruction(adapter_kind, command) + "\n\n"
         "3. Report completion only after the helper exits with status zero. The helper "
         "prints its validated result envelope to stdout; do not fabricate, copy or "
         "alter that evidence. On a nonzero exit, report the failure without retrying "
@@ -4821,7 +5804,7 @@ def _repo_changed_paths(repo) -> tuple[set[str], str]:
     return changed, status
 
 
-def _assert_closed_public_fixture_boundary(
+def _assert_internal_no_runtime_fixture_guard(
     case: Path,
     repo,
     specs: dict,
@@ -4829,7 +5812,9 @@ def _assert_closed_public_fixture_boundary(
     guide: Path,
     monkeypatch,
 ) -> None:
-    guard_state = case / "public-guard-state"
+    """Retain the direct internal no-runtime refusal without claiming the
+    public CLI is closed; public admission is qualified separately."""
+    guard_state = case / "internal-guard-state"
     provider_calls: list[str] = []
     monkeypatch.setattr(
         FixtureManager, "prepare_v2",
@@ -4838,11 +5823,6 @@ def _assert_closed_public_fixture_boundary(
     for method in ("provision", "await_ready", "destroy"):
         monkeypatch.setattr(
             PodmanComposeFixtureProvider, method,
-            lambda *args, _method=method, **kwargs: provider_calls.append(_method),
-        )
-    for method in ("check", "start", "stop", "status"):
-        monkeypatch.setattr(
-            StandaloneFixtureController, method,
             lambda *args, _method=method, **kwargs: provider_calls.append(_method),
         )
     with pytest.raises(engine.StopWorkflow, match="FIXTURE_EXECUTION_UNAVAILABLE"):
@@ -4854,20 +5834,6 @@ def _assert_closed_public_fixture_boundary(
             repo.root, roadmap, guard_state, guide=guide,
             fixture_selection=("rustfs",),
         ))
-    assert not guard_state.exists()
-    assert provider_calls == []
-    monkeypatch.setattr(cli, "standalone_state_directory", lambda _repo: guard_state)
-    for command in (
-        ["fixtures", "check", "rustfs"],
-        ["fixtures", "start", "rustfs"],
-        ["fixtures", "stop", "rustfs"],
-        ["fixtures", "status"],
-    ):
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            assert cli.main(command) == 2
-        assert "FIXTURE_EXECUTION_UNAVAILABLE" in err.getvalue()
-        assert "grind fixtures list" in err.getvalue()
     assert not guard_state.exists()
     assert provider_calls == []
 
@@ -4959,7 +5925,9 @@ def _run_installed_agent_workflow_body(
         repo.root, evidence=None, adapter_kind=adapter_kind,
         expected_process_identity={},
     )
-    prompt, expected_source = _native_agent_prompt(helper_path, nonce)
+    prompt, expected_source = _native_agent_prompt(
+        helper_path, nonce, adapter_kind,
+    )
     first_bucket = case / "verify-rustfs-bucket"
     second_bucket = case / "verify-edge-bucket"
     first_result = case / "verify-rustfs-result"
@@ -5158,7 +6126,7 @@ def _run_installed_agent_workflow_body(
         if path.is_file():
             assert path.stat().st_mode & 0o077 == 0, f"state file is not private: {path}"
 
-    _assert_closed_public_fixture_boundary(
+    _assert_internal_no_runtime_fixture_guard(
         case, repo, specs, case / "roadmap.md", case / "guide.md", monkeypatch,
     )
 
@@ -5184,6 +6152,3882 @@ def test_n22_installed_pi_complete_owned_workflow(tmp_path, monkeypatch):
             "model": "deepseek-flash", "reasoning_effort": "high",
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# FIXTURE-06-C public native fixture admission qualification (P23-P29)
+# ---------------------------------------------------------------------------
+
+
+def _public_disposable_repo(case: Path, *, with_helper: bool = True):
+    """Create a disposable trusted repo with a local origin/main remote.
+
+    The file URL host is a parseable repository host while Git still resolves
+    the local bare path; publication is intercepted only at PUBLISH.
+    """
+    case.mkdir(parents=True, exist_ok=True)
+    repo = make_repo(case)
+    if with_helper:
+        shutil.copyfile(_NATIVE_AGENT_HELPER, repo.root / "fixture_native_agent_task.py")
+        (repo.root / "fixture_native_agent_task.py").chmod(0o644)
+        repo.commit("add native agent qualification helper")
+    remote = Path("/tmp") / f"cg-fixture-e2e-{unique_suffix()}.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+    repo.git("branch", "-M", "main")
+    repo.git("remote", "add", "origin", f"file://github.com{remote}")
+    repo.git("push", "-q", "-u", "origin", "main")
+    repo.git("fetch", "-q", "origin", "main")
+    return repo, remote
+
+
+def _public_workflow_paths(repo_root: Path, roadmap: Path) -> tuple[Path, Path]:
+    """Derive public state/worktree paths without creating state or worktrees."""
+    state = cli.state_directory(
+        Path(os.path.realpath(repo_root)), roadmap.resolve(),
+    )
+    return state, state / "worktrees" / "P1"
+
+
+def _public_native_helper_command(worktree: Path, nonce: str) -> str:
+    """Canonical absolute helper invocation for the public managed checkout."""
+    return _native_helper_command(
+        worktree / "fixture_native_agent_task.py", nonce,
+    )
+
+
+def _public_input_digests(paths: list[Path]) -> dict[str, str]:
+    return {
+        str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(paths)
+    }
+
+
+def _public_prompt_files(prompts: Path) -> list[Path]:
+    return sorted(path for path in prompts.rglob("*") if path.is_file())
+
+
+def _public_fixture_tables(fixtures: list[tuple[str, str]]) -> list[str]:
+    lines: list[str] = []
+    for fixture_id, prefix in fixtures:
+        lines.extend([
+            f"[fixtures.{fixture_id}]",
+            'provider = "podman-compose"',
+            "startup_timeout_seconds = 120",
+            f"[fixtures.{fixture_id}.settings]",
+            'compose_file = "fixtures/rustfs/compose.yaml"',
+            'service = "rustfs"',
+            f"[fixtures.{fixture_id}.settings.ports]",
+            "RUSTFS_PORT = 9000",
+            "RUSTFS_CONSOLE_PORT = 9001",
+            f"[fixtures.{fixture_id}.settings.generated_env]",
+            'RUSTFS_ACCESS_KEY = "access-key"',
+            'RUSTFS_SECRET_KEY = "random-secret"',
+            f"[fixtures.{fixture_id}.readiness]",
+            'type = "s3"',
+            'health_path = "/health"',
+            'endpoint = "${endpoint.RUSTFS_PORT}"',
+            'region = "us-east-1"',
+            'access_key = "${generated.RUSTFS_ACCESS_KEY}"',
+            'secret_key = "${generated.RUSTFS_SECRET_KEY}"',
+            f"[fixtures.{fixture_id}.exports]",
+            f'{prefix}ENDPOINT = "${{endpoint.RUSTFS_PORT}}"',
+            f'{prefix}REGION = "us-east-1"',
+            f'{prefix}BUCKET = "${{namespace}}"',
+            f'{prefix}ACCESS_KEY = "${{generated.RUSTFS_ACCESS_KEY}}"',
+            f'{prefix}SECRET_KEY = "${{generated.RUSTFS_SECRET_KEY}}"',
+            "",
+        ])
+    return lines
+
+
+def _write_public_config(
+    path: Path,
+    *,
+    fixtures: list[tuple[str, str]],
+    code_identity: dict[str, str],
+    prompts_dir: Path | None = None,
+    roadmap_path: Path | None = None,
+) -> None:
+    lines = ["[authentication]", "check_before_each_step = false"]
+    if roadmap_path is not None:
+        lines.extend([
+            "[plan.roadmap]",
+            f"path = {json.dumps(str(roadmap_path))}",
+        ])
+    if prompts_dir is not None:
+        lines.extend([
+            "[prompts]",
+            f"directory = {json.dumps(str(prompts_dir))}",
+            'lookup = "first"',
+        ])
+    lines.extend(["[steps.code]", f'adapter = {json.dumps(code_identity["adapter"])}'])
+    if "provider" in code_identity:
+        lines.append(f'provider = {json.dumps(code_identity["provider"])}')
+    lines.extend([
+        f'model = {json.dumps(code_identity["model"])}',
+        f'reasoning_effort = {json.dumps(code_identity["reasoning_effort"])}',
+    ])
+    lines.extend(_public_fixture_tables(fixtures))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+_PUBLIC_CHECK_MODE_TWO = "TWO_ORDERED_CHECKS"
+_PUBLIC_CHECK_MODE_HELD = "ONE_HELD_CHECK"
+_PUBLIC_CHECK_MODES = frozenset({
+    _PUBLIC_CHECK_MODE_TWO, _PUBLIC_CHECK_MODE_HELD,
+})
+
+
+def _public_check_mode_count(check_mode: object) -> int:
+    if check_mode == _PUBLIC_CHECK_MODE_TWO:
+        return 2
+    if check_mode == _PUBLIC_CHECK_MODE_HELD:
+        return 1
+    raise ValueError("public check mode is invalid")
+
+
+def _write_public_roadmap(
+    path: Path,
+    *,
+    adapter_kind: str,
+    nonce: str,
+    helper_command: str,
+    fixtures: list[str],
+    checks: list[str],
+    check_mode: str,
+) -> None:
+    expected_count = _public_check_mode_count(check_mode)
+    if len(checks) != expected_count:
+        raise ValueError(
+            "public check mode requires exactly "
+            f"{expected_count} roadmap checks"
+        )
+    fixture_section = ""
+    if fixtures:
+        fixture_section = (
+            "### Fixtures\n"
+            + "".join(f"- {item}\n" for item in fixtures)
+            + "\n"
+        )
+    checks_section = "".join(f"- {item}\n" for item in checks)
+    acceptance = (
+        "- The single listed mandatory check executes in order with fresh owned fixtures."
+        if check_mode == _PUBLIC_CHECK_MODE_HELD
+        else "- Both mandatory checks execute in order with fresh owned fixtures."
+    )
+    path.write_text(
+        "\n".join([
+            "# Public fixture qualification roadmap",
+            "",
+            "version: 2",
+            "roadmap-revision: public-fixture-e2e",
+            "base-branch: main",
+            "command-timeout-seconds: 1800",
+            "merge-mode: manual",
+            "required-checks:",
+            "- tests",
+            "",
+            "## P1: Public fixture qualification",
+            "",
+            "### Goal",
+            f"Create only `src/qualified.py` with exact content `QUALIFIED = \"{nonce}\"` plus one newline. "
+            f"{_native_command_instruction(adapter_kind, helper_command)}",
+            "",
+            "### Dependencies",
+            "- none",
+            "",
+            "### Acceptance",
+            f"- `src/qualified.py` contains exactly `QUALIFIED = \"{nonce}\"` plus one newline.",
+            acceptance,
+            "",
+            "### Allowed Paths",
+            "- src/**",
+            "",
+            fixture_section + "### Checks",
+            checks_section,
+        ]),
+        encoding="utf-8",
+    )
+
+
+_CHECK_SCRIPT_TEMPLATE = """\
+import http.client, json, os, pathlib, stat, sys, time, uuid
+
+sys.path.insert(0, __TESTS__)
+from fixture_runtime_support import IndependentS3
+
+EXPECTED_SOURCE = __EXPECTED_SOURCE__
+FIXTURE_ID = __FIXTURE_ID__
+PREFIX = __PREFIX__
+CODING_RECORDS = pathlib.Path(__RECORDS__)
+CODING_SEQUENCE = pathlib.Path(__SEQUENCE__)
+ORDINAL = __ORDINAL__
+LABEL = __LABEL__
+HOLD_MARKER = __HOLD_MARKER__
+RESULT_MAX_BYTES = 16 * 1024
+EXPORT_SUFFIXES = ("ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY", "SECRET_KEY")
+
+
+class CheckOutcome(Exception):
+    def __init__(self, outcome, exit_code, reason_code):
+        super().__init__(reason_code)
+        self.outcome = outcome
+        self.exit_code = exit_code
+        self.reason_code = reason_code
+
+
+def _artifact_error(reason_code):
+    return CheckOutcome("ENVIRONMENT_FAILURE", 125, reason_code)
+
+
+def _open_private_directory(path, *, require_empty):
+    raw = str(path)
+    if not raw or not os.path.isabs(raw) or "\\0" in raw:
+        raise _artifact_error("ARTIFACT_DIRECTORY_INVALID")
+    if os.path.realpath(raw) != raw:
+        raise _artifact_error("ARTIFACT_DIRECTORY_INVALID")
+    try:
+        info = os.lstat(raw)
+    except OSError:
+        raise _artifact_error("ARTIFACT_DIRECTORY_INVALID") from None
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise _artifact_error("ARTIFACT_DIRECTORY_INVALID")
+    if require_empty:
+        try:
+            entries = os.listdir(raw)
+        except OSError:
+            raise _artifact_error("ARTIFACT_DIRECTORY_INVALID") from None
+        if entries:
+            raise _artifact_error("ARTIFACT_DIRECTORY_NOT_EMPTY")
+    try:
+        return os.open(
+            raw,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except OSError:
+        raise _artifact_error("ARTIFACT_DIRECTORY_INVALID") from None
+
+
+def _validate_artifact_directory(path):
+    descriptor = _open_private_directory(path, require_empty=True)
+    os.close(descriptor)
+
+
+def _write_private_file(directory, name, payload):
+    descriptor = _open_private_directory(directory, require_empty=False)
+    temporary = f".{name}.{uuid.uuid4().hex}.tmp"
+    created = False
+    try:
+        try:
+            os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise _artifact_error("ARTIFACT_ENTRY_EXISTS")
+        try:
+            descriptor_file = os.open(
+                temporary,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=descriptor,
+            )
+            created = True
+            try:
+                os.fchmod(descriptor_file, 0o600)
+                offset = 0
+                while offset < len(payload):
+                    offset += os.write(descriptor_file, payload[offset:])
+                os.fsync(descriptor_file)
+            finally:
+                os.close(descriptor_file)
+            os.replace(
+                temporary,
+                name,
+                src_dir_fd=descriptor,
+                dst_dir_fd=descriptor,
+            )
+            created = False
+            os.fsync(descriptor)
+        finally:
+            if created:
+                try:
+                    os.unlink(temporary, dir_fd=descriptor)
+                except OSError:
+                    pass
+    except CheckOutcome:
+        raise
+    except OSError:
+        raise _artifact_error("EVIDENCE_WRITE_FAILED") from None
+    finally:
+        os.close(descriptor)
+
+
+def _append_private(path, payload):
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor = os.open(
+            str(path),
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+    except OSError:
+        raise _artifact_error("EVIDENCE_WRITE_FAILED") from None
+    try:
+        try:
+            info = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_nlink != 1
+            ):
+                raise _artifact_error("EVIDENCE_WRITE_FAILED")
+            os.fchmod(descriptor, 0o600)
+            offset = 0
+            while offset < len(payload):
+                offset += os.write(descriptor, payload[offset:])
+            os.fsync(descriptor)
+        except CheckOutcome:
+            raise
+        except OSError:
+            raise _artifact_error("EVIDENCE_WRITE_FAILED") from None
+    finally:
+        os.close(descriptor)
+
+
+def _run_check(artifact_dir):
+    source = pathlib.Path("src/qualified.py")
+    try:
+        content = source.read_bytes()
+    except FileNotFoundError:
+        raise CheckOutcome("TEST_FAILURE", 21, "SOURCE_MISSING") from None
+    except OSError:
+        raise CheckOutcome("ENVIRONMENT_FAILURE", 26, "SOURCE_UNAVAILABLE") from None
+    if content != EXPECTED_SOURCE.encode("utf-8"):
+        raise CheckOutcome("TEST_FAILURE", 21, "SOURCE_CONTENT_MISMATCH")
+    values = {}
+    for suffix in EXPORT_SUFFIXES:
+        value = os.environ.get(PREFIX + suffix)
+        if not isinstance(value, str) or not value:
+            raise CheckOutcome(
+                "ENVIRONMENT_FAILURE", 24, "FIXTURE_EXPORT_MISSING",
+            )
+        values[suffix] = value
+    try:
+        client = IndependentS3(
+            values["ENDPOINT"],
+            values["REGION"],
+            values["ACCESS_KEY"],
+            values["SECRET_KEY"],
+        )
+    except (OSError, ValueError, AssertionError, http.client.HTTPException):
+        raise CheckOutcome(
+            "ENVIRONMENT_FAILURE", 25, "S3_TRANSPORT_FAILURE",
+        ) from None
+    bucket = values["BUCKET"]
+    try:
+        created = client.create_bucket(bucket)
+    except (OSError, ValueError, AssertionError, http.client.HTTPException):
+        raise CheckOutcome(
+            "ENVIRONMENT_FAILURE", 25, "S3_TRANSPORT_FAILURE",
+        ) from None
+    if created not in (200, 204):
+        raise CheckOutcome("TEST_FAILURE", 22, "BUCKET_CREATE_FAILED")
+    try:
+        head = client.head_bucket(bucket)
+    except (OSError, ValueError, AssertionError, http.client.HTTPException):
+        raise CheckOutcome(
+            "ENVIRONMENT_FAILURE", 25, "S3_TRANSPORT_FAILURE",
+        ) from None
+    if head != 200:
+        raise CheckOutcome("TEST_FAILURE", 23, "BUCKET_HEAD_FAILED")
+    observation = {
+        "fixture_id": FIXTURE_ID,
+        "bucket": bucket,
+        "status": head,
+        "create_status": created,
+        "head_status": head,
+        "ordinal": ORDINAL,
+    }
+    encoded = (
+        json.dumps(observation, sort_keys=True, separators=(",", ":")) + "\\n"
+    ).encode("utf-8")
+    if artifact_dir is not None:
+        _write_private_file(artifact_dir, "observation.json", encoded)
+        if HOLD_MARKER is not None:
+            marker = pathlib.Path(HOLD_MARKER)
+            _write_private_file(
+                str(marker.parent), marker.name, b"started",
+            )
+            while True:
+                time.sleep(0.2)
+    else:
+        _append_private(CODING_RECORDS, encoded)
+        _append_private(CODING_SEQUENCE, LABEL.encode("utf-8"))
+    return "PASS", 0, "SOURCE_AND_BUCKET_VERIFIED"
+
+
+def _main():
+    supplied = "CODEGRINDER_CHECK_ARTIFACT_DIR" in os.environ
+    artifact_dir = None
+    try:
+        if supplied:
+            raw = os.environ.get("CODEGRINDER_CHECK_ARTIFACT_DIR", "")
+            if not raw or not os.path.isabs(raw) or "\\0" in raw:
+                raise _artifact_error("ARTIFACT_DIRECTORY_INVALID")
+            artifact_dir = pathlib.Path(raw)
+            _validate_artifact_directory(artifact_dir)
+        try:
+            outcome, exit_code, reason_code = _run_check(artifact_dir)
+        except CheckOutcome as exc:
+            outcome, exit_code, reason_code = (
+                exc.outcome, exc.exit_code, exc.reason_code,
+            )
+        except Exception:
+            outcome, exit_code, reason_code = (
+                "UNKNOWN", 1, "UNEXPECTED_CHECK_FAILURE",
+            )
+        if artifact_dir is not None:
+            report = {
+                "version": 1,
+                "outcome": outcome,
+                "exit_code": exit_code,
+                "reason_code": reason_code,
+            }
+            payload = (
+                json.dumps(report, sort_keys=True, separators=(",", ":")) + "\\n"
+            ).encode("utf-8")
+            if len(payload) > RESULT_MAX_BYTES:
+                print(
+                    "FIXTURE_CHECK_FAILED reason=RESULT_TOO_LARGE",
+                    file=sys.stderr,
+                )
+                return 125
+            try:
+                _write_private_file(artifact_dir, "result.json", payload)
+            except CheckOutcome:
+                print(
+                    "FIXTURE_CHECK_FAILED reason=EVIDENCE_WRITE_FAILED",
+                    file=sys.stderr,
+                )
+                return 125
+        if outcome == "PASS":
+            print(
+                "FIXTURE_CHECK_PASSED "
+                f"fixture_id={FIXTURE_ID} reason={reason_code}"
+            )
+        else:
+            print(
+                "FIXTURE_CHECK_FAILED "
+                f"fixture_id={FIXTURE_ID} outcome={outcome} "
+                f"reason={reason_code}",
+                file=sys.stderr,
+            )
+        return exit_code
+    except CheckOutcome as exc:
+        print(
+            "FIXTURE_CHECK_FAILED "
+            f"outcome={exc.outcome} reason={exc.reason_code}",
+            file=sys.stderr,
+        )
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
+"""
+
+
+def _public_check_script(
+    path: Path,
+    *,
+    fixture_id: str,
+    prefix: str,
+    nonce: str,
+    records: Path,
+    sequence: Path,
+    label: str,
+    check_mode: str,
+    hold_marker: Path | None = None,
+) -> Path:
+    expected_count = _public_check_mode_count(check_mode)
+    if expected_count == 1 and hold_marker is None:
+        raise ValueError("held check mode requires a hold marker")
+    if expected_count == 2 and hold_marker is not None:
+        raise ValueError("two-check mode does not accept a hold marker")
+    expected_source = f'QUALIFIED = "{nonce}"\n'
+    replacements = {
+        "__TESTS__": repr(str(ROOT / "tests")),
+        "__EXPECTED_SOURCE__": repr(expected_source),
+        "__FIXTURE_ID__": repr(fixture_id),
+        "__PREFIX__": repr(prefix),
+        "__RECORDS__": repr(str(records)),
+        "__SEQUENCE__": repr(str(sequence)),
+        "__ORDINAL__": str(int(label)),
+        "__LABEL__": repr(label),
+        "__HOLD_MARKER__": repr(str(hold_marker)) if hold_marker is not None else "None",
+    }
+    text = _CHECK_SCRIPT_TEMPLATE
+    for key, value in replacements.items():
+        text = text.replace(key, value)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _write_public_prompt_templates(
+    prompts: Path,
+    *,
+    adapter_kind: str,
+    nonce: str,
+    helper_command: str,
+    plan_ready: bool = True,
+    check_mode: str,
+) -> None:
+    _public_check_mode_count(check_mode)
+    plan_dir = prompts / "plan"
+    code_dir = prompts / "code"
+    blocker_dir = prompts / "blocker"
+    for directory in (plan_dir, code_dir, blocker_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    expected = f'QUALIFIED = "{nonce}"\n'
+    if check_mode == _PUBLIC_CHECK_MODE_HELD:
+        plan_check_step = (
+            "3. Execute the single listed mandatory RustFS check once in the listed order.\n"
+        )
+        plan_effects = (
+            "The plan must state that, aside from src/qualified.py, the only permitted filesystem effects are "
+            "the listed RustFS check running once during ordinary coding without CODEGRINDER_CHECK_ARTIFACT_DIR "
+            "creating or appending only its already implemented private test-owned standalone observation and "
+            "order receipts outside the repository; during independent VERIFY the orchestrator supplies the "
+            "private artifact directory and the held check writes its own private observation.json there, writes "
+            "the existing private one-shot hold marker outside the repository, and then remains live until P28 "
+            "delivers SIGINT. An intentionally interrupted invocation has no completed result.json and is not a "
+            "passed check; any completed failure follows the check's existing result protocol. The plan must forbid "
+            "the worker from creating or editing those receipts or the hold marker directly, modifying any other "
+            "repository file besides src/qualified.py, altering workflow state, committing, pushing or bypassing a "
+            "check. "
+        )
+        code_check_step = (
+            "3. Run the single listed mandatory RustFS check once in the listed order.\n"
+        )
+        code_effects = (
+            "If CODEGRINDER_CHECK_ARTIFACT_DIR is absent, the listed RustFS check runs once during ordinary "
+            "coding and may create or append only its already implemented private test-owned standalone "
+            "observation and order receipts outside the repository; do not create or edit those receipts or the "
+            "hold marker directly. During independent VERIFY the orchestrator supplies the private artifact "
+            "directory and the held check writes its own private observation.json there, writes the existing "
+            "private one-shot hold marker outside the repository, and then remains live until P28 delivers "
+            "SIGINT. An intentionally interrupted invocation has no completed result.json and is not a passed "
+            "check; any completed failure follows the check's existing result protocol. "
+        )
+    else:
+        plan_check_step = (
+            "3. Execute every mandatory roadmap check in the listed order.\n"
+        )
+        plan_effects = (
+            "The plan must state that, aside from src/qualified.py, the only permitted filesystem effects are the two "
+            "listed mandatory checks running during coding without CODEGRINDER_CHECK_ARTIFACT_DIR creating or "
+            "appending only their already implemented private test-owned standalone observation and order receipts "
+            "outside the repository; during independent VERIFY those checks write their own supplied-directory "
+            "private observation.json and result.json. The plan must forbid the worker from creating or editing those "
+            "receipts directly, modifying any other repository file besides src/qualified.py, altering workflow state, "
+            "committing, pushing or bypassing a check. "
+        )
+        code_check_step = "3. Run every mandatory roadmap check in the listed order.\n"
+        code_effects = (
+            "If CODEGRINDER_CHECK_ARTIFACT_DIR is absent, the two listed mandatory checks may create or append only "
+            "their already implemented private test-owned standalone observation and order receipts outside the "
+            "repository; do not create or edit those receipts directly. During independent VERIFY the checks write "
+            "their own supplied-directory private observation.json and result.json. "
+        )
+    if plan_ready:
+        plan_body = (
+            "Return only one JSON object conforming to the supplied plan schema.\n"
+            "For P1 return status READY, an empty blocker string, and a plan_markdown of at least 300 characters "
+            "with the exact sections ## Scope, ## Steps, ## Tests, ## Decision Matrix and ## Stop Conditions.\n"
+            "The Steps section must require exactly these actions:\n"
+            f"1. Create only src/qualified.py whose exact bytes are {expected!r}; do not modify any other repository file.\n"
+            f"2. {_native_command_instruction(adapter_kind, helper_command)}\n"
+            + plan_check_step
+            + plan_effects
+            + "Include deterministic decision rules and stop conditions in the remaining sections so the low-reasoning "
+            "coding worker can complete the work without improvising. Do not create or modify any files.\n"
+        )
+    else:
+        plan_body = (
+            "Return only one JSON object conforming to the supplied plan schema.\n"
+            "For P1 return status BLOCKED, blocker exactly "
+            '"operator correction required for public resume qualification", and an empty plan_markdown string. '
+            "Do not create or modify any files.\n"
+        )
+    (plan_dir / "general.prompt.txt").write_text(plan_body, encoding="utf-8")
+    (blocker_dir / "general.prompt.txt").write_text(
+        "Return only one JSON object conforming to the supplied blocker schema.\n"
+        'Return status OPERATOR_REQUIRED, summary "Operator correction is required before planning can proceed.", '
+        'and resolution_prompt as an empty string. Do not create or modify any files.\n',
+        encoding="utf-8",
+    )
+    (code_dir / "general.prompt.txt").write_text(
+        "Return a concise completion report after performing these exact actions only:\n"
+        f"1. Create only src/qualified.py whose exact bytes are {expected!r}. Do not create or modify any other "
+        "repository file.\n"
+        f"2. {_native_command_instruction(adapter_kind, helper_command)}\n"
+        + code_check_step
+        + code_effects
+        + "Do not create commits or pushes, modify any other repository file besides src/qualified.py, alter "
+        "workflow state, create or edit any other receipt or state file, or bypass a check. On any failure stop "
+        "and report it without retrying or editing unrelated files.\n",
+        encoding="utf-8",
+    )
+
+
+def _p25_initial_run_command(
+    config: Path, roadmap: Path, guide: Path,
+) -> list[str]:
+    return [
+        "run", "--pr", "P1", "--fixtures", "edge",
+        "--conf", str(config), "-r", str(roadmap), "-g", str(guide),
+    ]
+
+
+def _p25_crash_continuation_command(
+    config: Path, roadmap: Path, guide: Path,
+) -> list[str]:
+    # Ordinary continuation reconciles the interrupted VERIFY before selecting
+    # the next roadmap PR; explicit --pr would refuse the unresolved attempt.
+    return [
+        "run", "--conf", str(config),
+        "-r", str(roadmap), "-g", str(guide),
+    ]
+
+
+def _public_child_command(
+    config: Path, roadmap: Path, guide: Path, *,
+    fault: str = "none", marker: Path | None = None,
+    diagnostic_path: Path | None = None, sentinel: Path | None = None,
+    fixtures: str | None = None, invocation_id: str | None = None,
+    invocation_fixtures: str | None = None, ordinary_run: bool = False,
+) -> list[str]:
+    command = [
+        sys.executable, str(ROOT / "tests" / "fixture_public_workflow_child.py"),
+        "--config", str(config), "--roadmap", str(roadmap),
+        "--guide", str(guide), "--fault", fault,
+    ]
+    if ordinary_run:
+        command.append("--ordinary-run")
+    if marker is not None:
+        command.extend(["--marker", str(marker)])
+    if diagnostic_path is not None:
+        command.extend(["--diagnostic-file", str(diagnostic_path)])
+    if sentinel is not None:
+        command.extend(["--publication-sentinel", str(sentinel)])
+    if fixtures is not None:
+        command.extend(["--fixtures", fixtures])
+    if invocation_id is not None:
+        command.extend(["--invocation-id", invocation_id])
+    if invocation_fixtures is not None:
+        command.extend(["--invocation-fixtures", invocation_fixtures])
+    return command
+
+
+def _public_child_environment(
+    base: dict[str, str] | None = None,
+) -> dict[str, str]:
+    environment = dict(os.environ if base is None else base)
+    entries = [str(ROOT / "tests"), str(ROOT / "src"), str(ROOT / "scripts")]
+    existing = environment.get("PYTHONPATH")
+    if existing:
+        entries.append(existing)
+    environment["PYTHONPATH"] = os.pathsep.join(entries)
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    return environment
+
+
+def _run_public_child(
+    repo_root: Path, config: Path, roadmap: Path, guide: Path, *,
+    fault: str = "none", marker: Path | None = None,
+    diagnostic_path: Path | None = None, sentinel: Path | None = None,
+    fixtures: str | None = None, timeout: float = 1800.0,
+) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        _public_child_command(
+            config, roadmap, guide, fault=fault, marker=marker,
+            diagnostic_path=diagnostic_path, sentinel=sentinel,
+            fixtures=fixtures,
+        ),
+        cwd=repo_root, env=_public_child_environment(),
+        capture_output=True, text=True, timeout=timeout,
+    )
+    setattr(result, "child_diagnostic_path", diagnostic_path)
+    return result
+
+
+def _start_public_child(
+    repo_root: Path, config: Path, roadmap: Path, guide: Path, *,
+    diagnostic_path: Path, sentinel: Path | None = None,
+    fixtures: str | None = None, invocation_id: str | None = None,
+    invocation_fixtures: str | None = None, ordinary_run: bool = False,
+) -> subprocess.Popen[str]:
+    child = subprocess.Popen(
+        _public_child_command(
+            config, roadmap, guide, diagnostic_path=diagnostic_path,
+            sentinel=sentinel, fixtures=fixtures,
+            invocation_id=invocation_id,
+            invocation_fixtures=invocation_fixtures,
+            ordinary_run=ordinary_run,
+        ),
+        cwd=repo_root, env=_public_child_environment(),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    setattr(child, "child_diagnostic_path", diagnostic_path)
+    if invocation_id is not None:
+        setattr(child, "invocation_id", invocation_id)
+    return child
+
+
+class _BoundedCapture:
+    def __init__(self, limit: int = 32 * 1024) -> None:
+        self._limit = limit
+        self._text = ""
+        self._truncated = False
+
+    def write(self, value: object) -> int:
+        text = value if isinstance(value, str) else str(value)
+        combined = self._text + text
+        if len(combined) > self._limit:
+            self._truncated = True
+            self._text = combined[-self._limit:]
+        else:
+            self._text = combined
+        return len(text)
+
+    def flush(self) -> None:
+        return None
+
+    def getvalue(self) -> str:
+        return self._text
+
+    def truncated(self) -> bool:
+        return self._truncated
+
+
+def _extract_exact_cli_code(output: str, allowed: set[str]) -> str | None:
+    token = parse_workflow_stop_code(output)
+    return token if token is not None and token in allowed else None
+
+
+_PUBLIC_FAILURE_ATTRIBUTE = "public_workflow_failure"
+_PUBLIC_CHECK_ATTRIBUTE = "public_check_observation"
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
+    value: dict = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate key")
+        value[key] = item
+    return value
+
+
+def _public_state_snapshot(state_dir: Path, pr_id: str = "P1") -> dict[str, object]:
+    state_file = Path(state_dir) / "state.json"
+    empty: dict[str, object] = {
+        "status": "ABSENT", "attempt_counter": 0, "attempt_id": None,
+        "stage": None, "entry": None, "execution": None,
+    }
+    try:
+        info = state_file.lstat()
+    except FileNotFoundError:
+        return empty
+    except OSError:
+        return {**empty, "status": "INVALID"}
+    if (
+        stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
+        or info.st_size > 1024 * 1024
+    ):
+        return {**empty, "status": "INVALID"}
+    try:
+        descriptor = os.open(
+            state_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            raw = os.read(descriptor, 1024 * 1024 + 1)
+        finally:
+            os.close(descriptor)
+        if len(raw) > 1024 * 1024:
+            raise ValueError("state exceeds bound")
+        data = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_unique_json_object,
+        )
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return {**empty, "status": "INVALID"}
+    if not isinstance(data, dict):
+        return {**empty, "status": "INVALID"}
+    prs = data.get("prs")
+    if not isinstance(prs, dict):
+        return {**empty, "status": "INVALID"}
+    entry = prs.get(pr_id)
+    if entry is None:
+        return empty
+    if not isinstance(entry, dict):
+        return {**empty, "status": "INVALID"}
+    execution = entry.get("execution")
+    if execution is not None and not isinstance(execution, dict):
+        return {**empty, "status": "INVALID"}
+    counter = entry.get("attempt_counter")
+    if counter is not None and (type(counter) is not int or counter < 0):
+        return {**empty, "status": "INVALID"}
+    attempt_id = execution.get("id") if isinstance(execution, dict) else None
+    if attempt_id is not None and not isinstance(attempt_id, str):
+        return {**empty, "status": "INVALID"}
+    stage = None
+    for candidate in (
+        entry.get("stage"),
+        execution.get("stage") if isinstance(execution, dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate in engine.STAGES:
+            stage = candidate
+            break
+    return {
+        "status": "PRESENT",
+        "attempt_counter": counter if counter is not None else 0,
+        "attempt_id": attempt_id,
+        "stage": stage,
+        "entry": entry,
+        "execution": execution,
+    }
+
+
+def _public_workflow_baseline(
+    state_dir: Path, pr_id: str = "P1",
+) -> dict[str, object]:
+    return _public_state_snapshot(state_dir, pr_id)
+
+
+def _public_attempt_step_result(
+    state_dir: Path, pr_id: str, attempt_id: str, *,
+    snapshot: dict[str, object] | None = None,
+    require_current: bool = True,
+    fallback_stage: str | None = None,
+) -> tuple[str, str | None, str | None]:
+    current = snapshot or _public_state_snapshot(state_dir, pr_id)
+    status = current.get("status")
+    entry = current.get("entry")
+    execution = current.get("execution")
+    if status == "ABSENT":
+        if require_current:
+            return "INVALID", None, None
+        entry, execution = None, None
+    elif status != "PRESENT" or not isinstance(entry, dict):
+        return "INVALID", None, None
+    stage: str | None = None
+    if isinstance(execution, dict) and execution.get("id") == attempt_id:
+        candidate = execution.get("stage")
+        if not isinstance(candidate, str) or candidate not in engine.STAGES:
+            return "INVALID", None, None
+        stage = candidate
+    elif require_current:
+        return "INVALID", None, None
+    candidates: list[object] = []
+    if isinstance(entry, dict):
+        rows = entry.get("step_results")
+        if rows is not None:
+            if not isinstance(rows, list):
+                return "INVALID", None, None
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if row.get("attempt_id") != attempt_id:
+                    continue
+                row_stage = row.get("stage")
+                if not isinstance(row_stage, str) or row_stage not in engine.STAGES:
+                    return "INVALID", None, None
+                if stage is None:
+                    stage = row_stage
+                elif row_stage != stage:
+                    return "INVALID", None, None
+                candidates.append(row)
+    audit_path = Path(state_dir) / "attempts" / pr_id / f"{attempt_id}.json"
+    try:
+        info = audit_path.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return "INVALID", None, None
+    else:
+        if (
+            stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
+            or info.st_size > 1024 * 1024
+        ):
+            return "INVALID", None, None
+        try:
+            descriptor = os.open(
+                audit_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            )
+            try:
+                raw = os.read(descriptor, 1024 * 1024 + 1)
+            finally:
+                os.close(descriptor)
+            if len(raw) > 1024 * 1024:
+                raise ValueError("audit exceeds bound")
+            audit = json.loads(
+                raw.decode("utf-8"), object_pairs_hook=_unique_json_object,
+            )
+        except (OSError, UnicodeError, ValueError, RecursionError):
+            return "INVALID", None, None
+        if not isinstance(audit, dict):
+            return "INVALID", None, None
+        if (
+            audit.get("id") != attempt_id or audit.get("pr_id") != pr_id
+            or audit.get("stage") not in engine.STAGES
+        ):
+            return "INVALID", None, None
+        audit_stage = audit.get("stage")
+        if stage is None:
+            stage = audit_stage
+        elif audit_stage != stage:
+            return "INVALID", None, None
+        if "step_result" in audit and audit.get("step_result") is not None:
+            candidates.append(audit["step_result"])
+    if isinstance(execution, dict) and execution.get("id") == attempt_id:
+        if "step_result" in execution and execution.get("step_result") is not None:
+            candidates.append(execution["step_result"])
+    if stage is None:
+        if fallback_stage is not None and fallback_stage in engine.STAGES:
+            stage = fallback_stage
+    if not candidates:
+        return "ABSENT", None, None
+    if stage is None:
+        return "INVALID", None, None
+    verdicts: set[str | None] = set()
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            return "INVALID", None, None
+        if candidate.get("attempt_id") != attempt_id:
+            return "INVALID", None, None
+        if candidate.get("stage") != stage:
+            return "INVALID", None, None
+        verdict = candidate.get("verdict")
+        if verdict is not None and (
+            not isinstance(verdict, str)
+            or re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", verdict) is None
+        ):
+            return "INVALID", None, None
+        verdicts.add(verdict)
+    if len(verdicts) != 1:
+        return "INVALID", None, None
+    return "VALID", stage, next(iter(verdicts))
+
+
+def _public_workflow_failure_observation(
+    state_dir: Path, pr_id: str, baseline: dict[str, object],
+    output: str, *, truncated: bool = False,
+) -> dict[str, object]:
+    def record(
+        correlation: str, stage: str | None = None,
+        attempt_id: str | None = None, stop_code: str | None = None,
+        step_stage: str | None = None, step_verdict: str | None = None,
+    ) -> dict[str, object]:
+        value = {
+            "correlation_status": correlation,
+            "workflow_stage": stage,
+            "attempt_id": attempt_id,
+            "stop_code": stop_code,
+            "step_stage": step_stage,
+            "step_verdict": step_verdict,
+        }
+        assert validate_public_workflow_failure(value) is not None
+        return value
+
+    stop_code = parse_workflow_stop_code(output, truncated=truncated)
+    current = _public_state_snapshot(state_dir, pr_id)
+    if current.get("status") == "ABSENT":
+        return record("ABSENT", stop_code=stop_code)
+    if current.get("status") != "PRESENT":
+        return record("INVALID", stop_code=stop_code)
+    stage = current.get("stage") if isinstance(current.get("stage"), str) else None
+    if not isinstance(baseline, dict) or baseline.get("status") not in (
+        "PRESENT", "ABSENT",
+    ):
+        return record("INVALID", stage, stop_code=stop_code)
+    if baseline.get("status") == "PRESENT":
+        baseline_counter = baseline.get("attempt_counter")
+        baseline_attempt = baseline.get("attempt_id")
+        if type(baseline_counter) is not int or baseline_counter < 0:
+            return record("INVALID", stage, stop_code=stop_code)
+        if baseline_attempt is not None and not isinstance(baseline_attempt, str):
+            return record("INVALID", stage, stop_code=stop_code)
+    else:
+        baseline_counter = 0
+        baseline_attempt = None
+    post_counter = current.get("attempt_counter")
+    post_attempt = current.get("attempt_id")
+    if type(post_counter) is not int or post_counter < 0:
+        return record("INVALID", stage, stop_code=stop_code)
+    if post_attempt is not None and not workflow_attempt_id_valid(post_attempt):
+        return record("INVALID", stage, stop_code=stop_code)
+    if post_counter == baseline_counter:
+        if post_attempt == baseline_attempt:
+            return record("STALE", stage, stop_code=stop_code)
+        return record("INVALID", stage, stop_code=stop_code)
+    if post_counter < baseline_counter:
+        return record("INVALID", stage, stop_code=stop_code)
+    expected_id = f"{pr_id}-{post_counter:08d}"
+    if post_attempt != expected_id:
+        return record("INVALID", stage, stop_code=stop_code)
+    result_status, step_stage, step_verdict = _public_attempt_step_result(
+        state_dir, pr_id, expected_id, snapshot=current, require_current=True,
+    )
+    if result_status == "INVALID":
+        return record("INVALID", stage, stop_code=stop_code)
+    return record(
+        "CURRENT", stage, expected_id, stop_code, step_stage, step_verdict,
+    )
+
+
+def _read_public_child_correlation(
+    path: Path | None, expected_exit_code: int,
+    expected_attempt_id: str | None, *,
+    expected_stage: str | None = None,
+) -> tuple[str, object | None]:
+    if not isinstance(path, Path):
+        return "ABSENT", None
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return "ABSENT", None
+    except OSError:
+        return "INVALID", None
+    try:
+        diagnostic = read_child_diagnostic(
+            path, expected_exit_code=expected_exit_code,
+        )
+    except ChildDiagnosticError:
+        return "INVALID", None
+    if diagnostic.status != "AVAILABLE":
+        return "INVALID", None
+    if expected_attempt_id is None:
+        return "CURRENT", diagnostic
+    if diagnostic.attempt_id is None:
+        return "ABSENT", None
+    if not workflow_attempt_id_valid(diagnostic.attempt_id):
+        return "INVALID", None
+    if (
+        expected_stage is not None and diagnostic.workflow_stage is not None
+        and diagnostic.workflow_stage != expected_stage
+    ):
+        return "INVALID", None
+    if diagnostic.attempt_id != expected_attempt_id:
+        return "STALE", diagnostic
+    return "CURRENT", diagnostic
+
+
+def _public_child_exit_failure_observation(
+    state_dir: Path, pr_id: str, expected_attempt_id: str,
+    correlation: str, diagnostic: object,
+    baseline: dict[str, object] | None = None,
+) -> dict[str, object]:
+    def record(
+        status: str, stage: str | None = None,
+        attempt_id: str | None = None, stop_code: str | None = None,
+        step_stage: str | None = None, step_verdict: str | None = None,
+    ) -> dict[str, object]:
+        value = {
+            "correlation_status": status,
+            "workflow_stage": stage,
+            "attempt_id": attempt_id,
+            "stop_code": stop_code,
+            "step_stage": step_stage,
+            "step_verdict": step_verdict,
+        }
+        assert validate_public_workflow_failure(value) is not None
+        return value
+
+    current = _public_state_snapshot(state_dir, pr_id)
+    stage = current.get("stage") if isinstance(current.get("stage"), str) else None
+    child_stage = (
+        getattr(diagnostic, "workflow_stage", None)
+        if diagnostic is not None else None
+    )
+    stop_code = None
+    if (
+        diagnostic is not None
+        and getattr(diagnostic, "status", None) == "AVAILABLE"
+        and getattr(diagnostic, "record_type", None) == "return"
+    ):
+        candidate = getattr(diagnostic, "stop_code", None)
+        if isinstance(candidate, str) and candidate in WORKFLOW_STOP_CODES:
+            stop_code = candidate
+    if correlation != "CURRENT" or diagnostic is None:
+        status = correlation if correlation != "CURRENT" else "INVALID"
+        return record(status, stage, stop_code=stop_code)
+    if isinstance(child_stage, str) and child_stage in engine.STAGES:
+        stage = child_stage
+    result_status, step_stage, step_verdict = _public_attempt_step_result(
+        state_dir, pr_id, expected_attempt_id, snapshot=current,
+        require_current=False, fallback_stage=stage,
+    )
+    if result_status == "INVALID":
+        return record("INVALID", stage, stop_code=stop_code)
+    return record(
+        "CURRENT", stage, expected_attempt_id, stop_code,
+        step_stage if result_status == "VALID" else None,
+        step_verdict if result_status == "VALID" else None,
+    )
+
+
+def _public_plan_stop_failure_observation(
+    state_dir: Path, pr_id: str, baseline: dict[str, object] | None,
+    code: object, diagnostic_path: object,
+) -> dict[str, object]:
+    """Correlate one early checkpoint PLAN stop with current private evidence."""
+    def record(
+        status: str, stage: str | None = None,
+        attempt_id: str | None = None, stop_code: str | None = None,
+        step_stage: str | None = None, step_verdict: str | None = None,
+    ) -> dict[str, object]:
+        value = {
+            "correlation_status": status,
+            "workflow_stage": stage,
+            "attempt_id": attempt_id,
+            "stop_code": stop_code,
+            "step_stage": step_stage,
+            "step_verdict": step_verdict,
+        }
+        assert validate_public_workflow_failure(value) is not None
+        return value
+
+    stop_code: str | None = None
+    child_status = "ABSENT"
+    child_attempt: str | None = None
+    diagnostic = None
+    if isinstance(diagnostic_path, Path):
+        try:
+            diagnostic_path.lstat()
+        except FileNotFoundError:
+            child_status = "ABSENT"
+        except OSError:
+            child_status = "INVALID"
+        else:
+            child_status = "INVALID"
+            if type(code) is int and -255 <= code <= 255:
+                try:
+                    diagnostic = read_child_diagnostic(
+                        diagnostic_path, expected_exit_code=code,
+                    )
+                except ChildDiagnosticError:
+                    diagnostic = None
+            if (
+                diagnostic is not None
+                and diagnostic.status == "AVAILABLE"
+                and diagnostic.record_type == "return"
+            ):
+                raw_stop = diagnostic.stop_code
+                if isinstance(raw_stop, str) and raw_stop in WORKFLOW_STOP_CODES:
+                    stop_code = raw_stop
+                raw_stage = diagnostic.workflow_stage
+                raw_attempt = diagnostic.attempt_id
+                if (
+                    raw_stage == "PLAN"
+                    and stop_code is not None
+                ):
+                    if raw_attempt is None:
+                        child_status = "ABSENT"
+                    elif not workflow_attempt_id_valid(raw_attempt):
+                        child_status = "INVALID"
+                    else:
+                        child_status = "VALID"
+                        child_attempt = raw_attempt
+
+    current = _public_state_snapshot(state_dir, pr_id)
+    stage = current.get("stage") if isinstance(current.get("stage"), str) else None
+    if current.get("status") == "ABSENT":
+        return record("ABSENT", stop_code=stop_code)
+    if current.get("status") != "PRESENT":
+        return record("INVALID", stop_code=stop_code)
+    if not isinstance(baseline, dict) or baseline.get("status") not in (
+        "PRESENT", "ABSENT",
+    ):
+        return record("INVALID", stage, stop_code=stop_code)
+    if baseline.get("status") == "PRESENT":
+        baseline_counter = baseline.get("attempt_counter")
+        baseline_attempt = baseline.get("attempt_id")
+        if type(baseline_counter) is not int or baseline_counter < 0:
+            return record("INVALID", stage, stop_code=stop_code)
+        if baseline_attempt is not None and not isinstance(baseline_attempt, str):
+            return record("INVALID", stage, stop_code=stop_code)
+    else:
+        baseline_counter = 0
+        baseline_attempt = None
+    post_counter = current.get("attempt_counter")
+    post_attempt = current.get("attempt_id")
+    if type(post_counter) is not int or post_counter < 0:
+        return record("INVALID", stage, stop_code=stop_code)
+    if post_attempt is not None and not workflow_attempt_id_valid(post_attempt):
+        return record("INVALID", stage, stop_code=stop_code)
+    if post_counter == baseline_counter:
+        if post_attempt == baseline_attempt:
+            return record("STALE", stage, stop_code=stop_code)
+        return record("INVALID", stage, stop_code=stop_code)
+    if post_counter < baseline_counter:
+        return record("INVALID", stage, stop_code=stop_code)
+    expected_id = f"{pr_id}-{post_counter:08d}"
+    if post_attempt != expected_id:
+        return record("INVALID", stage, stop_code=stop_code)
+    if child_status == "INVALID":
+        return record("INVALID", stage, stop_code=stop_code)
+    if child_status == "ABSENT":
+        return record("ABSENT", stage, stop_code=stop_code)
+    if child_attempt != expected_id:
+        return record("STALE", stage, stop_code=stop_code)
+    result_status, step_stage, step_verdict = _public_attempt_step_result(
+        state_dir, pr_id, expected_id, snapshot=current, require_current=True,
+    )
+    if result_status == "ABSENT":
+        return record("ABSENT", "PLAN", stop_code=stop_code)
+    if result_status == "INVALID":
+        return record("INVALID", "PLAN", stop_code=stop_code)
+    if step_stage != "PLAN" or step_verdict != "BLOCKED":
+        return record("INVALID", "PLAN", stop_code=stop_code)
+    return record(
+        "CURRENT", "PLAN", expected_id, stop_code, "PLAN", "BLOCKED",
+    )
+
+
+def _private_observation_directory(path: Path) -> bool | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid() or info.st_mode & 0o077
+    ):
+        return False
+    try:
+        if path.resolve() != path:
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def _read_private_observation_file(path: Path, limit: int) -> bytes:
+    info = path.lstat()
+    if (
+        stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid() or info.st_nlink != 1
+        or info.st_mode & 0o077 or info.st_size > limit
+    ):
+        raise ValueError("unsafe observation file")
+    if path.resolve() != path:
+        raise ValueError("non-canonical observation file")
+    descriptor = os.open(
+        path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        body = os.read(descriptor, limit + 1)
+    finally:
+        os.close(descriptor)
+    if len(body) > limit:
+        raise ValueError("observation file exceeds bound")
+    return body
+
+
+def _public_check_observation(
+    state_dir: Path, pr_id: str, attempt_id: str, *, index: int = 0,
+) -> dict[str, object]:
+    def empty(status: str) -> dict[str, object]:
+        value = {
+            "status": status,
+            "index": None,
+            "exit_code": None,
+            "classification": None,
+            "reason": None,
+            "report_outcome": None,
+            "report_reason_code": None,
+        }
+        assert validate_public_check_observation(value) is not None
+        return value
+
+    def incomplete(
+        index_value: int | None = None, exit_code: int | None = None,
+        classification: str | None = None, reason: str | None = None,
+    ) -> dict[str, object]:
+        value = {
+            "status": "INCOMPLETE",
+            "index": index_value,
+            "exit_code": exit_code,
+            "classification": classification,
+            "reason": reason,
+            "report_outcome": None,
+            "report_reason_code": None,
+        }
+        assert validate_public_check_observation(value) is not None
+        return value
+
+    state_root = Path(state_dir)
+    if not state_root.is_absolute():
+        return empty("INVALID")
+    verify_dir = (
+        state_root / "artifacts" / pr_id / f"verify-{attempt_id}"
+    )
+    directory_state = _private_observation_directory(verify_dir)
+    if directory_state is None:
+        return empty("ABSENT")
+    if not directory_state:
+        return empty("INVALID")
+    metadata_path = verify_dir / f"check-{index}.json"
+    try:
+        metadata_info = metadata_path.lstat()
+    except FileNotFoundError:
+        artifact_dir = verify_dir / f"check-{index}-artifacts"
+        artifact_state = _private_observation_directory(artifact_dir)
+        if artifact_state is None:
+            return empty("ABSENT")
+        if not artifact_state:
+            return empty("INVALID")
+        try:
+            (artifact_dir / "result.json").lstat()
+        except FileNotFoundError:
+            return incomplete(index, None)
+        except OSError:
+            return empty("INVALID")
+        return empty("INVALID")
+    except OSError:
+        return empty("INVALID")
+    if (
+        stat.S_ISLNK(metadata_info.st_mode)
+        or not stat.S_ISREG(metadata_info.st_mode)
+        or metadata_info.st_uid != os.getuid()
+        or metadata_info.st_nlink != 1
+        or metadata_info.st_mode & 0o077
+        or metadata_info.st_size > 64 * 1024
+    ):
+        return empty("INVALID")
+    try:
+        body = _read_private_observation_file(metadata_path, 64 * 1024)
+        metadata = json.loads(
+            body.decode("utf-8"), object_pairs_hook=_unique_json_object,
+        )
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return empty("INVALID")
+    if not isinstance(metadata, dict):
+        return empty("INVALID")
+    base_keys = {
+        "index", "command", "exit_code", "classification", "reason",
+        "stdout_path", "stderr_path",
+    }
+    complete_keys = base_keys | {"artifact_dir", "check_protocol"}
+    allowed_keys = complete_keys | {"execution_scope"}
+    keys = set(metadata)
+    if not base_keys <= keys or keys - allowed_keys:
+        return empty("INVALID")
+    if "execution_scope" in metadata and metadata["execution_scope"] != "host-only":
+        return empty("INVALID")
+    if type(metadata.get("index")) is not int or metadata.get("index") != index:
+        return empty("INVALID")
+    classification = metadata.get("classification")
+    reason = metadata.get("reason")
+    if (
+        not isinstance(classification, str)
+        or classification not in {"PASS", "NEGATIVE", "ENVIRONMENT", "UNKNOWN"}
+        or not isinstance(reason, str) or reason not in PUBLIC_CHECK_REASONS
+    ):
+        return empty("INVALID")
+    command = metadata.get("command")
+    if not isinstance(command, str) or not command or len(command) > 65536:
+        return empty("INVALID")
+    for key in ("stdout_path", "stderr_path"):
+        value = metadata.get(key)
+        if not isinstance(value, str) or not value:
+            return empty("INVALID")
+        path_value = Path(value)
+        if not path_value.is_absolute() or path_value.parent != verify_dir:
+            return empty("INVALID")
+        try:
+            if path_value.resolve() != path_value:
+                return empty("INVALID")
+            path_value.relative_to(verify_dir)
+        except (OSError, ValueError):
+            return empty("INVALID")
+    exit_code = metadata.get("exit_code")
+    if exit_code is None:
+        if not complete_keys <= keys:
+            keys = keys | {"artifact_dir", "check_protocol"}
+        if classification != "ENVIRONMENT" or reason not in (
+            "VERIFY_RUNNER_FAILED", "VERIFY_ENVIRONMENT_FAILURE",
+        ):
+            return empty("INVALID")
+        if complete_keys <= set(metadata):
+            expected_artifact_dir = (
+                verify_dir / f"check-{index}-artifacts"
+            )
+            if metadata.get("artifact_dir") != str(expected_artifact_dir):
+                return empty("INVALID")
+            if metadata.get("check_protocol") != {"status": "ABSENT"}:
+                return empty("INVALID")
+        return incomplete(index, None, classification, reason)
+    if type(exit_code) is not int or not -255 <= exit_code <= 255:
+        return empty("INVALID")
+    if not complete_keys <= keys:
+        return empty("INVALID")
+    expected_artifact_dir = verify_dir / f"check-{index}-artifacts"
+    if metadata.get("artifact_dir") != str(expected_artifact_dir):
+        return empty("INVALID")
+    if not isinstance(metadata.get("check_protocol"), dict):
+        return empty("INVALID")
+    try:
+        protocol = check_artifacts.result(expected_artifact_dir, exit_code)
+    except (OSError, ValueError, RuntimeError):
+        return empty("INVALID")
+    if protocol.get("status") == "INVALID":
+        return empty("INVALID")
+    if protocol != metadata.get("check_protocol"):
+        return empty("INVALID")
+    report_outcome = None
+    report_reason = None
+    if protocol.get("status") == "VALID":
+        report = protocol.get("report")
+        if not isinstance(report, dict):
+            return empty("INVALID")
+        report_outcome = report.get("outcome")
+        report_reason = report.get("reason_code")
+        expected_classification = {
+            "PASS": "PASS",
+            "TEST_FAILURE": "NEGATIVE",
+            "ENVIRONMENT_FAILURE": "ENVIRONMENT",
+            "UNKNOWN": "UNKNOWN",
+        }.get(report_outcome)
+        if expected_classification != classification:
+            return empty("INVALID")
+    elif protocol.get("status") != "ABSENT":
+        return empty("INVALID")
+    value = {
+        "status": "VALID",
+        "index": index,
+        "exit_code": exit_code,
+        "classification": classification,
+        "reason": reason,
+        "report_outcome": report_outcome,
+        "report_reason_code": report_reason,
+    }
+    if validate_public_check_observation(value) is None:
+        return empty("INVALID")
+    return value
+
+
+def _assert_public_boundary_marker(
+    marker: Path, *, expected_attempt_id: str, expected_pr_id: str = "P1",
+) -> dict:
+    info = marker.lstat()
+    assert not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode)
+    assert info.st_uid == os.getuid() and info.st_nlink == 1
+    assert info.st_mode & 0o077 == 0
+    assert info.st_size <= 1024
+    payload = json.loads(marker.read_text(encoding="utf-8"))
+    assert payload == {
+        "version": 1,
+        "boundary": "before_verify_admission",
+        "pr_id": expected_pr_id,
+        "attempt_id": expected_attempt_id,
+        "stage": "VERIFY",
+        "operation_id": expected_attempt_id,
+        "operation_phase": "READY",
+        "workload_launched": False,
+    }
+    return payload
+
+
+def _intercept_public_publication(monkeypatch) -> dict[str, object]:
+    observation: dict[str, object] = {"invoked": 0, "calls": []}
+    calls: list[dict] = []
+
+    def publish(self, pr, wt, branch):
+        entry = self.entry(pr["id"])
+        observation["invoked"] = int(observation["invoked"]) + 1
+        calls.append({
+            "stage": entry.get("stage"),
+            "published_head": entry.get("published_head"),
+            "pr_number": entry.get("pr_number"),
+        })
+        observation["calls"] = calls
+        raise engine.publication.PublicationError(
+            "QUALIFICATION_PUBLICATION_INTERCEPTED"
+        )
+    monkeypatch.setattr(engine.DefaultOrchestrator, "publish", publish)
+    return observation
+
+
+def _capture_public_owned_secrets(monkeypatch) -> list[str]:
+    captured: list[str] = []
+    original = PodmanComposeFixtureProvider.await_ready
+
+    def await_ready(provider, handle, context):
+        connection = original(provider, handle, context)
+        for name, value in connection.environment.items():
+            if name.endswith(("_ACCESS_KEY", "_SECRET_KEY")):
+                assert isinstance(value, str) and value
+                captured.append(value)
+        return connection
+
+    monkeypatch.setattr(PodmanComposeFixtureProvider, "await_ready", await_ready)
+    return captured
+
+
+@contextlib.contextmanager
+def _observe_public_native_workflow(monkeypatch, *, observer=None):
+    """Test-only observation around the real public CLI; no production seam."""
+    observed: dict[str, object] = {
+        "orchestrator": None,
+        "coder": None,
+        "results": [],
+        "started": [],
+    }
+    original_coding = engine.DefaultOrchestrator._coding_with_fixtures
+    original_started = engine.DefaultOrchestrator._coding_started
+
+    def coding(self, *args, **kwargs):
+        observed["orchestrator"] = self
+        observed["coder"] = self.coder
+        result = original_coding(self, *args, **kwargs)
+        observed["results"].append(result)
+        return result
+
+    def started(self, pid, child_pid):
+        original_started(self, pid, child_pid)
+        attempt = self.entry(pid).get("execution")
+        if isinstance(attempt, dict) and attempt.get("stage") == "CODE":
+            observed["started"].append(
+                (attempt.get("id"), attempt.get("process")),
+            )
+            if observer is not None:
+                observer.record_admitted(attempt.get("process"), attempt.get("id"))
+
+    monkeypatch.setattr(engine.DefaultOrchestrator, "_coding_with_fixtures", coding)
+    monkeypatch.setattr(engine.DefaultOrchestrator, "_coding_started", started)
+    try:
+        yield observed
+    finally:
+        monkeypatch.setattr(
+            engine.DefaultOrchestrator, "_coding_with_fixtures", original_coding,
+        )
+        monkeypatch.setattr(
+            engine.DefaultOrchestrator, "_coding_started", original_started,
+        )
+
+
+def _public_code_evidence(
+    observed: dict[str, object],
+    *,
+    worktree: Path,
+    nonce: str,
+    helper_command: str,
+    identity: dict[str, str],
+) -> NativeHelperEvidence | None:
+    results = observed.get("results")
+    if not isinstance(results, list) or not results:
+        return None
+    code_result = results[-1]
+    try:
+        return _collect_native_helper_evidence(
+            code_result,
+            adapter_kind=identity["adapter"],
+            attempt_id=getattr(code_result, "attempt_id", "") or "",
+            expected_command=helper_command,
+            expected_nonce=nonce,
+            checkout_root=worktree,
+            expected_identity=identity,
+        )
+    except Exception:
+        return NativeHelperEvidence(
+            False, "UNKNOWN", "UNKNOWN", None, None, None,
+            "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
+        )
+
+
+def _public_workflow_unclassified_failure(
+    *,
+    entry: dict,
+    evidence: NativeHelperEvidence | None,
+    public_failure: dict[str, object] | None = None,
+) -> AssertionError:
+    """Bounded unclassified failure carrying only safe stage/native evidence."""
+    stage = entry.get("stage") if isinstance(entry, dict) else None
+    error = AssertionError(
+        "public workflow did not record the required durable PUBLISH transition",
+    )
+    error.workflow_stage = (
+        stage if isinstance(stage, str) and stage in engine.STAGES
+        else "UNCLASSIFIED"
+    )
+    if evidence is not None:
+        error.native_evidence = _native_evidence_dict(evidence, "NOT_ATTEMPTED")
+    if public_failure is not None:
+        setattr(error, _PUBLIC_FAILURE_ATTRIBUTE, public_failure)
+    return error
+
+
+def _assert_public_publication_boundary(
+    *,
+    entry: dict,
+    publication_observation: dict[str, object],
+    observed: dict[str, object],
+    worktree: Path,
+    nonce: str,
+    helper_command: str,
+    identity: dict[str, str],
+    state_dir: Path | None = None,
+    baseline: dict[str, object] | None = None,
+    output: str = "",
+    stderr_truncated: bool = False,
+    pr_id: str = "P1",
+) -> None:
+    history = entry.get("history", []) if isinstance(entry, dict) else []
+    has_publish = isinstance(history, list) and any(
+        isinstance(item, dict) and item.get("to") == "PUBLISH"
+        for item in history
+    )
+    invoked = publication_observation.get("invoked")
+    calls = publication_observation.get("calls")
+    proper_interception = (
+        invoked == 1
+        and isinstance(calls, list)
+        and len(calls) == 1
+        and isinstance(calls[0], dict)
+        and calls[0].get("stage") == "PUBLISH"
+        and calls[0].get("published_head") is None
+        and calls[0].get("pr_number") is None
+    )
+    if not has_publish or not proper_interception:
+        evidence = _public_code_evidence(
+            observed, worktree=worktree, nonce=nonce,
+            helper_command=helper_command, identity=identity,
+        )
+        public_failure = None
+        if state_dir is not None and baseline is not None:
+            public_failure = _public_workflow_failure_observation(
+                state_dir, pr_id, baseline, output,
+                truncated=stderr_truncated,
+            )
+        raise _public_workflow_unclassified_failure(
+            entry=entry, evidence=evidence,
+            public_failure=public_failure,
+        )
+    assert isinstance(entry, dict)
+    assert entry.get("stage") == "STOPPED", (
+        "publication boundary must end with top-level STOPPED"
+    )
+    assert entry.get("stopped_reason") == (
+        "PublicationError: QUALIFICATION_PUBLICATION_INTERCEPTED"
+    ), "publication boundary must retain the interception stop reason"
+    transitions = [item for item in history if isinstance(item, dict)]
+    publish_transitions = [
+        item for item in transitions if item.get("to") == "PUBLISH"
+    ]
+    assert len(publish_transitions) == 1, (
+        "publication boundary requires exactly one PUBLISH transition"
+    )
+    final_transition = history[-1] if history else None
+    assert (
+        isinstance(final_transition, dict)
+        and final_transition.get("from") == "PUBLISH"
+        and final_transition.get("to") == "STOPPED"
+        and final_transition.get("reason") == (
+            "PublicationError: QUALIFICATION_PUBLICATION_INTERCEPTED"
+        )
+    ), (
+        "publication boundary requires a final PUBLISH-to-STOPPED "
+        "transition for the interception"
+    )
+    execution = entry.get("execution")
+    assert isinstance(execution, dict), (
+        "publication boundary requires the retained execution record"
+    )
+    assert execution.get("stage") == "PUBLISH", (
+        "publication boundary must retain the PUBLISH execution stage"
+    )
+    assert execution.get("status") == "FAILED", (
+        "publication boundary must retain a FAILED PUBLISH execution"
+    )
+    assert parse_workflow_stop_code(
+        output, truncated=stderr_truncated,
+    ) == "QUALIFICATION_PUBLICATION_INTERCEPTED", (
+        "publication boundary requires one exact untruncated interception STOP"
+    )
+    assert entry.get("published_head") is None, (
+        "publication boundary must not record published_head"
+    )
+    assert entry.get("pr_number") is None, (
+        "publication boundary must not record pr_number"
+    )
+
+
+def _validate_public_native_acceptance(
+    *,
+    case: Path,
+    repo,
+    state: Path,
+    entry: dict,
+    coding_id: str,
+    coding_op: dict,
+    coding_records: list[dict],
+    expected_source: str,
+    expected_identity: dict[str, str],
+    nonce: str,
+    helper_command: str,
+    observed: dict[str, object],
+    installed_executable: str,
+    pi_witness: dict[str, str] | None,
+    host_witness: object,
+    secrets: list[str],
+    base_commit: str,
+) -> dict:
+    results = observed.get("results")
+    assert isinstance(results, list) and len(results) == 1
+    code_result = results[0]
+    assert code_result.attempt_id == coding_id
+    assert code_result.adapter == expected_identity["adapter"]
+    assert code_result.model == expected_identity["model"]
+    assert code_result.status == "COMPLETED" and code_result.exit_code == 0
+    assert code_result.tool_calls >= 1
+    audit = json.loads(
+        (state / "attempts" / "P1" / f"{coding_id}.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    assert audit["id"] == coding_id
+    assert audit["stage"] == "CODE"
+    assert audit["launch_state"] == "LAUNCHED"
+    assert audit["process"] == coding_op["workload"]["process"]
+    assert process_status(audit["process"]) == "EXITED"
+    admissions = [
+        item for item in entry.get("step_attempt_admissions", [])
+        if isinstance(item, dict) and item.get("attempt_id") == coding_id
+    ]
+    assert len(admissions) == 1
+    assert admissions[0]["stage"] == "CODE"
+    assert admissions[0]["step"] == "code"
+    assert admissions[0]["number"] == 1
+    assert admissions[0]["agent_identity"] == expected_identity
+    assert entry.get("step_attempt_counts", {}).get("code") == 1
+    assert any(
+        isinstance(item, dict)
+        and item.get("attempt_id") == coding_id
+        and item.get("adapter") == expected_identity["adapter"]
+        and item.get("model") == expected_identity["model"]
+        for item in entry.get("coding_results", [])
+    )
+    worktree = state / "worktrees" / "P1"
+    evidence = _collect_native_helper_evidence(
+        code_result,
+        adapter_kind=expected_identity["adapter"],
+        attempt_id=coding_id,
+        expected_command=helper_command,
+        expected_nonce=nonce,
+        checkout_root=worktree,
+        expected_identity=expected_identity,
+    )
+    process_form = _observed_native_process_form(
+        expected_identity["adapter"], evidence.payload, audit["process"],
+    )
+    try:
+        payload = _require_native_helper_success(
+            evidence,
+            adapter_kind=expected_identity["adapter"],
+            expected_process_identity=audit["process"],
+        )
+        _assert_native_source_scope(
+            GitRepo(worktree), worktree,
+            base_commit=base_commit,
+            expected_source=expected_source,
+            evidence=evidence,
+            adapter_kind=expected_identity["adapter"],
+            expected_process_identity=audit["process"],
+        )
+        assert repo.git("rev-parse", "HEAD").decode("utf-8").strip() == base_commit
+        repo.git(
+            "diff", "--exit-code", "--",
+            "fixture_native_agent_task.py", "fixtures/rustfs/compose.yaml",
+        )
+        pi_fallback = None
+        if expected_identity["adapter"] == "pi":
+            pi_fallback = _pi_fallback_evidence(
+                observed.get("coder"), expected_identity, code_result,
+                case, pi_witness, state_dir=state,
+            )
+        validate_native_agent_receipt(
+            payload,
+            adapter_kind=expected_identity["adapter"],
+            expected_nonce=nonce,
+            records=coding_records,
+            expected_process_identity=audit["process"],
+            expected_executables=(
+                {os.path.realpath(installed_executable)}
+                if expected_identity["adapter"] == "codex" else None
+            ),
+            checkout_root=worktree,
+            secrets=secrets,
+            expected_pi_witness=pi_witness,
+            pi_fallback_evidence=pi_fallback,
+            expected_identity=expected_identity,
+            host_witness=host_witness,
+            expected_attempt_id=coding_id,
+            expected_helper_interpreter=sys.executable,
+            expected_helper_script=str(worktree / "fixture_native_agent_task.py"),
+        )
+        for item, record in zip(payload["fixtures"], coding_records):
+            assert item["fixture_id"] == record["fixture_id"]
+            assert item["endpoint_identity"] == _owned_endpoint(record)
+            _assert_owned_bucket_binding(record, item["bucket"])
+        return payload
+    except AssertionError as error:
+        if not getattr(error, "code", None):
+            error.code = evidence.reason_code or "FIXTURE_OWNERSHIP_INVALID"
+        if not getattr(error, "process_form", None):
+            error.process_form = process_form
+        if not getattr(error, "native_evidence", None):
+            error.native_evidence = _native_evidence_dict(
+                evidence, "NOT_ATTEMPTED",
+            )
+        raise
+
+
+_PUBLIC_OBSERVATION_KEYS = frozenset({
+    "fixture_id", "bucket", "status", "create_status", "head_status",
+    "ordinal",
+})
+_PUBLIC_REASON_TOKEN = re.compile(r"[A-Z][A-Z0-9_]{0,79}")
+
+
+def _assert_public_code_observations(
+    observations: list[dict], sequence_text: str, fixture_ids: list[str],
+) -> list[str]:
+    """Validate only the ordered coding-agent check observations."""
+    assert len(observations) == len(fixture_ids), (
+        "exactly one coding check observation per mandatory check is required"
+    )
+    assert [item.get("fixture_id") for item in observations] == fixture_ids
+    assert [item.get("ordinal") for item in observations] == list(
+        range(1, len(fixture_ids) + 1)
+    )
+    assert sequence_text == "".join(
+        str(index) for index in range(1, len(fixture_ids) + 1)
+    )
+    buckets: list[str] = []
+    for item in observations:
+        assert set(item) == _PUBLIC_OBSERVATION_KEYS
+        assert item["create_status"] in (200, 204)
+        assert item["head_status"] == 200
+        assert item["status"] == item["head_status"]
+        bucket = item["bucket"]
+        assert isinstance(bucket, str) and bucket and "\0" not in bucket
+        buckets.append(bucket)
+    assert len(set(buckets)) == len(buckets)
+    return buckets
+
+
+def _assert_private_verify_artifact_dir(directory: Path) -> None:
+    assert directory.is_absolute()
+    assert str(directory) == os.path.realpath(directory)
+    info = directory.lstat()
+    assert not stat.S_ISLNK(info.st_mode) and stat.S_ISDIR(info.st_mode)
+    assert info.st_uid == os.getuid()
+    assert info.st_mode & 0o077 == 0
+
+
+def _read_public_verify_observation(
+    metadata: dict,
+    *,
+    index: int,
+    expected_fixture_id: str,
+    verify_dir: Path,
+) -> dict:
+    """Read one VERIFY observation only from its pinned check artifact dir."""
+    assert metadata.get("index") == index
+    assert metadata.get("classification") == "PASS"
+    assert type(metadata.get("exit_code")) is int
+    assert metadata["exit_code"] == 0
+    raw_dir = metadata.get("artifact_dir")
+    assert isinstance(raw_dir, str) and raw_dir
+    artifact_dir = Path(raw_dir)
+    assert artifact_dir == verify_dir / f"check-{index}-artifacts"
+    _assert_private_verify_artifact_dir(artifact_dir)
+    protocol = check_artifacts.result(artifact_dir, metadata["exit_code"])
+    assert protocol.get("status") == "VALID"
+    report = protocol.get("report")
+    assert isinstance(report, dict)
+    assert set(report) == {"version", "outcome", "exit_code", "reason_code"}
+    assert type(report["version"]) is int and report["version"] == 1
+    assert report["outcome"] == "PASS"
+    assert type(report["exit_code"]) is int and report["exit_code"] == 0
+    assert isinstance(report["reason_code"], str)
+    assert _PUBLIC_REASON_TOKEN.fullmatch(report["reason_code"])
+    observation_path = artifact_dir / "observation.json"
+    info = observation_path.lstat()
+    assert not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode)
+    assert info.st_uid == os.getuid()
+    assert info.st_nlink == 1
+    assert info.st_mode & 0o077 == 0
+    assert info.st_size <= 16384
+    observation = json.loads(observation_path.read_text(encoding="utf-8"))
+    assert isinstance(observation, dict)
+    assert set(observation) == _PUBLIC_OBSERVATION_KEYS
+    assert observation["fixture_id"] == expected_fixture_id
+    assert observation["ordinal"] == index + 1
+    assert observation["create_status"] in (200, 204)
+    assert observation["head_status"] == 200
+    assert observation["status"] == observation["head_status"]
+    bucket = observation["bucket"]
+    assert isinstance(bucket, str) and bucket and "\0" not in bucket
+    entries = sorted(path.name for path in artifact_dir.iterdir())
+    assert entries == ["observation.json", "result.json"]
+    return observation
+
+
+def _read_public_verify_observations(
+    verify_dir: Path, metadata_paths: list[Path], fixture_ids: list[str],
+) -> list[dict]:
+    assert [path.name for path in metadata_paths] == [
+        f"check-{index}.json" for index in range(len(fixture_ids))
+    ]
+    observations: list[dict] = []
+    for index, (path, fixture_id) in enumerate(
+        zip(metadata_paths, fixture_ids),
+    ):
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+        observations.append(_read_public_verify_observation(
+            metadata, index=index, expected_fixture_id=fixture_id,
+            verify_dir=verify_dir,
+        ))
+    return observations
+
+
+def _assert_public_phase_observations(
+    *,
+    fixture_ids: list[str],
+    coding_records_path: Path,
+    coding_sequence_path: Path,
+    verify_dir: Path,
+) -> tuple[list[str], list[str], list[dict]]:
+    """Validate CODE and VERIFY observations independently by provenance."""
+    coding_observations = _read_jsonl_receipt(coding_records_path)
+    coding_buckets = _assert_public_code_observations(
+        coding_observations,
+        coding_sequence_path.read_text(encoding="utf-8"),
+        fixture_ids,
+    )
+    metadata_paths = sorted(verify_dir.glob("check-*.json"))
+    verify_observations = _read_public_verify_observations(
+        verify_dir, metadata_paths, fixture_ids,
+    )
+    verify_buckets = [item["bucket"] for item in verify_observations]
+    return coding_buckets, verify_buckets, verify_observations
+
+
+def _assert_public_fixture_effects(
+    *,
+    case: Path,
+    repo,
+    state: Path,
+    entry: dict,
+    records_path: Path,
+    sequence: Path,
+    fixture_ids: list[str],
+    expected_source: str,
+    expected_identity: dict[str, str],
+    secrets: list[str],
+    native_validate,
+) -> tuple[str, str]:
+    history = entry.get("history", [])
+    assert any(item.get("to") == "PUBLISH" for item in history)
+    assert entry.get("published_head") is None
+    assert entry.get("pr_number") is None
+    coding_id = entry.get("latest_coding_attempt")
+    verify_id = entry.get("latest_verify_attempt")
+    assert isinstance(coding_id, str) and isinstance(verify_id, str)
+    assert coding_id != verify_id
+    store = FixtureStore(state)
+    coding_op = store.read_operation(coding_id)
+    verify_op = store.read_operation(verify_id)
+    assert coding_op is not None and verify_op is not None
+    assert coding_op["operation_id"] == coding_id
+    assert verify_op["operation_id"] == verify_id
+    coding_records = [store.read_instance(item) for item in coding_op["instance_ids"]]
+    verify_records = [store.read_instance(item) for item in verify_op["instance_ids"]]
+    assert all(record is not None for record in [*coding_records, *verify_records])
+    _assert_owned_operation_records(
+        coding_op, coding_records, fixture_ids, stage="CODE",
+    )
+    _assert_owned_operation_records(
+        verify_op, verify_records, fixture_ids, stage="VERIFY",
+    )
+    for record in [*coding_records, *verify_records]:
+        _assert_owned_resources_absent(record)
+    assert set(coding_op["instance_ids"]).isdisjoint(verify_op["instance_ids"])
+
+    agent_receipt = native_validate(
+        coding_id=coding_id,
+        coding_op=coding_op,
+        coding_records=coding_records,
+    )
+    assert isinstance(agent_receipt, dict)
+    coding_observations = agent_receipt.get("fixtures")
+    assert isinstance(coding_observations, list)
+    assert [item.get("fixture_id") for item in coding_observations] == fixture_ids
+    coding_buckets: list[str] = []
+    for item in coding_observations:
+        assert item.get("create_status") in (200, 204)
+        assert item.get("head_status") == 200
+        bucket = item.get("bucket")
+        assert isinstance(bucket, str) and bucket
+        coding_buckets.append(bucket)
+    verify_dir = state / "artifacts" / "P1" / f"verify-{verify_id}"
+    coding_check_buckets, verify_buckets, _verify_observations = (
+        _assert_public_phase_observations(
+            fixture_ids=fixture_ids,
+            coding_records_path=records_path,
+            coding_sequence_path=sequence,
+            verify_dir=verify_dir,
+        )
+    )
+    assert coding_check_buckets == coding_buckets
+    _assert_public_owned_bucket_bindings(
+        coding_records, verify_records, coding_buckets, verify_buckets,
+    )
+    _assert_public_owned_bucket_oracle_controls(
+        coding_records, verify_records, coding_buckets, verify_buckets,
+    )
+
+    worktree = state / "worktrees" / "P1"
+    assert (worktree / "src" / "qualified.py").read_bytes() == expected_source.encode("utf-8")
+    assert len(secrets) == 4 * len(fixture_ids)
+    assert len(set(secrets)) == len(secrets)
+    _assert_secrets_not_persisted(
+        secrets, state, _private_receipt_dir(case / "public-receipts"),
+    )
+    return coding_id, verify_id
+
+
+def _run_public_installed_workflow(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    name: str,
+    identity: dict[str, str],
+) -> None:
+    assert_runtime()
+    case = tmp_path / name
+    repo, remote = _public_disposable_repo(case)
+    try:
+        specs = {
+            "rustfs": spec_for("rustfs", export_prefix="RUSTFS_"),
+            "edge": spec_for("edge", export_prefix="EDGE_"),
+        }
+        for spec in specs.values():
+            for export_name in spec.exports:
+                monkeypatch.delenv(export_name, raising=False)
+        for control in ("CODEGRINDER_FIXTURE_PROBE_MARKER", "CODEGRINDER_FIXTURE_PROBE_URL"):
+            monkeypatch.delenv(control, raising=False)
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(ROOT / "tests"), str(ROOT / "src")]))
+        monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+        stale_artifacts = case / "stale-check-artifacts"
+        monkeypatch.setenv("CODEGRINDER_CHECK_ARTIFACT_DIR", str(stale_artifacts))
+        state_home = case / "state-home"
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+
+        config = case / "grind.toml"
+        roadmap = case / "roadmap.md"
+        guide = case / "guide.md"
+        state, worktree = _public_workflow_paths(repo.root, roadmap)
+        assert not worktree.exists() and not (state / "state.json").exists()
+        nonce = os.urandom(16).hex()
+        expected_source = f'QUALIFIED = "{nonce}"\n'
+        helper_command = _public_native_helper_command(worktree, nonce)
+        records = case / "public-check-records.jsonl"
+        sequence = case / "public-check-sequence"
+        checks = []
+        for index, (fixture_id, prefix) in enumerate(
+            (("rustfs", "RUSTFS_"), ("edge", "EDGE_")), start=1,
+        ):
+            script = _public_check_script(
+                case / f"check-{fixture_id}.py", fixture_id=fixture_id, prefix=prefix,
+                nonce=nonce, records=records, sequence=sequence, label=str(index),
+                check_mode=_PUBLIC_CHECK_MODE_TWO,
+            )
+            checks.append(f"{sys.executable} {script}")
+        prompts = case / "prompts"
+        _write_public_prompt_templates(
+            prompts, adapter_kind=identity["adapter"], nonce=nonce,
+            helper_command=helper_command, plan_ready=True,
+            check_mode=_PUBLIC_CHECK_MODE_TWO,
+        )
+        guide.write_text("Follow the roadmap and supplemental prompt templates exactly.\n", encoding="utf-8")
+        _write_public_config(
+            config, fixtures=[("rustfs", "RUSTFS_"), ("edge", "EDGE_")],
+            code_identity=identity, prompts_dir=prompts,
+        )
+        _write_public_roadmap(
+            roadmap, adapter_kind=identity["adapter"], nonce=nonce,
+            helper_command=helper_command, fixtures=["rustfs", "edge"],
+            checks=checks, check_mode=_PUBLIC_CHECK_MODE_TWO,
+        )
+        base_commit = repo.git("rev-parse", "HEAD").decode("utf-8").strip()
+        installed_executable = _resolve_installed_cli(identity["adapter"], case)
+        pi_witness = (
+            resolve_installed_pi_witness(installed_executable)
+            if identity["adapter"] == "pi" else None
+        )
+        publication_observation = _intercept_public_publication(monkeypatch)
+        secrets = _capture_public_owned_secrets(monkeypatch)
+        observer = None
+        if identity["adapter"] == "codex":
+            observer = _CodexHostWitnessObserver(
+                checkout_root=worktree,
+                helper_script=worktree / "fixture_native_agent_task.py",
+                nonce=nonce,
+                interpreter=sys.executable,
+                secrets=secrets,
+            )
+        host_witness = None
+        observed = None
+        monkeypatch.chdir(repo.root)
+        run_baseline = _public_workflow_baseline(state, "P1")
+        try:
+            with _observe_public_native_workflow(monkeypatch, observer=observer) as observed:
+                stdout, stderr = _BoundedCapture(), _BoundedCapture()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    result = cli.main([
+                        "run", "--pr", "P1", "--conf", str(config),
+                        "-r", str(roadmap), "-g", str(guide),
+                    ])
+                run_stderr = stderr.getvalue()
+                run_stderr_truncated = stderr.truncated()
+        finally:
+            if observer is not None:
+                observer.stop_and_join()
+                host_witness = observer.witness()
+        state_file = state / "state.json"
+        entry = (
+            json.loads(state_file.read_text(encoding="utf-8"))["prs"]["P1"]
+            if state_file.is_file() else {}
+        )
+        _assert_public_publication_boundary(
+            entry=entry, publication_observation=publication_observation,
+            observed=observed, worktree=worktree, nonce=nonce,
+            helper_command=helper_command, identity=identity,
+            state_dir=state, baseline=run_baseline, output=run_stderr,
+            stderr_truncated=run_stderr_truncated, pr_id="P1",
+        )
+        assert result == 2, "public run must stop at the intercepted publication boundary"
+        assert isinstance(observed, dict)
+
+        def native_validate(*, coding_id, coding_op, coding_records):
+            return _validate_public_native_acceptance(
+                case=case, repo=repo, state=state, entry=entry,
+                coding_id=coding_id, coding_op=coding_op,
+                coding_records=coding_records,
+                expected_source=expected_source, expected_identity=identity,
+                nonce=nonce, helper_command=helper_command, observed=observed,
+                installed_executable=installed_executable,
+                pi_witness=pi_witness, host_witness=host_witness,
+                secrets=secrets, base_commit=base_commit,
+            )
+
+        _assert_public_fixture_effects(
+            case=case, repo=repo, state=state, entry=entry,
+            records_path=records, sequence=sequence,
+            fixture_ids=["rustfs", "edge"], expected_source=expected_source,
+            expected_identity=identity, secrets=secrets,
+            native_validate=native_validate,
+        )
+    finally:
+        shutil.rmtree(remote, ignore_errors=True)
+
+
+def test_p23_public_run_installed_codex(tmp_path, monkeypatch):
+    _run_public_installed_workflow(
+        tmp_path, monkeypatch, name="p23-codex",
+        identity={
+            "adapter": "codex", "model": "gpt-6-sol", "reasoning_effort": "high",
+        },
+    )
+
+
+def test_p24_public_run_installed_pi(tmp_path, monkeypatch):
+    _run_public_installed_workflow(
+        tmp_path, monkeypatch, name="p24-pi",
+        identity={
+            "adapter": "pi", "provider": "deepseek",
+            "model": "deepseek-flash", "reasoning_effort": "high",
+        },
+    )
+
+
+def test_p25_public_resume_retained_and_crash_continuation(tmp_path, monkeypatch):
+    assert_runtime()
+    case = tmp_path / "p25"
+    repo, remote = _public_disposable_repo(case)
+    try:
+        specs = {
+            "rustfs": spec_for("rustfs", export_prefix="RUSTFS_"),
+            "edge": spec_for("edge", export_prefix="EDGE_"),
+        }
+        for spec in specs.values():
+            for export_name in spec.exports:
+                monkeypatch.delenv(export_name, raising=False)
+        for control in ("CODEGRINDER_FIXTURE_PROBE_MARKER", "CODEGRINDER_FIXTURE_PROBE_URL"):
+            monkeypatch.delenv(control, raising=False)
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(ROOT / "tests"), str(ROOT / "src")]))
+        monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+        monkeypatch.setenv(
+            "CODEGRINDER_CHECK_ARTIFACT_DIR", str(case / "stale-check-artifacts"),
+        )
+        monkeypatch.setenv("XDG_STATE_HOME", str(case / "state-home"))
+        identity = {
+            "adapter": "codex", "model": "gpt-6-sol", "reasoning_effort": "high",
+        }
+        config = case / "grind.toml"
+        roadmap = case / "roadmap.md"
+        guide = case / "guide.md"
+        state, worktree = _public_workflow_paths(repo.root, roadmap)
+        assert not worktree.exists() and not (state / "state.json").exists()
+        nonce = os.urandom(16).hex()
+        expected_source = f'QUALIFIED = "{nonce}"\n'
+        helper_command = _public_native_helper_command(worktree, nonce)
+        records = case / "resume-check-records.jsonl"
+        sequence = case / "resume-check-sequence"
+        checks = []
+        for index, (fixture_id, prefix) in enumerate(
+            (("rustfs", "RUSTFS_"), ("edge", "EDGE_")), start=1,
+        ):
+            script = _public_check_script(
+                case / f"resume-check-{fixture_id}.py", fixture_id=fixture_id,
+                prefix=prefix, nonce=nonce, records=records, sequence=sequence,
+                label=str(index), check_mode=_PUBLIC_CHECK_MODE_TWO,
+            )
+            checks.append(f"{sys.executable} {script}")
+        prompts = case / "prompts"
+        _write_public_prompt_templates(
+            prompts, adapter_kind=identity["adapter"], nonce=nonce,
+            helper_command=helper_command, plan_ready=False,
+            check_mode=_PUBLIC_CHECK_MODE_TWO,
+        )
+        guide.write_text("Follow the roadmap and supplemental prompt templates exactly.\n", encoding="utf-8")
+        _write_public_config(
+            config, fixtures=[("rustfs", "RUSTFS_"), ("edge", "EDGE_")],
+            code_identity=identity, prompts_dir=prompts,
+        )
+        _write_public_roadmap(
+            roadmap, adapter_kind=identity["adapter"], nonce=nonce,
+            helper_command=helper_command, fixtures=["rustfs"], checks=checks,
+            check_mode=_PUBLIC_CHECK_MODE_TWO,
+        )
+        base_commit = repo.git("rev-parse", "HEAD").decode("utf-8").strip()
+        installed_executable = _resolve_installed_cli(identity["adapter"], case)
+        publication_observation = _intercept_public_publication(monkeypatch)
+        original_lookup = engine.publication.lookup_pr
+        monkeypatch.setattr(engine.publication, "lookup_pr", lambda *a, **k: None)
+        secrets = _capture_public_owned_secrets(monkeypatch)
+        observer = _CodexHostWitnessObserver(
+            checkout_root=worktree,
+            helper_script=worktree / "fixture_native_agent_task.py",
+            nonce=nonce,
+            interpreter=sys.executable,
+            secrets=secrets,
+        )
+        host_witness = None
+        observed = None
+        monkeypatch.chdir(repo.root)
+        try:
+            with _observe_public_native_workflow(monkeypatch, observer=observer) as observed:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    first = cli.main(
+                        _p25_initial_run_command(config, roadmap, guide),
+                    )
+                assert first == 2
+                entry = json.loads(
+                    (state / "state.json").read_text(encoding="utf-8"),
+                )["prs"]["P1"]
+                assert entry["stage"] == "STOPPED"
+                assert str(entry.get("stopped_reason", "")).startswith("PLANNING_BLOCKED:")
+                assert entry["fixture_selection"] == {
+                    "version": 1, "cli_additions": ["edge"],
+                    "effective": ["rustfs", "edge"],
+                }
+                assert not entry.get("latest_coding_attempt")
+
+                _write_public_prompt_templates(
+                    prompts, adapter_kind=identity["adapter"], nonce=nonce,
+                    helper_command=helper_command, plan_ready=True,
+                    check_mode=_PUBLIC_CHECK_MODE_TWO,
+                )
+                resume_baseline = _public_workflow_baseline(state, "P1")
+                resume_stdout = _BoundedCapture()
+                resume_stderr = _BoundedCapture()
+                with contextlib.redirect_stdout(resume_stdout), contextlib.redirect_stderr(resume_stderr):
+                    resumed = cli.main([
+                        "resume", "--pr", "P1",
+                        "--prompt",
+                        "Correct the plan and proceed with the qualified implementation. The initial "
+                        "--fixtures edge addition was durably admitted for this PR Cycle; the authoritative "
+                        "fixture requirements block in the planner prompt supplies the validated current selection.",
+                        "--conf", str(config), "-r", str(roadmap), "-g", str(guide),
+                    ])
+                resume_stderr_output = resume_stderr.getvalue()
+                resume_stderr_truncated = resume_stderr.truncated()
+        finally:
+            observer.stop_and_join()
+            host_witness = observer.witness()
+        entry = json.loads((state / "state.json").read_text(encoding="utf-8"))["prs"]["P1"]
+        _assert_public_publication_boundary(
+            entry=entry, publication_observation=publication_observation,
+            observed=observed, worktree=worktree, nonce=nonce,
+            helper_command=helper_command, identity=identity,
+            state_dir=state, baseline=resume_baseline,
+            output=resume_stderr_output,
+            stderr_truncated=resume_stderr_truncated, pr_id="P1",
+        )
+        assert resumed == 2
+        assert entry["fixture_selection"] == {
+            "version": 1, "cli_additions": ["edge"],
+            "effective": ["rustfs", "edge"],
+        }
+        assert any(
+            isinstance(item, dict) and item.get("stage") == "PLAN"
+            for item in entry.get("resume_prompts", [])
+        )
+        assert isinstance(observed, dict)
+
+        def native_validate_p25(*, coding_id, coding_op, coding_records):
+            return _validate_public_native_acceptance(
+                case=case, repo=repo, state=state, entry=entry,
+                coding_id=coding_id, coding_op=coding_op,
+                coding_records=coding_records,
+                expected_source=expected_source, expected_identity=identity,
+                nonce=nonce, helper_command=helper_command, observed=observed,
+                installed_executable=installed_executable,
+                pi_witness=None, host_witness=host_witness,
+                secrets=secrets, base_commit=base_commit,
+            )
+
+        _assert_public_fixture_effects(
+            case=case, repo=repo, state=state, entry=entry,
+            records_path=records, sequence=sequence,
+            fixture_ids=["rustfs", "edge"], expected_source=expected_source,
+            expected_identity=identity, secrets=secrets,
+            native_validate=native_validate_p25,
+        )
+        monkeypatch.setattr(engine.publication, "lookup_pr", original_lookup)
+    finally:
+        shutil.rmtree(remote, ignore_errors=True)
+
+    # Separate ordinary run continuation after a durable public interruption:
+    # the crashed VERIFY attempt is reconciled and continued by public ``run``.
+    crash_case = tmp_path / "p25-crash"
+    crash_repo, crash_remote = _public_disposable_repo(
+        crash_case, with_helper=True,
+    )
+    crash_state: Path | None = None
+    crash_worktree: Path | None = None
+    old_id: str | None = None
+    public_invocation: dict[str, object] | None = None
+    try:
+        specs = {
+            "rustfs": spec_for("rustfs", export_prefix="RUSTFS_"),
+            "edge": spec_for("edge", export_prefix="EDGE_"),
+        }
+        for spec in specs.values():
+            for export_name in spec.exports:
+                monkeypatch.delenv(export_name, raising=False)
+        for control in ("CODEGRINDER_FIXTURE_PROBE_MARKER", "CODEGRINDER_FIXTURE_PROBE_URL"):
+            monkeypatch.delenv(control, raising=False)
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(ROOT / "tests"), str(ROOT / "src")]))
+        monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+        monkeypatch.setenv(
+            "CODEGRINDER_CHECK_ARTIFACT_DIR",
+            str(crash_case / "stale-check-artifacts"),
+        )
+        monkeypatch.setenv("XDG_STATE_HOME", str(crash_case / "state-home"))
+        identity = {
+            "adapter": "codex", "model": "gpt-6-sol", "reasoning_effort": "high",
+        }
+        crash_config = crash_case / "grind.toml"
+        crash_roadmap = crash_case / "roadmap.md"
+        crash_guide = crash_case / "guide.md"
+        crash_state, crash_worktree = _public_workflow_paths(
+            crash_repo.root, crash_roadmap,
+        )
+        assert not crash_worktree.exists() and not (crash_state / "state.json").exists()
+        nonce = os.urandom(16).hex()
+        expected_source = f'QUALIFIED = "{nonce}"\n'
+        helper_command = _public_native_helper_command(crash_worktree, nonce)
+        receipts = _private_receipt_dir(crash_case / "receipts")
+        records = receipts / "check-records.jsonl"
+        sequence = receipts / "check-sequence"
+        checks: list[str] = []
+        check_paths: list[Path] = []
+        for index, (fixture_id, prefix) in enumerate(
+            (("rustfs", "RUSTFS_"), ("edge", "EDGE_")), start=1,
+        ):
+            script = _public_check_script(
+                crash_case / f"check-{fixture_id}.py", fixture_id=fixture_id,
+                prefix=prefix, nonce=nonce, records=records, sequence=sequence,
+                label=str(index), check_mode=_PUBLIC_CHECK_MODE_TWO,
+            )
+            check_paths.append(script)
+            checks.append(f"{sys.executable} {script}")
+        prompts = crash_case / "prompts"
+        _write_public_prompt_templates(
+            prompts, adapter_kind=identity["adapter"], nonce=nonce,
+            helper_command=helper_command, plan_ready=True,
+            check_mode=_PUBLIC_CHECK_MODE_TWO,
+        )
+        crash_guide.write_text(
+            "Follow the roadmap and supplemental prompt templates exactly.\n",
+            encoding="utf-8",
+        )
+        _write_public_config(
+            crash_config, fixtures=[("rustfs", "RUSTFS_"), ("edge", "EDGE_")],
+            code_identity=identity, prompts_dir=prompts,
+        )
+        _write_public_roadmap(
+            crash_roadmap, adapter_kind=identity["adapter"], nonce=nonce,
+            helper_command=helper_command, fixtures=["rustfs", "edge"],
+            checks=checks, check_mode=_PUBLIC_CHECK_MODE_TWO,
+        )
+        base_commit = crash_repo.git("rev-parse", "HEAD").decode("utf-8").strip()
+        input_paths = [
+            crash_config, crash_roadmap, crash_guide,
+            *_public_prompt_files(prompts), *check_paths,
+        ]
+        before_inputs = _public_input_digests(input_paths)
+        remote_refs_before = subprocess.run(
+            ["git", "-C", str(crash_remote), "for-each-ref"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+
+        boundary_marker = receipts / "before-verify-admission"
+        checkpoint_diagnostic = new_child_diagnostic_path(crash_case)
+        child = _run_public_child(
+            crash_repo.root, crash_config, crash_roadmap, crash_guide,
+            fault="signal_before_verify_admission",
+            marker=boundary_marker, diagnostic_path=checkpoint_diagnostic,
+        )
+        _require_public_workflow_interrupt(child.returncode, checkpoint_diagnostic)
+        checkpoint_state = json.loads(
+            (crash_state / "state.json").read_text(encoding="utf-8"),
+        )
+        checkpoint_entry = checkpoint_state["prs"]["P1"]
+        old_execution = checkpoint_entry["execution"]
+        old_id = old_execution["id"]
+        _assert_public_boundary_marker(
+            boundary_marker, expected_attempt_id=old_id,
+        )
+        _require_public_workflow_interrupt(
+            child.returncode, checkpoint_diagnostic,
+            expected_attempt_id=old_id,
+        )
+        assert old_execution["stage"] == "VERIFY"
+        assert old_execution["status"] == "RUNNING"
+        assert old_execution["launch_state"] == "NOT_STARTED"
+        assert old_execution["process"] is None
+        assert "fixture_verify_admission" not in old_execution
+        assert PENDING_KEY not in old_execution
+        assert checkpoint_entry["attempt_counter"] == 3
+        assert all(
+            item.get("to") != "PUBLISH"
+            for item in checkpoint_entry.get("history", [])
+        )
+        assert checkpoint_entry.get("published_head") is None
+        assert checkpoint_entry.get("pr_number") is None
+        _assert_no_check_metadata(
+            crash_state / "artifacts" / "P1" / f"verify-{old_id}",
+        )
+        assert (crash_worktree / "src" / "qualified.py").read_bytes() == (
+            expected_source.encode("utf-8")
+        )
+        changed, _status = _repo_changed_paths(GitRepo(crash_worktree))
+        assert changed == {"src/qualified.py"}
+        crash_store = FixtureStore(crash_state)
+        old_operation = crash_store.read_operation(old_id)
+        assert isinstance(old_operation, dict)
+        assert old_operation["operation_id"] == old_id
+        assert old_operation["stage"] == "VERIFY"
+        assert old_operation["phase"] == FixturePhase.CLEANED.value
+        assert old_operation["workload"] == {"launched": False, "process": None}
+        assert old_operation["error"]["code"] == "FIXTURE_INTERRUPTED"
+        old_records = [
+            crash_store.read_instance(item)
+            for item in old_operation["instance_ids"]
+        ]
+        assert all(isinstance(record, dict) for record in old_records)
+        validate_cleaned_operation(crash_store, old_operation)
+        for record in old_records:
+            _assert_owned_resources_absent(record)
+        # CODE ran first and its two mandatory checks completed as ordinary
+        # coding observations before the interrupted VERIFY admission.
+        coding_before = _read_jsonl_receipt(records)
+        assert len(coding_before) == 2
+        assert sequence.read_text(encoding="utf-8") == "12"
+        assert _public_input_digests(input_paths) == before_inputs
+        assert crash_repo.git("rev-parse", "HEAD").decode("utf-8").strip() == base_commit
+
+        publication_observation = _intercept_public_publication(monkeypatch)
+        original_lookup = engine.publication.lookup_pr
+        monkeypatch.setattr(engine.publication, "lookup_pr", lambda *a, **k: None)
+        monkeypatch.setenv(
+            "CODEGRINDER_CHECK_ARTIFACT_DIR",
+            str(crash_case / "stale-check-artifacts"),
+        )
+        monkeypatch.chdir(crash_repo.root)
+        continued_baseline = _public_workflow_baseline(crash_state, "P1")
+        bounded_out = _BoundedCapture()
+        bounded_err = _BoundedCapture()
+        invocation_observer = PublicInvocationObserver(
+            case="P25", subcase="CRASH_CONTINUATION", command="RUN", pr_id="P1",
+            config_path=crash_config, roadmap_path=crash_roadmap,
+            guide_path=crash_guide, expected_state_dir=crash_state,
+            expected_repo=crash_repo.root,
+            expected_fixtures=("rustfs", "edge"),
+        )
+        try:
+            with contextlib.redirect_stdout(bounded_out), contextlib.redirect_stderr(bounded_err):
+                with invocation_observer:
+                    continued = cli.main(
+                        _p25_crash_continuation_command(
+                            crash_config, crash_roadmap, crash_guide,
+                        ),
+                    )
+                    invocation_observer.record_return(continued)
+            public_invocation = invocation_observer.payload_or_unavailable()
+        except BaseException as exc:
+            public_invocation = invocation_observer.payload_or_unavailable()
+            _attach_public_invocation(exc, public_invocation)
+            raise
+        finally:
+            monkeypatch.setattr(engine.publication, "lookup_pr", original_lookup)
+        assert continued == 2
+        continued_stderr = bounded_err.getvalue()
+        continued_stderr_truncated = bounded_err.truncated()
+        exact_code = parse_workflow_stop_code(
+            continued_stderr, truncated=continued_stderr_truncated,
+        )
+        assert _public_input_digests(input_paths) == before_inputs
+        final = json.loads(
+            (crash_state / "state.json").read_text(encoding="utf-8"),
+        )
+        final_entry = final["prs"]["P1"]
+        try:
+            _assert_public_publication_boundary(
+                entry=final_entry, publication_observation=publication_observation,
+                observed={}, worktree=crash_worktree, nonce=nonce,
+                helper_command=helper_command, identity=identity,
+                state_dir=crash_state, baseline=continued_baseline,
+                output=continued_stderr,
+                stderr_truncated=continued_stderr_truncated, pr_id="P1",
+            )
+        except AssertionError as exc:
+            if exact_code in FIXTURE_ERROR_CODES and not getattr(exc, "code", None):
+                setattr(exc, "code", exact_code)
+            raise
+        assert exact_code == "QUALIFICATION_PUBLICATION_INTERCEPTED"
+        assert final_entry.get("published_head") is None
+        assert final_entry.get("pr_number") is None
+        assert subprocess.run(
+            ["git", "-C", str(crash_remote), "for-each-ref"],
+            capture_output=True, text=True, check=True,
+        ).stdout == remote_refs_before
+        assert crash_repo.git("rev-parse", "HEAD").decode("utf-8").strip() == base_commit
+        assert GitRepo(crash_worktree).git(
+            "rev-parse", "HEAD",
+        ).decode("utf-8").strip() == base_commit
+
+        coding_id = final_entry.get("latest_coding_attempt")
+        verify_id = final_entry.get("latest_verify_attempt")
+        assert isinstance(coding_id, str) and coding_id != old_id
+        assert isinstance(verify_id, str) and verify_id != old_id
+        assert verify_id != coding_id
+        publish_execution = final_entry.get("execution")
+        assert isinstance(publish_execution, dict)
+        publish_id = publish_execution.get("id")
+        assert isinstance(publish_id, str) and publish_id
+        assert publish_execution.get("stage") == "PUBLISH"
+        assert publish_execution.get("status") == "FAILED"
+        assert publish_id not in {old_id, coding_id, verify_id}
+        publish_audit = json.loads(
+            (crash_state / "attempts" / "P1" / f"{publish_id}.json")
+            .read_text(encoding="utf-8"),
+        )
+        assert publish_audit == publish_execution
+        assert publish_audit.get("id") == publish_id
+        assert publish_audit.get("stage") == "PUBLISH"
+        assert publish_audit.get("status") == "FAILED"
+        publish_result = publish_audit.get("step_result")
+        assert isinstance(publish_result, dict)
+        assert publish_result.get("attempt_id") == publish_id
+        assert publish_result.get("stage") == "PUBLISH"
+        assert publish_result.get("execution_status") == "FAILED"
+        assert publish_result.get("functional_outcome") is None
+        assert publish_result.get("verdict") is None
+        assert publish_result.get("failure_category") == "PROTOCOL"
+        assert publish_result.get("error_code") == (
+            "QUALIFICATION_PUBLICATION_INTERCEPTED"
+        )
+        assert publish_audit.get("reason_code") == (
+            "QUALIFICATION_PUBLICATION_INTERCEPTED"
+        )
+        assert final_entry.get("last_step_result") == publish_result
+        assert [
+            item for item in final_entry.get("step_results", [])
+            if isinstance(item, dict) and item.get("attempt_id") == publish_id
+        ] == [publish_result]
+        old_audit = json.loads(
+            (crash_state / "attempts" / "P1" / f"{old_id}.json")
+            .read_text(encoding="utf-8"),
+        )
+        assert old_audit["id"] == old_id
+        assert old_audit["stage"] == "VERIFY"
+        assert old_audit["status"] == "INTERRUPTED"
+        assert old_audit["recovery"]["decision"] == "SAFE_STEP_RETRY"
+        assert old_audit["launch_state"] == "NOT_STARTED"
+        assert old_audit["process"] is None
+        _assert_no_check_metadata(
+            crash_state / "artifacts" / "P1" / f"verify-{old_id}",
+        )
+        assert old_operation == crash_store.read_operation(old_id)
+        verify_operations = []
+        for path in crash_store.operation_paths():
+            operation = json.loads(path.read_text(encoding="utf-8"))
+            if operation.get("stage") == "VERIFY":
+                verify_operations.append(operation["operation_id"])
+        assert sorted(verify_operations) == sorted([old_id, verify_id])
+
+        coding_operation = crash_store.read_operation(coding_id)
+        verify_operation = crash_store.read_operation(verify_id)
+        assert isinstance(coding_operation, dict)
+        assert isinstance(verify_operation, dict)
+        coding_records = [
+            crash_store.read_instance(item)
+            for item in coding_operation["instance_ids"]
+        ]
+        verify_records = [
+            crash_store.read_instance(item)
+            for item in verify_operation["instance_ids"]
+        ]
+        assert all(
+            isinstance(record, dict)
+            for record in [*coding_records, *verify_records]
+        )
+        _assert_owned_operation_records(
+            coding_operation, coding_records, ["rustfs", "edge"], stage="CODE",
+        )
+        _assert_owned_operation_records(
+            verify_operation, verify_records, ["rustfs", "edge"], stage="VERIFY",
+        )
+        assert set(coding_operation["instance_ids"]).isdisjoint(
+            verify_operation["instance_ids"],
+        )
+        assert set(coding_operation["instance_ids"]).isdisjoint(
+            old_operation["instance_ids"],
+        )
+        for record in [*coding_records, *verify_records]:
+            _assert_owned_resources_absent(record)
+        verify_dir = crash_state / "artifacts" / "P1" / f"verify-{verify_id}"
+        coding_buckets, verify_buckets, _verify_observations = (
+            _assert_public_phase_observations(
+                fixture_ids=["rustfs", "edge"],
+                coding_records_path=records,
+                coding_sequence_path=sequence,
+                verify_dir=verify_dir,
+            )
+        )
+        assert sequence.read_text(encoding="utf-8") == "12"
+        _assert_public_owned_bucket_bindings(
+            coding_records, verify_records, coding_buckets, verify_buckets,
+        )
+        _assert_public_owned_bucket_oracle_controls(
+            coding_records, verify_records, coding_buckets, verify_buckets,
+        )
+        assert (crash_worktree / "src" / "qualified.py").read_bytes() == (
+            expected_source.encode("utf-8")
+        )
+        final_changed, _final_status = _repo_changed_paths(GitRepo(crash_worktree))
+        assert final_changed == {"src/qualified.py"}
+    finally:
+        original_error = sys.exc_info()[1]
+        if (
+            isinstance(original_error, BaseException)
+            and public_invocation is not None
+            and not hasattr(original_error, _PUBLIC_INVOCATION_ATTRIBUTE)
+        ):
+            _attach_public_invocation(original_error, public_invocation)
+        cleanup_error: BaseException | None = None
+        try:
+            if crash_state is not None and (crash_state / "state.json").exists():
+                saved_state = json.loads(
+                    (crash_state / "state.json").read_text(encoding="utf-8"),
+                )
+                saved_entry = saved_state.get("prs", {}).get("P1", {})
+                if saved_entry.get("stage") == "VERIFY":
+                    _cleanup_workflow_after_case(
+                        crash_case, None, expected_attempt_id=old_id,
+                        state_dir=crash_state,
+                    )
+        except BaseException as exc:
+            cleanup_error = exc
+        try:
+            if crash_worktree is not None:
+                _forget_worktree(
+                    crash_repo.root, "P1", worktree=crash_worktree,
+                )
+        except BaseException as exc:
+            if cleanup_error is None:
+                cleanup_error = exc
+        shutil.rmtree(crash_remote, ignore_errors=True)
+        _raise_preserving_primary(original_error, cleanup_error)
+
+
+def _external_bucket_toml(fixture_id: str, prefix: str) -> list[str]:
+    names = [prefix + suffix for suffix in ("ENDPOINT", "REGION", "ACCESS_KEY", "SECRET_KEY")]
+    return [
+        f"[fixtures.{fixture_id}]",
+        'provider = "external"',
+        "startup_timeout_seconds = 60",
+        f"[fixtures.{fixture_id}.settings]",
+        "environment = [" + ", ".join(json.dumps(name) for name in names) + "]",
+        f'isolation = {{ mode = "s3-bucket", namespace_export = "{prefix}BUCKET" }}',
+        f"[fixtures.{fixture_id}.readiness]",
+        'type = "s3"',
+        'health_path = "/health"',
+        f'endpoint = "${{env.{prefix}ENDPOINT}}"',
+        f'region = "${{env.{prefix}REGION}}"',
+        f'access_key = "${{env.{prefix}ACCESS_KEY}}"',
+        f'secret_key = "${{env.{prefix}SECRET_KEY}}"',
+        f"[fixtures.{fixture_id}.exports]",
+        f'{prefix}ENDPOINT = "${{env.{prefix}ENDPOINT}}"',
+        f'{prefix}REGION = "${{env.{prefix}REGION}}"',
+        f'{prefix}BUCKET = "${{namespace}}"',
+        f'{prefix}ACCESS_KEY = "${{env.{prefix}ACCESS_KEY}}"',
+        f'{prefix}SECRET_KEY = "${{env.{prefix}SECRET_KEY}}"',
+        "",
+    ]
+
+
+def _minimal_roadmap(path: Path) -> None:
+    path.write_text(
+        "\n".join([
+            "# Public standalone qualification roadmap",
+            "",
+            "version: 2",
+            "roadmap-revision: standalone-e2e",
+            "base-branch: main",
+            "command-timeout-seconds: 120",
+            "merge-mode: manual",
+            "required-checks:",
+            "- tests",
+            "",
+            "## P1: Standalone qualification",
+            "",
+            "### Goal",
+            "Standalone fixture qualification.",
+            "",
+            "### Dependencies",
+            "- none",
+            "",
+            "### Acceptance",
+            "- Standalone commands remain separate from workflow state.",
+            "",
+            "### Allowed Paths",
+            "- src/**",
+            "",
+            "### Checks",
+            "- true",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+
+
+def test_p26_public_borrowed_rustfs_fresh_namespace_and_controls(tmp_path, monkeypatch):
+    assert_runtime()
+    harness = HarnessRustFS()
+    try:
+        harness.start()
+        case = tmp_path / "p26"
+        repo, remote = _public_disposable_repo(case, with_helper=False)
+        try:
+            roadmap = case / "roadmap.md"
+            _minimal_roadmap(roadmap)
+            config = case / "grind.toml"
+            config.write_text(
+                "[plan.roadmap]\npath = " + json.dumps(str(roadmap)) + "\n"
+                + "\n".join(_external_bucket_toml("borrowed", "P26_")),
+                encoding="utf-8",
+            )
+            ambient = {
+                "P26_ENDPOINT": harness.endpoint,
+                "P26_REGION": "us-east-1",
+                "P26_ACCESS_KEY": harness.access_key,
+                "P26_SECRET_KEY": harness.secret_key,
+            }
+            for name, value in ambient.items():
+                monkeypatch.setenv(name, value)
+            state_home = case / "standalone-home"
+            monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+            monkeypatch.chdir(repo.root)
+            namespaces = []
+            store = StandaloneStore(standalone_state_directory(repo.root))
+            for _index in range(2):
+                before_paths = set(store.operation_paths())
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    assert cli.main(["fixtures", "check", "borrowed", "--conf", str(config)]) == 0
+                assert "STATUS: CHECKED" in out.getvalue()
+                new_paths = set(store.operation_paths()) - before_paths
+                assert len(new_paths) == 1
+                operation = json.loads(next(iter(new_paths)).read_text(encoding="utf-8"))
+                record = store.read_instance(operation["instance_ids"][0])
+                assert operation["purpose"] == PURPOSE_CHECK
+                assert operation["phase"] == "CLEANED"
+                assert record["cleanup"]["disposition"] == "BORROWED_RELEASED"
+                assert record["namespace"].startswith("cg-")
+                namespaces.append(record["namespace"])
+            assert len(set(namespaces)) == 2
+            client = IndependentS3(
+                harness.endpoint, "us-east-1", harness.access_key, harness.secret_key,
+            )
+            assert client.list_buckets() == ()
+            service_proofs = tuple(harness.proofs)
+            for proof in service_proofs:
+                assert _recheck(proof) is not None
+
+            # Wrong credentials fail closed without administering the service.
+            secret = "wrong-" + "0" * 40
+            monkeypatch.setenv("P26_SECRET_KEY", secret)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                assert cli.main(["fixtures", "check", "borrowed", "--conf", str(config)]) == 2
+            assert "FIXTURE_READINESS_FAILED" in err.getvalue()
+            assert secret not in err.getvalue()
+            for path in store.operation_paths() + store.instance_paths():
+                if path.is_file():
+                    assert secret not in path.read_text(encoding="utf-8")
+            assert client.list_buckets() == ()
+            for proof in service_proofs:
+                assert _recheck(proof) is not None
+
+            # Occupied namespace control with real borrowed RustFS: a proven
+            # existing bucket refuses readiness and is never destroyed.
+            monkeypatch.setenv("P26_SECRET_KEY", ambient["P26_SECRET_KEY"])
+            occupied = "cg-" + "a" * 32
+            assert client.create_bucket(occupied) in (200, 204)
+            spec = parse_fixture_specs({
+                "borrowed": {
+                    "provider": "external",
+                    "settings": {
+                        "environment": ["P26_ENDPOINT", "P26_REGION", "P26_ACCESS_KEY", "P26_SECRET_KEY"],
+                        "isolation": {"mode": "s3-bucket", "namespace_export": "P26_BUCKET"},
+                    },
+                    "readiness": {
+                        "type": "s3", "health_path": "/health",
+                        "endpoint": "${env.P26_ENDPOINT}",
+                        "region": "${env.P26_REGION}",
+                        "access_key": "${env.P26_ACCESS_KEY}",
+                        "secret_key": "${env.P26_SECRET_KEY}",
+                    },
+                    "exports": {
+                        "P26_ENDPOINT": "${env.P26_ENDPOINT}",
+                        "P26_REGION": "${env.P26_REGION}",
+                        "P26_BUCKET": "${namespace}",
+                        "P26_ACCESS_KEY": "${env.P26_ACCESS_KEY}",
+                        "P26_SECRET_KEY": "${env.P26_SECRET_KEY}",
+                    },
+                },
+            })["borrowed"]
+            occupied_state = case / "occupied-state"
+            provider = ExternalFixtureProvider()
+            registry = FixtureRegistry({"external": provider}, v2_only={"external"})
+            manager = FixtureManager(state_dir=occupied_state, registry=registry)
+            monkeypatch.setattr(manager.store, "new_instance_id", lambda reserved=None: "a" * 32)
+            with engine.single_runner(occupied_state):
+                with pytest.raises(FixtureLifecycleError) as exc:
+                    manager.prepare_v2(
+                        operation_id="P26-OCCUPIED-CODE", pr_id="P26", stage="CODE",
+                        fixture_ids=["borrowed"], specs={"borrowed": spec},
+                        selection=repo.selection(), ambient=dict(ambient),
+                    )
+            assert exc.value.code == "FIXTURE_READINESS_FAILED"
+            assert client.head_bucket(occupied) == 200
+            assert harness.alive()
+            for proof in service_proofs:
+                assert _recheck(proof) is not None
+        finally:
+            shutil.rmtree(remote, ignore_errors=True)
+    finally:
+        harness.cleanup()
+
+
+def test_p27_public_standalone_owned_lifecycle_and_noninterference(tmp_path, monkeypatch):
+    assert_runtime()
+    case = tmp_path / "p27"
+    repo, remote = _public_disposable_repo(case, with_helper=False)
+    started_operation = None
+    try:
+        roadmap = case / "roadmap.md"
+        _minimal_roadmap(roadmap)
+        config = case / "grind.toml"
+        config.write_text(
+            "[plan.roadmap]\npath = " + json.dumps(str(roadmap)) + "\n"
+            + "\n".join(_public_fixture_tables([("rustfs", "RUSTFS_")])),
+            encoding="utf-8",
+        )
+        state_home = case / "standalone-home"
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        monkeypatch.chdir(repo.root)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            assert cli.main(["fixtures", "check", "rustfs", "--conf", str(config)]) == 0
+        assert "STATUS: CHECKED" in out.getvalue()
+        check_store = StandaloneStore(standalone_state_directory(repo.root))
+        check_paths = check_store.operation_paths()
+        check_op = json.loads(check_paths[-1].read_text(encoding="utf-8"))
+        check_record = check_store.read_instance(check_op["instance_ids"][0])
+        assert check_op["purpose"] == PURPOSE_CHECK
+        assert check_op["phase"] == "CLEANED"
+        _assert_owned_resources_absent(check_record)
+
+        store = StandaloneStore(standalone_state_directory(repo.root))
+        before_start_paths = set(store.operation_paths())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            assert cli.main(["fixtures", "start", "rustfs", "--conf", str(config)]) == 0
+        assert "STATUS: STARTED" in out.getvalue()
+        new_start_paths = set(store.operation_paths()) - before_start_paths
+        assert len(new_start_paths) == 1
+        start_op = json.loads(next(iter(new_start_paths)).read_text(encoding="utf-8"))
+        started_operation = start_op["operation_id"]
+        start_record = store.read_instance(start_op["instance_ids"][0])
+        assert start_op["purpose"] == PURPOSE_START
+        assert start_op["phase"] == "READY"
+        binding = start_record["binding"]
+        names = [
+            ("container", binding["container_name"]),
+            ("network", binding["network_name"]),
+            ("volume", binding["volume_name"]),
+        ]
+        for kind, name in names:
+            assert exists(kind, name) == 0
+
+        # A fresh public status observes saved/live state without acquiring a
+        # lease or mutating the journal.
+        operation_paths = store.operation_paths()
+        before = {path: path.read_bytes() for path in operation_paths}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            assert cli.main(["fixtures", "status", "--conf", str(config)]) == 0
+        assert "fixture=rustfs" in out.getvalue()
+        assert "saved_phase=READY" in out.getvalue()
+        assert "live=READY" in out.getvalue()
+        assert {path: path.read_bytes() for path in store.operation_paths()} == before
+        assert not (state_home / "workflow").exists()
+
+        # Restart through the public CLI with edited current TOML: saved pins
+        # still authorize status and stop.
+        config.write_text(
+            "[plan.roadmap]\npath = " + json.dumps(str(roadmap)) + "\n"
+            + "\n".join(_public_fixture_tables([("rustfs", "RUSTFS_")]))
+            .replace("RUSTFS_BUCKET", "EDITED_RUSTFS_BUCKET"),
+            encoding="utf-8",
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            assert cli.main(["fixtures", "status", "--conf", str(config)]) == 0
+        assert "saved_phase=READY" in out.getvalue()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(config)]) == 0
+        assert store.read_operation(started_operation)["phase"] == "CLEANED"
+        assert store.read_instance(start_record["instance_id"])["phase"] == "CLEANED"
+        started_operation = None
+        for kind, name in names:
+            assert exists(kind, name) == 1
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(config)]) == 0
+    finally:
+        if started_operation is not None:
+            try:
+                store = StandaloneStore(standalone_state_directory(repo.root))
+                operation = store.read_operation(started_operation)
+                if operation is not None:
+                    for instance_id in operation["instance_ids"]:
+                        record = store.read_instance(instance_id)
+                        if record is not None:
+                            cleanup_proved(capture_provider_proofs(record))
+            except Exception:
+                pass
+        shutil.rmtree(remote, ignore_errors=True)
+
+
+def _p28_public_standalone_cancellation(
+    tmp_path: Path, monkeypatch, *, label: str, fault: str,
+) -> None:
+    case = tmp_path / label
+    repo, remote = _public_disposable_repo(case, with_helper=False)
+    foreign = None
+    try:
+        roadmap = case / "roadmap.md"
+        _minimal_roadmap(roadmap)
+        config = case / "grind.toml"
+        config.write_text(
+            "[plan.roadmap]\npath = " + json.dumps(str(roadmap)) + "\n"
+            + "\n".join(_public_fixture_tables([("rustfs", "RUSTFS_")])),
+            encoding="utf-8",
+        )
+        state_home = case / "standalone-home"
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        foreign = create_test_resource(
+            "volume", f"cg-foreign-p28-{label}-{unique_suffix()}",
+        )
+        child_script = case / "public-cancel-child.py"
+        child_script.write_text(textwrap.dedent(f"""\
+            import os, signal, sys
+            sys.path.insert(0, {str(ROOT / "tests")!r})
+            sys.path.insert(0, {str(ROOT / "src")!r})
+            from codegrinder import cli
+            from codegrinder.fixture_podman import PodmanComposeFixtureProvider
+            from codegrinder.fixture_standalone import StandaloneStore
+            fault = sys.argv[1]
+            if fault == "before_provider_effect":
+                def provision(self, spec, context):
+                    os.kill(os.getpid(), signal.SIGINT)
+                    raise AssertionError("cancellation was not delivered")
+                PodmanComposeFixtureProvider.provision = provision
+            elif fault == "after_owned_start":
+                original = StandaloneStore.write_operation
+                def write_operation(self, operation):
+                    original(self, operation)
+                    if (
+                        operation.get("purpose") == "STANDALONE_START"
+                        and operation.get("phase") == "READY"
+                    ):
+                        os.kill(os.getpid(), signal.SIGINT)
+                        raise AssertionError("cancellation was not delivered")
+                StandaloneStore.write_operation = write_operation
+            raise SystemExit(cli.main([
+                "fixtures", "start", "rustfs", "--conf", {str(config)!r},
+            ]))
+        """), encoding="utf-8")
+        environment = dict(os.environ)
+        environment["XDG_STATE_HOME"] = str(state_home)
+        environment["PYTHONPATH"] = os.pathsep.join([
+            str(ROOT / "tests"), str(ROOT / "src"),
+        ])
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        child = subprocess.run(
+            [sys.executable, str(child_script), fault],
+            cwd=repo.root, env=environment,
+            capture_output=True, text=True, timeout=300,
+        )
+        assert child.returncode == 130, (
+            child.returncode, child.stdout[-500:], child.stderr[-1000:],
+        )
+        store = StandaloneStore(standalone_state_directory(repo.root))
+        paths = store.operation_paths()
+        assert len(paths) == 1
+        operation = json.loads(paths[0].read_text(encoding="utf-8"))
+        record = store.read_instance(operation["instance_ids"][0])
+        assert operation["purpose"] == PURPOSE_START
+        binding = _owned_binding_names(record)
+        if fault == "before_provider_effect":
+            assert operation["phase"] == FixturePhase.CLEANED.value
+            assert operation["error"]["code"] == "FIXTURE_INTERRUPTED"
+            assert record["phase"] == FixturePhase.CLEANED.value
+            for kind, name in binding.items():
+                assert exists(kind, name) == 1
+        else:
+            assert operation["phase"] == FixturePhase.READY.value
+            assert record["phase"] == FixturePhase.READY.value
+            for kind, name in binding.items():
+                assert exists(kind, name) == 0
+            monkeypatch.chdir(repo.root)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                assert cli.main(["fixtures", "status", "--conf", str(config)]) == 0
+            assert "saved_phase=READY" in out.getvalue()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(config)]) == 0
+            assert store.read_operation(operation["operation_id"])["phase"] == FixturePhase.CLEANED.value
+            assert store.read_instance(record["instance_id"])["phase"] == FixturePhase.CLEANED.value
+            for kind, name in binding.items():
+                assert exists(kind, name) == 1
+        children = sorted(path.name for path in (state_home / "codegrinder").iterdir())
+        assert children == ["standalone"], children
+        assert _recheck(foreign) is not None
+    finally:
+        cleanup_error: BaseException | None = None
+        if foreign is not None:
+            try:
+                cleanup_proved((foreign,))
+            except BaseException as exc:
+                cleanup_error = exc
+        shutil.rmtree(remote, ignore_errors=True)
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
+def _p28_parent_public_invocation(
+    *, invocation_id: str, state: Path, expected_next_id: str,
+    diagnostic_path: Path, actual_exit_code: object,
+    marker_status: str, marker_attempt_id: str | None,
+    signal_sent: bool, signal_target_current: bool,
+) -> dict[str, object]:
+    child_invocation = None
+    if type(actual_exit_code) is int and -255 <= actual_exit_code <= 255:
+        try:
+            first = read_child_diagnostic(
+                diagnostic_path, expected_exit_code=actual_exit_code,
+            )
+            second = read_child_diagnostic(
+                diagnostic_path, expected_exit_code=actual_exit_code,
+            )
+        except ChildDiagnosticError:
+            first = second = None
+        if (
+            first is not None and second is not None
+            and first.status == "AVAILABLE"
+            and second.status == "AVAILABLE"
+            and first.payload() == second.payload()
+        ):
+            child_invocation = second.public_invocation
+    after_summary = public_state_summary(
+        state, "P1", expected_next_id, ("rustfs", "edge"),
+    )
+    return combine_parent_child_invocation(
+        child_invocation,
+        invocation_id=invocation_id,
+        actual_exit_code=actual_exit_code,
+        after_summary=after_summary,
+        expected_fixtures=("rustfs", "edge"),
+        pr_id="P1",
+        expected_next_attempt_id=expected_next_id,
+        marker_status=marker_status,
+        marker_attempt_id=marker_attempt_id,
+        signal_sent=signal_sent,
+        signal_target_current=signal_target_current,
+    )
+
+
+def _p28_public_workflow_cancellation(
+    tmp_path: Path, monkeypatch, *, label: str,
+) -> None:
+    case = tmp_path / label
+    repo, remote = _public_disposable_repo(case, with_helper=True)
+    foreign = None
+    child = None
+    attempt_id: str | None = None
+    state: Path | None = None
+    worktree: Path | None = None
+    invocation_id: str | None = None
+    expected_new_id: str | None = None
+    diagnostic_path: Path | None = None
+    signal_sent = False
+    post_signal_public_invocation: dict[str, object] | None = None
+    try:
+        specs = {
+            "rustfs": spec_for("rustfs", export_prefix="RUSTFS_"),
+            "edge": spec_for("edge", export_prefix="EDGE_"),
+        }
+        for spec in specs.values():
+            for export_name in spec.exports:
+                monkeypatch.delenv(export_name, raising=False)
+        for control in ("CODEGRINDER_FIXTURE_PROBE_MARKER", "CODEGRINDER_FIXTURE_PROBE_URL"):
+            monkeypatch.delenv(control, raising=False)
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(ROOT / "tests"), str(ROOT / "src")]))
+        monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+        monkeypatch.setenv("XDG_STATE_HOME", str(case / "state-home"))
+        monkeypatch.setenv(
+            "CODEGRINDER_CHECK_ARTIFACT_DIR", str(case / "stale-check-artifacts"),
+        )
+        identity = {
+            "adapter": "codex", "model": "gpt-6-sol", "reasoning_effort": "high",
+        }
+        config = case / "grind.toml"
+        roadmap = case / "roadmap.md"
+        guide = case / "guide.md"
+        state, worktree = _public_workflow_paths(repo.root, roadmap)
+        assert not worktree.exists() and not (state / "state.json").exists()
+        nonce = os.urandom(16).hex()
+        expected_source = f'QUALIFIED = "{nonce}"\n'
+        helper_command = _public_native_helper_command(worktree, nonce)
+        receipts = _private_receipt_dir(case / "receipts")
+        marker = receipts / "check-start"
+        records = receipts / "check-records.jsonl"
+        sequence = receipts / "check-sequence"
+        boundary_marker = receipts / "before-verify-admission"
+        check = _public_check_script(
+            case / "check.py", fixture_id="rustfs", prefix="RUSTFS_",
+            nonce=nonce, records=records, sequence=sequence, label="1",
+            check_mode=_PUBLIC_CHECK_MODE_HELD, hold_marker=marker,
+        )
+        checks = [f"{sys.executable} {check}"]
+        prompts = case / "prompts"
+        _write_public_prompt_templates(
+            prompts, adapter_kind=identity["adapter"], nonce=nonce,
+            helper_command=helper_command, plan_ready=True,
+            check_mode=_PUBLIC_CHECK_MODE_HELD,
+        )
+        guide.write_text(
+            "Follow the roadmap and supplemental prompt templates exactly.\n",
+            encoding="utf-8",
+        )
+        _write_public_config(
+            config, fixtures=[("rustfs", "RUSTFS_"), ("edge", "EDGE_")],
+            code_identity=identity, prompts_dir=prompts,
+        )
+        _write_public_roadmap(
+            roadmap, adapter_kind=identity["adapter"], nonce=nonce,
+            helper_command=helper_command, fixtures=["rustfs", "edge"],
+            checks=checks, check_mode=_PUBLIC_CHECK_MODE_HELD,
+        )
+        base_commit = repo.git("rev-parse", "HEAD").decode("utf-8").strip()
+        input_paths = [
+            config, roadmap, guide, check, *_public_prompt_files(prompts),
+        ]
+        before_inputs = _public_input_digests(input_paths)
+
+        checkpoint_diagnostic = new_child_diagnostic_path(case)
+        checkpoint_baseline = _public_workflow_baseline(state, "P1")
+        checkpoint_child = _run_public_child(
+            repo.root, config, roadmap, guide,
+            fault="signal_before_verify_admission",
+            marker=boundary_marker, diagnostic_path=checkpoint_diagnostic,
+        )
+        _require_public_workflow_interrupt(
+            checkpoint_child.returncode, checkpoint_diagnostic,
+            plan_state_dir=state, plan_baseline=checkpoint_baseline,
+        )
+        initial = json.loads((state / "state.json").read_text(encoding="utf-8"))
+        initial_entry = initial["prs"]["P1"]
+        old_execution = initial_entry["execution"]
+        old_id = old_execution["id"]
+        _assert_public_boundary_marker(
+            boundary_marker, expected_attempt_id=old_id,
+        )
+        _require_public_workflow_interrupt(
+            checkpoint_child.returncode, checkpoint_diagnostic,
+            expected_attempt_id=old_id,
+        )
+        assert initial_entry["attempt_counter"] == 3
+        assert old_execution["stage"] == "VERIFY"
+        assert old_execution["status"] == "RUNNING"
+        assert old_execution["launch_state"] == "NOT_STARTED"
+        assert old_execution["process"] is None
+        assert "fixture_verify_admission" not in old_execution
+        assert PENDING_KEY not in old_execution
+        assert all(
+            item.get("to") != "PUBLISH"
+            for item in initial_entry.get("history", [])
+        )
+        assert not marker.exists()
+        assert (worktree / "src" / "qualified.py").read_bytes() == (
+            expected_source.encode("utf-8")
+        )
+        changed, _status = _repo_changed_paths(GitRepo(worktree))
+        assert changed == {"src/qualified.py"}
+        store = FixtureStore(state)
+        coding_id = initial_entry.get("latest_coding_attempt")
+        assert isinstance(coding_id, str) and coding_id != old_id
+        coding_operation = store.read_operation(coding_id)
+        assert isinstance(coding_operation, dict)
+        coding_records = [
+            store.read_instance(item)
+            for item in coding_operation["instance_ids"]
+        ]
+        assert all(isinstance(record, dict) for record in coding_records)
+        _assert_owned_operation_records(
+            coding_operation, coding_records, ["rustfs", "edge"], stage="CODE",
+        )
+        for record in coding_records:
+            _assert_owned_resources_absent(record)
+        coding_observations = _read_jsonl_receipt(records)
+        assert len(coding_observations) == 1
+        assert sequence.read_text(encoding="utf-8") == "1"
+        _assert_owned_bucket_binding(
+            coding_records[0], coding_observations[0]["bucket"],
+        )
+        old_operation = store.read_operation(old_id)
+        assert isinstance(old_operation, dict)
+        assert old_operation["operation_id"] == old_id
+        assert old_operation["stage"] == "VERIFY"
+        assert old_operation["phase"] == FixturePhase.CLEANED.value
+        assert old_operation["workload"] == {"launched": False, "process": None}
+        assert old_operation["error"]["code"] == "FIXTURE_INTERRUPTED"
+        old_records = [
+            store.read_instance(item)
+            for item in old_operation["instance_ids"]
+        ]
+        assert all(isinstance(record, dict) for record in old_records)
+        validate_cleaned_operation(store, old_operation)
+        for record in old_records:
+            _assert_owned_resources_absent(record)
+        _assert_no_check_metadata(state / "artifacts" / "P1" / f"verify-{old_id}")
+        assert _public_input_digests(input_paths) == before_inputs
+        assert repo.git("rev-parse", "HEAD").decode("utf-8").strip() == base_commit
+
+        foreign = create_test_resource(
+            "volume", f"cg-foreign-p28-workflow-{unique_suffix()}",
+        )
+        sentinel = case / "publication-sentinel"
+        diagnostic_path = new_child_diagnostic_path(case)
+        baseline = _workflow_state_baseline(case, state_dir=state)
+        assert not marker.exists()
+        expected_new_id = f"P1-{initial_entry['attempt_counter'] + 1:08d}"
+        invocation_id = os.urandom(16).hex()
+        child = _start_public_child(
+            repo.root, config, roadmap, guide,
+            diagnostic_path=diagnostic_path, sentinel=sentinel,
+            invocation_id=invocation_id,
+            invocation_fixtures="rustfs,edge",
+            ordinary_run=True,
+        )
+        observed_id, process_identity_value, operation, record = (
+            _wait_workflow_launch_and_marker(
+                case, marker, child, timeout=300.0,
+                expected_attempt_id=expected_new_id,
+                state_dir=state, baseline_state=baseline,
+                public_invocation_id=invocation_id,
+                public_invocation_fixtures=("rustfs", "edge"),
+                public_invocation_expected_next_id=expected_new_id,
+            )
+        )
+        attempt_id = observed_id
+        assert observed_id == expected_new_id and observed_id != old_id
+        entry = json.loads((state / "state.json").read_text(encoding="utf-8"))["prs"]["P1"]
+        assert entry["attempt_counter"] == initial_entry["attempt_counter"] + 1
+        assert entry["execution"]["id"] == observed_id
+        assert entry["execution"]["launch_state"] == "LAUNCHED"
+        assert entry["execution"]["process"] == process_identity_value
+        assert operation["operation_id"] == observed_id
+        assert operation["stage"] == "VERIFY"
+        assert operation["workload"] == {
+            "launched": True, "process": process_identity_value,
+        }
+        assert process_status(process_identity_value) == "ACTIVE"
+        assert all(
+            item.get("to") != "PUBLISH" for item in entry.get("history", [])
+        )
+        assert not sentinel.exists()
+        assert not entry.get("published_head")
+        assert _recheck(foreign) is not None
+        verify_operation = store.read_operation(observed_id)
+        assert isinstance(verify_operation, dict)
+        verify_records = [
+            store.read_instance(item)
+            for item in verify_operation["instance_ids"]
+        ]
+        assert all(isinstance(item, dict) for item in verify_records)
+        verify_rustfs = next(
+            item for item in verify_records if item["fixture_id"] == "rustfs"
+        )
+        verify_dir = state / "artifacts" / "P1" / f"verify-{observed_id}"
+        artifact_dir = verify_dir / "check-0-artifacts"
+        observation_path = artifact_dir / "observation.json"
+        info = observation_path.lstat()
+        assert not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode)
+        assert info.st_uid == os.getuid() and info.st_nlink == 1
+        assert info.st_mode & 0o077 == 0 and info.st_size <= 16384
+        verify_observation = json.loads(
+            observation_path.read_text(encoding="utf-8"),
+        )
+        assert set(verify_observation) == _PUBLIC_OBSERVATION_KEYS
+        assert verify_observation["fixture_id"] == "rustfs"
+        assert verify_observation["ordinal"] == 1
+        assert verify_observation["create_status"] in (200, 204)
+        assert verify_observation["head_status"] == 200
+        assert verify_observation["status"] == verify_observation["head_status"]
+        _assert_owned_bucket_binding(
+            verify_rustfs, verify_observation["bucket"],
+            prior_record=coding_records[0],
+        )
+        assert not (artifact_dir / "result.json").exists()
+        assert len(_read_jsonl_receipt(records)) == 1
+        assert sequence.read_text(encoding="utf-8") == "1"
+        assert _public_input_digests(input_paths) == before_inputs
+
+        os.kill(child.pid, signal.SIGINT)
+        signal_sent = True
+        child.communicate(timeout=180)
+        post_signal_public_invocation = _p28_parent_public_invocation(
+            invocation_id=invocation_id,
+            state=state,
+            expected_next_id=expected_new_id,
+            diagnostic_path=diagnostic_path,
+            actual_exit_code=child.returncode,
+            marker_status="FRESH_LIVE",
+            marker_attempt_id=attempt_id,
+            signal_sent=signal_sent,
+            signal_target_current=signal_sent and attempt_id is not None,
+        )
+        _require_public_workflow_interrupt(
+            child.returncode, diagnostic_path,
+            expected_attempt_id=attempt_id,
+        )
+        assert not sentinel.exists()
+        child_diagnostic = read_child_diagnostic(
+            diagnostic_path, expected_exit_code=130,
+        )
+        assert child_diagnostic.status == "AVAILABLE"
+        assert child_diagnostic.record_type == "return"
+        assert child_diagnostic.child_exit_code == 130
+        assert child_diagnostic.workflow_stage == "VERIFY"
+        assert child_diagnostic.attempt_id == attempt_id
+        entry_after = json.loads(
+            (state / "state.json").read_text(encoding="utf-8"),
+        )["prs"]["P1"]
+        assert entry_after["execution"]["id"] == attempt_id
+        assert entry_after["execution"]["status"] == "RUNNING"
+        assert entry_after["execution"]["launch_state"] == "LAUNCHED"
+        assert entry_after["execution"]["process"] == process_identity_value
+        assert entry_after["attempt_counter"] == entry["attempt_counter"]
+        assert all(
+            item.get("to") != "PUBLISH" for item in entry_after.get("history", [])
+        )
+        assert not entry_after.get("published_head")
+        assert not entry_after.get("pr_number")
+        operation_after = store.read_operation(attempt_id)
+        assert operation_after is not None
+        assert operation_after["operation_id"] == attempt_id
+        assert operation_after["workload"] == {
+            "launched": True, "process": process_identity_value,
+        }
+        records_after = [
+            store.read_instance(item)
+            for item in operation_after["instance_ids"]
+        ]
+        assert all(isinstance(item, dict) for item in records_after)
+        rustfs_after = next(
+            item for item in records_after if item["fixture_id"] == "rustfs"
+        )
+        status = process_status(process_identity_value)
+        if operation_after["phase"] == FixturePhase.CLEANED.value:
+            assert status == "EXITED"
+            _assert_owned_operation_records(
+                operation_after, records_after, ["rustfs", "edge"],
+                stage="VERIFY",
+            )
+            for item in records_after:
+                _assert_owned_resources_absent(item)
+        else:
+            assert operation_after["phase"] in {
+                FixturePhase.UNCERTAIN.value,
+                FixturePhase.CLEANUP_PENDING.value,
+                FixturePhase.ACTIVE.value,
+                FixturePhase.QUIESCING.value,
+            }
+            assert status in {"EXITED", "ACTIVE", "UNKNOWN"}
+            if status == "ACTIVE":
+                assert operation_after["phase"] in {
+                    FixturePhase.ACTIVE.value, FixturePhase.QUIESCING.value,
+                }
+        assert observation_path.is_file()
+        assert not (artifact_dir / "result.json").exists()
+        assert len(_read_jsonl_receipt(records)) == 1
+        assert sequence.read_text(encoding="utf-8") == "1"
+        _assert_owned_bucket_binding(
+            rustfs_after, verify_observation["bucket"],
+            prior_record=coding_records[0],
+        )
+        assert _public_input_digests(input_paths) == before_inputs
+        assert _recheck(foreign) is not None
+    finally:
+        original_error = sys.exc_info()[1]
+        if (
+            isinstance(original_error, BaseException)
+            and not hasattr(original_error, _PUBLIC_INVOCATION_ATTRIBUTE)
+            and invocation_id is not None
+            and state is not None
+            and diagnostic_path is not None
+            and expected_new_id is not None
+            and child is not None
+            and child.poll() is not None
+        ):
+            if post_signal_public_invocation is None:
+                post_signal_public_invocation = _p28_parent_public_invocation(
+                    invocation_id=invocation_id,
+                    state=state,
+                    expected_next_id=expected_new_id,
+                    diagnostic_path=diagnostic_path,
+                    actual_exit_code=child.returncode,
+                    marker_status=(
+                        "FRESH_LIVE" if attempt_id is not None else "MISSING"
+                    ),
+                    marker_attempt_id=attempt_id,
+                    signal_sent=signal_sent and attempt_id is not None,
+                    signal_target_current=signal_sent and attempt_id is not None,
+                )
+            _attach_public_invocation(
+                original_error, post_signal_public_invocation,
+            )
+        cleanup_error: BaseException | None = None
+        try:
+            if (
+                state is not None
+                and state.joinpath("state.json").exists()
+            ):
+                _cleanup_workflow_after_case(
+                    case, child, expected_attempt_id=attempt_id,
+                    state_dir=state, allow_pre_verify_plan_stop=True,
+                )
+        except BaseException as exc:
+            cleanup_error = exc
+        try:
+            if worktree is not None:
+                _forget_worktree(
+                    repo.root, "P1", worktree=worktree,
+                )
+        except BaseException as exc:
+            if cleanup_error is None:
+                cleanup_error = exc
+        if foreign is not None:
+            try:
+                cleanup_proved((foreign,))
+            except BaseException as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+        shutil.rmtree(remote, ignore_errors=True)
+        _raise_preserving_primary(original_error, cleanup_error)
+
+
+def test_p28_public_cancellation_crash_reconciliation_refusals(tmp_path, monkeypatch):
+    assert_runtime()
+    case = tmp_path / "p28"
+    repo, remote = _public_disposable_repo(case, with_helper=False)
+    foreign_id: str | None = None
+    owned_proofs = None
+    try:
+        roadmap = case / "roadmap.md"
+        _minimal_roadmap(roadmap)
+        config = case / "grind.toml"
+        config.write_text(
+            "[plan.roadmap]\npath = " + json.dumps(str(roadmap)) + "\n"
+            + "\n".join(_public_fixture_tables([("rustfs", "RUSTFS_")])),
+            encoding="utf-8",
+        )
+        state_home = case / "standalone-home"
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+        state = standalone_state_directory(repo.root)
+        ports = unique_ports(2)
+        child = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "tests" / "fixture_standalone_crash_child.py"),
+                "--state", str(state), "--repo", str(repo.root),
+                "--fixture-id", "rustfs", "--fault", "receipt",
+                "--ports", ",".join(str(port) for port in ports),
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=300,
+        )
+        assert child.returncode == 73
+        store = StandaloneStore(state)
+        crashed_path = store.operation_paths()[-1]
+        crashed = json.loads(crashed_path.read_text(encoding="utf-8"))
+        crashed_id = crashed["operation_id"]
+        crashed_record = store.read_instance(crashed["instance_ids"][0])
+        assert crashed["phase"] in {"INTENT", "READY", "CLEANUP_PENDING", "UNCERTAIN"} or crashed_record["phase"] in {
+            "PROVISIONED", "READY", "INTENT",
+        }
+
+        # Public start reconciles the crashed operation, then starts a fresh
+        # independent instance.
+        monkeypatch.chdir(repo.root)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            assert cli.main(["fixtures", "start", "rustfs", "--conf", str(config)]) == 0
+        assert "STATUS: STARTED" in out.getvalue()
+        old = store.read_operation(crashed_id)
+        assert old is not None and old["phase"] == "CLEANED"
+        assert store.read_instance(crashed_record["instance_id"])["phase"] == "CLEANED"
+        _assert_owned_resources_absent(store.read_instance(crashed_record["instance_id"]))
+        new_paths = set(store.operation_paths()) - {crashed_path}
+        assert len(new_paths) == 1
+        new_operation = json.loads(next(iter(new_paths)).read_text(encoding="utf-8"))
+        new_id = new_operation["operation_id"]
+        new_record = store.read_instance(new_operation["instance_ids"][0])
+        assert new_id != crashed_id
+        assert new_record["operation_id"] == new_id
+        assert crashed_record["operation_id"] == crashed_id
+        assert new_record["instance_id"] != crashed_record["instance_id"]
+        assert new_record["instance_id"] not in old["instance_ids"]
+        assert crashed_record["instance_id"] not in new_operation["instance_ids"]
+        assert new_record["phase"] == "READY"
+        assert new_record["namespace"] is None
+        assert crashed_record["namespace"] is None
+        _assert_owned_bucket_binding(
+            new_record, "cg-" + new_record["instance_id"],
+            prior_record=crashed_record,
+        )
+        old_binding = _owned_binding_names(crashed_record)
+        new_binding = _owned_binding_names(new_record)
+        assert new_binding == {
+            "container": f"cg-{new_record['instance_id']}-rustfs",
+            "network": f"cg-{new_record['instance_id']}-net",
+            "volume": f"cg-{new_record['instance_id']}-rustfs-data",
+        }
+        assert old_binding == {
+            "container": f"cg-{crashed_record['instance_id']}-rustfs",
+            "network": f"cg-{crashed_record['instance_id']}-net",
+            "volume": f"cg-{crashed_record['instance_id']}-rustfs-data",
+        }
+        assert set(new_binding.values()).isdisjoint(old_binding.values())
+        with pytest.raises(AssertionError):
+            _assert_public_owned_bucket_bindings(
+                [new_record, dict(new_record)],
+                [],
+                [
+                    "cg-" + new_record["instance_id"],
+                    "cg-" + new_record["instance_id"],
+                ],
+                [],
+            )
+        for kind, name in new_binding.items():
+            assert exists(kind, name) == 0, f"new owned {kind} is not present"
+        owned_proofs = capture_provider_proofs(new_record)
+        binding = new_record["binding"]
+        foreign_name = f"cg-foreign-p28-{unique_suffix()}-container"
+        image_id = image_identity()["Id"]
+        created = podman(
+            "create", "--name", foreign_name,
+            "--network", binding["network_name"],
+            "--volume", f"{binding['volume_name']}:/data/rustfs0",
+            "--label", "codegrinder.test.fixture=p28-foreign",
+            "--label", "codegrinder.test.kind=container",
+            image_id,
+        )
+        foreign_id = created.stdout.strip()
+        assert foreign_id
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(config)]) == 2
+        assert "FIXTURE_" in err.getvalue()
+        saved = store.read_instance(new_record["instance_id"])
+        assert saved["phase"] in {"UNCERTAIN", "CLEANUP_PENDING"}
+        assert saved["phase"] != "CLEANED"
+        assert exists("container", foreign_id) == 0
+        assert exists("container", binding["container_name"]) == 0
+        assert exists("network", binding["network_name"]) == 0
+        assert exists("volume", binding["volume_name"]) == 0
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert cli.main([
+                "fixtures", "stop", "missing", "--conf", str(config),
+            ]) == 2
+        assert "FIXTURE_OPERATION_NOT_FOUND" in err.getvalue()
+    finally:
+        if foreign_id is not None:
+            podman("rm", "-f", foreign_id, check=False)
+        if owned_proofs is not None:
+            cleanup_proved(owned_proofs)
+        shutil.rmtree(remote, ignore_errors=True)
+
+    _p28_public_standalone_cancellation(
+        tmp_path, monkeypatch, label="p28-cancel-before-effect",
+        fault="before_provider_effect",
+    )
+    _p28_public_standalone_cancellation(
+        tmp_path, monkeypatch, label="p28-cancel-after-start",
+        fault="after_owned_start",
+    )
+    _p28_public_workflow_cancellation(
+        tmp_path, monkeypatch, label="p28-cancel-workflow",
+    )
+
+
+def test_p29_public_fail_closed_guards_and_secret_free_diagnostics(tmp_path, monkeypatch):
+    assert_runtime()
+    harness = HarnessRustFS()
+    try:
+        harness.start()
+        case = tmp_path / "p29"
+        repo, remote = _public_disposable_repo(case, with_helper=False)
+        try:
+            roadmap = case / "roadmap.md"
+            _minimal_roadmap(roadmap)
+            state_home = case / "standalone-home"
+            monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+            monkeypatch.chdir(repo.root)
+
+            # Unsupported provider configuration fails before any state.
+            bad_conf = case / "bad-provider.toml"
+            bad_conf.write_text(
+                "[plan.roadmap]\npath = " + json.dumps(str(roadmap)) + "\n"
+                '[fixtures.bad]\nprovider = "unsupported"\n',
+                encoding="utf-8",
+            )
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                assert cli.main(["fixtures", "check", "bad", "--conf", str(bad_conf)]) == 2
+            assert "FIXTURE_CONFIG_INVALID" in err.getvalue()
+            assert not state_home.exists()
+
+            # Missing declaration is refused before source selection or effects.
+            good_conf = case / "good.toml"
+            good_conf.write_text(
+                "[plan.roadmap]\npath = " + json.dumps(str(roadmap)) + "\n"
+                + "\n".join(_public_fixture_tables([("rustfs", "RUSTFS_")])),
+                encoding="utf-8",
+            )
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                assert cli.main(["fixtures", "check", "missing", "--conf", str(good_conf)]) == 2
+            assert "FIXTURE_CONFIG_INVALID" in err.getvalue()
+            assert not state_home.exists()
+
+            # Export collision is refused before source selection or effects.
+            collision_conf = case / "collision.toml"
+            collision_conf.write_text(
+                "[plan.roadmap]\npath = " + json.dumps(str(roadmap)) + "\n"
+                + "\n".join(_external_bucket_toml("one", "P29_"))
+                + "\n".join(_external_bucket_toml("two", "P29_")),
+                encoding="utf-8",
+            )
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                assert cli.main(["fixtures", "check", "one,two", "--conf", str(collision_conf)]) == 2
+            assert "FIXTURE_CONFIG_INVALID" in err.getvalue()
+            assert not state_home.exists()
+
+            # External start/stop are refused and legacy external checks
+            # without isolation are refused before effects.
+            probe_conf = case / "probe.toml"
+            probe_conf.write_text(
+                "[plan.roadmap]\npath = " + json.dumps(str(roadmap)) + "\n"
+                + "\n".join(_external_bucket_toml("borrowed", "P29_")),
+                encoding="utf-8",
+            )
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                assert cli.main(["fixtures", "start", "borrowed", "--conf", str(probe_conf)]) == 2
+            assert "FIXTURE_CONFIG_INVALID" in err.getvalue()
+            assert not state_home.exists()
+
+            legacy_conf = case / "legacy.toml"
+            legacy_conf.write_text(
+                "[plan.roadmap]\npath = " + json.dumps(str(roadmap)) + "\n"
+                '[fixtures.legacy]\nprovider = "external"\n'
+                '[fixtures.legacy.settings]\nenvironment = ["LEGACY_ENDPOINT"]\n'
+                '[fixtures.legacy.readiness]\ntype = "http"\n'
+                'endpoint = "${env.LEGACY_ENDPOINT}"\n'
+                '[fixtures.legacy.exports]\nLEGACY_ENDPOINT = "${env.LEGACY_ENDPOINT}"\n',
+                encoding="utf-8",
+            )
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                assert cli.main(["fixtures", "check", "legacy", "--conf", str(legacy_conf)]) == 2
+            assert "FIXTURE_CONFIG_INVALID" in err.getvalue()
+            assert not state_home.exists()
+
+            # Stale trusted source fails before any operation or ambient read.
+            old_commit = repo.git("rev-parse", "HEAD").decode().strip()
+            (repo.root / "src").mkdir(exist_ok=True)
+            (repo.root / "src" / "advance.py").write_text("ADVANCE = True\n", encoding="utf-8")
+            new_commit = repo.commit("advance remote")
+            repo.git("push", "-q", "origin", "main")
+            repo.git("update-ref", "refs/remotes/origin/main", old_commit)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                assert cli.main(["fixtures", "check", "rustfs", "--conf", str(good_conf)]) == 2
+            assert "FIXTURE_SOURCE_INVALID" in err.getvalue()
+            assert not state_home.exists()
+
+            # Restore only the temporary stale fetched ref in the disposable
+            # repository, then prove trusted source selection admits it.
+            repo.git("fetch", "-q", "origin", "main")
+            remote_main = GitRepo(remote).git(
+                "rev-parse", "refs/heads/main",
+            ).decode("utf-8").strip()
+            fetched_main = repo.git(
+                "rev-parse", "refs/remotes/origin/main",
+            ).decode("utf-8").strip()
+            assert remote_main == new_commit
+            assert fetched_main == remote_main
+            assert repo.git("rev-parse", "HEAD").decode("utf-8").strip() == remote_main
+            trusted = select_trusted_base(repo.root, "main")
+            assert trusted.commit == remote_main
+
+            # Secret-bearing borrowed diagnostics stay allowlisted and never
+            # expose credentials on stdout, stderr or journal records.
+            secret = "p29-secret-" + "z" * 32
+            ambient = {
+                "P29_ENDPOINT": harness.endpoint,
+                "P29_REGION": "us-east-1",
+                "P29_ACCESS_KEY": harness.access_key,
+                "P29_SECRET_KEY": secret,
+            }
+            for name, value in ambient.items():
+                monkeypatch.setenv(name, value)
+            store = StandaloneStore(standalone_state_directory(repo.root))
+            before_paths = set(store.operation_paths())
+            before_bytes = {path: path.read_bytes() for path in before_paths}
+            service_proofs = tuple(harness.proofs)
+            correct_client = IndependentS3(
+                harness.endpoint, "us-east-1",
+                harness.access_key, harness.secret_key,
+            )
+            before_buckets = correct_client.list_buckets()
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                assert cli.main(["fixtures", "check", "borrowed", "--conf", str(probe_conf)]) == 2
+            assert "FIXTURE_READINESS_FAILED" in err.getvalue()
+            assert "FIXTURE_SOURCE_INVALID" not in err.getvalue()
+            after_paths = set(store.operation_paths())
+            new_paths = after_paths - before_paths
+            assert len(new_paths) == 1
+            assert {path: path.read_bytes() for path in before_paths} == before_bytes
+            operation = json.loads(next(iter(new_paths)).read_text(encoding="utf-8"))
+            record = store.read_instance(operation["instance_ids"][0])
+            assert operation["purpose"] == PURPOSE_CHECK
+            assert operation["fixture_ids"] == ["borrowed"]
+            assert operation["error"]["code"] == "FIXTURE_READINESS_FAILED"
+            assert operation["error"]["phase"] == FixturePhase.PROVISIONED.value
+            assert operation["phase"] == FixturePhase.CLEANED.value
+            assert record["operation_id"] == operation["operation_id"]
+            assert record["provider"] == "external"
+            assert record["namespace"].startswith("cg-")
+            assert record["error"]["code"] == "FIXTURE_READINESS_FAILED"
+            assert record["cleanup"]["disposition"] == "BORROWED_RELEASED"
+            assert correct_client.head_bucket(record["namespace"]) == 404
+            assert correct_client.list_buckets() == before_buckets
+            surfaces = out.getvalue() + err.getvalue()
+            for path in store.operation_paths() + store.instance_paths():
+                if path.is_file():
+                    surfaces += path.read_text(encoding="utf-8")
+            for credential in (
+                secret, harness.access_key, harness.secret_key,
+            ):
+                assert credential not in surfaces
+            assert harness.alive()
+            for proof in service_proofs:
+                assert _recheck(proof) is not None
+        finally:
+            shutil.rmtree(remote, ignore_errors=True)
+    finally:
+        harness.cleanup()
 
 
 # ---------------------------------------------------------------------------

@@ -116,6 +116,17 @@ class FakeRuntime:
         if command[:1] == ("start",):
             self.objects["container"][command[-1]]["State"]["Running"] = True
             return _Result()
+        if command[:1] == ("ps",):
+            filter_value = self._option(command, "--filter") or ""
+            kind, _, value = filter_value.partition("=")
+            if kind not in ("container", "network", "volume") or not value:
+                return _Result(125)
+            return _Result(
+                0,
+                json.dumps([
+                    {"Id": identifier} for identifier in self.pods(kind, value)
+                ]),
+            )
         return _Result()
 
     def pods(self, kind: str, value: str) -> list[str]:
@@ -404,6 +415,334 @@ def test_unexpected_network_attachment_or_volume_consumer_is_refused(monkeypatch
     with pytest.raises(support.TeardownError, match="volume: resource has an unexpected consumer"):
         support.cleanup_proved((volume,))
     assert _destructive(runtime) == []
+
+
+def test_consumer_query_nonzero_failure_reaches_guard_and_retains_only_safe_cause(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    network = _direct_proof(runtime, "network", "cg-test-network", "2" * 64)
+    secret = "secret-consumer-query-sentinel"
+    queries: list[tuple[str, str]] = []
+
+    def failing_pods_with_filter(kind: str, value: str):
+        queries.append((kind, value))
+        raise subprocess.CalledProcessError(
+            125,
+            ["podman", "ps", "-a", "--filter", f"{kind}={value}", "--format", "json"],
+            output=secret,
+            stderr=secret,
+        )
+
+    monkeypatch.setattr(support, "pods_with_filter", failing_pods_with_filter)
+    with pytest.raises(support.TeardownError, match="network: consumer observation failed") as caught:
+        support.cleanup_proved((network,))
+
+    evidence = getattr(caught.value, "teardown_evidence", None)
+    assert evidence is not None
+    assert tuple(evidence) == ("CONSUMER_QUERY", "network", "COMMAND_NONZERO")
+    assert queries == [("network", "cg-test-network")]
+    assert _destructive(runtime) == []
+    assert "cg-test-network" in runtime.objects["network"]
+    assert secret not in str(caught.value)
+    assert secret not in repr(evidence)
+    assert "cg-test-network" not in repr(evidence)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ is True
+
+
+@pytest.mark.parametrize("kind", ["network", "volume"])
+@pytest.mark.parametrize(("fault", "expected"), [
+    ("launch", "COMMAND_LAUNCH"),
+    ("timeout", "COMMAND_TIMEOUT"),
+    ("signal", "COMMAND_SIGNALED"),
+    ("nonzero", "COMMAND_NONZERO"),
+    ("invalid-json", "MALFORMED_OUTPUT"),
+    ("wrong-shape", "MALFORMED_OUTPUT"),
+    ("wrong-id-type", "MALFORMED_OUTPUT"),
+    ("unrelated", "UNRESOLVED"),
+])
+def test_consumer_query_failure_taxonomy_preserves_refusal_without_raw_text(
+    monkeypatch, kind, fault, expected,
+):
+    runtime = FakeRuntime()
+    monkeypatch.setattr(support, "exists", runtime.exists)
+    monkeypatch.setattr(support, "podman", runtime.podman)
+    name = f"cg-test-{kind}"
+    identity = name if kind == "volume" else "2" * 64
+    proof = _direct_proof(runtime, kind, name, identity)
+    secret = "secret-query-taxonomy-sentinel"
+    real_podman = runtime.podman
+
+    def faulty_podman(*args, check=True):
+        if args[:1] == ("ps",):
+            command = ["podman", *args]
+            if fault == "launch":
+                raise OSError(secret)
+            if fault == "timeout":
+                raise subprocess.TimeoutExpired(command, 1, output=secret, stderr=secret)
+            if fault == "signal":
+                raise subprocess.CalledProcessError(-9, command, output=secret, stderr=secret)
+            if fault == "nonzero":
+                raise subprocess.CalledProcessError(125, command, output=secret, stderr=secret)
+            if fault == "invalid-json":
+                return _Result(0, secret + "{not-json")
+            if fault == "wrong-shape":
+                return _Result(0, json.dumps({"Id": identity, "secret": secret}))
+            if fault == "wrong-id-type":
+                return _Result(0, json.dumps([{"Id": 7, "secret": secret}]))
+            raise RuntimeError(secret)
+        return real_podman(*args, check=check)
+
+    monkeypatch.setattr(support, "podman", faulty_podman)
+    with pytest.raises(
+        support.TeardownError, match=f"{kind}: consumer observation failed",
+    ) as caught:
+        support.cleanup_proved((proof,))
+
+    evidence = caught.value.teardown_evidence
+    assert evidence == support.TeardownEvidence(
+        "CONSUMER_QUERY", kind, expected,
+    )
+    assert _destructive(runtime) == []
+    assert name in runtime.objects[kind]
+    assert secret not in str(caught.value)
+    assert secret not in repr(evidence)
+    assert name not in repr(evidence)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ is True
+
+
+def test_sigint_during_consumer_query_propagates_without_deletion(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    volume = _direct_proof(
+        runtime, "volume", "cg-test-volume", "cg-test-volume",
+    )
+
+    def interrupt(kind: str, value: str):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(support, "pods_with_filter", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        support.cleanup_proved((volume,))
+    assert _destructive(runtime) == []
+    assert "cg-test-volume" in runtime.objects["volume"]
+
+
+def test_consumer_query_empty_list_allows_exact_proved_removal(monkeypatch):
+    runtime = FakeRuntime()
+    monkeypatch.setattr(support, "exists", runtime.exists)
+    monkeypatch.setattr(support, "podman", runtime.podman)
+    network = _direct_proof(runtime, "network", "cg-test-network", "2" * 64)
+    volume = _direct_proof(
+        runtime, "volume", "cg-test-volume", "cg-test-volume",
+    )
+    runtime.commands.clear()
+
+    support.cleanup_proved((network, volume))
+
+    network_query = (
+        "ps", "-a", "--filter", "network=cg-test-network", "--format", "json",
+    )
+    volume_query = (
+        "ps", "-a", "--filter", "volume=cg-test-volume", "--format", "json",
+    )
+    assert [command for command in runtime.commands if command[:1] == ("ps",)] == [
+        network_query, volume_query,
+    ]
+    network_remove = ("network", "rm", "2" * 64)
+    volume_remove = ("volume", "rm", "cg-test-volume")
+    assert _destructive(runtime) == [network_remove, volume_remove]
+    assert runtime.commands.index(network_query) < runtime.commands.index(network_remove)
+    assert runtime.commands.index(volume_query) < runtime.commands.index(volume_remove)
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+
+
+@pytest.mark.parametrize("kind", ["network", "volume"])
+def test_consumer_query_nonempty_list_refuses_with_safe_code(monkeypatch, kind):
+    runtime = FakeRuntime()
+    monkeypatch.setattr(support, "exists", runtime.exists)
+    monkeypatch.setattr(support, "podman", runtime.podman)
+    name = f"cg-test-{kind}"
+    identity = name if kind == "volume" else "2" * 64
+    proof = _direct_proof(runtime, kind, name, identity)
+    runtime.consumers[(kind, name)] = ["a" * 64]
+
+    with pytest.raises(
+        support.TeardownError,
+        match=f"{kind}: resource has an unexpected consumer",
+    ) as caught:
+        support.cleanup_proved((proof,))
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "CONSUMER_QUERY", kind, "CONSUMER_PRESENT",
+    )
+    assert _destructive(runtime) == []
+    assert name in runtime.objects[kind]
+
+
+def test_consumer_query_malformed_list_refuses_with_safe_code(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    network = _direct_proof(runtime, "network", "cg-test-network", "2" * 64)
+    monkeypatch.setattr(
+        support, "pods_with_filter", lambda kind, value: ["a" * 64, 7],
+    )
+
+    with pytest.raises(
+        support.TeardownError, match="network: consumer observation is malformed",
+    ) as caught:
+        support.cleanup_proved((network,))
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "CONSUMER_QUERY", "network", "MALFORMED_OUTPUT",
+    )
+    assert _destructive(runtime) == []
+
+
+@pytest.mark.parametrize(("fault", "expected"), [
+    ("launch", "COMMAND_LAUNCH"),
+    ("timeout", "COMMAND_TIMEOUT"),
+    ("nonzero", "COMMAND_NONZERO"),
+    ("signal", "COMMAND_SIGNALED"),
+    ("shape", "MALFORMED_OUTPUT"),
+    ("unrelated", "UNRESOLVED"),
+])
+def test_presence_query_failure_taxonomy_refuses_before_deletion(
+    monkeypatch, fault, expected,
+):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    volume = _direct_proof(
+        runtime, "volume", "cg-test-volume", "cg-test-volume",
+    )
+    secret = "secret-presence-taxonomy-sentinel"
+
+    def faulty_exists(kind: str, name: str):
+        if fault == "launch":
+            raise OSError(secret)
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired(["podman"], 1, output=secret)
+        if fault == "nonzero":
+            return 125
+        if fault == "signal":
+            return -1
+        if fault == "shape":
+            return secret
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(support, "exists", faulty_exists)
+    with pytest.raises(
+        support.TeardownError, match="volume: presence query",
+    ) as caught:
+        support.cleanup_proved((volume,))
+
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "PRESENCE", "volume", expected,
+    )
+    assert _destructive(runtime) == []
+    assert secret not in str(caught.value)
+    assert secret not in repr(caught.value.teardown_evidence)
+
+
+@pytest.mark.parametrize(("fault", "expected"), [
+    ("launch", "COMMAND_LAUNCH"),
+    ("timeout", "COMMAND_TIMEOUT"),
+    ("nonzero", "COMMAND_NONZERO"),
+    ("signal", "COMMAND_SIGNALED"),
+    ("invalid-json", "MALFORMED_OUTPUT"),
+    ("wrong-shape", "MALFORMED_OUTPUT"),
+    ("unrelated", "UNRESOLVED"),
+])
+def test_inspection_query_failure_taxonomy_preserves_refusal(
+    monkeypatch, fault, expected,
+):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    network = _direct_proof(runtime, "network", "cg-test-network", "2" * 64)
+    secret = "secret-inspect-taxonomy-sentinel"
+    real_podman = runtime.podman
+
+    def faulty_podman(*args, check=True):
+        if args[:2] == ("network", "inspect"):
+            command = ["podman", *args]
+            if fault == "launch":
+                raise OSError(secret)
+            if fault == "timeout":
+                raise subprocess.TimeoutExpired(command, 1, output=secret)
+            if fault == "nonzero":
+                return _Result(125)
+            if fault == "signal":
+                return _Result(-9)
+            if fault == "invalid-json":
+                return _Result(0, secret + "{not-json")
+            if fault == "wrong-shape":
+                return _Result(0, json.dumps({"secret": secret}))
+            raise RuntimeError(secret)
+        return real_podman(*args, check=check)
+
+    monkeypatch.setattr(support, "podman", faulty_podman)
+    with pytest.raises(
+        support.TeardownError, match="network: inspection",
+    ) as caught:
+        support.cleanup_proved((network,))
+
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "INSPECT", "network", expected,
+    )
+    assert _destructive(runtime) == []
+    assert secret not in str(caught.value)
+    assert secret not in repr(caught.value.teardown_evidence)
+
+
+@pytest.mark.parametrize(("fault", "expected"), [
+    ("launch", "COMMAND_LAUNCH"),
+    ("timeout", "COMMAND_TIMEOUT"),
+    ("nonzero", "COMMAND_NONZERO"),
+    ("signal", "COMMAND_SIGNALED"),
+    ("shape", "MALFORMED_OUTPUT"),
+    ("unrelated", "UNRESOLVED"),
+])
+def test_checked_command_failure_taxonomy_preserves_refusal(
+    monkeypatch, fault, expected,
+):
+    runtime = FakeRuntime()
+    monkeypatch.setattr(support, "exists", runtime.exists)
+    monkeypatch.setattr(support, "podman", runtime.podman)
+    network = _direct_proof(runtime, "network", "cg-test-network", "2" * 64)
+    secret = "secret-command-taxonomy-sentinel"
+    real_podman = runtime.podman
+    attempts: list[tuple[str, ...]] = []
+
+    def faulty_podman(*args, check=True):
+        if args[:2] == ("network", "rm"):
+            attempts.append(tuple(args))
+            command = ["podman", *args]
+            if fault == "launch":
+                raise OSError(secret)
+            if fault == "timeout":
+                raise subprocess.TimeoutExpired(command, 1, output=secret)
+            if fault == "nonzero":
+                return _Result(125)
+            if fault == "signal":
+                return _Result(-9)
+            if fault == "shape":
+                return _Result(secret)
+            raise RuntimeError(secret)
+        return real_podman(*args, check=check)
+
+    monkeypatch.setattr(support, "podman", faulty_podman)
+    with pytest.raises(
+        support.TeardownError, match="network: command",
+    ) as caught:
+        support.cleanup_proved((network,))
+
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "COMMAND", "network", expected,
+    )
+    assert attempts == [("network", "rm", "2" * 64)]
+    assert _destructive(runtime) == []
+    assert "cg-test-network" in runtime.objects["network"]
+    assert secret not in str(caught.value)
+    assert secret not in repr(caught.value.teardown_evidence)
 
 
 def test_failed_stop_removal_or_still_running_state_never_reports_success(monkeypatch):

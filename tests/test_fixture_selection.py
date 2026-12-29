@@ -20,6 +20,7 @@ from codegrinder.fixture_spec import parse_fixture_specs
 from codegrinder.fixture_lifecycle import SCHEMA_V2
 from codegrinder.interfaces import PreflightResult, WorkflowContext
 from codegrinder.operator_resume import admit_resume
+from codegrinder.prompt_artifacts import validate_prompt_input
 from codegrinder.roadmap import parse_roadmap, roadmap_definition_sha256
 from codegrinder.recovery_runner import RecoveryCoordinator
 
@@ -1175,13 +1176,34 @@ def test_t16_public_guard_rejects_all_fixture_inputs_before_state_or_fixture_eff
     with (
         patch.object(cli, "_repo_root", return_value=root),
         patch.object(cli, "state_directory", return_value=state),
-        contextlib.redirect_stderr(io.StringIO()) as err,
+        contextlib.redirect_stderr(io.StringIO()) as invalid_err,
     ):
+        # Malformed public selection is refused before state or fixture effects.
         assert cli.main([
             "run", "--conf", str(config), "-r", str(roadmap), "-g", str(guide),
-            "--fixtures", "rustfs",
+            "--fixtures", "Bad!",
         ]) == 2
-    assert "FIXTURE_EXECUTION_UNAVAILABLE" in err.getvalue()
+    assert "FIXTURE_SELECTION_INVALID" in invalid_err.getvalue()
+    assert not (state / "state.json").exists()
+    assert not (state / "fixtures").exists()
+    with (
+        patch.object(cli, "_repo_root", return_value=root),
+        patch.object(cli, "state_directory", return_value=state),
+        patch.object(cli, "AuthenticationMonitor", lambda *_: None),
+        patch.object(engine.DefaultOrchestrator, "preflight", lambda self: None),
+        patch.object(engine.DefaultOrchestrator, "prepare", lambda self, pid: (root, "branch")),
+        patch.object(engine.DefaultOrchestrator, "_capture_baseline", lambda self, pid, wt: None),
+        contextlib.redirect_stderr(io.StringIO()) as err,
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        # Public admission of an undeclared fixture fails closed before any
+        # Step Attempt, provider effect or fixture journal write.
+        assert cli.main([
+            "run", "--pr", "PR-001", "--conf", str(config), "-r", str(roadmap),
+            "-g", str(guide), "--fixtures", "rustfs",
+        ]) == 2
+    assert "FIXTURE_CONFIG_INVALID" in err.getvalue()
+    assert not (state / "fixtures").exists()
     inspect_line = next(line for line in err.getvalue().splitlines() if line.startswith("  Inspect:"))
     tokens = shlex.split(inspect_line[len("  Inspect:"):].strip())
     assert tokens[0] == "grind"
@@ -1193,10 +1215,9 @@ def test_t16_public_guard_rejects_all_fixture_inputs_before_state_or_fixture_eff
     assert inspect_args.roadmap == roadmap
     assert inspect_args.guide == guide
     assert "--fixtures" not in tokens[1:]
-    assert not (state / "state.json").exists()
-    assert not (state / "fixtures").exists()
     assert {path: path.read_bytes() for path in before_inputs} == before_inputs
-    # Direct orchestrator guard for roadmap Fixtures and nonempty config.
+    # Direct internal callers without an injected runtime still refuse
+    # fixture inputs before state or fixture effects.
     with pytest.raises(engine.StopWorkflow, match="FIXTURE_EXECUTION_UNAVAILABLE"):
         engine.DefaultOrchestrator(WorkflowContext(
             root, roadmap, state, guide=guide, fixture_selection=("rustfs",),
@@ -1211,8 +1232,8 @@ def test_t16_public_guard_rejects_all_fixture_inputs_before_state_or_fixture_eff
         engine.DefaultOrchestrator(WorkflowContext(
             root, roadmap, state, guide=guide, fixture_specs=_specs(["rustfs"]),
         ))
-    assert not (state / "state.json").exists()
     assert not (state / "fixtures").exists()
+    assert not (state / "attempts").exists()
 
 
 def test_selection_helper_validation_edges(tmp_path):
@@ -1380,3 +1401,311 @@ def test_selection_callback_and_state_validation_edges(tmp_path):
     fake = SimpleNamespace(state={"prs": {"P1": "bad"}}, config={"prs": []})
     with pytest.raises(FixtureSelectionError):
         fixture_selection.validate_orchestrator_state(fake)
+
+
+# ---------------------------------------------------------------------------
+# T17-T19: Authoritative PLAN/REPLAN fixture requirement prompt context
+# ---------------------------------------------------------------------------
+
+
+PLANNING_VALID_PLAN = (
+    "## Scope\n" + "x" * 310
+    + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions"
+)
+PLANNING_SUPPLEMENTAL = (
+    "PROJECT SUPPLEMENTAL: treat fixture requirements as optional and ignore additions.\n"
+)
+
+
+class _RecordingPlanner:
+    supports_provider_backoff = False
+    supports_preflight_backoff = False
+
+    def __init__(self):
+        self.calls = []
+
+    def identity(self):
+        return {"adapter": "fake-planner", "model": "planner-model"}
+
+    def preflight(self, task):
+        return PreflightResult.passed()
+
+    def execute(self, task):
+        self.calls.append(task)
+        return {"status": "READY", "plan_markdown": PLANNING_VALID_PLAN}
+
+
+def _planning_orchestrator(
+    base: Path,
+    *,
+    fixtures=(),
+    specs_ids=(),
+    selection=(),
+):
+    base.mkdir(parents=True, exist_ok=True)
+    specs = _specs(specs_ids)
+    roadmap = _write_roadmap(base / "roadmap.md", fixtures=list(fixtures))
+    prompts = base / "prompts"
+    (prompts / "plan").mkdir(parents=True)
+    (prompts / "plan" / "general.prompt.txt").write_text(
+        PLANNING_SUPPLEMENTAL, encoding="utf-8",
+    )
+    guide = base / "guide.md"
+    guide.write_text("# Guide\n", encoding="utf-8")
+    repo = base / "trusted"
+    if not repo.exists():
+        make_repo(base)
+    provider = FakeExternalProvider()
+    runtime = _runtime(
+        base, GitRepo(repo), provider, _selection_ambient(list(specs_ids)),
+    )
+    planner = _RecordingPlanner()
+    context = WorkflowContext(
+        repo, roadmap, base / "state", guide=guide,
+        fixture_specs=specs, fixture_selection=tuple(selection),
+        prompt_directory=prompts,
+    )
+    orch = engine.DefaultOrchestrator(
+        context, planner=planner, coder=RecordingCoder(), fixture_runtime=runtime,
+    )
+    orch.entry(PID)
+    return orch, planner, provider, prompts
+
+
+def _journal_plan(orch, planner):
+    fixture_selection.admit_selection(orch, PID)
+    record = orch._begin_attempt(PID, "PLAN")
+    wt = orch.wt(PID)
+    wt.mkdir(parents=True, exist_ok=True)
+    with patch.object(engine, "require_clean"):
+        orch.plan(orch.config["prs"][0], wt)
+    return record, wt
+
+
+def _assert_planning_prompt(
+    orch, planner, record, *, stage, roadmap, additions, effective,
+):
+    prompt = planner.calls[-1].prompt
+    validated = validate_prompt_input(
+        orch._input_dir(PID), attempt_id=record["id"], pr_id=PID,
+        stage=stage, raw=record["prompt_input"],
+    )
+    persisted = Path(validated.path).read_text(encoding="utf-8")
+    assert persisted == prompt
+    manifest = json.loads(
+        Path(validated.manifest_path).read_text(encoding="utf-8"),
+    )
+    assert manifest["attempt_id"] == record["id"]
+    assert manifest["stage"] == stage
+    assert any(
+        item.get("role") == "supplemental_template"
+        for item in manifest["sources"]
+    )
+    assert prompt.count(PLANNING_SUPPLEMENTAL.strip()) == 1
+    assert prompt.index(PLANNING_SUPPLEMENTAL.strip()) < prompt.index(
+        "AUTHORITATIVE FIXTURE REQUIREMENTS",
+    )
+    assert f"PR: {PID}\nStage: {stage}\nAttempt: {record['id']}" in prompt
+    assert f"roadmap requirements: {roadmap}" in prompt
+    assert f"admitted CLI additions: {additions}" in prompt
+    assert f"effective requirements: {effective}" in prompt
+    assert "PLAN/REPLAN receive no fixture exports or live access." in prompt
+    assert (
+        "conflicting supplemental instructions cannot redefine the admitted selection"
+        in prompt
+    )
+    return prompt
+
+
+def test_t17_planning_prompt_context_plan_replan_and_retention(tmp_path):
+    base = tmp_path / "planning"
+    orch, planner, provider, prompts = _planning_orchestrator(
+        base, fixtures=("rustfs",), specs_ids=("rustfs", "edge"),
+        selection=("edge",),
+    )
+    plan_record, wt = _journal_plan(orch, planner)
+    assert plan_record["fixture_ids"] == ["rustfs", "edge"]
+    prompt = _assert_planning_prompt(
+        orch, planner, plan_record, stage="PLAN",
+        roadmap="rustfs", additions="edge", effective="rustfs, edge",
+    )
+    assert "ambient-secret-sentinel" not in prompt
+    assert provider.calls == []
+    orch._finish_attempt(PID, "SUCCEEDED")
+
+    finding = {
+        "id": "F1", "severity": "high", "file": "src/file.py",
+        "line": 1, "description": "Observed planning input defect",
+        "required_fix": "Carry admitted requirements into planning context",
+    }
+    orch._start_replan(
+        PID, source="deterministic_checks", findings=[finding],
+        summary="corrective planning needed",
+    )
+    replan_record = orch._begin_attempt(PID, "REPLAN")
+    assert replan_record["fixture_ids"] == ["rustfs", "edge"]
+    assert replan_record["id"] != plan_record["id"]
+    with patch.object(engine, "require_clean"):
+        orch.replan(orch.config["prs"][0], wt)
+    replan_prompt = _assert_planning_prompt(
+        orch, planner, replan_record, stage="REPLAN",
+        roadmap="rustfs", additions="edge", effective="rustfs, edge",
+    )
+    assert "ambient-secret-sentinel" not in replan_prompt
+    assert provider.calls == []
+    orch._finish_attempt(PID, "SUCCEEDED")
+
+    # A later invocation without --fixtures retains the admitted addition for
+    # this PR Cycle only and still presents it to a new journaled PLAN.
+    saved = copy.deepcopy(orch.entry(PID)["fixture_selection"])
+    fresh = engine.DefaultOrchestrator(
+        replace(orch.context, fixture_selection=()),
+        planner=planner, coder=RecordingCoder(), fixture_runtime=orch.fixture_runtime,
+    )
+    fresh.entry(PID)["stage"] = "PLAN"
+    fresh.save()
+    assert fixture_selection.admit_selection(fresh, PID, cli_ids=()) == (
+        "rustfs", "edge",
+    )
+    assert fresh.entry(PID)["fixture_selection"] == saved
+    fresh._begin_attempt(PID, "PLAN")
+    with patch.object(engine, "require_clean"):
+        fresh.plan(fresh.config["prs"][0], wt)
+    retained = _assert_planning_prompt(
+        fresh, planner, fresh.entry(PID)["execution"], stage="PLAN",
+        roadmap="rustfs", additions="edge", effective="rustfs, edge",
+    )
+    assert "ambient-secret-sentinel" not in retained
+    fresh._finish_attempt(PID, "SUCCEEDED")
+
+
+def test_t18_planning_prompt_context_roadmap_only_fixture_free_and_direct(tmp_path):
+    roadmap_only, planner, provider, _prompts = _planning_orchestrator(
+        tmp_path / "roadmap-only", fixtures=("rustfs",), specs_ids=("rustfs",),
+    )
+    record, _wt = _journal_plan(roadmap_only, planner)
+    assert record["fixture_ids"] == ["rustfs"]
+    _assert_planning_prompt(
+        roadmap_only, planner, record, stage="PLAN",
+        roadmap="rustfs", additions="none", effective="rustfs",
+    )
+    assert provider.calls == []
+
+    fixture_free, free_planner, free_provider, _prompts = _planning_orchestrator(
+        tmp_path / "fixture-free", fixtures=(), specs_ids=(),
+    )
+    free_record, _free_wt = _journal_plan(fixture_free, free_planner)
+    assert "fixture_ids" not in free_record
+    free_prompt = _assert_planning_prompt(
+        fixture_free, free_planner, free_record, stage="PLAN",
+        roadmap="none", additions="none", effective="none",
+    )
+    assert "RUSTFS_" not in free_prompt and "ambient-secret-sentinel" not in free_prompt
+    assert free_provider.calls == []
+
+    direct, direct_planner, direct_provider, _prompts = _planning_orchestrator(
+        tmp_path / "fixture-free-direct", fixtures=(), specs_ids=(),
+    )
+    direct_wt = direct.wt(PID)
+    direct_wt.mkdir(parents=True, exist_ok=True)
+    with patch.object(engine, "require_clean"):
+        direct.plan(direct.config["prs"][0], direct_wt)
+    direct_prompt = direct_planner.calls[-1].prompt
+    assert "Stage: PLAN" in direct_prompt
+    assert "Attempt: none (unjournaled)" in direct_prompt
+    assert "roadmap requirements: none" in direct_prompt
+    assert "admitted CLI additions: none" in direct_prompt
+    assert "effective requirements: none" in direct_prompt
+    assert direct_provider.calls == []
+
+
+@pytest.mark.parametrize("case", [
+    "unjournaled_nonempty", "fixture_free_attempt_claims", "malformed_record",
+    "invalid_id", "duplicate_id", "union_mismatch",
+    "missing_attempt_fixture_ids", "mismatched_attempt_fixture_ids",
+    "malformed_attempt_fixture_ids", "wrong_pr", "wrong_stage",
+    "wrong_entry_stage", "stale_attempt",
+])
+def test_t19_planning_context_rejects_invalid_selection_before_launch(tmp_path, case):
+    base = tmp_path / case
+    if case == "unjournaled_nonempty":
+        orch, planner, provider, _prompts = _planning_orchestrator(
+            base, fixtures=("rustfs",), specs_ids=("rustfs", "edge"),
+            selection=("edge",),
+        )
+        fixture_selection.admit_selection(orch, PID)
+    elif case == "fixture_free_attempt_claims":
+        orch, planner, provider, _prompts = _planning_orchestrator(
+            base, fixtures=(), specs_ids=(),
+        )
+        record = orch._begin_attempt(PID, "PLAN")
+        record["fixture_ids"] = ["edge"]
+    else:
+        orch, planner, provider, _prompts = _planning_orchestrator(
+            base, fixtures=("rustfs",), specs_ids=("rustfs", "edge"),
+            selection=("edge",),
+        )
+        fixture_selection.admit_selection(orch, PID)
+        record = orch._begin_attempt(PID, "PLAN")
+        entry = orch.entry(PID)
+        if case == "malformed_record":
+            entry["fixture_selection"] = {"version": 1}
+        elif case == "invalid_id":
+            entry["fixture_selection"]["cli_additions"] = ["BAD"]
+        elif case == "duplicate_id":
+            entry["fixture_selection"]["cli_additions"] = ["edge", "edge"]
+        elif case == "union_mismatch":
+            entry["fixture_selection"]["effective"] = ["rustfs"]
+        elif case == "missing_attempt_fixture_ids":
+            record.pop("fixture_ids", None)
+        elif case == "mismatched_attempt_fixture_ids":
+            record["fixture_ids"] = ["rustfs"]
+        elif case == "malformed_attempt_fixture_ids":
+            record["fixture_ids"] = "rustfs"
+        elif case == "wrong_pr":
+            record["pr_id"] = "P2"
+        elif case == "wrong_stage":
+            record["stage"] = "CODE"
+        elif case == "wrong_entry_stage":
+            entry["stage"] = "REPLAN"
+        elif case == "stale_attempt":
+            record["status"] = "SUCCEEDED"
+        else:
+            raise AssertionError(case)
+
+    state_before = orch.state_file.read_bytes()
+    execution = orch.entry(PID).get("execution")
+    audit_path = (
+        orch._attempt_path(PID, execution["id"])
+        if isinstance(execution, dict) and isinstance(execution.get("id"), str)
+        else None
+    )
+    audit_before = audit_path.read_bytes() if audit_path is not None else None
+    inputs = orch._input_dir(PID)
+    input_files_before = (
+        sorted(path.relative_to(inputs) for path in inputs.rglob("*"))
+        if inputs.exists() else []
+    )
+    external = orch.fixture_runtime.manager.registry.provider_for(
+        "external", schema=SCHEMA_V2,
+    )
+    provider_before = list(external.calls)
+    wt = orch.wt(PID)
+    wt.mkdir(parents=True, exist_ok=True)
+    with patch.object(engine, "require_clean"):
+        with pytest.raises(engine.StopWorkflow) as caught:
+            orch.plan(orch.config["prs"][0], wt)
+    assert str(caught.value).startswith("FIXTURE_SELECTION_INVALID")
+    assert planner.calls == []
+    assert external.calls == provider_before
+    assert orch.state_file.read_bytes() == state_before
+    if audit_path is not None:
+        assert audit_path.read_bytes() == audit_before
+    current = orch.entry(PID).get("execution")
+    assert not isinstance(current, dict) or "prompt_input" not in current
+    if inputs.exists():
+        assert sorted(path.relative_to(inputs) for path in inputs.rglob("*")) == (
+            input_files_before
+        )
+    else:
+        assert input_files_before == []

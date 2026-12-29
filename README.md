@@ -5,30 +5,37 @@ Codegrinder is an installable Python package for executing a **versioned pull-re
 
 The [fixture architecture](docs/FIXTURE_ARCHITECTURE.md) and [fixture roadmap](docs/roadmap/fixtures/ROADMAP.md)
 define orchestrator-managed test services. FIXTURE-01 adds declarations and
-provider contracts; actual fixture-enabled execution remains disabled until
-qualified. The checked-in `grind.toml` selects this roadmap for native
+provider contracts, and FIXTURE-06-C implements public fixture admission on the
+qualified lifecycle; the feature becomes a supported capability only after
+independent host VERIFY, review, hosted CI and the qualified FIXTURE-06-C
+merge. The checked-in `grind.toml` selects this roadmap for native
 self-hosting with automatic merge and automatic authoring-guide discovery.
 The separate [sandbox roadmap](docs/roadmap/sandbox/ROADMAP.md) will
-integrate the qualified fixture subsystem.
+integrate the qualified fixture subsystem after that merge.
 
-FIXTURE-05 adds `--fixtures IDS` parsing to `grind run` and `grind resume`.
-With an explicitly injected internal runtime, the additive, stably deduplicated
-fixture selection is persisted per PR Cycle. Public fixture-enabled `run` and
-`resume` refuse with `FIXTURE_EXECUTION_UNAVAILABLE` before workflow state or
-fixture effects. FIXTURE-05-B adds the standalone operator parser and internal
-controller: `grind fixtures list` is public and read-only, while public
-`check`, `start`, `stop` and `status` remain unavailable until FIXTURE-06-C.
-Standalone operations keep a separate repo-wide journal, lock, saved pins and
-version-3 operator receipts, and the host-only
-`scripts/qualify-fixtures-e2e.sh` gate now also requires S15-S20. FIXTURE-06
-adds the read-only `grind explain -c fixtures` (and `-d`) diagnostic category
-for validated declarations, current versus saved requirements and recorded
-workflow fixture evidence with explicit historical/uncertain labels; it is
-offline, never reads private fixture storage or contacts providers, and never
-authorizes cleanup or retry. The reviewed fixture subset remains the restricted
-Compose/RustFS and external `s3-bucket`/`probe-only` contract with a dedicated
-disposable endpoint and fresh per-attempt operations; the external Quervant
-pilot has not been performed.
+FIXTURE-05 adds `--fixtures IDS` parsing to `grind run` and `grind resume`;
+the additive, stably deduplicated fixture selection is persisted per PR Cycle.
+FIXTURE-06-C connects those public workflow entry points to the fixed
+production `FixtureRuntime` (only `podman-compose` and `external` concrete
+providers) after strict configuration, roadmap and selection validation.
+Fixture-free work keeps its ordinary non-fixture path and invokes no provider.
+Public standalone `grind fixtures check`, `start`, `stop` and `status`
+dispatch through the shared `StandaloneFixtureController`, while `list`
+remains offline and read-only. Standalone operations keep a separate
+repo-wide journal, lock, saved pins and version-3 operator receipts.
+FIXTURE-06 adds the read-only `grind explain -c fixtures` (and `-d`) diagnostic
+category for validated declarations, current versus saved requirements and
+recorded workflow fixture evidence with explicit historical/uncertain labels;
+it is offline, never reads private fixture storage or contacts providers, and
+never authorizes cleanup or retry. The reviewed fixture subset remains the
+restricted Compose/RustFS and external `s3-bucket`/`probe-only` contract with a
+dedicated disposable endpoint and fresh per-attempt operations, and the
+host-only `scripts/qualify-fixtures-e2e.sh` gate requires 29 accumulated cases
+(E1-E7, H8-H14, S15-S20, N21/N22 and P23-P29). Public fixture execution is
+qualified only after independent host VERIFY, review and hosted CI confirm
+this FIXTURE-06-C candidate and it merges; it is not yet a released capability.
+The external Quervant pilot has not been performed, and sandbox S07/S08 still
+depends on the qualified FIXTURE-06-C merge.
 
 The separate [assessment architecture](docs/ASSESSMENT_ARCHITECTURE.md) and
 [assessment roadmap](docs/roadmap/assessment/ROADMAP.md) describe the planned

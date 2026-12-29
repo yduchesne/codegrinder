@@ -33,6 +33,7 @@ from fixture_e2e_schema import (
     MAX_SOURCE_LINE,
     NATIVE_EVIDENCE_COMPLETENESS,
     NATIVE_EVIDENCE_KEYS,
+    NATIVE_EVIDENCE_OPTIONAL_KEYS,
     NATIVE_EXIT_CODE_MAX,
     NATIVE_EXIT_CODE_MIN,
     NATIVE_HELPER_MATCH_COUNTS,
@@ -43,8 +44,23 @@ from fixture_e2e_schema import (
     NATIVE_WITNESS_REASON_CODES,
     NATIVE_WITNESS_STATUSES,
     PROCESS_FORMS,
+    PUBLIC_CHECK_OBSERVATION_INVALID,
+    PUBLIC_INVOCATION_UNAVAILABLE,
+    PUBLIC_WORKFLOW_FAILURE_INVALID,
     native_witness_combination_valid,
+    public_invocation_summary,
+    validate_native_command_shape,
+    validate_public_invocation,
     REPOSITORY_ROOTS,
+    TEARDOWN_CAUSE_CODES,
+    TEARDOWN_CONTEXTS,
+    TEARDOWN_RESOURCE_KINDS,
+    WORKFLOW_STAGE_UNCLASSIFIED,
+    WORKFLOW_STAGES,
+    normalize_workflow_observation,
+    validate_public_check_observation,
+    validate_public_workflow_failure,
+    workflow_attempt_id_valid,
 )
 from fixture_child_diagnostics import (
     ChildDiagnostic,
@@ -78,9 +94,16 @@ _SKIPPED_TOKENS = {
 
 _STATE: dict[str, object] = {"required": (), "errors": []}
 _H14_CASE_ID = "test_h14_workflow_cancellation_before_and_after_launch"
+_P25_CASE_ID = "test_p25_public_resume_retained_and_crash_continuation"
+_P28_CASE_ID = "test_p28_public_cancellation_crash_reconciliation_refusals"
+_WORKFLOW_CHILD_EXIT_CASES = frozenset({
+    _H14_CASE_ID, _P25_CASE_ID, _P28_CASE_ID,
+})
 _MIN_RETURN_CODE = -255
 _MAX_RETURN_CODE = 255
 _UNSET = object()
+_CHILD_DIAGNOSTIC_SNAPSHOT_ATTRIBUTE = "child_diagnostic_snapshot"
+_PUBLIC_INVOCATION_SNAPSHOT_ATTRIBUTE = "public_invocation_snapshot"
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -177,13 +200,28 @@ def _valid_child_code(code: object) -> int | None:
     return code
 
 
+def _child_diagnostic_for_exit(
+    exc: BaseException, kind: str, exit_code: int,
+) -> ChildDiagnostic:
+    diagnostic = child_diagnostic_for_exception(exc, kind, exit_code)
+    try:
+        snapshot = getattr(exc, _CHILD_DIAGNOSTIC_SNAPSHOT_ATTRIBUTE, _UNSET)
+    except Exception:
+        return ChildDiagnostic(status="DIAGNOSTIC_UNAVAILABLE")
+    if snapshot is _UNSET:
+        return diagnostic
+    if not isinstance(snapshot, dict) or snapshot != diagnostic.payload():
+        return ChildDiagnostic(status="DIAGNOSTIC_UNAVAILABLE")
+    return diagnostic
+
+
 def _child_exit_evidence(
     item: pytest.Item, phase: str, exc: BaseException,
 ) -> tuple[str | None, ChildDiagnostic | None]:
     """Retain only validated unexpected-child-exit markers and safe records."""
     if not isinstance(exc, AssertionError) or phase != "call":
         return None, None
-    if item.nodeid.rsplit("::", 1)[-1] == _H14_CASE_ID:
+    if item.nodeid.rsplit("::", 1)[-1] in _WORKFLOW_CHILD_EXIT_CASES:
         try:
             code = getattr(exc, WORKFLOW_CHILD_EXIT_ATTRIBUTE, _UNSET)
         except Exception:
@@ -193,7 +231,7 @@ def _child_exit_evidence(
             return "ASSERTION_FAILED", None
         return (
             child_exit_marker("workflow", valid),
-            child_diagnostic_for_exception(exc, "workflow", valid),
+            _child_diagnostic_for_exit(exc, "workflow", valid),
         )
     try:
         code = getattr(exc, RUNTIME_CHILD_EXIT_ATTRIBUTE, _UNSET)
@@ -206,7 +244,7 @@ def _child_exit_evidence(
         return None, None
     return (
         child_exit_marker("runtime", valid),
-        child_diagnostic_for_exception(exc, "runtime", valid),
+        _child_diagnostic_for_exit(exc, "runtime", valid),
     )
 
 
@@ -269,6 +307,39 @@ def _valid_process_form(value: object) -> str | None:
     return value if isinstance(value, str) and value in PROCESS_FORMS else None
 
 
+def _teardown_evidence(exc: BaseException) -> dict[str, str] | None:
+    if type(exc).__name__ != "TeardownError":
+        return None
+    try:
+        raw = getattr(exc, "teardown_evidence", None)
+    except Exception:
+        return None
+    if not isinstance(raw, tuple) or len(raw) != 3:
+        return None
+    context, resource_kind, cause_code = raw
+    if type(context) is not str or context not in TEARDOWN_CONTEXTS:
+        return None
+    if type(resource_kind) is not str or resource_kind not in TEARDOWN_RESOURCE_KINDS:
+        return None
+    if type(cause_code) is not str or cause_code not in TEARDOWN_CAUSE_CODES:
+        return None
+    return {
+        "context": context,
+        "resource_kind": resource_kind,
+        "cause_code": cause_code,
+    }
+
+
+def _workflow_stage(value: object) -> str:
+    if isinstance(value, str) and value in WORKFLOW_STAGES:
+        return value
+    return WORKFLOW_STAGE_UNCLASSIFIED
+
+
+def _workflow_attempt_id(value: object) -> str | None:
+    return value if workflow_attempt_id_valid(value) else None
+
+
 def _valid_failure_ids(value: object) -> list[str] | None:
     if not isinstance(value, list) or len(value) > MAX_FAILURE_IDS:
         return None
@@ -286,7 +357,10 @@ def _valid_failure_ids(value: object) -> list[str] | None:
 
 
 def _valid_native_evidence(value: object) -> dict[str, object] | None:
-    if not isinstance(value, dict) or set(value) != NATIVE_EVIDENCE_KEYS:
+    if not isinstance(value, dict) or not (
+        NATIVE_EVIDENCE_KEYS <= set(value)
+        <= NATIVE_EVIDENCE_KEYS | NATIVE_EVIDENCE_OPTIONAL_KEYS
+    ):
         return None
     if not isinstance(value["evidence_complete"], str) or (
         value["evidence_complete"] not in NATIVE_EVIDENCE_COMPLETENESS
@@ -326,7 +400,7 @@ def _valid_native_evidence(value: object) -> dict[str, object] | None:
         or failure_code is None
     ):
         return None
-    return {
+    result: dict[str, object] = {
         "evidence_complete": str(value["evidence_complete"]),
         "helper_match_count": str(value["helper_match_count"]),
         "terminal_outcome": str(value["terminal_outcome"]),
@@ -335,6 +409,12 @@ def _valid_native_evidence(value: object) -> dict[str, object] | None:
         "host_persistence": str(value["host_persistence"]),
         "failure_ids": failure_ids,
     }
+    if "command_shape" in value:
+        shape = validate_native_command_shape(value["command_shape"])
+        if shape is None or value["helper_match_count"] == "ONE":
+            return None
+        result["command_shape"] = shape
+    return result
 
 
 def _valid_native_witness(value: object) -> dict[str, str] | None:
@@ -356,6 +436,57 @@ def _valid_native_witness(value: object) -> dict[str, str] | None:
         "namespace_mode": mode,
         "reason_code": reason,
     }
+
+
+def _public_workflow_failure_evidence(exc: BaseException) -> dict[str, object] | None:
+    try:
+        raw = getattr(exc, "public_workflow_failure", _UNSET)
+    except Exception:
+        return None
+    if raw is _UNSET:
+        return None
+    normalized = validate_public_workflow_failure(raw)
+    if normalized is None:
+        return dict(PUBLIC_WORKFLOW_FAILURE_INVALID)
+    return normalized
+
+
+def _public_check_observation_evidence(exc: BaseException) -> dict[str, object] | None:
+    try:
+        raw = getattr(exc, "public_check_observation", _UNSET)
+    except Exception:
+        return None
+    if raw is _UNSET:
+        return None
+    normalized = validate_public_check_observation(raw)
+    if normalized is None:
+        return dict(PUBLIC_CHECK_OBSERVATION_INVALID)
+    return normalized
+
+
+def _public_invocation_evidence(exc: BaseException) -> dict[str, object] | None:
+    try:
+        raw = getattr(exc, "public_invocation", _UNSET)
+    except Exception:
+        return None
+    if raw is _UNSET:
+        return None
+    if raw == PUBLIC_INVOCATION_UNAVAILABLE:
+        return dict(PUBLIC_INVOCATION_UNAVAILABLE)
+    normalized = validate_public_invocation(raw)
+    if normalized is None:
+        return dict(PUBLIC_INVOCATION_UNAVAILABLE)
+    try:
+        snapshot = getattr(exc, _PUBLIC_INVOCATION_SNAPSHOT_ATTRIBUTE, _UNSET)
+    except Exception:
+        return dict(PUBLIC_INVOCATION_UNAVAILABLE)
+    if snapshot is not _UNSET:
+        if snapshot == PUBLIC_INVOCATION_UNAVAILABLE:
+            return dict(PUBLIC_INVOCATION_UNAVAILABLE)
+        normalized_snapshot = validate_public_invocation(snapshot)
+        if normalized_snapshot is None or normalized_snapshot != normalized:
+            return dict(PUBLIC_INVOCATION_UNAVAILABLE)
+    return normalized
 
 
 def _operation_evidence(item: pytest.Item) -> tuple[str | None, str | None]:
@@ -404,6 +535,7 @@ def _build_record(
     exception_type = _exception_type(exc)
     fixture_phase, error_code = _lifecycle_evidence(exc, item)
     process_form = _valid_process_form(getattr(exc, "process_form", None))
+    teardown = _teardown_evidence(exc)
     native_evidence = _valid_native_evidence(getattr(exc, "native_evidence", None))
     native_witness = _valid_native_witness(getattr(exc, "native_witness", None))
     case_id = report.nodeid.rsplit("::", 1)[-1]
@@ -424,10 +556,37 @@ def _build_record(
         "process_form": process_form,
         "cause": _cause_record(item, exc),
     }
+    if teardown is not None:
+        record["teardown"] = teardown
     if native_evidence is not None:
         record["native_evidence"] = native_evidence
     if native_witness is not None:
         record["native_witness"] = native_witness
+    raw_workflow_stage = getattr(exc, "workflow_stage", _UNSET)
+    if raw_workflow_stage is not _UNSET:
+        record["workflow_stage"] = _workflow_stage(raw_workflow_stage)
+    raw_workflow_observation = getattr(exc, "workflow_observation", _UNSET)
+    if raw_workflow_observation is not _UNSET:
+        record["workflow_observation"] = normalize_workflow_observation(
+            raw_workflow_observation,
+        )
+    raw_attempt_id = getattr(exc, "workflow_attempt_id", _UNSET)
+    if raw_attempt_id is not _UNSET:
+        try:
+            attempt_id = _workflow_attempt_id(raw_attempt_id)
+        except Exception:
+            attempt_id = None
+        if attempt_id is not None:
+            record["workflow_attempt_id"] = attempt_id
+    public_failure = _public_workflow_failure_evidence(exc)
+    if public_failure is not None:
+        record["public_workflow_failure"] = public_failure
+    public_check = _public_check_observation_evidence(exc)
+    if public_check is not None:
+        record["public_check_observation"] = public_check
+    public_invocation = _public_invocation_evidence(exc)
+    if public_invocation is not None:
+        record["public_invocation"] = public_invocation
     if child is not None:
         record["child"] = child.payload()
     return record
@@ -439,7 +598,29 @@ def _write_record(directory: Path, record: dict[str, object]) -> None:
         raise RuntimeError("diagnostic directory is unsafe")
     if directory.stat().st_mode & 0o077:
         raise RuntimeError("diagnostic directory is not private")
-    payload = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+    def encode(value: dict[str, object]) -> bytes:
+        return (
+            json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+
+    payload = encode(record)
+    if len(payload) > MAX_DIAGNOSTIC_BYTES:
+        raw_invocation = record.get("public_invocation")
+        normalized = validate_public_invocation(raw_invocation)
+        if normalized is not None:
+            for drop_first in (False, True):
+                compact = dict(normalized)
+                compact["events"] = []
+                compact["events_overflow"] = compact["event_count"]
+                if drop_first:
+                    compact["first_refusal"] = None
+                normalized_compact = validate_public_invocation(compact)
+                if normalized_compact is None:
+                    break
+                record["public_invocation"] = normalized_compact
+                payload = encode(record)
+                if len(payload) <= MAX_DIAGNOSTIC_BYTES:
+                    break
     if len(payload) > MAX_DIAGNOSTIC_BYTES:
         raise RuntimeError("diagnostic record exceeds its bound")
     path = directory / f"{record['case_id']}.{record['phase']}.json"
@@ -471,6 +652,14 @@ def _safe_summary(record: dict[str, object]) -> str:
         parts.append(f"error_code={record.get('error_code')}")
     if record.get("process_form") is not None:
         parts.append(f"process_form={record.get('process_form')}")
+    teardown = record.get("teardown")
+    if isinstance(teardown, dict):
+        parts.append(
+            "teardown="
+            f"{teardown.get('context')},"
+            f"{teardown.get('resource_kind')},"
+            f"{teardown.get('cause_code')}"
+        )
     native = record.get("native_evidence")
     if isinstance(native, dict):
         failure_ids = native.get("failure_ids")
@@ -488,6 +677,18 @@ def _safe_summary(record: dict[str, object]) -> str:
             f"persistence={native.get('host_persistence')},"
             f"failure_ids={ids_text}"
         )
+        shape = native.get("command_shape")
+        if isinstance(shape, dict):
+            parts.append(
+                "command_shape="
+                f"{shape.get('expected_path_references')},"
+                f"interpreter={shape.get('interpreter_exact')},"
+                f"nonce_literal={shape.get('nonce_literal_present')},"
+                f"nonce_arg={shape.get('nonce_separate_argument')},"
+                f"extra_syntax={shape.get('extra_shell_syntax')},"
+                f"terminal={shape.get('terminal_seen')},"
+                f"frame={shape.get('frame_parseable_completed')}"
+            )
     witness = record.get("native_witness")
     if isinstance(witness, dict):
         parts.append(
@@ -511,7 +712,45 @@ def _safe_summary(record: dict[str, object]) -> str:
             parts.append("child=DIAGNOSTIC_UNAVAILABLE")
         else:
             parts.append(safe_child_summary(child))
-    return _bounded_text("; ".join(parts), 1400)
+    if record.get("workflow_stage") is not None:
+        parts.append(f"workflow_stage={record.get('workflow_stage')}")
+    if record.get("workflow_observation") is not None:
+        parts.append(
+            f"workflow_observation={record.get('workflow_observation')}"
+        )
+    if record.get("workflow_attempt_id") is not None:
+        parts.append(
+            f"workflow_attempt_id={record.get('workflow_attempt_id')}"
+        )
+    public_failure = record.get("public_workflow_failure")
+    if isinstance(public_failure, dict):
+        parts.append(
+            "public_failure="
+            f"correlation_status={public_failure.get('correlation_status')},"
+            f"workflow_stage={public_failure.get('workflow_stage')},"
+            f"attempt_id={public_failure.get('attempt_id')},"
+            f"stop_code={public_failure.get('stop_code')},"
+            f"step_stage={public_failure.get('step_stage')},"
+            f"step_verdict={public_failure.get('step_verdict')}"
+        )
+    public_check = record.get("public_check_observation")
+    if isinstance(public_check, dict):
+        parts.append(
+            "public_check="
+            f"status={public_check.get('status')},"
+            f"index={public_check.get('index')},"
+            f"exit_code={public_check.get('exit_code')},"
+            f"classification={public_check.get('classification')},"
+            f"reason={public_check.get('reason')},"
+            f"report_outcome={public_check.get('report_outcome')},"
+            f"report_reason_code={public_check.get('report_reason_code')}"
+        )
+    if "public_invocation" in record:
+        if record.get("public_invocation") == PUBLIC_INVOCATION_UNAVAILABLE:
+            parts.append("public_invocation=DIAGNOSTIC_UNAVAILABLE")
+        else:
+            parts.append(public_invocation_summary(record["public_invocation"]))
+    return _bounded_text("; ".join(parts), 1800)
 
 
 def _replace_failed_report(report: pytest.TestReport, text: str) -> None:

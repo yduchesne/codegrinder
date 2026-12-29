@@ -3,31 +3,32 @@
 For contributors self-hosting Codegrinder, the repository's checked-in
 `grind.toml` selects the [fixture roadmap](roadmap/fixtures/ROADMAP.md)
 with auto merge and default guide discovery. The preparatory FIXTURE-01
-PR must be merged before running the remaining roadmap. Fixture execution
-itself is not yet enabled for public `run`/`resume`; intermediate workflow
-selection, interruption and correction recovery is exercised through internal
-seams and the host-only qualification gates. `grind run --fixtures IDS` and
-`grind resume --fixtures IDS` parse, validate and persist additive selection
-for internal execution, but public invocations with any effective fixture
-requirement still stop with `FIXTURE_EXECUTION_UNAVAILABLE`. FIXTURE-05-B adds
-the standalone fixture parser: `grind fixtures list` is public and read-only,
-while public `grind fixtures check`, `start`, `stop` and `status` parse normally
-but remain unavailable until FIXTURE-06-C. FIXTURE-06 adds the static,
-read-only `grind explain -c fixtures` (and `-d`) view of validated declarations,
-current roadmap requirements, saved PR-cycle selection, and recorded workflow
-fixture evidence with explicit historical/unavailable/uncertain labels; it
-never reads private fixture storage, contacts a provider, or authorizes
-cleanup or retry. The internal operator lifecycle uses its own repo-wide
-journal, lock, saved pins and version-3 provider receipts without becoming an
-input to workflow CODE or VERIFY; a standalone instance is never an implicit
-fresh VERIFY fixture, and a failed fixture operation remains preserved for
-manual reconciliation rather than automatic cleanup or reuse. The reviewed
+PR must be merged before running the remaining roadmap. On the FIXTURE-06-C
+candidate, public `grind run --fixtures IDS`, eligible `grind resume` forms and
+standalone `grind fixtures check`/`start`/`stop`/`status` use the fixed
+production fixture runtime and shared standalone controller after strict
+validation. `grind run`/`resume` parse, validate and persist additive selection
+per PR Cycle; fixture-free work keeps its ordinary path and invokes no
+fixture provider. `grind fixtures list` stays offline and read-only.
+FIXTURE-06 adds the static, read-only `grind explain -c fixtures` (and `-d`)
+view of validated declarations, current roadmap requirements, saved PR-cycle
+selection, and recorded workflow fixture evidence with explicit
+historical/uncertain labels; it never reads private fixture storage, contacts a
+provider, or authorizes cleanup or retry. Standalone operations use their own
+repo-wide journal, lock, saved pins and version-3 provider receipts without
+becoming an input to workflow CODE or VERIFY; a standalone instance is never an
+implicit fresh VERIFY fixture, and a failed fixture operation remains preserved
+for manual reconciliation rather than automatic cleanup or reuse. The reviewed
 fixture subset is the restricted Compose/RustFS and `external` `s3-bucket` or
 read-only `probe-only` declarations documented in
-[configuration](CONFIGURATION.md#fixture-declarations-and-workflow-selection-fixture-02-through-fixture-06-public-execution-not-yet-available);
+[configuration](CONFIGURATION.md#fixture-declarations-and-workflow-selection-fixture-02-through-fixture-06);
 it requires a dedicated disposable borrowed endpoint for `s3-bucket`, native
-workspace network connectivity for workloads, and still provides no general
-sandbox/network isolation. The external Quervant pilot has not been performed.
+workspace network connectivity for workloads, rootless Podman 4.9.3 with the
+pinned RustFS image for owned fixtures, and still provides no general
+sandbox/network isolation. Public capability is supported only after
+independent verification, review, hosted CI and the qualified FIXTURE-06-C
+merge; the external Quervant pilot has not been performed and S07/S08 remains
+pending that qualified merge.
 See the [fixture architecture](FIXTURE_ARCHITECTURE.md),
 [diagnostics](DIAGNOSTICS.md#inspect-fixture-declarations-and-recorded-workflow-evidence)
 and [configuration](CONFIGURATION.md#standalone-operator-fixture-commands-fixture-05-b).

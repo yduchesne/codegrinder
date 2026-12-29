@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, NamedTuple, Protocol
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -38,6 +38,11 @@ from fixture_child_diagnostics import (  # noqa: E402
     child_exit_marker,
     read_child_diagnostic,
     safe_child_summary,
+)
+from fixture_e2e_schema import (  # noqa: E402
+    TEARDOWN_CAUSE_CODES,
+    TEARDOWN_CONTEXTS,
+    TEARDOWN_RESOURCE_KINDS,
 )
 
 from codegrinder import engine, fixture_lifecycle  # noqa: E402
@@ -100,8 +105,66 @@ def exists(kind: str, name: str) -> int:
 
 
 def pods_with_filter(kind: str, value: str) -> list[str]:
-    output = podman("ps", "-a", "--filter", f"{kind}={value}", "--format", "json").stdout
-    return [entry["Id"] for entry in json.loads(output)]
+    resource_kind = _safe_resource_kind(kind)
+    try:
+        result = podman(
+            "ps", "-a", "--filter", f"{kind}={value}", "--format", "json",
+        )
+    except Exception as exc:
+        raise TeardownError(
+            f"{resource_kind}: consumer query failed",
+            evidence=_teardown_evidence(
+                "CONSUMER_QUERY", resource_kind, _exception_cause_code(exc),
+            ),
+        ) from None
+    try:
+        returncode = result.returncode
+        output = result.stdout
+    except Exception:
+        raise TeardownError(
+            f"{resource_kind}: consumer query result is malformed",
+            evidence=_teardown_evidence(
+                "CONSUMER_QUERY", resource_kind, "MALFORMED_OUTPUT",
+            ),
+        ) from None
+    if returncode != 0:
+        raise TeardownError(
+            f"{resource_kind}: consumer query failed",
+            evidence=_teardown_evidence(
+                "CONSUMER_QUERY", resource_kind,
+                _returncode_cause_code(returncode),
+            ),
+        ) from None
+    try:
+        entries = json.loads(output)
+    except (TypeError, ValueError):
+        entries = None
+    if not isinstance(entries, list):
+        raise TeardownError(
+            f"{resource_kind}: consumer query returned malformed output",
+            evidence=_teardown_evidence(
+                "CONSUMER_QUERY", resource_kind, "MALFORMED_OUTPUT",
+            ),
+        ) from None
+    identifiers: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise TeardownError(
+                f"{resource_kind}: consumer query returned malformed output",
+                evidence=_teardown_evidence(
+                    "CONSUMER_QUERY", resource_kind, "MALFORMED_OUTPUT",
+                ),
+            ) from None
+        identifier = entry.get("Id")
+        if not isinstance(identifier, str):
+            raise TeardownError(
+                f"{resource_kind}: consumer query returned malformed output",
+                evidence=_teardown_evidence(
+                    "CONSUMER_QUERY", resource_kind, "MALFORMED_OUTPUT",
+                ),
+            ) from None
+        identifiers.append(identifier)
+    return identifiers
 
 
 def unique_suffix() -> str:
@@ -122,8 +185,68 @@ _RESOURCE_KINDS = ("container", "network", "volume")
 _RESOURCE_ID = re.compile(r"[0-9a-f]{16,64}")
 
 
+class TeardownEvidence(NamedTuple):
+    """Immutable, strictly allowlisted test-teardown failure evidence."""
+
+    context: str
+    resource_kind: str
+    cause_code: str
+
+
 class TeardownError(RuntimeError):
     """A destructive test cleanup lacks fresh exact-resource authority."""
+
+    def __init__(
+        self, message: str, *, evidence: TeardownEvidence | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.teardown_evidence = evidence
+
+
+def _safe_resource_kind(kind: object) -> str:
+    if type(kind) is str and kind in TEARDOWN_RESOURCE_KINDS:
+        return kind
+    return "UNKNOWN"
+
+
+def _returncode_cause_code(status: object) -> str:
+    if type(status) is not int or not -255 <= status <= 255:
+        return "MALFORMED_OUTPUT"
+    if status < 0:
+        return "COMMAND_SIGNALED"
+    if status > 0:
+        return "COMMAND_NONZERO"
+    return "UNRESOLVED"
+
+
+def _exception_cause_code(exc: Exception) -> str:
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "COMMAND_TIMEOUT"
+    if isinstance(exc, OSError):
+        return "COMMAND_LAUNCH"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return _returncode_cause_code(exc.returncode)
+    return "UNRESOLVED"
+
+
+def _teardown_evidence(
+    context: str, kind: object, cause_code: str,
+) -> TeardownEvidence:
+    return TeardownEvidence(
+        context, _safe_resource_kind(kind), cause_code,
+    )
+
+
+def _validated_teardown_evidence(value: object) -> TeardownEvidence | None:
+    if not isinstance(value, TeardownEvidence):
+        return None
+    if (
+        value.context not in TEARDOWN_CONTEXTS
+        or value.resource_kind not in TEARDOWN_RESOURCE_KINDS
+        or value.cause_code not in TEARDOWN_CAUSE_CODES
+    ):
+        return None
+    return value
 
 
 @dataclass(frozen=True)
@@ -143,29 +266,66 @@ class ResourceProof:
 def _presence(kind: str, name: str) -> int:
     try:
         status = exists(kind, name)
-    except BaseException:
-        raise TeardownError(f"{kind}: presence query failed") from None
+    except Exception as exc:
+        raise TeardownError(
+            f"{kind}: presence query failed",
+            evidence=_teardown_evidence(
+                "PRESENCE", kind, _exception_cause_code(exc),
+            ),
+        ) from None
     if type(status) is not int or status not in (0, 1):
-        raise TeardownError(f"{kind}: presence query returned {status!r}")
+        raise TeardownError(
+            f"{kind}: presence query returned an unexpected status",
+            evidence=_teardown_evidence(
+                "PRESENCE", kind, _returncode_cause_code(status),
+            ),
+        )
     return status
 
 
 def _inspect_single(kind: str, name: str) -> dict:
     try:
         result = podman(kind, "inspect", "--format", "json", name, check=False)
-    except BaseException:
-        raise TeardownError(f"{kind}: inspection could not be executed") from None
-    if result.returncode != 0:
-        raise TeardownError(f"{kind}: inspection failed")
+    except Exception as exc:
+        raise TeardownError(
+            f"{kind}: inspection could not be executed",
+            evidence=_teardown_evidence(
+                "INSPECT", kind, _exception_cause_code(exc),
+            ),
+        ) from None
     try:
-        entries = json.loads(result.stdout)
+        returncode = result.returncode
+        output = result.stdout
+    except Exception:
+        raise TeardownError(
+            f"{kind}: inspection result is malformed",
+            evidence=_teardown_evidence("INSPECT", kind, "MALFORMED_OUTPUT"),
+        ) from None
+    if returncode != 0:
+        raise TeardownError(
+            f"{kind}: inspection failed",
+            evidence=_teardown_evidence(
+                "INSPECT", kind, _returncode_cause_code(returncode),
+            ),
+        ) from None
+    try:
+        entries = json.loads(output)
     except (TypeError, ValueError):
-        raise TeardownError(f"{kind}: inspection was not valid JSON") from None
+        raise TeardownError(
+            f"{kind}: inspection was not valid JSON",
+            evidence=_teardown_evidence("INSPECT", kind, "MALFORMED_OUTPUT"),
+        ) from None
     if not isinstance(entries, list) or len(entries) != 1:
-        raise TeardownError(f"{kind}: inspection did not return exactly one object")
+        raise TeardownError(
+            f"{kind}: inspection did not return exactly one object",
+            evidence=_teardown_evidence("INSPECT", kind, "MALFORMED_OUTPUT"),
+        )
     observed = entries[0]
     if not isinstance(observed, dict):
-        raise TeardownError(f"{kind}: inspection object is malformed")
+        raise TeardownError(
+            f"{kind}: inspection object is malformed",
+            evidence=_teardown_evidence("INSPECT", kind, "MALFORMED_OUTPUT"),
+        )
     return observed
 
 
@@ -352,13 +512,31 @@ def capture_direct_proof(kind: str, name: str, marker: str) -> ResourceProof:
     })
 
 
-def _checked(*args: str) -> subprocess.CompletedProcess:
+def _checked(*args: str, kind: str | None = None) -> subprocess.CompletedProcess:
+    command_name = args[0] if args else "command"
     try:
         result = podman(*args, check=False)
-    except BaseException:
-        raise TeardownError(f"{args[0]}: command could not be executed") from None
-    if result.returncode != 0:
-        raise TeardownError(f"{args[0]}: command failed")
+    except Exception as exc:
+        raise TeardownError(
+            f"{command_name}: command could not be executed",
+            evidence=_teardown_evidence(
+                "COMMAND", kind, _exception_cause_code(exc),
+            ),
+        ) from None
+    try:
+        returncode = result.returncode
+    except Exception:
+        raise TeardownError(
+            f"{command_name}: command result is malformed",
+            evidence=_teardown_evidence("COMMAND", kind, "MALFORMED_OUTPUT"),
+        ) from None
+    if returncode != 0:
+        raise TeardownError(
+            f"{command_name}: command failed",
+            evidence=_teardown_evidence(
+                "COMMAND", kind, _returncode_cause_code(returncode),
+            ),
+        ) from None
     return result
 
 
@@ -377,7 +555,7 @@ def create_test_resource(
         "--label", f"{_TEST_KIND_LABEL}={kind}",
         name,
     ])
-    _checked(*argv)
+    _checked(*argv, kind=kind)
     return capture_direct_proof(kind, name, marker)
 
 
@@ -418,12 +596,32 @@ def _running(observed: dict) -> bool:
 def _require_no_consumer(proof: ResourceProof) -> None:
     try:
         consumers = pods_with_filter(proof.kind, proof.name)
-    except BaseException:
-        raise TeardownError(f"{proof.kind}: consumer observation failed") from None
+    except Exception as exc:
+        evidence = (
+            _validated_teardown_evidence(exc.teardown_evidence)
+            if isinstance(exc, TeardownError) else None
+        )
+        if evidence is None:
+            evidence = _teardown_evidence(
+                "CONSUMER_QUERY", proof.kind, _exception_cause_code(exc),
+            )
+        raise TeardownError(
+            f"{proof.kind}: consumer observation failed", evidence=evidence,
+        ) from None
     if not isinstance(consumers, list) or any(type(item) is not str for item in consumers):
-        raise TeardownError(f"{proof.kind}: consumer observation is malformed")
+        raise TeardownError(
+            f"{proof.kind}: consumer observation is malformed",
+            evidence=_teardown_evidence(
+                "CONSUMER_QUERY", proof.kind, "MALFORMED_OUTPUT",
+            ),
+        )
     if consumers:
-        raise TeardownError(f"{proof.kind}: resource has an unexpected consumer")
+        raise TeardownError(
+            f"{proof.kind}: resource has an unexpected consumer",
+            evidence=_teardown_evidence(
+                "CONSUMER_QUERY", proof.kind, "CONSUMER_PRESENT",
+            ),
+        )
 
 
 def _require_absent(proof: ResourceProof) -> None:
@@ -436,7 +634,7 @@ def _cleanup_container(proof: ResourceProof) -> None:
     if observed is None:
         return
     if _running(observed):
-        _checked("stop", "--time", "10", proof.identity)
+        _checked("stop", "--time", "10", proof.identity, kind="container")
         observed = _recheck(proof)
         if observed is None:
             raise TeardownError("container: disappeared during the checked stop")
@@ -447,7 +645,7 @@ def _cleanup_container(proof: ResourceProof) -> None:
         return
     if _running(observed):
         raise TeardownError("container: still running before removal")
-    _checked("container", "rm", proof.identity)
+    _checked("container", "rm", proof.identity, kind="container")
     _require_absent(proof)
 
 
@@ -456,7 +654,7 @@ def _cleanup_network(proof: ResourceProof) -> None:
     if observed is None:
         return
     _require_no_consumer(proof)
-    _checked("network", "rm", proof.identity)
+    _checked("network", "rm", proof.identity, kind="network")
     _require_absent(proof)
 
 
@@ -465,7 +663,7 @@ def _cleanup_volume(proof: ResourceProof) -> None:
     if observed is None:
         return
     _require_no_consumer(proof)
-    _checked("volume", "rm", proof.name)
+    _checked("volume", "rm", proof.name, kind="volume")
     _require_absent(proof)
 
 

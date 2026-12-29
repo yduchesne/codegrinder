@@ -16,7 +16,7 @@ from types import MappingProxyType
 
 import pytest
 
-from codegrinder import cli, fixture_lifecycle, fixture_podman
+from codegrinder import cli, fixture_lifecycle, fixture_podman, fixture_standalone
 from codegrinder.fixture_attestation import canonical_digest
 from codegrinder.fixture_coding import FixtureCodingError
 from codegrinder.fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
@@ -324,6 +324,356 @@ def all_file_bytes(state: Path) -> dict[Path, bytes]:
     return {path: path.read_bytes() for path in journal_files(state)}
 
 
+def _public_owned_config(fixtures: list[tuple[str, str]], roadmap: Path) -> str:
+    lines = ["[plan.roadmap]", f"path = {json.dumps(str(roadmap))}"]
+    for fixture_id, prefix in fixtures:
+        lines.extend([
+            f"[fixtures.{fixture_id}]",
+            'provider = "podman-compose"',
+            "startup_timeout_seconds = 60",
+            f"[fixtures.{fixture_id}.settings]",
+            'compose_file = "fixtures/rustfs/compose.yaml"',
+            'service = "rustfs"',
+            f"[fixtures.{fixture_id}.settings.ports]",
+            "RUSTFS_PORT = 9000",
+            "RUSTFS_CONSOLE_PORT = 9001",
+            f"[fixtures.{fixture_id}.settings.generated_env]",
+            'RUSTFS_ACCESS_KEY = "access-key"',
+            'RUSTFS_SECRET_KEY = "random-secret"',
+            f"[fixtures.{fixture_id}.readiness]",
+            'type = "s3"',
+            'health_path = "/health"',
+            'endpoint = "${endpoint.RUSTFS_PORT}"',
+            'region = "us-east-1"',
+            'access_key = "${generated.RUSTFS_ACCESS_KEY}"',
+            'secret_key = "${generated.RUSTFS_SECRET_KEY}"',
+            f"[fixtures.{fixture_id}.exports]",
+            f'{prefix}ENDPOINT = "${{endpoint.RUSTFS_PORT}}"',
+            f'{prefix}REGION = "us-east-1"',
+            f'{prefix}BUCKET = "${{namespace}}"',
+            f'{prefix}ACCESS_KEY = "${{generated.RUSTFS_ACCESS_KEY}}"',
+            f'{prefix}SECRET_KEY = "${{generated.RUSTFS_SECRET_KEY}}"',
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def _public_roadmap_text() -> str:
+    return "\n".join([
+        "# Public standalone roadmap",
+        "",
+        "version: 2",
+        "roadmap-revision: v1",
+        "base-branch: main",
+        "command-timeout-seconds: 60",
+        "merge-mode: manual",
+        "required-checks:",
+        "- tests",
+        "",
+        "## P1: Public standalone",
+        "",
+        "### Goal",
+        "Standalone fixture commands.",
+        "",
+        "### Dependencies",
+        "- none",
+        "",
+        "### Acceptance",
+        "- Standalone journal stays separate.",
+        "",
+        "### Allowed Paths",
+        "- src/**",
+        "",
+        "### Checks",
+        "- true",
+        "",
+    ])
+
+
+def test_public_standalone_cli_uses_shared_controller_and_saved_pins(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    roadmap = tmp_path / "roadmap.md"
+    roadmap.write_text(_public_roadmap_text(), encoding="utf-8")
+    config = tmp_path / "grind.toml"
+    config.write_text(
+        _public_owned_config([
+            ("rustfs", "RUSTFS_"), ("edge", "EDGE_"),
+        ], roadmap),
+        encoding="utf-8",
+    )
+    state = tmp_path / "public-standalone"
+    ledger: list[tuple] = []
+    provider = FakeOwnedProvider(ledger)
+    external = FakeExternalProvider([])
+    port_counter = [38100]
+
+    def ports(variables):
+        values = list(range(port_counter[0], port_counter[0] + len(variables)))
+        port_counter[0] += len(variables) + 1
+        return values
+
+    def source_selector(_root, branch):
+        assert branch == "main"
+        return repo.selection()
+
+    monkeypatch.setattr(
+        fixture_standalone, "PodmanComposeFixtureProvider",
+        lambda clock=None: provider,
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "ExternalFixtureProvider",
+        lambda clock=None: external,
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "TrustedBindingAllocator",
+        lambda: TrustedBindingAllocator(ports),
+    )
+    monkeypatch.setattr(fixture_standalone, "select_trusted_base", source_selector)
+    monkeypatch.setattr(fixture_standalone, "standalone_state_directory", lambda _repo: state)
+    monkeypatch.setattr(cli, "_repo_root", lambda: repo.root)
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "check", "rustfs", "--conf", str(config)]) == 0
+    assert "STATUS: CHECKED" in out.getvalue()
+    store = StandaloneStore(state)
+    check_paths = store.operation_paths()
+    assert len(check_paths) == 1
+    check_op = json.loads(check_paths[0].read_text(encoding="utf-8"))
+    check_record = store.read_instance(check_op["instance_ids"][0])
+    assert check_op["purpose"] == PURPOSE_CHECK
+    assert check_op["phase"] == "CLEANED"
+    assert check_record["cleanup"]["disposition"] == "DESTROYED"
+    assert provider.calls("destroy") == [("rustfs", check_record["instance_id"])]
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "start", "rustfs, edge", "--conf", str(config)]) == 0
+    assert "STATUS: STARTED" in out.getvalue()
+    before_start = set(check_paths)
+    start_paths = set(store.operation_paths()) - before_start
+    assert len(start_paths) == 1
+    start_op = json.loads(next(iter(start_paths)).read_text(encoding="utf-8"))
+    started_id = start_op["operation_id"]
+    ids = {
+        record["fixture_id"]: record
+        for record in (
+            store.read_instance(item) for item in start_op["instance_ids"]
+        )
+    }
+    assert start_op["phase"] == "READY"
+    assert set(ids) == {"rustfs", "edge"}
+
+    # Status is read-only and uses saved pins even after current TOML edits.
+    edited = tmp_path / "grind.toml"
+    edited.write_text(
+        _public_owned_config([("rustfs", "EDITED_RUSTFS_")], roadmap),
+        encoding="utf-8",
+    )
+    operation_bytes = {
+        path: path.read_bytes() for path in store.operation_paths()
+    }
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "status", "--conf", str(edited)]) == 0
+    assert "saved_phase=READY" in out.getvalue()
+    assert "live=READY" in out.getvalue()
+    assert {path: path.read_bytes() for path in store.operation_paths()} == operation_bytes
+
+    # Public subset stop uses saved pins; repeat stop reports already stopped.
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(edited)]) == 0
+    assert "STATUS: STOPPED" in out.getvalue()
+    saved_op = store.read_operation(started_id)
+    assert saved_op["phase"] == "READY"
+    assert store.read_instance(ids["rustfs"]["instance_id"])["phase"] == "CLEANED"
+    assert store.read_instance(ids["edge"]["instance_id"])["phase"] == "READY"
+    assert provider.inspect_specs[ids["rustfs"]["instance_id"]].exports == (
+        parse_fixture_specs({"rustfs": {
+            "provider": "podman-compose",
+            "settings": {
+                "compose_file": "fixtures/rustfs/compose.yaml",
+                "service": "rustfs",
+                "ports": {"RUSTFS_PORT": 9000, "RUSTFS_CONSOLE_PORT": 9001},
+                "generated_env": {
+                    "RUSTFS_ACCESS_KEY": "access-key",
+                    "RUSTFS_SECRET_KEY": "random-secret",
+                },
+            },
+            "readiness": {
+                "type": "s3", "health_path": "/health",
+                "endpoint": "${endpoint.RUSTFS_PORT}", "region": "us-east-1",
+                "access_key": "${generated.RUSTFS_ACCESS_KEY}",
+                "secret_key": "${generated.RUSTFS_SECRET_KEY}",
+            },
+            "exports": {
+                "RUSTFS_ENDPOINT": "${endpoint.RUSTFS_PORT}",
+                "RUSTFS_REGION": "us-east-1",
+                "RUSTFS_BUCKET": "${namespace}",
+                "RUSTFS_ACCESS_KEY": "${generated.RUSTFS_ACCESS_KEY}",
+                "RUSTFS_SECRET_KEY": "${generated.RUSTFS_SECRET_KEY}",
+            },
+        }})["rustfs"].exports
+    )
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(edited)]) == 0
+    assert "STATUS: ALREADY_STOPPED" in out.getvalue()
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "stop", "edge", "--conf", str(edited)]) == 0
+    assert store.read_operation(started_id)["phase"] == "CLEANED"
+
+
+def test_public_standalone_cli_preserves_failed_cleanup_and_refuses_replay(
+    tmp_path, monkeypatch,
+):
+    repo = make_repo(tmp_path)
+    roadmap = tmp_path / "roadmap.md"
+    roadmap.write_text(_public_roadmap_text(), encoding="utf-8")
+    config = tmp_path / "grind.toml"
+    config.write_text(
+        _public_owned_config([("rustfs", "RUSTFS_")], roadmap),
+        encoding="utf-8",
+    )
+    state = tmp_path / "public-cleanup-state"
+    ledger: list[tuple] = []
+    provider = FakeOwnedProvider(ledger)
+    monkeypatch.setattr(
+        fixture_standalone, "PodmanComposeFixtureProvider",
+        lambda clock=None: provider,
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "ExternalFixtureProvider",
+        lambda clock=None: FakeExternalProvider([]),
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "TrustedBindingAllocator",
+        lambda: TrustedBindingAllocator(lambda variables: list(range(39100, 39100 + len(variables)))),
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "select_trusted_base",
+        lambda _root, _branch: repo.selection(),
+    )
+    monkeypatch.setattr(fixture_standalone, "standalone_state_directory", lambda _repo: state)
+    monkeypatch.setattr(cli, "_repo_root", lambda: repo.root)
+
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "start", "rustfs", "--conf", str(config)]) == 0
+    store = StandaloneStore(state)
+    operation_path = store.operation_paths()[0]
+    operation = json.loads(operation_path.read_text(encoding="utf-8"))
+    operation_id = operation["operation_id"]
+    instance_id = operation["instance_ids"][0]
+    provision_calls = provider.calls("provision")
+    assert len(provision_calls) == 1
+
+    # A failed destroy preserves cleanup-pending evidence and refuses to
+    # pretend the resource is cleaned; no new operation is created.
+    provider.fail_destroy["rustfs"] = "FIXTURE_CLEANUP_FAILED"
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(config)]) == 2
+    assert "FIXTURE_CLEANUP" in err.getvalue()
+    saved_operation = store.read_operation(operation_id)
+    saved_record = store.read_instance(instance_id)
+    assert saved_operation["phase"] != "CLEANED"
+    assert saved_record["phase"] != "CLEANED"
+    assert len(store.operation_paths()) == 1
+    assert len(provider.calls("provision")) == 1
+
+    # A fresh public controller retries only after the provider stops failing.
+    del provider.fail_destroy["rustfs"]
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(config)]) == 0
+    assert "STATUS: STOPPED" in out.getvalue()
+    assert store.read_operation(operation_id)["phase"] == "CLEANED"
+    assert store.read_instance(instance_id)["phase"] == "CLEANED"
+    assert len(store.operation_paths()) == 1
+    assert len(provider.calls("provision")) == 1
+
+
+
+def test_public_standalone_cli_rejects_bad_selection_and_config_before_effects(
+    tmp_path, monkeypatch,
+):
+    repo = make_repo(tmp_path)
+    roadmap = tmp_path / "roadmap.md"
+    roadmap.write_text(_public_roadmap_text(), encoding="utf-8")
+    config = tmp_path / "grind.toml"
+    config.write_text(
+        _public_owned_config([("rustfs", "RUSTFS_")], roadmap),
+        encoding="utf-8",
+    )
+    constructed: list[str] = []
+
+    def forbidden_provider(*args, **kwargs):
+        constructed.append("provider")
+        raise AssertionError("provider construction reached")
+
+    monkeypatch.setattr(
+        fixture_standalone, "PodmanComposeFixtureProvider", forbidden_provider,
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "ExternalFixtureProvider", forbidden_provider,
+    )
+    monkeypatch.setattr(cli, "_repo_root", lambda: repo.root)
+    state = tmp_path / "standalone"
+    monkeypatch.setattr(fixture_standalone, "standalone_state_directory", lambda _repo: state)
+
+    # Invalid selection grammar is refused before configuration or providers.
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert cli.main([
+            "fixtures", "check", "BAD!",
+            "--conf", str(tmp_path / "missing.toml"),
+        ]) == 2
+    assert "FIXTURE_SELECTION_INVALID" in err.getvalue()
+    assert constructed == []
+    assert not state.exists()
+
+    # Malformed configuration is refused before provider construction.
+    invalid = tmp_path / "invalid.toml"
+    invalid.write_text("[fixtures.bad\nprovider = ", encoding="utf-8")
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert cli.main([
+            "fixtures", "check", "rustfs", "--conf", str(invalid),
+        ]) == 2
+    assert "CONFIG_INVALID" in err.getvalue()
+    assert constructed == []
+    assert not state.exists()
+
+    # Stop/status do not require the original roadmap contents or parse it.
+    no_roadmap = tmp_path / "no-roadmap.toml"
+    no_roadmap.write_text(
+        _public_owned_config([("rustfs", "RUSTFS_")], tmp_path / "absent-roadmap.md"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "PodmanComposeFixtureProvider",
+        lambda clock=None: FakeOwnedProvider([]),
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "ExternalFixtureProvider",
+        lambda clock=None: FakeExternalProvider([]),
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "TrustedBindingAllocator",
+        lambda: TrustedBindingAllocator(lambda variables: list(range(39000, 39000 + len(variables)))),
+    )
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "status", "--conf", str(no_roadmap)]) == 0
+    assert "No standalone fixture records." in out.getvalue()
+    assert not state.exists()
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(no_roadmap)]) == 2
+    assert "FIXTURE_OPERATION_NOT_FOUND" in err.getvalue()
+    assert not state.exists()
+
+
 # ---------------------------------------------------------------------------
 # T1: static list/status and read-only guarantees
 # ---------------------------------------------------------------------------
@@ -366,21 +716,23 @@ def test_t1_cli_list_sorted_and_runtime_commands_guarded(tmp_path, monkeypatch):
     assert lines == ["alpha\texternal", "zeta\texternal"]
     assert not state_home.exists()
 
-    for command in (
-        ["fixtures", "check", "alpha"],
-        ["fixtures", "start", "alpha"],
-        ["fixtures", "stop", "alpha"],
-        ["fixtures", "status"],
-        ["fixtures", "check", "not-declared", "--conf", str(tmp_path / "missing.toml")],
+    for command, code in (
+        (["fixtures", "check", "alpha"], "FIXTURE_SOURCE_UNAVAILABLE"),
+        (["fixtures", "start", "alpha"], "FIXTURE_SOURCE_UNAVAILABLE"),
+        (["fixtures", "stop", "alpha"], "FIXTURE_SOURCE_UNAVAILABLE"),
+        (["fixtures", "status"], "FIXTURE_SOURCE_UNAVAILABLE"),
+        (["fixtures", "check", "not-declared", "--conf", str(tmp_path / "missing.toml")],
+         "CONFIG_MISSING"),
+        (["fixtures", "check", "BAD!"], "FIXTURE_SELECTION_INVALID"),
     ):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             assert cli.main(command) == 2
         text = err.getvalue()
-        assert "FIXTURE_EXECUTION_UNAVAILABLE" in text
-        assert "grind fixtures list" in text
-        assert "remain unavailable" in text
+        assert code in text
+        assert "FIXTURE_EXECUTION_UNAVAILABLE" not in text
         assert "not-declared" not in text
+        assert "Recovery action:" in text
     assert not state_home.exists()
 
     # Duplicate --conf is rejected exactly as for other commands.
@@ -1238,7 +1590,7 @@ def test_t7_secrets_never_enter_journal_status_or_diagnostics(tmp_path, monkeypa
     for surface in surfaces:
         assert SECRET not in surface
     assert "grind fixtures stop probe --conf" in failure
-    assert "pending public admission until FIXTURE-06-C" in failure
+    assert "pending public admission" not in failure
     assert "cfg with space.toml" in failure
 
     # Provider exception text containing a secret is never echoed either.
@@ -1499,7 +1851,7 @@ def test_t5_from_configuration_and_internal_dispatcher(tmp_path):
         ["fixtures", "check", "bad!"], controller=controller, stderr=err,
     ) == 2
     assert "FIXTURE_SELECTION_INVALID" in err.getvalue()
-    assert "pending public admission until FIXTURE-06-C" in err.getvalue()
+    assert "pending public admission" not in err.getvalue()
     err = io.StringIO()
     assert run_internal_fixtures(
         ["fixtures", "stop", "missing", "--conf", "cfg with space.toml"],
@@ -1569,17 +1921,12 @@ def test_t10_internal_status_renderer_exposes_operation_and_cleanup_fields(tmp_p
     ):
         assert fragment in rendered
     assert SECRET not in rendered
-    # Public parser/help and the guarded runtime command remain unchanged.
+    # Public parser/help remains available; runtime status is read-only.
     help_output = io.StringIO()
     with pytest.raises(SystemExit) as raised, contextlib.redirect_stdout(help_output):
         cli.parser().parse_args(["fixtures", "status", "--help"])
     assert raised.value.code == 0
     assert "status" in help_output.getvalue()
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-        assert cli.main(["fixtures", "status"]) == 2
-    assert "FIXTURE_EXECUTION_UNAVAILABLE" in err.getvalue()
-    assert "grind fixtures list" in err.getvalue()
 
 
 def test_t6_crash_boundaries_and_unproven_scratch(tmp_path):

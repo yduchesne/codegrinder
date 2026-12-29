@@ -799,6 +799,26 @@ skip. See
 [Installation](INSTALLATION.md#fixture-runtime-qualification) for the exact
 versions and helper packages.
 
+When a failed required fixture case aborts during test-owned resource teardown,
+the private receipt and its stdout summary may include a strictly allowlisted
+`teardown` triplet: `context` is one of `PRESENCE`, `INSPECT`, `CONSUMER_QUERY`
+or `COMMAND`; `resource_kind` is `container`, `network`, `volume` or `UNKNOWN`;
+and `cause_code` is one of `COMMAND_LAUNCH`, `COMMAND_TIMEOUT`,
+`COMMAND_SIGNALED`, `COMMAND_NONZERO`, `MALFORMED_OUTPUT`, `CONSUMER_PRESENT`
+or `UNRESOLVED`. These codes are derived only from local exception type, bounded
+return status and validated response shape; retained files and summaries never
+copy raw command output, resource names, credentials or traceback locals.
+Cleanup still requires fresh exact ownership and proof of no consumer before
+deletion, and any failed or nonempty query refuses removal. A `COMMAND_LAUNCH`,
+`COMMAND_TIMEOUT` or `COMMAND_SIGNALED` teardown cause classifies the gate as
+`ENVIRONMENT_FAILURE`; an ordinary `COMMAND_NONZERO`, malformed output, observed
+consumer or unresolved cause remains `UNKNOWN`/`GATE_RESULT_UNCLASSIFIED`
+unless independent current evidence proves another cause. An `UNKNOWN` receipt
+records what failed without asserting a source defect or resolving the cause of
+any earlier unclassified run; inspect the host prerequisite and private
+candidate evidence instead of treating it as a test failure or bypassing the
+gate.
+
 If the real provider leaves owned resources after a failed provision or
 cleanup, do not run `podman system reset`, `podman network prune` or Compose
 `down -v`. The journal and private receipt identify the expected instance,
@@ -840,8 +860,11 @@ exception), `FIXTURE_EXPORT_MISMATCH` (an incomplete or altered connection) and
 `FIXTURE_QUALIFICATION_FAILED` (no single paired execution of the exact
 controlled command with its successful HTTP-200 result through the selected
 Codex/Pi policy, or a changed/absent worktree baseline). Public fixture-enabled
-`run`/`resume` still reports `FIXTURE_EXECUTION_UNAVAILABLE`; that is expected
-until a later public-admission PR.
+`run`/eligible `resume` now use the fixed production fixture runtime and report
+these same fail-closed codes; `FIXTURE_EXECUTION_UNAVAILABLE` remains only for
+direct internal callers that supply no runtime. Treat every refusal as final
+until the reported input, source, export, ownership or cleanup condition is
+actually corrected; never bypass it with fallback or policy changes.
 
 Do not enable `danger-full-access`, change approval policy, expose a Podman
 socket, substitute a mutable image or weaken the sandbox to make a probe pass.
@@ -953,7 +976,9 @@ restart at durable boundaries with missing-handle and foreign-resource controls,
 pending-result positive/negative proof versus incomplete or altered evidence,
 and changed current inputs or missing original pins, requires S15-S20 for
 standalone ownership/refusal controls, and requires N21/N22 for the complete
-installed Codex and Pi owned-fixture workflows (22 mandatory cases). N21/N22
+installed Codex and Pi owned-fixture workflows, and requires P23-P29 for
+public workflow/standalone admission, recovery and fail-closed controls (29
+mandatory cases). N21/N22
 need installed `codex`/`pi` binaries, successful `codex login status` and
 `pi auth check --provider deepseek --model deepseek-flash --json`, the
 supported default models, approved Codex workspace-write networking, rootless
@@ -1004,10 +1029,10 @@ existing environmental reasons and independent post-success
 source/ownership/process assertions including complete contradictory provenance
 remain test failures. A missing,
 skipped, xfailed, errored, duplicated or malformed mandatory case fails the
-gate. Public
-fixture-enabled `run`/`resume` remains disabled and reports
-`FIXTURE_EXECUTION_UNAVAILABLE`; no public fixture admission is enabled and the
-external Quervant pilot has not been performed.
+gate. Public fixture admission is exercised by the P23-P29 cases on this
+candidate and is supported only after independent host VERIFY, review, hosted
+CI and the qualified FIXTURE-06-C merge; the external Quervant pilot has not
+been performed.
 
 ## Inspecting saved fixture evidence and uncertain records
 
@@ -1027,11 +1052,11 @@ error codes and validated v1/v2 provenance fingerprints. It is offline: it
 never contacts a provider or service, reads `fixtures/private`, provider
 receipts/snapshots, logs or prompts, acquires the runner lock, or writes/repairs
 journal records. Saved `READY` and `CLEANED` phases are historical records, not
-live observation, cleanup proof or permission to retry. The public
-`grind fixtures status` and `grind fixtures stop` commands remain unavailable
-until FIXTURE-06-C; only internal tests/operator seams can inspect validated
-standalone instances through the bounded provider contract, and standalone
-records are separate from workflow fixtures.
+live observation, cleanup proof or permission to retry. Public
+`grind fixtures status` and `grind fixtures stop` dispatch through the shared
+standalone controller and inspect/clean only validated saved operator-owned
+records through the bounded provider contract; standalone records remain
+separate from workflow fixtures and can never qualify workflow ownership.
 
 A fixture warning appears when the view contains invalid, uncertain or
 truncated journal, state or PR evidence; an invalid or uncertain saved
@@ -1111,20 +1136,24 @@ refused with old pins unchanged; future-only edits still require a real
 supplemental prompt. Recovery hints are advisory, runnable hints retain
 canonical invocation overrides including `--fixtures`, read-only Inspect hints
 omit unsupported options so advertised commands parse, and hints do not
-authorize execution. Public
-fixture execution remains disabled: valid `--fixtures`, roadmap `### Fixtures`
-or nonempty fixture configuration still fails with
-`FIXTURE_EXECUTION_UNAVAILABLE` before state or fixture effects.
+authorize execution. Public `run` and every eligible `resume` form admit valid
+fixture selections through the fixed production runtime before a new Step
+Attempt, worktree mutation or provider effect; invalid provider, declaration,
+export, provenance, isolation, ownership or recovery inputs fail closed at that
+boundary. Fixture-free work keeps its ordinary path and invokes no provider.
 
 ## Standalone fixture command failures
 
 `grind fixtures list` is static and read-only; invalid declarations fail
 configuration validation without provisioning, creating state or contacting a
-provider. Public `grind fixtures check`, `start`, `stop` and `status` parse
-normally but return `FIXTURE_EXECUTION_UNAVAILABLE` before loading ambient
-inputs, creating or acquiring a standalone lock, or contacting a provider.
-These runtime actions remain behind the FIXTURE-06-C public admission gate;
-guarded errors offer only `grind fixtures list`.
+provider. Public `grind fixtures check`, `start`, `stop` and `status` validate
+selection/configuration first, then use the shared standalone controller:
+`check`/`start` confirm the configured roadmap `base-branch` and trusted source
+before effects; `stop`/`status` use the repo-wide standalone state root and
+saved pins without requiring the original roadmap to authorize cleanup or
+reinterpret edited TOML. Malformed selection/configuration fails before ambient
+reads, provider calls or a new operation. External `start`/`stop` are refused;
+`check` may qualify a declared borrowed fixture without administering it.
 
 Internal standalone operations keep a separate repo-wide operator journal
 under `${XDG_STATE_HOME:-$HOME/.local/state}/codegrinder/standalone/<hash>`
@@ -1142,21 +1171,21 @@ Stop and status use saved pins even after a current TOML edit; do not repin
 from HEAD/TOML. Reconciliation recovers only proven newly created owned
 resources from the original pinned spec/context and fresh provider inspection;
 it never replays external probes or a start. A committed `READY` standalone
-start survives restart and is not automatically cleaned. Internal diagnostics
-print only safe IDs, provider, purpose, saved instance and operation phases,
-ownership, finite cleanup disposition, live status and allowlisted codes, plus
-a syntactically valid `grind fixtures status --conf PATH` or
-`grind fixtures stop IDS --conf PATH` recovery action labelled pending public
-admission until FIXTURE-06-C; never paste credentials or raw provider output.
+start survives restart and is not automatically cleaned. Public runtime diagnostics print only safe IDs, provider, purpose, saved
+instance and operation phases, ownership, finite cleanup disposition, live
+status and allowlisted codes, plus a syntactically valid `grind fixtures status
+--conf PATH` or `grind fixtures stop IDS --conf PATH` recovery action; never
+paste credentials or raw provider output.
 A live `READY` is a bounded provider observation, not admission or cleanup
 proof; malformed/uncertain records and external providers show live `UNKNOWN`.
 
 The extended host-only `bash scripts/qualify-fixtures-e2e.sh` gate retains
-E1-E7 and H8-H14 and additionally requires S15-S20 for standalone owned
-check/cleanup, persistent start/status/restart/stop, multi-fixture failure and
-recovery, workflow non-interference, external probe-only refusal and
-crash/foreign-resource qualification. Results remain pending until independent
-orchestrator VERIFY runs the script.
+E1-E7 and H8-H14, requires S15-S20 for standalone owned check/cleanup and
+non-interference, requires N21/N22 for installed Codex/Pi workflows, and adds
+P23-P29 for public run/resume admission, borrowed RustFS namespaces, public
+standalone lifecycle, crash/foreign refusal and fail-closed diagnostics (29
+mandatory cases). Results remain pending until independent orchestrator VERIFY
+runs the script.
 
 ## Official external CLI reference
 

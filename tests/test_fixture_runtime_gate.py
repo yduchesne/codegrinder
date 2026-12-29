@@ -36,7 +36,8 @@ def _private_dir(tmp_path: Path, name: str = "artifacts") -> Path:
 
 
 def _make_case(
-    tmp_path: Path, source: str, *, required: str = "test_mini_case",
+    tmp_path: Path, source: str, *,
+    required: str | tuple[str, ...] = "test_mini_case",
     child_state: tuple[Path, Path] | None = None,
 ) -> tuple[Path, Path, Path]:
     case = tmp_path / "runtime-gate"
@@ -48,10 +49,15 @@ def _make_case(
     copied = (case / "scripts" / "test-fixtures.sh").read_text(encoding="utf-8")
     head, rest = copied.split("required_tests=(", 1)
     _, tail = rest.split(")", 1)
+    required_names = (required,) if isinstance(required, str) else tuple(required)
+    required_lines = "".join(
+        f'  "tests/test_fixture_runtime.py::{name}"\n'
+        for name in required_names
+    )
     copied = (
         head
         + "required_tests=(\n"
-        + f'  "tests/test_fixture_runtime.py::{required}"\n'
+        + required_lines
         + ")\n"
         + tail
     )
@@ -967,3 +973,160 @@ def test_runtime_gate_report_write_failure_and_cleanup_failure(tmp_path):
         "exit_code": 1,
         "reason_code": "GATE_CLEANUP_FAILED",
     }
+
+REAL_RUNTIME_CASE_IDS = (
+    "test_r1_gate_preflight_rejects_unavailable_runtime_or_image",
+    "test_r2_two_instances_and_port_collision",
+    "test_r3_health_succeeds_but_wrong_s3_credentials_fail",
+    "test_r4_independent_s3_credentials_and_secret_free_records",
+    "test_r5_normal_cleanup_and_injected_failures",
+    "test_r6_external_borrowing_and_occupied_namespace",
+    "test_r7_bounded_timeout_and_cleanup_evidence",
+    "test_r8_crash_windows_recover_or_retain_owned_resources",
+    "test_r9_handle_readiness_workload_and_partial_cleanup",
+    "test_r10_foreign_and_tampered_evidence_never_deletes",
+    "test_r11_external_interruption_never_reprobes_or_reuses_namespace",
+    "test_r12_gate_rejects_missing_skip_xfail_failure",
+    "test_r13_native_coding_child_qualification_and_cleanup",
+)
+
+
+def test_runtime_gate_registers_all_13_mandatory_real_case_ids():
+    script = SCRIPT.read_text(encoding="utf-8")
+    registered = script.split("required_tests=(", 1)[1].split(")", 1)[0]
+    assert len(REAL_RUNTIME_CASE_IDS) == 13
+    for case_id in REAL_RUNTIME_CASE_IDS:
+        assert f'"tests/test_fixture_runtime.py::{case_id}"' in registered
+    assert registered.count('"tests/test_fixture_runtime.py::') == 13
+
+
+@pytest.mark.parametrize("kind", [
+    "missing", "duplicate", "skipped", "xfailed", "failed", "unexecuted",
+])
+def test_runtime_gate_nonpassing_mandatory_ids_never_pass(tmp_path, kind):
+    secret = "secret-nonpassing-mandatory-sentinel"
+    if kind == "missing":
+        source = (
+            "import pytest\n"
+            "pytestmark = pytest.mark.fixture_runtime\n"
+            "def test_other_case():\n"
+            "    assert True\n"
+        )
+        required: str | tuple[str, ...] = ("test_mini_case", "test_other_case")
+    elif kind == "duplicate":
+        source = (
+            "import pytest\n"
+            "pytestmark = pytest.mark.fixture_runtime\n"
+            "def test_mini_case():\n"
+            "    assert True\n"
+        )
+        required = ("test_mini_case", "test_mini_case")
+    elif kind == "skipped":
+        source = (
+            "import pytest\n"
+            "pytestmark = pytest.mark.fixture_runtime\n"
+            "def test_mini_case():\n"
+            f"    pytest.skip({secret!r})\n"
+        )
+        required = "test_mini_case"
+    elif kind == "xfailed":
+        source = (
+            "import pytest\n"
+            "pytestmark = pytest.mark.fixture_runtime\n"
+            "@pytest.mark.xfail(reason='synthetic xfail')\n"
+            "def test_mini_case():\n"
+            f"    assert {secret!r} == 'other'\n"
+        )
+        required = "test_mini_case"
+    elif kind == "failed":
+        source = (
+            "import pytest\n"
+            "pytestmark = pytest.mark.fixture_runtime\n"
+            "def test_mini_case():\n"
+            f"    assert {secret!r} == 'other'\n"
+        )
+        required = "test_mini_case"
+    else:
+        source = (
+            "def test_mini_case():\n"
+            "    assert True\n"
+        )
+        required = "test_mini_case"
+    case, podman, _uv = _make_case(
+        tmp_path / kind, source, required=required,
+    )
+    artifact = _private_dir(tmp_path, "artifacts")
+    result = _run(case, _environment(case, podman, artifact=artifact))
+    assert result.returncode != 0, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, result.returncode)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"]["outcome"] != "PASS"
+    assert oracle["report"]["exit_code"] == result.returncode
+    _assert_final_result(
+        artifact,
+        outcome=oracle["report"]["outcome"],
+        reason_code=oracle["report"]["reason_code"],
+        exit_code=result.returncode,
+    )
+    assert "PASS test_mini_case" not in result.stdout
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert secret not in result.stdout + result.stderr + retained
+
+
+@pytest.mark.parametrize((
+    "cause_code", "outcome", "reason_code",
+), [
+    ("COMMAND_LAUNCH", "ENVIRONMENT_FAILURE", "GATE_PROCESS_FAILURE"),
+    ("COMMAND_TIMEOUT", "ENVIRONMENT_FAILURE", "GATE_TIMEOUT"),
+    ("COMMAND_SIGNALED", "ENVIRONMENT_FAILURE", "GATE_SIGNALED"),
+    ("COMMAND_NONZERO", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("MALFORMED_OUTPUT", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("CONSUMER_PRESENT", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("UNRESOLVED", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+])
+def test_runtime_gate_teardown_evidence_receipt_and_classification(
+    tmp_path, cause_code, outcome, reason_code,
+):
+    secret = "secret-gate-teardown-sentinel"
+    source = (
+        "import pytest\n"
+        "class TeardownError(RuntimeError):\n"
+        "    def __init__(self, message, evidence):\n"
+        "        super().__init__(message)\n"
+        "        self.teardown_evidence = evidence\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        "def test_mini_case():\n"
+        f"    print({secret!r})\n"
+        "    raise TeardownError(\n"
+        f"        'network consumer failed {secret}',\n"
+        f"        ('CONSUMER_QUERY', 'network', {cause_code!r}),\n"
+        "    )\n"
+    )
+    case, podman, _uv = _make_case(tmp_path / cause_code, source)
+    artifact = _private_dir(tmp_path, "artifacts")
+    result = _run(case, _environment(case, podman, artifact=artifact))
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": outcome,
+        "exit_code": 1,
+        "reason_code": reason_code,
+    }
+    _assert_final_result(
+        artifact, outcome=outcome, reason_code=reason_code, exit_code=1,
+    )
+    receipt = json.loads((artifact / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["teardown"] == {
+        "context": "CONSUMER_QUERY",
+        "resource_kind": "network",
+        "cause_code": cause_code,
+    }
+    assert f"teardown=CONSUMER_QUERY,network,{cause_code}" in result.stdout
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert secret not in result.stdout + result.stderr + retained

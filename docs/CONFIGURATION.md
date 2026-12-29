@@ -32,7 +32,7 @@ See [Diagnostics](DIAGNOSTICS.md) for category selection and detail options.
 CLI flag. The authoring guide is discovered automatically unless an explicit
 path is selected. Execution initiates real agent and GitHub actions.
 
-## Fixture declarations and workflow selection (FIXTURE-02 through FIXTURE-06; public execution not yet available)
+## Fixture declarations and workflow selection (FIXTURE-02 through FIXTURE-06)
 
 Named `[fixtures.<id>]` definitions and optional roadmap `### Fixtures`
 requirements have strict static validation. FIXTURE-02 adds an internal
@@ -64,14 +64,31 @@ not transfer to another PR Cycle or a forced replacement cycle. Explicit
 stopped PLAN/REPLAN resume may atomically add ordered suffix fixture
 requirements to the active roadmap PR, with or without appended allowed paths;
 removal, reordering, insertion before an existing ID and earlier/started PR
-changes remain refused. The CLI still never constructs the internal fixture
-runtime, so public `run`/`resume` with any effective fixture requirement,
-supplied `--fixtures`, or nonempty fixture configuration fails with
-`FIXTURE_EXECUTION_UNAVAILABLE` before workflow state or fixture effects.
-Fixture-free configurations are unaffected. The
+changes remain refused. FIXTURE-06-C wires public `run` and every eligible
+`resume` form (including `--ci` and `--reconcile-base`) to the fixed production
+fixture assembly: only the existing `podman-compose` and `external` concrete
+providers, v2-only provider admission, a state-bound `FixtureManager` and
+`FixtureRuntime` using the existing trusted-source and ambient defaults. The
+runtime is constructed only after strict configuration, roadmap and selection
+validation; construction itself reads no ambient fixture input, acquires no
+lock, alters no state and invokes no provider. Existing selection admission,
+coding/VERIFY boundaries and recovery enforce definitions, providers, stages,
+export collisions, trusted provenance, ownership and cleanup. Fixture-free
+work keeps its ordinary path even when unused fixture declarations are
+configured, and invokes no provider. Direct internal callers that supply no
+runtime still receive `FIXTURE_EXECUTION_UNAVAILABLE`. The
 [fixture architecture](FIXTURE_ARCHITECTURE.md) contains validated Compose and
-external RustFS examples, provider contracts, selection semantics and
-standalone lifecycle commands.
+external RustFS examples, provider contracts and selection semantics.
+
+PLAN and REPLAN prompts include an authoritative validated block, appended
+after supplemental templates, listing the separately ordered roadmap
+requirements, admitted CLI additions and effective requirements (or explicit
+`none`) plus the current PR, stage and admitted attempt. It is read-only
+requirement context: planning receives no fixture exports or live access, and
+supplemental instructions cannot redefine the admitted selection. Contradictory
+or unjournaled nonempty selection evidence stops with
+`FIXTURE_SELECTION_INVALID` before prompt persistence or planner launch; other
+steps do not receive this block.
 
 FIXTURE-06 adds the read-only `grind explain -c fixtures` diagnostic category.
 The normal view reports validated declaration count, current roadmap
@@ -102,7 +119,7 @@ values, literal configuration values, source paths, handle internals, namespace
 values, host ports, process identity or raw error text. The `--all` selection
 includes one fixtures section after state. Use `grind fixtures list` for the
 static sorted ID/provider list; public `fixtures check`, `start`, `stop` and
-`status` remain closed with `FIXTURE_EXECUTION_UNAVAILABLE` until FIXTURE-06-C.
+`status` dispatch through the shared standalone controller described below.
 
 The reviewed fixture contract is deliberately narrow: the owned provider
 supports only the reviewed restricted Compose subset compiled from the
@@ -120,8 +137,10 @@ and a fixture set is never implicitly reused across VERIFY or later attempts:
 each fixture-requiring Step Attempt must validate and prepare its own fresh
 operation/instances (or isolated borrowed namespace). The external Quervant
 pilot has not been performed; the documented Quervant configuration is a
-target example, not qualification evidence. Public fixture admission remains
-pending FIXTURE-06-C.
+target example, not qualification evidence. Public fixture admission is
+available on this FIXTURE-06-C candidate after validation and becomes a
+supported capability only after independent host VERIFY, review, hosted CI and
+the qualified merge; S07/S08 integration remains pending that merge.
 
 External definitions may include a strict `settings.isolation` table:
 
@@ -202,18 +221,19 @@ prerequisites, an unavailable image and mandatory skips are failures, never
 successful qualifications. Exact host prerequisites and limits are documented
 in [Installation](INSTALLATION.md#fixture-runtime-qualification).
 
-This support is internal only. Public `run`/`resume` fixture execution remains
-unavailable and probe-only remains a direct read-only observation mode rather
-than workflow admission. FIXTURE-06-C owns any later public admission. Never
-store credential values in TOML or pass them on command lines; transient
-fixture connection environments are not configuration. Standalone operator
-fixture ownership is separate from workflow Step Attempts: standalone records
-cannot prove workflow ownership, workspace fixture verification never consumes
-standalone records, and an operator-owned standalone instance is not an
-implicit VERIFY fixture or reusable workflow fixture. Internal standalone
-status is the only explicit live inspection path and renders validated purpose,
-operation/instance saved phase, ownership, finite cleanup disposition, safe
-error code and live status; the public status command remains unavailable.
+Public `run`/`resume` use this qualified implementation with the fixed
+production assembly built by FIXTURE-06-C; probe-only remains a direct
+standalone observation mode rather than workflow admission, and unsupported
+provider, stage, provenance, isolation, export or ownership inputs fail closed
+without fallback. Never store credential values in TOML or pass them on command
+lines; transient fixture connection environments are not configuration.
+Standalone operator fixture ownership is separate from workflow Step Attempts:
+standalone records cannot prove workflow ownership, workspace fixture
+verification never consumes standalone records, and an operator-owned
+standalone instance is not an implicit VERIFY fixture or reusable workflow
+fixture. Public standalone status is the explicit live inspection path and
+renders validated purpose, operation/instance saved phase, ownership, finite
+cleanup disposition, safe error code and live status.
 
 ### Standalone operator fixture commands (FIXTURE-05-B)
 
@@ -233,14 +253,19 @@ grind fixtures stop rustfs
 grind fixtures status
 ```
 
-Only `grind fixtures list` is publicly executable now: it prints validated IDs
-and providers in sorted ID order without creating state, acquiring a lock,
-contacting a provider or accessing a Git remote. Public `check`, `start`,
-`stop` and `status` parse normally but fail with
-`FIXTURE_EXECUTION_UNAVAILABLE` before loading ambient inputs, acquiring a lock
-or contacting a provider; they remain unavailable until FIXTURE-06-C. The
-internal `StandaloneFixtureController`/`dispatch_standalone_command` seam is
-used by tests and later admission, with no environment-variable bypass.
+`grind fixtures list` prints validated IDs and providers in sorted ID order
+without creating state, acquiring a lock, contacting a provider or accessing a
+Git remote. FIXTURE-06-C routes public `check`, `start`, `stop` and `status`
+through the existing `StandaloneFixtureController` and its allowlisted
+rendering/error path, retaining the duplicate `--conf` check and exact
+`normalize_cli_selection` grammar before mutating commands. `check` and
+`start` build the controller from loaded configuration plus the configured
+roadmap `base-branch` and trusted source before effects; `stop` and `status`
+use the repo-wide `standalone_state_directory(repo)` and validated current
+specs but rely on saved pins for ownership and recovery, so an edited or absent
+roadmap does not authorize cleanup or reinterpret a saved operation. A malformed
+selection or configuration fails before ambient reads, provider calls or a new
+operation. There is no environment-variable bypass.
 
 The standalone journal is separate from every workflow state directory. Its
 root is derived from the canonical Git common directory under
@@ -275,10 +300,12 @@ and exact purpose/ownership labels; workflow v1/v2 receipts and labels remain
 readable and operator ownership never accepts a workflow receipt or label
 alone.
 
-### Internal native coding boundary (FIXTURE-04)
+### Native coding boundary (FIXTURE-04 and FIXTURE-06-C)
 
-When a fixture runtime is explicitly injected into `DefaultOrchestrator` (never
-through the CLI), a fixture-requiring `CODE` or `CODE_FIXUP` attempt uses the
+For public `run`/`resume` the CLI supplies the fixed production `FixtureRuntime`;
+direct internal callers may inject an explicit runtime, while callers supplying
+none still fail closed with `FIXTURE_EXECUTION_UNAVAILABLE`. A
+fixture-requiring `CODE` or `CODE_FIXUP` attempt uses the
 existing roadmap `### Fixtures` order and the configured fixture definitions.
 Before any provider effect it proves the local fetched `origin/<base-branch>`
 commit equals the remotely confirmed base ref and is a full commit object in
@@ -328,9 +355,14 @@ operation is `CLEANED`, there is no coding admission, result or process, and
 the worktree baseline is unchanged. Changed definitions, uncertain cleanup,
 launch uncertainty and published work never use that retry path.
 
-### Internal fixture-aware VERIFY boundary (FIXTURE-04-B)
+Production probe execution keeps its exact command, environment, limits,
+cleanup and failure oracle. Only a private, inactive-by-default test observation
+seam in the native probe module emits bounded in-memory facts to the host-only
+qualification test; raw output is never added to `FixtureProbeFailure`.
 
-When the same explicitly injected runtime is present, a fixture-requiring
+### Fixture-aware VERIFY boundary (FIXTURE-04-B and FIXTURE-06-C)
+
+Using the same injected or fixed production runtime, a fixture-requiring
 `VERIFY` attempt uses the pinned PR `### Fixtures` order and the configured
 definitions. It creates a distinct fixture operation keyed by the VERIFY Step
 Attempt ID and fresh instances or an isolated borrowed namespace; it never
@@ -370,13 +402,12 @@ A cleanup or process-exit uncertainty fails VERIFY without publication and
 retains the operation for reconciliation. A later attempt uses a new Step
 Attempt and does not replay partial artifacts. A PR with no fixture requirement
 continues to use the direct VERIFY loop with unchanged command order, output,
-classifications and coverage floor. No new TOML key is introduced by this
-internal seam, and public fixture-enabled `run`/`resume` remains disabled.
+classifications and coverage floor. No new TOML key is introduced.
 
-### Internal workflow fixture recovery (FIXTURE-04-C)
+### Workflow fixture recovery (FIXTURE-04-C and FIXTURE-06-C)
 
-FIXTURE-04-C adds no TOML key and still exposes no public fixture execution
-path. When an internal fixture runtime is injected, the existing journal,
+FIXTURE-06-C exposes the existing recovery contract through public `run`/every
+eligible `resume` form; no new TOML key is introduced. The existing journal,
 process-identity, attempt-budget and check-artifact contracts govern
 interruption and correction recovery for `CODE`, `CODE_FIXUP` and `VERIFY`.
 Current TOML or candidate Compose bytes are never used to reinterpret an old
@@ -1722,6 +1753,26 @@ paths requires operator authorization rather than scope expansion.
 A missing report alone is not proof of an underlying source defect.
 Updated core prompts apply to newly constructed attempts, not previously
 pinned inputs.
+
+The native CLI qualification gate (`scripts/qualify-native-coding-fixtures.sh`)
+adopts the same protocol for its six registered installed-CLI cases. It
+captures and validates `CODEGRINDER_CHECK_ARTIFACT_DIR` before preflight when
+present, removes that variable from the pytest/native-child environment, and
+gives the evidence path only to its reporter. Raw JUnit/pytest output,
+diagnostics, request witnesses and observation sidecars stay in private
+transient mode-0700 scratch; only bounded sanitized ordered receipts
+`case-01.json` through `case-06.json` and a four-field version-1 `result.json`
+are retained in the supplied directory. Each receipt carries the safe case ID,
+status, repository-relative failure location/code and closed current-subcall
+native/request/forwarder/host observations or explicit
+`DIAGNOSTIC_UNAVAILABLE`; no raw URL, marker, command, argv, output, HTTP body,
+environment or exception text is persisted. Generic unproved native failures
+remain `UNKNOWN`; only independent evidence of a harness defect maps to
+`TEST_FAILURE`, and timeout, signal or launch failures map to
+`ENVIRONMENT_FAILURE`. When the variable is absent, a private standalone
+evidence directory retains the sanitized receipts without `result.json`.
+Invalid supplied directories fail closed without fallback or writes, and prior
+attempt evidence is never overwritten.
 
 For an eligible completed `UNKNOWN` failure, Codegrinder invokes its
 configured/inherited blocker agent read-only. The handler may propose a

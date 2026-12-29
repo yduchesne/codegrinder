@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from codegrinder import cli
+from codegrinder import cli, engine
 from codegrinder.engine import Controller, StopWorkflow
 
 
@@ -438,6 +438,148 @@ class TestCli(unittest.TestCase):
             roadmap.write_text(SAMPLE.read_text().replace("command-timeout-seconds: 3600", "command-timeout-seconds: 7200"))
             with self.assertRaisesRegex(StopWorkflow, "ROADMAP_CHANGED"):
                 Controller(repo, roadmap, state, guide)
+
+
+    def test_public_workflow_fixture_runtime_assembly_and_resume_forms(self):
+        from codegrinder.fixture_coding import FixtureRuntime
+        from codegrinder.fixture_lifecycle import FixtureManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            guide = root / "guide.md"
+            guide.write_text("Guide")
+            state = root / "state"
+            runtime = cli._workflow_fixture_runtime(state)
+            self.assertIsInstance(runtime, FixtureRuntime)
+            self.assertIsInstance(runtime.manager, FixtureManager)
+            self.assertEqual(runtime.manager.store.state_dir, state.resolve())
+            self.assertEqual(
+                runtime.manager.registry.names(), ("external", "podman-compose"),
+            )
+            self.assertEqual(
+                runtime.manager.registry.v2_only(), ("external", "podman-compose"),
+            )
+            self.assertEqual(runtime.attestor.__class__.__name__, "RestrictedComposeCompiler")
+            self.assertEqual(runtime.allocator.__class__.__name__, "TrustedBindingAllocator")
+            self.assertFalse(state.exists())
+
+            config = root / "grind.toml"
+            config.write_text("")
+            commands = (
+                (["run"], "run"),
+                (["resume", "--pr", "PR-001"], "resume"),
+                (["resume", "--pr", "PR-001", "--ci"], "resume_ci"),
+                (
+                    ["resume", "--pr", "PR-001", "--reconcile-base"],
+                    "resume_base",
+                ),
+            )
+            for flags, method in commands:
+                with self.subTest(flags=flags), patch.object(
+                    cli, "_repo_root", return_value=root,
+                ), patch.object(
+                    cli, "state_directory", return_value=state,
+                ), patch.object(cli, "DefaultOrchestrator") as controller:
+                    getattr(controller.return_value, method).return_value = 0
+                    self.assertEqual(0, cli.main([
+                        flags[0], "--conf", str(config), "-r", str(SAMPLE),
+                        "-g", str(guide), *flags[1:],
+                    ]))
+                    supplied = controller.call_args.kwargs["fixture_runtime"]
+                    self.assertIsInstance(supplied, FixtureRuntime)
+                    self.assertEqual(supplied.manager.store.state_dir, state.resolve())
+                    self.assertEqual(
+                        supplied.manager.registry.names(),
+                        ("external", "podman-compose"),
+                    )
+
+    def test_public_fixture_free_run_with_unused_declarations_has_no_provider_effects(self):
+        from codegrinder.fixture_lifecycle import FixtureManager
+        from codegrinder.fixture_podman import PodmanComposeFixtureProvider
+        import contextlib as _contextlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / ".git").mkdir()
+            guide = root / "guide.md"
+            guide.write_text("Guide")
+            roadmap = root / "roadmap.md"
+            roadmap.write_text(SAMPLE.read_text())
+            config = root / "grind.toml"
+            config.write_text(
+                "[fixtures.unused]\n"
+                'provider = "podman-compose"\n'
+                "startup_timeout_seconds = 60\n"
+                "[fixtures.unused.settings]\n"
+                'compose_file = "fixtures/rustfs/compose.yaml"\n'
+                'service = "rustfs"\n'
+                "[fixtures.unused.settings.ports]\n"
+                "RUSTFS_PORT = 9000\n"
+                "RUSTFS_CONSOLE_PORT = 9001\n"
+                "[fixtures.unused.settings.generated_env]\n"
+                'RUSTFS_ACCESS_KEY = "access-key"\n'
+                'RUSTFS_SECRET_KEY = "random-secret"\n'
+                "[fixtures.unused.readiness]\n"
+                'type = "s3"\n'
+                "endpoint = \"${endpoint.RUSTFS_PORT}\"\n"
+                'region = "us-east-1"\n'
+                'access_key = "${generated.RUSTFS_ACCESS_KEY}"\n'
+                'secret_key = "${generated.RUSTFS_SECRET_KEY}"\n'
+                "[fixtures.unused.exports]\n"
+                'RUSTFS_ENDPOINT = "${endpoint.RUSTFS_PORT}"\n'
+                'RUSTFS_REGION = "us-east-1"\n'
+                'RUSTFS_BUCKET = "${namespace}"\n'
+                'RUSTFS_ACCESS_KEY = "${generated.RUSTFS_ACCESS_KEY}"\n'
+                'RUSTFS_SECRET_KEY = "${generated.RUSTFS_SECRET_KEY}"\n',
+            )
+            state = root / "state"
+            provider_calls = []
+
+            def forbidden(*args, **kwargs):
+                provider_calls.append("called")
+                raise AssertionError("unused fixture provider was invoked")
+
+            def advance_stage(self, pr, wt, branch, stage):
+                if stage == "PLAN":
+                    self.transition(pr["id"], "DONE", "qualified")
+                return True
+
+            with (
+                patch.object(cli, "_repo_root", return_value=repo),
+                patch.object(cli, "state_directory", return_value=state),
+                patch.object(cli, "AuthenticationMonitor", lambda *_: None),
+                patch.object(FixtureManager, "prepare_v2", forbidden),
+                patch.object(PodmanComposeFixtureProvider, "provision", forbidden),
+                patch.object(PodmanComposeFixtureProvider, "await_ready", forbidden),
+                patch.object(PodmanComposeFixtureProvider, "destroy", forbidden),
+                patch.object(PodmanComposeFixtureProvider, "inspect", forbidden),
+                patch.object(engine.DefaultOrchestrator, "preflight", lambda self: None),
+                patch.object(
+                    engine.DefaultOrchestrator, "prepare",
+                    lambda self, pid: (repo, "branch"),
+                ),
+                patch.object(
+                    engine.DefaultOrchestrator, "_capture_baseline",
+                    lambda self, pid, wt: None,
+                ),
+                patch.object(engine.DefaultOrchestrator, "_advance_stage", advance_stage),
+                _contextlib.redirect_stdout(io.StringIO()),
+                _contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(0, cli.main([
+                    "run", "--pr", "PR-001", "--conf", str(config),
+                    "-r", str(roadmap), "-g", str(guide),
+                ]))
+            self.assertEqual(provider_calls, [])
+            self.assertFalse((state / "fixtures").exists())
+            saved = json.loads((state / "state.json").read_text(encoding="utf-8"))
+            entry = saved["prs"]["PR-001"]
+            self.assertEqual(entry["stage"], "DONE")
+            self.assertNotIn("fixture_selection", entry)
+            self.assertNotIn("fixture_operation", entry.get("execution", {}))
 
 
 if __name__ == "__main__":

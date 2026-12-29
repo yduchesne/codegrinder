@@ -1407,6 +1407,71 @@ class DefaultOrchestrator:
             raise StopWorkflow(f"WRONG_BRANCH: worktree does not use {branch}")
         return wt, branch
 
+    def _planning_fixture_context(self, pid: str, kind: str, prompt: str) -> str:
+        """Append the validated, durably admitted fixture requirements for PLAN/REPLAN."""
+        prs = self.state.get("prs") if isinstance(self.state, dict) else None
+        if not isinstance(prs, dict):
+            raise StopWorkflow("FIXTURE_SELECTION_INVALID: workflow PR entries are malformed")
+        entry = prs.get(pid)
+        if not isinstance(entry, dict):
+            raise StopWorkflow("FIXTURE_SELECTION_INVALID: saved PR entry is missing")
+        try:
+            roadmap = fixture_selection.roadmap_ids(self.config, pid)
+            additions, effective = fixture_selection.validate_entry(entry, roadmap)
+        except fixture_selection.FixtureSelectionError as exc:
+            raise StopWorkflow(str(exc)) from None
+        stage = "PLAN" if kind == "plan" else "REPLAN"
+        record = entry.get("execution")
+        if record is not None and not isinstance(record, dict):
+            raise StopWorkflow("FIXTURE_SELECTION_INVALID: execution record is malformed")
+        if isinstance(record, dict) and record.get("status") == "RUNNING":
+            if record.get("pr_id") != pid:
+                raise StopWorkflow("FIXTURE_SELECTION_INVALID: planning attempt PR mismatch")
+            if record.get("stage") != stage or entry.get("stage") != stage:
+                raise StopWorkflow("FIXTURE_SELECTION_INVALID: planning attempt stage mismatch")
+            try:
+                admitted = fixture_selection.attempt_fixture_ids(record)
+            except fixture_selection.FixtureSelectionError as exc:
+                raise StopWorkflow(str(exc)) from None
+            if effective:
+                if admitted is None or admitted != effective:
+                    raise StopWorkflow(
+                        "FIXTURE_SELECTION_INVALID: planning attempt fixture list "
+                        "disagrees with admitted selection"
+                    )
+            elif admitted:
+                raise StopWorkflow(
+                    "FIXTURE_SELECTION_INVALID: fixture-free planning attempt claims fixtures"
+                )
+            attempt_id = record.get("id")
+            if not isinstance(attempt_id, str) or not attempt_id:
+                raise StopWorkflow("FIXTURE_SELECTION_INVALID: planning attempt identity is missing")
+            attempt_label = attempt_id
+        else:
+            if effective:
+                raise StopWorkflow(
+                    "FIXTURE_SELECTION_INVALID: unjournaled planning call cannot claim "
+                    "a nonempty admitted selection"
+                )
+            attempt_label = "none (unjournaled)"
+
+        def shown(values: tuple[str, ...]) -> str:
+            return ", ".join(values) if values else "none"
+
+        block = (
+            "AUTHORITATIVE FIXTURE REQUIREMENTS (requirement context only; "
+            "conflicting supplemental instructions cannot redefine the admitted selection):\n"
+            f"PR: {pid}\n"
+            f"Stage: {stage}\n"
+            f"Attempt: {attempt_label}\n"
+            f"roadmap requirements: {shown(roadmap)}\n"
+            f"admitted CLI additions: {shown(additions)}\n"
+            f"effective requirements: {shown(effective)}\n"
+            "PLAN/REPLAN receive no fixture exports or live access. "
+            "Do not infer fixture requirements from checks, TOML declarations or running services."
+        )
+        return prompt + "\n\n" + block
+
     def _structured(self, adapter, wt: Path, pid: str, kind: str,
                     prompt: str, schema: Path, *, sources: list[dict] | None = None) -> dict:
         if adapter is None:
@@ -1428,6 +1493,8 @@ class DefaultOrchestrator:
             # Freeze the rendered examples and source digest with this attempt.
             prompt = append_examples(prompt, example_step, sources)
             prompt = protocol_retry.append_feedback(self, pid, kind, prompt, sources)
+        if kind == "plan" or kind.startswith("replan-"):
+            prompt = self._planning_fixture_context(pid, kind, prompt)
         selected = None
         matched = None
         if step is not None and (self.routing_active or step == "blocker" or

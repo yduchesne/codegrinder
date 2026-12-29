@@ -47,6 +47,7 @@ from fixture_e2e_schema import (
     MAX_SOURCE_LINE,
     NATIVE_EVIDENCE_COMPLETENESS,
     NATIVE_EVIDENCE_KEYS,
+    NATIVE_EVIDENCE_OPTIONAL_KEYS,
     NATIVE_EXIT_CODE_MAX,
     NATIVE_EXIT_CODE_MIN,
     NATIVE_HELPER_MATCH_COUNTS,
@@ -57,8 +58,24 @@ from fixture_e2e_schema import (
     NATIVE_WITNESS_REASON_CODES,
     NATIVE_WITNESS_STATUSES,
     PROCESS_FORMS,
+    PUBLIC_CHECK_OBSERVATION_KEYS,
+    PUBLIC_INVOCATION_UNAVAILABLE,
+    PUBLIC_WORKFLOW_FAILURE_KEYS,
     native_witness_combination_valid,
     REPOSITORY_ROOTS,
+    TEARDOWN_CAUSE_CODES,
+    TEARDOWN_CONTEXTS,
+    TEARDOWN_KEYS,
+    TEARDOWN_RESOURCE_KINDS,
+    WORKFLOW_STAGE_UNCLASSIFIED,
+    WORKFLOW_STAGE_VALUES,
+    normalize_workflow_observation,
+    public_invocation_summary,
+    validate_native_command_shape,
+    validate_public_check_observation,
+    validate_public_invocation,
+    validate_public_workflow_failure,
+    workflow_attempt_id_valid,
 )
 
 MAX_DURATION_SECONDS = float(MAX_GATE_SECONDS)
@@ -81,6 +98,7 @@ FINAL_REASONS = {
     }),
 }
 _REASON_TOKEN = re.compile(r"[A-Z][A-Z0-9_]{0,79}")
+_SHELL_EXIT_STATUS = re.compile(r"(?:0|[1-9][0-9]{0,2})")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _STATUSES = frozenset({"pass", "fail", "error", "skip", "xfail", "duplicate", "not-run"})
 _DIAGNOSTIC_STATUSES = frozenset({"fail", "error", "not-run", "duplicate"})
@@ -92,8 +110,10 @@ _ENVIRONMENT_DIAGNOSTIC_CODES = {
     "FIXTURE_HOST_PERSISTENCE_FAILED": "GATE_REPORT_FAILED",
     "FIXTURE_WORKLOAD_LAUNCH_FAILED": "GATE_PROCESS_FAILURE",
     "FIXTURE_TIMEOUT": "GATE_TIMEOUT",
-    "FIXTURE_INTERRUPTED": "GATE_SIGNALED",
 }
+_AMBIGUOUS_DIAGNOSTIC_CODES = frozenset({
+    "FIXTURE_INTERRUPTED",
+})
 _UNKNOWN_DIAGNOSTIC_CODES = frozenset({
     "FIXTURE_AGENT_RECEIPT_MISSING",
     "FIXTURE_NATIVE_EVIDENCE_MISSING",
@@ -101,19 +121,45 @@ _UNKNOWN_DIAGNOSTIC_CODES = frozenset({
     "FIXTURE_NATIVE_EVIDENCE_AMBIGUOUS",
     "FIXTURE_NATIVE_WITNESS_INCOMPLETE",
 })
+_TEARDOWN_ENVIRONMENT_CODES = {
+    "COMMAND_LAUNCH": "GATE_PROCESS_FAILURE",
+    "COMMAND_TIMEOUT": "GATE_TIMEOUT",
+    "COMMAND_SIGNALED": "GATE_SIGNALED",
+}
+_TEARDOWN_UNKNOWN_CODES = frozenset({
+    "COMMAND_NONZERO",
+    "MALFORMED_OUTPUT",
+    "CONSUMER_PRESENT",
+    "UNRESOLVED",
+})
 _RECORD_KEYS = frozenset({
     "case_id", "node_id", "phase", "exception_type", "reason", "location",
     "file", "line", "frames", "fixture_phase", "error_code",
 })
 _OPTIONAL_RECORD_KEYS = frozenset({
-    "process_form", "native_evidence", "cause", "child",
-    "native_witness",
+    "process_form", "teardown", "native_evidence", "cause", "child",
+    "native_witness", "workflow_stage", "workflow_observation",
+    "workflow_attempt_id", "public_workflow_failure",
+    "public_check_observation", "public_invocation",
 })
 _SAFE_STDOUT = re.compile(r"[^A-Za-z0-9_ .(){}\[\],:;=+\-*/%<>!&|^~?@#\\]")
 
 
 class ReportError(RuntimeError):
     """The gate report cannot be formed from the retained evidence."""
+
+
+def parse_shell_exit_status(value: str) -> int:
+    """Parse a canonical ASCII decimal shell exit status in 0..255."""
+    if (
+        not isinstance(value, str)
+        or _SHELL_EXIT_STATUS.fullmatch(value) is None
+    ):
+        raise ReportError("aggregate status is malformed")
+    status = int(value)
+    if status > 255:
+        raise ReportError("aggregate status is malformed")
+    return status
 
 
 @dataclass(frozen=True)
@@ -127,6 +173,24 @@ class CauseDiagnostic:
 
 
 @dataclass(frozen=True)
+class TeardownDiagnostic:
+    context: str
+    resource_kind: str
+    cause_code: str
+
+
+@dataclass(frozen=True)
+class NativeCommandShape:
+    expected_path_references: str
+    interpreter_exact: bool | None
+    nonce_literal_present: bool | None
+    nonce_separate_argument: bool | None
+    extra_shell_syntax: bool | None
+    terminal_seen: bool | None
+    frame_parseable_completed: bool | None
+
+
+@dataclass(frozen=True)
 class NativeEvidence:
     evidence_complete: str
     helper_match_count: str
@@ -135,6 +199,7 @@ class NativeEvidence:
     helper_failure_code: str | None
     host_persistence: str
     failure_ids: tuple[str, ...] = ()
+    command_shape: NativeCommandShape | None = None
 
 
 @dataclass(frozen=True)
@@ -142,6 +207,27 @@ class NativeWitness:
     status: str
     namespace_mode: str
     reason_code: str
+
+
+@dataclass(frozen=True)
+class PublicWorkflowFailure:
+    correlation_status: str
+    workflow_stage: str | None
+    attempt_id: str | None
+    stop_code: str | None
+    step_stage: str | None
+    step_verdict: str | None
+
+
+@dataclass(frozen=True)
+class PublicCheckObservation:
+    status: str
+    index: int | None
+    exit_code: int | None
+    classification: str | None
+    reason: str | None
+    report_outcome: str | None
+    report_reason_code: str | None
 
 
 @dataclass(frozen=True)
@@ -158,10 +244,17 @@ class Diagnostic:
     fixture_phase: str | None
     error_code: str | None
     process_form: str | None = None
+    teardown: TeardownDiagnostic | None = None
     native_evidence: NativeEvidence | None = None
     cause: CauseDiagnostic | None = None
     child: ChildDiagnostic | None = None
     native_witness: NativeWitness | None = None
+    workflow_stage: str | None = None
+    workflow_observation: str | None = None
+    workflow_attempt_id: str | None = None
+    public_workflow_failure: PublicWorkflowFailure | None = None
+    public_check_observation: PublicCheckObservation | None = None
+    public_invocation: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -341,6 +434,23 @@ def _validate_cause(value: object) -> CauseDiagnostic | None:
     return CauseDiagnostic(exception_type, reason, location, file, line, tuple(frames))
 
 
+def _validate_teardown(value: object) -> TeardownDiagnostic | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != TEARDOWN_KEYS:
+        raise ReportError("diagnostic teardown evidence is malformed")
+    context = value["context"]
+    resource_kind = value["resource_kind"]
+    cause_code = value["cause_code"]
+    if not isinstance(context, str) or context not in TEARDOWN_CONTEXTS:
+        raise ReportError("diagnostic teardown context is invalid")
+    if not isinstance(resource_kind, str) or resource_kind not in TEARDOWN_RESOURCE_KINDS:
+        raise ReportError("diagnostic teardown resource kind is invalid")
+    if not isinstance(cause_code, str) or cause_code not in TEARDOWN_CAUSE_CODES:
+        raise ReportError("diagnostic teardown cause code is invalid")
+    return TeardownDiagnostic(context, resource_kind, cause_code)
+
+
 def _validate_failure_ids(value: object) -> tuple[str, ...]:
     if not isinstance(value, list) or len(value) > MAX_FAILURE_IDS:
         raise ReportError("diagnostic failure IDs are malformed")
@@ -360,7 +470,10 @@ def _validate_failure_ids(value: object) -> tuple[str, ...]:
 def _validate_native_evidence(value: object) -> NativeEvidence | None:
     if value is None:
         return None
-    if not isinstance(value, dict) or set(value) != NATIVE_EVIDENCE_KEYS:
+    if not isinstance(value, dict) or not (
+        NATIVE_EVIDENCE_KEYS <= set(value)
+        <= NATIVE_EVIDENCE_KEYS | NATIVE_EVIDENCE_OPTIONAL_KEYS
+    ):
         raise ReportError("diagnostic native evidence is malformed")
     if not isinstance(value["evidence_complete"], str) or (
         value["evidence_complete"] not in NATIVE_EVIDENCE_COMPLETENESS
@@ -398,6 +511,25 @@ def _validate_native_evidence(value: object) -> NativeEvidence | None:
         or failure_code is None
     ):
         raise ReportError("diagnostic failure IDs contradict native evidence")
+    command_shape: NativeCommandShape | None = None
+    if "command_shape" in value:
+        normalized_shape = validate_native_command_shape(value["command_shape"])
+        if (
+            normalized_shape is None
+            or value["helper_match_count"] == "ONE"
+        ):
+            raise ReportError("diagnostic command shape is malformed")
+        command_shape = NativeCommandShape(
+            expected_path_references=str(
+                normalized_shape["expected_path_references"]
+            ),
+            interpreter_exact=normalized_shape["interpreter_exact"],  # type: ignore[arg-type]
+            nonce_literal_present=normalized_shape["nonce_literal_present"],  # type: ignore[arg-type]
+            nonce_separate_argument=normalized_shape["nonce_separate_argument"],  # type: ignore[arg-type]
+            extra_shell_syntax=normalized_shape["extra_shell_syntax"],  # type: ignore[arg-type]
+            terminal_seen=normalized_shape["terminal_seen"],  # type: ignore[arg-type]
+            frame_parseable_completed=normalized_shape["frame_parseable_completed"],  # type: ignore[arg-type]
+        )
     return NativeEvidence(
         evidence_complete=value["evidence_complete"],
         helper_match_count=value["helper_match_count"],
@@ -406,6 +538,54 @@ def _validate_native_evidence(value: object) -> NativeEvidence | None:
         helper_failure_code=failure_code,
         host_persistence=value["host_persistence"],
         failure_ids=failure_ids,
+        command_shape=command_shape,
+    )
+
+
+def _validate_workflow_stage(value: object) -> str:
+    if isinstance(value, str) and value in WORKFLOW_STAGE_VALUES:
+        return value
+    return WORKFLOW_STAGE_UNCLASSIFIED
+
+
+def _validate_workflow_observation(value: object) -> str:
+    return normalize_workflow_observation(value)
+
+
+def _validate_workflow_attempt_id(value: object) -> str | None:
+    return value if workflow_attempt_id_valid(value) else None
+
+
+def _validate_public_workflow_failure(value: object) -> PublicWorkflowFailure:
+    normalized = validate_public_workflow_failure(value)
+    if normalized is None:
+        raise ReportError("diagnostic public workflow failure is malformed")
+    if set(normalized) != PUBLIC_WORKFLOW_FAILURE_KEYS:
+        raise ReportError("diagnostic public workflow failure is malformed")
+    return PublicWorkflowFailure(
+        correlation_status=str(normalized["correlation_status"]),
+        workflow_stage=normalized["workflow_stage"],  # type: ignore[arg-type]
+        attempt_id=normalized["attempt_id"],  # type: ignore[arg-type]
+        stop_code=normalized["stop_code"],  # type: ignore[arg-type]
+        step_stage=normalized["step_stage"],  # type: ignore[arg-type]
+        step_verdict=normalized["step_verdict"],  # type: ignore[arg-type]
+    )
+
+
+def _validate_public_check_observation(value: object) -> PublicCheckObservation:
+    normalized = validate_public_check_observation(value)
+    if normalized is None:
+        raise ReportError("diagnostic public check observation is malformed")
+    if set(normalized) != PUBLIC_CHECK_OBSERVATION_KEYS:
+        raise ReportError("diagnostic public check observation is malformed")
+    return PublicCheckObservation(
+        status=str(normalized["status"]),
+        index=normalized["index"],  # type: ignore[arg-type]
+        exit_code=normalized["exit_code"],  # type: ignore[arg-type]
+        classification=normalized["classification"],  # type: ignore[arg-type]
+        reason=normalized["reason"],  # type: ignore[arg-type]
+        report_outcome=normalized["report_outcome"],  # type: ignore[arg-type]
+        report_reason_code=normalized["report_reason_code"],  # type: ignore[arg-type]
     )
 
 
@@ -481,6 +661,30 @@ def _validate_record(data: object, required: Mapping[str, str]) -> Diagnostic:
         not isinstance(process_form, str) or process_form not in PROCESS_FORMS
     ):
         raise ReportError("diagnostic process form is not allowlisted")
+    teardown = _validate_teardown(data.get("teardown"))
+    workflow_stage = None
+    if "workflow_stage" in data:
+        workflow_stage = _validate_workflow_stage(data["workflow_stage"])
+    workflow_observation = None
+    if "workflow_observation" in data:
+        workflow_observation = _validate_workflow_observation(
+            data["workflow_observation"],
+        )
+    workflow_attempt_id = None
+    if "workflow_attempt_id" in data:
+        workflow_attempt_id = _validate_workflow_attempt_id(
+            data["workflow_attempt_id"],
+        )
+    public_workflow_failure = None
+    if "public_workflow_failure" in data:
+        public_workflow_failure = _validate_public_workflow_failure(
+            data["public_workflow_failure"],
+        )
+    public_check_observation = None
+    if "public_check_observation" in data:
+        public_check_observation = _validate_public_check_observation(
+            data["public_check_observation"],
+        )
     native_evidence = _validate_native_evidence(data.get("native_evidence"))
     native_witness = _validate_native_witness(data.get("native_witness"))
     cause = _validate_cause(data.get("cause"))
@@ -492,6 +696,36 @@ def _validate_record(data: object, required: Mapping[str, str]) -> Diagnostic:
             raise ReportError("diagnostic child record is malformed") from None
     if is_child_exit_reason(reason) and child is None:
         raise ReportError("diagnostic child record is missing")
+    public_invocation: dict[str, object] | None = None
+    if "public_invocation" in data:
+        raw_invocation = data["public_invocation"]
+        if raw_invocation == PUBLIC_INVOCATION_UNAVAILABLE:
+            public_invocation = dict(PUBLIC_INVOCATION_UNAVAILABLE)
+        else:
+            normalized = validate_public_invocation(raw_invocation)
+            if normalized is None:
+                raise ReportError("diagnostic public invocation is malformed")
+            public_invocation = normalized
+    if (
+        child is not None
+        and child.public_invocation is not None
+        and public_invocation is not None
+        and public_invocation != PUBLIC_INVOCATION_UNAVAILABLE
+        and public_invocation != child.public_invocation
+    ):
+        same_identity = (
+            public_invocation["invocation_id"]
+            == child.public_invocation.get("invocation_id")
+            and public_invocation["case"] == child.public_invocation.get("case")
+            and public_invocation["subcase"]
+            == child.public_invocation.get("subcase")
+            and public_invocation["terminal"]["exit_kind"]
+            == child.public_invocation.get("terminal", {}).get("exit_kind")
+            and public_invocation["terminal"]["exit_code"]
+            == child.public_invocation.get("terminal", {}).get("exit_code")
+        )
+        if not same_identity:
+            public_invocation = dict(PUBLIC_INVOCATION_UNAVAILABLE)
     return Diagnostic(
         node_id=node_id,
         case_id=case_id,
@@ -505,10 +739,17 @@ def _validate_record(data: object, required: Mapping[str, str]) -> Diagnostic:
         fixture_phase=fixture_phase,
         error_code=error_code,
         process_form=process_form,
+        teardown=teardown,
         native_evidence=native_evidence,
         cause=cause,
         child=child,
         native_witness=native_witness,
+        workflow_stage=workflow_stage,
+        workflow_observation=workflow_observation,
+        workflow_attempt_id=workflow_attempt_id,
+        public_workflow_failure=public_workflow_failure,
+        public_check_observation=public_check_observation,
+        public_invocation=public_invocation,
     )
 
 
@@ -604,6 +845,18 @@ def _verified_assertion_failure(receipts: Sequence[CaseReceipt]) -> bool:
         if receipt.status != "fail":
             return False
         diagnostic = receipt.diagnostic
+        if diagnostic is not None and diagnostic.workflow_stage is not None:
+            # A bounded workflow stage explains an unclassified missing
+            # transition; it is not itself proof of a source/test defect.
+            return False
+        if diagnostic is not None and (
+            diagnostic.public_workflow_failure is not None
+            or diagnostic.public_check_observation is not None
+            or diagnostic.public_invocation is not None
+        ):
+            # Retained public-boundary observations never prove a source or
+            # harness defect by themselves.
+            return False
         if (
             diagnostic is None
             or diagnostic.phase != "call"
@@ -613,6 +866,49 @@ def _verified_assertion_failure(receipts: Sequence[CaseReceipt]) -> bool:
             return False
         failed = True
     return failed
+
+
+def _child_bound_to_current(diagnostic: Diagnostic) -> bool:
+    child = diagnostic.child
+    if child is None or child.status != "AVAILABLE":
+        return False
+    failure = diagnostic.public_workflow_failure
+    if failure is None:
+        return True
+    if failure.correlation_status != "CURRENT":
+        return False
+    if failure.attempt_id is None or child.attempt_id != failure.attempt_id:
+        return False
+    return True
+
+
+def _diagnostic_error_codes(diagnostic: Diagnostic | None) -> tuple[str, ...]:
+    if diagnostic is None:
+        return ()
+    codes: list[str] = []
+    if diagnostic.error_code is not None:
+        codes.append(diagnostic.error_code)
+    child = diagnostic.child
+    if (
+        child is not None
+        and child.status == "AVAILABLE"
+        and _child_bound_to_current(diagnostic)
+        and child.error_code is not None
+        and child.error_code not in codes
+    ):
+        codes.append(child.error_code)
+    return tuple(codes)
+
+
+def _current_signal_evidence(diagnostic: Diagnostic | None) -> bool:
+    if diagnostic is None:
+        return False
+    child = diagnostic.child
+    if child is None or child.status != "AVAILABLE":
+        return False
+    if not _child_bound_to_current(diagnostic):
+        return False
+    return child.child_exit_code in (130, -2)
 
 
 def classify_gate(
@@ -637,22 +933,50 @@ def classify_gate(
         return GateClassification("ENVIRONMENT_FAILURE", "GATE_SIGNALED")
     if 1 <= aggregate_exit <= 123:
         for receipt in receipts:
-            diagnostic = receipt.diagnostic
-            if (
-                receipt.status in ("fail", "error")
-                and diagnostic is not None
-                and diagnostic.error_code in _ENVIRONMENT_DIAGNOSTIC_CODES
-            ):
+            if receipt.status not in ("fail", "error"):
+                continue
+            for code in _diagnostic_error_codes(receipt.diagnostic):
+                if code in _ENVIRONMENT_DIAGNOSTIC_CODES:
+                    return GateClassification(
+                        "ENVIRONMENT_FAILURE",
+                        _ENVIRONMENT_DIAGNOSTIC_CODES[code],
+                    )
+        for receipt in receipts:
+            if receipt.status not in ("fail", "error"):
+                continue
+            teardown = receipt.diagnostic.teardown if receipt.diagnostic else None
+            if teardown is not None:
+                reason = _TEARDOWN_ENVIRONMENT_CODES.get(teardown.cause_code)
+                if reason is not None:
+                    return GateClassification("ENVIRONMENT_FAILURE", reason)
+        for receipt in receipts:
+            if receipt.status not in ("fail", "error"):
+                continue
+            if _current_signal_evidence(receipt.diagnostic):
                 return GateClassification(
-                    "ENVIRONMENT_FAILURE",
-                    _ENVIRONMENT_DIAGNOSTIC_CODES[diagnostic.error_code],
+                    "ENVIRONMENT_FAILURE", "GATE_SIGNALED",
                 )
         for receipt in receipts:
-            diagnostic = receipt.diagnostic
+            if receipt.status not in ("fail", "error"):
+                continue
+            teardown = receipt.diagnostic.teardown if receipt.diagnostic else None
+            if teardown is not None and (
+                teardown.cause_code in _TEARDOWN_UNKNOWN_CODES
+                or teardown.cause_code not in _TEARDOWN_ENVIRONMENT_CODES
+            ):
+                return GateClassification("UNKNOWN", "GATE_RESULT_UNCLASSIFIED")
+            if any(
+                code in _UNKNOWN_DIAGNOSTIC_CODES
+                or code in _AMBIGUOUS_DIAGNOSTIC_CODES
+                for code in _diagnostic_error_codes(receipt.diagnostic)
+            ):
+                return GateClassification("UNKNOWN", "GATE_RESULT_UNCLASSIFIED")
+            child = receipt.diagnostic.child if receipt.diagnostic else None
             if (
-                receipt.status in ("fail", "error")
-                and diagnostic is not None
-                and diagnostic.error_code in _UNKNOWN_DIAGNOSTIC_CODES
+                child is not None
+                and child.status == "AVAILABLE"
+                and child.record_type == "return"
+                and child.error_code is None
             ):
                 return GateClassification("UNKNOWN", "GATE_RESULT_UNCLASSIFIED")
         for receipt in receipts:
@@ -881,9 +1205,50 @@ def _diagnostic_body(receipt: CaseReceipt) -> dict[str, object] | None:
     }
     if diagnostic.process_form is not None:
         body["process_form"] = diagnostic.process_form
+    if diagnostic.teardown is not None:
+        teardown = diagnostic.teardown
+        body["teardown"] = {
+            "context": teardown.context,
+            "resource_kind": teardown.resource_kind,
+            "cause_code": teardown.cause_code,
+        }
+    if diagnostic.workflow_stage is not None:
+        body["workflow_stage"] = diagnostic.workflow_stage
+    if diagnostic.workflow_observation is not None:
+        body["workflow_observation"] = diagnostic.workflow_observation
+    if diagnostic.workflow_attempt_id is not None:
+        body["workflow_attempt_id"] = diagnostic.workflow_attempt_id
+    if diagnostic.public_workflow_failure is not None:
+        failure = diagnostic.public_workflow_failure
+        body["public_workflow_failure"] = {
+            "correlation_status": failure.correlation_status,
+            "workflow_stage": failure.workflow_stage,
+            "attempt_id": failure.attempt_id,
+            "stop_code": failure.stop_code,
+            "step_stage": failure.step_stage,
+            "step_verdict": failure.step_verdict,
+        }
+    if diagnostic.public_check_observation is not None:
+        check = diagnostic.public_check_observation
+        body["public_check_observation"] = {
+            "status": check.status,
+            "index": check.index,
+            "exit_code": check.exit_code,
+            "classification": check.classification,
+            "reason": check.reason,
+            "report_outcome": check.report_outcome,
+            "report_reason_code": check.report_reason_code,
+        }
+    if diagnostic.public_invocation is not None:
+        if diagnostic.public_invocation == PUBLIC_INVOCATION_UNAVAILABLE:
+            body["public_invocation"] = dict(PUBLIC_INVOCATION_UNAVAILABLE)
+        else:
+            body["public_invocation"] = validate_public_invocation(
+                diagnostic.public_invocation,
+            )
     if diagnostic.native_evidence is not None:
         native = diagnostic.native_evidence
-        body["native_evidence"] = {
+        native_body: dict[str, object] = {
             "evidence_complete": native.evidence_complete,
             "helper_match_count": native.helper_match_count,
             "terminal_outcome": native.terminal_outcome,
@@ -892,6 +1257,18 @@ def _diagnostic_body(receipt: CaseReceipt) -> dict[str, object] | None:
             "host_persistence": native.host_persistence,
             "failure_ids": list(native.failure_ids),
         }
+        if native.command_shape is not None:
+            shape = native.command_shape
+            native_body["command_shape"] = {
+                "expected_path_references": shape.expected_path_references,
+                "interpreter_exact": shape.interpreter_exact,
+                "nonce_literal_present": shape.nonce_literal_present,
+                "nonce_separate_argument": shape.nonce_separate_argument,
+                "extra_shell_syntax": shape.extra_shell_syntax,
+                "terminal_seen": shape.terminal_seen,
+                "frame_parseable_completed": shape.frame_parseable_completed,
+            }
+        body["native_evidence"] = native_body
     if diagnostic.native_witness is not None:
         witness = diagnostic.native_witness
         body["native_witness"] = {
@@ -963,6 +1340,50 @@ def _stdout_diagnostic(receipt: CaseReceipt) -> str:
         parts.append("error_code=" + diagnostic.error_code)
     if diagnostic.process_form is not None:
         parts.append("process_form=" + diagnostic.process_form)
+    if diagnostic.teardown is not None:
+        teardown = diagnostic.teardown
+        parts.append(
+            "teardown="
+            f"{teardown.context},"
+            f"{teardown.resource_kind},"
+            f"{teardown.cause_code}"
+        )
+    if diagnostic.workflow_stage is not None:
+        parts.append("workflow_stage=" + diagnostic.workflow_stage)
+    if diagnostic.workflow_observation is not None:
+        parts.append(
+            "workflow_observation=" + diagnostic.workflow_observation
+        )
+    if diagnostic.workflow_attempt_id is not None:
+        parts.append("workflow_attempt_id=" + diagnostic.workflow_attempt_id)
+    if diagnostic.public_workflow_failure is not None:
+        failure = diagnostic.public_workflow_failure
+        parts.append(
+            "public_failure="
+            f"correlation_status={failure.correlation_status},"
+            f"workflow_stage={failure.workflow_stage},"
+            f"attempt_id={failure.attempt_id},"
+            f"stop_code={failure.stop_code},"
+            f"step_stage={failure.step_stage},"
+            f"step_verdict={failure.step_verdict}"
+        )
+    if diagnostic.public_check_observation is not None:
+        check = diagnostic.public_check_observation
+        parts.append(
+            "public_check="
+            f"status={check.status},"
+            f"index={check.index},"
+            f"exit_code={check.exit_code},"
+            f"classification={check.classification},"
+            f"reason={check.reason},"
+            f"report_outcome={check.report_outcome},"
+            f"report_reason_code={check.report_reason_code}"
+        )
+    if diagnostic.public_invocation is not None:
+        if diagnostic.public_invocation == PUBLIC_INVOCATION_UNAVAILABLE:
+            parts.append("public_invocation=DIAGNOSTIC_UNAVAILABLE")
+        else:
+            parts.append(public_invocation_summary(diagnostic.public_invocation))
     if diagnostic.native_evidence is not None:
         native = diagnostic.native_evidence
         ids_text = ",".join(native.failure_ids) if native.failure_ids else "NONE"
@@ -976,6 +1397,18 @@ def _stdout_diagnostic(receipt: CaseReceipt) -> str:
             f"persistence={native.host_persistence},"
             f"failure_ids={ids_text}"
         )
+        if native.command_shape is not None:
+            shape = native.command_shape
+            parts.append(
+                "command_shape="
+                f"{shape.expected_path_references},"
+                f"interpreter={shape.interpreter_exact},"
+                f"nonce_literal={shape.nonce_literal_present},"
+                f"nonce_arg={shape.nonce_separate_argument},"
+                f"extra_syntax={shape.extra_shell_syntax},"
+                f"terminal={shape.terminal_seen},"
+                f"frame={shape.frame_parseable_completed}"
+            )
     if diagnostic.native_witness is not None:
         witness = diagnostic.native_witness
         parts.append(
@@ -1030,8 +1463,8 @@ def _report_command(args: list[str]) -> int:
     evidence = Path(args[0])
     junit = Path(args[1])
     try:
-        aggregate_exit = int(args[2])
-    except ValueError:
+        aggregate_exit = parse_shell_exit_status(args[2])
+    except ReportError:
         print("GATE REPORT FAILED: aggregate status is malformed", file=sys.stderr)
         return 1
     required = args[3:]
