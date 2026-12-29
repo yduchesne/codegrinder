@@ -1,7 +1,7 @@
 # Codegrinder fixture roadmap
 
 version: 2
-roadmap-revision: fixtures-r4
+roadmap-revision: fixtures-r5
 base-branch: main
 command-timeout-seconds: 7200
 merge-mode: auto
@@ -32,9 +32,15 @@ and decomposition-06-b.json. Earlier PR definitions are preserved verbatim
 except status annotations. References in those historical definitions to the
 FIXTURE-06-B public admission milestone now refer to its successor FIXTURE-06-C;
 do not interpret them as authority to enable admission in FIXTURE-06-B.
-The fixtures-r4 follow-up adds FIXTURE-07 and FIXTURE-08 after the qualified
-FIXTURE-06-C merge. Finish the pinned fixtures-r3 workflow first. See section
-10 of docs/FIXTURE_ARCHITECTURE.md for the transition and ownership rules.
+The fixtures-r5 split of the two fixtures-r4 follow-ups is recorded in
+DECOMPOSITION-07.md and decomposition-07.json. Keep FIXTURE-07 as the
+retained initial PLAN. FIXTURE-08 follows the qualified FIXTURE-07-D merge.
+See docs/FIXTURE_ARCHITECTURE.md section 10 for the limits of each part.
+Keep every existing mandatory case in all three host gates. Preserve
+standalone operation, private sanitized per-case evidence under
+CODEGRINDER_CHECK_ARTIFACT_DIR and the exact version-1 result.json protocol
+with matching aggregate exit status. Only independent host VERIFY runs
+these gates. No part grants the audit authority to clean up resources.
 -->
 
 ## FIXTURE-01: Declare fixture requirements and provider contracts
@@ -770,29 +776,122 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 - host-only: bash scripts/qualify-fixtures-e2e.sh
 - git diff --check
 
-## FIXTURE-07: Detect unmanaged resources left by native attempts
+## FIXTURE-07: Define private audit evidence and observe Linux processes
 
 ### Status
 PENDING
 
 ### Goal
-Detect processes and local Podman resources that outlive CODE, CODE_FIXUP or VERIFY, including work started outside the fixture manager. Give operators enough evidence to distinguish an abandoned experiment from a borrowed service or another workflow. Follow [Fixture architecture §10](../../FIXTURE_ARCHITECTURE.md#10-resource-auditing-and-recovery-after-public-admission), AGENTS.md and the effective authoring guide.
+Build a bounded, read-only Linux collector and a deterministic comparison of two observations. Qualify the evidence contract in isolation. Leave Podman, workflow hooks, cleanup and retry decisions to their existing owners. Follow [fixture architecture §10](../../FIXTURE_ARCHITECTURE.md#10-resource-auditing-and-recovery-after-public-admission), AGENTS.md and the effective authoring guide.
 
 ### Dependencies
 - FIXTURE-06-C
 
 ### Acceptance
-- Capture a bounded baseline before launch and compare it after normal teardown, failure, timeout and handled interruption. Reconcile a crash before the next workload starts. Cover both declared fixtures and fixture-free attempts. Preserve the original execution result, admission counts and immutable journals.
-- Correlate Linux process identity, process groups and worktree or check-directory references with local rootless Podman container IDs, monitors, port helpers, networks and volumes where available. Distinguish pre-existing resources, new survivors, confirmed removals and incomplete observations. A PID, working directory, name, label, port or creation time alone cannot establish ownership.
-- Detect an unlabelled service started by a coding agent and a detached worker surviving its launcher. Report all relevant survivors up to a documented limit. Preserve uncertainty on truncation, inaccessible evidence, PID reuse or a failed runtime query. Ordinary fixture-free use must still work without Podman.
-- Keep the audit observational. Leave cleanup to the existing owner after workload quiescence and exact identity checks. Never adopt, signal or delete an unmanaged, borrowed, standalone, ambiguous or foreign resource. A confirmed surviving workload or unresolved required cleanup blocks unsafe progress without turning an infrastructure failure into a test verdict.
-- Extend the real host gates with a disposable rootless service, a detached client or helper, interruption and a pre-existing unrelated control. Prove detection and noninterference, then verify the test harness removes its own resources even on failure. Add deterministic tests for crash windows, concurrent workflows, absent runtime, partial scans and secret redaction. Preserve every existing mandatory case and the check artifact protocol.
+- Define a versioned, private observation with explicit coverage, limits, omissions and capture times. Bound elapsed time, records and bytes. Keep only allowlisted fields for relevant local-account processes. Never collect raw command lines, environments, credentials or full runtime dumps.
+- Correlate PID, boot identity and start ticks, with parent and process-group relationships and worktree or check-directory references. Recheck identity across reads. Distinguish pre-existing, surviving, newly observed, confirmed removed and uncertain resources. A reused PID, one matching path or a vanished parent cannot prove ownership or exit of a whole workload.
+- Test deterministic comparisons for a detached worker, an unrelated worktree user, concurrent workflows, PID reuse, reboot, disappearing or inaccessible processes, partial reads, every bound and secret redaction. Incomplete observations must retain uncertainty. Prove this collector has no process-control, provider, scheduling or cleanup effects.
+
+### Allowed Paths
+- src/codegrinder/**
+- tests/**
+- docs/ARCHITECTURE.md
+- docs/TERMINOLOGY.md
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- host-only: bash scripts/test-fixtures.sh
+- host-only: bash scripts/qualify-native-coding-fixtures.sh
+- host-only: bash scripts/qualify-fixtures-e2e.sh
+- git diff --check
+
+## FIXTURE-07-B: Correlate optional rootless Podman observations
+
+### Status
+PENDING
+
+### Goal
+Extend the qualified Linux evidence with read-only local Podman relationships. Qualify the collector against real disposable resources before binding it to workflow attempts. Follow [fixture architecture §10](../../FIXTURE_ARCHITECTURE.md#10-resource-auditing-and-recovery-after-public-admission), AGENTS.md and the effective authoring guide.
+
+### Dependencies
+- FIXTURE-07
+
+### Acceptance
+- Use bounded, filtered observations of local rootless containers and their monitors, port helpers, networks and volumes. Link stable runtime IDs to process evidence where possible. Preserve ambiguous links. A name, label, port, timestamp or other isolated observation cannot grant ownership.
+- Distinguish an absent optional runtime from a failed, inaccessible, partial or truncated query. Preserve Linux coverage and allow ordinary fixture-free use without Podman. Keep output private and redacted. Never provision, adopt, stop or delete resources from the collector.
+- Exercise absent runtime, failed queries, concurrent workflows, stale identities and redaction deterministically. Extend the real runtime gate with a disposable unlabelled rootless service and an unrelated pre-existing control. Prove detection, noninterference and independently verified harness cleanup on success and failure.
 
 ### Allowed Paths
 - src/codegrinder/**
 - tests/**
 - scripts/fixture_*.py
 - scripts/test-fixtures.sh
+- docs/ARCHITECTURE.md
+- docs/TERMINOLOGY.md
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- host-only: bash scripts/test-fixtures.sh
+- host-only: bash scripts/qualify-native-coding-fixtures.sh
+- host-only: bash scripts/qualify-fixtures-e2e.sh
+- git diff --check
+
+## FIXTURE-07-C: Persist attempt observations and reconcile interrupted captures
+
+### Status
+PENDING
+
+### Goal
+Bind both collectors to the native attempt lifecycle. Make capture and restart durable for CODE, CODE_FIXUP and VERIFY, with and without declared fixtures. Keep this increment observational and preserve every existing admission guard. Follow [fixture architecture §10](../../FIXTURE_ARCHITECTURE.md#10-resource-auditing-and-recovery-after-public-admission), AGENTS.md and the effective authoring guide.
+
+### Dependencies
+- FIXTURE-07-B
+
+### Acceptance
+- Record a bounded private baseline before launch and compare it with evidence collected after normal teardown, failure, timeout or handled interruption. Bind each observation to the exact workflow, PR, stage and Step Attempt, and to the check where applicable. Keep attempts isolated across retries and concurrent workflows.
+- Reconcile incomplete captures under the runner lock before another workload starts. Cover crashes before launch, during execution, during teardown and around persistence. Never reconstruct a baseline from post-crash observations or accept stale, corrupt, foreign or missing evidence as proof of cleanup.
+- Exercise those boundaries deterministically for fixture and fixture-free attempts, including a second interruption and an absent runtime. Preserve original results, admission counts, immutable journals and fixture ownership. No new retry authorization, public inspection or cleanup authority.
+
+### Allowed Paths
+- src/codegrinder/**
+- tests/**
+- docs/ARCHITECTURE.md
+- docs/TERMINOLOGY.md
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- host-only: bash scripts/test-fixtures.sh
+- host-only: bash scripts/qualify-native-coding-fixtures.sh
+- host-only: bash scripts/qualify-fixtures-e2e.sh
+- git diff --check
+
+## FIXTURE-07-D: Block unsafe progress and qualify native survivor detection
+
+### Status
+PENDING
+
+### Goal
+Use the persisted evidence at the native workflow safety boundary. Enforce the stop policy for coding, fixups and verification, then independently qualify it on the integrated candidate. Follow [fixture architecture §10](../../FIXTURE_ARCHITECTURE.md#10-resource-auditing-and-recovery-after-public-admission), AGENTS.md and the effective authoring guide.
+
+### Dependencies
+- FIXTURE-07-C
+
+### Acceptance
+- Block unsafe progress for a confirmed surviving workload or unresolved required cleanup, including after restart. Preserve uncertainty where evidence is incomplete. Optional Podman absence alone cannot block fixture-free work. Keep the original execution result and budgets intact and distinguish an infrastructure stop from a test verdict.
+- Require quiescence and exact identity for any cleanup by the existing owner. The audit never adopts, signals or deletes unmanaged, borrowed, standalone, ambiguous or foreign resources. Exercise unrelated active workflows, reused identities and incomplete evidence as negative controls.
+- Extend the installed native and end-to-end gates to detect an unlabelled service started by a coding agent and a detached worker surviving its launcher. Cover interruption and restart, a pre-existing unrelated control, fixture and fixture-free paths and all relevant survivors up to the documented limit. Prove noninterference and verify harness-owned cleanup even on failure.
+- Document coverage limits, stop conditions and safe operator actions. Retain all accumulated mandatory cases and the private check artifact and version-1 result protocol in every host gate. Require independent host VERIFY, review and hosted quality on the integrated candidate.
+
+### Allowed Paths
+- src/codegrinder/**
+- tests/**
+- scripts/fixture_*.py
 - scripts/qualify-native-coding-fixtures.sh
 - scripts/qualify-fixtures-e2e.sh
 - docs/ARCHITECTURE.md
@@ -810,30 +909,97 @@ Detect processes and local Podman resources that outlive CODE, CODE_FIXUP or VER
 - host-only: bash scripts/qualify-fixtures-e2e.sh
 - git diff --check
 
-## FIXTURE-08: Explain recovery conflicts and reconcile process ownership
+## FIXTURE-08: Explain verification recovery refusals without changing admission
 
 ### Status
 PENDING
 
 ### Goal
-Explain why recovery stopped and which processes or containers still need attention. Use the FIXTURE-07 observations to distinguish an active workload from an unrelated worktree user without granting cleanup authority. Follow [Fixture architecture §10](../../FIXTURE_ARCHITECTURE.md#10-resource-auditing-and-recovery-after-public-admission), AGENTS.md and the effective authoring guide.
+Report what prevented recovery at the point where the runner refused it. Preserve the existing validation and stop codes. Keep new live inspection and changes to retry decisions out of this part. Follow [fixture architecture §10](../../FIXTURE_ARCHITECTURE.md#10-resource-auditing-and-recovery-after-public-admission), AGENTS.md and the effective authoring guide.
 
 ### Dependencies
-- FIXTURE-07
+- FIXTURE-07-D
 
 ### Acceptance
-- Preserve stable stop codes and report a specific, redacted cause for failed verification recovery. Distinguish an active process, uncertain identity, mismatched check evidence, changed worktree and publication conflict. Identify the PR, attempt and check when known. A conflicting process explains a recovery refusal and does not prove what caused the original timeout.
-- Provide an explicit read-only resource inspection for a selected PR and attempt. List all relevant conflicts within the scan limits, including PID, parent, age, safe executable name, relationship to the worktree or process group, and verified container association where available. Mark incomplete results. Keep saved evidence separate from live observations and keep ordinary explain and list commands free of new live probes.
-- Handle older VERIFY_RUNNER_FAILED attempts with no recorded check PID and newer VERIFY_CHECK_TIMEOUT attempts with saved identity. Recheck live evidence under the runner lock. A proven unrelated user must not be mistaken for a surviving child. Preserve the stop for an active or ambiguous workload, a conflicting worktree user or uncertain required cleanup. Never infer safety from age alone.
-- Give actionable, non-destructive next steps with the original CLI options. Withhold execution guidance until safe. When the conflict clears, ordinary run must revalidate the unchanged candidate, journal, plan, coding report, scope, dependencies and published PR before repeating every VERIFY check in a new attempt. Preserve budgets and history, including across a second interruption. Never bypass review or hosted CI.
-- Reproduce a legacy check timeout with multiple worktree users, including a port helper and a timeout wrapper with a Podman client and monitor. Demonstrate one-pass reporting, partial resolution, final safe retry and refusal on changed evidence. Test an idle shell, pre-existing service, inaccessible process, reused PID and an active unrelated workflow. Exercise real processes and rootless containers in the existing host gates and verify sanitized output, no destructive effects and no lost checks.
+- Identify the PR, Step Attempt and check when known. Preserve stable outer stop codes and distinguish an active process, uncertain identity, mismatched check evidence, changed worktree, unresolved cleanup and publication conflict with bounded, redacted reasons. Distinguish the original failure from the current obstacle.
+- Give non-destructive next steps and preserve the original applicable CLI options. Withhold execution recommendations while safety is unresolved. Keep ordinary explain and list views free of new live probes and preserve coding-failure diagnostics. Never infer that a conflicting process caused the timeout.
+- Test each reason, missing or malformed evidence, redaction and command rendering for legacy VERIFY_RUNNER_FAILED and current VERIFY_CHECK_TIMEOUT failures. Confirm no change in retry eligibility, persisted attempt results, ownership or worktree contents.
+
+### Allowed Paths
+- src/codegrinder/**
+- tests/**
+- docs/ARCHITECTURE.md
+- docs/DIAGNOSTICS.md
+- docs/TROUBLESHOOTING.md
+- docs/TERMINOLOGY.md
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- host-only: bash scripts/test-fixtures.sh
+- host-only: bash scripts/qualify-native-coding-fixtures.sh
+- host-only: bash scripts/qualify-fixtures-e2e.sh
+- git diff --check
+
+## FIXTURE-08-B: Inspect all resource conflicts for a selected attempt
+
+### Status
+PENDING
+
+### Goal
+Add explicit read-only live inspection for a selected PR and attempt. Reuse the qualified collectors to explain resource relationships without granting retry or cleanup authority. Follow [fixture architecture §10](../../FIXTURE_ARCHITECTURE.md#10-resource-auditing-and-recovery-after-public-admission), AGENTS.md and the effective authoring guide.
+
+### Dependencies
+- FIXTURE-08
+
+### Acceptance
+- Report saved facts separately from live observations. In one bounded pass list all relevant conflicts with PID, parent, age, safe executable name, worktree or process-group relationship and verified container association where available. Identify omissions, inaccessible evidence and stale or reused identities. Redact secrets.
+- Distinguish a surviving workload, a conflicting worktree user, a demonstrably unrelated resource and an uncertain relationship. Exercise an idle shell, pre-existing service, inaccessible process, PID reuse and an unrelated active workflow. Neither absence of a saved PID nor age alone proves safety.
+- Extend the real end-to-end gate with a legacy timeout, a port helper and an independent timeout wrapper with Podman client and monitor. Prove one-pass reporting and show the remaining conflicts after partial resolution. Verify sanitized output, noninterference, harness cleanup and no state changes, agent launch, retry or cleanup by inspection.
+- Document the explicit command and its limits. Keep ordinary explain and list behavior and coding-failure diagnostics unchanged. Preserve existing host cases and the check artifact and result protocol.
 
 ### Allowed Paths
 - src/codegrinder/**
 - tests/**
 - scripts/fixture_*.py
-- scripts/test-fixtures.sh
-- scripts/qualify-native-coding-fixtures.sh
+- scripts/qualify-fixtures-e2e.sh
+- docs/ARCHITECTURE.md
+- docs/DIAGNOSTICS.md
+- docs/GETTING_STARTED.md
+- docs/TROUBLESHOOTING.md
+- docs/TERMINOLOGY.md
+
+### Checks
+- uv sync --locked --group dev
+- uv run --no-sync pre-commit run --all-files
+- uv run --no-sync pytest
+- host-only: bash scripts/test-fixtures.sh
+- host-only: bash scripts/qualify-native-coding-fixtures.sh
+- host-only: bash scripts/qualify-fixtures-e2e.sh
+- git diff --check
+
+## FIXTURE-08-C: Revalidate verification retries under the runner lock
+
+### Status
+PENDING
+
+### Goal
+Use fresh evidence on ordinary run to decide whether an incomplete VERIFY may safely restart. Prove the full recovery path independently of any earlier inspection. Follow [fixture architecture §10](../../FIXTURE_ARCHITECTURE.md#10-resource-auditing-and-recovery-after-public-admission), AGENTS.md and the effective authoring guide.
+
+### Dependencies
+- FIXTURE-08-B
+
+### Acceptance
+- Handle legacy VERIFY_RUNNER_FAILED with no saved check PID and VERIFY_CHECK_TIMEOUT with saved identity. Under the runner lock recheck workload and process-group identity, all worktree conflicts and required cleanup. Keep the stop for active or ambiguous workloads, conflicting users or unresolved required cleanup. Distinguish an unrelated process from a surviving child. Never rely on age or a previous inspection to authorize a retry.
+- After all conflicts clear, revalidate the unchanged candidate and worktree, attempt journal, check evidence, plan, coding report, scope, dependencies and publication identity including any published PR. Refuse changed evidence. Retain existing eligibility and fixture recovery guards. Start a fresh full VERIFY from its first check only after all proofs pass.
+- Preserve original evidence, history and consumed attempts across a second interruption. Keep review and hosted CI mandatory. Provide actionable guidance with original CLI options only when safe. Test reappearing conflicts, changed evidence, missing identity, counter preservation and repeated recovery deterministically.
+- Extend the real end-to-end cases with partial resolution that still refuses, final clearance followed by a safe full retry, and changed evidence that still blocks. Exercise real processes and rootless containers, verify sanitized guidance, no destructive effects, harness cleanup and no lost checks. Retain every mandatory case and the check artifact and result protocol.
+
+### Allowed Paths
+- src/codegrinder/**
+- tests/**
+- scripts/fixture_*.py
 - scripts/qualify-fixtures-e2e.sh
 - docs/ARCHITECTURE.md
 - docs/DIAGNOSTICS.md

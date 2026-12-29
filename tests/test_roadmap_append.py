@@ -129,9 +129,14 @@ def workflow(root, prior=FIRST, current=SAMPLE):
     return args, evidence, head
 
 
-def test_original_fixture_checkout_admits_reviewed_r4_once(tmp_path):
+@pytest.mark.parametrize("revision, appended", [
+    ("fixtures-r4", ["FIXTURE-07", "FIXTURE-08"]),
+    ("fixtures-r5", ["FIXTURE-07", "FIXTURE-07-B", "FIXTURE-07-C", "FIXTURE-07-D",
+                     "FIXTURE-08", "FIXTURE-08-B", "FIXTURE-08-C"]),
+])
+def test_completed_r3_checkout_admits_reviewed_append_once(tmp_path, revision, appended):
     prior = (FIXTURES / "ROADMAP.fixtures-r3.md").read_bytes()
-    current = (FIXTURES / "ROADMAP.md").read_bytes()
+    current = (FIXTURES / f"ROADMAP.{revision}.md").read_bytes()
     args, evidence, head = workflow(tmp_path, prior, current)
     repo, roadmap, state, guide = args
     path = state / "state.json"
@@ -159,13 +164,13 @@ def test_original_fixture_checkout_admits_reviewed_r4_once(tmp_path):
         assert fresh.next_pr()["id"] == "FIXTURE-07"
     updated = json.loads(path.read_bytes())
     assert updated["prs"] == old["prs"]
-    assert updated["roadmap_revision"] == "fixtures-r4"
+    assert updated["roadmap_revision"] == revision
     assert updated["roadmap_sha256"] == digest(current)
     event, = updated["roadmap_append_history"]
     assert event["base"] == head
     assert event["completed"] == list(evidence)
-    assert event["appended"] == ["FIXTURE-07", "FIXTURE-08"]
-    assert (event["from_revision"], event["to_revision"]) == ("fixtures-r3", "fixtures-r4")
+    assert event["appended"] == appended
+    assert (event["from_revision"], event["to_revision"]) == ("fixtures-r3", revision)
     assert event["from_definition_sha256"] == old["roadmap_definition_sha256"]
     assert event["to_definition_sha256"] == updated["roadmap_definition_sha256"] == worker.definition_hash
     assert updated["roadmap_input_history"] == [

@@ -1,0 +1,277 @@
+{
+  "version": 1,
+  "pr_id": "FIXTURE-07",
+  "from_definition_sha256": "5529bf13f17e9e7025c7c888d768ca856fcaa12a4b5b6c4d3ef4a5f9623405a7",
+  "to_definition_sha256": "251d7bcedc1fc019e61ba5340aecfa4efb5302b84380ce273504b751752e2458",
+  "groups": [
+    {
+      "original": "FIXTURE-07",
+      "parts": [
+        "FIXTURE-07",
+        "FIXTURE-07-B",
+        "FIXTURE-07-C",
+        "FIXTURE-07-D"
+      ],
+      "goal_rationale": "Qualify bounded Linux evidence before adding optional Podman relationships. Persist the observations around native attempts before enforcing the safety decision. Preserve existing workload and fixture ownership throughout.",
+      "acceptance_map": [
+        {
+          "old": 1,
+          "targets": [
+            {
+              "pr": "FIXTURE-07-C",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-07-C",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-07-C",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-07-D",
+              "acceptance": 1
+            }
+          ],
+          "rationale": "Capture before launch and after each termination path for coding, fixups and verification. Reconcile interrupted attempts before reuse, preserving execution results, budgets and journals."
+        },
+        {
+          "old": 2,
+          "targets": [
+            {
+              "pr": "FIXTURE-07",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-07",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-07-B",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-07-B",
+              "acceptance": 2
+            }
+          ],
+          "rationale": "Keep process identities and path references distinct from ownership. Add rootless container, helper, network and volume evidence without promoting a single observation to proof."
+        },
+        {
+          "old": 3,
+          "targets": [
+            {
+              "pr": "FIXTURE-07",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-07",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-07-B",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-07-B",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-07-C",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-07-D",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Cover bounded comparison, unlabelled services, detached workers, partial reads and PID reuse. Prove ordinary fixture-free execution still works without Podman."
+        },
+        {
+          "old": 4,
+          "targets": [
+            {
+              "pr": "FIXTURE-07",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-07-B",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-07-C",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-07-D",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-07-D",
+              "acceptance": 2
+            }
+          ],
+          "rationale": "Observation grants no teardown authority. Existing owners retain cleanup after quiescence and identity checks. Enforce safety stops independently of the check verdict."
+        },
+        {
+          "old": 5,
+          "targets": [
+            {
+              "pr": "FIXTURE-07",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-07",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-07-B",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-07-C",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-07-C",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-07-D",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-07-D",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-07-D",
+              "acceptance": 4
+            }
+          ],
+          "rationale": "Distribute deterministic coverage and real controls across the runtime, installed native and end-to-end gates. Require independent detection, noninterference, redaction and cleanup evidence without losing mandatory cases or changing the result protocol."
+        }
+      ],
+      "deferred_checks": []
+    },
+    {
+      "original": "FIXTURE-08",
+      "parts": [
+        "FIXTURE-08",
+        "FIXTURE-08-B",
+        "FIXTURE-08-C"
+      ],
+      "goal_rationale": "Separate explanations of stopped verification from explicit live inspection and from locked retry decisions. All three depend on the qualified audit and preserve the original stop until recovery is safe.",
+      "acceptance_map": [
+        {
+          "old": 1,
+          "targets": [
+            {
+              "pr": "FIXTURE-08",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-08",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-08",
+              "acceptance": 3
+            }
+          ],
+          "rationale": "Retain stable outer codes and explain each refusal with redacted attempt and check context. Keep the current obstacle separate from the original timeout."
+        },
+        {
+          "old": 2,
+          "targets": [
+            {
+              "pr": "FIXTURE-08-B",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-08-B",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-08-B",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-08-B",
+              "acceptance": 4
+            }
+          ],
+          "rationale": "Select an exact PR and attempt, show all relevant conflicts within the limits and distinguish saved from live evidence. Keep ordinary views offline and leave the workflow untouched."
+        },
+        {
+          "old": 3,
+          "targets": [
+            {
+              "pr": "FIXTURE-08-B",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-08-C",
+              "acceptance": 1
+            },
+            {
+              "pr": "FIXTURE-08-C",
+              "acceptance": 2
+            }
+          ],
+          "rationale": "Cover the legacy missing-PID and newer saved-identity paths. Repeat the proof under lock and refuse active, conflicting or uncertain workloads and unresolved required cleanup."
+        },
+        {
+          "old": 4,
+          "targets": [
+            {
+              "pr": "FIXTURE-08",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-08-C",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-08-C",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-08-C",
+              "acceptance": 4
+            }
+          ],
+          "rationale": "Preserve invocation options and withhold unsafe guidance. Recheck the candidate and all supporting evidence before a fresh complete VERIFY. Retain attempts, review and CI obligations across interruptions."
+        },
+        {
+          "old": 5,
+          "targets": [
+            {
+              "pr": "FIXTURE-08",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-08-B",
+              "acceptance": 2
+            },
+            {
+              "pr": "FIXTURE-08-B",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-08-C",
+              "acceptance": 3
+            },
+            {
+              "pr": "FIXTURE-08-C",
+              "acceptance": 4
+            }
+          ],
+          "rationale": "Exercise concurrent worktree users and rootless helpers through partial clearance, safe retry and changed-evidence refusal. Verify real process observations, output sanitization, noninterference and complete check execution."
+        }
+      ],
+      "deferred_checks": []
+    }
+  ]
+}
