@@ -1344,14 +1344,18 @@ instead of materializing full directory listings. PID enumeration admits at
 most `max_pids` canonical positive decimal names within the validated PID
 range, requests at most one further numeric PID to detect overflow, and sorts
 only that bounded sample before reading; overlong, noncanonical or out-of-range
-numeric names are rejected before integer conversion. Raw PID entries are
-bounded to `max_pids + 128` plus one detection entry, and a boundary that
-prevents proving exhaustion emits `PROC_ENTRY_LIMIT` with incomplete
-coverage. FD enumeration retains the numeric-link cap and one additional raw
-entry; reaching that boundary without proving exhaustion leaves references
-incomplete with `FD_LINK_LIMIT` even when the last entry was nonnumeric.
-Omission counts are lower bounds on detected omissions, not estimates of
-unseen entries.
+numeric names are rejected before integer conversion. A repeated canonical
+numeric directory name consumes its raw-entry budget but neither a unique PID
+slot nor the overflow-detection slot; it is omitted from the sample and
+records `PROC_SCAN_ERROR` with incomplete coverage, so each admitted PID is
+read at most once in an observation while `PID_LIMIT` still distinguishes
+unique overflow. Raw PID entries are bounded to `max_pids + 128` plus one
+detection entry, and a boundary that prevents proving exhaustion emits
+`PROC_ENTRY_LIMIT` with incomplete coverage. FD enumeration retains the
+numeric-link cap and one additional raw entry; reaching that boundary without
+proving exhaustion leaves references incomplete with `FD_LINK_LIMIT` even
+when the last entry was nonnumeric. Omission counts are lower bounds on
+detected omissions, not estimates of unseen entries.
 
 The observation has exactly the version-1 top-level fields `version`,
 `visibility` (`PRIVATE`), `boot_id`, UTC ISO-8601 `started_utc`/`ended_utc`,
@@ -1384,22 +1388,46 @@ marking relationships incomplete and recording `PARENT_UNRESOLVED` or
 `GROUP_LEADER_UNRESOLVED` while preserving numeric relationships and target
 references. When records are omitted, `OUTPUT_BYTE_LIMIT` is recorded; a final
 compact-size recheck may trim further by the same bounded rule or fall back to
-an empty-process `PARTIAL` observation without erasing any omission codes. Final
-UTC and monotonic end timestamps are captured after fitting and required
-postcondition work; crossing the elapsed limit adds `ELAPSED_LIMIT` and
-prevents `COMPLETE`, and the returned representation must fit the declared
-`max_output_bytes` and pass the shared observation validator. Each candidate
-parent and group-leader link rereads boot ID and the target stat through the
-scan budget without caching results across links, so a target changing between
-two link checks leaves the later link unresolved.
+an empty-process `PARTIAL` observation without erasing any omission codes.
+Before the terminal clock sample, fitting prepares and validates both a normal
+variant and an elapsed-exhausted variant, reserving the fixed-width UTC
+timestamp and the worst-case valid monotonic integer width for all admissible
+normal end-time widths. The elapsed variant retains all earlier omissions,
+adds `ELAPSED_LIMIT`, and uses `PARTIAL` unless the scan was already
+`UNAVAILABLE`; both variants fit the declared `max_output_bytes` and pass the
+shared observation validator before final timestamp selection. Final UTC and
+then monotonic end timestamps are captured after the last material sizing and
+validation pass; the normal variant is selected only when that final monotonic
+sample is within the inclusive elapsed limit, otherwise the prepared elapsed
+variant is selected. After that sample only bounded clock-value checks and
+scalar replacements occur, with no further whole-observation encoding or
+validation; invalid clock values raise sanitized `ValueError`, and crossing
+the elapsed limit prevents `COMPLETE`. Each candidate parent and group-leader
+link rereads boot ID and the target stat through the scan budget without
+caching results across links, so a target changing between two link checks
+leaves the later link unresolved.
 
 `compare_process_observations(before, after)` is pure, performs no live read
 and rejects malformed, out-of-order, inconsistent or unsupported input with
 `ValueError`. Both comparison inputs and collector results pass the same
-strict validator: coverage values are type-checked before enum membership,
-retained process counts must fit both `max_records` and `max_pids`, compact
-JSON must fit `max_output_bytes`, and a `COMPLETE` observation's recorded
-monotonic duration cannot exceed `max_elapsed_ms` while an incomplete
+strict validator, which validates in bounded order before any classification
+or copying: exact top-level shape and scalar types, declared limits, O(1)
+process/omission/target lengths, bounded nested record/reference/evidence
+cardinality and fixed ASCII scalar lengths, then identity, ordering, link,
+coverage and time consistency. Retained process counts must fit both
+`max_records` and `max_pids`; target and per-record reference cardinality are
+bounded by their minimum possible encoded contribution, a running
+minimum-size tally stops once the declared byte budget is impossible, and
+arbitrary positive omission counts whose decimal representation cannot fit are
+rejected from a conservative `bit_length()` bound before conversion. Compact
+ASCII JSON size is counted incrementally with an early stop at
+`max_output_bytes` rather than materializing a whole untrusted encoding, and
+malformed type, encoding, overflow or recursion errors map to fixed
+`ValueError("INVALID_OBSERVATION")` without input text. A single observation
+cannot contain two records sharing a PID even when their start ticks differ;
+cross-observation PID reuse remains ambiguous and produces `PID_REUSED`
+uncertainty rather than ownership evidence. A `COMPLETE` observation's
+recorded monotonic duration cannot exceed `max_elapsed_ms` while an incomplete
 observation may record a delayed return. It returns a version-1 private
 comparison with overall
 `coverage` and sorted identity-keyed `pre_existing`, `surviving`,

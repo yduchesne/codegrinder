@@ -2868,3 +2868,389 @@ def test_n6_malformed_coverage_raises_value_error_in_each_argument(
             with pytest.raises(ValueError) as excinfo:
                 compare_process_observations(complete, after_bad)
             assert str(excinfo.value) == "INVALID_OBSERVATION"
+
+
+# ---------------------------------------------------------------------------
+# C1-C3: correction-cycle 2 finalization deadline, unique PIDs, bounded input
+# ---------------------------------------------------------------------------
+
+
+def test_c1_final_clock_crossing_during_final_sizing_and_validation(
+    tmp_path, monkeypatch
+):
+    late_utc = datetime(2025, 1, 2, 3, 4, 6, 123456, tzinfo=UTC)
+    after_utc = datetime(2025, 1, 2, 3, 4, 10, 123456, tzinfo=UTC)
+
+    normal_root = tmp_path / "normal"
+    _make_boot(normal_root)
+    _add_proc(normal_root, 10, start="110", ppid=0, pgid=0, session=0)
+
+    empty_root = tmp_path / "empty-prefix"
+    _make_boot(empty_root)
+
+    unavailable_root = tmp_path / "unavailable"
+    unavailable_root.mkdir()
+
+    original_validate = resource_audit._validate_observation
+    for root, expected_unavailable in (
+        (normal_root, False),
+        (empty_root, False),
+        (unavailable_root, True),
+    ):
+        now = [0]
+        hooked: list[bool] = []
+
+        def utc_clock():
+            return late_utc if now[0] > 0 else UTC_TIME
+
+        def hook_validate(observation):
+            if not hooked:
+                hooked.append(True)
+                now[0] = 5_000_000
+            return original_validate(observation)
+
+        with monkeypatch.context() as context:
+            context.setattr(resource_audit, "_validate_observation", hook_validate)
+            observation = _collect(
+                root,
+                limits={"max_elapsed_ms": 1},
+                monotonic_ns=lambda: now[0],
+                utc_now=utc_clock,
+            )
+        assert hooked
+        if expected_unavailable:
+            assert observation["coverage"] == "UNAVAILABLE"
+        else:
+            assert observation["coverage"] != "COMPLETE"
+        assert _omission_map(observation).get("ELAPSED_LIMIT", 0) >= 1
+        assert observation["ended_monotonic_ns"] >= 5_000_000
+        assert observation["ended_utc"] == "2025-01-02T03:04:06.123456Z"
+        assert _compact_size(observation) <= observation["limits"]["max_output_bytes"]
+        assert compare_process_observations(
+            observation,
+            _collect(
+                root,
+                limits={"max_elapsed_ms": 1},
+                monotonic=6_000_000,
+                utc_moment=after_utc,
+            ),
+        )["version"] == 1
+
+    # No-delay and inclusive exact-limit COMPLETE controls.
+    no_delay = _collect(
+        normal_root,
+        limits={"max_elapsed_ms": 1},
+        monotonic=0,
+    )
+    assert no_delay["coverage"] == "COMPLETE"
+    assert no_delay["omissions"] == []
+    exact_calls = [0]
+
+    def exact_clock():
+        exact_calls[0] += 1
+        return 0 if exact_calls[0] == 1 else 1_000_000
+
+    exact = _collect(
+        normal_root,
+        limits={"max_elapsed_ms": 1},
+        monotonic_ns=exact_clock,
+    )
+    assert exact["coverage"] == "COMPLETE"
+    assert exact["omissions"] == []
+    assert exact["ended_monotonic_ns"] == 1_000_000
+
+    def failing_utc():
+        raise RuntimeError("SECRET-CLOCK-ERROR")
+
+    for bad_monotonic in ("SECRET-CLOCK-ERROR", -1, resource_audit._MAX_MONOTONIC_NS + 1):
+        with pytest.raises(ValueError) as bad_monotonic_error:
+            _collect(
+                normal_root,
+                monotonic_ns=_constant_clock(bad_monotonic),
+            )
+        assert str(bad_monotonic_error.value) == "INVALID_CLOCK_VALUE"
+        assert "SECRET" not in str(bad_monotonic_error.value)
+    with pytest.raises(ValueError) as failing_utc_error:
+        _collect(normal_root, utc_now=failing_utc)
+    assert str(failing_utc_error.value) == "INVALID_CLOCK_VALUE"
+    assert "SECRET" not in str(failing_utc_error.value)
+
+    backwards_calls = [0]
+
+    def backwards_clock():
+        backwards_calls[0] += 1
+        return 100 if backwards_calls[0] == 1 else 50
+
+    with pytest.raises(ValueError) as backwards_error:
+        _collect(normal_root, monotonic_ns=backwards_clock)
+    assert str(backwards_error.value) == "INVALID_CLOCK_VALUE"
+
+
+def test_c2_duplicate_pid_within_observation_and_pid_enumeration(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "proc"
+    _make_boot(root)
+    _add_proc(root, 10, start="110", ppid=0, pgid=0, session=0)
+    _add_proc(root, 20, start="120", ppid=0, pgid=0, session=0)
+    base = _collect(
+        root,
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    assert base["coverage"] == "COMPLETE"
+
+    single_root = tmp_path / "single"
+    _make_boot(single_root)
+    _add_proc(single_root, 10, start="110", ppid=0, pgid=0, session=0)
+    single = _collect(
+        single_root,
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    duplicate = copy.deepcopy(single)
+    first = copy.deepcopy(single["processes"][0])
+    second = copy.deepcopy(single["processes"][0])
+    first["start_ticks"] = "110"
+    second["start_ticks"] = "111"
+    duplicate["processes"] = [first, second]
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("comparison validation must not read proc")
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", forbidden)
+        context.setattr(resource_audit.os, "listdir", forbidden)
+        context.setattr(resource_audit.os, "scandir", forbidden)
+        context.setattr(resource_audit.os, "readlink", forbidden)
+        for before, after in ((duplicate, single), (single, duplicate)):
+            with pytest.raises(ValueError) as excinfo:
+                compare_process_observations(before, after)
+            assert str(excinfo.value) == "INVALID_OBSERVATION"
+        distinct = compare_process_observations(base, copy.deepcopy(base))
+        assert distinct["coverage"] == "COMPLETE"
+
+    reuse_root = tmp_path / "reuse"
+    _make_boot(reuse_root)
+    _add_proc(reuse_root, 10, start="110", ppid=0, pgid=0, session=0)
+    before_reuse = _collect(
+        reuse_root,
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    (reuse_root / "10" / "stat").write_text(
+        _stat_text(10, start="111", ppid=0, pgid=0, session=0)
+    )
+    after_reuse = _collect(
+        reuse_root,
+        monotonic=2000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 2, tzinfo=UTC),
+    )
+    reuse_comparison = compare_process_observations(before_reuse, after_reuse)
+    reuse_key = _identity_key(before_reuse["processes"][0])
+    assert reuse_comparison["uncertain"][reuse_key]["reason_codes"] == [
+        "PID_REUSED"
+    ]
+
+    real_scandir = os.scandir
+
+    def collect_with_stream(stream: list[str], max_pids: int):
+        log: list[str] = []
+
+        def fake_scandir(path="."):
+            if os.fspath(path) == str(root):
+                return _FakeScandir(stream, log)
+            return real_scandir(path)
+
+        with monkeypatch.context() as context:
+            context.setattr(resource_audit.os, "scandir", fake_scandir)
+            observation = _collect(root, limits={"max_pids": max_pids})
+        return observation, log
+
+    before_cap, before_cap_log = collect_with_stream(["10", "10", "20"], 2)
+    assert before_cap_log == ["10", "10", "20"]
+    assert [record["pid"] for record in before_cap["processes"]] == [10, 20]
+    assert before_cap["coverage"] == "PARTIAL"
+    assert _omission_map(before_cap) == {"PROC_SCAN_ERROR": 1}
+
+    at_cap, at_cap_log = collect_with_stream(["10", "20", "20"], 2)
+    assert at_cap_log == ["10", "20", "20"]
+    assert [record["pid"] for record in at_cap["processes"]] == [10, 20]
+    assert at_cap["coverage"] == "PARTIAL"
+    assert _omission_map(at_cap) == {"PROC_SCAN_ERROR": 1}
+
+    overflow, overflow_log = collect_with_stream(["10", "20", "20", "30"], 2)
+    assert overflow_log == ["10", "20", "20", "30"]
+    assert [record["pid"] for record in overflow["processes"]] == [10, 20]
+    assert overflow["coverage"] == "PARTIAL"
+    assert _omission_map(overflow) == {
+        "PID_LIMIT": 1,
+        "PROC_SCAN_ERROR": 1,
+    }
+    assert len(overflow_log) <= 2 + 128 + 1
+
+    boundary_stream = ["10"] + [
+        f"noise-{index}" for index in range(127)
+    ] + ["10", "noise-tail"]
+    boundary, boundary_log = collect_with_stream(boundary_stream, 1)
+    assert boundary_log == boundary_stream[: 1 + 128 + 1]
+    assert [record["pid"] for record in boundary["processes"]] == [10]
+    assert _omission_map(boundary) == {
+        "PROC_ENTRY_LIMIT": 1,
+        "PROC_SCAN_ERROR": 1,
+    }
+
+
+def test_c3_comparison_count_limit_rejects_before_unbounded_encoding(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "proc"
+    _make_boot(root)
+    _add_proc(root, 10, start="110", ppid=0, pgid=0, session=0)
+    base = _collect(
+        root,
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    assert base["coverage"] == "COMPLETE"
+    record = base["processes"][0]
+    oversized = copy.deepcopy(base)
+    oversized["limits"]["max_records"] = 1
+    oversized["processes"] = [copy.deepcopy(record) for _ in range(5000)]
+
+    encoder_calls: list[object] = []
+    copied: list[bool] = []
+    touched: list[str] = []
+    real_dumps = json.dumps
+    real_deepcopy = copy.deepcopy
+
+    def spy_dumps(value, *args, **kwargs):
+        encoder_calls.append(value)
+        return real_dumps(value, *args, **kwargs)
+
+    def spy_deepcopy(value, *args, **kwargs):
+        copied.append(True)
+        return real_deepcopy(value, *args, **kwargs)
+
+    def forbidden(name):
+        def inner(*args, **kwargs):
+            touched.append(name)
+            raise AssertionError("comparison validation must not read proc")
+
+        return inner
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.json, "dumps", spy_dumps)
+        context.setattr(resource_audit.copy, "deepcopy", spy_deepcopy)
+        context.setattr(resource_audit.os, "open", forbidden("open"))
+        context.setattr(resource_audit.os, "listdir", forbidden("listdir"))
+        context.setattr(resource_audit.os, "scandir", forbidden("scandir"))
+        context.setattr(resource_audit.os, "readlink", forbidden("readlink"))
+        with pytest.raises(ValueError) as excinfo:
+            compare_process_observations(oversized, base)
+    assert str(excinfo.value) == "INVALID_OBSERVATION"
+    assert encoder_calls == []
+    assert copied == []
+    assert touched == []
+
+
+def test_c3_malformed_and_oversized_input_rejections_are_bounded(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "proc"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _make_boot(root)
+    _add_proc(
+        root,
+        10,
+        start="110",
+        ppid=0,
+        pgid=0,
+        session=0,
+        cwd=str(worktree),
+    )
+    base = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    assert base["coverage"] == "COMPLETE"
+    target_id = base["targets"][0]["digest"]
+
+    def with_output_limit() -> dict:
+        variant = copy.deepcopy(base)
+        variant["limits"]["max_output_bytes"] = 4096
+        return variant
+
+    assert _compact_size(with_output_limit()) <= 4096
+
+    oversized_target_digest = with_output_limit()
+    oversized_target_digest["targets"] = [
+        {"kind": "WORKTREE", "digest": "a" * 100_000}
+    ]
+    oversized_start_ticks = with_output_limit()
+    oversized_start_ticks["processes"][0]["start_ticks"] = "1" * 100_000
+    oversized_target_list = with_output_limit()
+    oversized_target_list["targets"] = [
+        copy.deepcopy(base["targets"][0]) for _ in range(200)
+    ]
+    oversized_reference_list = with_output_limit()
+    oversized_reference_list["processes"][0]["target_references"] = [
+        {"target_id": target_id, "evidence": ["FD"]}
+    ] * 5000
+    huge_omission_count = with_output_limit()
+    huge_omission_count["coverage"] = "PARTIAL"
+    huge_omission_count["omissions"] = [
+        {"reason_code": "OTHER", "count": 10**5000}
+    ]
+    malformed_evidence = with_output_limit()
+    malformed_evidence["processes"][0]["target_references"][0]["evidence"] = [
+        ["CWD"]
+    ]
+    oversized_evidence = with_output_limit()
+    oversized_evidence["processes"][0]["target_references"][0]["evidence"] = [
+        "CWD"
+    ] * 5000
+    cyclic_evidence = with_output_limit()
+    cycle: list[object] = []
+    cycle.append(cycle)
+    cyclic_evidence["processes"][0]["target_references"][0]["evidence"] = cycle
+    cyclic_record = with_output_limit()
+    cyclic_record["processes"][0]["parent"] = cyclic_record["processes"][0]
+    unsupported_value = with_output_limit()
+    unsupported_value["processes"][0]["executable"] = object()
+
+    invalid_candidates = [
+        oversized_target_digest,
+        oversized_start_ticks,
+        oversized_target_list,
+        oversized_reference_list,
+        huge_omission_count,
+        malformed_evidence,
+        oversized_evidence,
+        cyclic_evidence,
+        cyclic_record,
+        unsupported_value,
+    ]
+    real_dumps = json.dumps
+    for candidate in invalid_candidates:
+        encoder_calls: list[object] = []
+
+        def spy_dumps(value, *args, **kwargs):
+            encoder_calls.append(value)
+            return real_dumps(value, *args, **kwargs)
+
+        with monkeypatch.context() as context:
+            context.setattr(resource_audit.json, "dumps", spy_dumps)
+            with pytest.raises(ValueError) as excinfo:
+                compare_process_observations(candidate, base)
+        assert str(excinfo.value) == "INVALID_OBSERVATION"
+        assert encoder_calls == []
+
+    exact = with_output_limit()
+    exact["limits"]["max_records"] = 1
+    exact["limits"]["max_pids"] = 1
+    positive = compare_process_observations(exact, copy.deepcopy(exact))
+    assert positive["coverage"] == "COMPLETE"

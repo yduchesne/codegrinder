@@ -37,6 +37,13 @@ _MAX_PID_VALUE = (1 << 31) - 1
 _MAX_FD_VALUE = (1 << 31) - 1
 _RAW_PID_ENTRY_MARGIN = 128
 _MIN_TARGET_RECORD_BYTES = 96
+_MIN_OMISSION_RECORD_BYTES = 29
+_MIN_PROCESS_RECORD_BYTES = 64
+_MIN_REFERENCE_RECORD_BYTES = 98
+_MAX_BOOT_ID_LENGTH = 128
+_MAX_REASON_CODE_LENGTH = 80
+_MAX_START_TICKS_LENGTH = 32
+_MAX_UTC_LENGTH = 27
 _OMISSION_PROBE_COUNT = 999_999_999_999_999_999
 
 TARGET_KINDS = frozenset({"WORKTREE", "CHECK_DIR"})
@@ -143,6 +150,12 @@ _TARGET_KEYS = frozenset({"kind", "digest"})
 _OMISSION_KEYS = frozenset({"reason_code", "count"})
 _REFERENCE_KEYS = frozenset({"target_id", "evidence"})
 _EVIDENCE_VALUES = frozenset({"CWD", "FD"})
+_MAX_TARGET_KIND_LENGTH = max(len(kind) for kind in TARGET_KINDS)
+_MAX_COVERAGE_LENGTH = max(len(value) for value in COVERAGE_VALUES)
+_MAX_EXECUTABLE_NAME_LENGTH = max(
+    len(name) for name in _KNOWN_EXECUTABLES | {"UNKNOWN"}
+)
+_MAX_EVIDENCE_VALUE_LENGTH = max(len(value) for value in _EVIDENCE_VALUES)
 
 # Closed, fixed omission vocabulary.  Unknown codes are folded by _Omissions.
 _OMISSION_REASONS = frozenset({
@@ -195,6 +208,14 @@ class _BootChanged(Exception):
 
 
 class _UnavailableSignal(Exception):
+    pass
+
+
+class _InvalidClockValue(ValueError):
+    pass
+
+
+class _EncodedTooLarge(Exception):
     pass
 
 
@@ -261,6 +282,11 @@ class _Omissions:
     def __bool__(self) -> bool:
         return bool(self._counts)
 
+    def clone(self) -> _Omissions:
+        duplicate = _Omissions()
+        duplicate._counts = dict(self._counts)
+        return duplicate
+
 
 class _ScanBudget:
     def __init__(
@@ -275,7 +301,7 @@ class _ScanBudget:
         self.input_bytes = 0
 
     def check_deadline(self) -> None:
-        now = int(self._monotonic_ns())
+        now = _read_monotonic_ns(self._monotonic_ns)
         elapsed_ns = now - self.started_monotonic_ns
         if elapsed_ns > self.limits.max_elapsed_ms * 1_000_000:
             raise _BudgetExhausted("ELAPSED_LIMIT")
@@ -362,12 +388,34 @@ def _utc_now() -> datetime:
 
 def _format_utc(moment: datetime) -> str:
     if not isinstance(moment, datetime) or moment.tzinfo is None:
-        raise ValueError("INVALID_CLOCK_VALUE")
+        raise _InvalidClockValue("INVALID_CLOCK_VALUE")
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _read_utc_now(utc_now: Callable[[], datetime]) -> str:
+    try:
+        moment = utc_now()
+    except Exception:
+        raise _InvalidClockValue("INVALID_CLOCK_VALUE") from None
+    return _format_utc(moment)
+
+
+def _read_monotonic_ns(monotonic_ns: Callable[[], int]) -> int:
+    try:
+        value = monotonic_ns()
+    except Exception:
+        raise _InvalidClockValue("INVALID_CLOCK_VALUE") from None
+    if type(value) is not int or value < 0 or value > _MAX_MONOTONIC_NS:
+        raise _InvalidClockValue("INVALID_CLOCK_VALUE")
+    return value
+
+
 def _parse_utc(value: object) -> datetime:
-    if not isinstance(value, str) or not _UTC_RE.fullmatch(value):
+    if (
+        not isinstance(value, str)
+        or len(value) != _MAX_UTC_LENGTH
+        or not _UTC_RE.fullmatch(value)
+    ):
         raise ValueError("INVALID_OBSERVATION")
     try:
         return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
@@ -611,6 +659,7 @@ def _list_pid_sample(
 ) -> list[int]:
     budget.check_deadline()
     pids: list[int] = []
+    seen_pids: set[int] = set()
     seen_raw = 0
     raw_cap = max_pids + _RAW_PID_ENTRY_MARGIN
     with os.scandir(proc_root_text) as entries:
@@ -626,8 +675,11 @@ def _list_pid_sample(
                 entry.name, allow_zero=False, maximum=_MAX_PID_VALUE
             )
             if pid is not None:
-                if len(pids) < max_pids:
+                if pid in seen_pids:
+                    omissions.add("PROC_SCAN_ERROR", 1)
+                elif len(pids) < max_pids:
                     pids.append(pid)
+                    seen_pids.add(pid)
                 else:
                     omissions.add("PID_LIMIT", 1)
                     break
@@ -642,7 +694,10 @@ def _list_pid_sample(
                 extra_pid = _parse_decimal_name(
                     extra.name, allow_zero=False, maximum=_MAX_PID_VALUE
                 )
-                if extra_pid is not None and len(pids) >= max_pids:
+                if extra_pid is not None and extra_pid in seen_pids:
+                    omissions.add("PROC_SCAN_ERROR", 1)
+                    omissions.add("PROC_ENTRY_LIMIT", 1)
+                elif extra_pid is not None and len(pids) >= max_pids:
                     omissions.add("PID_LIMIT", 1)
                 else:
                     omissions.add("PROC_ENTRY_LIMIT", 1)
@@ -710,8 +765,8 @@ def collect_linux_processes(
     if _compact_json_size(envelope_probe) > normalized_limits.max_output_bytes:
         raise ValueError("OUTPUT_LIMIT_BELOW_ENVELOPE")
 
-    started_monotonic_ns = int(monotonic_ns())
-    started_utc = _format_utc(utc_now())
+    started_monotonic_ns = _read_monotonic_ns(monotonic_ns)
+    started_utc = _read_utc_now(utc_now)
     budget = _ScanBudget(normalized_limits, monotonic_ns, started_monotonic_ns)
     omissions = _Omissions()
     records: list[dict] = []
@@ -903,6 +958,8 @@ def collect_linux_processes(
                 if issue.reason_code == "BOOT_ID_UNAVAILABLE":
                     unavailable = True
                     stop_scan = True
+            except _InvalidClockValue:
+                raise
             except Exception:
                 omissions.add("PROC_SCAN_ERROR")
                 stop_scan = True
@@ -925,6 +982,8 @@ def collect_linux_processes(
     except _UnavailableSignal:
         unavailable = True
         omissions.add("BOOT_ID_UNAVAILABLE")
+    except _InvalidClockValue:
+        raise
     except Exception:
         omissions.add("PROC_SCAN_ERROR")
         if boot_id is None:
@@ -1072,6 +1131,67 @@ def _compact_json_size(value: object) -> int:
     )
 
 
+def _bounded_compact_json_size(value: object, max_bytes: int) -> int:
+    """Count canonical compact ASCII JSON bytes with an incremental bound."""
+    total = 0
+    encode_string = json.encoder.encode_basestring_ascii
+
+    def emit(token: str) -> None:
+        nonlocal total
+        total += len(token)
+        if total > max_bytes:
+            raise _EncodedTooLarge()
+
+    def walk(item: object, depth: int) -> None:
+        if depth > 16:
+            raise ValueError("INVALID_OBSERVATION")
+        if item is None:
+            emit("null")
+            return
+        if item is True:
+            emit("true")
+            return
+        if item is False:
+            emit("false")
+            return
+        if type(item) is int:
+            emit(str(item))
+            return
+        if isinstance(item, str):
+            emit(encode_string(item))
+            return
+        if isinstance(item, list):
+            emit("[")
+            for index, element in enumerate(item):
+                if index:
+                    emit(",")
+                walk(element, depth + 1)
+            emit("]")
+            return
+        if isinstance(item, dict):
+            emit("{")
+            keys = sorted(item)
+            for index, key in enumerate(keys):
+                if type(key) is not str:
+                    raise ValueError("INVALID_OBSERVATION")
+                if index:
+                    emit(",")
+                emit(encode_string(key))
+                emit(":")
+                walk(item[key], depth + 1)
+            emit("}")
+            return
+        raise ValueError("INVALID_OBSERVATION")
+
+    try:
+        walk(value, 0)
+    except _EncodedTooLarge:
+        raise ValueError("INVALID_OBSERVATION") from None
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        raise ValueError("INVALID_OBSERVATION") from None
+    return total
+
+
 def _fit_output_budget(
     base_observation: dict,
     records: list[dict],
@@ -1086,187 +1206,232 @@ def _fit_output_budget(
     max_elapsed_ns = budget.limits.max_elapsed_ms * 1_000_000
     started_mono = base_observation["started_monotonic_ns"]
     started_utc = base_observation["started_utc"]
+    probe_end_utc = "9999-12-31T23:59:59.999999Z"
+    normal_probe_end_mono = min(_MAX_MONOTONIC_NS, started_mono + max_elapsed_ns)
+    elapsed_probe_end_mono = _MAX_MONOTONIC_NS
 
-    def has_elapsed() -> bool:
+    def has_elapsed(candidate_omissions: _Omissions) -> bool:
         return any(
             entry["reason_code"] == "ELAPSED_LIMIT"
-            for entry in omissions.as_list()
+            for entry in candidate_omissions.as_list()
         )
 
-    def note_elapsed(end_mono: int) -> None:
-        if end_mono - started_mono > max_elapsed_ns and not has_elapsed():
-            omissions.add("ELAPSED_LIMIT")
-
-    def build(
-        processes: list[dict],
-        ended_utc: str,
-        ended_mono: int,
-        coverage: str,
+    def prepare_variant(
+        *,
+        force_elapsed: bool,
+        end_utc: str,
+        end_mono: int,
     ) -> dict:
-        observation = dict(base_observation)
-        observation["ended_utc"] = ended_utc
-        observation["ended_monotonic_ns"] = ended_mono
-        observation["coverage"] = coverage
-        observation["omissions"] = omissions.as_list()
-        observation["processes"] = processes
-        return observation
-
-    if unavailable:
-        ended_utc = _format_utc(utc_now())
-        ended_mono = int(monotonic_ns())
-        note_elapsed(ended_mono)
-        return _validate_observation(
-            build([], ended_utc, ended_mono, "UNAVAILABLE")
-        )
-
-    full_count = len(records)
-    k = full_count
-    if omissions or any(
-        not record["relationships_complete"] or not record["references_complete"]
-        for record in records
-    ):
-        coverage = "PARTIAL"
-    else:
-        coverage = "COMPLETE"
-    ended_utc = started_utc
-    ended_mono = started_mono
-
-    record_keys = [
-        (record["pid"], record["boot_id"], record["start_ticks"])
-        for record in records
-    ]
-    record_sizes = [0] * full_count
-    reverse_links: dict[tuple[int, str, str], list[tuple[int, str]]] = {}
-    for index, record in enumerate(records):
-        for link in ("parent", "group_leader"):
-            identity = record[link]
-            if identity is None:
-                continue
-            key = (
-                identity["pid"],
-                identity["boot_id"],
-                identity["start_ticks"],
-            )
-            reverse_links.setdefault(key, []).append((index, link))
-    sum_sizes = 0
-    base_template_cache: dict[tuple[str, int], int] = {}
-
-    def size_now() -> int:
-        key = (ended_utc, ended_mono)
-        base_size = base_template_cache.get(key)
-        if base_size is None:
-            template = dict(base_observation)
-            template["ended_utc"] = ended_utc
-            template["ended_monotonic_ns"] = ended_mono
-            template["coverage"] = "COMPLETE"
-            template["omissions"] = []
-            template["processes"] = []
-            base_size = _compact_json_size(template)
-            base_template_cache.clear()
-            base_template_cache[key] = base_size
-        omission_delta = _compact_json_size(omissions.as_list()) - 2
-        process_delta = sum_sizes + (k - 1 if k > 0 else 0)
-        return (
-            base_size
-            + (len(coverage) - len("COMPLETE"))
-            + omission_delta
-            + process_delta
-        )
-
-    def drop_last() -> None:
-        nonlocal k, sum_sizes, coverage
-        dropped_index = k - 1
-        dropped_key = record_keys[dropped_index]
-        k -= 1
-        sum_sizes -= record_sizes[dropped_index]
-        omissions.add("OUTPUT_BYTE_LIMIT", 1)
-        coverage = "PARTIAL"
-        for index, link in reverse_links.get(dropped_key, ()):
-            if index >= k:
-                continue
-            record = records[index]
-            value = record[link]
-            if value is None:
-                continue
-            if (
-                value["pid"],
-                value["boot_id"],
-                value["start_ticks"],
-            ) != dropped_key:
-                continue
-            record[link] = None
-            record["relationships_complete"] = False
-            omissions.add(
-                "PARENT_UNRESOLVED"
-                if link == "parent"
-                else "GROUP_LEADER_UNRESOLVED",
-                1,
-            )
-            new_size = _compact_json_size(record)
-            sum_sizes += new_size - record_sizes[index]
-            record_sizes[index] = new_size
-
-    def capture_final() -> None:
-        nonlocal ended_utc, ended_mono, coverage
-        ended_utc = _format_utc(utc_now())
-        ended_mono = int(monotonic_ns())
-        note_elapsed(ended_mono)
-        if omissions:
-            coverage = "PARTIAL"
-
-    def final_coverage(processes: list[dict]) -> str:
-        if (
-            not omissions
-            and k == full_count
-            and all(
-                record["relationships_complete"]
-                and record["references_complete"]
-                for record in processes
-            )
+        variant_records = [dict(record) for record in records]
+        variant_omissions = omissions.clone()
+        if force_elapsed and not has_elapsed(variant_omissions):
+            variant_omissions.add("ELAPSED_LIMIT")
+        if unavailable:
+            variant_records = []
+        full_count = len(variant_records)
+        k = full_count
+        if unavailable:
+            coverage = "UNAVAILABLE"
+        elif variant_omissions or any(
+            not record["relationships_complete"]
+            or not record["references_complete"]
+            for record in variant_records
         ):
-            return "COMPLETE"
-        return "PARTIAL"
-
-    try:
-        budget.check_deadline()
-        for index, record in enumerate(records):
-            record_sizes[index] = _compact_json_size(record)
-            sum_sizes += record_sizes[index]
-        budget.check_deadline()
-        while True:
-            while k > 0 and size_now() > max_output_bytes:
-                budget.check_deadline()
-                drop_last()
-                budget.check_deadline()
-            if k == 0 and size_now() > max_output_bytes:
-                coverage = "PARTIAL"
-            capture_final()
-            if k == 0 or size_now() <= max_output_bytes:
-                break
-    except _BudgetExhausted as issue:
-        if issue.reason_code == "ELAPSED_LIMIT":
-            if not has_elapsed():
-                omissions.add("ELAPSED_LIMIT")
+            coverage = "PARTIAL"
         else:
-            omissions.add(issue.reason_code)
-        k = 0
-        coverage = "PARTIAL"
-        capture_final()
+            coverage = "COMPLETE"
 
-    processes = records[:k]
-    coverage = final_coverage(processes)
-    observation = build(processes, ended_utc, ended_mono, coverage)
-    if _compact_json_size(observation) > max_output_bytes:
-        if k > 0:
-            omissions.add("OUTPUT_BYTE_LIMIT", k)
-        k = 0
-        processes = []
-        ended_utc = _format_utc(utc_now())
-        ended_mono = int(monotonic_ns())
-        note_elapsed(ended_mono)
-        coverage = final_coverage(processes)
-        observation = build(processes, ended_utc, ended_mono, coverage)
-    return _validate_observation(observation)
+        record_keys = [
+            (record["pid"], record["boot_id"], record["start_ticks"])
+            for record in variant_records
+        ]
+        record_sizes = [0] * full_count
+        reverse_links: dict[tuple[int, str, str], list[tuple[int, str]]] = {}
+        for index, record in enumerate(variant_records):
+            for link in ("parent", "group_leader"):
+                identity = record[link]
+                if identity is None:
+                    continue
+                key = (
+                    identity["pid"],
+                    identity["boot_id"],
+                    identity["start_ticks"],
+                )
+                reverse_links.setdefault(key, []).append((index, link))
+        sum_sizes = 0
+        template = dict(base_observation)
+        template["ended_utc"] = end_utc
+        template["ended_monotonic_ns"] = end_mono
+        template["coverage"] = "COMPLETE"
+        template["omissions"] = []
+        template["processes"] = []
+        base_size = _compact_json_size(template)
+
+        def size_now() -> int:
+            omission_delta = _compact_json_size(variant_omissions.as_list()) - 2
+            process_delta = sum_sizes + (k - 1 if k > 0 else 0)
+            return (
+                base_size
+                + (len(coverage) - len("COMPLETE"))
+                + omission_delta
+                + process_delta
+            )
+
+        def drop_last() -> None:
+            nonlocal k, sum_sizes, coverage
+            dropped_index = k - 1
+            dropped_key = record_keys[dropped_index]
+            k -= 1
+            sum_sizes -= record_sizes[dropped_index]
+            variant_omissions.add("OUTPUT_BYTE_LIMIT", 1)
+            coverage = "PARTIAL"
+            for index, link in reverse_links.get(dropped_key, ()):
+                if index >= k:
+                    continue
+                record = variant_records[index]
+                value = record[link]
+                if value is None:
+                    continue
+                if (
+                    value["pid"],
+                    value["boot_id"],
+                    value["start_ticks"],
+                ) != dropped_key:
+                    continue
+                record[link] = None
+                record["relationships_complete"] = False
+                variant_omissions.add(
+                    "PARENT_UNRESOLVED"
+                    if link == "parent"
+                    else "GROUP_LEADER_UNRESOLVED",
+                    1,
+                )
+                new_size = _compact_json_size(record)
+                sum_sizes += new_size - record_sizes[index]
+                record_sizes[index] = new_size
+
+        def final_coverage(processes: list[dict]) -> str:
+            if unavailable:
+                return "UNAVAILABLE"
+            if (
+                not variant_omissions
+                and k == full_count
+                and all(
+                    record["relationships_complete"]
+                    and record["references_complete"]
+                    for record in processes
+                )
+            ):
+                return "COMPLETE"
+            return "PARTIAL"
+
+        def build(processes: list[dict], variant_coverage: str) -> dict:
+            observation = dict(base_observation)
+            observation["ended_utc"] = end_utc
+            observation["ended_monotonic_ns"] = end_mono
+            observation["coverage"] = variant_coverage
+            observation["omissions"] = variant_omissions.as_list()
+            observation["processes"] = processes
+            return observation
+
+        aborted = False
+
+        def note_budget_exhausted(issue: _BudgetExhausted) -> None:
+            nonlocal aborted
+            if issue.reason_code == "ELAPSED_LIMIT":
+                if not has_elapsed(variant_omissions):
+                    variant_omissions.add("ELAPSED_LIMIT")
+            else:
+                variant_omissions.add(issue.reason_code)
+            aborted = True
+
+        def check_budget() -> bool:
+            try:
+                budget.check_deadline()
+                return True
+            except _BudgetExhausted as issue:
+                note_budget_exhausted(issue)
+                return False
+
+        if check_budget():
+            for index, record in enumerate(variant_records):
+                if not check_budget():
+                    break
+                record_sizes[index] = _compact_json_size(record)
+                sum_sizes += record_sizes[index]
+            if not aborted and not check_budget():
+                pass
+            if not aborted:
+                while k > 0 and size_now() > max_output_bytes:
+                    if not check_budget():
+                        break
+                    drop_last()
+                    if not check_budget():
+                        break
+                if not aborted and k == 0 and size_now() > max_output_bytes:
+                    coverage = "PARTIAL"
+
+        if aborted:
+            k = 0
+            processes: list[dict] = []
+            coverage = final_coverage(processes)
+        else:
+            processes = variant_records[:k]
+            coverage = final_coverage(processes)
+            if not check_budget():
+                k = 0
+                processes = []
+                coverage = final_coverage(processes)
+
+        def finalize_candidate(
+            candidate_processes: list[dict], candidate_coverage: str
+        ) -> dict:
+            nonlocal k
+            observation = build(candidate_processes, candidate_coverage)
+            if _compact_json_size(observation) > max_output_bytes:
+                if k > 0:
+                    variant_omissions.add("OUTPUT_BYTE_LIMIT", k)
+                k = 0
+                observation = build([], final_coverage([]))
+            return observation
+
+        candidate = finalize_candidate(processes, coverage)
+        if not aborted and not check_budget():
+            k = 0
+            candidate = finalize_candidate([], final_coverage([]))
+        validated = _validate_observation(candidate)
+        if not aborted and not check_budget():
+            k = 0
+            candidate = finalize_candidate([], final_coverage([]))
+            validated = _validate_observation(candidate)
+        return validated
+
+    normal_variants: dict[int, dict] = {}
+    min_normal_width = len(str(started_mono))
+    max_normal_width = len(str(normal_probe_end_mono))
+    for width in range(min_normal_width, max_normal_width + 1):
+        upper = min((10 ** width) - 1, normal_probe_end_mono)
+        normal_variants[width] = prepare_variant(
+            force_elapsed=False,
+            end_utc=probe_end_utc,
+            end_mono=upper,
+        )
+    elapsed_variant = prepare_variant(
+        force_elapsed=True,
+        end_utc=probe_end_utc,
+        end_mono=elapsed_probe_end_mono,
+    )
+    ended_utc = _read_utc_now(utc_now)
+    ended_mono = _read_monotonic_ns(monotonic_ns)
+    if ended_utc < started_utc or ended_mono < started_mono:
+        raise _InvalidClockValue("INVALID_CLOCK_VALUE")
+    if ended_mono - started_mono > max_elapsed_ns:
+        selected = elapsed_variant
+    else:
+        selected = normal_variants[len(str(ended_mono))]
+    selected["ended_utc"] = ended_utc
+    selected["ended_monotonic_ns"] = ended_mono
+    return selected
 
 
 def _validate_observation(observation: object) -> dict:
@@ -1274,19 +1439,41 @@ def _validate_observation(observation: object) -> dict:
         raise ValueError("INVALID_OBSERVATION")
     if type(observation["version"]) is not int or observation["version"] != SCHEMA_VERSION:
         raise ValueError("INVALID_OBSERVATION")
-    if observation["visibility"] != VISIBILITY:
+    if (
+        type(observation["visibility"]) is not str
+        or observation["visibility"] != VISIBILITY
+    ):
         raise ValueError("INVALID_OBSERVATION")
     coverage = observation["coverage"]
-    if not isinstance(coverage, str) or coverage not in COVERAGE_VALUES:
+    if (
+        type(coverage) is not str
+        or len(coverage) > _MAX_COVERAGE_LENGTH
+        or not coverage.isascii()
+        or coverage not in COVERAGE_VALUES
+    ):
         raise ValueError("INVALID_OBSERVATION")
     boot_id = observation["boot_id"]
     if boot_id is not None:
-        if not isinstance(boot_id, str) or not _BOOT_ID_RE.fullmatch(boot_id):
+        if (
+            type(boot_id) is not str
+            or len(boot_id) > _MAX_BOOT_ID_LENGTH
+            or not boot_id.isascii()
+            or not _BOOT_ID_RE.fullmatch(boot_id)
+        ):
             raise ValueError("INVALID_OBSERVATION")
     if coverage != "UNAVAILABLE" and boot_id is None:
         raise ValueError("INVALID_OBSERVATION")
-    started_utc = _parse_utc(observation["started_utc"])
-    ended_utc = _parse_utc(observation["ended_utc"])
+    started_utc_text = observation["started_utc"]
+    ended_utc_text = observation["ended_utc"]
+    if (
+        type(started_utc_text) is not str
+        or len(started_utc_text) != _MAX_UTC_LENGTH
+        or type(ended_utc_text) is not str
+        or len(ended_utc_text) != _MAX_UTC_LENGTH
+    ):
+        raise ValueError("INVALID_OBSERVATION")
+    started_utc = _parse_utc(started_utc_text)
+    ended_utc = _parse_utc(ended_utc_text)
     if ended_utc < started_utc:
         raise ValueError("INVALID_OBSERVATION")
     started_mono = observation["started_monotonic_ns"]
@@ -1297,54 +1484,76 @@ def _validate_observation(observation: object) -> dict:
     if ended_mono < started_mono:
         raise ValueError("INVALID_OBSERVATION")
     limits = _validate_limits_payload(observation["limits"])
-    try:
-        encoded_size = len(
-            json.dumps(
-                observation,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=True,
-            ).encode("ascii")
-        )
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError("INVALID_OBSERVATION") from None
-    if encoded_size > limits["max_output_bytes"]:
-        raise ValueError("INVALID_OBSERVATION")
+    max_output_bytes = limits["max_output_bytes"]
 
     omissions = observation["omissions"]
     if not isinstance(omissions, list) or len(omissions) > _MAX_OMISSION_CODES:
         raise ValueError("INVALID_OBSERVATION")
+    targets = observation["targets"]
+    if not isinstance(targets, list):
+        raise ValueError("INVALID_OBSERVATION")
+    if len(targets) * _MIN_TARGET_RECORD_BYTES > max_output_bytes:
+        raise ValueError("INVALID_OBSERVATION")
+    processes = observation["processes"]
+    if not isinstance(processes, list):
+        raise ValueError("INVALID_OBSERVATION")
+    if (
+        len(processes) > limits["max_records"]
+        or len(processes) > limits["max_pids"]
+    ):
+        raise ValueError("INVALID_OBSERVATION")
+    if len(processes) * _MIN_PROCESS_RECORD_BYTES > max_output_bytes:
+        raise ValueError("INVALID_OBSERVATION")
+    if coverage == "UNAVAILABLE" and processes:
+        raise ValueError("INVALID_OBSERVATION")
+
+    minimum_bytes = 0
+
+    def charge_minimum(amount: int) -> None:
+        nonlocal minimum_bytes
+        minimum_bytes += amount
+        if minimum_bytes > max_output_bytes:
+            raise ValueError("INVALID_OBSERVATION")
+
     omission_codes: list[str] = []
     for entry in omissions:
         if not isinstance(entry, dict) or set(entry) != _OMISSION_KEYS:
             raise ValueError("INVALID_OBSERVATION")
+        charge_minimum(_MIN_OMISSION_RECORD_BYTES)
         code = entry["reason_code"]
         count = entry["count"]
         if (
-            not isinstance(code, str)
+            type(code) is not str
+            or len(code) > _MAX_REASON_CODE_LENGTH
+            or not code.isascii()
             or not _REASON_CODE_RE.fullmatch(code)
-            or type(count) is not int
-            or count < 1
         ):
+            raise ValueError("INVALID_OBSERVATION")
+        if type(count) is not int or count < 1:
+            raise ValueError("INVALID_OBSERVATION")
+        decimal_lower_bound = ((count.bit_length() - 1) * 30102) // 100000 + 1
+        if decimal_lower_bound > max_output_bytes:
             raise ValueError("INVALID_OBSERVATION")
         omission_codes.append(code)
     if omission_codes != sorted(set(omission_codes)):
         raise ValueError("INVALID_OBSERVATION")
 
-    targets = observation["targets"]
-    if not isinstance(targets, list):
-        raise ValueError("INVALID_OBSERVATION")
     target_order: list[tuple[str, str]] = []
     target_ids: set[str] = set()
     for entry in targets:
         if not isinstance(entry, dict) or set(entry) != _TARGET_KEYS:
             raise ValueError("INVALID_OBSERVATION")
+        charge_minimum(_MIN_TARGET_RECORD_BYTES)
         kind = entry["kind"]
         digest = entry["digest"]
         if (
-            not isinstance(kind, str)
+            type(kind) is not str
+            or len(kind) > _MAX_TARGET_KIND_LENGTH
+            or not kind.isascii()
             or kind not in TARGET_KINDS
-            or not isinstance(digest, str)
+            or type(digest) is not str
+            or len(digest) != 64
+            or not digest.isascii()
             or not _SHA256_RE.fullmatch(digest)
             or digest in target_ids
         ):
@@ -1354,24 +1563,26 @@ def _validate_observation(observation: object) -> dict:
     if target_order != sorted(target_order):
         raise ValueError("INVALID_OBSERVATION")
 
-    processes = observation["processes"]
-    if (
-        not isinstance(processes, list)
-        or len(processes) > limits["max_records"]
-        or len(processes) > limits["max_pids"]
-    ):
-        raise ValueError("INVALID_OBSERVATION")
-    if coverage == "UNAVAILABLE" and processes:
-        raise ValueError("INVALID_OBSERVATION")
-
     identities: set[tuple[int, str, str]] = set()
+    observed_pids: set[int] = set()
     order: list[tuple[int, str, str]] = []
     for record in processes:
-        parsed = _validate_process(record, boot_id, target_ids)
+        if not isinstance(record, dict) or set(record) != _PROCESS_KEYS:
+            raise ValueError("INVALID_OBSERVATION")
+        charge_minimum(_MIN_PROCESS_RECORD_BYTES)
+        parsed = _validate_process(
+            record,
+            boot_id,
+            target_ids,
+            max_output_bytes,
+            charge_minimum,
+        )
         identity = parsed["identity"]
-        if identity in identities:
+        pid = identity[0]
+        if identity in identities or pid in observed_pids:
             raise ValueError("INVALID_OBSERVATION")
         identities.add(identity)
+        observed_pids.add(pid)
         order.append(identity)
     if order != sorted(order):
         raise ValueError("INVALID_OBSERVATION")
@@ -1403,6 +1614,7 @@ def _validate_observation(observation: object) -> dict:
             raise ValueError("INVALID_OBSERVATION")
     if coverage == "PARTIAL" and not omissions:
         raise ValueError("INVALID_OBSERVATION")
+    _bounded_compact_json_size(observation, max_output_bytes)
     return observation
 
 
@@ -1412,13 +1624,23 @@ def _validate_identity(value: object, boot_id: object) -> dict:
     pid = value["pid"]
     link_boot = value["boot_id"]
     start = value["start_ticks"]
-    if type(pid) is not int or pid <= 0 or pid > (1 << 31) - 1:
+    if type(pid) is not int or pid <= 0 or pid > _MAX_PID_VALUE:
         raise ValueError("INVALID_OBSERVATION")
-    if not isinstance(link_boot, str) or not _BOOT_ID_RE.fullmatch(link_boot):
+    if (
+        type(link_boot) is not str
+        or len(link_boot) > _MAX_BOOT_ID_LENGTH
+        or not link_boot.isascii()
+        or not _BOOT_ID_RE.fullmatch(link_boot)
+    ):
         raise ValueError("INVALID_OBSERVATION")
     if boot_id is not None and link_boot != boot_id:
         raise ValueError("INVALID_OBSERVATION")
-    if not isinstance(start, str) or not _DECIMAL_RE.fullmatch(start):
+    if (
+        type(start) is not str
+        or len(start) > _MAX_START_TICKS_LENGTH
+        or not start.isascii()
+        or not _DECIMAL_RE.fullmatch(start)
+    ):
         raise ValueError("INVALID_OBSERVATION")
     if len(start) > 1 and start.startswith("0"):
         raise ValueError("INVALID_OBSERVATION")
@@ -1429,30 +1651,47 @@ def _validate_process(
     record: object,
     boot_id: object,
     target_ids: set[str],
+    max_output_bytes: int,
+    charge_minimum: Callable[[int], None],
 ) -> dict:
     if not isinstance(record, dict) or set(record) != _PROCESS_KEYS:
         raise ValueError("INVALID_OBSERVATION")
     pid = record["pid"]
-    if type(pid) is not int or pid <= 0 or pid > (1 << 31) - 1:
+    if type(pid) is not int or pid <= 0 or pid > _MAX_PID_VALUE:
         raise ValueError("INVALID_OBSERVATION")
     start = record["start_ticks"]
-    if not isinstance(start, str) or not _DECIMAL_RE.fullmatch(start):
+    if (
+        type(start) is not str
+        or len(start) > _MAX_START_TICKS_LENGTH
+        or not start.isascii()
+        or not _DECIMAL_RE.fullmatch(start)
+    ):
         raise ValueError("INVALID_OBSERVATION")
     if len(start) > 1 and start.startswith("0"):
         raise ValueError("INVALID_OBSERVATION")
     for field in ("ppid", "pgid", "session_id"):
         number = record[field]
-        if type(number) is not int or number < 0 or number > (1 << 31) - 1:
+        if type(number) is not int or number < 0 or number > _MAX_PID_VALUE:
             raise ValueError("INVALID_OBSERVATION")
     executable = record["executable"]
-    if not isinstance(executable, str) or (
-        executable != "UNKNOWN" and executable not in _KNOWN_EXECUTABLES
+    if (
+        type(executable) is not str
+        or len(executable) > _MAX_EXECUTABLE_NAME_LENGTH
+        or not executable.isascii()
+        or (executable != "UNKNOWN" and executable not in _KNOWN_EXECUTABLES)
     ):
         raise ValueError("INVALID_OBSERVATION")
-    if boot_id is not None and record["boot_id"] != boot_id:
+    record_boot = record["boot_id"]
+    if (
+        type(record_boot) is not str
+        or len(record_boot) > _MAX_BOOT_ID_LENGTH
+        or not record_boot.isascii()
+    ):
+        raise ValueError("INVALID_OBSERVATION")
+    if boot_id is not None and record_boot != boot_id:
         raise ValueError("INVALID_OBSERVATION")
     _validate_identity(
-        {"pid": pid, "boot_id": record["boot_id"], "start_ticks": start},
+        {"pid": pid, "boot_id": record_boot, "start_ticks": start},
         boot_id,
     )
     for link in ("parent", "group_leader"):
@@ -1464,18 +1703,33 @@ def _validate_process(
     refs = record["target_references"]
     if not isinstance(refs, list):
         raise ValueError("INVALID_OBSERVATION")
+    if len(refs) * _MIN_REFERENCE_RECORD_BYTES > max_output_bytes:
+        raise ValueError("INVALID_OBSERVATION")
+    charge_minimum(len(refs) * _MIN_REFERENCE_RECORD_BYTES)
     ref_order: list[str] = []
     for ref in refs:
         if not isinstance(ref, dict) or set(ref) != _REFERENCE_KEYS:
             raise ValueError("INVALID_OBSERVATION")
         target_id = ref["target_id"]
         evidence = ref["evidence"]
-        if not isinstance(target_id, str) or target_id not in target_ids:
+        if (
+            type(target_id) is not str
+            or len(target_id) != 64
+            or not target_id.isascii()
+            or target_id not in target_ids
+        ):
             raise ValueError("INVALID_OBSERVATION")
-        if not isinstance(evidence, list) or not evidence:
+        if (
+            not isinstance(evidence, list)
+            or not evidence
+            or len(evidence) > len(_EVIDENCE_VALUES)
+        ):
             raise ValueError("INVALID_OBSERVATION")
         if any(
-            not isinstance(item, str) or item not in _EVIDENCE_VALUES
+            type(item) is not str
+            or len(item) > _MAX_EVIDENCE_VALUE_LENGTH
+            or not item.isascii()
+            or item not in _EVIDENCE_VALUES
             for item in evidence
         ):
             raise ValueError("INVALID_OBSERVATION")
@@ -1484,7 +1738,7 @@ def _validate_process(
         ref_order.append(target_id)
     if ref_order != sorted(set(ref_order)):
         raise ValueError("INVALID_OBSERVATION")
-    return {"identity": (pid, record["boot_id"], start)}
+    return {"identity": (pid, record_boot, start)}
 
 
 def compare_process_observations(before: object, after: object) -> dict:
