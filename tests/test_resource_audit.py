@@ -73,6 +73,10 @@ def _compact(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def _compact_size(value: object) -> int:
+    return len(_compact(value).encode("utf-8"))
+
+
 def _target_digest(kind: str, path: Path | str) -> str:
     canonical = os.path.realpath(os.path.abspath(os.fspath(path)))
     return hashlib.sha256(
@@ -1615,15 +1619,15 @@ def test_availability_boot_proc_platform_and_clock_errors(tmp_path, monkeypatch)
     assert wrong_platform["boot_id"] is None
     assert _omission_map(wrong_platform) == {"PLATFORM_UNSUPPORTED": 1}
 
-    real_listdir = os.listdir
+    real_scandir = os.scandir
 
-    def denied_listdir(path="."):
+    def denied_scandir(path="."):
         if os.fspath(path) == str(root):
             raise PermissionError("denied")
-        return real_listdir(path)
+        return real_scandir(path)
 
     with monkeypatch.context() as context:
-        context.setattr(resource_audit.os, "listdir", denied_listdir)
+        context.setattr(resource_audit.os, "scandir", denied_scandir)
         denied = _collect(root)
     assert denied["coverage"] == "UNAVAILABLE"
     assert denied["boot_id"] == BOOT_A
@@ -1631,12 +1635,12 @@ def test_availability_boot_proc_platform_and_clock_errors(tmp_path, monkeypatch)
 
     now = [0]
 
-    def advancing_listdir(path="."):
+    def advancing_scandir(path="."):
         now[0] = 5_000_000
-        return real_listdir(path)
+        return real_scandir(path)
 
     with monkeypatch.context() as context:
-        context.setattr(resource_audit.os, "listdir", advancing_listdir)
+        context.setattr(resource_audit.os, "scandir", advancing_scandir)
         exhausted = _collect(
             root,
             limits={"max_elapsed_ms": 1},
@@ -2186,3 +2190,681 @@ def test_comparison_schema_edge_cases_and_unavailable_observations(
     assert not omissions
     omissions.add("NOT_A_CODE")
     assert omissions.as_list() == [{"reason_code": "OTHER", "count": 1}]
+
+
+# ---------------------------------------------------------------------------
+# N1-N6: correction-cycle 1 bounded enumeration, finalization, links, validation
+# ---------------------------------------------------------------------------
+
+
+class _FakeEntry:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _FakeScandir:
+    def __init__(self, names: list[str], log: list[str] | None = None) -> None:
+        self._names = names
+        self._log = log
+
+    def __enter__(self):
+        names = self._names
+        log = self._log
+
+        class Iterator:
+            def __init__(self) -> None:
+                self.index = 0
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self.index >= len(names):
+                    raise StopIteration
+                name = names[self.index]
+                self.index += 1
+                if log is not None:
+                    log.append(name)
+                return _FakeEntry(name)
+
+        return Iterator()
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_n1_bounded_pid_stream_exact_over_sentinel_and_raw_entry_limit(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "proc"
+    _make_boot(root)
+    for pid in (10, 20, 30):
+        _add_proc(root, pid, start=str(100 + pid))
+    real_scandir = os.scandir
+    log: list[str] = []
+
+    def fake_scandir(path="."):
+        text = os.fspath(path)
+        if text == str(root):
+            return _FakeScandir(
+                ["sys", "20", "10"],
+                log,
+            )
+        return real_scandir(path)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "scandir", fake_scandir)
+        exact = _collect(root, limits={"max_pids": 2})
+    assert log == ["sys", "20", "10"]
+    assert exact["coverage"] == "COMPLETE"
+    assert exact["omissions"] == []
+    assert [record["pid"] for record in exact["processes"]] == [10, 20]
+    assert _compact_size(exact) <= exact["limits"]["max_output_bytes"]
+
+    over_log: list[str] = []
+    stream = ["30", "10", "20", "40", "50", "60"]
+
+    def over_scandir(path="."):
+        text = os.fspath(path)
+        if text == str(root):
+            return _FakeScandir(stream, over_log)
+        return real_scandir(path)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "scandir", over_scandir)
+        over = _collect(root, limits={"max_pids": 2})
+    assert over_log == ["30", "10", "20"]
+    assert over["coverage"] == "PARTIAL"
+    assert [record["pid"] for record in over["processes"]] == [10, 30]
+    assert _omission_map(over)["PID_LIMIT"] == 1
+    assert "40" not in over_log and "50" not in over_log
+
+    raw_log: list[str] = []
+    raw_stream = ["10"] + [f"noise-{index}" for index in range(130)]
+
+    def raw_scandir(path="."):
+        text = os.fspath(path)
+        if text == str(root):
+            return _FakeScandir(raw_stream, raw_log)
+        return real_scandir(path)
+
+    root_only_10 = tmp_path / "proc-raw"
+    _make_boot(root_only_10)
+    _add_proc(root_only_10, 10, start="110")
+
+    def raw_scandir_10(path="."):
+        text = os.fspath(path)
+        if text == str(root_only_10):
+            return _FakeScandir(raw_stream, raw_log)
+        return real_scandir(path)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "scandir", raw_scandir_10)
+        raw = _collect(root_only_10, limits={"max_pids": 1})
+    assert len(raw_log) == 1 + 128 + 1
+    assert raw["coverage"] == "PARTIAL"
+    assert [record["pid"] for record in raw["processes"]] == [10]
+    assert _omission_map(raw)["PROC_ENTRY_LIMIT"] == 1
+    assert "PROC_ENTRY_LIMIT" not in _omission_map(raw) or raw_log[-1] in raw_stream
+
+
+def test_n1_bound_fd_references_and_overlong_names(tmp_path, monkeypatch):
+    root = tmp_path / "proc"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _make_boot(root)
+    _add_proc(root, 10, start="110", cwd=str(worktree), fds=(str(worktree),))
+    real_scandir = os.scandir
+    fd_dir = root / "10" / "fd"
+    log: list[str] = []
+    names = [f"noise-{index}" for index in range(65)] + ["0"]
+
+    def fake_scandir(path="."):
+        text = os.fspath(path)
+        if text == str(fd_dir):
+            return _FakeScandir(names, log)
+        return real_scandir(path)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "scandir", fake_scandir)
+        observation = _collect(root, [("WORKTREE", worktree)])
+    assert len(log) == 65
+    assert "0" not in log
+    assert observation["coverage"] == "PARTIAL"
+    record = observation["processes"][0]
+    assert record["references_complete"] is False
+    assert "FD_LINK_LIMIT" in _omission_map(observation)
+    assert record["target_references"] == [
+        {"target_id": _target_digest("WORKTREE", worktree), "evidence": ["CWD"]}
+    ]
+
+    overlong_root = tmp_path / "proc-overlong"
+    _make_boot(overlong_root)
+    _add_proc(overlong_root, 10, start="110", cwd=str(worktree), fds=(str(worktree),))
+    overlong_fd_dir = overlong_root / "10" / "fd"
+    overlong_log: list[str] = []
+    overlong_names = ["9" * 5000, "0"]
+
+    def overlong_scandir(path="."):
+        text = os.fspath(path)
+        if text == str(overlong_fd_dir):
+            return _FakeScandir(overlong_names, overlong_log)
+        return real_scandir(path)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "scandir", overlong_scandir)
+        clean = _collect(overlong_root, [("WORKTREE", worktree)])
+    assert overlong_log == overlong_names
+    assert clean["coverage"] == "COMPLETE"
+    assert clean["processes"][0]["references_complete"] is True
+    cell_serialized = _compact(clean)
+    assert "9" * 100 not in cell_serialized
+    assert clean["processes"][0]["target_references"] == [
+        {
+            "target_id": _target_digest("WORKTREE", worktree),
+            "evidence": ["CWD", "FD"],
+        }
+    ]
+
+    overlong_pid_root = tmp_path / "proc-overlong-pid"
+    _make_boot(overlong_pid_root)
+    _add_proc(overlong_pid_root, 10, start="110")
+    pid_log: list[str] = []
+
+    def overlong_pid_scandir(path="."):
+        text = os.fspath(path)
+        if text == str(overlong_pid_root):
+            return _FakeScandir(["9" * 5000, "10"], pid_log)
+        return real_scandir(path)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "scandir", overlong_pid_scandir)
+        pid_clean = _collect(overlong_pid_root)
+    assert pid_log == ["9" * 5000, "10"]
+    assert pid_clean["coverage"] == "COMPLETE"
+    assert [record["pid"] for record in pid_clean["processes"]] == [10]
+    assert "PROC_SCAN_ERROR" not in _omission_map(pid_clean)
+
+
+def test_n1_repeated_target_iterator_is_bounded_before_proc_reads(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "proc"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _make_boot(root)
+    _add_proc(root, 10, start="110")
+
+    class RepeatedTargets:
+        def __init__(self) -> None:
+            self.requests = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.requests += 1
+            if self.requests > 2000:
+                raise AssertionError("target iterable was not bounded")
+            return ("WORKTREE", str(worktree))
+
+    touched: list[str] = []
+
+    def forbidden(name):
+        def inner(*args, **kwargs):
+            touched.append(name)
+            raise AssertionError(f"proc access before target rejection: {name}")
+
+        return inner
+
+    targets = RepeatedTargets()
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", forbidden("open"))
+        context.setattr(resource_audit.os, "listdir", forbidden("listdir"))
+        context.setattr(resource_audit.os, "scandir", forbidden("scandir"))
+        context.setattr(resource_audit.os, "readlink", forbidden("readlink"))
+        with pytest.raises(ValueError) as excinfo:
+            _collect(
+                root,
+                targets,
+                limits={"max_output_bytes": 4096},
+            )
+    assert 1 < targets.requests <= 64
+    assert touched == []
+    assert str(worktree) not in str(excinfo.value)
+
+
+def test_n2_fitting_and_final_capture_elapsed_boundaries(tmp_path, monkeypatch):
+    root = tmp_path / "proc"
+    _make_boot(root)
+    _add_proc(root, 10, start="110")
+
+    now = [0]
+    events: list[str] = []
+
+    def monotonic_clock() -> int:
+        events.append("mono")
+        return now[0]
+
+    def utc_clock():
+        events.append("utc")
+        return UTC_TIME
+
+    original_fit = resource_audit._fit_output_budget
+
+    def advance_on_fitting(*args, **kwargs):
+        events.append("fit")
+        now[0] = 5_000_000
+        return original_fit(*args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit, "_fit_output_budget", advance_on_fitting)
+        fitting_elapsed = _collect(
+            root,
+            limits={"max_elapsed_ms": 1},
+            monotonic_ns=monotonic_clock,
+            utc_now=utc_clock,
+        )
+    assert "fit" in events
+    assert events.index("fit") < len(events)
+    assert fitting_elapsed["coverage"] == "PARTIAL"
+    assert _omission_map(fitting_elapsed)["ELAPSED_LIMIT"] == 1
+    assert fitting_elapsed["ended_monotonic_ns"] >= 5_000_000
+    assert _compact_size(fitting_elapsed) <= fitting_elapsed["limits"]["max_output_bytes"]
+
+    # Separate boundary: advance the shared monotonic state during final UTC capture.
+    now[0] = 0
+    events.clear()
+    utc_calls = [0]
+
+    def final_utc_clock():
+        utc_calls[0] += 1
+        events.append("utc")
+        if utc_calls[0] == 2:
+            now[0] = 6_000_000
+            return datetime(2025, 1, 2, 3, 4, 6, 123456, tzinfo=UTC)
+        return UTC_TIME
+
+    final_elapsed = _collect(
+        root,
+        limits={"max_elapsed_ms": 1},
+        monotonic_ns=monotonic_clock,
+        utc_now=final_utc_clock,
+    )
+    assert utc_calls[0] == 2
+    assert final_elapsed["coverage"] == "PARTIAL"
+    assert _omission_map(final_elapsed)["ELAPSED_LIMIT"] == 1
+    assert final_elapsed["ended_utc"] == "2025-01-02T03:04:06.123456Z"
+    assert final_elapsed["ended_monotonic_ns"] >= 6_000_000
+    assert events.index("utc") < len(events)
+    assert events[-1] == "mono"
+    assert _compact_size(final_elapsed) <= final_elapsed["limits"]["max_output_bytes"]
+
+    exact_now = [0]
+    calls = [0]
+
+    def exact_clock():
+        calls[0] += 1
+        return 0 if calls[0] == 1 else 1_000_000
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit, "_fit_output_budget", original_fit)
+        exact = _collect(
+            root,
+            limits={"max_elapsed_ms": 1},
+            monotonic_ns=exact_clock,
+        )
+    assert exact_now == [0]
+    assert exact["coverage"] == "COMPLETE"
+    assert exact["omissions"] == []
+    assert exact["ended_monotonic_ns"] == 1_000_000
+
+
+def test_n3_trimming_reconciles_links_and_preserves_reasons(tmp_path, monkeypatch):
+    root = tmp_path / "proc"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _make_boot(root)
+    child_pid = 100
+    parent_pid = 120
+    for pid in range(child_pid, parent_pid + 1):
+        if pid == child_pid:
+            _add_proc(
+                root,
+                pid,
+                start=str(100 + pid),
+                ppid=parent_pid,
+                pgid=parent_pid,
+                cwd=str(worktree),
+            )
+        elif pid == parent_pid:
+            _add_proc(
+                root,
+                pid,
+                start=str(100 + pid),
+                ppid=0,
+                pgid=pid,
+                session=pid,
+                cwd=str(worktree),
+            )
+        else:
+            _add_proc(
+                root,
+                pid,
+                start=str(100 + pid),
+                ppid=0,
+                pgid=pid,
+                session=pid,
+                cwd=str(worktree),
+            )
+
+    full = _collect(root, [("WORKTREE", worktree)])
+    assert full["coverage"] == "COMPLETE"
+    assert len(full["processes"]) == parent_pid - child_pid + 1
+    assert _compact_size(full) > 4096
+
+    trimmed = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        limits={"max_output_bytes": 4096},
+    )
+    assert trimmed["coverage"] == "PARTIAL"
+    assert _compact_size(trimmed) <= 4096
+    by_pid = {record["pid"]: record for record in trimmed["processes"]}
+    assert child_pid in by_pid
+    assert parent_pid not in by_pid
+    child = by_pid[child_pid]
+    assert child["ppid"] == parent_pid
+    assert child["pgid"] == parent_pid
+    assert child["parent"] is None
+    assert child["group_leader"] is None
+    assert child["relationships_complete"] is False
+    omissions = _omission_map(trimmed)
+    assert omissions["OUTPUT_BYTE_LIMIT"] >= 2
+    assert omissions["PARENT_UNRESOLVED"] >= 1
+    assert omissions["GROUP_LEADER_UNRESOLVED"] >= 1
+    assert str(worktree) not in _compact(trimmed)
+    comparison = compare_process_observations(trimmed, trimmed)
+    assert comparison["coverage"] == "PARTIAL"
+    child_key = _identity_key(child)
+    assert child_key in comparison["surviving"]
+
+    larger = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        limits={"max_output_bytes": 65536},
+    )
+    assert larger["coverage"] == "COMPLETE"
+    larger_by_pid = {record["pid"]: record for record in larger["processes"]}
+    parent_record = larger_by_pid[parent_pid]
+    larger_child = larger_by_pid[child_pid]
+    parent_identity = {
+        "pid": parent_pid,
+        "boot_id": parent_record["boot_id"],
+        "start_ticks": parent_record["start_ticks"],
+    }
+    assert larger_child["parent"] == parent_identity
+    assert larger_child["group_leader"] == parent_identity
+    assert larger_child["relationships_complete"] is True
+    assert larger_child["references_complete"] is True
+
+    # Empty-process fallback keeps earlier omissions instead of erasing them.
+    missing_parent_root = tmp_path / "missing-parent"
+    _make_boot(missing_parent_root)
+    _add_proc(missing_parent_root, 5, start="25", ppid=999, pgid=5)
+    clock_now = [0]
+    original_fit = resource_audit._fit_output_budget
+
+    def expire_on_fit(*args, **kwargs):
+        clock_now[0] = 5_000_000
+        return original_fit(*args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit, "_fit_output_budget", expire_on_fit)
+        fallback = _collect(
+            missing_parent_root,
+            limits={"max_elapsed_ms": 1, "max_output_bytes": 4096},
+            monotonic_ns=lambda: clock_now[0],
+        )
+    assert fallback["coverage"] == "PARTIAL"
+    assert fallback["processes"] == []
+    fallback_codes = _omission_map(fallback)
+    assert "PARENT_UNRESOLVED" in fallback_codes
+    assert "ELAPSED_LIMIT" in fallback_codes
+    assert _compact_size(fallback) <= 4096
+
+    # A final timestamp growing past the provisional size triggers a second
+    # bounded trim without losing already recorded reasons.
+    rising_calls = [0]
+
+    def rising_clock():
+        rising_calls[0] += 1
+        return 0 if rising_calls[0] == 1 else 1_000_000_000
+
+    rising_full = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        monotonic_ns=rising_clock,
+    )
+    final_full_size = _compact_size(rising_full)
+    assert rising_full["coverage"] == "COMPLETE"
+    second_trim = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        limits={"max_output_bytes": final_full_size - 1},
+        monotonic_ns=rising_clock,
+    )
+    assert second_trim["coverage"] == "PARTIAL"
+    assert len(second_trim["processes"]) < len(rising_full["processes"])
+    assert _omission_map(second_trim)["OUTPUT_BYTE_LIMIT"] >= 1
+    assert _compact_size(second_trim) <= final_full_size - 1
+    assert second_trim["ended_monotonic_ns"] == 1_000_000_000
+
+
+def test_n4_shared_target_is_rechecked_for_each_relationship_link(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "proc"
+    _make_boot(root)
+    _add_proc(root, 30, start="30", ppid=31, pgid=31)
+    target_stat = _add_proc(root, 31, start="10", ppid=0, pgid=31) / "stat"
+    boot_path = root / "sys" / "kernel" / "random" / "boot_id"
+    real_open = os.open
+    opens: dict[str, int] = {}
+
+    def change_after_first_link_check(path, flags, *args, **kwargs):
+        text = os.fspath(path)
+        opens[text] = opens.get(text, 0) + 1
+        if text == str(target_stat) and opens[text] == 4:
+            target_stat.write_text(
+                _stat_text(31, start="11", ppid=0, pgid=31)
+            )
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", change_after_first_link_check)
+        raced = _collect(root)
+    stat_opens = opens.get(str(target_stat), 0)
+    boot_opens = opens.get(str(boot_path), 0)
+    assert stat_opens >= 4
+    assert boot_opens >= 5
+    assert raced["coverage"] == "PARTIAL"
+    by_pid = {record["pid"]: record for record in raced["processes"]}
+    child = by_pid[30]
+    assert child["parent"] == {
+        "pid": 31,
+        "boot_id": BOOT_A,
+        "start_ticks": "10",
+    }
+    assert child["group_leader"] is None
+    assert child["relationships_complete"] is False
+    codes = _omission_map(raced)
+    assert "GROUP_LEADER_UNRESOLVED" in codes
+    assert "IDENTITY_CHANGED" in codes
+
+    stable_root = tmp_path / "stable"
+    _make_boot(stable_root)
+    _add_proc(stable_root, 30, start="30", ppid=31, pgid=31)
+    _add_proc(stable_root, 31, start="10", ppid=0, pgid=31)
+    stable = _collect(stable_root)
+    assert stable["coverage"] == "COMPLETE"
+    stable_child = {record["pid"]: record for record in stable["processes"]}[30]
+    expected = {"pid": 31, "boot_id": BOOT_A, "start_ticks": "10"}
+    assert stable_child["parent"] == expected
+    assert stable_child["group_leader"] == expected
+    assert stable_child["relationships_complete"] is True
+
+
+def test_n5_observation_bounds_are_validated_before_classification(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "proc"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _make_boot(root)
+    for index in range(20):
+        _add_proc(
+            root,
+            100 + index,
+            start=str(100 + index),
+            cwd=str(worktree),
+        )
+    observation = _collect(root, [("WORKTREE", worktree)])
+    assert observation["coverage"] == "COMPLETE"
+    assert len(observation["processes"]) == 20
+    actual_output_size = _compact_size(observation)
+    assert actual_output_size > 4096
+
+    after_root = tmp_path / "after"
+    _make_boot(after_root)
+    after = _collect(
+        after_root,
+        [("WORKTREE", worktree)],
+        monotonic=3_000_000_000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 6, 123456, tzinfo=UTC),
+    )
+    assert after["coverage"] == "COMPLETE"
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("comparison validation must not read proc")
+
+    def expect_invalid(candidate: object) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            compare_process_observations(candidate, after)
+        assert str(excinfo.value) == "INVALID_OBSERVATION"
+
+    over_pids = copy.deepcopy(observation)
+    over_pids["limits"]["max_pids"] = len(observation["processes"]) - 1
+    over_output = copy.deepcopy(observation)
+    new_output_limit = max(4096, actual_output_size - 256)
+    over_output["limits"]["max_output_bytes"] = new_output_limit
+    assert _compact_size(over_output) > new_output_limit
+    over_duration = copy.deepcopy(observation)
+    limit_ns = over_duration["limits"]["max_elapsed_ms"] * 1_000_000
+    over_duration["ended_monotonic_ns"] = (
+        over_duration["started_monotonic_ns"] + limit_ns + 1
+    )
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", forbidden)
+        context.setattr(resource_audit.os, "listdir", forbidden)
+        context.setattr(resource_audit.os, "scandir", forbidden)
+        context.setattr(resource_audit.os, "readlink", forbidden)
+        for candidate in (over_pids, over_output, over_duration):
+            expect_invalid(candidate)
+
+        exact_pids = copy.deepcopy(observation)
+        exact_pids["limits"]["max_pids"] = len(observation["processes"])
+        exact_pids_result = compare_process_observations(exact_pids, after)
+        assert exact_pids_result["coverage"] == "COMPLETE"
+
+        exact_output = copy.deepcopy(observation)
+        exact_limit = actual_output_size
+        for _ in range(10):
+            exact_output["limits"]["max_output_bytes"] = exact_limit
+            measured = _compact_size(exact_output)
+            if measured == exact_limit:
+                break
+            exact_limit = measured
+        assert _compact_size(exact_output) == exact_limit
+        exact_output_result = compare_process_observations(exact_output, after)
+        assert exact_output_result["coverage"] == "COMPLETE"
+
+        exact_duration = copy.deepcopy(observation)
+        exact_duration["ended_monotonic_ns"] = (
+            exact_duration["started_monotonic_ns"] + limit_ns
+        )
+        exact_duration_result = compare_process_observations(
+            exact_duration, after
+        )
+        assert exact_duration_result["coverage"] == "COMPLETE"
+
+    for secret in ("SECRET-BOUND-MARKER",):
+        for candidate in (over_pids, over_output, over_duration):
+            with pytest.raises(ValueError) as excinfo:
+                compare_process_observations(candidate, after)
+            assert secret not in str(excinfo.value)
+
+
+def test_n6_malformed_coverage_raises_value_error_in_each_argument(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "proc"
+    _make_boot(root)
+    _add_proc(root, 10, start="110")
+    complete = _collect(
+        root,
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    partial_root = tmp_path / "partial"
+    _make_boot(partial_root)
+    _add_proc(partial_root, 20, start="120", ppid=999, pgid=20)
+    partial = _collect(
+        partial_root,
+        monotonic=2000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 2, tzinfo=UTC),
+    )
+    unavailable_root = tmp_path / "unavailable"
+    unavailable_root.mkdir()
+    unavailable = _collect(
+        unavailable_root,
+        monotonic=3000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 3, tzinfo=UTC),
+    )
+    assert complete["coverage"] == "COMPLETE"
+    assert partial["coverage"] == "PARTIAL"
+    assert unavailable["coverage"] == "UNAVAILABLE"
+
+    valid_complete = compare_process_observations(complete, complete)
+    assert valid_complete["coverage"] == "COMPLETE"
+    valid_partial = compare_process_observations(complete, partial)
+    assert valid_partial["coverage"] == "PARTIAL"
+    valid_unavailable = compare_process_observations(complete, unavailable)
+    assert valid_unavailable["coverage"] == "UNAVAILABLE"
+    valid_partial_baseline = compare_process_observations(partial, partial)
+    assert valid_partial_baseline["coverage"] == "PARTIAL"
+    valid_unavailable_later = compare_process_observations(
+        unavailable, copy.deepcopy(unavailable)
+    )
+    assert valid_unavailable_later["coverage"] == "UNAVAILABLE"
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("comparison validation must not read proc")
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", forbidden)
+        context.setattr(resource_audit.os, "listdir", forbidden)
+        context.setattr(resource_audit.os, "scandir", forbidden)
+        context.setattr(resource_audit.os, "readlink", forbidden)
+        for bad in ([], {}, {"x": 1}):
+            before_bad = copy.deepcopy(complete)
+            before_bad["coverage"] = bad
+            with pytest.raises(ValueError) as excinfo:
+                compare_process_observations(before_bad, complete)
+            assert str(excinfo.value) == "INVALID_OBSERVATION"
+            after_bad = copy.deepcopy(complete)
+            after_bad["coverage"] = bad
+            with pytest.raises(ValueError) as excinfo:
+                compare_process_observations(complete, after_bad)
+            assert str(excinfo.value) == "INVALID_OBSERVATION"

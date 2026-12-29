@@ -1329,13 +1329,29 @@ lock, schedules work or grants ownership, cleanup or workload-exit authority.
 larger than the defaults: 2,000 elapsed milliseconds, 16,384 enumerated PIDs,
 4,096 retained records, 8 MiB total input bytes, 1 MiB compact-JSON output and
 64 inspected FD links per process. Invalid targets or limits raise
-`ValueError` before any proc read. Production defaults read `/proc` with
-monotonic and UTC clocks; tests inject a proc root and deterministic clocks.
-The collector reads only `/proc/sys/kernel/random/boot_id`, numeric
-`/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/exe`, `/proc/<pid>/cwd`
-and bounded numeric `/proc/<pid>/fd` links. It never reads command lines,
-environments, sockets, maps, credentials or provider metadata. Individual
-stat/status reads and symlink targets are capped at 4 KiB.
+`ValueError` before any proc read; caller target iterables, including repeats,
+are bounded by a count derived from the configured output capacity and reject
+excess before proc access. Production defaults read `/proc` with monotonic and
+UTC clocks; tests inject a proc root and deterministic clocks. The collector
+reads only `/proc/sys/kernel/random/boot_id`, numeric `/proc/<pid>/stat`,
+`/proc/<pid>/status`, `/proc/<pid>/exe`, `/proc/<pid>/cwd` and bounded numeric
+`/proc/<pid>/fd` links. It never reads command lines, environments, sockets,
+maps, credentials or provider metadata. Individual stat/status reads and
+symlink targets are capped at 4 KiB.
+
+`/proc` and `/proc/<pid>/fd` are enumerated by streaming directory entries
+instead of materializing full directory listings. PID enumeration admits at
+most `max_pids` canonical positive decimal names within the validated PID
+range, requests at most one further numeric PID to detect overflow, and sorts
+only that bounded sample before reading; overlong, noncanonical or out-of-range
+numeric names are rejected before integer conversion. Raw PID entries are
+bounded to `max_pids + 128` plus one detection entry, and a boundary that
+prevents proving exhaustion emits `PROC_ENTRY_LIMIT` with incomplete
+coverage. FD enumeration retains the numeric-link cap and one additional raw
+entry; reaching that boundary without proving exhaustion leaves references
+incomplete with `FD_LINK_LIMIT` even when the last entry was nonnumeric.
+Omission counts are lower bounds on detected omissions, not estimates of
+unseen entries.
 
 The observation has exactly the version-1 top-level fields `version`,
 `visibility` (`PRIVATE`), `boot_id`, UTC ISO-8601 `started_utc`/`ended_utc`,
@@ -1361,9 +1377,31 @@ never removes a child record. An individual kernel procfs call that does not
 return cannot be bounded by the in-process deadline; no signal handler or
 worker termination is added to claim otherwise.
 
+Output fitting is bounded: after selecting a deterministic sorted process
+prefix it reconciles every retained parent and group-leader link against the
+retained full-identity set, clearing a link whose target was discarded,
+marking relationships incomplete and recording `PARENT_UNRESOLVED` or
+`GROUP_LEADER_UNRESOLVED` while preserving numeric relationships and target
+references. When records are omitted, `OUTPUT_BYTE_LIMIT` is recorded; a final
+compact-size recheck may trim further by the same bounded rule or fall back to
+an empty-process `PARTIAL` observation without erasing any omission codes. Final
+UTC and monotonic end timestamps are captured after fitting and required
+postcondition work; crossing the elapsed limit adds `ELAPSED_LIMIT` and
+prevents `COMPLETE`, and the returned representation must fit the declared
+`max_output_bytes` and pass the shared observation validator. Each candidate
+parent and group-leader link rereads boot ID and the target stat through the
+scan budget without caching results across links, so a target changing between
+two link checks leaves the later link unresolved.
+
 `compare_process_observations(before, after)` is pure, performs no live read
 and rejects malformed, out-of-order, inconsistent or unsupported input with
-`ValueError`. It returns a version-1 private comparison with overall
+`ValueError`. Both comparison inputs and collector results pass the same
+strict validator: coverage values are type-checked before enum membership,
+retained process counts must fit both `max_records` and `max_pids`, compact
+JSON must fit `max_output_bytes`, and a `COMPLETE` observation's recorded
+monotonic duration cannot exceed `max_elapsed_ms` while an incomplete
+observation may record a delayed return. It returns a version-1 private
+comparison with overall
 `coverage` and sorted identity-keyed `pre_existing`, `surviving`,
 `newly_observed`, `confirmed_removed` and `uncertain` mappings. Identity keys
 bind PID, boot ID and start ticks. An after-only identity is `newly_observed`
