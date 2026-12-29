@@ -296,6 +296,91 @@ class TestRecovery(unittest.TestCase):
             with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_PUBLISH_CONFIRMATION_TIMEOUT"):
                 resumed.recover_interrupted()
 
+    def test_intercepted_publication_failure_stops_with_retained_failed_attempt(self):
+        entry = self.worker.entry(self.pid)
+        entry["stage"] = "VERIFY"
+        self.worker.save()
+        self.worker.transition(
+            self.pid, "PUBLISH", "all configured checks passed"
+        )
+        pr = next(
+            item for item in self.worker.config["prs"]
+            if item["id"] == self.pid
+        )
+        stderr = io.StringIO()
+        with (
+            patch.object(engine, "worktree_snapshot", return_value=dict(BASELINE)),
+            patch.object(
+                self.worker, "prepare",
+                return_value=(self.wt, self.worker._branch(self.pid)),
+            ),
+            patch.object(
+                self.worker, "publish",
+                side_effect=engine.publication.PublicationError(
+                    "QUALIFICATION_PUBLICATION_INTERCEPTED"
+                ),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                publication.PublicationError,
+                "QUALIFICATION_PUBLICATION_INTERCEPTED",
+            ):
+                self.worker.advance(pr)
+        with contextlib.redirect_stderr(stderr):
+            self.worker.stop(
+                self.pid,
+                "PublicationError: QUALIFICATION_PUBLICATION_INTERCEPTED",
+            )
+        entry = self.worker.entry(self.pid)
+        self.assertEqual("STOPPED", entry["stage"])
+        self.assertEqual(
+            "PublicationError: QUALIFICATION_PUBLICATION_INTERCEPTED",
+            entry["stopped_reason"],
+        )
+        publish_transitions = [
+            item for item in entry["history"]
+            if isinstance(item, dict) and item.get("to") == "PUBLISH"
+        ]
+        self.assertEqual(1, len(publish_transitions))
+        self.assertEqual(
+            {
+                "from": "PUBLISH",
+                "to": "STOPPED",
+                "reason": (
+                    "PublicationError: QUALIFICATION_PUBLICATION_INTERCEPTED"
+                ),
+            },
+            {
+                key: entry["history"][-1].get(key)
+                for key in ("from", "to", "reason")
+            },
+        )
+        execution = entry["execution"]
+        self.assertEqual("PUBLISH", execution["stage"])
+        self.assertEqual("FAILED", execution["status"])
+        self.assertEqual(
+            "QUALIFICATION_PUBLICATION_INTERCEPTED",
+            execution.get("reason_code"),
+        )
+        step_result = execution.get("step_result")
+        self.assertEqual(execution["id"], step_result["attempt_id"])
+        self.assertEqual("PUBLISH", step_result["stage"])
+        self.assertEqual("FAILED", step_result["execution_status"])
+        self.assertIsNone(step_result["functional_outcome"])
+        self.assertIsNone(step_result["verdict"])
+        self.assertEqual("PROTOCOL", step_result["failure_category"])
+        self.assertEqual(
+            "QUALIFICATION_PUBLICATION_INTERCEPTED",
+            step_result["error_code"],
+        )
+        audit_path = self.worker._attempt_path(self.pid, execution["id"])
+        audit = json.loads(audit_path.read_text(encoding="utf-8"))
+        self.assertEqual(execution, audit)
+        self.assertEqual(
+            "STOP: PublicationError: QUALIFICATION_PUBLICATION_INTERCEPTED",
+            stderr.getvalue().splitlines()[0],
+        )
+
     def test_legacy_incomplete_stage_cannot_relaunch_code(self):
         ent = self.worker.entry(self.pid)
         ent["stage"] = "CODE"
@@ -413,6 +498,198 @@ class TestRecovery(unittest.TestCase):
         self.reconcile(resumed, snapshot=dict(BASELINE))
         self.assertEqual("VERIFY", resumed.entry(self.pid)["stage"])
         self.assertEqual("SAFE_STEP_RETRY", resumed.entry(self.pid)["execution"]["recovery"]["decision"])
+
+    def test_selected_run_refuses_interrupted_verify_while_ordinary_run_reconciles(self):
+        old = self.begin("VERIFY")
+        old_id = old["id"]
+        audit_path = self.worker._attempt_path(self.pid, old_id)
+        audit_before = audit_path.read_bytes()
+        state_before = (self.state / "state.json").read_bytes()
+        attempts_before = sorted((self.state / "attempts" / self.pid).iterdir())
+        artifact_dir = self.worker.artifact(self.pid)
+        artifacts_before = (
+            sorted(artifact_dir.rglob("*")) if artifact_dir.exists() else []
+        )
+
+        with (
+            patch.object(self.worker, "preflight") as preflight,
+            patch.object(self.worker, "process") as process,
+            patch.object(self.worker, "recover_interrupted") as recover,
+            patch.object(
+                self.worker.logs, "emit", wraps=self.worker.logs.emit,
+            ) as emit,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            self.assertEqual(2, self.worker.run(pr_id=self.pid))
+        preflight.assert_not_called()
+        process.assert_not_called()
+        recover.assert_not_called()
+        events = [
+            (call.args[0], call.kwargs.get("state"), call.kwargs.get("disposition"))
+            for call in emit.call_args_list
+        ]
+        self.assertIn(
+            ("RECOVERY_OVERRIDE_REQUESTED", "PREFLIGHT", "BLOCKED"), events,
+        )
+        self.assertIn(("WORKFLOW_FINISH", "STOPPED", "FAILED"), events)
+        self.assertIn("RECOVERY_REQUIRED", stderr.getvalue())
+        self.assertIn(old_id, stderr.getvalue())
+        self.assertEqual(audit_before, audit_path.read_bytes())
+        self.assertEqual(state_before, (self.state / "state.json").read_bytes())
+        self.assertEqual(
+            attempts_before, sorted((self.state / "attempts" / self.pid).iterdir()),
+        )
+        entry = self.worker.entry(self.pid)
+        self.assertEqual(1, entry["attempt_counter"])
+        self.assertEqual(old_id, entry["execution"]["id"])
+        self.assertEqual("RUNNING", entry["execution"]["status"])
+        self.assertIsNone(entry.get("published_head"))
+        self.assertIsNone(entry.get("pr_number"))
+        self.assertFalse((self.state / "fixtures").exists())
+        self.assertEqual(
+            artifacts_before,
+            sorted(artifact_dir.rglob("*")) if artifact_dir.exists() else [],
+        )
+
+        resumed = self.resumed()
+        emitted: list[tuple[str, dict]] = []
+
+        def record_emit(event, **kwargs):
+            emitted.append((event, dict(kwargs)))
+            return original_emit(event, **kwargs)
+
+        original_emit = resumed.logs.emit
+        with (
+            patch(
+                "codegrinder.recovery_runner.worktree_snapshot",
+                return_value=dict(BASELINE),
+            ),
+            patch.object(engine, "worktree_snapshot", return_value=dict(BASELINE)),
+            patch.object(resumed, "preflight"),
+            patch.object(resumed, "reconcile_completed"),
+            patch.object(
+                resumed, "prepare", return_value=(self.wt, f"prflow/{self.pid}"),
+            ),
+            patch.object(
+                resumed, "verify",
+                side_effect=engine.StopWorkflow("TEST_VERIFY_BOUNDARY_STOP"),
+            ),
+            patch.object(resumed.logs, "emit", side_effect=record_emit),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            self.assertEqual(2, resumed.run())
+        self.assertIn("TEST_VERIFY_BOUNDARY_STOP", stderr.getvalue())
+        entry = resumed.entry(self.pid)
+        new_record = entry["execution"]
+        new_id = new_record["id"]
+        self.assertEqual(2, entry["attempt_counter"])
+        self.assertEqual("PR-001-00000002", new_id)
+        self.assertNotEqual(old_id, new_id)
+        old_audit = json.loads(audit_path.read_text(encoding="utf-8"))
+        self.assertEqual(old_id, old_audit["id"])
+        self.assertEqual("VERIFY", old_audit["stage"])
+        self.assertEqual("INTERRUPTED", old_audit["status"])
+        self.assertEqual(
+            "SAFE_STEP_RETRY", old_audit["recovery"]["decision"],
+        )
+        new_audit_path = resumed._attempt_path(self.pid, new_id)
+        self.assertTrue(new_audit_path.is_file())
+        new_audit = json.loads(new_audit_path.read_text(encoding="utf-8"))
+        self.assertEqual(new_id, new_audit["id"])
+        self.assertEqual(new_id, audit_path.parent.joinpath(f"{new_id}.json").stem)
+        old_finish = next(
+            index for index, (event, kwargs) in enumerate(emitted)
+            if event == "ATTEMPT_FINISH"
+            and kwargs.get("disposition") == "INTERRUPTED"
+        )
+        new_start = next(
+            index for index, (event, _kwargs) in enumerate(emitted)
+            if event == "ATTEMPT_START"
+        )
+        self.assertLess(old_finish, new_start)
+
+    def test_ordinary_run_still_refuses_changed_verify_pin_and_unsafe_process(self):
+        old = self.begin("VERIFY")
+        old_id = old["id"]
+        audit_dir = self.state / "attempts" / self.pid
+        audit_path = self.worker._attempt_path(self.pid, old_id)
+        with (
+            patch(
+                "codegrinder.recovery_runner.worktree_snapshot",
+                return_value=dict(EDITED),
+            ),
+            patch.object(self.worker, "preflight") as preflight,
+            patch.object(self.worker, "process") as process,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            self.assertEqual(2, self.worker.run())
+        preflight.assert_not_called()
+        process.assert_not_called()
+        self.assertIn("RECOVERY_WORKTREE_CHANGED", stderr.getvalue())
+        entry = self.worker.entry(self.pid)
+        self.assertEqual(1, entry["attempt_counter"])
+        self.assertEqual("VERIFY", entry["stage"])
+        self.assertEqual(
+            "MANUAL_REQUIRED", entry["execution"]["recovery"]["decision"],
+        )
+        self.assertEqual([audit_path], sorted(audit_dir.iterdir()))
+        blocked_audit = json.loads(audit_path.read_text(encoding="utf-8"))
+        self.assertEqual(old_id, blocked_audit["id"])
+        self.assertEqual("VERIFY", blocked_audit["stage"])
+        self.assertEqual(
+            "MANUAL_REQUIRED", blocked_audit["recovery"]["decision"],
+        )
+        self.assertFalse(
+            (self.state / "attempts" / self.pid / "PR-001-00000002.json")
+            .exists(),
+        )
+
+        # Recreate a clean disposable checkpoint with a live worker identity;
+        # ordinary run must refuse it before any admission or new attempt.
+        self.worker.state["prs"].clear()
+        self.worker.save()
+        self.worker = self.resumed()
+        self.begin("VERIFY", launched=True)
+        live_id = self.worker.entry(self.pid)["execution"]["id"]
+        live_audit = self.worker._attempt_path(self.pid, live_id)
+        self.worker.logs.close()
+        resumed = self.resumed()
+        with (
+            patch(
+                "codegrinder.recovery_runner.process_status",
+                return_value="ACTIVE",
+            ),
+            patch(
+                "codegrinder.recovery_runner.worktree_snapshot",
+                return_value=dict(BASELINE),
+            ),
+            patch.object(resumed, "preflight") as preflight,
+            patch.object(resumed, "process") as process,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            self.assertEqual(2, resumed.run())
+        preflight.assert_not_called()
+        process.assert_not_called()
+        self.assertIn("RECOVERY_PREVIOUS_PROCESS_ACTIVE", stderr.getvalue())
+        live_entry = resumed.entry(self.pid)
+        self.assertEqual(1, live_entry["attempt_counter"])
+        self.assertEqual(live_id, live_entry["execution"]["id"])
+        self.assertEqual(
+            "MANUAL_REQUIRED", live_entry["execution"]["recovery"]["decision"],
+        )
+        live_audit_record = json.loads(live_audit.read_text(encoding="utf-8"))
+        self.assertEqual(live_id, live_audit_record["id"])
+        self.assertEqual(
+            "MANUAL_REQUIRED", live_audit_record["recovery"]["decision"],
+        )
+        self.assertFalse(
+            (resumed.state_dir / "attempts" / self.pid / "PR-001-00000002.json")
+            .exists(),
+        )
 
     def test_partially_modified_fixup_returns_to_planning_again(self):
         self.worker.entry(self.pid)["fixups"] = 1

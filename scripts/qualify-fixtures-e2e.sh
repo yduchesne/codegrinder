@@ -53,6 +53,13 @@ required_tests=(
   "tests/test_fixture_verify_e2e.py::test_s20_standalone_crash_and_foreign_refusal"
   "tests/test_fixture_verify_e2e.py::test_n21_installed_codex_complete_owned_workflow"
   "tests/test_fixture_verify_e2e.py::test_n22_installed_pi_complete_owned_workflow"
+  "tests/test_fixture_verify_e2e.py::test_p23_public_run_installed_codex"
+  "tests/test_fixture_verify_e2e.py::test_p24_public_run_installed_pi"
+  "tests/test_fixture_verify_e2e.py::test_p25_public_resume_retained_and_crash_continuation"
+  "tests/test_fixture_verify_e2e.py::test_p26_public_borrowed_rustfs_fresh_namespace_and_controls"
+  "tests/test_fixture_verify_e2e.py::test_p27_public_standalone_owned_lifecycle_and_noninterference"
+  "tests/test_fixture_verify_e2e.py::test_p28_public_cancellation_crash_reconciliation_refusals"
+  "tests/test_fixture_verify_e2e.py::test_p29_public_fail_closed_guards_and_secret_free_diagnostics"
 )
 
 fail() {

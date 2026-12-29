@@ -18,8 +18,10 @@ import signal
 import subprocess
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import IO, Any
+from typing import IO, Any, Iterator
 
 from ..recovery import process_identity, process_status
 
@@ -118,6 +120,47 @@ class _ProbeCaptureIO(Exception):
     """Internal pump signal: a pipe failed outside normal EOF/EPIPE handling."""
 
 
+class _ProbeObserverUnavailable(Exception):
+    """Internal sentinel marking a disabled private observation callback."""
+
+
+_PROBE_OBSERVER: ContextVar[object | None] = ContextVar(
+    "codegrinder_fixture_probe_observer", default=None,
+)
+_PROBE_OBSERVER_DISABLED = object()
+
+
+@contextmanager
+def _observe_probe(observer: object | None) -> Iterator[None]:
+    """Install a private, context-local observation callback for one probe.
+
+    This hook is inactive unless a test explicitly installs it. Observer
+    failures are swallowed and never alter argv, environment, process cleanup,
+    return values or raised exceptions.
+    """
+    token = _PROBE_OBSERVER.set(observer)
+    try:
+        yield
+    finally:
+        _PROBE_OBSERVER.reset(token)
+
+
+def _emit_probe(event: str, **fields: object) -> None:
+    observer = _PROBE_OBSERVER.get()
+    if observer is None or observer is _PROBE_OBSERVER_DISABLED:
+        return
+    try:
+        callback = observer
+        if not callable(callback):
+            raise _ProbeObserverUnavailable()
+        callback(event, fields)
+    except BaseException:
+        try:
+            _PROBE_OBSERVER.set(_PROBE_OBSERVER_DISABLED)
+        except BaseException:
+            pass
+
+
 def _close_pipe(pipe: IO[bytes] | None) -> None:
     if pipe is None:
         return
@@ -214,6 +257,7 @@ def _pump_probe_pipes(
                         raise _ProbeStreamLimit()
                     stdout.extend(chunk)
                     stdout_bytes += len(chunk)
+                    _emit_probe("stdout", data=bytes(chunk))
                 else:
                     if stderr_bytes + len(chunk) > _MAX_STREAM_BYTES:
                         raise _ProbeStreamLimit()
@@ -265,38 +309,60 @@ def run_probe_process(
         )
     except (OSError, ValueError, UnicodeError):
         # No probe process exists, so a pre-admission cleanup is safe.
+        _emit_probe("spawn_failure", category="LAUNCH_FAILED")
         raise FixtureProbeFailure(quiescent=True) from None
+    _emit_probe("spawn_success")
     identity = process_identity(process.pid)
     try:
         stdout = _pump_probe_pipes(process, input_bytes, timeout_seconds)
     except _ProbeDeadline:
+        _emit_probe("pump_failure", category="TIMEOUT")
         quiescent = _terminate_probe_group(process, identity)
+        _emit_probe("quiescence", proven=quiescent)
         raise FixtureProbeFailure("FIXTURE_TIMEOUT", quiescent=quiescent) from None
     except _ProbeStreamLimit:
+        _emit_probe("pump_failure", category="OVERFLOW")
         quiescent = _terminate_probe_group(process, identity)
+        _emit_probe("quiescence", proven=quiescent)
         raise FixtureProbeFailure(quiescent=quiescent) from None
     except _ProbeCaptureIO:
+        _emit_probe("pump_failure", category="CAPTURE_IO")
         quiescent = _terminate_probe_group(process, identity)
+        _emit_probe("quiescence", proven=quiescent)
         raise FixtureProbeFailure(quiescent=quiescent) from None
     except KeyboardInterrupt:
+        _emit_probe("pump_failure", category="INTERRUPTED")
         # Preserve cancellation semantics only when the process group is
         # proven absent; otherwise the session must retain UNCERTAIN evidence.
         quiescent = _terminate_probe_group(process, identity)
+        _emit_probe("quiescence", proven=quiescent)
         if quiescent:
             raise
         raise FixtureProbeFailure("FIXTURE_WORKLOAD_UNKNOWN", quiescent=False) from None
     except BaseException:
+        _emit_probe("pump_failure", category="CAPTURE_IO")
         quiescent = _terminate_probe_group(process, identity)
+        _emit_probe("quiescence", proven=quiescent)
         raise FixtureProbeFailure(quiescent=quiescent) from None
+    _emit_probe("pump_completed", output_bytes=len(stdout))
+    _emit_probe("child_returned", returncode=process.returncode)
     quiescent = _prove_group_exited(identity, grace=1.0)
+    _emit_probe("quiescence", proven=quiescent)
     if process.returncode != 0:
+        _emit_probe(
+            "nonzero_exit", returncode=process.returncode,
+            output_bytes=len(stdout),
+        )
         raise FixtureProbeFailure(quiescent=quiescent)
     if not quiescent:
         raise FixtureProbeFailure("FIXTURE_WORKLOAD_UNKNOWN", quiescent=False)
     try:
-        return stdout.decode("utf-8")
+        text = stdout.decode("utf-8")
     except UnicodeDecodeError:
+        _emit_probe("decode_failure")
         raise FixtureProbeFailure(quiescent=quiescent) from None
+    _emit_probe("decode_success")
+    return text
 
 
 def probe_environment(

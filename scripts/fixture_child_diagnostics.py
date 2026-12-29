@@ -28,6 +28,11 @@ from fixture_e2e_schema import (
     MAX_REASON_CHARS,
     MAX_SOURCE_LINE,
     REPOSITORY_ROOTS,
+    WORKFLOW_STAGE_VALUES,
+    public_invocation_summary,
+    validate_public_invocation,
+    workflow_attempt_id_valid,
+    workflow_stop_code_valid,
 )
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -102,11 +107,29 @@ class ChildDiagnostic:
     child_exit_code: int | None = None
     provider_stage: str | None = None
     provider_return_code: int | None = None
+    record_type: str | None = None
+    workflow_stage: str | None = None
+    attempt_id: str | None = None
+    stop_code: str | None = None
+    public_invocation: dict[str, object] | None = None
 
     def payload(self) -> dict[str, object]:
         if self.status != "AVAILABLE":
             return {"status": self.status}
-        return {
+        if self.record_type == "return":
+            body = {
+                "record_type": "return",
+                "status": "AVAILABLE",
+                "child_exit_code": self.child_exit_code,
+                "error_code": self.error_code,
+                "workflow_stage": self.workflow_stage,
+                "attempt_id": self.attempt_id,
+                "stop_code": self.stop_code,
+            }
+            if self.public_invocation is not None:
+                body["public_invocation"] = self.public_invocation
+            return body
+        body: dict[str, object] = {
             "status": "AVAILABLE",
             "exception_type": self.exception_type,
             "reason": self.reason,
@@ -132,6 +155,13 @@ class ChildDiagnostic:
             "provider_stage": self.provider_stage,
             "provider_return_code": self.provider_return_code,
         }
+        if self.workflow_stage is not None:
+            body["workflow_stage"] = self.workflow_stage
+        if self.attempt_id is not None:
+            body["attempt_id"] = self.attempt_id
+        if self.public_invocation is not None:
+            body["public_invocation"] = self.public_invocation
+        return body
 
 
 def child_exit_marker(kind: str, code: int) -> str:
@@ -208,11 +238,36 @@ def _validate_code(value: object) -> str | None:
     return value
 
 
+def _validate_stop_code(value: object) -> str | None:
+    if value is None:
+        return None
+    if not workflow_stop_code_valid(value):
+        raise ChildDiagnosticError("diagnostic stop code is not allowlisted")
+    assert isinstance(value, str)
+    return value
+
+
 def _validate_phase(value: object) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or value not in FIXTURE_PHASES:
         raise ChildDiagnosticError("diagnostic operation phase is not allowlisted")
+    return value
+
+
+def _validate_workflow_stage(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in WORKFLOW_STAGE_VALUES:
+        raise ChildDiagnosticError("diagnostic workflow stage is not allowlisted")
+    return value
+
+
+def _validate_attempt_id(value: object) -> str | None:
+    if value is None:
+        return None
+    if not workflow_attempt_id_valid(value):
+        raise ChildDiagnosticError("diagnostic attempt identity is invalid")
     return value
 
 
@@ -230,6 +285,30 @@ def _validate_provider_stage(value: object) -> str | None:
     if not isinstance(value, str) or value not in PROVIDER_STAGES:
         raise ChildDiagnosticError("diagnostic provider stage is not allowlisted")
     return value
+
+
+def _validate_public_invocation(value: object) -> dict[str, object] | None:
+    if value is None:
+        return None
+    normalized = validate_public_invocation(value)
+    if normalized is None:
+        raise ChildDiagnosticError("diagnostic public invocation is invalid")
+    return normalized
+
+
+def _compact_public_invocation(
+    value: dict[str, object], *, drop_events: bool, drop_first: bool,
+) -> dict[str, object]:
+    compact = dict(value)
+    if drop_events:
+        compact["events"] = []
+        compact["events_overflow"] = compact["event_count"]
+    if drop_first:
+        compact["first_refusal"] = None
+    normalized = validate_public_invocation(compact)
+    if normalized is None:
+        raise ChildDiagnosticError("diagnostic public invocation is invalid")
+    return normalized
 
 
 def _exception_type(value: object) -> str:
@@ -311,6 +390,9 @@ def _parse_available(value: dict[str, object]) -> ChildDiagnostic:
     provider_return_code = _validate_return_code(value.get("provider_return_code"))
     if provider_return_code is not None and provider_stage is None:
         raise ChildDiagnosticError("diagnostic provider stage is missing")
+    workflow_stage = _validate_workflow_stage(value.get("workflow_stage"))
+    attempt_id = _validate_attempt_id(value.get("attempt_id"))
+    public_invocation = _validate_public_invocation(value.get("public_invocation"))
     return ChildDiagnostic(
         status="AVAILABLE",
         exception_type=exception_type,
@@ -325,6 +407,35 @@ def _parse_available(value: dict[str, object]) -> ChildDiagnostic:
         child_exit_code=child_exit_code,
         provider_stage=provider_stage,
         provider_return_code=provider_return_code,
+        workflow_stage=workflow_stage,
+        attempt_id=attempt_id,
+        public_invocation=public_invocation,
+    )
+
+
+_RETURN_KEYS = frozenset({
+    "record_type", "status", "child_exit_code", "error_code",
+    "workflow_stage", "attempt_id",
+})
+_RETURN_OPTIONAL_KEYS = frozenset({"stop_code", "public_invocation"})
+
+
+def _parse_return(value: dict[str, object]) -> ChildDiagnostic:
+    exit_code = value.get("child_exit_code")
+    if (
+        type(exit_code) is not int
+        or not _MIN_RETURN_CODE <= exit_code <= _MAX_RETURN_CODE
+    ):
+        raise ChildDiagnosticError("return diagnostic child exit code is invalid")
+    return ChildDiagnostic(
+        status="AVAILABLE",
+        record_type="return",
+        child_exit_code=exit_code,
+        error_code=_validate_code(value.get("error_code")),
+        workflow_stage=_validate_workflow_stage(value.get("workflow_stage")),
+        attempt_id=_validate_attempt_id(value.get("attempt_id")),
+        stop_code=_validate_stop_code(value.get("stop_code")),
+        public_invocation=_validate_public_invocation(value.get("public_invocation")),
     )
 
 
@@ -350,7 +461,20 @@ def validate_child_payload(data: object) -> ChildDiagnostic:
         return ChildDiagnostic(status="INCOMPLETE")
     if status != "AVAILABLE":
         raise ChildDiagnosticError("diagnostic status is invalid")
-    if set(data) != _AVAILABLE_KEYS | {"version"}:
+    if data.get("record_type") == "return":
+        keys = set(data)
+        if not (_RETURN_KEYS | {"version"}) <= keys or keys - (
+            _RETURN_KEYS | _RETURN_OPTIONAL_KEYS | {"version"}
+        ):
+            raise ChildDiagnosticError("return diagnostic record is malformed")
+        return _parse_return(data)
+    if "record_type" in data:
+        raise ChildDiagnosticError("diagnostic record type is invalid")
+    required = _AVAILABLE_KEYS | {"version"}
+    if (
+        not required <= set(data)
+        or set(data) - (required | {"workflow_stage", "attempt_id", "public_invocation"})
+    ):
         raise ChildDiagnosticError("diagnostic record is malformed")
     return _parse_available(data)
 
@@ -361,7 +485,19 @@ def validate_embedded_child(value: object) -> ChildDiagnostic:
         raise ChildDiagnosticError("embedded child diagnostic is malformed")
     status = value.get("status")
     if status == "AVAILABLE":
-        if set(value) != _AVAILABLE_KEYS:
+        if value.get("record_type") == "return":
+            keys = set(value)
+            if not _RETURN_KEYS <= keys or keys - (
+                _RETURN_KEYS | _RETURN_OPTIONAL_KEYS
+            ):
+                raise ChildDiagnosticError("embedded return diagnostic is malformed")
+            return _parse_return(value)
+        if "record_type" in value:
+            raise ChildDiagnosticError("embedded diagnostic record type is invalid")
+        if (
+            not _AVAILABLE_KEYS <= set(value)
+            or set(value) - (_AVAILABLE_KEYS | {"workflow_stage", "attempt_id", "public_invocation"})
+        ):
             raise ChildDiagnosticError("embedded child diagnostic is malformed")
         return _parse_available(value)
     if status in ("INCOMPLETE", "DIAGNOSTIC_UNAVAILABLE"):
@@ -582,6 +718,9 @@ def build_child_record(
     child_exit_code: int = 1,
     provider_stage: str | None = None,
     provider_return_code: int | None = None,
+    workflow_stage: str | None = None,
+    attempt_id: str | None = None,
+    public_invocation: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Build a validated complete record, or an explicit INCOMPLETE marker."""
     try:
@@ -591,6 +730,9 @@ def build_child_record(
             raise ChildDiagnosticError("child exit code is invalid")
         if provider_stage is None and provider_return_code is not None:
             raise ChildDiagnosticError("provider return code has no stage")
+        workflow_stage = _validate_workflow_stage(workflow_stage)
+        attempt_id = _validate_attempt_id(attempt_id)
+        public_invocation = _validate_public_invocation(public_invocation)
         chain = _exception_chain(exc)
         primary = chain[0]
         record: dict[str, object] = {
@@ -609,10 +751,73 @@ def build_child_record(
             "provider_stage": provider_stage,
             "provider_return_code": provider_return_code,
         }
+        if workflow_stage is not None:
+            record["workflow_stage"] = workflow_stage
+        if attempt_id is not None:
+            record["attempt_id"] = attempt_id
+        if public_invocation is not None:
+            record["public_invocation"] = public_invocation
         validate_child_payload(record)
         payload = json.dumps(record, sort_keys=True, separators=(",", ":"))
         if len(payload.encode("utf-8")) > MAX_CHILD_DIAGNOSTIC_BYTES:
-            raise ChildDiagnosticError("diagnostic byte bound exceeded")
+            if public_invocation is None:
+                raise ChildDiagnosticError("diagnostic byte bound exceeded")
+            for drop_events, drop_first in ((True, False), (True, True)):
+                record["public_invocation"] = _compact_public_invocation(
+                    public_invocation, drop_events=drop_events, drop_first=drop_first,
+                )
+                payload = json.dumps(record, sort_keys=True, separators=(",", ":"))
+                if len(payload.encode("utf-8")) <= MAX_CHILD_DIAGNOSTIC_BYTES:
+                    break
+            else:
+                raise ChildDiagnosticError("diagnostic byte bound exceeded")
+        return record
+    except Exception:
+        return {"version": 1, "status": "INCOMPLETE"}
+
+
+def build_child_return_record(
+    *,
+    child_exit_code: int,
+    error_code: str | None = None,
+    workflow_stage: str | None = None,
+    attempt_id: str | None = None,
+    stop_code: str | None = None,
+    public_invocation: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Build one bounded normal-return record, or an explicit INCOMPLETE marker."""
+    try:
+        if type(child_exit_code) is not int or not (
+            _MIN_RETURN_CODE <= child_exit_code <= _MAX_RETURN_CODE
+        ):
+            raise ChildDiagnosticError("child exit code is invalid")
+        record: dict[str, object] = {
+            "version": 1,
+            "status": "AVAILABLE",
+            "record_type": "return",
+            "child_exit_code": child_exit_code,
+            "error_code": _validate_code(error_code),
+            "workflow_stage": _validate_workflow_stage(workflow_stage),
+            "attempt_id": _validate_attempt_id(attempt_id),
+            "stop_code": _validate_stop_code(stop_code),
+        }
+        public_invocation = _validate_public_invocation(public_invocation)
+        if public_invocation is not None:
+            record["public_invocation"] = public_invocation
+        validate_child_payload(record)
+        payload = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        if len(payload.encode("utf-8")) > MAX_CHILD_DIAGNOSTIC_BYTES:
+            if public_invocation is None:
+                raise ChildDiagnosticError("return diagnostic byte bound exceeded")
+            for drop_events, drop_first in ((True, False), (True, True)):
+                record["public_invocation"] = _compact_public_invocation(
+                    public_invocation, drop_events=drop_events, drop_first=drop_first,
+                )
+                payload = json.dumps(record, sort_keys=True, separators=(",", ":"))
+                if len(payload.encode("utf-8")) <= MAX_CHILD_DIAGNOSTIC_BYTES:
+                    break
+            else:
+                raise ChildDiagnosticError("return diagnostic byte bound exceeded")
         return record
     except Exception:
         return {"version": 1, "status": "INCOMPLETE"}
@@ -696,6 +901,9 @@ def emit_child_diagnostic(
     child_exit_code: int = 1,
     provider_stage: str | None = None,
     provider_return_code: int | None = None,
+    workflow_stage: str | None = None,
+    attempt_id: str | None = None,
+    public_invocation: dict[str, object] | None = None,
 ) -> bool:
     """Write one private diagnostic record; never replace the child failure."""
     if not isinstance(destination, (str, os.PathLike)) or not str(destination):
@@ -709,6 +917,41 @@ def emit_child_diagnostic(
             child_exit_code=child_exit_code,
             provider_stage=provider_stage,
             provider_return_code=provider_return_code,
+            workflow_stage=workflow_stage,
+            attempt_id=attempt_id,
+            public_invocation=public_invocation,
+        )
+        data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode(
+            "utf-8",
+        )
+        _write_private_json(path, data)
+        return True
+    except Exception:
+        return False
+
+
+def emit_child_return(
+    destination: object,
+    *,
+    child_exit_code: int,
+    error_code: str | None = None,
+    workflow_stage: str | None = None,
+    attempt_id: str | None = None,
+    stop_code: str | None = None,
+    public_invocation: dict[str, object] | None = None,
+) -> bool:
+    """Write one private normal-return record; never replace prior evidence."""
+    if not isinstance(destination, (str, os.PathLike)) or not str(destination):
+        return False
+    path = Path(destination)
+    try:
+        record = build_child_return_record(
+            child_exit_code=child_exit_code,
+            error_code=error_code,
+            workflow_stage=workflow_stage,
+            attempt_id=attempt_id,
+            stop_code=stop_code,
+            public_invocation=public_invocation,
         )
         data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode(
             "utf-8",
@@ -807,6 +1050,22 @@ def safe_child_summary(diagnostic: ChildDiagnostic) -> str:
         return "child=DIAGNOSTIC_INCOMPLETE"
     if diagnostic.status != "AVAILABLE":
         return "child=DIAGNOSTIC_UNAVAILABLE"
+    if diagnostic.record_type == "return":
+        parts = [
+            "child_exit=" + str(diagnostic.child_exit_code),
+            "child_record=return",
+        ]
+        if diagnostic.error_code is not None:
+            parts.append("child_error_code=" + diagnostic.error_code)
+        if diagnostic.workflow_stage is not None:
+            parts.append("child_workflow_stage=" + diagnostic.workflow_stage)
+        if diagnostic.attempt_id is not None:
+            parts.append("child_attempt_id=" + diagnostic.attempt_id)
+        if diagnostic.stop_code is not None:
+            parts.append("child_stop_code=" + diagnostic.stop_code)
+        if diagnostic.public_invocation is not None:
+            parts.append(public_invocation_summary(diagnostic.public_invocation))
+        return " ".join(parts)
     parts = [
         "child_exit=" + str(diagnostic.child_exit_code),
         "child_exception=" + str(diagnostic.exception_type),
@@ -821,4 +1080,10 @@ def safe_child_summary(diagnostic: ChildDiagnostic) -> str:
         parts.append("child_provider_stage=" + diagnostic.provider_stage)
     if diagnostic.provider_return_code is not None:
         parts.append("child_provider_return_code=" + str(diagnostic.provider_return_code))
+    if diagnostic.workflow_stage is not None:
+        parts.append("child_workflow_stage=" + diagnostic.workflow_stage)
+    if diagnostic.attempt_id is not None:
+        parts.append("child_attempt_id=" + diagnostic.attempt_id)
+    if diagnostic.public_invocation is not None:
+        parts.append(public_invocation_summary(diagnostic.public_invocation))
     return " ".join(parts)

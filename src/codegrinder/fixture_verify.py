@@ -1,8 +1,9 @@
 """Internal fixture-aware VERIFY seam.
 
-This module is the small, explicitly injected boundary between the fixture
-lifecycle and the orchestrator's independent VERIFY step. It deliberately adds
-no public CLI path. Its responsibilities are limited to:
+This module is the small boundary between the fixture lifecycle and the
+orchestrator's independent VERIFY step used by the fixed production assembly
+and internal callers; it adds no environment-variable bypass. Its
+responsibilities are limited to:
 
 * deriving the secret-free environment used by connectivity probes;
 * constructing the private, secret-free check manifest consumed by the child;

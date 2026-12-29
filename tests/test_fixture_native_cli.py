@@ -11,13 +11,11 @@ import http.client
 import http.server
 import json
 import os
-import shlex
 import socket
 import subprocess
 import threading
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -34,6 +32,13 @@ from codegrinder.adapters.native_probe import (
 from codegrinder.adapters.pi import PiAdapter
 from codegrinder.interfaces import FIXTURE_PROBE_COMMAND, FixtureQualificationTask
 
+from fixture_native_observation import (
+    INVOCATION_ID_PATTERN,
+    NativeCase,
+    _observed_host_health,
+    classify_request_receipt,
+    receipt_environment as _receipt_environment,
+)
 from fixture_podman_support import make_repo
 from fixture_runtime_support import HarnessRustFS, assert_runtime
 
@@ -130,6 +135,13 @@ def _forwarding_health(upstream_endpoint: str):
             self.server.server_close()
             self.thread.join(timeout=5)
 
+        def snapshot(self):
+            requests = list(self.requests)
+            return {
+                "health_requests": sum(1 for item in requests if item == "/health"),
+                "unexpected": any(item != "/health" for item in requests),
+            }
+
     return ForwardingHealth()
 
 
@@ -153,84 +165,6 @@ _DENIAL_ERRNOS = frozenset({
 })
 
 
-def _receipt_environment(
-    base: dict[str, str], directory: Path, receipt: Path, url: str
-):
-    """Instrument the exact command's Python process with a private receipt.
-
-    Codex 0.174.0 sometimes omits command_execution events while still running
-    the command. The test-only ``sitecustomize`` wrapper activates only when
-    /proc/self/cmdline proves the exact controlled ``-c`` code started. It
-    records the exact Request attempt and then the terminal HTTP or socket
-    outcome of that same ``open`` call. A startup-only marker is not evidence
-    that any request was attempted.
-    """
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "sitecustomize.py").write_text(
-        "import json, os, urllib.error, urllib.request\n"
-        "_path = os.environ.get('CODEGRINDER_DENIAL_RECEIPT')\n"
-        "_command = os.environ.get('CODEGRINDER_DENIAL_COMMAND')\n"
-        "_url = os.environ.get('CODEGRINDER_DENIAL_URL')\n"
-        "def _exact():\n"
-        "    try:\n"
-        "        raw = open('/proc/self/cmdline', 'rb').read().split(b'\\0')\n"
-        "        args = [part.decode('utf-8', 'replace') for part in raw if part]\n"
-        "    except OSError:\n"
-        "        return False\n"
-        "    return args[1:] == ['-c', _command]\n"
-        "def _write(record):\n"
-        "    try:\n"
-        "        if os.path.getsize(_path) > 8192:\n"
-        "            return\n"
-        "    except OSError:\n"
-        "        pass\n"
-        "    line = json.dumps(record, sort_keys=True, separators=(',', ':'))\n"
-        "    with open(_path, 'a', encoding='utf-8') as handle:\n"
-        "        handle.write(line + '\\n')\n"
-        "if _path and _command and _url and _exact():\n"
-        "    _original_open = urllib.request.OpenerDirector.open\n"
-        "    def _open(self, fullurl, data=None, *args, **kwargs):\n"
-        "        if isinstance(fullurl, urllib.request.Request):\n"
-        "            url = fullurl.full_url\n"
-        "            method = fullurl.get_method()\n"
-        "        else:\n"
-        "            url = fullurl\n"
-        "            method = 'GET'\n"
-        "        _write({'event': 'attempt', 'url': url, 'method': method})\n"
-        "        try:\n"
-        "            response = _original_open(self, fullurl, data, *args, **kwargs)\n"
-        "        except urllib.error.URLError as exc:\n"
-        "            reason = exc.reason\n"
-        "            if isinstance(reason, TimeoutError):\n"
-        "                _write({'event': 'outcome', 'timeout': True})\n"
-        "            elif isinstance(reason, OSError):\n"
-        "                _write({'event': 'outcome', 'errno': reason.errno})\n"
-        "            else:\n"
-        "                _write({'event': 'outcome', 'error': type(reason).__name__})\n"
-        "            raise\n"
-        "        except TimeoutError:\n"
-        "            _write({'event': 'outcome', 'timeout': True})\n"
-        "            raise\n"
-        "        except BaseException:\n"
-        "            _write({'event': 'outcome', 'error': 'OTHER'})\n"
-        "            raise\n"
-        "        _write({'event': 'outcome', 'status': getattr(response, 'status', None)})\n"
-        "        return response\n"
-        "    urllib.request.OpenerDirector.open = _open\n"
-    )
-    environment = dict(base)
-    existing = environment.get("PYTHONPATH")
-    environment["PYTHONPATH"] = (
-        str(directory) + (":" + existing if existing else "")
-    )
-    environment["CODEGRINDER_DENIAL_RECEIPT"] = str(receipt)
-    environment["CODEGRINDER_DENIAL_COMMAND"] = shlex.split(
-        FIXTURE_PROBE_COMMAND
-    )[2]
-    environment["CODEGRINDER_DENIAL_URL"] = url
-    return environment
-
-
 def _read_request_receipt(receipt: Path) -> list[dict]:
     raw = receipt.read_bytes()
     assert raw
@@ -244,27 +178,36 @@ def _read_request_receipt(receipt: Path) -> list[dict]:
     return records
 
 
-def _validate_request_receipt(records: list[dict], url: str, outcome: dict) -> None:
+def _validate_request_receipt(
+    records: list[dict], url: str, outcome: dict, invocation_id: str,
+) -> None:
     """Require the exact controlled GET and its one terminal outcome."""
+    assert INVOCATION_ID_PATTERN.fullmatch(invocation_id) is not None
     assert records == [
-        {"event": "attempt", "url": url, "method": "GET"},
-        {"event": "outcome", **outcome},
+        {"event": "attempt", "id": invocation_id, "url": url, "method": "GET"},
+        {"event": "outcome", "id": invocation_id, **outcome},
     ]
 
 
-def _validate_denial_receipt(records: list[dict], url: str) -> None:
+def _validate_denial_receipt(
+    records: list[dict], url: str, invocation_id: str,
+) -> None:
     """Require one exact GET attempt and one recognized denial outcome."""
+    assert INVOCATION_ID_PATTERN.fullmatch(invocation_id) is not None
     assert len(records) == 2
     attempt, outcome = records
-    assert attempt == {"event": "attempt", "url": url, "method": "GET"}
+    assert attempt == {
+        "event": "attempt", "id": invocation_id, "url": url, "method": "GET",
+    }
     assert outcome.get("event") == "outcome"
-    assert set(outcome) == {"event", "errno"}
+    assert outcome.get("id") == invocation_id
+    assert set(outcome) == {"event", "id", "errno"}
     assert outcome.get("errno") in _DENIAL_ERRNOS
 
 
 def _validate_codex_denial(
     output: str, marker: str, *, forwarded: list[str],
-    receipt_records: list[dict], url: str,
+    receipt_records: list[dict], url: str, invocation_id: str,
 ) -> None:
     """Require executed denial evidence and an empty policy ledger.
 
@@ -286,29 +229,42 @@ def _validate_codex_denial(
         if execution.exit_code is not None:
             assert type(execution.exit_code) is int and execution.exit_code != 0
         assert result_token(marker) not in execution.output
-    _validate_denial_receipt(receipt_records, url)
+    _validate_denial_receipt(receipt_records, url, invocation_id)
     # The independent differential observation, not prose, establishes that
     # the executed command was denied by the test policy.
     assert forwarded == []
 
 
 def _run_codex_denied(
-    task: FixtureQualificationTask, environment: dict[str, str] | None = None
+    task: FixtureQualificationTask,
+    environment: dict[str, str] | None = None,
+    *,
+    subcall=None,
 ) -> str:
     environment = probe_environment(
         os.environ if environment is None else environment, task.marker, task.url
     )
-    completed = subprocess.run(
-        _denial_argv(), cwd=str(task.worktree), input=probe_prompt(), text=True,
-        capture_output=True, timeout=task.timeout_seconds, check=False,
-        env=environment,
-    )
-    # A CLI/config/auth failure is not a policy denial.
-    assert completed.returncode == 0, completed.stderr
+    if subcall is not None:
+        subcall.record_environment(environment, task.url)
+    try:
+        completed = subprocess.run(
+            _denial_argv(), cwd=str(task.worktree), input=probe_prompt(), text=True,
+            capture_output=True, timeout=task.timeout_seconds, check=False,
+            env=environment,
+        )
+    except OSError:
+        if subcall is not None:
+            subcall.record_launch_failure()
+        raise
+    if subcall is not None:
+        subcall.record_direct_process(completed.returncode, completed.stdout)
+    # A CLI/config/auth failure is not a policy denial. Never include raw stderr
+    # in an assertion message.
+    assert completed.returncode == 0, "codex denial CLI invocation failed"
     lowered = completed.stderr.lower()
     assert not any(part in lowered for part in (
         "not logged in", "authentication", "login required", "invalid config",
-    ))
+    )), "codex denial CLI authentication or configuration failure"
     return completed.stdout
 
 
@@ -334,77 +290,125 @@ def rustfs():
 def test_native_codex_positive_probe(tmp_path, rustfs, capsys):
     _required_cli("codex")
     with _forwarding_health(rustfs.endpoint) as forwarder:
-        task = _task(make_repo(tmp_path).root, forwarder.endpoint + "/health")
-        CodexCodingAdapter().qualify_fixture(task)
-        assert forwarder.requests == ["/health"]
-    assert _host_health(rustfs.endpoint) == 200
+        with NativeCase(tmp_path, "test_native_codex_positive_probe", forwarder=forwarder) as case:
+            task = _task(make_repo(tmp_path).root, forwarder.endpoint + "/health")
+            subcall = case.prepare_subcall("codex", "POSITIVE", task.url)
+            task = replace(task, environment=_receipt_environment(
+                dict(os.environ), subcall.receipt_tools, subcall.receipt_path,
+                task.url, subcall.invocation_id,
+            ))
+            with subcall.observe():
+                CodexCodingAdapter().qualify_fixture(task)
+                subcall.record_success()
+            assert forwarder.requests == ["/health"]
+            _validate_request_receipt(
+                _read_request_receipt(subcall.receipt_path), task.url,
+                {"status": 200}, subcall.invocation_id,
+            )
+            assert _observed_host_health(case, lambda: _host_health(rustfs.endpoint)) == 200
     print("codex", subprocess.run(["codex", "--version"], capture_output=True, text=True).stdout.strip())
 
 
 @pytest.mark.native_fixture_cli
 def test_native_codex_missing_marker_fails_while_host_ready(tmp_path, rustfs):
     with _forwarding_health(rustfs.endpoint) as forwarder:
-        task = _task(make_repo(tmp_path).root, forwarder.endpoint + "/health")
-        receipt = tmp_path / "receipt"
-        task = replace(task, environment=_receipt_environment(
-            dict(os.environ), tmp_path / "receipt-tools", receipt, task.url,
-        ))
-        with patch("codegrinder.adapters.codex_coding.probe_environment", _base_without_marker):
-            with pytest.raises(FixtureProbeFailure):
-                CodexCodingAdapter().qualify_fixture(task)
-        assert forwarder.requests == ["/health"]
-        _validate_request_receipt(_read_request_receipt(receipt), task.url, {"status": 200})
-    assert _host_health(rustfs.endpoint) == 200
+        with NativeCase(
+            tmp_path, "test_native_codex_missing_marker_fails_while_host_ready",
+            forwarder=forwarder,
+        ) as case:
+            task = _task(make_repo(tmp_path).root, forwarder.endpoint + "/health")
+            subcall = case.prepare_subcall("codex", "MISSING_MARKER", task.url)
+            task = replace(task, environment=_receipt_environment(
+                dict(os.environ), subcall.receipt_tools, subcall.receipt_path,
+                task.url, subcall.invocation_id,
+            ))
+            with subcall.observe(probe_environment_override=_base_without_marker):
+                with pytest.raises(FixtureProbeFailure) as excinfo:
+                    CodexCodingAdapter().qualify_fixture(task)
+                subcall.record_failure(excinfo.value)
+            assert forwarder.requests == ["/health"]
+            _validate_request_receipt(
+                _read_request_receipt(subcall.receipt_path), task.url,
+                {"status": 200}, subcall.invocation_id,
+            )
+            assert _observed_host_health(case, lambda: _host_health(rustfs.endpoint)) == 200
 
 
 @pytest.mark.native_fixture_cli
 def test_native_codex_network_denial_fails_while_host_ready(tmp_path, rustfs):
     with _forwarding_health(rustfs.endpoint) as forwarder:
-        assert _host_health(rustfs.endpoint) == 200
-        repo = make_repo(tmp_path / "repo").root
-        receipt = tmp_path / "receipt"
-        environment = _receipt_environment(
-            dict(os.environ), tmp_path / "receipt-tools", receipt,
-            forwarder.endpoint + "/health",
-        )
-        marker = "native-" + os.urandom(8).hex()
-        task = FixtureQualificationTask(
-            worktree=repo, state_dir=tmp_path / "state",
-            url=forwarder.endpoint + "/health", marker=marker,
-            timeout_seconds=120, environment=environment,
-        )
-        # Approved policy at the same forwarded endpoint must succeed and run
-        # the exact command from the same worktree and environment.
-        CodexCodingAdapter().qualify_fixture(task)
-        assert forwarder.requests == ["/health"]
-        assert _read_request_receipt(receipt) == [
-            {"event": "attempt", "method": "GET", "url": task.url},
-            {"event": "outcome", "status": 200},
-        ]
-        forwarder.requests.clear()
-        receipt.unlink()
-        # The single denial-policy invocation must attempt the exact request
-        # and fail without forwarding.
-        output = _run_codex_denied(task, environment)
-        _validate_codex_denial(
-            output, task.marker, forwarded=forwarder.requests,
-            receipt_records=_read_request_receipt(receipt), url=task.url,
-        )
-        # Host and approved-policy access remain healthy afterward.
-        assert _host_health(rustfs.endpoint) == 200
-        forwarder.requests.clear()
-        receipt.unlink()
-        CodexCodingAdapter().qualify_fixture(task)
-        assert forwarder.requests == ["/health"]
-        assert _read_request_receipt(receipt) == [
-            {"event": "attempt", "method": "GET", "url": task.url},
-            {"event": "outcome", "status": 200},
-        ]
+        with NativeCase(
+            tmp_path, "test_native_codex_network_denial_fails_while_host_ready",
+            forwarder=forwarder,
+        ) as case:
+            assert _observed_host_health(case, lambda: _host_health(rustfs.endpoint)) == 200
+            repo = make_repo(tmp_path / "repo").root
+            marker = "native-" + os.urandom(8).hex()
+            url = forwarder.endpoint + "/health"
+
+            def make_task(subcall_observer):
+                environment = _receipt_environment(
+                    dict(os.environ), subcall_observer.receipt_tools,
+                    subcall_observer.receipt_path, url,
+                    subcall_observer.invocation_id,
+                )
+                return FixtureQualificationTask(
+                    worktree=repo, state_dir=tmp_path / "state",
+                    url=url, marker=marker, timeout_seconds=120,
+                    environment=environment,
+                )
+
+            # Approved policy at the same forwarded endpoint must succeed and
+            # run the exact command from the same worktree and environment.
+            first = case.prepare_subcall("codex", "NETWORK_APPROVED", url)
+            task = make_task(first)
+            with first.observe():
+                CodexCodingAdapter().qualify_fixture(task)
+                first.record_success()
+            assert forwarder.requests == ["/health"]
+            assert _read_request_receipt(first.receipt_path) == [
+                {"event": "attempt", "id": first.invocation_id, "method": "GET", "url": task.url},
+                {"event": "outcome", "id": first.invocation_id, "status": 200},
+            ]
+            forwarder.requests.clear()
+            first.receipt_path.unlink()
+
+            # The single denial-policy invocation must attempt the exact request
+            # and fail without forwarding.
+            denied = case.prepare_subcall("codex", "NETWORK_DENIED", url)
+            denied_task = make_task(denied)
+            with denied.observe(install_adapter=False):
+                output = _run_codex_denied(
+                    denied_task, denied_task.environment, subcall=denied,
+                )
+                _validate_codex_denial(
+                    output, denied_task.marker, forwarded=forwarder.requests,
+                    receipt_records=_read_request_receipt(denied.receipt_path),
+                    url=denied_task.url, invocation_id=denied.invocation_id,
+                )
+            # Host and approved-policy access remain healthy afterward.
+            assert _observed_host_health(case, lambda: _host_health(rustfs.endpoint)) == 200
+            forwarder.requests.clear()
+            denied.receipt_path.unlink()
+
+            second = case.prepare_subcall("codex", "NETWORK_APPROVED", url)
+            second_task = make_task(second)
+            with second.observe():
+                CodexCodingAdapter().qualify_fixture(second_task)
+                second.record_success()
+            assert forwarder.requests == ["/health"]
+            assert _read_request_receipt(second.receipt_path) == [
+                {"event": "attempt", "id": second.invocation_id, "method": "GET", "url": second_task.url},
+                {"event": "outcome", "id": second.invocation_id, "status": 200},
+            ]
 
 
+_INVOCATION_ID = "0123456789abcdef"
 _DENIAL_URL = "http://127.0.0.1:9/health"
-_VALID_ATTEMPT = {"event": "attempt", "url": _DENIAL_URL, "method": "GET"}
-_VALID_OUTCOME = {"event": "outcome", "errno": errno.EPERM}
+_VALID_ATTEMPT = {
+    "event": "attempt", "id": _INVOCATION_ID, "url": _DENIAL_URL, "method": "GET",
+}
+_VALID_OUTCOME = {"event": "outcome", "id": _INVOCATION_ID, "errno": errno.EPERM}
 
 
 def _denial_events_no_tool(marker: str) -> list[dict]:
@@ -449,6 +453,7 @@ def test_native_codex_denial_oracle_accepts_two_paired_failed_records():
         _denial_output(_denial_events_two_failed_commands()),
         "denial-control", forwarded=[],
         receipt_records=[_VALID_ATTEMPT, _VALID_OUTCOME], url=_DENIAL_URL,
+        invocation_id=_INVOCATION_ID,
     )
 
 
@@ -458,6 +463,7 @@ def test_native_codex_denial_oracle_accepts_one_paired_failed_record():
         _denial_output(events[:3] + events[-1:]),
         "denial-control", forwarded=[],
         receipt_records=[_VALID_ATTEMPT, _VALID_OUTCOME], url=_DENIAL_URL,
+        invocation_id=_INVOCATION_ID,
     )
 
 
@@ -491,6 +497,7 @@ def test_native_codex_denial_oracle_checks_every_command_record(change, error):
         _validate_codex_denial(
             _denial_output(events), marker, forwarded=[],
             receipt_records=[_VALID_ATTEMPT, _VALID_OUTCOME], url=_DENIAL_URL,
+            invocation_id=_INVOCATION_ID,
         )
 
 
@@ -501,6 +508,7 @@ def test_native_codex_denial_oracle_accepts_executed_no_tool_denial():
         _denial_output(_denial_events_no_tool("denial-control")),
         "denial-control", forwarded=[],
         receipt_records=[_VALID_ATTEMPT, _VALID_OUTCOME], url=_DENIAL_URL,
+        invocation_id=_INVOCATION_ID,
     )
 
 
@@ -524,6 +532,7 @@ def test_native_codex_denial_oracle_rejects_malformed_argv_evidence():
         _validate_codex_denial(
             _denial_output(events), marker, forwarded=[],
             receipt_records=[_VALID_ATTEMPT, _VALID_OUTCOME], url=_DENIAL_URL,
+            invocation_id=_INVOCATION_ID,
         )
 
 
@@ -550,6 +559,7 @@ def test_native_codex_denial_oracle_rejects_prose_only_evidence():
         _validate_codex_denial(
             _denial_output(events), marker, forwarded=["/health"],
             receipt_records=[_VALID_ATTEMPT, _VALID_OUTCOME], url=_DENIAL_URL,
+            invocation_id=_INVOCATION_ID,
         )
 
 
@@ -560,22 +570,26 @@ def test_native_codex_denial_oracle_rejects_startup_only_receipt():
         _validate_codex_denial(
             _denial_output(_denial_events_no_tool(marker)), marker, forwarded=[],
             receipt_records=[{"event": "startup", "exact": True}],
-            url=_DENIAL_URL,
+            url=_DENIAL_URL, invocation_id=_INVOCATION_ID,
         )
 
 
 @pytest.mark.parametrize("records", [
     # Unrelated connection refusal is not a policy denial.
-    [_VALID_ATTEMPT, {"event": "outcome", "errno": errno.ECONNREFUSED}],
+    [_VALID_ATTEMPT, {"event": "outcome", "id": _INVOCATION_ID, "errno": errno.ECONNREFUSED}],
     # Timeout, generic error, missing outcome and duplicate attempt are not.
-    [_VALID_ATTEMPT, {"event": "outcome", "timeout": True}],
-    [_VALID_ATTEMPT, {"event": "outcome", "error": "RuntimeError"}],
+    [_VALID_ATTEMPT, {"event": "outcome", "id": _INVOCATION_ID, "timeout": True}],
+    [_VALID_ATTEMPT, {"event": "outcome", "id": _INVOCATION_ID, "error": "RuntimeError"}],
     [_VALID_ATTEMPT],
     [_VALID_ATTEMPT, _VALID_OUTCOME, _VALID_OUTCOME],
+    # Wrong/stale invocation identity is not evidence for this subcall.
+    [{"event": "attempt", "id": "fedcba9876543210", "url": _DENIAL_URL, "method": "GET"},
+     {"event": "outcome", "id": "fedcba9876543210", "errno": errno.EPERM}],
+    [_VALID_ATTEMPT, {"event": "outcome", "id": "fedcba9876543210", "errno": errno.EPERM}],
     # A different URL or a successful HTTP response is not denial evidence.
-    [{"event": "attempt", "url": _DENIAL_URL + "?altered", "method": "GET"},
-     _VALID_OUTCOME],
-    [_VALID_ATTEMPT, {"event": "outcome", "status": 200}],
+    [{"event": "attempt", "id": _INVOCATION_ID, "url": _DENIAL_URL + "?altered",
+      "method": "GET"}, _VALID_OUTCOME],
+    [_VALID_ATTEMPT, {"event": "outcome", "id": _INVOCATION_ID, "status": 200}],
 ])
 def test_native_codex_denial_oracle_rejects_non_denial_receipts(records):
     marker = "denial-control"
@@ -583,6 +597,7 @@ def test_native_codex_denial_oracle_rejects_non_denial_receipts(records):
         _validate_codex_denial(
             _denial_output(_denial_events_no_tool(marker)), marker,
             forwarded=[], receipt_records=records, url=_DENIAL_URL,
+            invocation_id=_INVOCATION_ID,
         )
 
 
@@ -590,27 +605,48 @@ def test_native_codex_denial_oracle_rejects_non_denial_receipts(records):
 def test_native_pi_positive_probe(tmp_path, rustfs):
     _required_cli("pi")
     with _forwarding_health(rustfs.endpoint) as forwarder:
-        task = _task(tmp_path, forwarder.endpoint + "/health")
-        PiAdapter().qualify_fixture(task)
-        assert forwarder.requests == ["/health"]
-    assert _host_health(rustfs.endpoint) == 200
+        with NativeCase(tmp_path, "test_native_pi_positive_probe", forwarder=forwarder) as case:
+            task = _task(tmp_path, forwarder.endpoint + "/health")
+            subcall = case.prepare_subcall("pi", "POSITIVE", task.url)
+            task = replace(task, environment=_receipt_environment(
+                dict(os.environ), subcall.receipt_tools, subcall.receipt_path,
+                task.url, subcall.invocation_id,
+            ))
+            with subcall.observe():
+                PiAdapter().qualify_fixture(task)
+                subcall.record_success()
+            assert forwarder.requests == ["/health"]
+            _validate_request_receipt(
+                _read_request_receipt(subcall.receipt_path), task.url,
+                {"status": 200}, subcall.invocation_id,
+            )
+            assert _observed_host_health(case, lambda: _host_health(rustfs.endpoint)) == 200
     print("pi", subprocess.run(["pi", "--version"], capture_output=True, text=True).stdout.strip())
 
 
 @pytest.mark.native_fixture_cli
 def test_native_pi_missing_marker_fails_while_host_ready(tmp_path, rustfs):
     with _forwarding_health(rustfs.endpoint) as forwarder:
-        task = _task(tmp_path, forwarder.endpoint + "/health")
-        receipt = tmp_path / "receipt"
-        task = replace(task, environment=_receipt_environment(
-            dict(os.environ), tmp_path / "receipt-tools", receipt, task.url,
-        ))
-        with patch("codegrinder.adapters.pi.probe_environment", _base_without_marker):
-            with pytest.raises(FixtureProbeFailure):
-                PiAdapter().qualify_fixture(task)
-        assert forwarder.requests == ["/health"]
-        _validate_request_receipt(_read_request_receipt(receipt), task.url, {"status": 200})
-    assert _host_health(rustfs.endpoint) == 200
+        with NativeCase(
+            tmp_path, "test_native_pi_missing_marker_fails_while_host_ready",
+            forwarder=forwarder,
+        ) as case:
+            task = _task(tmp_path, forwarder.endpoint + "/health")
+            subcall = case.prepare_subcall("pi", "MISSING_MARKER", task.url)
+            task = replace(task, environment=_receipt_environment(
+                dict(os.environ), subcall.receipt_tools, subcall.receipt_path,
+                task.url, subcall.invocation_id,
+            ))
+            with subcall.observe(probe_environment_override=_base_without_marker):
+                with pytest.raises(FixtureProbeFailure) as excinfo:
+                    PiAdapter().qualify_fixture(task)
+                subcall.record_failure(excinfo.value)
+            assert forwarder.requests == ["/health"]
+            _validate_request_receipt(
+                _read_request_receipt(subcall.receipt_path), task.url,
+                {"status": 200}, subcall.invocation_id,
+            )
+            assert _observed_host_health(case, lambda: _host_health(rustfs.endpoint)) == 200
 
 
 @pytest.mark.native_fixture_cli
@@ -618,38 +654,89 @@ def test_native_pi_closed_port_fails_while_host_ready(tmp_path, rustfs):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_port:
         closed_port.bind(("127.0.0.1", 0))
         task = _task(tmp_path, f"http://127.0.0.1:{closed_port.getsockname()[1]}/health")
-        receipt = tmp_path / "receipt"
-        task = replace(task, environment=_receipt_environment(
-            dict(os.environ), tmp_path / "receipt-tools", receipt, task.url,
-        ))
-        with pytest.raises(FixtureProbeFailure):
-            PiAdapter().qualify_fixture(task)
-        _validate_request_receipt(
-            _read_request_receipt(receipt), task.url, {"errno": errno.ECONNREFUSED},
-        )
-    assert _host_health(rustfs.endpoint) == 200
+        with NativeCase(
+            tmp_path, "test_native_pi_closed_port_fails_while_host_ready",
+        ) as case:
+            subcall = case.prepare_subcall("pi", "CLOSED_PORT", task.url)
+            task = replace(task, environment=_receipt_environment(
+                dict(os.environ), subcall.receipt_tools, subcall.receipt_path,
+                task.url, subcall.invocation_id,
+            ))
+            with subcall.observe():
+                with pytest.raises(FixtureProbeFailure) as excinfo:
+                    PiAdapter().qualify_fixture(task)
+                subcall.record_failure(excinfo.value)
+            _validate_request_receipt(
+                _read_request_receipt(subcall.receipt_path), task.url,
+                {"errno": errno.ECONNREFUSED}, subcall.invocation_id,
+            )
+            assert _observed_host_health(case, lambda: _host_health(rustfs.endpoint)) == 200
 
 
 def test_native_pi_closed_port_receipt_oracle_accepts_exact_refusal():
     _validate_request_receipt(
-        [_VALID_ATTEMPT, {"event": "outcome", "errno": errno.ECONNREFUSED}],
-        _DENIAL_URL, {"errno": errno.ECONNREFUSED},
+        [
+            _VALID_ATTEMPT,
+            {"event": "outcome", "id": _INVOCATION_ID, "errno": errno.ECONNREFUSED},
+        ],
+        _DENIAL_URL, {"errno": errno.ECONNREFUSED}, _INVOCATION_ID,
     )
 
 
 @pytest.mark.parametrize("records", [
     [{"event": "startup", "exact": True}],
-    [{"event": "attempt", "url": _DENIAL_URL + "?altered", "method": "GET"},
-     {"event": "outcome", "errno": errno.ECONNREFUSED}],
-    [{"event": "attempt", "url": _DENIAL_URL, "method": "POST"},
-     {"event": "outcome", "errno": errno.ECONNREFUSED}],
+    [{"event": "attempt", "id": _INVOCATION_ID, "url": _DENIAL_URL + "?altered",
+      "method": "GET"},
+     {"event": "outcome", "id": _INVOCATION_ID, "errno": errno.ECONNREFUSED}],
+    [{"event": "attempt", "id": _INVOCATION_ID, "url": _DENIAL_URL, "method": "POST"},
+     {"event": "outcome", "id": _INVOCATION_ID, "errno": errno.ECONNREFUSED}],
+    [{"event": "attempt", "id": "fedcba9876543210", "url": _DENIAL_URL, "method": "GET"},
+     {"event": "outcome", "id": "fedcba9876543210", "errno": errno.ECONNREFUSED}],
     [_VALID_ATTEMPT],
-    [_VALID_ATTEMPT, {"event": "outcome", "errno": errno.ECONNREFUSED},
-     {"event": "outcome", "errno": errno.ECONNREFUSED}],
-    [_VALID_ATTEMPT, {"event": "outcome", "status": 200}],
-    [_VALID_ATTEMPT, {"event": "outcome", "timeout": True}],
-    [_VALID_ATTEMPT, {"event": "outcome", "errno": errno.EPERM}],
+    [_VALID_ATTEMPT, {"event": "outcome", "id": _INVOCATION_ID, "errno": errno.ECONNREFUSED},
+     {"event": "outcome", "id": _INVOCATION_ID, "errno": errno.ECONNREFUSED}],
+    [_VALID_ATTEMPT, {"event": "outcome", "id": _INVOCATION_ID, "status": 200}],
+    [_VALID_ATTEMPT, {"event": "outcome", "id": _INVOCATION_ID, "timeout": True}],
+    [_VALID_ATTEMPT, {"event": "outcome", "id": _INVOCATION_ID, "errno": errno.EPERM}],
 ])
 def test_native_pi_closed_port_receipt_oracle_rejects_wrong_boundary(records):
     with pytest.raises(AssertionError):
-        _validate_request_receipt(records, _DENIAL_URL, {"errno": errno.ECONNREFUSED})
+        _validate_request_receipt(
+            records, _DENIAL_URL, {"errno": errno.ECONNREFUSED}, _INVOCATION_ID,
+        )
+
+
+def test_native_receipt_classifier_rejects_cross_subcall_and_malformed(tmp_path):
+    url = _DENIAL_URL
+    first = "0123456789abcdef"
+    second = "fedcba9876543210"
+    receipt = tmp_path / "receipt.jsonl"
+    lines = [
+        {"event": "attempt", "id": first, "url": url, "method": "GET"},
+        {"event": "outcome", "id": first, "status": 200},
+    ]
+    receipt.write_text(
+        "\n".join(json.dumps(item, sort_keys=True) for item in lines) + "\n",
+        encoding="utf-8",
+    )
+    matched = classify_request_receipt(receipt, url, first)
+    assert matched["completeness"] == "COMPLETE"
+    assert matched["identity"] == "MATCH"
+    assert matched["method"] == "GET"
+    assert matched["url_match"] == "MATCH"
+    assert matched["http_status"] == 200
+    stale = classify_request_receipt(receipt, url, second)
+    assert stale["completeness"] == "COMPLETE"
+    assert stale["identity"] == "MISMATCH"
+    wrong_url = classify_request_receipt(receipt, url + "?altered", first)
+    assert wrong_url["url_match"] == "MISMATCH"
+    receipt.write_text("", encoding="utf-8")
+    assert classify_request_receipt(receipt, url, first)["completeness"] == "PARTIAL"
+    receipt.write_text("{not json\n", encoding="utf-8")
+    assert classify_request_receipt(receipt, url, first)["completeness"] == "MALFORMED"
+    receipt.write_text(
+        json.dumps(lines[0]) + "\n" + json.dumps(lines[1]) + "\n",
+        encoding="utf-8",
+    )
+    receipt.unlink()
+    assert classify_request_receipt(receipt, url, first)["completeness"] == "ABSENT"

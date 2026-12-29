@@ -2,9 +2,8 @@
 
 This module implements the separate, repo-wide standalone journal, strict
 operation/instance decoders, operator lifecycle controller and safe
-diagnostics. Public CLI execution remains gated until FIXTURE-06-C; the
-controller here is the narrow internal seam used by deterministic tests and
-that later admission.
+diagnostics. The public CLI dispatches runtime actions through the same
+controller after strict configuration, roadmap and selection validation.
 """
 from __future__ import annotations
 
@@ -101,6 +100,13 @@ PURPOSE_CHECK = "STANDALONE_CHECK"
 PURPOSE_START = "STANDALONE_START"
 PURPOSES = frozenset({PURPOSE_CHECK, PURPOSE_START})
 _PROVIDER_NAMES = ("external", "podman-compose")
+_SAFE_CONFIGURATION_ERROR_CODES = frozenset({
+    "CONFIG_DUPLICATE",
+    "CONFIG_INVALID",
+    "CONFIG_MISSING",
+    "INIT_CONF_UNSUPPORTED",
+    "ROADMAP_UNSPECIFIED",
+})
 
 
 def _standalone_purpose(value: object) -> str | None:
@@ -886,7 +892,12 @@ def format_internal_failure(
     """Build a safe internal failure hint with a syntactically valid action."""
     code = _safe_error_code(getattr(exc, "code", None))
     if code is None:
-        code = _safe_error_code(str(exc).split(":", 1)[0]) or "FIXTURE_VALIDATION_FAILED"
+        prefix = str(exc).split(":", 1)[0]
+        code = (
+            _safe_error_code(prefix)
+            or (prefix if prefix in _SAFE_CONFIGURATION_ERROR_CODES else None)
+            or "FIXTURE_VALIDATION_FAILED"
+        )
     fields = [f"STOP: {code}"]
     for label, attr in (
         ("fixture", "fixture_id"),
@@ -918,7 +929,7 @@ def format_internal_failure(
         action = "grind fixtures status"
     if isinstance(config_argument, str) and config_argument and "\0" not in config_argument and "\n" not in config_argument:
         action += " --conf " + shlex.quote(config_argument)
-    lines.append(f"  Recovery action (pending public admission until FIXTURE-06-C): {action}")
+    lines.append(f"  Recovery action: {action}")
     return "\n".join(lines)
 
 
@@ -1478,7 +1489,7 @@ class _PreparedSelection:
 
 
 class StandaloneFixtureController:
-    """Internal standalone fixture controller; public runtime remains gated."""
+    """Operator-owned standalone fixture controller shared by the public CLI."""
 
     def __init__(
         self,
@@ -2773,11 +2784,7 @@ def dispatch_standalone_command(
     controller: StandaloneFixtureController,
     selection: object = None,
 ) -> StandaloneResult | dict:
-    """Narrow internal dispatcher for tests and later FIXTURE-06-C admission.
-
-    There is deliberately no environment-variable public bypass. The public
-    CLI never calls this entry before final qualification.
-    """
+    """Strict standalone command dispatcher with no environment bypass."""
     if not isinstance(controller, StandaloneFixtureController):
         raise _fail("FIXTURE_CONFIG_INVALID: standalone controller is required")
     if command == "check":
@@ -2802,11 +2809,7 @@ def run_internal_fixtures(
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
 ) -> int:
-    """Narrow internal CLI dispatch for tests and later FIXTURE-06-C admission.
-
-    This is never reachable from the public ``main`` dispatcher before final
-    qualification and has no environment-variable bypass authority.
-    """
+    """Shared standalone fixture CLI dispatch used by the public entry point."""
     from .cli import parser
 
     out = sys.stdout if stdout is None else stdout

@@ -159,8 +159,8 @@ def parser() -> argparse.ArgumentParser:
                        help="Optional TOML configuration")
     fixtures = commands.add_parser(
         "fixtures", help="List and manage standalone operator fixture instances",
-        description="Static fixture listing is available now. Runtime standalone actions remain behind "
-                    "the FIXTURE-06-C qualification gate.",
+        description="List validated fixture declarations or run separate operator-owned standalone "
+                    "fixture lifecycle actions.",
     )
     fixture_commands = fixtures.add_subparsers(dest="fixtures_command", required=True)
     fixture_list = fixture_commands.add_parser(
@@ -208,8 +208,109 @@ def standalone_state_directory(repo: Path) -> Path:
     return derive(repo)
 
 
+def _workflow_fixture_runtime(state_dir: Path) -> Any:
+    """Construct the fixed production fixture dependency without effects.
+
+    The construction itself reads no ambient inputs, acquires no lock, creates
+    no state and invokes no provider. Only the existing per-attempt fixture
+    lifecycle paths use the manager and providers after admission.
+    """
+    from .fixture_coding import FixtureRuntime
+    from .fixture_compose import RestrictedComposeCompiler, TrustedBindingAllocator
+    from .fixture_external import ExternalFixtureProvider
+    from .fixture_lifecycle import FixtureManager, FixtureRegistry
+    from .fixture_podman import PodmanComposeFixtureProvider
+
+    registry = FixtureRegistry(
+        {
+            "podman-compose": PodmanComposeFixtureProvider(),
+            "external": ExternalFixtureProvider(),
+        },
+        v2_only={"podman-compose", "external"},
+    )
+    manager = FixtureManager(state_dir=state_dir, registry=registry)
+    return FixtureRuntime(
+        manager=manager,
+        attestor=RestrictedComposeCompiler(),
+        allocator=TrustedBindingAllocator(),
+    )
+
+
+def _fixtures_command(args: argparse.Namespace, supplied_configs: list[Path]) -> int:
+    """Execute one public standalone fixture command through the shared controller."""
+    from .fixture_lifecycle import FixtureLifecycleError
+    from .fixture_selection import FixtureSelectionError
+    from .fixture_standalone import (
+        StandaloneFixtureController,
+        dispatch_standalone_command,
+        format_internal_failure,
+        render_fixture_diagnostic,
+        render_status,
+    )
+
+    subcommand = args.fixtures_command
+    if subcommand == "list":
+        list_configuration = load_config(supplied_configs[0] if supplied_configs else None)
+        for fixture_id in sorted(list_configuration.fixtures):
+            spec = list_configuration.fixtures[fixture_id]
+            print(f"{fixture_id}\t{spec.provider}")
+        return 0
+    selected_config = str(supplied_configs[0]) if supplied_configs else None
+    selection: tuple[str, ...] = ()
+    try:
+        if subcommand in ("check", "start", "stop"):
+            selection = normalize_cli_selection(args.selection)
+        if subcommand in ("check", "start"):
+            configuration = load_config(supplied_configs[0] if supplied_configs else None)
+            try:
+                repo = _repo_root()
+            except StopWorkflow:
+                raise FixtureLifecycleError(
+                    "FIXTURE_SOURCE_UNAVAILABLE: target Git repository is unavailable",
+                ) from None
+            controller = StandaloneFixtureController.from_configuration(
+                configuration,
+                repository=repo,
+                roadmap_path=configuration.roadmap_path,
+                config_argument=selected_config,
+            )
+        else:
+            try:
+                repo = _repo_root()
+            except StopWorkflow:
+                raise FixtureLifecycleError(
+                    "FIXTURE_SOURCE_UNAVAILABLE: target Git repository is unavailable",
+                ) from None
+            # Recovery commands derive authority solely from the saved
+            # standalone journal; current TOML is never an admission input.
+            controller = StandaloneFixtureController(
+                state_dir=standalone_state_directory(repo),
+                repository=repo,
+                config_argument=selected_config,
+            )
+        result = dispatch_standalone_command(
+            subcommand,
+            controller=controller,
+            selection=selection if subcommand != "status" else None,
+        )
+        if isinstance(result, dict):
+            print(render_status(result), end="")
+        else:
+            for entry in result.fixtures:
+                print(render_fixture_diagnostic(entry))
+            print(f"STATUS: {result.status}")
+        return 0
+    except (FixtureLifecycleError, FixtureSelectionError, ConfigurationError,
+            StopWorkflow, ValueError, OSError) as exc:
+        print(format_internal_failure(
+            exc, command=subcommand, fixture_ids=selection,
+            config_argument=selected_config,
+        ), file=sys.stderr)
+        return 2
+
+
 def run_fixtures_internal(argv: list[str], *, controller: Any, config_argument: str | None = None) -> int:
-    """Narrow non-public dispatcher used by tests and later FIXTURE-06-C admission."""
+    """Compatibility wrapper around the shared internal fixture dispatcher."""
     from .fixture_standalone import run_internal_fixtures
 
     return run_internal_fixtures(
@@ -246,20 +347,7 @@ def main(argv: list[str] | None = None) -> int:
         if len(supplied_configs) > 1:
             raise ConfigurationError("CONFIG_DUPLICATE: pass --conf only once")
         if args.command == "fixtures":
-            if args.fixtures_command == "list":
-                configuration = load_config(supplied_configs[0] if supplied_configs else None)
-                for fixture_id in sorted(configuration.fixtures):
-                    spec = configuration.fixtures[fixture_id]
-                    print(f"{fixture_id}\t{spec.provider}")
-                return 0
-            # Public runtime fixture actions remain gated until FIXTURE-06-C.
-            # Do not load ambient inputs, create state, acquire a lock or
-            # contact a provider for these commands.
-            print("STOP: FIXTURE_EXECUTION_UNAVAILABLE: fixture runtime actions are unavailable "
-                  "until FIXTURE-06-C public admission", file=sys.stderr)
-            print("Runtime actions remain unavailable. Use grind fixtures list to inspect "
-                  "validated fixture declarations.", file=sys.stderr)
-            return 2
+            return _fixtures_command(args, supplied_configs)
         if args.command in ("run", "resume", "explain"):
             options: list[str] = []
             if supplied_configs:
@@ -364,6 +452,7 @@ def main(argv: list[str] | None = None) -> int:
                 context=context, planner=planner, coder=coder, reviewer=reviewer,
                 blocker=configuration.blocker_adapter(),
                 authentication=AuthenticationMonitor(repo, configuration.authentication),
+                fixture_runtime=_workflow_fixture_runtime(state_dir),
             )
             if args.command == "resume" and args.reconcile_base:
                 return orchestrator.resume_base(pr_id=args.pr, prompt=supplemental_input)

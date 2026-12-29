@@ -1,7 +1,8 @@
 """Internal native-coding fixture seam.
 
-There is deliberately no public CLI path in this module. It is the small,
-explicitly injected boundary the orchestrator uses to:
+This module contains no CLI bypass or environment-variable activation. Its
+explicitly constructed dependencies are used by the fixed production assembly
+and internal callers to:
 
 * select an immutable trusted base commit with read-only Git plumbing;
 * reject unsafe or colliding export names *before* provider effects;
@@ -326,7 +327,7 @@ def select_trusted_base(
 
 @dataclass(frozen=True)
 class FixtureRuntime:
-    """Explicit internal dependency. The CLI never constructs or supplies it."""
+    """Explicit dependency built by the fixed production assembly or callers."""
 
     manager: FixtureManager
     attestor: object

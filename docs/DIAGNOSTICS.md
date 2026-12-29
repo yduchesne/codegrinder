@@ -179,10 +179,12 @@ the current invocation's canonical `--fixtures` option alongside `--conf`,
 Inspect hint omits `--fixtures` (and Diagnose keeps only its own supported
 `--conf` and `--roadmap` overrides) so every advertised command is accepted by
 its target parser. Hints are explicitly labelled advisory; a hint never selects
-another PR or grants eligibility. Fixture-enabled run/resume still fail closed with
-`FIXTURE_EXECUTION_UNAVAILABLE`. Diagnostic output never renders a transient
-fixture connection environment, credential value, source path, handle
-internals, namespace value, host port or process identity.
+another PR or grants eligibility. Fixture-enabled run/resume now dispatch
+through the fixed production fixture runtime after strict validation; invalid
+inputs and internal callers without a runtime still fail closed with their
+existing sanitized codes. Diagnostic output never renders a transient fixture
+connection environment, credential value, source path, handle internals,
+namespace value, host port or process identity.
 
 ## Inspect fixture declarations and recorded workflow evidence
 
@@ -196,8 +198,8 @@ This category is a bounded, offline view of **current declarations**,
 attempt/operation evidence**, and **advisory recovery guidance** as distinct
 facts. It never invokes an agent, constructs or queries a fixture provider or
 probe, contacts GitHub, acquires the runner lock, exports ambient inputs, or
-writes/rewrites journal records. The public fixture runtime gate remains closed
-until FIXTURE-06-C.
+writes/rewrites journal records. Public fixture runtime commands are separate
+and never make this read-only view an execution or cleanup authority.
 
 The normal summary reports the validated declaration count, current roadmap
 requirement availability, saved workflow fixture journal status, recorded
@@ -322,40 +324,43 @@ advisory workflow Recovery section shown alongside it, never authorizes
 `run`, `resume`, cleanup, retry or stop; preserve the private evidence and
 reconcile through the documented workflow/provider contract. Standalone
 records live in a separate repo-wide journal and cannot prove workflow
-ownership; inspect that separate private journal and documentation instead of
-treating public `fixtures status`/`stop` as presently executable.
+ownership; public `fixtures status`/`stop` inspect that separate journal only
+and never qualify workflow ownership.
 
 The observation is not atomic: if an operation or referenced instance changes
 between reads, that operation is reported `UNCERTAIN` rather than a coherent
 live snapshot. Offline evidence also cannot prove current service availability
-or external tenant isolation; public fixture admission remains deferred to
-FIXTURE-06-C.
+or external tenant isolation; independent host qualification remains required
+before FIXTURE-06-C is released.
 
 ## Standalone fixture commands and the public gate
 
-`grind fixtures list` is the only publicly executable fixture command in
-FIXTURE-05-B. It lists validated sorted IDs and providers, and never creates
-state, acquires a lock, contacts a provider or accesses a Git remote. Public
-`grind fixtures check`, `start`, `stop` and `status` parse normally but stop
-with `FIXTURE_EXECUTION_UNAVAILABLE` before any state, lock or provider effect;
-guarded errors offer only the currently executable `grind fixtures list` action
-and state that runtime actions remain unavailable until FIXTURE-06-C.
+`grind fixtures list` stays offline and read-only: it lists validated sorted
+IDs and providers from current TOML, and never creates state, acquires a lock,
+contacts a provider or accesses a Git remote. FIXTURE-06-C routes public
+`check`, `start`, `stop` and `status` through the shared standalone controller.
+`list`, `check` and `start` require valid current TOML and `check`/`start`
+confirm the configured roadmap `base-branch` and trusted source before effects;
+malformed selection or configuration on those admission paths fails before
+ambient reads, provider calls or new operations. `stop`/`status` accept an
+optional `--conf` syntactically but do not load current TOML and use the
+repo-wide standalone state root and saved pins, not edited current specs or
+roadmap contents; unsafe, foreign, ambiguous or uncertain saved evidence is
+still refused. Sanitized failures offer a valid `grind fixtures status` or
+`grind fixtures stop IDS --conf PATH` recovery action.
 
-The internal standalone controller renders only allowlisted fixture ID,
-provider, operation/instance ID, purpose, ownership, saved instance phase,
-operation phase, finite cleanup disposition, live status and safe uppercase
-error code. It never renders ambient configuration values, credentials,
-environment dumps, raw Podman output or traceback locals. Internal runtime
-failures print a syntactically valid `grind fixtures status --conf PATH` or
-`grind fixtures stop IDS --conf PATH` action preserving the selected config
-spelling, labelled as pending public admission until FIXTURE-06-C. Internal
-`status` reads the repo-wide standalone journal and calls only provider
-`inspect` on validated saved operator instances; it never acquires the
-standalone lock, reconciles, rewrites, provisions, destroys or infers a pass
-from reachability. External inspection stays `UNKNOWN` and saved phase is
-shown separately from live `ABSENT`/`READY`/`UNKNOWN`. A live `READY` is a
-bounded provider observation, not an admission or cleanup proof; invalid or
-uncertain records call no provider and remain `UNKNOWN`.
+The standalone controller renders only allowlisted fixture ID, provider,
+operation/instance ID, purpose, ownership, saved instance phase, operation
+phase, finite cleanup disposition, live status and safe uppercase error code.
+It never renders ambient configuration values, credentials, environment dumps,
+raw Podman output or traceback locals. Public `status` reads the repo-wide
+standalone journal and calls only provider `inspect` on validated saved
+operator instances; it never acquires the standalone lock, reconciles,
+rewrites, provisions, destroys or infers a pass from reachability. External
+inspection stays `UNKNOWN` and saved phase is shown separately from live
+`ABSENT`/`READY`/`UNKNOWN`. A live `READY` is a bounded provider observation,
+not an admission or cleanup proof; invalid or uncertain records call no
+provider and remain `UNKNOWN`.
 
 ## Inspect host-only verification evidence
 
@@ -436,7 +441,7 @@ a correction or certify the evidence.
 | Where are the current prompt, plan and recovery artifacts? | `grind explain -c state -d` |
 | What was saved about authentication? | `grind explain -c state -d` |
 | What fixture declarations, selections and recorded workflow evidence exist? | `grind explain -c fixtures -d` |
-| Is a recorded fixture READY/CLEANED phase safe to reuse or clean? | Inspect the advisory warning and preserve evidence; neither explain nor the closed public gate authorizes it |
+| Is a recorded fixture READY/CLEANED phase safe to reuse or clean? | Inspect the advisory warning and preserve evidence; neither explain nor public status output authorizes cleanup or reuse |
 | Collect a complete local diagnostic report | `grind explain -a -d` |
 
 A successfully printed diagnostic report does not certify readiness to run.
