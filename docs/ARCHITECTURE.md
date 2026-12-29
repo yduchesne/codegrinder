@@ -1315,6 +1315,69 @@ evidence stops through the bounded `FIXTURE_SELECTION_INVALID` path before
 prompt persistence or planner launch. CODE, REVIEW and BLOCKER prompts are not
 augmented.
 
+## Private Linux process observation (FIXTURE-07)
+
+`resource_audit.py` implements an isolated, read-only Linux process
+observation and deterministic comparison. It is not wired into workflow
+attempts, fixtures, Podman correlation, diagnostics, retry, recovery or
+cleanup paths; it returns in-memory, JSON-compatible private evidence only and
+never persists a file, signals a process, creates a subprocess, acquires a
+lock, schedules work or grants ownership, cleanup or workload-exit authority.
+
+`collect_linux_processes(targets, limits=...)` accepts only explicit
+`WORKTREE` and `CHECK_DIR` target directories and bounded positive limits no
+larger than the defaults: 2,000 elapsed milliseconds, 16,384 enumerated PIDs,
+4,096 retained records, 8 MiB total input bytes, 1 MiB compact-JSON output and
+64 inspected FD links per process. Invalid targets or limits raise
+`ValueError` before any proc read. Production defaults read `/proc` with
+monotonic and UTC clocks; tests inject a proc root and deterministic clocks.
+The collector reads only `/proc/sys/kernel/random/boot_id`, numeric
+`/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/exe`, `/proc/<pid>/cwd`
+and bounded numeric `/proc/<pid>/fd` links. It never reads command lines,
+environments, sockets, maps, credentials or provider metadata. Individual
+stat/status reads and symlink targets are capped at 4 KiB.
+
+The observation has exactly the version-1 top-level fields `version`,
+`visibility` (`PRIVATE`), `boot_id`, UTC ISO-8601 `started_utc`/`ended_utc`,
+`started_monotonic_ns`/`ended_monotonic_ns`, `limits`, `coverage`
+(`COMPLETE`, `PARTIAL` or `UNAVAILABLE`), `omissions`, sorted `targets`, and
+sorted `processes`. An unreadable `/proc` or boot ID is `UNAVAILABLE`.
+Omissions contain only a fixed uppercase reason code and positive count, with
+at most 32 distinct codes and excess folded into `OTHER`; exception text, raw
+paths and proc content never enter evidence. Targets retain only their kind
+and an opaque SHA-256 digest of kind plus canonical absolute path, sorted by
+kind/digest; target references use that digest as an opaque ID. Each process
+record contains PID, boot ID, canonical decimal start ticks, PPID, PGID,
+session ID, an executable name from a closed allowlist (or `UNKNOWN`),
+verified parent and group-leader identities when observable, sorted weak
+target references with `CWD`/`FD` evidence, and relationship/reference
+completion flags. Raw executable text, comm and link targets are discarded
+after classification/matching. The collector checks the monotonic deadline
+before and after reads, stops at the first exhausted budget, discards raced
+records whose stat identity or boot ID changes, uses the closing parenthesis
+to locate stat fields, verifies effective local UID, and rechecks parent and
+group-leader identities before retaining verified links. A vanished parent
+never removes a child record. An individual kernel procfs call that does not
+return cannot be bounded by the in-process deadline; no signal handler or
+worker termination is added to claim otherwise.
+
+`compare_process_observations(before, after)` is pure, performs no live read
+and rejects malformed, out-of-order, inconsistent or unsupported input with
+`ValueError`. It returns a version-1 private comparison with overall
+`coverage` and sorted identity-keyed `pre_existing`, `surviving`,
+`newly_observed`, `confirmed_removed` and `uncertain` mappings. Identity keys
+bind PID, boot ID and start ticks. An after-only identity is `newly_observed`
+(first seen later, not proven created) and is also uncertain when baseline
+coverage was incomplete. Removal is confirmed only when both scans are
+complete, boot IDs and target sets agree, capture order is valid, the exact
+baseline identity is absent and its PID was not reused. Otherwise the
+baseline identity is retained in `uncertain` with explicit reason codes such
+as `BASELINE_INCOMPLETE`, `FINAL_INCOMPLETE`, `BOOT_ID_CHANGED`,
+`TARGET_SET_CHANGED` or `PID_REUSED`. Missing relationships, incomplete
+reference reads and coverage gaps remain visible in the process records and
+omissions; no comparison field asserts ownership, cleanliness, retry safety
+or aggregate workload exit.
+
 ## Read-only diagnostic collection
 
 The recovery guidance module (`recovery_guidance.py`) classifies saved checkpoint candidates using the existing recovery/admission predicates. Both execution refusals and the prominent `grind explain` recovery section use it. The renderer never edits state, acquires a workflow lock, executes agents, or substitutes for live recovery checks. The state-only view remains independent of the roadmap and guide; the overview also checks pinned input consistency. Only a supported candidate gets a command; manual reconciliation or waiting is explicit otherwise. Explicit CLI input/merge-policy flags are presentation context, not part of the execution identity.

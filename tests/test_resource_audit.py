@@ -1,0 +1,2188 @@
+"""Focused qualification for private Linux process observations and comparison."""
+from __future__ import annotations
+
+import ast
+import copy
+import hashlib
+import inspect
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from codegrinder import recovery, resource_audit
+from codegrinder.resource_audit import (
+    ProcessAuditTarget,
+    _Omissions,
+    collect_linux_processes,
+    compare_process_observations,
+)
+
+BOOT_A = "11111111-1111-4111-8111-111111111111"
+BOOT_B = "22222222-2222-4222-8222-222222222222"
+LOCAL_UID = os.geteuid()
+UTC_TIME = datetime(2025, 1, 2, 3, 4, 5, 123456, tzinfo=UTC)
+
+OBSERVATION_KEYS = {
+    "version",
+    "visibility",
+    "boot_id",
+    "started_utc",
+    "ended_utc",
+    "started_monotonic_ns",
+    "ended_monotonic_ns",
+    "limits",
+    "coverage",
+    "omissions",
+    "targets",
+    "processes",
+}
+COMPARISON_KEYS = {
+    "version",
+    "visibility",
+    "coverage",
+    "pre_existing",
+    "surviving",
+    "newly_observed",
+    "confirmed_removed",
+    "uncertain",
+}
+PROCESS_KEYS = {
+    "pid",
+    "boot_id",
+    "start_ticks",
+    "ppid",
+    "pgid",
+    "session_id",
+    "executable",
+    "parent",
+    "group_leader",
+    "relationships_complete",
+    "target_references",
+    "references_complete",
+}
+
+
+def _compact(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _target_digest(kind: str, path: Path | str) -> str:
+    canonical = os.path.realpath(os.path.abspath(os.fspath(path)))
+    return hashlib.sha256(
+        kind.encode("ascii") + b"\0" + os.fsencode(canonical)
+    ).hexdigest()
+
+
+def _make_boot(root: Path, boot_id: str = BOOT_A) -> None:
+    boot_dir = root / "sys" / "kernel" / "random"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    (boot_dir / "boot_id").write_text(boot_id + "\n")
+
+
+def _stat_text(
+    pid: int,
+    *,
+    comm: str = "python3.14",
+    ppid: int = 0,
+    pgid: int | None = None,
+    session: int | None = None,
+    start: str = "100",
+) -> str:
+    if pgid is None:
+        pgid = pid
+    if session is None:
+        session = pid
+    zeros = " ".join(["0"] * 15)
+    return f"{pid} ({comm}) S {ppid} {pgid} {session} {zeros} {start}\n"
+
+
+def _status_text(
+    comm: str = "python3.14",
+    *,
+    uid: int = LOCAL_UID,
+) -> str:
+    return f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+
+
+def _add_proc(
+    root: Path,
+    pid: int,
+    *,
+    start: str = "100",
+    ppid: int = 0,
+    pgid: int | None = None,
+    session: int | None = None,
+    comm: str = "python3.14",
+    uid: int = LOCAL_UID,
+    exe: str | None = "/usr/bin/python3.14",
+    cwd: str | None = "/tmp/not-a-target",
+    fds: tuple[object, ...] | list[object] | None = (),
+    stat_text: str | None = None,
+    status_text: str | None = None,
+) -> Path:
+    proc_dir = root / str(pid)
+    proc_dir.mkdir(parents=True, exist_ok=True)
+    if stat_text is not None:
+        (proc_dir / "stat").write_text(stat_text)
+    else:
+        (proc_dir / "stat").write_text(
+            _stat_text(
+                pid,
+                comm=comm,
+                ppid=ppid,
+                pgid=pgid,
+                session=session,
+                start=start,
+            )
+        )
+    if status_text is not None:
+        (proc_dir / "status").write_text(status_text)
+    else:
+        (proc_dir / "status").write_text(_status_text(comm, uid=uid))
+    if exe is not None:
+        os.symlink(exe, proc_dir / "exe")
+    if cwd is not None:
+        os.symlink(cwd, proc_dir / "cwd")
+    if fds is not None:
+        fd_dir = proc_dir / "fd"
+        fd_dir.mkdir()
+        for index, entry in enumerate(fds):
+            if isinstance(entry, tuple):
+                name, target = entry
+            else:
+                name, target = str(index), entry
+            os.symlink(str(target), fd_dir / str(name))
+    return proc_dir
+
+
+def _constant_clock(value):
+    def clock():
+        return value
+
+    return clock
+
+
+def _collect(
+    root: Path,
+    targets: object = (),
+    *,
+    limits: object = None,
+    monotonic: int = 0,
+    utc_moment: datetime = UTC_TIME,
+    monotonic_ns=None,
+    utc_now=None,
+):
+    clock_monotonic = monotonic_ns
+    if clock_monotonic is None:
+        clock_monotonic = _constant_clock(monotonic)
+    clock_utc = utc_now
+    if clock_utc is None:
+        clock_utc = _constant_clock(utc_moment)
+    return collect_linux_processes(
+        targets,
+        limits,
+        proc_root=root,
+        monotonic_ns=clock_monotonic,
+        utc_now=clock_utc,
+    )
+
+
+def _omission_map(observation: dict) -> dict[str, int]:
+    return {
+        entry["reason_code"]: entry["count"]
+        for entry in observation["omissions"]
+    }
+
+
+def _identity_key(record: dict) -> str:
+    return f"{record['pid']}:{record['boot_id']}:{record['start_ticks']}"
+
+
+def _full_process_tree(root: Path, pids: list[int], boot_id: str = BOOT_A) -> None:
+    _make_boot(root, boot_id)
+    for pid in pids:
+        _add_proc(root, pid, start=str(100 + pid))
+
+
+# ---------------------------------------------------------------------------
+# T1: deterministic schema, ordering, local-account filtering and target refs
+# ---------------------------------------------------------------------------
+
+
+def test_t1_empty_single_and_multiple_local_processes_schema_and_order(tmp_path):
+    root = tmp_path / "proc"
+    _make_boot(root)
+    empty = _collect(root)
+    assert set(empty) == OBSERVATION_KEYS
+    assert empty["version"] == 1
+    assert empty["visibility"] == "PRIVATE"
+    assert empty["boot_id"] == BOOT_A
+    assert empty["started_utc"] == "2025-01-02T03:04:05.123456Z"
+    assert empty["ended_utc"] == "2025-01-02T03:04:05.123456Z"
+    assert empty["started_monotonic_ns"] == 0
+    assert empty["ended_monotonic_ns"] == 0
+    assert empty["coverage"] == "COMPLETE"
+    assert empty["omissions"] == []
+    assert empty["targets"] == []
+    assert empty["processes"] == []
+    assert empty["limits"] == {
+        "max_elapsed_ms": 2000,
+        "max_pids": 16384,
+        "max_records": 4096,
+        "max_input_bytes": 8 * 1024 * 1024,
+        "max_output_bytes": 1024 * 1024,
+        "max_fd_links_per_process": 64,
+    }
+
+    worktree = tmp_path / "worktree"
+    check_dir = tmp_path / "check"
+    worktree.mkdir()
+    check_dir.mkdir()
+    _add_proc(
+        root,
+        30,
+        ppid=0,
+        pgid=30,
+        start="300",
+        cwd=str(worktree),
+        fds=(str(worktree),),
+    )
+    _add_proc(
+        root,
+        10,
+        ppid=30,
+        pgid=30,
+        session=30,
+        start="100",
+        comm="bash",
+        exe="/usr/bin/bash",
+        cwd=str(check_dir),
+        fds=(),
+    )
+    _add_proc(root, 20, uid=LOCAL_UID + 1, start="200")
+    targets = [
+        ProcessAuditTarget("WORKTREE", str(worktree)),
+        ("CHECK_DIR", str(check_dir)),
+        {"kind": "WORKTREE", "path": str(worktree)},
+    ]
+    observation = _collect(root, targets)
+
+    assert observation["coverage"] == "COMPLETE"
+    assert observation["omissions"] == []
+    assert [record["pid"] for record in observation["processes"]] == [10, 30]
+    assert all(set(record) == PROCESS_KEYS for record in observation["processes"])
+    assert [target["kind"] for target in observation["targets"]] == ["CHECK_DIR", "WORKTREE"]
+    worktree_id = _target_digest("WORKTREE", worktree)
+    check_id = _target_digest("CHECK_DIR", check_dir)
+    assert observation["targets"] == [
+        {"kind": "CHECK_DIR", "digest": check_id},
+        {"kind": "WORKTREE", "digest": worktree_id},
+    ]
+    by_pid = {record["pid"]: record for record in observation["processes"]}
+    child = by_pid[10]
+    assert child["boot_id"] == BOOT_A
+    assert child["start_ticks"] == "100"
+    assert child["ppid"] == 30
+    assert child["pgid"] == 30
+    assert child["session_id"] == 30
+    assert child["executable"] == "bash"
+    assert child["parent"] == {"pid": 30, "boot_id": BOOT_A, "start_ticks": "300"}
+    assert child["group_leader"] == {"pid": 30, "boot_id": BOOT_A, "start_ticks": "300"}
+    assert child["relationships_complete"] is True
+    assert child["references_complete"] is True
+    assert child["target_references"] == [
+        {"target_id": check_id, "evidence": ["CWD"]}
+    ]
+    parent = by_pid[30]
+    assert parent["executable"] == "python3.14"
+    assert parent["parent"] is None
+    assert parent["group_leader"] == {"pid": 30, "boot_id": BOOT_A, "start_ticks": "300"}
+    assert parent["target_references"] == [
+        {"target_id": worktree_id, "evidence": ["CWD", "FD"]}
+    ]
+    serialized = _compact(observation)
+    assert str(worktree) not in serialized
+    assert str(check_dir) not in serialized
+    assert "20" not in {record["pid"] for record in observation["processes"]}
+
+
+# ---------------------------------------------------------------------------
+# T2: every budget, exact/one-over boundaries and early input validation
+# ---------------------------------------------------------------------------
+
+
+def _complete_root(tmp_path: Path, count: int = 1) -> tuple[Path, Path]:
+    root = tmp_path / "proc"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _make_boot(root)
+    for index in range(count):
+        _add_proc(
+            root,
+            100 + index,
+            start=str(100 + index),
+            cwd=str(worktree),
+        )
+    return root, worktree
+
+
+def test_t2_elapsed_limit_exact_and_one_over(tmp_path):
+    root, _ = _complete_root(tmp_path)
+    limit_ns = 1_000_000
+
+    class Clock:
+        def __init__(self, after: int) -> None:
+            self.calls = 0
+            self.after = after
+
+        def __call__(self) -> int:
+            self.calls += 1
+            return 0 if self.calls == 1 else self.after
+
+    exact = _collect(
+        root,
+        limits={"max_elapsed_ms": 1},
+        monotonic_ns=Clock(limit_ns),
+    )
+    assert exact["coverage"] == "COMPLETE"
+    assert len(exact["processes"]) == 1
+
+    over = _collect(
+        root,
+        limits={"max_elapsed_ms": 1},
+        monotonic_ns=Clock(limit_ns + 1),
+    )
+    assert over["coverage"] == "UNAVAILABLE"
+    assert over["boot_id"] is None
+    assert over["processes"] == []
+    assert _omission_map(over) == {"ELAPSED_LIMIT": 1}
+    assert len(_compact(over).encode()) <= over["limits"]["max_output_bytes"]
+
+
+def test_t2_pid_and_record_limit_boundaries(tmp_path):
+    root, _ = _complete_root(tmp_path, count=3)
+    exact_pids = _collect(root, limits={"max_pids": 3})
+    assert exact_pids["coverage"] == "COMPLETE"
+    assert [record["pid"] for record in exact_pids["processes"]] == [100, 101, 102]
+
+    over_pids = _collect(root, limits={"max_pids": 2})
+    assert over_pids["coverage"] == "PARTIAL"
+    assert [record["pid"] for record in over_pids["processes"]] == [100, 101]
+    assert _omission_map(over_pids)["PID_LIMIT"] == 1
+
+    exact_records = _collect(root, limits={"max_records": 3})
+    assert exact_records["coverage"] == "COMPLETE"
+    assert len(exact_records["processes"]) == 3
+
+    over_records = _collect(root, limits={"max_records": 1})
+    assert over_records["coverage"] == "PARTIAL"
+    assert [record["pid"] for record in over_records["processes"]] == [100]
+    assert _omission_map(over_records)["RECORD_LIMIT"] == 1
+
+
+def test_t2_input_byte_limit_exact_and_one_over(tmp_path, monkeypatch):
+    root, worktree = _complete_root(tmp_path)
+    total = 0
+    real_read = os.read
+    real_readlink = os.readlink
+
+    def counting_read(fd: int, size: int) -> bytes:
+        nonlocal total
+        data = real_read(fd, size)
+        total += len(data)
+        return data
+
+    def counting_readlink(path, *args, **kwargs):
+        nonlocal total
+        target = real_readlink(path, *args, **kwargs)
+        total += len(os.fsencode(target))
+        return target
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "read", counting_read)
+        context.setattr(resource_audit.os, "readlink", counting_readlink)
+        baseline = _collect(root, [("WORKTREE", worktree)])
+    assert baseline["coverage"] == "COMPLETE"
+    assert total > 0
+
+    exact = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        limits={"max_input_bytes": total},
+    )
+    assert exact["coverage"] == "COMPLETE"
+    assert _omission_map(exact) == {}
+
+    over = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        limits={"max_input_bytes": total - 1},
+    )
+    assert over["coverage"] == "PARTIAL"
+    assert "INPUT_BYTE_LIMIT" in _omission_map(over)
+    assert len(_compact(over).encode()) <= over["limits"]["max_output_bytes"]
+
+
+def test_t2_output_byte_limit_exact_and_one_over(tmp_path):
+    root, worktree = _complete_root(tmp_path, count=18)
+    full = _collect(root, [("WORKTREE", worktree)])
+    assert full["coverage"] == "COMPLETE"
+    assert len(full["processes"]) == 18
+    size = len(_compact(full).encode())
+    assert size > 4096
+    # The limit is itself part of the compact output; find its fixed point.
+    exact_limit = size
+    for _ in range(5):
+        exact = _collect(
+            root,
+            [("WORKTREE", worktree)],
+            limits={"max_output_bytes": exact_limit},
+        )
+        actual = len(_compact(exact).encode())
+        if exact["coverage"] == "COMPLETE" and actual == exact_limit:
+            break
+        exact_limit = actual
+    assert exact["coverage"] == "COMPLETE"
+    assert len(exact["processes"]) == 18
+    assert len(_compact(exact).encode()) == exact_limit
+    assert exact["omissions"] == []
+
+    over = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        limits={"max_output_bytes": exact_limit - 1},
+    )
+    assert over["coverage"] == "PARTIAL"
+    assert len(over["processes"]) < 18
+    assert "OUTPUT_BYTE_LIMIT" in _omission_map(over)
+    assert len(_compact(over).encode()) <= exact_limit - 1
+
+
+def test_t2_fd_link_limit_exact_and_one_over_default_64(tmp_path):
+    root = tmp_path / "proc"
+    worktree = tmp_path / "worktree"
+    check_dir = tmp_path / "check"
+    worktree.mkdir()
+    check_dir.mkdir()
+    _make_boot(root)
+    exact_fds = tuple([str(worktree)] * 64)
+    _add_proc(root, 100, cwd=str(worktree), fds=exact_fds)
+    exact = _collect(root, [("WORKTREE", worktree)])
+    assert exact["coverage"] == "COMPLETE"
+    assert exact["processes"][0]["references_complete"] is True
+    assert exact["processes"][0]["target_references"] == [
+        {
+            "target_id": _target_digest("WORKTREE", worktree),
+            "evidence": ["CWD", "FD"],
+        }
+    ]
+
+    root_over = tmp_path / "proc-over"
+    _make_boot(root_over)
+    over_fds = tuple([str(worktree)] * 64 + [str(check_dir)])
+    _add_proc(root_over, 100, cwd=str(worktree), fds=over_fds)
+    over = _collect(
+        root_over,
+        [("WORKTREE", worktree), ("CHECK_DIR", check_dir)],
+    )
+    assert over["coverage"] == "PARTIAL"
+    assert "FD_LINK_LIMIT" in _omission_map(over)
+    record = over["processes"][0]
+    assert record["references_complete"] is False
+    assert record["target_references"] == [
+        {
+            "target_id": _target_digest("WORKTREE", worktree),
+            "evidence": ["CWD", "FD"],
+        }
+    ]
+
+
+def test_t2_invalid_limits_and_targets_reject_before_proc_reads(
+    tmp_path, monkeypatch
+):
+    root, worktree = _complete_root(tmp_path)
+    touched: list[str] = []
+
+    def fail_open(*args, **kwargs):
+        touched.append("open")
+        raise AssertionError("proc open must not happen")
+
+    def fail_dir(*args, **kwargs):
+        touched.append("dir")
+        raise AssertionError("proc enumeration must not happen")
+
+    def fail_link(*args, **kwargs):
+        touched.append("link")
+        raise AssertionError("proc link must not happen")
+
+    monkeypatch.setattr(resource_audit.os, "open", fail_open)
+    monkeypatch.setattr(resource_audit.os, "listdir", fail_dir)
+    monkeypatch.setattr(resource_audit.os, "scandir", fail_dir)
+    monkeypatch.setattr(resource_audit.os, "readlink", fail_link)
+
+    invalid_limits = [
+        {"max_output_bytes": 4095},
+        {"max_pids": 0},
+        {"max_records": 4097},
+        {"max_input_bytes": True},
+        {"max_elapsed_ms": -1},
+        {"max_fd_links_per_process": 65},
+        {"unknown": 1},
+        "not-a-limit",
+    ]
+    for limits in invalid_limits:
+        with pytest.raises(ValueError) as excinfo:
+            _collect(root, [("WORKTREE", worktree)], limits=limits)
+        assert "stack" not in str(excinfo.value)
+
+    invalid_targets = [
+        "not-targets",
+        None,
+        3,
+        [("BAD_KIND", str(worktree))],
+        [{"kind": "WORKTREE"}],
+        [{"kind": "WORKTREE", "path": ""}],
+        [{"kind": "WORKTREE", "path": "bad\0path"}],
+        [{"kind": "WORKTREE", "path": 3}],
+        [("WORKTREE", str(worktree), "extra")],
+    ]
+    for targets in invalid_targets:
+        with pytest.raises(ValueError):
+            _collect(root, targets)
+    assert touched == []
+
+
+# ---------------------------------------------------------------------------
+# T3: deterministic before/after classification without ownership claims
+# ---------------------------------------------------------------------------
+
+
+def test_t3_stable_comparison_pre_existing_surviving_new_and_removed(tmp_path):
+    before_root = tmp_path / "before"
+    after_root = tmp_path / "after"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _make_boot(before_root)
+    _make_boot(after_root)
+    _add_proc(before_root, 100, start="100", cwd=str(worktree))
+    _add_proc(before_root, 200, start="200", cwd=str(worktree))
+    _add_proc(after_root, 100, start="100", cwd=str(worktree))
+    _add_proc(after_root, 300, start="300", cwd=str(worktree))
+    targets = [("WORKTREE", worktree)]
+    before = _collect(
+        before_root,
+        targets,
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    after = _collect(
+        after_root,
+        targets,
+        monotonic=2000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 2, tzinfo=UTC),
+    )
+    comparison = compare_process_observations(before, after)
+    assert set(comparison) == COMPARISON_KEYS
+    assert comparison["version"] == 1
+    assert comparison["visibility"] == "PRIVATE"
+    assert comparison["coverage"] == "COMPLETE"
+    key_100 = f"100:{BOOT_A}:100"
+    key_200 = f"200:{BOOT_A}:200"
+    key_300 = f"300:{BOOT_A}:300"
+    assert list(comparison["pre_existing"]) == [key_100, key_200]
+    assert list(comparison["surviving"]) == [key_100]
+    assert list(comparison["newly_observed"]) == [key_300]
+    assert list(comparison["confirmed_removed"]) == [key_200]
+    assert comparison["uncertain"] == {}
+    assert all(
+        record["pid"] != 200 for record in comparison["surviving"].values()
+    )
+    serialized = _compact(comparison)
+    for forbidden in ("owned", "clean", "safe_to_retry", "workload_exit"):
+        assert forbidden not in serialized
+
+
+# ---------------------------------------------------------------------------
+# T4: detached worker survives its launcher and keeps unresolved parent
+# ---------------------------------------------------------------------------
+
+
+def test_t4_detached_worker_survives_vanished_parent_without_exit_proof(tmp_path):
+    before_root = tmp_path / "before"
+    after_root = tmp_path / "after"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _make_boot(before_root)
+    _make_boot(after_root)
+    _add_proc(before_root, 100, start="100", ppid=0, pgid=100, cwd=str(worktree))
+    _add_proc(
+        before_root,
+        101,
+        start="200",
+        ppid=100,
+        pgid=101,
+        session=101,
+        cwd=str(worktree),
+    )
+    _add_proc(
+        after_root,
+        101,
+        start="200",
+        ppid=1,
+        pgid=101,
+        session=101,
+        cwd=str(worktree),
+    )
+    targets = [("WORKTREE", worktree)]
+    before = _collect(
+        before_root,
+        targets,
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    after = _collect(
+        after_root,
+        targets,
+        monotonic=2000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 2, tzinfo=UTC),
+    )
+    assert before["coverage"] == "COMPLETE"
+    assert after["coverage"] == "PARTIAL"
+    worker = after["processes"][0]
+    assert worker["pid"] == 101
+    assert worker["ppid"] == 1
+    assert worker["parent"] is None
+    assert worker["relationships_complete"] is False
+    assert worker["group_leader"] == {
+        "pid": 101,
+        "boot_id": BOOT_A,
+        "start_ticks": "200",
+    }
+    assert _omission_map(after)["PARENT_UNRESOLVED"] == 1
+    comparison = compare_process_observations(before, after)
+    worker_key = f"101:{BOOT_A}:200"
+    launcher_key = f"100:{BOOT_A}:100"
+    assert list(comparison["surviving"]) == [worker_key]
+    assert comparison["confirmed_removed"] == {}
+    assert launcher_key in comparison["uncertain"]
+    assert "FINAL_INCOMPLETE" in comparison["uncertain"][launcher_key]["reason_codes"]
+    assert comparison["coverage"] == "PARTIAL"
+
+
+# ---------------------------------------------------------------------------
+# T5: concurrent target sets keep references separate and confer no ownership
+# ---------------------------------------------------------------------------
+
+
+def test_t5_target_references_are_separate_and_target_change_blocks_removal(
+    tmp_path,
+):
+    root = tmp_path / "proc"
+    worktree_a = tmp_path / "worktree-a"
+    worktree_b = tmp_path / "worktree-b"
+    worktree_a.mkdir()
+    worktree_b.mkdir()
+    _make_boot(root)
+    _add_proc(
+        root,
+        100,
+        start="100",
+        cwd=str(worktree_a),
+        fds=(str(worktree_b),),
+    )
+    _add_proc(root, 200, start="200", cwd=str(worktree_b), fds=(str(worktree_b),))
+    id_a = _target_digest("WORKTREE", worktree_a)
+    id_b = _target_digest("CHECK_DIR", worktree_b)
+    both = _collect(root, [("WORKTREE", worktree_a), ("CHECK_DIR", worktree_b)])
+    by_pid = {record["pid"]: record for record in both["processes"]}
+    assert by_pid[100]["target_references"] == sorted(
+        [
+            {"target_id": id_a, "evidence": ["CWD"]},
+            {"target_id": id_b, "evidence": ["FD"]},
+        ],
+        key=lambda entry: entry["target_id"],
+    )
+    assert by_pid[200]["target_references"] == [
+        {"target_id": id_b, "evidence": ["CWD", "FD"]}
+    ]
+
+    only_a = _collect(root, [("WORKTREE", worktree_a)])
+    assert {record["pid"]: record for record in only_a["processes"]}[100][
+        "target_references"
+    ] == [{"target_id": id_a, "evidence": ["CWD"]}]
+    assert {record["pid"]: record for record in only_a["processes"]}[200][
+        "target_references"
+    ] == []
+
+    only_b = _collect(root, [("CHECK_DIR", worktree_b)])
+    assert {record["pid"]: record for record in only_b["processes"]}[100][
+        "target_references"
+    ] == [{"target_id": id_b, "evidence": ["FD"]}]
+
+    before_root = tmp_path / "before"
+    after_root = tmp_path / "after"
+    _make_boot(before_root)
+    _make_boot(after_root)
+    _add_proc(before_root, 300, start="300", cwd=str(worktree_a))
+    _add_proc(after_root, 400, start="400", cwd=str(worktree_b))
+    before = _collect(
+        before_root,
+        [("WORKTREE", worktree_a)],
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    after = _collect(
+        after_root,
+        [("CHECK_DIR", worktree_b)],
+        monotonic=2000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 2, tzinfo=UTC),
+    )
+    comparison = compare_process_observations(before, after)
+    baseline_key = f"300:{BOOT_A}:300"
+    assert comparison["confirmed_removed"] == {}
+    assert "TARGET_SET_CHANGED" in comparison["uncertain"][baseline_key][
+        "reason_codes"
+    ]
+    assert comparison["coverage"] == "PARTIAL"
+    for observation in (both, only_a, only_b, comparison):
+        serialized = _compact(observation)
+        assert str(worktree_a) not in serialized
+        assert str(worktree_b) not in serialized
+        assert "owned" not in serialized
+
+
+# ---------------------------------------------------------------------------
+# T6: PID reuse, reboot, partial scans and PID-only negative control
+# ---------------------------------------------------------------------------
+
+
+def test_t6_pid_reuse_and_boot_change_never_produce_survival_or_removal(tmp_path):
+    before_root = tmp_path / "before-reuse"
+    after_root = tmp_path / "after-reuse"
+    _make_boot(before_root)
+    _make_boot(after_root)
+    _add_proc(before_root, 200, start="100")
+    _add_proc(after_root, 200, start="200")
+    before = _collect(
+        before_root,
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    after = _collect(
+        after_root,
+        monotonic=2000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 2, tzinfo=UTC),
+    )
+    comparison = compare_process_observations(before, after)
+    baseline_key = f"200:{BOOT_A}:100"
+    after_key = f"200:{BOOT_A}:200"
+    # Safe negative control: a deliberately PID-only comparison would call
+    # PID 200 an intersection/survivor.  The required full identity rejects it.
+    pid_only_before = {record["pid"] for record in before["processes"]}
+    pid_only_after = {record["pid"] for record in after["processes"]}
+    assert pid_only_before & pid_only_after == {200}
+    assert baseline_key not in comparison["surviving"]
+    assert baseline_key not in comparison["confirmed_removed"]
+    assert baseline_key in comparison["uncertain"]
+    assert comparison["uncertain"][baseline_key]["reason_codes"] == ["PID_REUSED"]
+    assert after_key in comparison["newly_observed"]
+    assert comparison["confirmed_removed"] == {}
+    assert comparison["coverage"] == "PARTIAL"
+
+    boot_before_root = tmp_path / "before-boot"
+    boot_after_root = tmp_path / "after-boot"
+    _make_boot(boot_before_root, BOOT_A)
+    _make_boot(boot_after_root, BOOT_B)
+    _add_proc(boot_before_root, 300, start="300")
+    _add_proc(boot_before_root, 400, start="400")
+    _add_proc(boot_after_root, 300, start="300")
+    boot_before = _collect(
+        boot_before_root,
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    boot_after = _collect(
+        boot_after_root,
+        monotonic=2000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 2, tzinfo=UTC),
+    )
+    reboot = compare_process_observations(boot_before, boot_after)
+    for key in (f"300:{BOOT_A}:300", f"400:{BOOT_A}:400"):
+        assert key not in reboot["surviving"]
+        assert key not in reboot["confirmed_removed"]
+        assert reboot["uncertain"][key]["reason_codes"] == ["BOOT_ID_CHANGED"]
+    assert f"300:{BOOT_B}:300" in reboot["newly_observed"]
+    assert reboot["coverage"] == "PARTIAL"
+
+
+def test_t6_partial_baseline_and_final_scan_retain_uncertainty(tmp_path):
+    complete_root = tmp_path / "complete"
+    _make_boot(complete_root)
+    _add_proc(complete_root, 100, start="100")
+    partial_root = tmp_path / "partial"
+    _make_boot(partial_root)
+    _add_proc(partial_root, 300, start="300")
+    (partial_root / "999").mkdir()  # numeric proc entry without stat -> omission
+
+    before_partial = _collect(
+        partial_root,
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    after_complete = _collect(
+        complete_root,
+        monotonic=2000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 2, tzinfo=UTC),
+    )
+    assert before_partial["coverage"] == "PARTIAL"
+    assert "PID_VANISHED" in _omission_map(before_partial)
+    comparison = compare_process_observations(before_partial, after_complete)
+    new_key = f"100:{BOOT_A}:100"
+    assert comparison["confirmed_removed"] == {}
+    assert new_key in comparison["newly_observed"]
+    assert comparison["uncertain"][new_key]["reason_codes"] == [
+        "BASELINE_INCOMPLETE"
+    ]
+    assert comparison["coverage"] == "PARTIAL"
+
+    before_complete = _collect(
+        complete_root,
+        monotonic=3000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 3, tzinfo=UTC),
+    )
+    after_partial = _collect(
+        partial_root,
+        monotonic=4000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 4, tzinfo=UTC),
+    )
+    comparison2 = compare_process_observations(before_complete, after_partial)
+    baseline_key = f"100:{BOOT_A}:100"
+    after_key = f"300:{BOOT_A}:300"
+    assert comparison2["confirmed_removed"] == {}
+    assert comparison2["uncertain"][baseline_key]["reason_codes"] == [
+        "FINAL_INCOMPLETE"
+    ]
+    assert after_key in comparison2["newly_observed"]
+    assert after_key not in comparison2["uncertain"]
+    assert comparison2["coverage"] == "PARTIAL"
+
+
+# ---------------------------------------------------------------------------
+# T7: disappearing, inaccessible, malformed, short and changed proc evidence
+# ---------------------------------------------------------------------------
+
+
+def test_t7_missing_short_malformed_and_oversized_reads(tmp_path):
+    root = tmp_path / "proc"
+    _make_boot(root)
+    (root / "10").mkdir()  # missing stat
+    _add_proc(root, 11, stat_text="11 (python3.14) S 0\n")
+    _add_proc(root, 12, status_text="Name:\tpython\nUid:\t1\t2\n")
+    _add_proc(root, 13, stat_text="13 (python3.14) S " + ("0 " * 5000) + "100\n")
+    _add_proc(
+        root,
+        14,
+        status_text="Name:\tpython\n" + "X" * 5000 + "\nUid:\t0\t0\t0\t0\n",
+    )
+    _add_proc(root, 15, comm="python3.14", exe="/usr/bin/python3.14")
+    observation = _collect(root)
+    codes = _omission_map(observation)
+    assert codes["PID_VANISHED"] == 1
+    assert codes["STAT_MALFORMED"] == 1
+    assert codes["STATUS_MALFORMED"] == 1
+    assert codes["STAT_TOO_LARGE"] == 1
+    assert codes["STATUS_TOO_LARGE"] == 1
+    assert observation["coverage"] == "PARTIAL"
+    assert [record["pid"] for record in observation["processes"]] == [15]
+    assert _compact(observation).isascii()
+
+
+def test_t7_inaccessible_reads_report_precise_codes(tmp_path, monkeypatch):
+    root = tmp_path / "proc"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _make_boot(root)
+    for pid in range(30, 36):
+        _add_proc(root, pid, cwd=str(worktree), fds=(str(worktree),))
+    real_open = os.open
+    real_readlink = os.readlink
+    real_scandir = os.scandir
+    intercepted: set[str] = set()
+
+    def guarded_open(path, flags, *args, **kwargs):
+        text = os.fspath(path)
+        if text.endswith("/30/stat"):
+            intercepted.add("stat")
+            raise PermissionError("secret-open-message")
+        if text.endswith("/31/status"):
+            intercepted.add("status")
+            raise PermissionError("secret-open-message")
+        return real_open(path, flags, *args, **kwargs)
+
+    def guarded_readlink(path, *args, **kwargs):
+        text = os.fspath(path)
+        if text.endswith("/32/exe"):
+            intercepted.add("exe")
+            raise PermissionError("secret-link-message")
+        if text.endswith("/33/cwd"):
+            intercepted.add("cwd")
+            raise PermissionError("secret-link-message")
+        if "/34/fd/" in text:
+            intercepted.add("fd-link")
+            raise PermissionError("secret-link-message")
+        return real_readlink(path, *args, **kwargs)
+
+    def guarded_scandir(path, *args, **kwargs):
+        text = os.fspath(path)
+        if text.endswith("/35/fd"):
+            intercepted.add("fd-dir")
+            raise PermissionError("secret-dir-message")
+        return real_scandir(path, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", guarded_open)
+        context.setattr(resource_audit.os, "readlink", guarded_readlink)
+        context.setattr(resource_audit.os, "scandir", guarded_scandir)
+        observation = _collect(root, [("WORKTREE", worktree)])
+    codes = _omission_map(observation)
+    assert intercepted == {"stat", "status", "exe", "cwd", "fd-link", "fd-dir"}
+    assert codes["STAT_READ_FAILED"] == 1
+    assert codes["STATUS_READ_FAILED"] == 1
+    assert codes["EXE_READ_FAILED"] == 1
+    assert codes["CWD_READ_FAILED"] == 1
+    assert codes["FD_LINK_READ_FAILED"] == 1
+    assert codes["FD_DIR_READ_FAILED"] == 1
+    by_pid = {record["pid"]: record for record in observation["processes"]}
+    assert set(by_pid) == {32, 33, 34, 35}
+    assert by_pid[32]["executable"] == "python3.14"  # safe comm fallback
+    assert by_pid[32]["references_complete"] is True
+    assert by_pid[33]["references_complete"] is False
+    assert by_pid[34]["references_complete"] is False
+    assert by_pid[35]["references_complete"] is False
+    assert observation["coverage"] == "PARTIAL"
+
+
+def test_t7_oversized_link_reads_and_changed_identity_or_boot(tmp_path, monkeypatch):
+    root = tmp_path / "proc"
+    _make_boot(root)
+    _add_proc(root, 20, cwd="/tmp/cwd")
+    real_readlink = os.readlink
+
+    def long_link(path, *args, **kwargs):
+        if os.fspath(path).endswith("/20/exe"):
+            return "/" + "a" * 4097
+        return real_readlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "readlink", long_link)
+        link_observation = _collect(root)
+    assert "LINK_TOO_LARGE" in _omission_map(link_observation)
+    assert link_observation["coverage"] == "PARTIAL"
+
+    race_root = tmp_path / "race"
+    _make_boot(race_root)
+    stat_path = _add_proc(race_root, 21, start="100") / "stat"
+    real_open = os.open
+    stat_opens = 0
+
+    def mutate_stat(path, flags, *args, **kwargs):
+        nonlocal stat_opens
+        text = os.fspath(path)
+        if text == str(stat_path):
+            stat_opens += 1
+            if stat_opens == 2:
+                stat_path.write_text(_stat_text(21, start="200"))
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", mutate_stat)
+        race = _collect(race_root)
+    assert stat_opens >= 2
+    assert race["processes"] == []
+    assert _omission_map(race)["IDENTITY_CHANGED"] == 1
+    assert race["coverage"] == "PARTIAL"
+
+    boot_root = tmp_path / "boot-race"
+    _make_boot(boot_root)
+    _add_proc(boot_root, 22, start="100")
+    boot_path = boot_root / "sys" / "kernel" / "random" / "boot_id"
+    boot_opens = 0
+
+    def mutate_boot(path, flags, *args, **kwargs):
+        nonlocal boot_opens
+        if os.fspath(path) == str(boot_path):
+            boot_opens += 1
+            if boot_opens == 2:
+                boot_path.write_text(BOOT_B + "\n")
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", mutate_boot)
+        boot_race = _collect(boot_root)
+    assert boot_opens >= 2
+    assert boot_race["boot_id"] == BOOT_A
+    assert boot_race["processes"] == []
+    assert "BOOT_ID_CHANGED" in _omission_map(boot_race)
+    assert boot_race["coverage"] == "PARTIAL"
+
+
+def test_t7_missing_and_raced_parent_or_group_leader_never_removes_child(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "missing"
+    _make_boot(root)
+    _add_proc(root, 40, start="40", ppid=999, pgid=998)
+    observation = _collect(root)
+    codes = _omission_map(observation)
+    assert codes["PARENT_UNRESOLVED"] == 1
+    assert codes["GROUP_LEADER_UNRESOLVED"] == 1
+    record = observation["processes"][0]
+    assert record["parent"] is None
+    assert record["group_leader"] is None
+    assert record["relationships_complete"] is False
+    assert observation["coverage"] == "PARTIAL"
+
+    race_root = tmp_path / "recheck-race"
+    _make_boot(race_root)
+    _add_proc(race_root, 30, start="20", ppid=31, pgid=31)
+    parent_stat = _add_proc(race_root, 31, start="10", ppid=0, pgid=31) / "stat"
+    real_open = os.open
+    parent_opens = 0
+
+    def vanish_parent_on_recheck(path, flags, *args, **kwargs):
+        nonlocal parent_opens
+        text = os.fspath(path)
+        if text == str(parent_stat):
+            parent_opens += 1
+            if parent_opens == 3:
+                Path(text).unlink()
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", vanish_parent_on_recheck)
+        raced = _collect(race_root)
+    assert parent_opens >= 3
+    by_pid = {record["pid"]: record for record in raced["processes"]}
+    assert set(by_pid) == {30, 31}
+    assert by_pid[30]["parent"] is None
+    assert by_pid[30]["relationships_complete"] is False
+    assert by_pid[31]["group_leader"] is None
+    assert by_pid[31]["relationships_complete"] is False
+    raced_codes = _omission_map(raced)
+    assert raced_codes["PARENT_UNRESOLVED"] >= 1
+    assert raced_codes["GROUP_LEADER_UNRESOLVED"] >= 1
+    assert raced["coverage"] == "PARTIAL"
+
+
+# ---------------------------------------------------------------------------
+# T8: closed executable allowlist and secret redaction everywhere
+# ---------------------------------------------------------------------------
+
+
+def test_t8_secret_markers_never_leave_proc_and_unknown_is_unknown(
+    tmp_path, monkeypatch, capsys
+):
+    secret = "SECRET-RESOURCE-AUDIT-MARKER"
+    root = tmp_path / "proc"
+    _make_boot(root)
+    secret_worktree = tmp_path / f"{secret}-worktree"
+    secret_worktree.mkdir()
+    _add_proc(
+        root,
+        50,
+        comm=secret,
+        status_text=_status_text(secret),
+        exe=f"/opt/{secret}/bin/{secret}",
+        cwd=str(secret_worktree),
+        fds=(str(secret_worktree),),
+    )
+    observation = _collect(root, [("WORKTREE", secret_worktree)])
+    serialized = _compact(observation)
+    captured = capsys.readouterr()
+    assert secret not in serialized
+    assert secret not in captured.out
+    assert secret not in captured.err
+    record = observation["processes"][0]
+    assert record["executable"] == "UNKNOWN"
+    assert record["target_references"] == [
+        {
+            "target_id": _target_digest("WORKTREE", secret_worktree),
+            "evidence": ["CWD", "FD"],
+        }
+    ]
+    comparison = compare_process_observations(observation, observation)
+    comparison_text = _compact(comparison)
+    assert secret not in comparison_text
+    assert secret not in capsys.readouterr().err
+
+    error_root = tmp_path / "error-proc"
+    _make_boot(error_root)
+    _add_proc(error_root, 51, start="51")
+    real_readlink = os.readlink
+
+    def exploding_link(path, *args, **kwargs):
+        if os.fspath(path).endswith("/51/cwd"):
+            raise OSError(f"simulated failure {secret}")
+        return real_readlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "readlink", exploding_link)
+        errored = _collect(error_root)
+    assert secret not in _compact(errored)
+    error_output = capsys.readouterr()
+    assert secret not in error_output.out
+    assert secret not in error_output.err
+    assert "CWD_READ_FAILED" in _omission_map(errored)
+    assert errored["processes"][0]["references_complete"] is False
+
+    real_open = os.open
+
+    def exploding_open(path, flags, *args, **kwargs):
+        if os.fspath(path).endswith("/51/stat"):
+            raise RuntimeError(f"simulated internal {secret}")
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", exploding_open)
+        internal = _collect(error_root)
+    assert secret not in _compact(internal)
+    assert "PROC_SCAN_ERROR" in _omission_map(internal)
+    assert internal["coverage"] == "PARTIAL"
+
+    with pytest.raises(ValueError) as excinfo:
+        _collect(root, [("BAD_KIND", f"/tmp/{secret}")])
+    assert secret not in str(excinfo.value)
+    malformed = copy.deepcopy(observation)
+    malformed["version"] = secret
+    with pytest.raises(ValueError) as compare_exc:
+        compare_process_observations(malformed, observation)
+    assert secret not in str(compare_exc.value)
+
+
+# ---------------------------------------------------------------------------
+# T9: real Linux /proc child and detached-worker observation slice
+# ---------------------------------------------------------------------------
+
+
+def _wait_for_proc(pid: int, *, timeout: float = 5.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        identity = recovery.process_identity(pid)
+        if identity["boot_id"] and identity["start_ticks"]:
+            try:
+                os.readlink(f"/proc/{pid}/exe")
+            except OSError:
+                time.sleep(0.01)
+                continue
+            return identity
+        time.sleep(0.01)
+    raise AssertionError(f"process {pid} did not become observable")
+
+
+def _wait_gone(pid: int, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not Path(f"/proc/{pid}").exists():
+            return
+        time.sleep(0.01)
+
+
+def test_t9_real_proc_child_and_detached_worker_are_observed_read_only(tmp_path):
+    worktree = tmp_path / "worktree"
+    worker_dir = tmp_path / "worker-dir"
+    worktree.mkdir()
+    worker_dir.mkdir()
+    short_child: subprocess.Popen | None = None
+    launcher: subprocess.Popen | None = None
+    worker_pid: int | None = None
+    try:
+        short_child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            cwd=worktree,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        short_identity = _wait_for_proc(short_child.pid)
+
+        launcher_script = (
+            "import subprocess, sys, time\n"
+            "child = subprocess.Popen(\n"
+            "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+            f"    cwd={str(worker_dir)!r}, stdin=subprocess.DEVNULL,\n"
+            "    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+            "    start_new_session=True,\n"
+            ")\n"
+            "print(child.pid, flush=True)\n"
+            "time.sleep(0.1)\n"
+        )
+        launcher = subprocess.Popen(
+            [sys.executable, "-c", launcher_script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        assert launcher.stdout is not None
+        line = launcher.stdout.readline().strip()
+        assert line.isdigit()
+        worker_pid = int(line)
+        launcher.wait(timeout=5)
+        launcher = None
+        worker_identity = _wait_for_proc(worker_pid)
+
+        observation = collect_linux_processes(
+            [("WORKTREE", str(worktree)), ("CHECK_DIR", str(worker_dir))]
+        )
+        by_pid = {record["pid"]: record for record in observation["processes"]}
+        assert short_child.pid in by_pid
+        assert worker_pid in by_pid
+        short_record = by_pid[short_child.pid]
+        worker_record = by_pid[worker_pid]
+        assert short_record["boot_id"] == short_identity["boot_id"]
+        assert short_record["start_ticks"] == short_identity["start_ticks"]
+        assert worker_record["boot_id"] == worker_identity["boot_id"]
+        assert worker_record["start_ticks"] == worker_identity["start_ticks"]
+        assert worker_record["session_id"] == worker_pid
+        assert worker_record["ppid"] != worker_pid
+        short_target = _target_digest("WORKTREE", worktree)
+        worker_target = _target_digest("CHECK_DIR", worker_dir)
+        assert short_record["target_references"] == [
+            {"target_id": short_target, "evidence": ["CWD"]}
+        ]
+        assert worker_record["target_references"] == [
+            {"target_id": worker_target, "evidence": ["CWD"]}
+        ]
+        assert short_record["executable"] != "UNKNOWN"
+
+        # The collector itself performed no signal or cleanup: both children
+        # retain their exact identity after collection.
+        assert short_child.poll() is None
+        assert recovery.process_identity(short_child.pid) == short_identity
+        assert recovery.process_identity(worker_pid) == worker_identity
+    finally:
+        if short_child is not None:
+            short_child.terminate()
+            try:
+                short_child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                short_child.kill()
+                short_child.wait(timeout=3)
+        if launcher is not None:
+            launcher.kill()
+            launcher.wait(timeout=3)
+        if worker_pid is not None:
+            try:
+                os.kill(worker_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            _wait_gone(worker_pid)
+            if Path(f"/proc/{worker_pid}").exists():
+                try:
+                    os.kill(worker_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                _wait_gone(worker_pid)
+
+
+# ---------------------------------------------------------------------------
+# T10: side-effect spies, read allowlist and pure comparison
+# ---------------------------------------------------------------------------
+
+
+def test_t10_collector_and_comparison_have_no_control_or_write_effects(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "proc"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _make_boot(root)
+    _add_proc(root, 60, cwd=str(worktree), fds=(str(worktree),))
+
+    before_snapshot = {
+        str(path): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    }
+    before_links = {
+        str(path): os.readlink(path)
+        for path in root.rglob("*")
+        if path.is_symlink()
+    }
+
+    forbidden: list[str] = []
+
+    def forbid(name: str):
+        def inner(*args, **kwargs):
+            forbidden.append(name)
+            raise AssertionError(f"forbidden interface called: {name}")
+
+        return inner
+
+    real_open = os.open
+    real_listdir = os.listdir
+    real_scandir = os.scandir
+    real_readlink = os.readlink
+    opened: list[str] = []
+    links: list[str] = []
+
+    def allowed_path(text: str) -> bool:
+        boot_path = os.path.join(str(root), "sys", "kernel", "random", "boot_id")
+        if text in {str(root), boot_path}:
+            return True
+        parts = Path(text).parts
+        if len(parts) >= 2 and parts[-1] in {"stat", "status", "exe", "cwd", "fd"}:
+            return True
+        if len(parts) >= 2 and parts[-2] == "fd" and parts[-1].isdigit():
+            return True
+        return False
+
+    def spy_open(path, flags, *args, **kwargs):
+        text = os.fspath(path)
+        opened.append(text)
+        assert flags & (
+            os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+        ) == 0
+        assert allowed_path(text), text
+        return real_open(path, flags, *args, **kwargs)
+
+    def spy_listdir(path="."):
+        text = os.fspath(path)
+        assert allowed_path(text) or text == str(root)
+        return real_listdir(path)
+
+    def spy_scandir(path="."):
+        text = os.fspath(path)
+        assert allowed_path(text)
+        return real_scandir(path)
+
+    def spy_readlink(path, *args, **kwargs):
+        text = os.fspath(path)
+        links.append(text)
+        assert allowed_path(text)
+        return real_readlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", spy_open)
+        context.setattr(resource_audit.os, "listdir", spy_listdir)
+        context.setattr(resource_audit.os, "scandir", spy_scandir)
+        context.setattr(resource_audit.os, "readlink", spy_readlink)
+        context.setattr(resource_audit.os, "kill", forbid("kill"))
+        context.setattr(resource_audit.os, "killpg", forbid("killpg"))
+        context.setattr(resource_audit.os, "unlink", forbid("unlink"))
+        context.setattr(resource_audit.os, "remove", forbid("remove"))
+        context.setattr(resource_audit.os, "rename", forbid("rename"))
+        context.setattr(resource_audit.os, "replace", forbid("replace"))
+        context.setattr(resource_audit.os, "mkdir", forbid("mkdir"))
+        context.setattr(resource_audit.os, "rmdir", forbid("rmdir"))
+        context.setattr(resource_audit.time, "sleep", forbid("sleep"))
+        context.setattr(subprocess, "Popen", forbid("subprocess"))
+        context.setattr(recovery, "process_status", forbid("process_status"))
+        observation = _collect(root, [("WORKTREE", worktree)])
+        calls_after_collect = (len(opened), len(links))
+        comparison = compare_process_observations(observation, observation)
+        assert (len(opened), len(links)) == calls_after_collect
+    assert comparison["surviving"]
+    assert forbidden == []
+    assert opened
+    assert links
+    assert all("cmdline" not in path and "environ" not in path for path in opened)
+    assert all("maps" not in path for path in links)
+
+    after_snapshot = {
+        str(path): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    }
+    after_links = {
+        str(path): os.readlink(path)
+        for path in root.rglob("*")
+        if path.is_symlink()
+    }
+    assert after_snapshot == before_snapshot
+    assert after_links == before_links
+
+    tree = ast.parse(inspect.getsource(resource_audit))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert not imported & {
+        "subprocess",
+        "signal",
+        "threading",
+        "fixture_workflow",
+        "recovery",
+        "provider_backoff",
+        "run_logging",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Strict schema/comparison validation and omission-code boundary
+# ---------------------------------------------------------------------------
+
+
+def test_comparison_rejects_malformed_and_unsorted_observations_without_reads(
+    tmp_path, monkeypatch
+):
+    root, worktree = _complete_root(tmp_path)
+    observation = _collect(root, [("WORKTREE", worktree)])
+    second = copy.deepcopy(observation)
+
+    invalid_variants: list[dict] = []
+    variant = copy.deepcopy(observation)
+    variant["version"] = 2
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["visibility"] = "PUBLIC"
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["extra"] = True
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    del variant["processes"]
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["started_utc"] = "2025-01-02 03:04:05"
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["ended_utc"] = "2025-01-01T00:00:00.000000Z"
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["ended_monotonic_ns"] = -1
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["limits"]["max_output_bytes"] = 4095
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["coverage"] = "PARTIAL"
+    variant["omissions"] = []
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["omissions"] = [
+        {"reason_code": "OTHER", "count": 1},
+        {"reason_code": "ELAPSED_LIMIT", "count": 1},
+    ]
+    variant["coverage"] = "PARTIAL"
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["omissions"] = [
+        {"reason_code": "OTHER", "count": 1},
+        {"reason_code": "OTHER", "count": 1},
+    ]
+    variant["coverage"] = "PARTIAL"
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["omissions"] = [{"reason_code": "ELAPSED_LIMIT", "count": 0}]
+    variant["coverage"] = "PARTIAL"
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["targets"] = [{"kind": "WORKTREE", "digest": "0" * 64}]
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["targets"] = list(reversed(variant["targets"])) + [
+        {"kind": "WORKTREE", "digest": "0" * 64}
+    ]
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["processes"][0]["start_ticks"] = "0100"
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["processes"][0]["executable"] = "arbitrary-secret"
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["processes"][0]["parent"] = {
+        "pid": 999,
+        "boot_id": BOOT_A,
+        "start_ticks": "999",
+    }
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["processes"][0]["ppid"] = 77
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["processes"][0]["target_references"] = [
+        {"target_id": "f" * 64, "evidence": ["CWD"]}
+    ]
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["processes"][0]["target_references"][0]["evidence"] = ["FD", "CWD"]
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["processes"][0]["relationships_complete"] = False
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["processes"] = [variant["processes"][0], copy.deepcopy(variant["processes"][0])]
+    invalid_variants.append(variant)
+    variant = copy.deepcopy(observation)
+    variant["coverage"] = "UNAVAILABLE"
+    variant["omissions"] = [{"reason_code": "PROC_UNAVAILABLE", "count": 1}]
+    invalid_variants.append(variant)
+
+    for invalid in invalid_variants:
+        with pytest.raises(ValueError) as excinfo:
+            compare_process_observations(invalid, second)
+        assert "raw" not in str(excinfo.value)
+
+    # Reversed capture order is malformed.
+    before = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        monotonic=2000,
+        utc_moment=datetime(2025, 1, 2, 3, 5, 0, tzinfo=UTC),
+    )
+    after = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 0, tzinfo=UTC),
+    )
+    with pytest.raises(ValueError):
+        compare_process_observations(before, after)
+
+    # Comparison performs no live read of any kind.
+    def fail(*args, **kwargs):
+        raise AssertionError("comparison must not read proc")
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", fail)
+        context.setattr(resource_audit.os, "listdir", fail)
+        context.setattr(resource_audit.os, "scandir", fail)
+        context.setattr(resource_audit.os, "readlink", fail)
+        result = compare_process_observations(observation, second)
+    assert result["coverage"] == "COMPLETE"
+    assert result["surviving"]
+
+
+def test_omission_codes_are_capped_and_excess_folds_into_other(monkeypatch):
+    synthetic_codes = frozenset({f"CODE_{index:02d}" for index in range(35)} | {"OTHER"})
+    monkeypatch.setattr(resource_audit, "_OMISSION_REASONS", synthetic_codes)
+    omissions = _Omissions()
+    for index in range(35):
+        omissions.add(f"CODE_{index:02d}")
+    entries = omissions.as_list()
+    assert len(entries) <= 32
+    assert len({entry["reason_code"] for entry in entries}) == len(entries)
+    assert "OTHER" in {entry["reason_code"] for entry in entries}
+    assert sum(entry["count"] for entry in entries) == 35
+    assert [entry["reason_code"] for entry in entries] == sorted(
+        entry["reason_code"] for entry in entries
+    )
+    omissions.add("NOT_IN_VOCABULARY")
+    assert sum(entry["count"] for entry in omissions.as_list()) == 36
+
+
+# ---------------------------------------------------------------------------
+# Additional focused boundary and defensive-path qualification
+# ---------------------------------------------------------------------------
+
+
+def test_availability_boot_proc_platform_and_clock_errors(tmp_path, monkeypatch):
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    missing_boot = _collect(empty_root)
+    assert missing_boot["coverage"] == "UNAVAILABLE"
+    assert missing_boot["boot_id"] is None
+    assert missing_boot["processes"] == []
+    assert _omission_map(missing_boot) == {"BOOT_ID_UNAVAILABLE": 1}
+
+    root = tmp_path / "proc"
+    _make_boot(root)
+    boot_path = root / "sys" / "kernel" / "random" / "boot_id"
+    boot_path.write_bytes(b"\xff\n")
+    binary_boot = _collect(root)
+    assert binary_boot["coverage"] == "UNAVAILABLE"
+    assert "BOOT_ID_UNAVAILABLE" in _omission_map(binary_boot)
+    boot_path.write_text("bad boot id!\n")
+    malformed_boot = _collect(root)
+    assert malformed_boot["coverage"] == "UNAVAILABLE"
+    assert "BOOT_ID_UNAVAILABLE" in _omission_map(malformed_boot)
+    _make_boot(root)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.sys, "platform", "darwin")
+        wrong_platform = _collect(root)
+    assert wrong_platform["coverage"] == "UNAVAILABLE"
+    assert wrong_platform["boot_id"] is None
+    assert _omission_map(wrong_platform) == {"PLATFORM_UNSUPPORTED": 1}
+
+    real_listdir = os.listdir
+
+    def denied_listdir(path="."):
+        if os.fspath(path) == str(root):
+            raise PermissionError("denied")
+        return real_listdir(path)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "listdir", denied_listdir)
+        denied = _collect(root)
+    assert denied["coverage"] == "UNAVAILABLE"
+    assert denied["boot_id"] == BOOT_A
+    assert _omission_map(denied) == {"PROC_UNAVAILABLE": 1}
+
+    now = [0]
+
+    def advancing_listdir(path="."):
+        now[0] = 5_000_000
+        return real_listdir(path)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "listdir", advancing_listdir)
+        exhausted = _collect(
+            root,
+            limits={"max_elapsed_ms": 1},
+            monotonic_ns=lambda: now[0],
+        )
+    assert exhausted["coverage"] == "UNAVAILABLE"
+    assert _omission_map(exhausted) == {"ELAPSED_LIMIT": 1}
+
+    with pytest.raises(ValueError) as bad_root:
+        collect_linux_processes([], proc_root="")
+    assert "raw" not in str(bad_root.value)
+    with pytest.raises(ValueError):
+        collect_linux_processes([], proc_root=b"/proc")
+
+    def naive_clock():
+        return datetime(2025, 1, 2, 3, 4, 5)
+
+    with pytest.raises(ValueError) as bad_clock:
+        _collect(root, utc_now=naive_clock)
+    assert "raw" not in str(bad_clock.value)
+
+    real_realpath = os.path.realpath
+
+    def explode_realpath(path, *args, **kwargs):
+        raise OSError("secret-realpath-error")
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os.path, "realpath", explode_realpath)
+        with pytest.raises(ValueError) as bad_target:
+            _collect(root, [("WORKTREE", str(tmp_path / "x"))])
+    assert "secret-realpath-error" not in str(bad_target.value)
+    assert real_realpath is not None
+
+    touched: list[str] = []
+
+    def fail_open(*args, **kwargs):
+        touched.append("open")
+        raise AssertionError("no proc read")
+
+    many_targets = [
+        ("WORKTREE", tmp_path / f"target-{index}") for index in range(30)
+    ]
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", fail_open)
+        with pytest.raises(ValueError) as envelope:
+            _collect(root, many_targets, limits={"max_output_bytes": 4096})
+    assert "raw" not in str(envelope.value)
+    assert touched == []
+
+
+def test_limits_object_fd_dir_and_missing_fd_parent_edges(tmp_path):
+    root, worktree = _complete_root(tmp_path, count=2)
+    partial = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        limits=resource_audit.ProcessAuditLimits(max_records=1),
+    )
+    assert partial["coverage"] == "PARTIAL"
+    assert len(partial["processes"]) == 1
+    assert _omission_map(partial)["RECORD_LIMIT"] == 1
+
+    missing_fd_root = tmp_path / "missing-fd"
+    _make_boot(missing_fd_root)
+    proc_dir = _add_proc(
+        missing_fd_root,
+        70,
+        cwd=str(worktree),
+        fds=None,
+    )
+    assert not (proc_dir / "fd").exists()
+    missing_fd = _collect(missing_fd_root, [("WORKTREE", worktree)])
+    assert missing_fd["coverage"] == "PARTIAL"
+    assert "FD_DIR_READ_FAILED" in _omission_map(missing_fd)
+    assert missing_fd["processes"][0]["references_complete"] is False
+
+    stray_fd_root = tmp_path / "stray-fd"
+    _make_boot(stray_fd_root)
+    proc_dir = _add_proc(
+        stray_fd_root,
+        71,
+        cwd=str(worktree),
+        fds=(str(worktree),),
+    )
+    os.symlink(str(worktree), proc_dir / "fd" / "not-a-link")
+    os.symlink(str(worktree), proc_dir / "fd" / "01")
+    stray = _collect(stray_fd_root, [("WORKTREE", worktree)])
+    assert stray["coverage"] == "COMPLETE"
+    assert stray["processes"][0]["target_references"] == [
+        {
+            "target_id": _target_digest("WORKTREE", worktree),
+            "evidence": ["CWD", "FD"],
+        }
+    ]
+
+
+def test_t7_parse_variants_io_errors_and_recheck_races(tmp_path, monkeypatch):
+    root = tmp_path / "proc"
+    _make_boot(root)
+    _add_proc(root, 10, stat_text="10 (python) S 0\n")
+    _add_proc(root, 11, stat_text="12 (python) S 0 0 0 0\n")
+    _add_proc(
+        root,
+        12,
+        stat_text=_stat_text(12).replace(") S ", ") XX ", 1),
+    )
+    _add_proc(
+        root,
+        13,
+        stat_text=_stat_text(13).replace(" S 0 ", " S x ", 1),
+    )
+    _add_proc(root, 14, status_text="Name:\tpython\n")
+    _add_proc(
+        root,
+        15,
+        status_text="Uid:\t0\t0\t0\t0\nUid:\t0\t0\t0\t0\n",
+    )
+    _add_proc(root, 16, status_text="Uid:\ta\tb\tc\td\n")
+    _add_proc(root, 17, comm="bash", exe="/usr/bin/bash")
+    malformed = _collect(root)
+    codes = _omission_map(malformed)
+    assert codes["STAT_MALFORMED"] >= 4
+    assert codes["STATUS_MALFORMED"] >= 3
+    assert [record["pid"] for record in malformed["processes"]] == [17]
+    assert malformed["coverage"] == "PARTIAL"
+
+    # OSError from the read and close syscalls becomes fixed safe evidence.
+    io_root = tmp_path / "io"
+    _make_boot(io_root)
+    _add_proc(io_root, 20, start="20")
+    real_open = os.open
+    real_read = os.read
+    real_close = os.close
+    bad_fds: set[int] = set()
+
+    def track_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if os.fspath(path).endswith("/20/stat"):
+            bad_fds.add(fd)
+        return fd
+
+    def failing_read(fd: int, size: int) -> bytes:
+        if fd in bad_fds:
+            bad_fds.discard(fd)
+            raise OSError("secret-read-error")
+        return real_read(fd, size)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", track_open)
+        context.setattr(resource_audit.os, "read", failing_read)
+        read_error = _collect(io_root)
+    assert "STAT_READ_FAILED" in _omission_map(read_error)
+    assert read_error["processes"] == []
+
+    def failing_close(fd: int) -> None:
+        real_close(fd)
+        raise OSError("secret-close-error")
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "close", failing_close)
+        close_error = _collect(io_root)
+    assert close_error["coverage"] == "COMPLETE"
+    assert [record["pid"] for record in close_error["processes"]] == [20]
+
+    # Non-string readlink result is rejected without copying raw content.
+    tricky_root = tmp_path / "tricky"
+    _make_boot(tricky_root)
+    _add_proc(tricky_root, 21, start="21")
+    real_readlink = os.readlink
+
+    def bytes_link(path, *args, **kwargs):
+        if os.fspath(path).endswith("/21/exe"):
+            return b"/usr/bin/python3.14"
+        return real_readlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "readlink", bytes_link)
+        tricky = _collect(tricky_root)
+    assert "EXE_READ_FAILED" in _omission_map(tricky)
+    assert tricky["processes"][0]["executable"] == "python3.14"
+
+    # Relationship fields changing between stat reads are retained unresolved.
+    unstable_root = tmp_path / "unstable"
+    _make_boot(unstable_root)
+    unstable_stat = _add_proc(unstable_root, 22, start="22", ppid=0, pgid=22) / "stat"
+    stat_opens = 0
+
+    def mutate_parent(path, flags, *args, **kwargs):
+        nonlocal stat_opens
+        if os.fspath(path) == str(unstable_stat):
+            stat_opens += 1
+            if stat_opens == 2:
+                unstable_stat.write_text(_stat_text(22, ppid=1, pgid=22, start="22"))
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", mutate_parent)
+        unstable = _collect(unstable_root)
+    assert stat_opens >= 2
+    assert "RELATIONSHIP_CHANGED" in _omission_map(unstable)
+    record = unstable["processes"][0]
+    assert record["relationships_complete"] is False
+    assert record["parent"] is None
+    assert record["group_leader"] is None
+
+    # Self-parent is never treated as a verified relationship.
+    self_root = tmp_path / "self-parent"
+    _make_boot(self_root)
+    _add_proc(self_root, 23, start="23", ppid=23, pgid=23)
+    self_parent = _collect(self_root)
+    assert "PARENT_UNRESOLVED" in _omission_map(self_parent)
+    assert self_parent["processes"][0]["parent"] is None
+
+    # Relationship fresh recheck rejects a changed start tick.
+    recheck_root = tmp_path / "recheck-start"
+    _make_boot(recheck_root)
+    _add_proc(recheck_root, 30, start="20", ppid=31, pgid=30)
+    parent_stat = _add_proc(recheck_root, 31, start="10", ppid=0, pgid=31) / "stat"
+    parent_opens = 0
+
+    def change_parent_start(path, flags, *args, **kwargs):
+        nonlocal parent_opens
+        if os.fspath(path) == str(parent_stat):
+            parent_opens += 1
+            if parent_opens == 3:
+                parent_stat.write_text(_stat_text(31, start="11", ppid=0, pgid=31))
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", change_parent_start)
+        rechecked = _collect(recheck_root)
+    assert parent_opens >= 3
+    by_pid = {record["pid"]: record for record in rechecked["processes"]}
+    assert by_pid[30]["parent"] is None
+    assert "PARENT_UNRESOLVED" in _omission_map(rechecked)
+
+
+def test_budget_and_boot_failures_during_scan_and_resolution(tmp_path, monkeypatch):
+    root = tmp_path / "proc"
+    _make_boot(root)
+    _add_proc(root, 40, start="40")
+    boot_path = root / "sys" / "kernel" / "random" / "boot_id"
+    boot_size = boot_path.stat().st_size
+
+    mid_scan = _collect(root, limits={"max_input_bytes": boot_size})
+    assert mid_scan["coverage"] == "PARTIAL"
+    assert mid_scan["boot_id"] == BOOT_A
+    assert mid_scan["processes"] == []
+    assert _omission_map(mid_scan) == {"INPUT_BYTE_LIMIT": 1}
+
+    real_open = os.open
+    boot_opens = 0
+
+    def fail_second_boot(path, flags, *args, **kwargs):
+        nonlocal boot_opens
+        if os.fspath(path) == str(boot_path):
+            boot_opens += 1
+            if boot_opens == 2:
+                raise PermissionError("secret-boot-denied")
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", fail_second_boot)
+        mid_scan_boot = _collect(root)
+    assert boot_opens >= 2
+    assert mid_scan_boot["coverage"] == "UNAVAILABLE"
+    assert mid_scan_boot["boot_id"] == BOOT_A
+    assert mid_scan_boot["processes"] == []
+    assert _omission_map(mid_scan_boot) == {"BOOT_ID_UNAVAILABLE": 1}
+
+    boot_opens = 0
+
+    def fail_third_boot(path, flags, *args, **kwargs):
+        nonlocal boot_opens
+        if os.fspath(path) == str(boot_path):
+            boot_opens += 1
+            if boot_opens == 3:
+                raise PermissionError("secret-boot-denied")
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", fail_third_boot)
+        resolution_boot = _collect(root)
+    assert boot_opens >= 3
+    assert resolution_boot["coverage"] == "UNAVAILABLE"
+    assert resolution_boot["processes"] == []
+    assert _omission_map(resolution_boot) == {"BOOT_ID_UNAVAILABLE": 1}
+
+    # Boot change during relationship resolution marks links unresolved.
+    race_root = tmp_path / "boot-resolution-race"
+    _make_boot(race_root)
+    _add_proc(race_root, 50, start="20", ppid=51, pgid=51)
+    _add_proc(race_root, 51, start="10", ppid=0, pgid=51)
+    race_boot = race_root / "sys" / "kernel" / "random" / "boot_id"
+    race_opens = 0
+
+    def change_resolution_boot(path, flags, *args, **kwargs):
+        nonlocal race_opens
+        if os.fspath(path) == str(race_boot):
+            race_opens += 1
+            if race_opens == 4:
+                raise_resource = real_open(path, flags, *args, **kwargs)
+                os.lseek(raise_resource, 0, os.SEEK_SET)
+                return raise_resource
+        return real_open(path, flags, *args, **kwargs)
+
+    # Simpler: rewrite the boot file before the relationship recheck read.
+    race_boot.write_text(BOOT_A + "\n")
+    race_opens = 0
+
+    def rewrite_boot_on_resolution(path, flags, *args, **kwargs):
+        nonlocal race_opens
+        if os.fspath(path) == str(race_boot):
+            race_opens += 1
+            if race_opens == 4:
+                race_boot.write_text(BOOT_B + "\n")
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "open", rewrite_boot_on_resolution)
+        boot_race = _collect(race_root)
+    assert race_opens >= 4
+    assert boot_race["coverage"] == "PARTIAL"
+    assert "BOOT_ID_CHANGED" in _omission_map(boot_race)
+    assert any(
+        record["relationships_complete"] is False
+        for record in boot_race["processes"]
+    )
+
+    # Budget exhaustion during a parent recheck aborts remaining links.
+    budget_root = tmp_path / "budget-resolution"
+    _make_boot(budget_root)
+    _add_proc(budget_root, 60, start="20", ppid=61, pgid=60)
+    _add_proc(budget_root, 61, start="10", ppid=0, pgid=61)
+    real_read_regular = resource_audit._ScanBudget.read_regular
+    budget_boot_reads = 0
+
+    def exhaust_boot(budget_self, path, *args, **kwargs):
+        nonlocal budget_boot_reads
+        if str(path).endswith("random/boot_id"):
+            budget_boot_reads += 1
+            if budget_boot_reads == 4:
+                raise resource_audit._BudgetExhausted("INPUT_BYTE_LIMIT")
+        return real_read_regular(budget_self, path, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit._ScanBudget, "read_regular", exhaust_boot)
+        budget_race = _collect(budget_root)
+    assert budget_boot_reads >= 4
+    assert budget_race["coverage"] == "PARTIAL"
+    assert "INPUT_BYTE_LIMIT" in _omission_map(budget_race)
+    assert "GROUP_LEADER_UNRESOLVED" in _omission_map(budget_race)
+    assert all(
+        record["relationships_complete"] is False
+        for record in budget_race["processes"]
+    )
+
+    # Unexpected resolution failure is converted to safe evidence.
+    secret = "SECRET-RESOLUTION-ERROR"
+    with monkeypatch.context() as context:
+        context.setattr(
+            resource_audit,
+            "_resolve_relationships",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError(secret)),
+        )
+        internal = _collect(root)
+    assert internal["coverage"] == "PARTIAL"
+    assert "PROC_SCAN_ERROR" in _omission_map(internal)
+    assert secret not in _compact(internal)
+
+
+def test_comparison_schema_edge_cases_and_unavailable_observations(
+    tmp_path, monkeypatch
+):
+    root, worktree = _complete_root(tmp_path, count=2)
+    observation = _collect(root, [("WORKTREE", worktree)])
+    second = copy.deepcopy(observation)
+
+    def expect_invalid(variant: object) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            compare_process_observations(variant, second)
+        assert "raw" not in str(excinfo.value)
+
+    v = copy.deepcopy(observation)
+    v["coverage"] = "UNKNOWN"
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["boot_id"] = "bad boot id"
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["coverage"] = "PARTIAL"
+    v["boot_id"] = None
+    v["omissions"] = [{"reason_code": "PROC_UNAVAILABLE", "count": 1}]
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["started_utc"] = "2025-13-99T25:61:61.000000Z"
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["limits"] = {"max_elapsed_ms": 2000}
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["limits"]["max_pids"] = True
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["omissions"] = {}
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["omissions"] = [
+        {"reason_code": f"CODE_{index:02d}", "count": 1} for index in range(33)
+    ]
+    v["coverage"] = "PARTIAL"
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["omissions"] = [{"bad": 1}]
+    v["coverage"] = "PARTIAL"
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["targets"] = {}
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["targets"] = [{"kind": "WORKTREE"}]
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["targets"] = [
+        {"kind": "BAD", "digest": "0" * 64},
+    ]
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["targets"] = observation["targets"] + [dict(observation["targets"][0])]
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"] = {}
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"] = list(reversed(v["processes"]))
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0] = "not-a-record"
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["pid"] = 0
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["start_ticks"] = "bad"
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["ppid"] = "0"
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["boot_id"] = BOOT_B
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["references_complete"] = "yes"
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["target_references"] = {}
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["target_references"] = [{"bad": 1}]
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["target_references"][0]["evidence"] = []
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["target_references"][0]["evidence"] = ["BAD"]
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["target_references"] = [
+        {"target_id": observation["targets"][0]["digest"], "evidence": ["CWD"]},
+        {"target_id": observation["targets"][0]["digest"], "evidence": ["FD"]},
+    ]
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["group_leader"] = None
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["parent"] = {"pid": 0, "boot_id": BOOT_A, "start_ticks": "1"}
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["parent"] = {
+        "pid": observation["processes"][0]["pid"],
+        "boot_id": BOOT_B,
+        "start_ticks": "1",
+    }
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["parent"] = {
+        "pid": observation["processes"][0]["pid"],
+        "boot_id": BOOT_A,
+        "start_ticks": "01",
+    }
+    expect_invalid(v)
+    v = copy.deepcopy(observation)
+    v["processes"][0]["parent"] = {
+        "pid": observation["processes"][0]["pid"],
+        "boot_id": BOOT_A,
+        "start_ticks": "1",
+        "extra": True,
+    }
+    expect_invalid(v)
+
+    # Same boot and UTC order but overlapping monotonic captures is malformed.
+    before = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        monotonic=2000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    after = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 2, tzinfo=UTC),
+    )
+    with pytest.raises(ValueError):
+        compare_process_observations(before, after)
+
+    # A valid unavailable observation remains a comparable input.
+    unavailable_root = tmp_path / "unavailable"
+    unavailable_root.mkdir()
+    unavailable = _collect(
+        unavailable_root,
+        [("WORKTREE", worktree)],
+        monotonic=3000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 3, tzinfo=UTC),
+    )
+    assert unavailable["coverage"] == "UNAVAILABLE"
+    available_before = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    compared = compare_process_observations(available_before, unavailable)
+    assert compared["coverage"] == "UNAVAILABLE"
+    assert compared["confirmed_removed"] == {}
+    baseline_key = next(iter(compared["pre_existing"]))
+    assert compared["uncertain"][baseline_key]["reason_codes"] == [
+        "BOOT_ID_UNAVAILABLE",
+        "FINAL_INCOMPLETE",
+    ]
+
+    # Omission helper ignores non-positive counts and unknown codes.
+    omissions = _Omissions()
+    omissions.add("ELAPSED_LIMIT", 0)
+    omissions.add("ELAPSED_LIMIT", -1)
+    omissions.add("ELAPSED_LIMIT", True)
+    assert not omissions
+    omissions.add("NOT_A_CODE")
+    assert omissions.as_list() == [{"reason_code": "OTHER", "count": 1}]

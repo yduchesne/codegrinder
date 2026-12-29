@@ -1,0 +1,1321 @@
+"""Private, bounded Linux process observations and deterministic comparison.
+
+This module is deliberately isolated from workflow state, fixtures, providers,
+process control and cleanup.  It returns in-memory JSON-compatible evidence
+only; it never writes files, signals processes or grants ownership/retry
+authority from an observation.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timezone
+
+
+SCHEMA_VERSION = 1
+VISIBILITY = "PRIVATE"
+
+DEFAULT_MAX_ELAPSED_MS = 2000
+DEFAULT_MAX_PIDS = 16384
+DEFAULT_MAX_RECORDS = 4096
+DEFAULT_MAX_INPUT_BYTES = 8 * 1024 * 1024
+DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024
+DEFAULT_MAX_FD_LINKS_PER_PROCESS = 64
+
+_MAX_SINGLE_READ_BYTES = 4096
+_MIN_OUTPUT_BYTES = 4096
+_MAX_OMISSION_CODES = 32
+_MAX_MONOTONIC_NS = (1 << 63) - 1
+_OUTPUT_RESERVE_BYTES = 2048
+
+TARGET_KINDS = frozenset({"WORKTREE", "CHECK_DIR"})
+COVERAGE_VALUES = frozenset({"COMPLETE", "PARTIAL", "UNAVAILABLE"})
+
+_KNOWN_EXECUTABLES = frozenset({
+    "aardvark-dns",
+    "awk",
+    "bash",
+    "cargo",
+    "cat",
+    "cc",
+    "clang",
+    "codex",
+    "conmon",
+    "curl",
+    "dash",
+    "env",
+    "fuse-overlayfs",
+    "gcc",
+    "git",
+    "grep",
+    "make",
+    "netavark",
+    "node",
+    "npm",
+    "npx",
+    "pasta",
+    "pi",
+    "pip",
+    "podman",
+    "pytest",
+    "python",
+    "python3",
+    "python3.14",
+    "rg",
+    "rootlessport",
+    "rustc",
+    "rustfs",
+    "sed",
+    "sh",
+    "sleep",
+    "slirp4netns",
+    "tail",
+    "timeout",
+    "uv",
+    "wget",
+    "zsh",
+})
+
+_BOOT_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,128}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_PID_RE = re.compile(r"^[1-9][0-9]{0,9}$")
+_DECIMAL_RE = re.compile(r"^[0-9]{1,32}$")
+_REASON_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,79}$")
+_UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$")
+
+_OBSERVATION_KEYS = frozenset({
+    "version",
+    "visibility",
+    "boot_id",
+    "started_utc",
+    "ended_utc",
+    "started_monotonic_ns",
+    "ended_monotonic_ns",
+    "limits",
+    "coverage",
+    "omissions",
+    "targets",
+    "processes",
+})
+_LIMIT_KEYS = (
+    "max_elapsed_ms",
+    "max_pids",
+    "max_records",
+    "max_input_bytes",
+    "max_output_bytes",
+    "max_fd_links_per_process",
+)
+_LIMIT_DEFAULTS = {
+    "max_elapsed_ms": DEFAULT_MAX_ELAPSED_MS,
+    "max_pids": DEFAULT_MAX_PIDS,
+    "max_records": DEFAULT_MAX_RECORDS,
+    "max_input_bytes": DEFAULT_MAX_INPUT_BYTES,
+    "max_output_bytes": DEFAULT_MAX_OUTPUT_BYTES,
+    "max_fd_links_per_process": DEFAULT_MAX_FD_LINKS_PER_PROCESS,
+}
+_PROCESS_KEYS = frozenset({
+    "pid",
+    "boot_id",
+    "start_ticks",
+    "ppid",
+    "pgid",
+    "session_id",
+    "executable",
+    "parent",
+    "group_leader",
+    "relationships_complete",
+    "target_references",
+    "references_complete",
+})
+_IDENTITY_KEYS = frozenset({"pid", "boot_id", "start_ticks"})
+_TARGET_KEYS = frozenset({"kind", "digest"})
+_OMISSION_KEYS = frozenset({"reason_code", "count"})
+_REFERENCE_KEYS = frozenset({"target_id", "evidence"})
+_EVIDENCE_VALUES = frozenset({"CWD", "FD"})
+
+# Closed, fixed omission vocabulary.  Unknown codes are folded by _Omissions.
+_OMISSION_REASONS = frozenset({
+    "ELAPSED_LIMIT",
+    "PID_LIMIT",
+    "RECORD_LIMIT",
+    "INPUT_BYTE_LIMIT",
+    "OUTPUT_BYTE_LIMIT",
+    "FD_LINK_LIMIT",
+    "PLATFORM_UNSUPPORTED",
+    "PROC_UNAVAILABLE",
+    "BOOT_ID_UNAVAILABLE",
+    "BOOT_ID_CHANGED",
+    "PID_VANISHED",
+    "STAT_READ_FAILED",
+    "STAT_MALFORMED",
+    "STAT_TOO_LARGE",
+    "STATUS_READ_FAILED",
+    "STATUS_MALFORMED",
+    "STATUS_TOO_LARGE",
+    "EXE_READ_FAILED",
+    "CWD_READ_FAILED",
+    "LINK_TOO_LARGE",
+    "FD_DIR_READ_FAILED",
+    "FD_LINK_READ_FAILED",
+    "IDENTITY_CHANGED",
+    "RELATIONSHIP_CHANGED",
+    "PARENT_UNRESOLVED",
+    "GROUP_LEADER_UNRESOLVED",
+    "PROC_SCAN_ERROR",
+    "OTHER",
+})
+
+
+class _BudgetExhausted(Exception):
+    def __init__(self, reason_code: str) -> None:
+        super().__init__(reason_code)
+        self.reason_code = reason_code
+
+
+class _ProcReadIssue(Exception):
+    def __init__(self, reason_code: str) -> None:
+        super().__init__(reason_code)
+        self.reason_code = reason_code
+
+
+class _BootChanged(Exception):
+    pass
+
+
+class _UnavailableSignal(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class ProcessAuditLimits:
+    """Bounded collection limits; only smaller positive test values are valid."""
+
+    max_elapsed_ms: int = DEFAULT_MAX_ELAPSED_MS
+    max_pids: int = DEFAULT_MAX_PIDS
+    max_records: int = DEFAULT_MAX_RECORDS
+    max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+    max_fd_links_per_process: int = DEFAULT_MAX_FD_LINKS_PER_PROCESS
+
+
+@dataclass(frozen=True)
+class ProcessAuditTarget:
+    """Explicit target directory offered for weak reference correlation."""
+
+    kind: str
+    path: str
+
+
+DEFAULT_LIMITS = ProcessAuditLimits()
+
+
+@dataclass(frozen=True)
+class _StatInfo:
+    pid: int
+    comm: str
+    ppid: int
+    pgid: int
+    session_id: int
+    start_ticks: str
+
+
+class _Omissions:
+    def __init__(self) -> None:
+        self._counts: dict[str, int] = {}
+
+    def add(self, reason_code: str, count: int = 1) -> None:
+        if type(count) is not int or count <= 0:
+            return
+        code = reason_code if reason_code in _OMISSION_REASONS else "OTHER"
+        if code in self._counts:
+            self._counts[code] += count
+            return
+        if len(self._counts) < _MAX_OMISSION_CODES:
+            self._counts[code] = count
+            return
+        if "OTHER" in self._counts:
+            self._counts["OTHER"] += count
+            return
+        victim = max(self._counts)
+        folded = self._counts.pop(victim) + count
+        self._counts["OTHER"] = folded
+
+    def as_list(self) -> list[dict]:
+        return [
+            {"reason_code": code, "count": self._counts[code]}
+            for code in sorted(self._counts)
+        ]
+
+    def __bool__(self) -> bool:
+        return bool(self._counts)
+
+
+class _ScanBudget:
+    def __init__(
+        self,
+        limits: ProcessAuditLimits,
+        monotonic_ns: Callable[[], int],
+        started_monotonic_ns: int,
+    ) -> None:
+        self.limits = limits
+        self._monotonic_ns = monotonic_ns
+        self.started_monotonic_ns = started_monotonic_ns
+        self.input_bytes = 0
+
+    def check_deadline(self) -> None:
+        now = int(self._monotonic_ns())
+        elapsed_ns = now - self.started_monotonic_ns
+        if elapsed_ns > self.limits.max_elapsed_ms * 1_000_000:
+            raise _BudgetExhausted("ELAPSED_LIMIT")
+
+    def add_input_bytes(self, size: int) -> None:
+        self.input_bytes += size
+        if self.input_bytes > self.limits.max_input_bytes:
+            raise _BudgetExhausted("INPUT_BYTE_LIMIT")
+
+    def read_regular(
+        self,
+        path: str,
+        *,
+        missing_code: str,
+        failed_code: str,
+        too_large_code: str,
+    ) -> bytes:
+        self.check_deadline()
+        fd: int | None = None
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            try:
+                fd = os.open(
+                    path,
+                    os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+                )
+            except FileNotFoundError:
+                raise _ProcReadIssue(missing_code) from None
+            except OSError:
+                raise _ProcReadIssue(failed_code) from None
+            while total <= _MAX_SINGLE_READ_BYTES:
+                cap_request = _MAX_SINGLE_READ_BYTES + 1 - total
+                remaining_global = self.limits.max_input_bytes - self.input_bytes
+                request = min(cap_request, remaining_global + 1)
+                try:
+                    chunk = os.read(fd, request)
+                except OSError:
+                    raise _ProcReadIssue(failed_code) from None
+                if not chunk:
+                    break
+                self.add_input_bytes(len(chunk))
+                total += len(chunk)
+                if total > _MAX_SINGLE_READ_BYTES:
+                    raise _ProcReadIssue(too_large_code)
+                chunks.append(chunk)
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.check_deadline()
+        return b"".join(chunks)
+
+    def read_symlink(
+        self,
+        path: str,
+        *,
+        missing_code: str,
+        failed_code: str,
+        too_large_code: str,
+    ) -> str:
+        self.check_deadline()
+        try:
+            target = os.readlink(path)
+        except FileNotFoundError:
+            raise _ProcReadIssue(missing_code) from None
+        except OSError:
+            raise _ProcReadIssue(failed_code) from None
+        if not isinstance(target, str):
+            raise _ProcReadIssue(failed_code)
+        encoded = os.fsencode(target)
+        if len(encoded) > _MAX_SINGLE_READ_BYTES:
+            raise _ProcReadIssue(too_large_code)
+        self.add_input_bytes(len(encoded))
+        self.check_deadline()
+        return target
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _format_utc(moment: datetime) -> str:
+    if not isinstance(moment, datetime) or moment.tzinfo is None:
+        raise ValueError("INVALID_CLOCK_VALUE")
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _parse_utc(value: object) -> datetime:
+    if not isinstance(value, str) or not _UTC_RE.fullmatch(value):
+        raise ValueError("INVALID_OBSERVATION")
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise ValueError("INVALID_OBSERVATION") from None
+
+
+def _validate_limits_payload(value: object) -> dict[str, int]:
+    if not isinstance(value, Mapping) or set(value) != set(_LIMIT_KEYS):
+        raise ValueError("INVALID_OBSERVATION")
+    limits: dict[str, int] = {}
+    for key in _LIMIT_KEYS:
+        item = value[key]
+        if type(item) is not int:
+            raise ValueError("INVALID_OBSERVATION")
+        maximum = _LIMIT_DEFAULTS[key]
+        minimum = _MIN_OUTPUT_BYTES if key == "max_output_bytes" else 1
+        if item < minimum or item > maximum:
+            raise ValueError("INVALID_OBSERVATION")
+        limits[key] = item
+    return limits
+
+
+def _normalize_limits(limits: object) -> ProcessAuditLimits:
+    if limits is None:
+        return ProcessAuditLimits()
+    if isinstance(limits, ProcessAuditLimits):
+        raw = {key: getattr(limits, key) for key in _LIMIT_KEYS}
+    elif isinstance(limits, Mapping):
+        if not set(limits).issubset(set(_LIMIT_KEYS)):
+            raise ValueError("INVALID_LIMIT")
+        raw = dict(_LIMIT_DEFAULTS)
+        raw.update(limits)
+    else:
+        raise ValueError("INVALID_LIMIT")
+    for key in _LIMIT_KEYS:
+        item = raw.get(key)
+        if type(item) is not int:
+            raise ValueError("INVALID_LIMIT")
+        maximum = _LIMIT_DEFAULTS[key]
+        minimum = _MIN_OUTPUT_BYTES if key == "max_output_bytes" else 1
+        if item < minimum or item > maximum:
+            raise ValueError("INVALID_LIMIT")
+    return ProcessAuditLimits(**raw)
+
+
+def _normalize_targets(
+    targets: object,
+) -> tuple[list[dict], dict[str, tuple[str, ...]]]:
+    if isinstance(targets, (str, bytes, bytearray, Mapping)) or targets is None:
+        raise ValueError("INVALID_TARGET")
+    if not isinstance(targets, Iterable):
+        raise ValueError("INVALID_TARGET")
+    iterator = iter(targets)
+    target_records: dict[str, dict] = {}
+    path_to_ids: dict[str, set[str]] = {}
+    for item in iterator:
+        if isinstance(item, ProcessAuditTarget):
+            kind = item.kind
+            raw_path = item.path
+        elif isinstance(item, Mapping):
+            if set(item) != {"kind", "path"}:
+                raise ValueError("INVALID_TARGET")
+            kind = item["kind"]
+            raw_path = item["path"]
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            kind, raw_path = item
+        else:
+            raise ValueError("INVALID_TARGET")
+        if type(kind) is not str or kind not in TARGET_KINDS:
+            raise ValueError("INVALID_TARGET_KIND")
+        if not isinstance(raw_path, (str, os.PathLike)):
+            raise ValueError("INVALID_TARGET_PATH")
+        path_text = os.fspath(raw_path)
+        if not isinstance(path_text, str) or not path_text or "\0" in path_text:
+            raise ValueError("INVALID_TARGET_PATH")
+        try:
+            canonical = os.path.realpath(os.path.abspath(path_text))
+        except (OSError, ValueError):
+            raise ValueError("INVALID_TARGET_PATH") from None
+        digest = hashlib.sha256(
+            kind.encode("ascii") + b"\0" + os.fsencode(canonical)
+        ).hexdigest()
+        target_records[digest] = {"kind": kind, "digest": digest}
+        path_to_ids.setdefault(canonical, set()).add(digest)
+    sorted_targets = sorted(
+        target_records.values(), key=lambda record: (record["kind"], record["digest"])
+    )
+    frozen_paths = {
+        path: tuple(sorted(ids)) for path, ids in path_to_ids.items()
+    }
+    return sorted_targets, frozen_paths
+
+
+def _parse_boot_id(raw: bytes) -> str:
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise _ProcReadIssue("BOOT_ID_UNAVAILABLE") from None
+    value = text.strip()
+    if not value or not _BOOT_ID_RE.fullmatch(value):
+        raise _ProcReadIssue("BOOT_ID_UNAVAILABLE")
+    return value
+
+
+def _parse_nonnegative_int(value: str) -> int:
+    if not value or not value.isascii() or not value.isdigit():
+        raise ValueError("INVALID_NUMBER")
+    return int(value)
+
+
+def _parse_stat(raw: bytes, expected_pid: int) -> _StatInfo:
+    text = raw.decode("utf-8", errors="replace")
+    close = text.rfind(")")
+    open_pos = text.find("(")
+    if close <= open_pos or open_pos <= 0 or close + 1 >= len(text) or text[close + 1] != " ":
+        raise _ProcReadIssue("STAT_MALFORMED")
+    pid_text = text[:open_pos].strip()
+    if not _PID_RE.fullmatch(pid_text):
+        raise _ProcReadIssue("STAT_MALFORMED")
+    pid = int(pid_text)
+    if pid != expected_pid:
+        raise _ProcReadIssue("STAT_MALFORMED")
+    comm = text[open_pos + 1:close]
+    fields = text[close + 2:].split()
+    if len(fields) < 20:
+        raise _ProcReadIssue("STAT_MALFORMED")
+    state = fields[0]
+    if len(state) != 1 or not state.isalpha():
+        raise _ProcReadIssue("STAT_MALFORMED")
+    try:
+        ppid = _parse_nonnegative_int(fields[1])
+        pgid = _parse_nonnegative_int(fields[2])
+        session_id = _parse_nonnegative_int(fields[3])
+        start_number = _parse_nonnegative_int(fields[19])
+    except ValueError:
+        raise _ProcReadIssue("STAT_MALFORMED") from None
+    return _StatInfo(pid, comm, ppid, pgid, session_id, str(start_number))
+
+
+def _parse_effective_uid(raw: bytes) -> int:
+    text = raw.decode("utf-8", errors="replace")
+    found: int | None = None
+    for line in text.splitlines():
+        if line.startswith("Uid:"):
+            if found is not None:
+                raise _ProcReadIssue("STATUS_MALFORMED")
+            parts = line[4:].split()
+            if len(parts) != 4:
+                raise _ProcReadIssue("STATUS_MALFORMED")
+            try:
+                values = [_parse_nonnegative_int(part) for part in parts]
+            except ValueError:
+                raise _ProcReadIssue("STATUS_MALFORMED") from None
+            found = values[1]
+    if found is None:
+        raise _ProcReadIssue("STATUS_MALFORMED")
+    return found
+
+
+def _classify_executable(exe_target: str | None, comm: str) -> str:
+    if exe_target is not None:
+        name = exe_target.rsplit("/", 1)[-1]
+        return name if name in _KNOWN_EXECUTABLES else "UNKNOWN"
+    return comm if comm in _KNOWN_EXECUTABLES else "UNKNOWN"
+
+
+def _list_fd_names(
+    budget: _ScanBudget,
+    fd_dir: str,
+    max_fd_links: int,
+) -> list[str]:
+    budget.check_deadline()
+    names: list[str] = []
+    seen = 0
+    try:
+        with os.scandir(fd_dir) as entries:
+            for entry in entries:
+                seen += 1
+                name = entry.name
+                if isinstance(name, str) and name.isascii() and name.isdigit() and str(int(name)) == name:
+                    names.append(name)
+                if seen >= max_fd_links + 1:
+                    break
+    except FileNotFoundError:
+        raise _ProcReadIssue("FD_DIR_READ_FAILED") from None
+    except OSError:
+        raise _ProcReadIssue("FD_DIR_READ_FAILED") from None
+    budget.check_deadline()
+    names.sort(key=int)
+    return names
+
+
+def _identity_record(pid: int, boot_id: str, start_ticks: str) -> dict:
+    return {"pid": pid, "boot_id": boot_id, "start_ticks": start_ticks}
+
+
+def _record_sort_key(record: dict) -> tuple[int, str, str]:
+    return (record["pid"], record["boot_id"], record["start_ticks"])
+
+
+def _identity_key(record: Mapping) -> str:
+    return f"{record['pid']}:{record['boot_id']}:{record['start_ticks']}"
+
+
+def collect_linux_processes(
+    targets: object,
+    limits: object = None,
+    *,
+    proc_root: str | os.PathLike = "/proc",
+    monotonic_ns: Callable[[], int] = time.monotonic_ns,
+    utc_now: Callable[[], datetime] = _utc_now,
+) -> dict:
+    """Read one bounded, private observation of local-account Linux processes.
+
+    Invalid caller targets or limits raise ValueError before any proc read.
+    Every runtime read/enumeration failure produces bounded incomplete evidence.
+    """
+    normalized_limits = _normalize_limits(limits)
+    normalized_targets, target_paths = _normalize_targets(targets)
+    proc_root_text = os.fspath(proc_root)
+    if not isinstance(proc_root_text, str) or not proc_root_text:
+        raise ValueError("INVALID_PROC_ROOT")
+    limits_dict = {
+        key: getattr(normalized_limits, key) for key in _LIMIT_KEYS
+    }
+
+    # Reserve envelope and omission room before touching procfs.
+    envelope_probe = {
+        "version": SCHEMA_VERSION,
+        "visibility": VISIBILITY,
+        "boot_id": "x" * 128,
+        "started_utc": "9999-12-31T23:59:59.999999Z",
+        "ended_utc": "9999-12-31T23:59:59.999999Z",
+        "started_monotonic_ns": _MAX_MONOTONIC_NS,
+        "ended_monotonic_ns": _MAX_MONOTONIC_NS,
+        "limits": limits_dict,
+        "coverage": "UNAVAILABLE",
+        "omissions": [],
+        "targets": normalized_targets,
+        "processes": [],
+    }
+    if (
+        len(json.dumps(envelope_probe, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
+        + _OUTPUT_RESERVE_BYTES
+        > normalized_limits.max_output_bytes
+    ):
+        raise ValueError("OUTPUT_LIMIT_BELOW_ENVELOPE")
+
+    started_monotonic_ns = int(monotonic_ns())
+    started_utc = _format_utc(utc_now())
+    budget = _ScanBudget(normalized_limits, monotonic_ns, started_monotonic_ns)
+    omissions = _Omissions()
+    records: list[dict] = []
+    unavailable = False
+    boot_id: str | None = None
+    boot_path = os.path.join(proc_root_text, "sys", "kernel", "random", "boot_id")
+
+    def scan() -> None:
+        nonlocal unavailable, boot_id
+        if not sys.platform.startswith("linux"):
+            unavailable = True
+            omissions.add("PLATFORM_UNSUPPORTED")
+            return
+        try:
+            raw_boot = budget.read_regular(
+                boot_path,
+                missing_code="BOOT_ID_UNAVAILABLE",
+                failed_code="BOOT_ID_UNAVAILABLE",
+                too_large_code="BOOT_ID_UNAVAILABLE",
+            )
+            boot_id = _parse_boot_id(raw_boot)
+        except _ProcReadIssue as issue:
+            unavailable = True
+            omissions.add(issue.reason_code)
+            return
+        except _BudgetExhausted as issue:
+            unavailable = True
+            omissions.add(issue.reason_code)
+            return
+
+        try:
+            budget.check_deadline()
+            names = os.listdir(proc_root_text)
+            budget.check_deadline()
+        except _BudgetExhausted as issue:
+            unavailable = True
+            omissions.add(issue.reason_code)
+            return
+        except OSError:
+            unavailable = True
+            omissions.add("PROC_UNAVAILABLE")
+            return
+
+        pids: list[int] = []
+        for name in names:
+            if (
+                isinstance(name, str)
+                and name.isascii()
+                and name.isdigit()
+                and name != "0"
+                and str(int(name)) == name
+            ):
+                pids.append(int(name))
+        pids.sort()
+        if len(pids) > normalized_limits.max_pids:
+            omissions.add("PID_LIMIT", len(pids) - normalized_limits.max_pids)
+            pids = pids[:normalized_limits.max_pids]
+
+        local_uid = os.geteuid()
+        stop_scan = False
+        for pid in pids:
+            if stop_scan:
+                break
+            pid_dir = os.path.join(proc_root_text, str(pid))
+            try:
+                budget.check_deadline()
+                raw_stat1 = budget.read_regular(
+                    os.path.join(pid_dir, "stat"),
+                    missing_code="PID_VANISHED",
+                    failed_code="STAT_READ_FAILED",
+                    too_large_code="STAT_TOO_LARGE",
+                )
+                stat1 = _parse_stat(raw_stat1, pid)
+                raw_status = budget.read_regular(
+                    os.path.join(pid_dir, "status"),
+                    missing_code="PID_VANISHED",
+                    failed_code="STATUS_READ_FAILED",
+                    too_large_code="STATUS_TOO_LARGE",
+                )
+                effective_uid = _parse_effective_uid(raw_status)
+                if effective_uid != local_uid:
+                    continue
+
+                exe_target: str | None = None
+                try:
+                    exe_target = budget.read_symlink(
+                        os.path.join(pid_dir, "exe"),
+                        missing_code="EXE_READ_FAILED",
+                        failed_code="EXE_READ_FAILED",
+                        too_large_code="LINK_TOO_LARGE",
+                    )
+                except _ProcReadIssue as issue:
+                    omissions.add(issue.reason_code)
+                executable = _classify_executable(exe_target, stat1.comm)
+                exe_target = None
+
+                references_complete = True
+                evidence_by_target: dict[str, set[str]] = {}
+                try:
+                    cwd_target = budget.read_symlink(
+                        os.path.join(pid_dir, "cwd"),
+                        missing_code="CWD_READ_FAILED",
+                        failed_code="CWD_READ_FAILED",
+                        too_large_code="LINK_TOO_LARGE",
+                    )
+                except _ProcReadIssue as issue:
+                    references_complete = False
+                    omissions.add(issue.reason_code)
+                else:
+                    for target_id in target_paths.get(cwd_target, ()):
+                        evidence_by_target.setdefault(target_id, set()).add("CWD")
+                    cwd_target = ""
+
+                fd_dir = os.path.join(pid_dir, "fd")
+                try:
+                    fd_names = _list_fd_names(
+                        budget, fd_dir, normalized_limits.max_fd_links_per_process
+                    )
+                except _ProcReadIssue as issue:
+                    references_complete = False
+                    omissions.add(issue.reason_code)
+                    fd_names = []
+                else:
+                    if len(fd_names) > normalized_limits.max_fd_links_per_process:
+                        references_complete = False
+                        omissions.add("FD_LINK_LIMIT")
+                        fd_names = fd_names[:normalized_limits.max_fd_links_per_process]
+                    for fd_name in fd_names:
+                        try:
+                            fd_target = budget.read_symlink(
+                                os.path.join(fd_dir, fd_name),
+                                missing_code="FD_LINK_READ_FAILED",
+                                failed_code="FD_LINK_READ_FAILED",
+                                too_large_code="LINK_TOO_LARGE",
+                            )
+                        except _ProcReadIssue as issue:
+                            references_complete = False
+                            omissions.add(issue.reason_code)
+                            continue
+                        for target_id in target_paths.get(fd_target, ()):
+                            evidence_by_target.setdefault(target_id, set()).add("FD")
+                        fd_target = ""
+                target_references = [
+                    {"target_id": target_id, "evidence": sorted(values)}
+                    for target_id, values in sorted(evidence_by_target.items())
+                ]
+
+                raw_boot2 = budget.read_regular(
+                    boot_path,
+                    missing_code="BOOT_ID_UNAVAILABLE",
+                    failed_code="BOOT_ID_UNAVAILABLE",
+                    too_large_code="BOOT_ID_UNAVAILABLE",
+                )
+                current_boot = _parse_boot_id(raw_boot2)
+                if current_boot != boot_id:
+                    omissions.add("BOOT_ID_CHANGED")
+                    stop_scan = True
+                    continue
+
+                raw_stat2 = budget.read_regular(
+                    os.path.join(pid_dir, "stat"),
+                    missing_code="PID_VANISHED",
+                    failed_code="STAT_READ_FAILED",
+                    too_large_code="STAT_TOO_LARGE",
+                )
+                stat2 = _parse_stat(raw_stat2, pid)
+                if stat2.start_ticks != stat1.start_ticks:
+                    omissions.add("IDENTITY_CHANGED")
+                    continue
+
+                relationship_unstable = (
+                    stat2.ppid != stat1.ppid
+                    or stat2.pgid != stat1.pgid
+                    or stat2.session_id != stat1.session_id
+                )
+                if relationship_unstable:
+                    omissions.add("RELATIONSHIP_CHANGED")
+                if len(records) >= normalized_limits.max_records:
+                    omissions.add("RECORD_LIMIT")
+                    stop_scan = True
+                    continue
+                records.append({
+                    "pid": pid,
+                    "boot_id": boot_id,
+                    "start_ticks": stat2.start_ticks,
+                    "ppid": stat2.ppid,
+                    "pgid": stat2.pgid,
+                    "session_id": stat2.session_id,
+                    "executable": executable,
+                    "parent": None,
+                    "group_leader": None,
+                    "relationships_complete": False,
+                    "target_references": target_references,
+                    "references_complete": references_complete,
+                    "_unstable": relationship_unstable,
+                })
+            except _BudgetExhausted as issue:
+                omissions.add(issue.reason_code)
+                stop_scan = True
+            except _ProcReadIssue as issue:
+                omissions.add(issue.reason_code)
+                if issue.reason_code == "BOOT_ID_UNAVAILABLE":
+                    unavailable = True
+                    stop_scan = True
+            except Exception:
+                omissions.add("PROC_SCAN_ERROR")
+                stop_scan = True
+
+        if unavailable or not records:
+            return
+        _resolve_relationships(
+            records,
+            budget=budget,
+            proc_root_text=proc_root_text,
+            boot_path=boot_path,
+            boot_id=boot_id,
+            omissions=omissions,
+        )
+
+    try:
+        scan()
+    except _BudgetExhausted as issue:
+        omissions.add(issue.reason_code)
+    except _UnavailableSignal:
+        unavailable = True
+        omissions.add("BOOT_ID_UNAVAILABLE")
+    except Exception:
+        omissions.add("PROC_SCAN_ERROR")
+        if boot_id is None:
+            unavailable = True
+    finally:
+        ended_monotonic_ns = int(monotonic_ns())
+        ended_utc = _format_utc(utc_now())
+
+    for record in records:
+        record.pop("_unstable", None)
+    records.sort(key=_record_sort_key)
+
+    if unavailable:
+        coverage = "UNAVAILABLE"
+        records = []
+    elif omissions or any(
+        not record["relationships_complete"] or not record["references_complete"]
+        for record in records
+    ):
+        coverage = "PARTIAL"
+    else:
+        coverage = "COMPLETE"
+
+    observation = {
+        "version": SCHEMA_VERSION,
+        "visibility": VISIBILITY,
+        "boot_id": boot_id,
+        "started_utc": started_utc,
+        "ended_utc": ended_utc,
+        "started_monotonic_ns": started_monotonic_ns,
+        "ended_monotonic_ns": ended_monotonic_ns,
+        "limits": limits_dict,
+        "coverage": coverage,
+        "omissions": omissions.as_list(),
+        "targets": normalized_targets,
+        "processes": records,
+    }
+    return _fit_output_budget(observation, omissions, normalized_limits.max_output_bytes)
+
+
+def _resolve_relationships(
+    records: list[dict],
+    *,
+    budget: _ScanBudget,
+    proc_root_text: str,
+    boot_path: str,
+    boot_id: str,
+    omissions: _Omissions,
+) -> None:
+    observed_by_pid = {record["pid"]: record for record in records}
+    rechecked: dict[int, dict | None] = {}
+
+    def fresh_identity(target_pid: int) -> dict | None:
+        if target_pid in rechecked:
+            return rechecked[target_pid]
+        target = observed_by_pid.get(target_pid)
+        if target is None:
+            rechecked[target_pid] = None
+            return None
+        try:
+            raw_boot = budget.read_regular(
+                boot_path,
+                missing_code="BOOT_ID_UNAVAILABLE",
+                failed_code="BOOT_ID_UNAVAILABLE",
+                too_large_code="BOOT_ID_UNAVAILABLE",
+            )
+            current_boot = _parse_boot_id(raw_boot)
+        except _ProcReadIssue:
+            raise _UnavailableSignal() from None
+        if current_boot != boot_id:
+            raise _BootChanged()
+        try:
+            raw_stat = budget.read_regular(
+                os.path.join(proc_root_text, str(target_pid), "stat"),
+                missing_code="PID_VANISHED",
+                failed_code="STAT_READ_FAILED",
+                too_large_code="STAT_TOO_LARGE",
+            )
+            current = _parse_stat(raw_stat, target_pid)
+        except _ProcReadIssue:
+            rechecked[target_pid] = None
+            return None
+        if current.start_ticks != target["start_ticks"]:
+            rechecked[target_pid] = None
+            return None
+        identity = _identity_record(target_pid, boot_id, target["start_ticks"])
+        rechecked[target_pid] = identity
+        return identity
+
+    def mark_unresolved(record: dict) -> None:
+        if record["ppid"] > 0 and record["parent"] is None:
+            omissions.add("PARENT_UNRESOLVED")
+        if record["pgid"] > 0 and record["group_leader"] is None:
+            omissions.add("GROUP_LEADER_UNRESOLVED")
+        record["relationships_complete"] = False
+
+    aborted = False
+    for record in records:
+        if aborted:
+            mark_unresolved(record)
+            continue
+        if record.get("_unstable"):
+            mark_unresolved(record)
+            continue
+        complete = True
+        ppid = record["ppid"]
+        if ppid > 0:
+            if ppid == record["pid"]:
+                complete = False
+                omissions.add("PARENT_UNRESOLVED")
+            else:
+                try:
+                    parent = fresh_identity(ppid)
+                except _BudgetExhausted as issue:
+                    omissions.add(issue.reason_code)
+                    aborted = True
+                    complete = False
+                    parent = None
+                except _BootChanged:
+                    omissions.add("BOOT_ID_CHANGED")
+                    aborted = True
+                    complete = False
+                    parent = None
+                except _UnavailableSignal:
+                    raise
+                if parent is None:
+                    complete = False
+                    omissions.add("PARENT_UNRESOLVED")
+                else:
+                    record["parent"] = parent
+        pgid = record["pgid"]
+        if pgid > 0:
+            if aborted:
+                complete = False
+                omissions.add("GROUP_LEADER_UNRESOLVED")
+            else:
+                try:
+                    leader = fresh_identity(pgid)
+                except _BudgetExhausted as issue:
+                    omissions.add(issue.reason_code)
+                    aborted = True
+                    complete = False
+                    leader = None
+                except _BootChanged:
+                    omissions.add("BOOT_ID_CHANGED")
+                    aborted = True
+                    complete = False
+                    leader = None
+                except _UnavailableSignal:
+                    raise
+                if leader is None:
+                    complete = False
+                    omissions.add("GROUP_LEADER_UNRESOLVED")
+                else:
+                    record["group_leader"] = leader
+        record["relationships_complete"] = complete
+
+
+def _fit_output_budget(
+    observation: dict,
+    omissions: _Omissions,
+    max_output_bytes: int,
+) -> dict:
+    def size(value: object) -> int:
+        return len(
+            json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        )
+
+    while size(observation) > max_output_bytes and observation["processes"]:
+        observation["processes"].pop()
+        observation["coverage"] = "PARTIAL"
+        omissions.add("OUTPUT_BYTE_LIMIT")
+        observation["omissions"] = omissions.as_list()
+    if size(observation) > max_output_bytes:
+        observation["coverage"] = "UNAVAILABLE"
+        observation["processes"] = []
+        observation["omissions"] = []
+    return observation
+
+
+def _validate_observation(observation: object) -> dict:
+    if not isinstance(observation, dict) or set(observation) != _OBSERVATION_KEYS:
+        raise ValueError("INVALID_OBSERVATION")
+    if type(observation["version"]) is not int or observation["version"] != SCHEMA_VERSION:
+        raise ValueError("INVALID_OBSERVATION")
+    if observation["visibility"] != VISIBILITY:
+        raise ValueError("INVALID_OBSERVATION")
+    coverage = observation["coverage"]
+    if coverage not in COVERAGE_VALUES:
+        raise ValueError("INVALID_OBSERVATION")
+    boot_id = observation["boot_id"]
+    if boot_id is not None:
+        if not isinstance(boot_id, str) or not _BOOT_ID_RE.fullmatch(boot_id):
+            raise ValueError("INVALID_OBSERVATION")
+    if coverage != "UNAVAILABLE" and boot_id is None:
+        raise ValueError("INVALID_OBSERVATION")
+    started_utc = _parse_utc(observation["started_utc"])
+    ended_utc = _parse_utc(observation["ended_utc"])
+    if ended_utc < started_utc:
+        raise ValueError("INVALID_OBSERVATION")
+    started_mono = observation["started_monotonic_ns"]
+    ended_mono = observation["ended_monotonic_ns"]
+    for value in (started_mono, ended_mono):
+        if type(value) is not int or value < 0 or value > _MAX_MONOTONIC_NS:
+            raise ValueError("INVALID_OBSERVATION")
+    if ended_mono < started_mono:
+        raise ValueError("INVALID_OBSERVATION")
+    limits = _validate_limits_payload(observation["limits"])
+
+    omissions = observation["omissions"]
+    if not isinstance(omissions, list) or len(omissions) > _MAX_OMISSION_CODES:
+        raise ValueError("INVALID_OBSERVATION")
+    omission_codes: list[str] = []
+    for entry in omissions:
+        if not isinstance(entry, dict) or set(entry) != _OMISSION_KEYS:
+            raise ValueError("INVALID_OBSERVATION")
+        code = entry["reason_code"]
+        count = entry["count"]
+        if (
+            not isinstance(code, str)
+            or not _REASON_CODE_RE.fullmatch(code)
+            or type(count) is not int
+            or count < 1
+        ):
+            raise ValueError("INVALID_OBSERVATION")
+        omission_codes.append(code)
+    if omission_codes != sorted(set(omission_codes)):
+        raise ValueError("INVALID_OBSERVATION")
+
+    targets = observation["targets"]
+    if not isinstance(targets, list):
+        raise ValueError("INVALID_OBSERVATION")
+    target_order: list[tuple[str, str]] = []
+    target_ids: set[str] = set()
+    for entry in targets:
+        if not isinstance(entry, dict) or set(entry) != _TARGET_KEYS:
+            raise ValueError("INVALID_OBSERVATION")
+        kind = entry["kind"]
+        digest = entry["digest"]
+        if (
+            not isinstance(kind, str)
+            or kind not in TARGET_KINDS
+            or not isinstance(digest, str)
+            or not _SHA256_RE.fullmatch(digest)
+            or digest in target_ids
+        ):
+            raise ValueError("INVALID_OBSERVATION")
+        target_ids.add(digest)
+        target_order.append((kind, digest))
+    if target_order != sorted(target_order):
+        raise ValueError("INVALID_OBSERVATION")
+
+    processes = observation["processes"]
+    if not isinstance(processes, list) or len(processes) > limits["max_records"]:
+        raise ValueError("INVALID_OBSERVATION")
+    if coverage == "UNAVAILABLE" and processes:
+        raise ValueError("INVALID_OBSERVATION")
+
+    identities: set[tuple[int, str, str]] = set()
+    order: list[tuple[int, str, str]] = []
+    for record in processes:
+        parsed = _validate_process(record, boot_id, target_ids)
+        identity = parsed["identity"]
+        if identity in identities:
+            raise ValueError("INVALID_OBSERVATION")
+        identities.add(identity)
+        order.append(identity)
+    if order != sorted(order):
+        raise ValueError("INVALID_OBSERVATION")
+    for record in processes:
+        for link in ("parent", "group_leader"):
+            identity = record[link]
+            if identity is not None:
+                key = (identity["pid"], identity["boot_id"], identity["start_ticks"])
+                if key not in identities:
+                    raise ValueError("INVALID_OBSERVATION")
+        if record["parent"] is not None and record["parent"]["pid"] != record["ppid"]:
+            raise ValueError("INVALID_OBSERVATION")
+        if record["group_leader"] is not None and record["group_leader"]["pid"] != record["pgid"]:
+            raise ValueError("INVALID_OBSERVATION")
+        if record["relationships_complete"]:
+            if record["ppid"] > 0 and (
+                record["parent"] is None or record["ppid"] == record["pid"]
+            ):
+                raise ValueError("INVALID_OBSERVATION")
+            if record["pgid"] > 0 and record["group_leader"] is None:
+                raise ValueError("INVALID_OBSERVATION")
+    if coverage == "COMPLETE":
+        if omissions or any(
+            not record["relationships_complete"] or not record["references_complete"]
+            for record in processes
+        ):
+            raise ValueError("INVALID_OBSERVATION")
+    if coverage == "PARTIAL" and not omissions:
+        raise ValueError("INVALID_OBSERVATION")
+    return observation
+
+
+def _validate_identity(value: object, boot_id: object) -> dict:
+    if not isinstance(value, dict) or set(value) != _IDENTITY_KEYS:
+        raise ValueError("INVALID_OBSERVATION")
+    pid = value["pid"]
+    link_boot = value["boot_id"]
+    start = value["start_ticks"]
+    if type(pid) is not int or pid <= 0 or pid > (1 << 31) - 1:
+        raise ValueError("INVALID_OBSERVATION")
+    if not isinstance(link_boot, str) or not _BOOT_ID_RE.fullmatch(link_boot):
+        raise ValueError("INVALID_OBSERVATION")
+    if boot_id is not None and link_boot != boot_id:
+        raise ValueError("INVALID_OBSERVATION")
+    if not isinstance(start, str) or not _DECIMAL_RE.fullmatch(start):
+        raise ValueError("INVALID_OBSERVATION")
+    if len(start) > 1 and start.startswith("0"):
+        raise ValueError("INVALID_OBSERVATION")
+    return value
+
+
+def _validate_process(
+    record: object,
+    boot_id: object,
+    target_ids: set[str],
+) -> dict:
+    if not isinstance(record, dict) or set(record) != _PROCESS_KEYS:
+        raise ValueError("INVALID_OBSERVATION")
+    pid = record["pid"]
+    if type(pid) is not int or pid <= 0 or pid > (1 << 31) - 1:
+        raise ValueError("INVALID_OBSERVATION")
+    start = record["start_ticks"]
+    if not isinstance(start, str) or not _DECIMAL_RE.fullmatch(start):
+        raise ValueError("INVALID_OBSERVATION")
+    if len(start) > 1 and start.startswith("0"):
+        raise ValueError("INVALID_OBSERVATION")
+    for field in ("ppid", "pgid", "session_id"):
+        number = record[field]
+        if type(number) is not int or number < 0 or number > (1 << 31) - 1:
+            raise ValueError("INVALID_OBSERVATION")
+    executable = record["executable"]
+    if not isinstance(executable, str) or (
+        executable != "UNKNOWN" and executable not in _KNOWN_EXECUTABLES
+    ):
+        raise ValueError("INVALID_OBSERVATION")
+    if boot_id is not None and record["boot_id"] != boot_id:
+        raise ValueError("INVALID_OBSERVATION")
+    _validate_identity(
+        {"pid": pid, "boot_id": record["boot_id"], "start_ticks": start},
+        boot_id,
+    )
+    for link in ("parent", "group_leader"):
+        if record[link] is not None:
+            _validate_identity(record[link], boot_id)
+    for flag in ("relationships_complete", "references_complete"):
+        if type(record[flag]) is not bool:
+            raise ValueError("INVALID_OBSERVATION")
+    refs = record["target_references"]
+    if not isinstance(refs, list):
+        raise ValueError("INVALID_OBSERVATION")
+    ref_order: list[str] = []
+    for ref in refs:
+        if not isinstance(ref, dict) or set(ref) != _REFERENCE_KEYS:
+            raise ValueError("INVALID_OBSERVATION")
+        target_id = ref["target_id"]
+        evidence = ref["evidence"]
+        if not isinstance(target_id, str) or target_id not in target_ids:
+            raise ValueError("INVALID_OBSERVATION")
+        if not isinstance(evidence, list) or not evidence:
+            raise ValueError("INVALID_OBSERVATION")
+        if any(
+            not isinstance(item, str) or item not in _EVIDENCE_VALUES
+            for item in evidence
+        ):
+            raise ValueError("INVALID_OBSERVATION")
+        if evidence != sorted(set(evidence)):
+            raise ValueError("INVALID_OBSERVATION")
+        ref_order.append(target_id)
+    if ref_order != sorted(set(ref_order)):
+        raise ValueError("INVALID_OBSERVATION")
+    return {"identity": (pid, record["boot_id"], start)}
+
+
+def compare_process_observations(before: object, after: object) -> dict:
+    """Compare two validated private observations without reads or side effects."""
+    before_obs = _validate_observation(before)
+    after_obs = _validate_observation(after)
+    before_start = _parse_utc(before_obs["started_utc"])
+    after_start = _parse_utc(after_obs["started_utc"])
+    before_end = _parse_utc(before_obs["ended_utc"])
+    if after_start < before_start or before_end > after_start:
+        raise ValueError("INVALID_OBSERVATION")
+    same_boot = (
+        before_obs["boot_id"] is not None
+        and before_obs["boot_id"] == after_obs["boot_id"]
+    )
+    if same_boot and before_obs["ended_monotonic_ns"] > after_obs["started_monotonic_ns"]:
+        raise ValueError("INVALID_OBSERVATION")
+    targets_match = before_obs["targets"] == after_obs["targets"]
+    before_complete = before_obs["coverage"] == "COMPLETE"
+    after_complete = after_obs["coverage"] == "COMPLETE"
+    before_map = {_identity_key(record): record for record in before_obs["processes"]}
+    after_map = {_identity_key(record): record for record in after_obs["processes"]}
+    after_by_pid: dict[int, list[dict]] = {}
+    for record in after_obs["processes"]:
+        after_by_pid.setdefault(record["pid"], []).append(record)
+
+    pre_existing: dict[str, dict] = {}
+    surviving: dict[str, dict] = {}
+    newly_observed: dict[str, dict] = {}
+    confirmed_removed: dict[str, dict] = {}
+    uncertain: dict[str, dict] = {}
+
+    for key in sorted(before_map):
+        before_record = before_map[key]
+        pre_existing[key] = copy.deepcopy(before_record)
+        if key in after_map:
+            surviving[key] = copy.deepcopy(after_map[key])
+            continue
+        reasons: list[str] = []
+        if not before_complete:
+            reasons.append("BASELINE_INCOMPLETE")
+        if not after_complete:
+            reasons.append("FINAL_INCOMPLETE")
+        if before_obs["boot_id"] is None or after_obs["boot_id"] is None:
+            reasons.append("BOOT_ID_UNAVAILABLE")
+        elif before_obs["boot_id"] != after_obs["boot_id"]:
+            reasons.append("BOOT_ID_CHANGED")
+        if not targets_match:
+            reasons.append("TARGET_SET_CHANGED")
+        pid = before_record["pid"]
+        reused = same_boot and any(
+            _identity_key(candidate) != key for candidate in after_by_pid.get(pid, [])
+        )
+        if reused:
+            reasons.append("PID_REUSED")
+        if reasons:
+            uncertain[key] = {
+                "before": copy.deepcopy(before_record),
+                "after": None,
+                "reason_codes": sorted(set(reasons)),
+            }
+        else:
+            confirmed_removed[key] = copy.deepcopy(before_record)
+
+    for key in sorted(after_map):
+        if key in before_map:
+            continue
+        after_record = after_map[key]
+        newly_observed[key] = copy.deepcopy(after_record)
+        reasons = []
+        if not before_complete:
+            reasons.append("BASELINE_INCOMPLETE")
+        if reasons:
+            uncertain[key] = {
+                "before": None,
+                "after": copy.deepcopy(after_record),
+                "reason_codes": sorted(set(reasons)),
+            }
+
+    if before_obs["coverage"] == "UNAVAILABLE" or after_obs["coverage"] == "UNAVAILABLE":
+        overall_coverage = "UNAVAILABLE"
+    elif (
+        before_complete
+        and after_complete
+        and same_boot
+        and targets_match
+        and not uncertain
+    ):
+        overall_coverage = "COMPLETE"
+    else:
+        overall_coverage = "PARTIAL"
+
+    return {
+        "version": SCHEMA_VERSION,
+        "visibility": VISIBILITY,
+        "coverage": overall_coverage,
+        "pre_existing": pre_existing,
+        "surviving": surviving,
+        "newly_observed": newly_observed,
+        "confirmed_removed": confirmed_removed,
+        "uncertain": uncertain,
+    }
