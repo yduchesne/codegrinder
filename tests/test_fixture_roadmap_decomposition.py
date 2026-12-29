@@ -6,9 +6,10 @@ from pathlib import Path
 import pytest
 
 from codegrinder import roadmap_amendment as amend
-from codegrinder.engine import validate_roadmap
-from codegrinder.roadmap import parse_roadmap, roadmap_definition_sha256
+from codegrinder.engine import StopWorkflow, validate_paths, validate_roadmap
+from codegrinder.roadmap import is_host_only_check, parse_roadmap, roadmap_definition_sha256
 from codegrinder.roadmap_decomposition import validate
+from codegrinder.selection import SequentialPRSelector
 
 ROOT = Path(__file__).resolve().parents[1] / "docs" / "roadmap" / "fixtures"
 
@@ -145,7 +146,12 @@ def test_fixture_r3_decomposition_manifest_and_live_roadmap():
     saved = copy.deepcopy(state)
     approval = validate(old, new, state, pid, (ROOT / "decomposition-06-b.json").read_bytes())
     assert approval["from_definition_sha256"] == roadmap_definition_sha256(old)
-    assert approval["to_definition_sha256"] == roadmap_definition_sha256(new) == roadmap_definition_sha256(live)
+    # The approved r3 contract must still match every entry through 06-C.
+    # Only the revision name and the two follow-up entries are new in r4.
+    assert live["revision"] == "fixtures-r4"
+    assert live["merge_mode"] == new["merge_mode"]
+    historical = dict(live, revision=new["revision"], prs=live["prs"][:-2])
+    assert approval["to_definition_sha256"] == roadmap_definition_sha256(new) == roadmap_definition_sha256(historical)
     assert state == saved
     assert [pr["id"] for pr in new["prs"]] == [pr["id"] for pr in prefix] + [pid, "FIXTURE-06-C"]
     assert [pr["status"] for pr in new["prs"]] == ["DONE"] * len(prefix) + ["PENDING", "PENDING"]
@@ -156,3 +162,33 @@ def test_fixture_r3_decomposition_manifest_and_live_roadmap():
         assert part["checks"] == old["prs"][-1]["checks"]
         assert part["allowed_paths"] == old["prs"][-1]["allowed_paths"]
     assert live["required_checks"] == old["required_checks"] == ["quality"]
+
+
+def test_fixture_r4_followups_preserve_gates_and_wait_for_verified_predecessors():
+    live = parse_roadmap((ROOT / "ROADMAP.md").read_text(encoding="utf-8"))
+    validate_roadmap(live)
+    admission, audit, recovery = live["prs"][-3:]
+    assert [pr["id"] for pr in (admission, audit, recovery)] == ["FIXTURE-06-C", "FIXTURE-07", "FIXTURE-08"]
+    assert audit["depends_on"] == [admission["id"]]
+    assert recovery["depends_on"] == [audit["id"]]
+    for pr in (audit, recovery):
+        assert pr["checks"] == admission["checks"]
+        assert sum(map(is_host_only_check, pr["checks"])) == 3
+        assert not pr.get("fixtures")
+        for protected in ("docs/roadmap/fixtures/ROADMAP.md", "docs/FIXTURE_ARCHITECTURE.md", "grind.toml"):
+            with pytest.raises(StopWorkflow, match="SCOPE_VIOLATION"):
+                validate_paths({protected}, pr["allowed_paths"])
+
+    # Simulate scheduling after merge reconciliation, independent of the
+    # current status annotations. The runner rechecks real evidence at run time.
+    prs = copy.deepcopy(live["prs"])
+    for pr in prs[-3:]:
+        pr["status"] = "PENDING"
+    entries = {pr["id"]: {"stage": "DONE"} for pr in prs[:-3]}
+    selector = SequentialPRSelector()
+    for pr in prs[-3:]:
+        assert selector.next_pr(prs, entries) == pr
+        entries[pr["id"]] = {"stage": "WAIT_MERGE"}
+        assert selector.next_pr(prs, entries) == pr
+        entries[pr["id"]] = {"stage": "DONE"}
+    assert selector.next_pr(prs, entries) is None
