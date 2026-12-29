@@ -466,7 +466,9 @@ class DefaultOrchestrator:
             *guide_selection.manifest(),
         ]
         self.pending_roadmap_amendment: roadmap_amendment.Amendment | None = None
-        self.pending_future_checks: roadmap_amendment.FutureChecksAmendment | None = None
+        self.pending_cycle_amendment: (
+            roadmap_amendment.FutureChecksAmendment | roadmap_amendment.RoadmapAppend | None
+        ) = None
         self.pending_suspension: roadmap_suspension.Insertion | None = None
         previous_configuration = None
         if checkpoint is not None:
@@ -495,8 +497,12 @@ class DefaultOrchestrator:
                 )
             elif input_status == "DEFINITION_CHANGED":
                 try:
-                    self.pending_future_checks = roadmap_amendment.prepare_future_checks(self, roadmap_bytes)
+                    self.pending_cycle_amendment = roadmap_amendment.prepare_between_cycles(
+                        self.state_dir, self.state, self.config, self.hash,
+                    )
                 except roadmap_amendment.RoadmapAmendmentError as exc:
+                    if str(exc).startswith("ROADMAP_APPEND_"):
+                        raise StopWorkflow(f"ROADMAP_CHANGED: {exc}") from exc
                     raise StopWorkflow(f"ROADMAP_CHANGED: {exc}; use explicit resume for a compatible blocked-planning amendment") from exc
             elif input_status == "INVALID":
                 raise StopWorkflow("ROADMAP_CHANGED: invalid saved definition pin")
@@ -550,7 +556,7 @@ class DefaultOrchestrator:
                                 "to_sha256": self.hash})
                 self.state["roadmap_sha256"] = self.hash
             # Migrate compatible legacy pins, without changing execution evidence.
-            if self.pending_roadmap_amendment is None and self.pending_future_checks is None and self.pending_suspension is None:
+            if self.pending_roadmap_amendment is None and self.pending_cycle_amendment is None and self.pending_suspension is None:
                 self.state["roadmap_definition_sha256"] = self.definition_hash
         else:
             if context.roadmap_decomposition is not None:
@@ -613,7 +619,7 @@ class DefaultOrchestrator:
         self.state["guide_explicit"] = guide_selection.explicit
         self.state["guide_snapshot"] = guide_revision["snapshot"]
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        if self.pending_roadmap_amendment is None and self.pending_future_checks is None and self.pending_suspension is None:
+        if self.pending_roadmap_amendment is None and self.pending_cycle_amendment is None and self.pending_suspension is None:
             roadmap_amendment.preserve_snapshot(self.state_dir, roadmap_bytes)
         self.logs = WorkflowEventLogger(self.state_dir, context.logging)
         self.logs.emit("WORKFLOW_INITIALIZED", state="INITIALIZED", disposition="SUCCEEDED")
@@ -3529,14 +3535,15 @@ Original guide sources in priority order:
                     roadmap_suspension.admit(self, self.pending_suspension)
                     self.pending_suspension = None
                 roadmap_suspension.guard(self, pr_id, force)
-                if self.pending_future_checks is not None:
+                if self.pending_cycle_amendment is not None:
                     if pr_id is not None or force or planning or resume_hosted_ci or reconcile_base:
-                        raise StopWorkflow("ROADMAP_CHANGED: use ordinary grind run to admit future checks between PR cycles")
+                        raise StopWorkflow("ROADMAP_CHANGED: use ordinary grind run to admit changes between PR cycles")
                     runner_lock.require(self.state_dir)
                     self._check_authentication((GITHUB,), refresh=False, force=True)
-                    roadmap_amendment.admit_future_checks(self, self.pending_future_checks)
-                    self.pending_future_checks = None
-                    self.logs.emit("ROADMAP_FUTURE_CHECKS_ACCEPTED", state="PREFLIGHT", disposition="SUCCEEDED")
+                    change = self.pending_cycle_amendment
+                    roadmap_amendment.admit_between_cycles(self, change)
+                    self.pending_cycle_amendment = None
+                    self.logs.emit(f"{change.code}_ACCEPTED", state="PREFLIGHT", disposition="SUCCEEDED")
                 if reconcile_base:
                     assert pr_id is not None
                     runner_lock.require(self.state_dir)
@@ -3730,8 +3737,8 @@ Original guide sources in priority order:
         if self.pending_suspension is not None:
             raise StopWorkflow("ROADMAP_SUSPENSION_USE_ORDINARY_RUN")
         roadmap_suspension.guard(self, selected_pr_id, False)
-        if self.pending_future_checks is not None:
-            raise StopWorkflow("ROADMAP_CHANGED: future checks require ordinary run admission")
+        if self.pending_cycle_amendment is not None:
+            raise StopWorkflow("ROADMAP_CHANGED: changes between PR cycles require ordinary run admission")
         self.recover_interrupted()  # also enforced for direct engine callers
         # A new operator invocation may open another bounded window after
         # exhaustion. Never reset it inside the same process loop.

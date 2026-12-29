@@ -1,4 +1,4 @@
-"""Explicit blocked-planning continuation with narrowly compatible roadmap edits."""
+"""Reviewed roadmap changes during blocked planning or between completed PR cycles."""
 from __future__ import annotations
 
 import hashlib
@@ -59,9 +59,7 @@ def _prior_snapshot(orch: Any, pid: str) -> tuple[bytes, dict, str]:
     pin = orch.state.get("roadmap_sha256")
     path = _snapshot_path(orch.state_dir, pin)
     if path.exists():
-        raw = read_snapshot(path)
-        if _sha(raw) != pin:
-            raise RoadmapAmendmentError("ROADMAP_AMENDMENT_SNAPSHOT_DIGEST_MISMATCH")
+        raw = _read_prior(path, pin)
         source = "snapshot"
     else:
         # Older releases saved only the hashes. The stopped worktree's exact
@@ -90,16 +88,27 @@ def _prior_snapshot(orch: Any, pid: str) -> tuple[bytes, dict, str]:
             raise RoadmapAmendmentError("ROADMAP_AMENDMENT_PRIOR_UNAVAILABLE")
         raw = result.stdout
         source = f"git:{head}"
+    return raw, _prove_definition(orch.state, raw), source
+
+
+def _read_prior(path: Path, pin: object) -> bytes:
+    raw = read_snapshot(path)
+    if _sha(raw) != pin:
+        raise RoadmapAmendmentError("ROADMAP_AMENDMENT_SNAPSHOT_DIGEST_MISMATCH")
+    return raw
+
+
+def _prove_definition(state: dict, raw: bytes) -> dict:
     old = _parse(raw)
-    definition = orch.state.get("roadmap_definition_sha256")
-    if "roadmap_definition_sha256" not in orch.state:
-        matches = _sha(raw) == pin
+    definition = state.get("roadmap_definition_sha256")
+    if "roadmap_definition_sha256" not in state:
+        matches = _sha(raw) == state.get("roadmap_sha256")
     else:
         matches = (isinstance(definition, str) and _SHA.fullmatch(definition) is not None
                    and definition in (roadmap_definition_sha256(old), *legacy_roadmap_definitions(old)))
     if not matches:
         raise RoadmapAmendmentError("ROADMAP_AMENDMENT_PRIOR_UNPROVEN: old roadmap must match the saved fingerprint")
-    return raw, old, source
+    return old
 
 
 def _semantic_pr(pr: dict) -> dict:
@@ -405,37 +414,89 @@ def commit(orch: Any, amendment: Amendment, record: dict) -> None:
 
 
 @dataclass(frozen=True)
-class FutureChecksAmendment:
+class CycleAmendment:
     prior_raw: bytes
-    current_raw: bytes
+    current_sha256: str
     completed: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FutureChecksAmendment(CycleAmendment):
+    code = "ROADMAP_FUTURE_CHECKS"
+    history_key = "roadmap_future_check_history"
     future: tuple[str, ...]
 
 
-def prepare_future_checks(orch: Any, raw: bytes) -> FutureChecksAmendment:
-    """Stage only additive qualification changes at a completed-prefix boundary.
+@dataclass(frozen=True)
+class RoadmapAppend(CycleAmendment):
+    code = "ROADMAP_APPEND"
+    history_key = "roadmap_append_history"
+    prior_revision: str
+    appended: tuple[str, ...]
 
-    No started PR, receipt or historical attempt can receive a new definition.
-    This deliberately does not support arbitrary future roadmap editing.
-    """
-    entries = orch.state["prs"]
-    ids = [pr["id"] for pr in orch.config["prs"]]
+
+def _appended_ids(old: dict, new: dict, completed: tuple[str, ...]) -> tuple[str, ...]:
+    """Only the revision label and a nonempty pending suffix may extend the definition."""
+    boundary = len(old["prs"])
+    if len(completed) > boundary:
+        raise RoadmapAmendmentError("ROADMAP_APPEND_UNEXPECTED_CHECKPOINT")
+    if {k: v for k, v in old.items() if k not in {"prs", "revision"}} != {
+        k: v for k, v in new.items() if k not in {"prs", "revision"}
+    }:
+        raise RoadmapAmendmentError("ROADMAP_APPEND_SHARED_CONTRACT_CHANGED")
+    for before, after in zip(old["prs"], new["prs"][:boundary], strict=True):
+        pid = before["id"]
+        if _semantic_pr(before) != _semantic_pr(after):
+            raise RoadmapAmendmentError("ROADMAP_APPEND_EXISTING_PR_CHANGED: " + pid)
+        # A confirmed merge may also be annotated DONE. No hold may be
+        # cleared, or new completion claimed, as part of an append.
+        if pid in completed:
+            if before.get("status") in HOLD_STATUSES or after.get("status") not in (before.get("status"), "DONE"):
+                raise RoadmapAmendmentError("ROADMAP_APPEND_STATUS_INVALID: " + pid)
+        elif before.get("status") not in (None, "PENDING") or after.get("status") != before.get("status"):
+            raise RoadmapAmendmentError("ROADMAP_APPEND_STATUS_INVALID: " + pid)
+    appended = new["prs"][boundary:]
+    for pr in appended:
+        if pr.get("status") not in (None, "PENDING"):
+            raise RoadmapAmendmentError("ROADMAP_APPEND_STATUS_INVALID: " + pr["id"])
+    return tuple(pr["id"] for pr in appended)
+
+
+def _completed_prefix(entries: dict, ids: list[str], code: str) -> tuple[str, ...]:
     completed = tuple(ids[:len(entries)])
-    if (not completed or set(completed) != set(entries)
-            or any(not is_completed(entry.get("stage"))
-                   or type(entry.get("pr_number")) is not int or entry["pr_number"] < 1
-                   or any(not isinstance(entry.get(key), str) or not entry[key]
-                          for key in ("pr_url", "merged_at", "merge_commit"))
-                   or (isinstance(entry.get("execution"), dict)
-                       and entry["execution"].get("status") == "RUNNING")
-                   for entry in entries.values())):
-        raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_REQUIRE_COMPLETED_PREFIX")
-    # Unlike stopped-planning amendment, this narrow path needs an actual saved
-    # snapshot. Do not guess the old definition from an arbitrary merged tree.
-    if not _snapshot_path(orch.state_dir, orch.state.get("roadmap_sha256")).exists():
-        raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_PRIOR_SNAPSHOT_REQUIRED")
-    prior, old, _ = _prior_snapshot(orch, completed[-1])
-    new = orch.config
+    if not completed or set(completed) != set(entries):
+        raise RoadmapAmendmentError(f"{code}_REQUIRE_COMPLETED_PREFIX")
+    for entry in entries.values():
+        record = entry.get("execution")
+        if (not is_completed(entry.get("stage"))
+                or type(entry.get("pr_number")) is not int or entry["pr_number"] < 1
+                or any(not isinstance(entry.get(key), str) or not entry[key]
+                       for key in ("pr_url", "merged_at", "merge_commit"))
+                or (record is not None and (not isinstance(record, dict) or record.get("status") == "RUNNING"))):
+            raise RoadmapAmendmentError(f"{code}_REQUIRE_COMPLETED_PREFIX")
+    return completed
+
+
+def prepare_between_cycles(
+    state_dir: Path, state: dict, new: dict, current_sha256: str,
+) -> FutureChecksAmendment | RoadmapAppend:
+    """Classify a parsed, validated roadmap locally. Only locked run can admit it."""
+    # No fallback to the stopped planning worktree or to an arbitrary merged tree.
+    pin = state.get("roadmap_sha256")
+    path = _snapshot_path(state_dir, pin)
+    if not path.exists() or "roadmap_definition_sha256" not in state:
+        raise RoadmapAmendmentError("ROADMAP_AMENDMENT_PRIOR_SNAPSHOT_REQUIRED")
+    prior = _read_prior(path, pin)
+    old = _prove_definition(state, prior)
+    entries = state["prs"]
+    ids = [pr["id"] for pr in new["prs"]]
+    if len(new["prs"]) > len(old["prs"]):
+        completed = _completed_prefix(entries, ids, RoadmapAppend.code)
+        appended = _appended_ids(old, new, completed)
+        _check_history(state, RoadmapAppend)
+        return RoadmapAppend(prior, current_sha256, completed, old["revision"], appended)
+
+    completed = _completed_prefix(entries, ids, FutureChecksAmendment.code)
     if ({k: v for k, v in old.items() if k not in {"prs", "merge_mode"}}
             != {k: v for k, v in new.items() if k not in {"prs", "merge_mode"}}
             or [pr["id"] for pr in old["prs"]] != ids):
@@ -456,7 +517,15 @@ def prepare_future_checks(orch: Any, raw: bytes) -> FutureChecksAmendment:
         changed.append(pid)
     if not changed:
         raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_NO_CHANGE")
-    return FutureChecksAmendment(prior, raw, completed, tuple(changed))
+    _check_history(state, FutureChecksAmendment)
+    return FutureChecksAmendment(prior, current_sha256, completed, tuple(changed))
+
+
+def _check_history(state: dict, kind: type[FutureChecksAmendment] | type[RoadmapAppend]) -> None:
+    for key in (kind.history_key, "roadmap_input_history"):
+        history = state.get(key, [])
+        if not isinstance(history, list) or any(not isinstance(event, dict) for event in history):
+            raise RoadmapAmendmentError(f"{kind.code}_HISTORY_INVALID")
 
 
 def verify_completed(orch: Any, completed: tuple[str, ...], head: str, code: str) -> None:
@@ -478,42 +547,56 @@ def verify_completed(orch: Any, completed: tuple[str, ...], head: str, code: str
             raise RoadmapAmendmentError(f"{code}_MERGE_EVIDENCE_CHANGED: {pid}")
 
 
-def admit_future_checks(orch: Any, amendment: FutureChecksAmendment) -> None:
-    """Pin reviewed future checks only on ordinary run, before scheduling."""
+def admit_between_cycles(orch: Any, amendment: FutureChecksAmendment | RoadmapAppend) -> None:
+    """Pin a reviewed amendment on ordinary run only, before scheduling."""
     from . import publication, runner_lock
-    from .engine import git, utcnow
+    from .engine import atomic_json, git, utcnow
     from .roadmap_decomposition import _blob
 
+    code = amendment.code
     runner_lock.require(orch.state_dir)
-    if (read_snapshot(orch.roadmap) != amendment.current_raw
-            or _parse(amendment.current_raw) != orch.config
-            or prepare_future_checks(orch, amendment.current_raw) != amendment):
-        raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_CHANGED_DURING_ADMISSION")
+    current = read_snapshot(orch.roadmap)
+    if (_sha(current) != amendment.current_sha256 or _parse(current) != orch.config
+            or roadmap_definition_sha256(orch.config) != orch.definition_hash
+            or prepare_between_cycles(orch.state_dir, orch.state, orch.config, orch.hash) != amendment):
+        raise RoadmapAmendmentError(f"{code}_CHANGED_DURING_ADMISSION")
     base = orch.config["base_branch"]
-    head = git(orch.repo, "rev-parse", f"refs/remotes/origin/{base}")
+    ref = f"refs/remotes/origin/{base}"
+    head = git(orch.repo, "rev-parse", ref)
     if (not publication.sha_valid(head)
             or publication.remote_head(orch.repo, base, git) != head
-            or _blob(orch, head) != amendment.current_raw):
-        raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_PULL_REVIEWED_BASE_REQUIRED")
-    verify_completed(orch, amendment.completed, head, "ROADMAP_FUTURE_CHECKS")
-    if (read_snapshot(orch.roadmap) != amendment.current_raw
-            or publication.remote_head(orch.repo, base, git) != head):
-        raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_CHANGED_DURING_ADMISSION")
-    history = orch.state.get("roadmap_future_check_history", [])
-    inputs = orch.state.get("roadmap_input_history", [])
-    if (not isinstance(history, list) or any(not isinstance(event, dict) for event in history)
-            or not isinstance(inputs, list) or any(not isinstance(event, dict) for event in inputs)):
-        raise RoadmapAmendmentError("ROADMAP_FUTURE_CHECKS_HISTORY_INVALID")
+            or _blob(orch, head) != current):
+        raise RoadmapAmendmentError(f"{code}_PULL_REVIEWED_BASE_REQUIRED")
+    verify_completed(orch, amendment.completed, head, code)
+    if (publication.remote_head(orch.repo, base, git) != head
+            or git(orch.repo, "rev-parse", ref) != head
+            or read_snapshot(orch.roadmap) != current
+            or prepare_between_cycles(orch.state_dir, orch.state, orch.config, orch.hash) != amendment):
+        raise RoadmapAmendmentError(f"{code}_CHANGED_DURING_ADMISSION")
+    runner_lock.require(orch.state_dir)
     old_raw = preserve_snapshot(orch.state_dir, amendment.prior_raw)
-    new_raw = preserve_snapshot(orch.state_dir, amendment.current_raw)
+    new_raw = preserve_snapshot(orch.state_dir, current)
     now = utcnow()
-    history.append({
+    event = {
         "at": now, "from_sha256": old_raw, "to_sha256": new_raw,
         "from_definition_sha256": orch.state["roadmap_definition_sha256"],
         "to_definition_sha256": orch.definition_hash, "base": head,
-        "completed": list(amendment.completed), "future": list(amendment.future),
-    })
-    inputs.append({"at": now, "from_sha256": old_raw, "to_sha256": new_raw})
-    orch.state.update(roadmap_future_check_history=history, roadmap_input_history=inputs,
-                      roadmap_sha256=new_raw, roadmap_definition_sha256=orch.definition_hash)
-    orch.save()
+        "completed": list(amendment.completed),
+    }
+    if isinstance(amendment, RoadmapAppend):
+        event.update(from_revision=amendment.prior_revision, to_revision=orch.config["revision"],
+                     appended=list(amendment.appended))
+    else:
+        event["future"] = list(amendment.future)
+    change = {"at": now, "from_sha256": old_raw, "to_sha256": new_raw}
+    # Publish all pins and history together. A failed write must not let a
+    # subsequent save on this same runner accidentally admit the new inputs.
+    updates = {
+        amendment.history_key: [*orch.state.get(amendment.history_key, []), event],
+        "roadmap_input_history": [*orch.state.get("roadmap_input_history", []), change],
+        "roadmap_revision": orch.config["revision"],
+        "roadmap_sha256": new_raw,
+        "roadmap_definition_sha256": orch.definition_hash,
+    }
+    atomic_json(orch.state_file, {**orch.state, **updates})
+    orch.state.update(updates)

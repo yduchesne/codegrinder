@@ -13,6 +13,7 @@ conventions, consult [Roadmaps](ROADMAP.md).
 | Term | Definition | Scope and boundary |
 | --- | --- | --- |
 | **Roadmap** | A persistent, source-controlled Markdown document tracking the ordered planned PRs for a product version or milestone, with dependencies, scope, acceptance criteria, checks and optional status annotations. | Workflow input and project-tracking artifact; not proof of execution or merge |
+| **Roadmap append** | A reviewed extension that adds pending PRs to the end of a roadmap between completed PR Cycles. | The existing PR definitions and order stay fixed. A revision label may change. Admission requires verified prior merges. |
 | **Planned PR** | A roadmap work item describing a coherent deliverable, identified by a stable PR ID before an actual GitHub pull request is created. | Its logical PR ID is distinct from the GitHub PR number; one planned PR corresponds to one PR Cycle |
 | **Workflow** | The logical orchestration of a roadmap, potentially covering several PRs, with durable state and recovery. | Encompasses one or more **PR Cycles**; it can span multiple invocations of `grind run` |
 | **PR Cycle** | The end-to-end lifecycle of one roadmap PR, from initial planning through implementation, verification, publication, independent review, and confirmed merge—or until blocked or stopped. | One roadmap PR ID; can contain zero or more **Correction Cycles** and many **Step Attempts** |
