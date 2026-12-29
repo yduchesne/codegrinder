@@ -1,6 +1,6 @@
 # Fixture architecture
 
-**Normative design** for FIXTURE-01 through FIXTURE-08 (roadmap revision fixtures-r4). See the
+**Normative design** for FIXTURE-01 through FIXTURE-08-C (roadmap revision fixtures-r5). See the
 [fixture implementation roadmap](roadmap/fixtures/ROADMAP.md).
 FIXTURE-01 and FIXTURE-02 establish static declarations, provider-neutral
 contracts and durable lifecycle management. Subsequent increments implement
@@ -657,60 +657,145 @@ FIXTURE-06-C merges, and add isolation-specific wiring and tests.
 
 ## 10. Resource auditing and recovery after public admission
 
-The following work is planned for fixtures-r4. It leaves the FIXTURE-06-C
-admission contract and the prerequisites for sandbox S07/S08 unchanged.
+The [fixtures-r5 amendment](roadmap/fixtures/DECOMPOSITION-07.md) separates
+observation, enforcement and recovery. These are planned capabilities.
+The qualified FIXTURE-06-C public interfaces and the prerequisites for
+sandbox S07/S08 stay unchanged. The audit covers native attempts with or
+without fixtures, including services started outside the fixture manager.
 
-### FIXTURE-07 — Observe resources across attempts
+### FIXTURE-07 — Private Linux observations
 
-The orchestrator compares a small, private inventory taken before each
-native coding or verification attempt with the resources still present
-after cleanup. A test harness or an exploratory command may start services
-outside the fixture manager. For example, a port helper can keep a worktree
-open even after its launching shell exits. Such a helper may predate the
-failed check. Record when it was seen and what links it to the worktree,
-the workload or the container. Keep the cause of the failure separate.
+A saved child identity can tell the runner whether that particular process
+still exists. A detached client, port forwarder or monitor can survive the
+launcher. To find these survivors, compare two bounded observations of
+relevant processes belonging to the local account. Qualify the collector
+and comparison independently before connecting them to an attempt.
 
-Limit inspection to the local account and relevant resources. Bound time,
-record count and output size. Keep boot identity and process start time
-with any PID used for correlation. Collect only allowlisted metadata.
+Bind a PID to boot identity and process start ticks. Check for reuse and
+races while reading relationships. Keep a safe executable name, parent and
+process group where observable, and the relationship to a worktree or check
+directory. Record the observation time, coverage and omissions. Distinguish
+a resource seen before launch from one first seen later. Confirm removal
+only with adequate evidence. A vanished parent cannot prove that its
+descendants exited.
+
+Use a versioned private representation with time, record and byte limits.
+Report truncation, access failures and uncertain associations explicitly.
 Never collect raw command lines, environments, credentials or full runtime
-inspection dumps. An unavailable optional runtime leaves a gap in coverage.
-An incomplete scan cannot establish that required cleanup succeeded.
-Do not introduce a Podman prerequisite for ordinary fixture-free work.
+inspection dumps. Keep sensitive details out of ordinary logs. An isolated
+PID, path, label, port, name or timestamp cannot establish ownership.
 
-The ownership rules in sections 5 and 7 still apply. The audit grants
-no new teardown authority. A harness remains responsible for its services.
-An unlabelled container, a newly observed port or a matching working
-directory alone cannot authorize adoption, termination or deletion.
-The manager may clean up only its own resources under the existing rules.
+### FIXTURE-07-B — Optional rootless Podman correlation
 
-### FIXTURE-08 — Explain a refusal and recheck before retry
+Join the process observations to bounded, filtered metadata for local
+rootless containers, monitors, port helpers, networks and volumes. Preserve
+stable runtime identities and the evidence for each link. A newly observed
+unlabelled service is relevant even when the manager has no journal for it.
+A service present before launch may belong to a separate workflow.
 
-Report a specific reason and the affected attempt at the stop. An explicit
-read-only inspection can refresh local evidence and group related processes
-and containers. Show all conflicts in one pass within documented limits,
-identify any omissions and distinguish saved facts from live observations.
-Keep sensitive evidence out of ordinary logs. Preserve the existing offline
-fixture views and the behavior of coding-failure diagnostics.
+Distinguish an absent optional runtime from a failed or incomplete query.
+Ordinary fixture-free work remains possible without Podman. An incomplete
+query cannot prove required cleanup. The real runtime gate exercises an
+unlabelled disposable service and an unrelated pre-existing control. The
+harness verifies cleanup of its own resources on both success and failure.
+
+### FIXTURE-07-C — Durable evidence across attempts
+
+Capture a baseline before launch and compare after teardown for CODE,
+CODE_FIXUP and VERIFY, including failure, timeout and handled interruption.
+Bind the private observations to the workflow, PR, stage, Step Attempt and
+applicable check. Keep concurrent workflows and successive attempts separate.
+Preserve immutable attempt journals, the original result, admission counts
+and existing fixture recovery decisions.
+
+Under the runner lock, reconcile interrupted capture before the next
+workload. Distinguish a crash before launch, a launched workload, teardown
+in progress and a missing final observation. Repeated recovery must retain
+the same attempt identity. Missing, foreign, corrupt or stale evidence
+cannot establish a clean exit. A scan after restart cannot recreate the
+original baseline. This increment records evidence without granting any
+new permission to proceed or to clean up.
+
+### FIXTURE-07-D — Enforce safety before further work
+
+After the collectors and persistence have qualified, use the evidence to
+block unsafe progress on a confirmed surviving workload or unresolved
+required cleanup. Apply the same boundary after restart. Keep this
+infrastructure decision separate from the original check verdict. Report
+all relevant survivors up to the documented limits and identify gaps.
+
+Sections 5 and 7 still govern teardown. Only the existing owner may clean
+up its resources after proving quiescence and exact identity. The audit
+must never adopt, signal or delete unmanaged, borrowed, standalone,
+ambiguous or foreign resources. Keep the audit independent of the
+harness that removes its own disposable controls.
+
+Extend the installed native and end-to-end gates with an unlabelled service
+started by a coding agent and a detached worker surviving its launcher.
+Exercise interruption, restart and unrelated pre-existing resources.
+Verify both detection and noninterference on the integrated candidate.
+
+### FIXTURE-08 — Explain the refusal
+
+The first recovery increment depends on FIXTURE-07-D. Keep the current
+stop codes and eligibility rules. Report a bounded, redacted reason at the
+point of refusal, with the PR, attempt and check when known. Distinguish
+active workloads, uncertain identity, mismatched check evidence, worktree
+changes, unresolved cleanup and publication conflicts. A port helper
+holding the worktree today does not establish why a check timed out.
+
+Give non-destructive next steps with the applicable original options.
+Withhold execution recommendations while safety remains unresolved.
+Keep ordinary explain and list views free of new live probes. Preserve
+the existing coding-failure diagnostics.
+
+### FIXTURE-08-B — Explicit read-only inspection
+
+An operator selects one PR and attempt for a fresh read-only inspection.
+Use the qualified collectors to report all relevant conflicts together
+within their limits. Show PID, parent, age, safe executable name, worktree
+or group relationship and verified container association where available.
+Separate saved facts from current observations and mark incomplete results.
+Inspection cannot change state, authorize retry, launch agents or perform
+cleanup.
 
 For example, a worktree may have a port forwarder plus an independent
-timeout wrapper, client and monitor. Resolving the first conflict leaves
-the others to be checked. Explain whether each resource belongs to the
-attempt, conflicts with safe reuse, is demonstrably unrelated or remains
-uncertain. A pre-existing process can still be using the worktree.
-Diagnosis never grants permission to retry. The runner checks again under
-its lock, including for legacy attempts without a saved process identity.
-Retain the original stop, worktree and evidence whenever safety is unclear.
+timeout wrapper, client and monitor. Clearing one conflict leaves the others.
+Distinguish a surviving workload, an unrelated process still using the
+worktree, a demonstrably unrelated nonconflicting process and an uncertain
+relationship. Exercise partial clearance in the real end-to-end gate.
 
-### Transition from fixtures-r3
+### FIXTURE-08-C — Revalidate retry under the runner lock
 
-Complete FIXTURE-06-C and let the runner reconcile its merge and exit.
-Keep the original checkout, roadmap path, worktrees, state and historical
-snapshots. After pulling the reviewed fixtures-r4 roadmap, use a version
-of Codegrinder that supports [appending PRs between completed cycles](ROADMAP.md#append-prs-between-completed-cycles).
+Ordinary run must repeat the live checks even after a clear inspection.
+For a legacy `VERIFY_RUNNER_FAILED` with no saved check PID, retain the
+existing evidence requirements and inspect relevant worktree and check
+directory users. For `VERIFY_CHECK_TIMEOUT`, also validate the recorded
+identity and process group. Age alone cannot prove safety. Preserve the
+stop for an active or ambiguous workload, a conflicting worktree user
+or unresolved required cleanup. A demonstrably unrelated nonconflicting
+process must not be treated as the original child.
 
-Run `grind explain -c roadmap -d` and then `grind run` with the original
-configuration and CLI overrides. The runner verifies the saved merges
-through FIXTURE-06-C and checks the reviewed roadmap on the current base
-before selecting FIXTURE-07. If any earlier cycle remains unresolved,
-reconcile it under its pinned definition first.
+Once conflicts clear, revalidate the candidate, worktree, journal, check
+evidence, plan, coding report, allowed paths, dependencies and publication
+identity under the lock. Retain all fixture recovery guards. Start a new
+VERIFY attempt at the first check only after the existing admission proofs
+succeed. Preserve history and budgets across another interruption. Prove
+partial clearance still refuses, full clearance permits a fresh complete
+retry, and changed evidence still blocks it. Review and hosted CI remain
+mandatory.
+
+### Transition to fixtures-r5
+
+If FIXTURE-07 stopped during initial planning on fixtures-r4, follow the
+[decomposition procedure](roadmap/fixtures/DECOMPOSITION-07.md#resume-the-retained-initial-plan).
+Keep the original checkout, roadmap path, worktree, snapshots and state.
+The manifest covers both groups and requires an untouched FIXTURE-08.
+Do not restart or rename the retained PR.
+
+A workflow still at a fully reconciled fixtures-r3 boundary, with no
+FIXTURE-07 attempt, can instead [append the reviewed pending PRs](ROADMAP.md#append-prs-between-completed-cycles)
+in the original checkout. Finish any unresolved earlier cycle under its
+pinned definition first. Ordinary run verifies all prior merges. Neither
+path can skip outstanding work or authorize a new implementation without
+a READY plan.
