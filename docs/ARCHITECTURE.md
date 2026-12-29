@@ -1337,13 +1337,16 @@ Attempts. The parser exposes `grind fixtures list`, `check IDS`, `start IDS`,
 `stop IDS` and `status`, sharing global/one leaf `--conf` duplicate handling,
 the existing comma-list normalization/trimming/first-seen deduplication and
 exact fixture-ID validation. FIXTURE-06-C routes runtime commands through the
-shared `StandaloneFixtureController`: `list` remains offline and effect-free;
-`check`/`start` build the controller with the configured roadmap `base-branch`
-and trusted source before effects; `stop`/`status` use the repo-wide standalone
-state root and saved pins without requiring the original roadmap to authorize
-cleanup or reinterpret edited TOML. Malformed selection/configuration fails
-before ambient reads, provider calls or a new standalone operation, and there
-is no environment-variable bypass.
+shared `StandaloneFixtureController`: `list` remains offline and effect-free and
+validates current TOML; `check`/`start` build the controller from current TOML
+plus the configured roadmap `base-branch` and trusted source before effects;
+`stop`/`status` accept an optional `--conf` syntactically but do not load
+current TOML, and use the repo-wide standalone state root and saved journal pins
+without requiring the original roadmap to authorize cleanup or reinterpret
+edited TOML. Malformed selection or configuration on admission commands fails
+before ambient reads, provider calls or a new standalone operation; recovery
+still refuses missing, unsafe, ambiguous, foreign or uncertain saved evidence,
+and there is no environment-variable bypass.
 
 Standalone journal state is repo-wide rather than per-roadmap: its root is
 `${XDG_STATE_HOME:-$HOME/.local/state}/codegrinder/standalone/<first 20 hex of
@@ -1378,7 +1381,8 @@ each requested ID to one active operator-owned start, supports subset stop while
 keeping a partially active batch `READY`, records per-instance cleanup intent
 before destroy, reports repeat stops as already stopped and reports missing
 records as `FIXTURE_OPERATION_NOT_FOUND`. Current TOML edits affect only future
-check/start effects; stop, status and recovery always use saved pins. Internal
+check/start effects; stop, status and recovery never load current TOML and
+always use saved pins. Internal
 status is read-only, takes no lock and calls only provider `inspect` on
 validated saved operator instances, showing saved phase separately from live
 `ABSENT`/`READY`/`UNKNOWN`; external inspection remains `UNKNOWN`. Its safe

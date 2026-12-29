@@ -258,14 +258,18 @@ without creating state, acquiring a lock, contacting a provider or accessing a
 Git remote. FIXTURE-06-C routes public `check`, `start`, `stop` and `status`
 through the existing `StandaloneFixtureController` and its allowlisted
 rendering/error path, retaining the duplicate `--conf` check and exact
-`normalize_cli_selection` grammar before mutating commands. `check` and
-`start` build the controller from loaded configuration plus the configured
-roadmap `base-branch` and trusted source before effects; `stop` and `status`
-use the repo-wide `standalone_state_directory(repo)` and validated current
-specs but rely on saved pins for ownership and recovery, so an edited or absent
-roadmap does not authorize cleanup or reinterpret a saved operation. A malformed
-selection or configuration fails before ambient reads, provider calls or a new
-operation. There is no environment-variable bypass.
+`normalize_cli_selection` grammar before mutating commands. `list`, `check` and
+`start` require current TOML to be valid; `check` and `start` also confirm the
+configured roadmap `base-branch` and trusted source before effects. `stop` and
+`status` accept an optional `--conf` syntactically for safe recovery guidance
+but do not load or validate current TOML, including an implicit default file;
+they use the repo-wide `standalone_state_directory(repo)` and derive authority
+solely from validated saved journal records, so an edited, malformed or absent
+current configuration or roadmap cannot authorize cleanup or reinterpret a
+saved operation. Malformed selection or configuration on admission commands
+fails before ambient reads, provider calls or a new operation, and recovery
+commands still refuse missing, unsafe, ambiguous, foreign or uncertain saved
+evidence. There is no environment-variable bypass.
 
 The standalone journal is separate from every workflow state directory. Its
 root is derived from the canonical Git common directory under
@@ -294,8 +298,8 @@ batch, records per-instance cleanup intent before destroy, keeps the batch
 instances prove absence. `status` is read-only and shows saved phase separately
 from live `ABSENT`/`READY`/`UNKNOWN`; external inspection remains `UNKNOWN`.
 Current TOML edits affect only future check/start operations; stop, status and
-recovery use saved pins even when the current configuration is edited or
-invalid. New standalone receipts use version 3 with purpose/ownership fields
+recovery use saved pins and never load current TOML, even when it is edited,
+malformed or absent. New standalone receipts use version 3 with purpose/ownership fields
 and exact purpose/ownership labels; workflow v1/v2 receipts and labels remain
 readable and operator ownership never accepts a workflow receipt or label
 alone.

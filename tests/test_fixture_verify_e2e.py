@@ -9163,11 +9163,88 @@ def test_p27_public_standalone_owned_lifecycle_and_noninterference(tmp_path, mon
             assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(config)]) == 0
         assert store.read_operation(started_operation)["phase"] == "CLEANED"
         assert store.read_instance(start_record["instance_id"])["phase"] == "CLEANED"
+        first_operation_id = started_operation
+        first_instance_id = start_record["instance_id"]
+        first_operation_bytes = store.operation_path(first_operation_id).read_bytes()
+        first_instance_bytes = store.instance_path(first_instance_id).read_bytes()
         started_operation = None
         for kind, name in names:
             assert exists(kind, name) == 1
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(config)]) == 0
+
+        # Restore valid config and start a second owned instance, then make
+        # current TOML malformed. Admission commands refuse without a new
+        # operation while public status/stop still use saved pins.
+        config.write_text(
+            "[plan.roadmap]\npath = " + json.dumps(str(roadmap)) + "\n"
+            + "\n".join(_public_fixture_tables([("rustfs", "RUSTFS_")])),
+            encoding="utf-8",
+        )
+        before_second_paths = set(store.operation_paths())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            assert cli.main(["fixtures", "start", "rustfs", "--conf", str(config)]) == 0
+        assert "STATUS: STARTED" in out.getvalue()
+        second_paths = set(store.operation_paths()) - before_second_paths
+        assert len(second_paths) == 1
+        second_op = json.loads(next(iter(second_paths)).read_text(encoding="utf-8"))
+        second_operation_id = second_op["operation_id"]
+        started_operation = second_operation_id
+        second_record = store.read_instance(second_op["instance_ids"][0])
+        second_instance_id = second_record["instance_id"]
+        assert second_op["purpose"] == PURPOSE_START
+        assert second_op["phase"] == "READY"
+        assert second_operation_id != first_operation_id
+        assert second_instance_id != first_instance_id
+        second_names = list(_owned_binding_names(second_record).items())
+        for kind, name in names:
+            assert exists(kind, name) == 1
+        for kind, name in second_names:
+            assert exists(kind, name) == 0
+
+        config.write_text("[fixtures.bad\nprovider = ", encoding="utf-8")
+        expected_paths = set(store.operation_paths())
+        for command in (
+            ["fixtures", "check", "rustfs", "--conf", str(config)],
+            ["fixtures", "start", "rustfs", "--conf", str(config)],
+        ):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                assert cli.main(command) == 2
+            assert "CONFIG_INVALID" in err.getvalue()
+            assert set(store.operation_paths()) == expected_paths
+            for kind, name in names:
+                assert exists(kind, name) == 1
+            for kind, name in second_names:
+                assert exists(kind, name) == 0
+
+        before = {path: path.read_bytes() for path in store.operation_paths()}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            assert cli.main(["fixtures", "status", "--conf", str(config)]) == 0
+        rendered = out.getvalue()
+        assert "fixture=rustfs" in rendered
+        assert "saved_phase=READY" in rendered
+        assert "live=READY" in rendered
+        assert f"instance={second_instance_id}" in rendered
+        assert {path: path.read_bytes() for path in store.operation_paths()} == before
+        assert not (state_home / "workflow").exists()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(config)]) == 0
+        assert store.read_operation(second_operation_id)["phase"] == "CLEANED"
+        assert store.read_instance(second_instance_id)["phase"] == "CLEANED"
+        assert store.operation_path(first_operation_id).read_bytes() == first_operation_bytes
+        assert store.instance_path(first_instance_id).read_bytes() == first_instance_bytes
+        assert store.read_operation(first_operation_id)["phase"] == "CLEANED"
+        started_operation = None
+        for kind, name in names:
+            assert exists(kind, name) == 1
+        for kind, name in second_names:
+            assert exists(kind, name) == 1
+        assert sorted(path.name for path in (state_home / "codegrinder").iterdir()) == [
+            "standalone",
+        ]
     finally:
         if started_operation is not None:
             try:

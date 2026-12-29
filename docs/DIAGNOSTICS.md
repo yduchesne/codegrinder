@@ -336,14 +336,17 @@ before FIXTURE-06-C is released.
 ## Standalone fixture commands and the public gate
 
 `grind fixtures list` stays offline and read-only: it lists validated sorted
-IDs and providers, and never creates state, acquires a lock, contacts a
-provider or accesses a Git remote. FIXTURE-06-C routes public `check`, `start`,
-`stop` and `status` through the shared standalone controller after strict
-selection/config validation; malformed input fails before ambient reads,
-provider calls or new operations. `check`/`start` confirm the configured
-roadmap `base-branch` and trusted source before effects; `stop`/`status` use
-the repo-wide standalone state root and saved pins, not edited current specs or
-roadmap contents. Sanitized failures offer a valid `grind fixtures status` or
+IDs and providers from current TOML, and never creates state, acquires a lock,
+contacts a provider or accesses a Git remote. FIXTURE-06-C routes public
+`check`, `start`, `stop` and `status` through the shared standalone controller.
+`list`, `check` and `start` require valid current TOML and `check`/`start`
+confirm the configured roadmap `base-branch` and trusted source before effects;
+malformed selection or configuration on those admission paths fails before
+ambient reads, provider calls or new operations. `stop`/`status` accept an
+optional `--conf` syntactically but do not load current TOML and use the
+repo-wide standalone state root and saved pins, not edited current specs or
+roadmap contents; unsafe, foreign, ambiguous or uncertain saved evidence is
+still refused. Sanitized failures offer a valid `grind fixtures status` or
 `grind fixtures stop IDS --conf PATH` recovery action.
 
 The standalone controller renders only allowlisted fixture ID, provider,

@@ -1146,14 +1146,17 @@ boundary. Fixture-free work keeps its ordinary path and invokes no provider.
 
 `grind fixtures list` is static and read-only; invalid declarations fail
 configuration validation without provisioning, creating state or contacting a
-provider. Public `grind fixtures check`, `start`, `stop` and `status` validate
-selection/configuration first, then use the shared standalone controller:
-`check`/`start` confirm the configured roadmap `base-branch` and trusted source
-before effects; `stop`/`status` use the repo-wide standalone state root and
-saved pins without requiring the original roadmap to authorize cleanup or
-reinterpret edited TOML. Malformed selection/configuration fails before ambient
-reads, provider calls or a new operation. External `start`/`stop` are refused;
-`check` may qualify a declared borrowed fixture without administering it.
+provider. Public `grind fixtures check`, `start`, `stop` and `status` use the
+shared standalone controller. `list`, `check` and `start` require valid current
+TOML, and `check`/`start` confirm the configured roadmap `base-branch` and
+trusted source before effects; malformed selection or configuration on those
+admission paths fails before ambient reads, provider calls or a new operation.
+`stop`/`status` accept an optional `--conf` syntactically but do not load
+current TOML, and use the repo-wide standalone state root and saved pins
+without requiring the original roadmap to authorize cleanup or reinterpret
+edited or malformed TOML. They still refuse missing, unsafe, ambiguous, foreign
+or uncertain saved evidence. External `start`/`stop` are refused; `check` may
+qualify a declared borrowed fixture without administering it.
 
 Internal standalone operations keep a separate repo-wide operator journal
 under `${XDG_STATE_HOME:-$HOME/.local/state}/codegrinder/standalone/<hash>`
@@ -1167,8 +1170,8 @@ unresolved standalone start), `FIXTURE_OPERATION_NOT_FOUND` (missing standalone
 record), `FIXTURE_OWNERSHIP_INVALID` (check-only, external or workflow-owned
 claim cannot be stopped) and `FIXTURE_RECORD_INVALID`/`FIXTURE_CLEANUP_UNCERTAIN`
 (displaced, malformed, symlinked, foreign-attached or uncertain ownership).
-Stop and status use saved pins even after a current TOML edit; do not repin
-from HEAD/TOML. Reconciliation recovers only proven newly created owned
+Stop and status use saved pins even after a current TOML edit or malformed
+configuration and never load current TOML; do not repin from HEAD/TOML. Reconciliation recovers only proven newly created owned
 resources from the original pinned spec/context and fresh provider inspection;
 it never replays external probes or a start. A committed `READY` standalone
 start survives restart and is not automatically cleaned. Public runtime diagnostics print only safe IDs, provider, purpose, saved

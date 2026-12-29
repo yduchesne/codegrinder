@@ -250,9 +250,9 @@ def _fixtures_command(args: argparse.Namespace, supplied_configs: list[Path]) ->
 
     subcommand = args.fixtures_command
     if subcommand == "list":
-        configuration = load_config(supplied_configs[0] if supplied_configs else None)
-        for fixture_id in sorted(configuration.fixtures):
-            spec = configuration.fixtures[fixture_id]
+        list_configuration = load_config(supplied_configs[0] if supplied_configs else None)
+        for fixture_id in sorted(list_configuration.fixtures):
+            spec = list_configuration.fixtures[fixture_id]
             print(f"{fixture_id}\t{spec.provider}")
         return 0
     selected_config = str(supplied_configs[0]) if supplied_configs else None
@@ -260,14 +260,14 @@ def _fixtures_command(args: argparse.Namespace, supplied_configs: list[Path]) ->
     try:
         if subcommand in ("check", "start", "stop"):
             selection = normalize_cli_selection(args.selection)
-        configuration = load_config(supplied_configs[0] if supplied_configs else None)
-        try:
-            repo = _repo_root()
-        except StopWorkflow:
-            raise FixtureLifecycleError(
-                "FIXTURE_SOURCE_UNAVAILABLE: target Git repository is unavailable",
-            ) from None
         if subcommand in ("check", "start"):
+            configuration = load_config(supplied_configs[0] if supplied_configs else None)
+            try:
+                repo = _repo_root()
+            except StopWorkflow:
+                raise FixtureLifecycleError(
+                    "FIXTURE_SOURCE_UNAVAILABLE: target Git repository is unavailable",
+                ) from None
             controller = StandaloneFixtureController.from_configuration(
                 configuration,
                 repository=repo,
@@ -275,10 +275,17 @@ def _fixtures_command(args: argparse.Namespace, supplied_configs: list[Path]) ->
                 config_argument=selected_config,
             )
         else:
+            try:
+                repo = _repo_root()
+            except StopWorkflow:
+                raise FixtureLifecycleError(
+                    "FIXTURE_SOURCE_UNAVAILABLE: target Git repository is unavailable",
+                ) from None
+            # Recovery commands derive authority solely from the saved
+            # standalone journal; current TOML is never an admission input.
             controller = StandaloneFixtureController(
                 state_dir=standalone_state_directory(repo),
                 repository=repo,
-                specs=configuration.fixtures,
                 config_argument=selected_config,
             )
         result = dispatch_standalone_command(

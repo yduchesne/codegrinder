@@ -122,6 +122,7 @@ class FakeOwnedProvider:
         self.connection_mutation = connection_mutation
         self.specs_seen: dict[str, object] = {}
         self.inspect_specs: dict[str, object] = {}
+        self.destroy_specs: dict[str, object] = {}
 
     def calls(self, kind: str) -> list[tuple]:
         return [entry[1:] for entry in self.ledger if entry[0] == kind]
@@ -169,6 +170,7 @@ class FakeOwnedProvider:
 
     def destroy(self, spec, context):
         self.ledger.append(("destroy", spec.fixture_id, context.instance_id))
+        self.destroy_specs[context.instance_id] = spec
         if spec.fixture_id in self.fail_destroy:
             raise FixtureLifecycleError(self.fail_destroy[spec.fixture_id])
         if spec.fixture_id in self.destroy_override:
@@ -387,6 +389,61 @@ def _public_roadmap_text() -> str:
         "- true",
         "",
     ])
+
+
+def _install_public_standalone_harness(
+    base: Path, monkeypatch, *, fixtures: list[tuple[str, str]] | None = None,
+):
+    base.mkdir(parents=True, exist_ok=True)
+    repo = make_repo(base)
+    roadmap = base / "roadmap.md"
+    roadmap.write_text(_public_roadmap_text(), encoding="utf-8")
+    config = base / "original.toml"
+    config.write_text(
+        _public_owned_config(fixtures or [("rustfs", "RUSTFS_")], roadmap),
+        encoding="utf-8",
+    )
+    state = base / "public-standalone"
+    ledger: list[tuple] = []
+    provider = FakeOwnedProvider(ledger)
+    external = FakeExternalProvider([])
+    port_counter = [38100]
+
+    def ports(variables):
+        values = list(range(port_counter[0], port_counter[0] + len(variables)))
+        port_counter[0] += len(variables) + 1
+        return values
+
+    monkeypatch.setattr(
+        fixture_standalone, "PodmanComposeFixtureProvider",
+        lambda clock=None: provider,
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "ExternalFixtureProvider",
+        lambda clock=None: external,
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "TrustedBindingAllocator",
+        lambda: TrustedBindingAllocator(ports),
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "select_trusted_base",
+        lambda _root, _branch: repo.selection(),
+    )
+    monkeypatch.setattr(
+        fixture_standalone, "standalone_state_directory", lambda _repo: state,
+    )
+    monkeypatch.setattr(cli, "_repo_root", lambda: repo.root)
+    return repo, roadmap, config, state, provider, external
+
+
+def _journal_snapshot(state: Path) -> dict[Path, tuple[bytes, int, int]]:
+    if not state.exists():
+        return {}
+    return {
+        path: (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_mode)
+        for path in sorted(state.rglob("*")) if path.is_file()
+    }
 
 
 def test_public_standalone_cli_uses_shared_controller_and_saved_pins(tmp_path, monkeypatch):
@@ -672,6 +729,361 @@ def test_public_standalone_cli_rejects_bad_selection_and_config_before_effects(
         assert cli.main(["fixtures", "stop", "rustfs", "--conf", str(no_roadmap)]) == 2
     assert "FIXTURE_OPERATION_NOT_FOUND" in err.getvalue()
     assert not state.exists()
+
+
+@pytest.mark.parametrize("variant", [
+    "explicit_malformed",
+    "explicit_missing",
+    "default_malformed",
+    "default_absent",
+    "edited_declaration",
+    "original_declaration",
+])
+def test_public_standalone_recovery_ignores_current_config(
+    tmp_path, monkeypatch, variant,
+):
+    repo, roadmap, config, state, provider, _external = (
+        _install_public_standalone_harness(tmp_path, monkeypatch)
+    )
+    monkeypatch.chdir(tmp_path)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "start", "rustfs", "--conf", str(config)]) == 0
+    store = StandaloneStore(state)
+    assert len(store.operation_paths()) == 1
+    operation = json.loads(store.operation_paths()[0].read_text(encoding="utf-8"))
+    operation_id = operation["operation_id"]
+    instance_id = operation["instance_ids"][0]
+    assert operation["phase"] == "READY"
+    assert provider.statuses[instance_id] is FixtureStatus.READY
+    original_spec = provider.specs_seen[instance_id]
+    foreign_id = "f" * 32
+    provider.statuses[foreign_id] = FixtureStatus.READY
+
+    if variant == "explicit_malformed":
+        current = tmp_path / "malformed.toml"
+        current.write_text("[fixtures.bad\nprovider = ", encoding="utf-8")
+        args = ["--conf", str(current)]
+    elif variant == "explicit_missing":
+        args = ["--conf", str(tmp_path / "missing.toml")]
+    elif variant == "default_malformed":
+        (tmp_path / "grind.toml").write_text(
+            "[fixtures.bad\nprovider = ", encoding="utf-8",
+        )
+        args = []
+    elif variant == "default_absent":
+        args = []
+    elif variant == "edited_declaration":
+        current = tmp_path / "edited.toml"
+        current.write_text(
+            _public_owned_config([
+                ("rustfs", "EDITED_RUSTFS_"), ("edge", "EDGE_"),
+            ], roadmap),
+            encoding="utf-8",
+        )
+        args = ["--conf", str(current)]
+    else:
+        args = ["--conf", str(config)]
+
+    loader_calls: list[tuple] = []
+
+    def forbidden_load(*load_args, **load_kwargs):
+        loader_calls.append((load_args, load_kwargs))
+        raise AssertionError("recovery command loaded current TOML")
+
+    monkeypatch.setattr(cli, "load_config", forbidden_load)
+    before_state = _journal_snapshot(state)
+    before_operation = store.read_operation(operation_id)
+    before_instance = store.read_instance(instance_id)
+    before_provision = provider.calls("provision")
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "status", *args]) == 0
+    rendered = out.getvalue()
+    assert "fixture=rustfs" in rendered
+    assert f"instance={instance_id}" in rendered
+    assert "saved_phase=READY" in rendered
+    assert "live=READY" in rendered
+    assert loader_calls == []
+    assert _journal_snapshot(state) == before_state
+    assert store.read_operation(operation_id) == before_operation
+    assert store.read_instance(instance_id) == before_instance
+    assert provider.inspect_specs[instance_id] == original_spec
+    assert provider.calls("inspect") == [("rustfs", instance_id)]
+    assert provider.calls("provision") == before_provision
+    assert provider.calls("destroy") == []
+    assert provider.statuses[foreign_id] is FixtureStatus.READY
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "stop", "rustfs", *args]) == 0
+    assert "STATUS: STOPPED" in out.getvalue()
+    assert loader_calls == []
+    assert provider.inspect_specs[instance_id] == original_spec
+    assert provider.destroy_specs[instance_id] == original_spec
+    assert provider.calls("destroy") == [("rustfs", instance_id)]
+    assert all(call[1] == instance_id for call in provider.calls("inspect"))
+    assert provider.calls("provision") == before_provision
+    assert provider.statuses[instance_id] is FixtureStatus.ABSENT
+    assert provider.statuses[foreign_id] is FixtureStatus.READY
+    assert len(store.operation_paths()) == 1
+    assert store.read_operation(operation_id)["phase"] == "CLEANED"
+    assert store.read_instance(instance_id)["phase"] == "CLEANED"
+    if variant == "edited_declaration":
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert cli.main(["fixtures", "stop", "edge", *args]) == 2
+        assert "FIXTURE_OPERATION_NOT_FOUND" in err.getvalue()
+        assert loader_calls == []
+        assert provider.calls("provision") == before_provision
+        assert len(store.operation_paths()) == 1
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "stop", "rustfs", *args]) == 0
+    assert "STATUS: ALREADY_STOPPED" in out.getvalue()
+    assert loader_calls == []
+    assert provider.calls("destroy") == [("rustfs", instance_id)]
+
+
+def test_public_standalone_admission_and_recovery_boundaries(tmp_path, monkeypatch):
+    repo, roadmap, config, state, provider, _external = (
+        _install_public_standalone_harness(tmp_path, monkeypatch)
+    )
+    monkeypatch.chdir(tmp_path)
+    malformed = tmp_path / "malformed.toml"
+    malformed.write_text("[fixtures.bad\nprovider = ", encoding="utf-8")
+    missing = tmp_path / "missing.toml"
+
+    # Valid list still works from current TOML.
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert cli.main(["fixtures", "list", "--conf", str(config)]) == 0
+    assert out.getvalue() == "rustfs\tpodman-compose\n"
+
+    # Malformed explicit and implicit current TOML block list/check/start
+    # before state, provider or operation effects.
+    (tmp_path / "grind.toml").write_text(
+        "[fixtures.bad\nprovider = ", encoding="utf-8",
+    )
+    for command in (
+        ["fixtures", "list", "--conf", str(malformed)],
+        ["fixtures", "list"],
+        ["fixtures", "check", "rustfs", "--conf", str(malformed)],
+        ["fixtures", "check", "rustfs"],
+        ["fixtures", "start", "rustfs", "--conf", str(malformed)],
+        ["fixtures", "start", "rustfs"],
+    ):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert cli.main(command) == 2
+        assert "CONFIG_INVALID" in err.getvalue()
+        assert not state.exists()
+        assert provider.ledger == []
+    for subcommand in ("list", "check", "start"):
+        command = ["fixtures", subcommand]
+        if subcommand != "list":
+            command.append("rustfs")
+        command.extend(["--conf", str(missing)])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert cli.main(command) == 2
+        assert "CONFIG_MISSING" in err.getvalue()
+        assert not state.exists()
+        assert provider.ledger == []
+
+    # Recovery commands do not load malformed/missing/absent config and empty
+    # journals remain empty/invalid rather than synthesized.
+    loader_calls: list[tuple] = []
+
+    def forbidden_load(*load_args, **load_kwargs):
+        loader_calls.append((load_args, load_kwargs))
+        raise AssertionError("recovery command loaded current TOML")
+
+    monkeypatch.setattr(cli, "load_config", forbidden_load)
+    for args in (["--conf", str(malformed)], ["--conf", str(missing)], []):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            assert cli.main(["fixtures", "status", *args]) == 0
+        assert "No standalone fixture records." in out.getvalue()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert cli.main(["fixtures", "stop", "rustfs", *args]) == 2
+        assert "FIXTURE_OPERATION_NOT_FOUND" in err.getvalue()
+        assert not state.exists()
+        assert provider.ledger == []
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert cli.main([
+            "fixtures", "stop", "BAD!", "--conf", str(malformed),
+        ]) == 2
+    assert "FIXTURE_SELECTION_INVALID" in err.getvalue()
+    assert loader_calls == []
+
+    # Duplicate global/leaf --conf fails at the existing parser boundary.
+    for command in (
+        ["--conf", str(config), "fixtures", "status", "--conf", str(malformed)],
+        ["--conf", str(config), "fixtures", "stop", "rustfs", "--conf", str(malformed)],
+    ):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert cli.main(command) == 2
+        assert "CONFIG_DUPLICATE" in err.getvalue()
+    assert loader_calls == []
+
+
+def test_public_standalone_recovery_refuses_unsafe_saved_evidence(
+    tmp_path, monkeypatch,
+):
+    # Check-only evidence cannot be stopped, even under malformed current TOML.
+    base = tmp_path / "check-only"
+    repo, roadmap, config, state, provider, _external = (
+        _install_public_standalone_harness(base, monkeypatch)
+    )
+    monkeypatch.chdir(base)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "check", "rustfs", "--conf", str(config)]) == 0
+    store = StandaloneStore(state)
+    assert len(store.operation_paths()) == 1
+    malformed = base / "malformed.toml"
+    malformed.write_text("[fixtures.bad\nprovider = ", encoding="utf-8")
+    loader_calls: list[tuple] = []
+
+    def forbidden_load(*load_args, **load_kwargs):
+        loader_calls.append((load_args, load_kwargs))
+        raise AssertionError("recovery command loaded current TOML")
+
+    monkeypatch.setattr(cli, "load_config", forbidden_load)
+    before_state = _journal_snapshot(state)
+    destroys_before = provider.calls("destroy")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "status", "--conf", str(malformed)]) == 0
+    assert "saved_phase=CLEANED" in out.getvalue()
+    assert _journal_snapshot(state) == before_state
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert cli.main([
+            "fixtures", "stop", "rustfs", "--conf", str(malformed),
+        ]) == 2
+    assert "FIXTURE_OWNERSHIP_INVALID" in err.getvalue()
+    assert provider.calls("destroy") == destroys_before
+    assert len(store.operation_paths()) == 1
+    assert loader_calls == []
+    monkeypatch.undo()
+
+    # Malformed journal evidence renders invalid without provider inspection
+    # and refuses cleanup.
+    base = tmp_path / "malformed-journal"
+    repo, roadmap, config, state, provider, _external = (
+        _install_public_standalone_harness(base, monkeypatch)
+    )
+    monkeypatch.chdir(base)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "start", "rustfs", "--conf", str(config)]) == 0
+    store = StandaloneStore(state)
+    operation = json.loads(store.operation_paths()[0].read_text(encoding="utf-8"))
+    corrupt = dict(operation, extra=True)
+    with standalone_runner(state):
+        store.write_operation(corrupt)
+    malformed = base / "malformed.toml"
+    malformed.write_text("[fixtures.bad\nprovider = ", encoding="utf-8")
+    monkeypatch.setattr(cli, "load_config", forbidden_load)
+    before_state = _journal_snapshot(state)
+    before_inspects = provider.calls("inspect")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "status", "--conf", str(malformed)]) == 0
+    assert "FIXTURE_RECORD_INVALID" in out.getvalue()
+    assert "live=UNKNOWN" in out.getvalue()
+    assert provider.calls("inspect") == before_inspects
+    assert _journal_snapshot(state) == before_state
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert cli.main([
+            "fixtures", "stop", "rustfs", "--conf", str(malformed),
+        ]) == 2
+    assert "FIXTURE_RECORD_INVALID" in err.getvalue()
+    assert provider.calls("destroy") == []
+    assert _journal_snapshot(state) == before_state
+    assert loader_calls == []
+    monkeypatch.undo()
+
+    # Symlinked instance evidence renders invalid and never admits deletion.
+    base = tmp_path / "symlink-record"
+    repo, roadmap, config, state, provider, _external = (
+        _install_public_standalone_harness(base, monkeypatch)
+    )
+    monkeypatch.chdir(base)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "start", "rustfs", "--conf", str(config)]) == 0
+    store = StandaloneStore(state)
+    operation = json.loads(store.operation_paths()[0].read_text(encoding="utf-8"))
+    instance_id = operation["instance_ids"][0]
+    record_path = store.instance_path(instance_id)
+    target = base / "displaced-instance.json"
+    target.write_bytes(record_path.read_bytes())
+    target.chmod(0o600)
+    record_path.unlink()
+    record_path.symlink_to(target)
+    malformed = base / "malformed.toml"
+    malformed.write_text("[fixtures.bad\nprovider = ", encoding="utf-8")
+    monkeypatch.setattr(cli, "load_config", forbidden_load)
+    before_state = _journal_snapshot(state)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "status", "--conf", str(malformed)]) == 0
+    assert "FIXTURE_RECORD_INVALID" in out.getvalue()
+    assert provider.calls("inspect") == []
+    assert _journal_snapshot(state) == before_state
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert cli.main([
+            "fixtures", "stop", "rustfs", "--conf", str(malformed),
+        ]) == 2
+    assert "FIXTURE_RECORD_INVALID" in err.getvalue()
+    assert provider.calls("destroy") == []
+    assert loader_calls == []
+    monkeypatch.undo()
+
+    # Cleanup failure is preserved and retried only after the provider recovers.
+    base = tmp_path / "cleanup-failure"
+    repo, roadmap, config, state, provider, _external = (
+        _install_public_standalone_harness(base, monkeypatch)
+    )
+    monkeypatch.chdir(base)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main(["fixtures", "start", "rustfs", "--conf", str(config)]) == 0
+    store = StandaloneStore(state)
+    operation = json.loads(store.operation_paths()[0].read_text(encoding="utf-8"))
+    operation_id = operation["operation_id"]
+    instance_id = operation["instance_ids"][0]
+    malformed = base / "malformed.toml"
+    malformed.write_text("[fixtures.bad\nprovider = ", encoding="utf-8")
+    monkeypatch.setattr(cli, "load_config", forbidden_load)
+    provider.fail_destroy["rustfs"] = "FIXTURE_CLEANUP_FAILED"
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert cli.main([
+            "fixtures", "stop", "rustfs", "--conf", str(malformed),
+        ]) == 2
+    assert "FIXTURE_CLEANUP" in err.getvalue()
+    assert store.read_operation(operation_id)["phase"] != "CLEANED"
+    assert store.read_instance(instance_id)["phase"] != "CLEANED"
+    assert len(store.operation_paths()) == 1
+    assert len(provider.calls("provision")) == 1
+    del provider.fail_destroy["rustfs"]
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        assert cli.main([
+            "fixtures", "stop", "rustfs", "--conf", str(malformed),
+        ]) == 0
+    assert "STATUS: STOPPED" in out.getvalue()
+    assert store.read_operation(operation_id)["phase"] == "CLEANED"
+    assert store.read_instance(instance_id)["phase"] == "CLEANED"
+    assert len(store.operation_paths()) == 1
+    assert len(provider.calls("provision")) == 1
+    assert loader_calls == []
 
 
 # ---------------------------------------------------------------------------
