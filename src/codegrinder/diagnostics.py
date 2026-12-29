@@ -837,6 +837,24 @@ def _roadmap_summary(snapshot: DiagnosticSnapshot, *, details: bool, overview: b
     return lines
 
 
+def _proposed_append(snapshot: DiagnosticSnapshot) -> bool:
+    """Use the runner's local proof without inspecting Git or contacting GitHub."""
+    from . import roadmap_amendment, roadmap_suspension
+
+    state, _ = snapshot.state
+    roadmap = snapshot.roadmap_input
+    if (snapshot.state_dir is None or state is None or roadmap.config is None or roadmap.raw_sha256 is None
+            or any(roadmap_suspension.KEY in e or roadmap_suspension.RETURN in e for e in snapshot.entries.values())):
+        return False
+    try:
+        change = roadmap_amendment.prepare_between_cycles(
+            snapshot.state_dir, state, roadmap.config, roadmap.raw_sha256,
+        )
+    except (OSError, ValueError, StopWorkflow, RecursionError):
+        return False
+    return isinstance(change, roadmap_amendment.RoadmapAppend)
+
+
 def _recovery_summary(snapshot: DiagnosticSnapshot, *, full: bool) -> list[str]:
     state, status = snapshot.state
     if status.startswith("INVALID"):
@@ -861,6 +879,10 @@ def _recovery_summary(snapshot: DiagnosticSnapshot, *, full: bool) -> list[str]:
             if len(targets) == 1 and targets[0] in state["prs"]:
                 hint = RecoveryHint("run", "ROADMAP_SUSPENSION_PROPOSED",
                                     "Use ordinary run to validate the reviewed prerequisite insertion.", targets[0],
+                                    eligibility="PENDING (live checks required)")
+            elif not targets and _proposed_append(snapshot):
+                hint = RecoveryHint("run", "ROADMAP_APPEND_PROPOSED",
+                                    "Use ordinary run to verify prior merges and the appended PRs on the base branch.",
                                     eligibility="PENDING (live checks required)")
             else:
                 hint = (roadmap_amendment_hint(candidate) if candidate.action == "plan"
@@ -943,6 +965,9 @@ def _state_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]
             revisions = state.get("configuration_revisions")
             if isinstance(revisions, list) and revisions:
                 lines.append(f"  Recorded configuration revisions: {len(revisions)} (latest index {len(revisions) - 1})")
+            appends = state.get("roadmap_append_history")
+            if isinstance(appends, list) and appends:
+                lines.append(f"  Recorded roadmap appends: {len(appends)}")
             guide_history = state.get("guide_input_history", [])
             if isinstance(guide_history, list):
                 lines.append(f"  Recorded authoring guide changes: {len(guide_history)}")

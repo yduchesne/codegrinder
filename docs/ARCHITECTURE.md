@@ -411,8 +411,9 @@ The full parser still validates dependencies. All earlier/started and
 active non-scope contracts remain immutable under that ordinary policy.
 The separate initial-PLAN qualification amendment below permits only
 additive verification changes before implementation. Forced selection and CI resume
-cannot admit a changed definition. Ordinary run has two narrow admission
-paths for reviewed corrective prerequisites and completed-prefix future checks.
+cannot admit a changed definition. Ordinary run can admit
+reviewed corrective prerequisites, appended PRs or additive future checks
+under the separate rules for each change.
 
 During construction the amendment is only a candidate; saved definition
 pins remain old. Normal live planning-resume checks prove the immutable
@@ -430,6 +431,22 @@ A missing prompt is replaced with deterministic instructions for
 an additive active-scope correction or an explicitly approved decomposition.
 An interrupted, already-admitted resume can reuse its pinned prompt.
 No amendment permits bypassing verification or review.
+
+#### Appending PRs between completed cycles
+
+A longer roadmap is eligible only when it extends the saved definition
+with pending PRs at the end. Compare the parsed records in order, including
+any untouched pending work. Only the revision label may change in shared
+metadata. A saved completion may gain a `DONE` annotation. Validate the
+full ID and dependency graph before staging the append. Never combine it
+with edits to existing checks or selection of a particular PR.
+
+An append and a future-check amendment share the same locked proof below.
+For an append, atomically save both raw and definition fingerprints, the
+revision transition, the base commit and the ordered completed and added
+IDs in `roadmap_append_history` together with the new pins and raw input
+history. Existing PR entries remain intact. On restart the new definition
+matches, so ordinary selection continues without replaying the append.
 
 #### Future qualification checks at a completed-prefix boundary
 

@@ -1,54 +1,13 @@
 # Codegrinder
 
-Codegrinder is an installable Python package for executing a **versioned pull-request roadmap** through a deterministic, resumable workflow. It uses pluggable step interfaces: Codex plans, Pi codes, Codex independently reviews and investigates blocked planning and review results; the controller owns PR ordering, Git operations, CI gates, review/fixup cycles, and durable state. The framework is a **pilot**, not production-validated for unsupervised use.
+Codegrinder is a Python CLI that turns a **versioned pull-request roadmap**
+into a sequence of reviewed pull requests. It manages Git worktrees, runs
+verification checks, tracks CI and confirms each merge before moving on.
+You can stop and continue a workflow without losing its execution history.
 
-
-The [fixture architecture](docs/FIXTURE_ARCHITECTURE.md) and [fixture roadmap](docs/roadmap/fixtures/ROADMAP.md)
-define orchestrator-managed test services. FIXTURE-01 adds declarations and
-provider contracts, and FIXTURE-06-C implements public fixture admission on the
-qualified lifecycle; the feature becomes a supported capability only after
-independent host VERIFY, review, hosted CI and the qualified FIXTURE-06-C
-merge. The checked-in `grind.toml` selects this roadmap for native
-self-hosting with automatic merge and automatic authoring-guide discovery.
-The separate [sandbox roadmap](docs/roadmap/sandbox/ROADMAP.md) will
-integrate the qualified fixture subsystem after that merge.
-
-FIXTURE-05 adds `--fixtures IDS` parsing to `grind run` and `grind resume`;
-the additive, stably deduplicated fixture selection is persisted per PR Cycle.
-FIXTURE-06-C connects those public workflow entry points to the fixed
-production `FixtureRuntime` (only `podman-compose` and `external` concrete
-providers) after strict configuration, roadmap and selection validation.
-Fixture-free work keeps its ordinary non-fixture path and invokes no provider.
-Public standalone `grind fixtures check`, `start`, `stop` and `status`
-dispatch through the shared `StandaloneFixtureController`, while `list`
-remains offline and read-only. Standalone operations keep a separate
-repo-wide journal, lock, saved pins and version-3 operator receipts.
-FIXTURE-06 adds the read-only `grind explain -c fixtures` (and `-d`) diagnostic
-category for validated declarations, current versus saved requirements and
-recorded workflow fixture evidence with explicit historical/uncertain labels;
-it is offline, never reads private fixture storage or contacts providers, and
-never authorizes cleanup or retry. The reviewed fixture subset remains the
-restricted Compose/RustFS and external `s3-bucket`/`probe-only` contract with a
-dedicated disposable endpoint and fresh per-attempt operations, and the
-host-only `scripts/qualify-fixtures-e2e.sh` gate requires 29 accumulated cases
-(E1-E7, H8-H14, S15-S20, N21/N22 and P23-P29). Public fixture execution is
-qualified only after independent host VERIFY, review and hosted CI confirm
-this FIXTURE-06-C candidate and it merges; it is not yet a released capability.
-The external Quervant pilot has not been performed, and sandbox S07/S08 still
-depends on the qualified FIXTURE-06-C merge.
-
-The separate [assessment architecture](docs/ASSESSMENT_ARCHITECTURE.md) and
-[assessment roadmap](docs/roadmap/assessment/ROADMAP.md) describe the planned
-read-only, agent-driven roadmap assessment and preventive initial-plan gate.
-This is not yet an available CLI command. The fixture roadmap remains the
-checked-in self-hosting default.
-
-The [core metrics roadmap](docs/roadmap/metrics/CORE.md) plans local JSONL
-attempt history, LLM usage/cost accounting, size-based file rollover and
-`grind metrics` terminal visualization. These are planned capabilities, not
-currently available CLI behavior. The later [Prometheus and Grafana roadmap](docs/roadmap/metrics/GRAFANA.md)
-captures export and default-dashboard requirements; it is provisional, must
-be revised before execution, and deliberately holds every PR as `STOPPED`.
+Codex plans and independently reviews changes. You can use Pi or Codex for
+coding. See [Safety and limitations](#safety-and-limitations) before enabling
+automatic merges.
 
 ## Installation from GitHub
 
@@ -93,15 +52,11 @@ your first real PR. For failures, use
 - [Getting started](docs/GETTING_STARTED.md) — practical, complete first-PR walkthrough and official CLI references
 - [Installation](docs/INSTALLATION.md) — `uv` installation plus each external CLI's installation, authentication, upgrades and uninstall
 - [Roadmaps](docs/ROADMAP.md) — product-version planning, PR identifiers, execution order and the roadmap format, including [host-only verification](docs/ROADMAP.md#host-only-verification-checks)
-- [Core metrics roadmap](docs/roadmap/metrics/CORE.md) — planned local attempt records, accounting, rollover and CLI visualization
-- [Prometheus and Grafana roadmap](docs/roadmap/metrics/GRAFANA.md) — provisional future export and convenience dashboards; revision required before execution
 - [Diagnostics](docs/DIAGNOSTICS.md) — workflow overview, diagnostic categories including read-only fixture inspection, detailed inspection and troubleshooting commands
 - [Configuration](docs/CONFIGURATION.md) — `grind.toml`, models, providers, defaults, paths, overrides and logging
 - [Troubleshooting](docs/TROUBLESHOOTING.md) — authentication, models, verification failures, recovery and concurrency
 - [Terminology](docs/TERMINOLOGY.md) — authoritative definitions of Workflow, PR Cycle, Correction Cycle, Step, Step Attempt, stages, and outcomes
 - [Architecture](docs/ARCHITECTURE.md) — step outcomes, interfaces, lifecycle, durable state and recovery
-- [Sandbox architecture](docs/SANDBOX_ARCHITECTURE.md) — planned provider contracts, security boundaries and lifecycle
-- [Sandbox roadmap](docs/roadmap/sandbox/ROADMAP.md) — planned implementation and qualification
 - [Releasing](docs/RELEASING.md) — maintainer versioning, CI gates, Git-tag releases and rollback
 - [Security and SBOM](docs/SECURITY_AND_SBOM.md) — development checks and supply-chain controls
 
@@ -116,8 +71,8 @@ grind init                        # Seed the current project without overwriting
 grind init --dir /path/to/project # Seed another directory
 
 grind run                         # Use configured roadmap and automatic guide discovery
-grind run --pr BM-15              # Execute only BM-15 if no conflicting unfinished work
-grind run --pr BM-15 -f           # Request safe supersession and fresh BM-15 planning
+grind run --pr PR-001              # Execute only PR-001 if no conflicting unfinished work
+grind run --pr PR-001 -f           # Request safe supersession and fresh PR-001 planning
 
 grind run \
   --guide docs/DETAILED_PR_PLAN_AUTHORING_GUIDE.md \
@@ -186,13 +141,13 @@ review the seeded authoring guide and supplemental prompts, and run
 
 `grind run` preserves automatic crash recovery and runs the normal
 dependency-ordered roadmap. With `--pr`, you can select **one exact**
-roadmap PR ID, e.g. `grind run --pr BM-15`. PR IDs cannot contain spaces;
+roadmap PR ID, e.g. `grind run --pr PR-001`. PR IDs cannot contain spaces;
 `"PR 15"` is invalid. The command stops after that PR merges.
 
 If unfinished or ambiguous work is found, explicit selection stops with
 a recovery or selection-conflict warning rather than silently resuming
-an unrelated PR. `grind run --pr BM-15 -f` requests controlled
-supersession and **new planning** for BM-15, but does not override active
+an unrelated PR. `grind run --pr PR-001 -f` requests controlled
+supersession and **new planning** for PR-001, but does not override active
 worker safety, unresolved publishing, dependency checks, or an existing
 published target PR. Previous files, journals and Git history remain intact;
 the new run receives a unique branch and worktree. `-f` alone is invalid.
@@ -283,7 +238,7 @@ for a copyable example, precedence rules, preflight, and recovery.
 
 Step adapter settings inherit the defaults when omitted. `plan.roadmap` has no built-in path default: supply it in TOML or on the CLI. `plan.guide` is optional; when omitted, the authoring guide is discovered automatically. A configured table must have exactly one string key, `path`; nonexistent files are rejected when selected for execution. A CLI override does not require the overridden TOML path to exist. The Codex CLI model ID for **GPT-6 Sol** is `gpt-6-sol`, *not* `gpt-6`; DeepSeek's current Flash API model ID is `deepseek-flash` (not the compatibility alias `deepseek-v4-flash`). Pi selects the model via its own `--provider` and `--model` options. You must ensure that **your installed, authenticated Codex and Pi harnesses expose these exact model IDs**; configurations must use IDs valid for the selected harness, not display names. Codegrinder checks identifier syntax and passes exact IDs to the relevant CLI, stopping on an invocation error. It cannot infer account-specific model entitlements and will never replace an unavailable model with another one automatically. Use `pi --list-models` and Codex's model picker to check local availability before your first run.
 
-Only `codex` is supported for planning/review, while coding supports `pi` or `codex` in this first version. Protocols allow additional adapters without redesigning the controller. `grind.toml` may be committed to each target repository to version the agent selections; the tracked `.example` is the public configuration template. Store API credentials in the harnesses' own authenticated mechanisms, **not** in the TOML file.
+Use `codex` for planning and review. Coding supports `pi` or `codex`. Protocols allow additional adapters without redesigning the controller. `grind.toml` may be committed to each target repository to version the agent selections; the tracked `.example` is the public configuration template. Store API credentials in the harnesses' own authenticated mechanisms, **not** in the TOML file.
 
 ## Step results and failure classification
 
@@ -326,8 +281,10 @@ completion with a uniquely matching GitHub PR whose branch is
 wrong-base, unmerged, or contradictory evidence triggers a hard stop;
 completion never silently skips unmerged work or promotes a partially
 executed local PR to DONE. Existing in-progress state is preserved.
-A status-only edit is reconciled on the next invocation; changing the
-execution definition still requires explicit state reconciliation.
+Codegrinder reconciles status edits on the next invocation. Between PR
+cycles, you can [append pending PRs](docs/ROADMAP.md#append-prs-between-completed-cycles)
+and continue with `grind run` in the same checkout. The runner verifies
+the previous merges and the updated roadmap before starting new work.
 
 ## Steps and contracts
 
@@ -354,13 +311,13 @@ A script can save sanitized reports there and optionally produce the
 [versioned check-result protocol](docs/CONFIGURATION.md#check-artifacts-and-result-protocol).
 No files from temporary directories are copied automatically. For new or
 repaired in-scope repository-owned qualification scripts, the core PLAN,
-REPLAN and BLOCKER prompts now require the appropriate evidence and result
+REPLAN and BLOCKER prompts require the appropriate evidence and result
 protocol migration to be specified in the validated plan. Only CODE or
 CODE_FIXUP implements those changes. The planning and investigation agents
 remain read-only, and existing project prompt overrides cannot suppress
 the core contract. No manual export of the variable is needed.
 
-A completed, unclassified nonzero check can now enter bounded read-only
+A completed, unclassified nonzero check can enter bounded read-only
 BLOCKER investigation. A mitigation creates a fresh REPLAN; a deferral
 preserves the failed evidence and returns control to the operator. The
 handler never marks the failed check passed.
@@ -381,9 +338,9 @@ The unmarked commands must pass in the coding invocation. The host-only
 command is left pending at coding handoff. VERIFY runs all three in order
 before publication; the command is mandatory and its result is retained
 with the attempt evidence. Required hosted GitHub checks remain separate.
-No new CLI flag or TOML setting is needed.
+No additional CLI flag or TOML setting is needed.
 
-This is an execution-ownership contract, not a new security sandbox.
+The host-only marker determines who runs a check. It provides no isolation.
 Authorize only trusted commands and scripts on an appropriately isolated
 runner. A plan or review cannot grant additional host-command authority.
 See [roadmap syntax](docs/ROADMAP.md#host-only-verification-checks),
@@ -426,7 +383,7 @@ fails the build whenever total Codegrinder source coverage falls below 85%.
 
 ## Crash recovery and execution checkpoints
 
-Each workflow stage now creates a durable, uniquely identified attempt entry
+Each workflow stage creates a durable, uniquely identified attempt entry
 **before preparing the worktree or invoking an agent**. The execution journal is
 stored under `<state-dir>/attempts/<PR-ID>/<attempt-id>.json`, with a current
 attempt mirrored in `state.json`. Writes use atomic replacement and fsync of
@@ -495,9 +452,7 @@ timeout and invalid JSONL fail closed and terminate the subprocess.
 
 The public orchestration method remains synchronous for compatibility.
 Asynchronous clients can await `PiAdapter.execute_async(task)` directly,
-while `execute(task)` acts as a sync compatibility wrapper. A future
-orchestrator-wide asyncio migration can use the awaitable interface without
-changing progress or result types.
+while `execute(task)` acts as a synchronous wrapper.
 
 ## Operational logging
 

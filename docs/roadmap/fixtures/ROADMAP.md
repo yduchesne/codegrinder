@@ -674,7 +674,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-06-B: Complete native fixture end-to-end qualification
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 Complete the actual end-to-end native fixture qualification with installed Codex and Pi agents, real owned and borrowed RustFS, independent VERIFY and accumulated recovery, standalone and negative cases. Keep all public workflow fixture admission and standalone runtime commands disabled; exercise the guarded implementation through bounded non-public test seams that do not alter production admission.
@@ -724,7 +724,7 @@ Implement within [Fixture architecture](../../FIXTURE_ARCHITECTURE.md). Follow A
 ## FIXTURE-06-C: Enable and qualify public native fixture admission
 
 ### Status
-PENDING
+DONE
 
 ### Goal
 After FIXTURE-06-B is independently qualified and merged, wire the public native workflow fixture and standalone runtime boundaries using the qualified implementation. The operator authorizes implementation and exercise of the public interfaces on the unpublished candidate before its independent VERIFY. This permits actual qualification of the final admission implementation, not release or use as a supported public capability before this PR merges. No new provider or sandbox expansion.

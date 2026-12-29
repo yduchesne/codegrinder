@@ -451,8 +451,9 @@ Once a workflow has started, its execution definition is pinned.
 You can edit status annotations or change formatting that leaves the
 parsed definition unchanged between invocations. Changing a PR's
 identifier, title, goal, dependencies, acceptance criteria, paths,
-checks, fixture requirements, order, or shared execution metadata requires explicit
-reconciliation; adding or removing PRs also changes the definition.
+checks, fixture requirements, order or shared execution metadata changes
+the definition. So does adding or removing PRs. Use the procedure below
+that matches the change and the saved workflow stage.
 
 ### Suspend a PR for corrective prerequisites
 
@@ -520,6 +521,42 @@ The saved return consumes the annotation. No second roadmap edit is needed
 to continue. Update the original status to `DONE` when recording the
 confirmed merge. A new workflow without the saved checkpoint cannot infer
 a suspension from Markdown.
+
+### Append PRs between completed cycles
+
+You can extend a roadmap in the original checkout after a PR Cycle has
+completed and before the next one starts. All saved PRs must be consecutive
+from the start of the roadmap, with confirmed merges and no running attempt.
+Any remaining PRs in the old roadmap must be untouched and pending.
+
+1. Append one or more PRs at the end. Give them unique IDs and omit Status
+   or use `PENDING`. Dependencies must refer to earlier PRs, including any
+   earlier additions. You may update the `roadmap-revision` label.
+2. Preserve shared settings and every existing PR's definition and position.
+   You may annotate a saved, completed PR as `DONE`. Keep other statuses
+   unchanged. Make changes to existing checks in a separate amendment.
+3. Merge the reviewed change into the configured base. With the runner
+   stopped, pull the base in the same checkout. Keep the original roadmap
+   path, state directory, configuration and any required CLI overrides.
+4. Inspect the proposed change, then start an ordinary run. For example,
+   with a base branch of `main` and the default configuration, run
+
+   ```bash
+   git pull --ff-only origin main
+   grind explain -c roadmap -d
+   grind run
+   ```
+
+The diagnostic may show `ROADMAP_APPEND_PROPOSED` while the saved and
+current fingerprints still differ. Only ordinary run can verify the saved
+snapshot, exact roadmap bytes on the current remote base and each completed
+PR's GitHub merge evidence and Git ancestry. After `ROADMAP_APPEND_ACCEPTED`,
+normal selection starts with the first unfinished PR, including any older
+pending work. The runner preserves all prior attempts, artifacts and budgets.
+
+An isolated revision change, an insertion or a change to an existing
+contract cannot use this procedure. See [troubleshooting](TROUBLESHOOTING.md#refused-roadmap-append)
+if admission fails.
 
 ### Add future qualification checks between PR cycles
 
@@ -622,7 +659,7 @@ No extra flag or correction file is required when the amendment
 adds allowed paths to the stopped PR. Optional supplemental instructions
 may still be supplied.
 
-Outside the suspension and completed-prefix future-check procedures above, only explicit
+Outside the suspension, append and future-check procedures above, only explicit
 PLAN/REPLAN resume, including a finalized BLOCKER deferral, can admit a changed definition. Under the ordinary additive amendment policy,
 existing allowed paths must be retained in
 their original order; the stopped PR's goal, title, dependencies, acceptance

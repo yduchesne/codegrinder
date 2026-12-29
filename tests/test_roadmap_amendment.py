@@ -120,8 +120,8 @@ class TestRoadmapAmendment(unittest.TestCase):
             current = (prefix + "## PR-002:" + suffix).encode()
             new = parse_roadmap(current.decode())
             future = new["prs"][1]
-            orch = SimpleNamespace(state=self.state, config=new, state_dir=root)
-            candidate = amend.prepare_future_checks(orch, current)
+            digest = hashlib.sha256(current).hexdigest()
+            candidate = amend.prepare_between_cycles(root, self.state, new, digest)
             self.assertEqual((PID,), candidate.completed)
             self.assertEqual((future["id"],), candidate.future)
             self.assertEqual(raw, candidate.prior_raw)
@@ -129,15 +129,15 @@ class TestRoadmapAmendment(unittest.TestCase):
             for stage in ("VERIFY", "STOPPED"):
                 self.state["prs"][PID]["stage"] = stage
                 with self.assertRaisesRegex(amend.RoadmapAmendmentError, "REQUIRE_COMPLETED_PREFIX"):
-                    amend.prepare_future_checks(orch, current)
+                    amend.prepare_between_cycles(root, self.state, new, digest)
             self.state["prs"][PID]["stage"] = "DONE"
             new["prs"][0]["checks"].append("false")
             with self.assertRaisesRegex(amend.RoadmapAmendmentError, "STARTED_PR_CHANGED"):
-                amend.prepare_future_checks(orch, current)
+                amend.prepare_between_cycles(root, self.state, new, digest)
             new["prs"][0]["checks"].pop()
             future["checks"].pop(0)
             with self.assertRaisesRegex(amend.RoadmapAmendmentError, "REMOVED_OR_REORDERED"):
-                amend.prepare_future_checks(orch, current)
+                amend.prepare_between_cycles(root, self.state, new, digest)
 
     def test_ordinary_run_admits_reviewed_future_checks_after_merge(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -184,9 +184,9 @@ class TestRoadmapAmendment(unittest.TestCase):
             with engine.single_runner(state_dir):
                 fresh = engine.Controller(repo, roadmap, state_dir, guide)
                 self.addCleanup(fresh.logs.close)
-                self.assertIsNotNone(fresh.pending_future_checks)
+                self.assertIsNotNone(fresh.pending_cycle_amendment)
                 self.assertEqual(old_pin, fresh.state["roadmap_definition_sha256"])
-                with self.assertRaisesRegex(engine.StopWorkflow, "future checks require ordinary run"):
+                with self.assertRaisesRegex(engine.StopWorkflow, "changes between PR cycles require ordinary run"):
                     fresh.process()
                 self.assertEqual(2, fresh.run(pr_id="PR-002"))
                 self.assertEqual(old_pin, fresh.state["roadmap_definition_sha256"])
@@ -201,7 +201,7 @@ class TestRoadmapAmendment(unittest.TestCase):
                      patch.object(fresh, "preflight"), patch.object(fresh, "process", return_value=0) as process:
                     self.assertEqual(0, fresh.run())
                     process.assert_called_once()
-                self.assertIsNone(fresh.pending_future_checks)
+                self.assertIsNone(fresh.pending_cycle_amendment)
                 self.assertEqual(old_entry, fresh.entry(PID))
                 self.assertEqual(fresh.definition_hash, fresh.state["roadmap_definition_sha256"])
                 self.assertEqual(target, fresh.state["roadmap_future_check_history"][0]["base"])

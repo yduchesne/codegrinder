@@ -23,6 +23,15 @@ do not invent workflow behavior, state transitions, or recovery guarantees.
 - [Diagnostics](docs/DIAGNOSTICS.md): explain CLI categories, detail levels and read-only inspection limits.
 - [Getting started](docs/GETTING_STARTED.md): operator workflow.
 
+## Root README
+
+Keep the root `README.md` roadmap-agnostic. Describe what Codegrinder does,
+how to use it and where to find general reference documentation. You can
+explain how users write and run their own roadmaps. Keep Codegrinder's
+project-specific PR IDs, milestones, progress reports, rollout plans and
+details of when a feature was introduced in the relevant roadmap, design
+document or release notes. Link to general guides from the README.
+
 ## Naming and capitalization conventions
 
 Use the established convention for each interface. Do not mix case styles
@@ -71,6 +80,9 @@ modified definition resume. The documented completed-prefix future-check
 admission may pin reviewed additive checks for untouched pending PRs
 only after independently proving old snapshots and live merge evidence;
 no active or historical contract may be changed by that mechanism.
+An ordinary run can also append pending PRs after the same completed-prefix
+proof. Preserve every prior definition and its position, validate all new
+dependencies and record the new pins and revision with the append history.
 The separate explicit initial PLAN qualification amendment is restricted
 to reviewed additive checks/acceptance before approved planning, coding,
 correction or publication; it reuses the pinned planning-base refresh.

@@ -67,7 +67,7 @@ for upstream references and compatible setup procedures.
 | `ATTEMPT_LIMIT_HISTORY_INVALID`, `ATTEMPT_LIMIT_STEPS_CHANGED` | Saved budget history or phase topology is inconsistent | Inspect saved evidence; ordinary limit increases/decreases are allowed but do not reset counters |
 | `REPO_INVALID` | Not in intended Git checkout / missing Git repository | Change into correct checkout and verify `git rev-parse --show-toplevel` |
 | `ANOTHER_RUNNER_ACTIVE` | Nonblocking workflow lock is held | Do not remove lock; let the first runner finish, or inspect whether it has terminated and recover deliberately |
-| `ROADMAP_CHANGED` | The pinned roadmap definition differs | Restore or use an eligible explicit roadmap amendment; do not overwrite state. |
+| `ROADMAP_CHANGED` | The pinned roadmap definition differs | Compare the current inputs with `grind explain -c roadmap -d` and follow the applicable [amendment procedure](ROADMAP.md#maintain-the-roadmap-throughout-the-product-version). Preserve the saved state. |
 | `GUIDE_CHANGED`, `GUIDE_HISTORY_INVALID` | Saved implicit-reuse guide evidence is unsafe or inconsistent | Explicitly select the intended valid guide if omitted; reconcile corrupt saved evidence. Do not overwrite state. |
 | `CONFIG_CHANGED`, `AGENT_CONFIG_CHANGED` (older releases) | Older Codegrinder pinned the TOML/agent configuration | Upgrade Codegrinder, edit the valid TOML as needed, and use the ordinary run or resume command. No state reset. |
 
@@ -816,6 +816,25 @@ from the original checkout. Use `grind explain -c state -d` and
   the same inputs. If a budget is exhausted, raise the applicable
   `max_attempts` in TOML before continuing. The original cycle keeps its
   previous usage.
+
+### Refused roadmap append
+
+If an older runner reports `ROADMAP_FUTURE_CHECKS_SHARED_CONTRACT_CHANGED`
+after PRs were added at the end, upgrade Codegrinder and compare the
+[append requirements](ROADMAP.md#append-prs-between-completed-cycles)
+with `grind explain -c roadmap -d`. Keep the same checkout and state.
+
+- For `ROADMAP_APPEND_REQUIRE_COMPLETED_PREFIX`, reconcile unfinished
+  cycles under the original roadmap. A Markdown status cannot finish a cycle.
+- For `ROADMAP_APPEND_EXISTING_PR_CHANGED`, `ROADMAP_APPEND_STATUS_INVALID`
+  or `ROADMAP_APPEND_SHARED_CONTRACT_CHANGED`, compare the earlier PRs and
+  shared settings with the saved version. Correct the reviewed amendment.
+- For `ROADMAP_APPEND_PULL_REVIEWED_BASE_REQUIRED` or
+  `ROADMAP_APPEND_CHANGED_DURING_ADMISSION`, verify the merged roadmap and
+  local inputs, then pull the configured base before retrying.
+- For missing snapshots or conflicting merge evidence, preserve the
+  checkpoint and investigate the original snapshot, GitHub PR and merge
+  ancestry. Never replace saved hashes to force a match.
 
 ### Refused future-check amendment
 

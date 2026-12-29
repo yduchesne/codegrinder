@@ -394,6 +394,14 @@ the exit status and classification. The logs and metadata are private;
 explain does not dump their contents. For actionable recovery, see
 [host-only verification failures](TROUBLESHOOTING.md#host-only-verification-failures).
 
+For a [roadmap append](ROADMAP.md#append-prs-between-completed-cycles),
+`grind explain -c roadmap -d` may show `ROADMAP_APPEND_PROPOSED`. This
+means the local snapshot and saved entries support an append. The changed
+fingerprint remains visible until ordinary run verifies the remote base
+and every completed merge. A successful run admission logs
+`ROADMAP_APPEND_ACCEPTED`. Use `grind explain -c state -d` for the count
+of recorded appends. The state-only view does not compare current inputs.
+
 An accepted future-check amendment logs
 `ROADMAP_FUTURE_CHECKS_ACCEPTED`. The private
 `roadmap_future_check_history` records old/new raw and definition

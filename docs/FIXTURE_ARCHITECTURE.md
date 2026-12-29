@@ -704,15 +704,13 @@ Retain the original stop, worktree and evidence whenever safety is unclear.
 
 ### Transition from fixtures-r3
 
-Finish FIXTURE-06-C with the original roadmap and checkout. Confirm the
-merge into main, successful reconciliation of the completed workflow and
-runner exit before adopting fixtures-r4. Keep the r3 snapshot, manifests,
-worktrees and state intact. The checks-only amendment cannot add PR IDs.
+Complete FIXTURE-06-C and let the runner reconcile its merge and exit.
+Keep the original checkout, roadmap path, worktrees, state and historical
+snapshots. After pulling the reviewed fixtures-r4 roadmap, use a version
+of Codegrinder that supports [appending PRs between completed cycles](ROADMAP.md#append-prs-between-completed-cycles).
 
-Before starting r4, synchronize the status annotations through FIXTURE-06-C
-to `DONE` only for confirmed merges. Use a separate clean checkout of
-the reviewed r4 revision so the configured roadmap starts with its own
-workflow state. Retain the required configuration and guide options. Check
-`grind explain -c roadmap -d` first. Ordinary `grind run` must verify the
-prior GitHub merges before selecting FIXTURE-07. If an earlier entry is
-unresolved, return to the original workflow and reconcile it there.
+Run `grind explain -c roadmap -d` and then `grind run` with the original
+configuration and CLI overrides. The runner verifies the saved merges
+through FIXTURE-06-C and checks the reviewed roadmap on the current base
+before selecting FIXTURE-07. If any earlier cycle remains unresolved,
+reconcile it under its pinned definition first.
