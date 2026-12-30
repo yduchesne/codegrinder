@@ -3575,8 +3575,7 @@ Original guide sources in priority order:
                     if any(c["pr_id"] != pr_id for c in conflicts):
                         raise StopWorkflow("BASE_RECONCILIATION_OTHER_PR_ACTIVE")
                     checkpoint = self.state["prs"].get(pr_id, {})
-                    if base_reconciliation.KEY in checkpoint:
-                        raise StopWorkflow("BASE_RECONCILIATION_ALREADY_ADMITTED_USE_RUN")
+                    base_reconciliation.require_new_admission(checkpoint)
                     if not base_reconciliation.eligible_stage(checkpoint):
                         raise StopWorkflow("BASE_RECONCILIATION_CHECKPOINT_INVALID")
                     self._check_authentication((GITHUB,), refresh=False, force=True)

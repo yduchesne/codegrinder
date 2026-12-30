@@ -1,9 +1,11 @@
 """Base reconciliation through real Git and the normal agent/check pipeline."""
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
+from contextlib import redirect_stderr
 from unittest.mock import Mock, patch
 
 import pytest
@@ -21,6 +23,12 @@ def case(tmp_path, monkeypatch):
     yield scenario
     for worker in scenario.workers:
         worker.logs.close()
+
+
+def blocked_plan(task):
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as child:
+        task.on_process_started(child.pid)
+    return {"status": "BLOCKED", "blocker": "Missing service diagnostics.", "plan_markdown": ""}
 
 
 def prepare(case, monkeypatch, *, conflict=True, stop=True, blocked=False, dirty=False):
@@ -43,12 +51,6 @@ def prepare(case, monkeypatch, *, conflict=True, stop=True, blocked=False, dirty
                 "id": "CHECK-6", "severity": "high", "file": "src/file.py",
                 "description": "Unknown service failure", "required_fix": "Recover the missing evidence.",
             }])
-
-            def blocked_plan(task):
-                with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
-                                      stdin=subprocess.PIPE) as child:
-                    task.on_process_started(child.pid)
-                return {"status": "BLOCKED", "blocker": "Missing service diagnostics.", "plan_markdown": ""}
 
             monkeypatch.setattr(case.planner, "execute", blocked_plan)
             assert worker.process() == 2
@@ -482,8 +484,9 @@ def test_blocked_reconciliation_refuses_unproven_checkpoint(case, monkeypatch, p
     worker = case.worker()
     if problem == "budget":
         worker.attempt_limits["code"] = entry["step_attempt_counts"]["code"]
-    with engine.single_runner(worker.state_dir):
+    with engine.single_runner(worker.state_dir), redirect_stderr(io.StringIO()) as output:
         assert (worker.run() if problem.endswith("_after_merge") else worker.resume_base(pr_id=PID)) == 2
+    assert "Recommended command: grind resume" not in output.getvalue()
     assert worker.entry(PID)["step_attempt_counts"] == entry["step_attempt_counts"]
     assert worker.entry(PID)["stage"] == "STOPPED"
     assert worktree_snapshot(wt, engine.git) == snapshot
@@ -507,3 +510,25 @@ def test_blocked_reconciliation_rejects_unpublished_or_unrelated_stop(case, monk
     assert base_reconciliation.KEY not in before.entry(PID)
     assert worktree_snapshot(wt, engine.git) == snapshot
     assert publication.remote_head(wt, before._branch(PID), engine.git) == old
+
+
+def test_new_block_after_reconciliation_requires_new_planning_instructions(case, monkeypatch):
+    before, _, wt, old, _ = blocked_checkpoint(case, monkeypatch)
+    monkeypatch.setattr(case.planner, "execute", blocked_plan)
+    worker = case.worker()
+    with engine.single_runner(worker.state_dir):
+        assert worker.resume_base(pr_id=PID) == 2
+    entry = worker.entry(PID)
+    assert entry["stage"] == "STOPPED" and entry["stopped_reason"].startswith("PLANNING_BLOCKED:")
+    assert entry["step_attempt_counts"]["code"] == before.entry(PID)["step_attempt_counts"]["code"]
+    assert entry[base_reconciliation.KEY]["phase"] == "ACTIVE"
+    assert (wt / "base-only.txt").read_text() == "inherited base change\n"
+    assert publication.remote_head(wt, worker._branch(PID), engine.git) == old
+    again = case.worker()
+    with engine.single_runner(again.state_dir), redirect_stderr(io.StringIO()) as output:
+        assert again.resume_base(pr_id=PID) == 2
+    message = output.getvalue()
+    assert "The base is already prepared." in message
+    assert f"Recommended command: grind resume --pr {PID} --prompt-file correction.md" in message
+    assert "--reconcile-base" not in message
+    assert again.entry(PID)["attempt_counter"] == entry["attempt_counter"]

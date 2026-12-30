@@ -51,6 +51,15 @@ def _fail(code: str) -> NoReturn:
     raise StopWorkflow("BASE_RECONCILIATION_" + code)
 
 
+def require_new_admission(entry: dict) -> None:
+    if KEY not in entry:
+        return
+    ref = entry[KEY]
+    if isinstance(ref, dict) and ref.get("phase") == "ACTIVE" and blocked_replan(entry):
+        _fail("REPLAN_BLOCKED")
+    _fail("ALREADY_ADMITTED_USE_RUN")
+
+
 def _path(orch: Any, pid: str, aid: object) -> Path:
     if not isinstance(aid, str) or not re.fullmatch(re.escape(pid) + r"-[0-9]{8,}", aid):
         raise ValueError("BASE_RECONCILIATION_SOURCE_INVALID")
@@ -443,8 +452,7 @@ def admit(orch: Any, pr: dict, instructions: bytes | None, *,
     entry = orch.state["prs"].get(pid, {})
     if any(c["pr_id"] != pid for c in selection_conflicts(orch.config, orch.state, pid)):
         _fail("OTHER_PR_ACTIVE")
-    if KEY in entry:
-        _fail("ALREADY_ADMITTED_USE_RUN")
+    require_new_admission(entry)
     retained: dict = {}
     if blocked_replan(entry):
         record, blocked = _blocked_source(orch, pid, entry)

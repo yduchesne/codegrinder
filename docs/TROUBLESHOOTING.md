@@ -1734,7 +1734,11 @@ Choose one invocation. The optional existing prompt flags are mutually
 exclusive; they provide bounded UTF-8 instructions for the corrective planner.
 They do not authorize scope expansion, changing the roadmap or skipping checks.
 The explicit PR must be the next incomplete roadmap PR. An already admitted
-reconciliation is restarted with ordinary `grind run`, not with another prompt.
+reconciliation interrupted during preparation continues with ordinary `grind run`.
+If the new REPLAN itself returns `PLANNING_BLOCKED`, the base is already
+prepared. Resolve that new blocker and use `grind resume --pr PR_ID
+--prompt-file correction.md` with the original configuration. Omit
+`--reconcile-base` on that continuation.
 
 A conflict is optional. For example, if the published PR stopped with
 `PLANNING_BLOCKED` during REPLAN because a check lacked diagnostics and

@@ -536,6 +536,13 @@ def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryH
     ):
         return replace(hint, message="Increase max_attempts for the exhausted step in the TOML configuration "
                        "before retrying. The failed coding attempt and partial edits are retained.")
+    if code == "BASE_RECONCILIATION_REPLAN_BLOCKED" and hint.action == "plan":
+        return replace(hint, message="The base is already prepared. " + hint.message)
+    if requested == "base" and hint.action == "plan":
+        # A plain prompt would continue on the old base after a refused admission.
+        message = ("Increase max_attempts for the exhausted step" if code == "MAX_ATTEMPTS_REACHED"
+                   else "Resolve the reported checkpoint or evidence error")
+        return manual(code, message + " before retrying the same --reconcile-base command.", hint.pid, hint.stage)
     if code == "MAX_ATTEMPTS_REACHED" and (requested == "base" or hint.code == "BASE_RECONCILIATION_PREPARED"):
         return replace(hint, message="Increase max_attempts for the exhausted step and retry the same command; "
                        "the original worktree and attempts are retained.")
