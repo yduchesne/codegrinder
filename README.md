@@ -293,7 +293,7 @@ the previous merges and the updated roadmap before starting new work.
 1. Select or resume the **next unfinished PR** in roadmap order, after verifying completion evidence and dependencies; prepare or reuse its isolated Git worktree.
 2. **Plan** using Codex in a read-only sandbox, with the frozen detailed plan authoring guide; validate schema and required plan headings.
 3. **Code** using the selected coding adapter, restricted by a plan, allowed paths, and a decision matrix. Execute every unmarked local roadmap check, diagnose failures, and repair code or add meaningful tests until all agent-owned checks (including coverage floors) pass within the same coding invocation. Implement explicit `host-only:` gates, but leave their execution to independent VERIFY. The coding agent cannot create the PR or merge it.
-4. **Verify** independently: enforce changed-file scope and run every configured deterministic check in roadmap order, including mandatory host-only gates. A recognized coverage failure triggers a corrective plan; environmental or unknown failures stop with precise check diagnostics.
+4. **Verify** independently: enforce changed-file scope and run every configured deterministic check in roadmap order, including mandatory host-only gates. A recognized coverage failure triggers a corrective plan; environmental or unknown failures stop the check sequence and eligible cases enter investigation.
 5. **Publish** the branch/PR via GitHub CLI and independently **review** at the frozen commit SHA using Codex.
 6. **Fix up** via the selected coding adapter when necessary, within a limited budget; apply the same mandatory local-check contract and independently repeat verification and review.
 7. **Wait for merge** and required checks. Only GitHub-confirmed merges advance the roadmap.
@@ -317,10 +317,14 @@ CODE_FIXUP implements those changes. The planning and investigation agents
 remain read-only, and existing project prompt overrides cannot suppress
 the core contract. No manual export of the variable is needed.
 
-A completed, unclassified nonzero check can enter bounded read-only
-BLOCKER investigation. A mitigation creates a fresh REPLAN; a deferral
-preserves the failed evidence and returns control to the operator. The
-handler never marks the failed check passed.
+Codegrinder can investigate a failed check before its cause is known.
+For [eligible failures](docs/CONFIGURATION.md#check-artifacts-and-result-protocol),
+the read-only BLOCKER handler can propose a bounded investigation. REPLAN
+must independently approve the steps before CODE_FIXUP runs them.
+The agent can read relevant source outside Allowed Paths and use existing
+diagnostics on the unchanged candidate. Any repair must fit the approved
+design, roadmap objective and allowed files. All checks must pass again in
+independent VERIFY. An indispensable external change still needs an operator.
 
 
 Declare checks that need the orchestrator's local host capabilities in the

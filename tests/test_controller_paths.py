@@ -392,9 +392,11 @@ class ControllerFixture(unittest.TestCase):
             self.controller.entry(self.pid)["active_plan"] = "plan-fixup-1.md"
             self.controller._persist_handoff(self.pid, "plan-fixup-1.md", VALID_PLAN.encode("utf-8"))
             self.controller._persist_handoff(self.pid, "feedback-1.json", b'{"findings":[{"id":"F1"}]}')
-            with patch.object(self.controller, "_coding") as coder:
+            with (patch.object(self.controller, "_coding") as coder,
+                  patch.object(engine, "modified_paths", return_value={"src/file.py"}) as changed):
                 self.controller.advance(self.pr)
             coder.assert_called_once()
+            changed.assert_called_once_with(self.wt, self.controller.config["base_branch"])
             self.assertEqual("VERIFY", self.controller.entry(self.pid)["stage"])
             for stage in ("DONE", "STOPPED"):
                 self.controller.entry(self.pid)["stage"] = stage

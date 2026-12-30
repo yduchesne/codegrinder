@@ -1,0 +1,188 @@
+"""Automatic investigation in a real Git worktree with a pinned base and simulated agents."""
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from codegrinder import blocker_handler, engine, publication, verification_recovery
+from test_base_reconciliation import blocked_checkpoint
+from test_coding_recovery import PID, Scenario
+from test_workflow_simulated import VALID_PLAN
+
+
+@pytest.fixture
+def investigation(tmp_path, monkeypatch):
+    case = Scenario(tmp_path, monkeypatch)
+    case.context = replace(case.context, attempt_limits=dict(plan=12, code=12, review=12, blocker=12))
+    repo = case.context.repo
+    roadmap = repo / "roadmap.md"
+    roadmap.write_text(roadmap.read_text().rstrip() + "\n" + "".join(
+        ("- test ! -f src/retained.py || grep -qx 'base contract' src/file.py\n"
+         if i == 2 else f"- true {i}\n") for i in range(1, 7)
+    ) + "- host-only: true final\n")
+    engine.git(repo, "commit", "-am", "Require eight independent checks")
+    engine.git(repo, "push", "origin", "main")
+    _, pr, wt, old, target = blocked_checkpoint(case, monkeypatch)
+    worker = case.worker()
+    yield case, worker, pr, wt, old, target
+    for instance in case.workers:
+        instance.logs.close()
+
+
+def failures(monkeypatch, outcome):
+    command = engine.run
+    checks = []
+
+    def run(args, cwd, **kwargs):
+        if args[:2] == ["bash", "-lc"] and kwargs.get("output_base"):
+            checks.append(kwargs["output_base"])
+            if len(checks) in (3, 7):
+                status = "TEST_FAILURE" if len(checks) == 3 else outcome
+                report = {"version": 1, "outcome": status, "exit_code": 101, "reason_code": "CASE_FAILED"}
+                args = ["bash", "-lc", f"""umask 077
+echo '{json.dumps(report)}' > "$CODEGRINDER_CHECK_ARTIFACT_DIR/result.json"
+echo untrusted_raw_output >&2
+exit 101"""]
+        return command(args, cwd, **kwargs)
+
+    monkeypatch.setattr(engine, "run", run)
+    return checks
+
+
+@pytest.mark.parametrize("outcome,action", [
+    ("UNKNOWN", "unchanged"), ("ENVIRONMENT_FAILURE", "unchanged"),
+    ("UNKNOWN", "repair"), ("UNKNOWN", "violation"),
+])
+def test_automatic_investigation_keeps_all_failures_and_scope(investigation, monkeypatch, outcome, action):
+    case, worker, pr, wt, old, target = investigation
+    if action == "repair":
+        # The first coding turn drops an inherited requirement during reconciliation.
+        case.script.write_text(case.script.read_text().replace("base contract", "broken contract"))
+    checks = failures(monkeypatch, outcome)
+    handler = worker.blocker.execute
+    revise = case.planner.execute
+    prompts = {}
+    evidence = {}
+
+    def investigate(task):
+        assert len(checks) == 7
+        prompts["blocker"] = task.prompt
+        handler(task)
+        source = worker.entry(PID)["active_blocker"]["source_attempt_id"]
+        evidence["audit"] = worker._attempt_path(PID, source).read_bytes()
+        return {"status": "MITIGATION_PROPOSED", "summary": "Two causes still unknown.",
+                "resolution_prompt": "Use inherited instrumentation to observe both checks before any repair."}
+
+    def conditional(task):
+        if not checks:
+            return revise(task)
+        prompts["planner"] = task.prompt
+        handler(task)  # Register the read-only child process.
+        return {"status": "READY", "plan_markdown": VALID_PLAN
+                + "\nObserve both checks on the unchanged tree. Only if the required contract line is "
+                "missing in src/file.py, restore it there and rerun all unmarked checks."}
+
+    coder = case.coder.execute
+
+    def code(self, task):
+        if checks:
+            prompts["coder"] = task.prompt
+            assert (wt / "base-only.txt").read_text() == "inherited base change\n"
+            assert worker.entry(PID)["stage"] == "CODE_FIXUP"
+            assert "Only if the required contract line" in task.prompt
+            local = pr["checks"][:-1]
+            assert pr["checks"][-1].startswith("host-only: ")
+            observations = [engine.run(["bash", "-lc", local[i]], wt, check=False).returncode for i in (2, 6)]
+            if action == "repair":
+                assert observations == [1, 0]
+                case.script.write_text(case.script.read_text().replace("broken contract", "base contract"))
+            else:
+                assert observations == [0, 0]
+            if action == "violation":
+                (wt / "base-only.txt").write_text("unauthorized edit\n")
+            result = coder(task)
+            for check in local:
+                engine.run(["bash", "-lc", check], wt)
+            return result
+        return coder(task)
+
+    monkeypatch.setattr(worker.blocker, "execute", investigate)
+    monkeypatch.setattr(case.planner, "execute", conditional)
+    monkeypatch.setattr(type(case.coder), "execute", code)
+    with engine.single_runner(worker.state_dir):
+        result = worker.resume_base(pr_id=PID)
+    entry = worker.entry(PID)
+    assert set(prompts) == {"blocker", "planner", "coder"}
+    for prompt in prompts.values():
+        assert "CHECK-2" in prompt and "check-6.json" in prompt
+        assert "untrusted_raw_output" not in prompt
+        assert "even outside Allowed Paths" in prompt and "no retries until green" in prompt
+    for role in ("blocker", "planner"):
+        assert "Prior coding report" in prompts[role] and ".report.md" in prompts[role]
+    assert "bounded investigation" in prompts["blocker"]
+    assert "Use inherited instrumentation" in prompts["planner"]
+    assert "Observe both checks on the unchanged tree" in prompts["coder"]
+    audit = json.loads(evidence["audit"])
+    assert worker._attempt_path(PID, audit["id"]).read_bytes() == evidence["audit"]
+    assert audit["status"] == "FAILED"
+    expected = "UNKNOWN" if outcome == "UNKNOWN" else "ENVIRONMENT"
+    assert [(item["index"], item["classification"]) for item in audit["verify_failed_checks"]] == [
+        (2, "NEGATIVE"), (6, expected),
+    ]
+    if action == "violation":
+        assert result == 2 and entry["stage"] == "STOPPED"
+        assert "SCOPE_VIOLATION" in entry["stopped_reason"]
+        assert len(checks) == 7 and publication.remote_head(wt, f"prflow/{PID}", engine.git) == old
+    else:
+        assert result == 0 and entry["stage"] == "DONE"
+        assert engine.git(wt, "show", "HEAD:src/file.py") == "published\nbase contract"
+        assert [path.name for path in checks[7:]] == [f"check-{n}" for n in range(8)]
+        assert all(entry["latest_verify_attempt"] in str(path) for path in checks[7:])
+        assert engine.git(wt, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:] == [old, target]
+        assert entry["review_observation"]["head"] == entry["hosted_ci"]["head"] == entry["published_head"]
+
+
+def test_deferred_environment_stop_and_changed_prior_log(investigation, monkeypatch):
+    _, worker, pr, _, _, _ = investigation
+    checks = failures(monkeypatch, "ENVIRONMENT_FAILURE")
+    with engine.single_runner(worker.state_dir):
+        assert worker.resume_base(pr_id=PID) == 2
+        entry = worker.entry(PID)
+        assert blocker_handler.verify_deferred(entry)
+        assert entry["stopped_reason"] == verification_recovery.ENVIRONMENT_CODE
+        context = entry["active_blocker"]
+        previous, = context["verify_evidence"]["earlier_failures"]
+        assert Path(previous["paths"]["stderr"]) == checks[2].with_suffix(".stderr")
+        checks[2].with_suffix(".stderr").write_text("changed")
+        with pytest.raises(ValueError, match="EVIDENCE_CHANGED"):
+            blocker_handler.resume_verify(worker, PID, b"Investigate both failures within scope.")
+        assert len(checks) == 7 and entry["stage"] == "STOPPED"
+
+
+@pytest.mark.parametrize("scope,exit_code", [
+    ("host-only", 1), ("agent", 124), ("agent", 125), ("agent", 127), ("agent", -9),
+])
+def test_environment_investigation_excludes_host_and_nonordinary_exits(scope, exit_code):
+    code = verification_recovery.ENVIRONMENT_CODE
+    record = {
+        "stage": "VERIFY", "stage_after": "VERIFY", "status": "FAILED", "reason_code": code,
+        "finished_at": "now", "step_result": {"failure_category": "ENVIRONMENT"},
+        "verify_failure": {"index": 0, "reason": code, "exit_code": exit_code},
+    }
+    assert not verification_recovery.blocker_source(record)
+    record["verify_failed_checks"] = [{"scope": scope}]
+    assert not verification_recovery.blocker_source(record)
+
+
+def test_staged_rename_cannot_hide_out_of_scope_source(tmp_path, monkeypatch):
+    case = Scenario(tmp_path, monkeypatch)
+    repo = case.context.repo
+    (repo / "src").mkdir()
+    engine.git(repo, "mv", "roadmap.md", "src/moved.md")
+    changed = engine.modified_paths(repo, "main")
+    assert changed == {"roadmap.md", "src/moved.md"}
+    with pytest.raises(engine.StopWorkflow, match="SCOPE_VIOLATION: roadmap.md"):
+        engine.validate_paths(changed, ["src/**"])

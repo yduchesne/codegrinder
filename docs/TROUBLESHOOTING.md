@@ -387,12 +387,22 @@ and the target repository's CI workflow.
 
 
 <a id="correct-an-unclassified-verification-failure"></a>
-### Correct a diagnosed verification failure
+### Investigate or correct a verification failure
 
-For a fresh eligible unclassified VERIFY failure, the configured BLOCKER
-agent investigates the exact retained check evidence before a manual stop.
-The handler can propose an in-scope corrective REPLAN, or return
-`OPERATOR_REQUIRED`. The original failed execution is retained unchanged.
+For a fresh [eligible verification failure](CONFIGURATION.md#check-artifacts-and-result-protocol),
+Codegrinder first tries to investigate automatically. You do not need to
+diagnose the cause before it can propose safe evidence gathering. For example,
+if a test suite fails and a later service check stops VERIFY, the handler
+receives references to both failures. The planner can prescribe a bounded
+run of each affected unmarked check with existing diagnostics. Only the coding
+agent runs those observations after a READY plan. Look in the private coding
+report for the observations, selected action and any outstanding prerequisites.
+
+The agent can inspect out-of-scope sources. It cannot repair them, run
+host-only checks or change the acceptance criteria. If the failure does
+not recur, it must still satisfy all unmarked checks. Publication requires
+a fresh independent VERIFY of every check, including previously unrun ones.
+The original failed execution is retained unchanged.
 Inspect the private `blockers/<attempt-id>/decision.json`. After a deferral,
 repair the environment and use ordinary `grind run` to repeat all checks,
 or use `grind resume --prompt-file correction.md` for an established source
@@ -401,8 +411,8 @@ automatic investigation; the ordinary blocker and correction budgets also apply.
 If a budget prevents finalization, increase the relevant limit and rerun.
 Evidence inconsistency or unsupported lifecycle recovery still stops safely.
 
-For a relevant failing qualification script, the core blocker and planning
-prompts explicitly ask the read-only agents to investigate missing evidence
+For an authorized qualification script repair, the core blocker and planning
+prompts ask the read-only agents to investigate missing evidence
 and specify an in-scope migration to the supplied artifact directory and
 result protocol. A proposed fix still requires a validated REPLAN and is
 implemented only by the coding agent. No operator environment export is
@@ -422,8 +432,10 @@ an implementation defect from a completed `VERIFY_CHECK_UNCLASSIFIED` or
 `VERIFY_ENVIRONMENT_FAILURE` check (including a host-only qualification
 harness). For example, a qualification script can report a provisioning
 error as an environment failure even though its own implementation is at
-fault. Environmental classification does not trigger automatic BLOCKER or
-REPLAN; the operator must explicitly supply the diagnosed correction.
+fault. If an existing planning decision already says `OPERATOR_REQUIRED`,
+upgrading preserves the stop. Use the suggested explicit resume with the
+missing information or a specific authorized investigation, keeping the
+original scope and gates.
 Do not change the managed candidate manually. The failed VERIFY journal must
 record the check index and an ordinary nonzero exit status (1–123), and the
 attempt-scoped metadata, stdout and stderr must still be available.

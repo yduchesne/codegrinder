@@ -223,7 +223,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | `PLAN` or `REPLAN`, validated `READY` plan | `SUCCEEDED` | `POSITIVE / READY` | Advance to coding |
 | `PLAN` or `REPLAN`, valid `BLOCKED` response | `SUCCEEDED` | `BLOCKED / BLOCKED` | Invoke eligible BLOCKER or stop; **not** an adapter malfunction |
-| `BLOCKER`, compatible mitigation proposed | `SUCCEEDED` | `POSITIVE / MITIGATION_PROPOSED` | Preserve findings; return to original PLAN/REPLAN or fresh REVIEW of same HEAD |
+| `BLOCKER`, compatible mitigation proposed | `SUCCEEDED` | `POSITIVE / MITIGATION_PROPOSED` | Preserve findings and return to planning or fresh REVIEW of the same HEAD. A VERIFY proposal starts a new REPLAN |
 | `BLOCKER`, operator input required | `SUCCEEDED` | `BLOCKED / OPERATOR_REQUIRED` | Preserve findings; stop for manual resume |
 | `CODE`/`CODE_FIXUP`, valid terminal result and final report | `SUCCEEDED` | `POSITIVE / COMPLETED` | Verify implementation; this does **not** certify code quality |
 | `VERIFY`, all checks pass | `SUCCEEDED` | `POSITIVE / CHECKS_PASSED` | Publish |
@@ -274,11 +274,35 @@ outcome** and enter `REPLAN`. A nonzero cargo-llvm-cov result with an explicit c
 
 Check start/finish events identify the zero-based `Checks` index, and completed checks record their actual exit code. The private `artifacts/<PR-ID>/verify-<attempt-id>/check-N.{json,stdout,stderr}` files identify the exact configured command, outcome and raw output. The review uses the latest successful verification attempt's logs, with legacy `check-N` paths supported for older checkpoints. A new retry never overwrites legacy logs or another attempt's logs. Lifecycle logs do not expose raw shell arguments or output; the diagnostic points to the private command record.
 
-These signatures are deliberately conservative; they are not a semantic
-diagnosis of every shell tool. If a check does not expose recognizable failure
-evidence, the operator must investigate or improve the check contract.
-The orchestrator must not classify infrastructure failures as code defects
-merely to keep the automation running.
+### Investigating a failed check
+
+A failed execution retains its classification. For eligible completed checks,
+BLOCKER can propose gathering missing evidence before a repair is known.
+This also applies when a planner blocks on missing diagnostics. Read-only
+stages inspect relevant source and retained evidence, including source
+outside Allowed Paths. They cannot execute checks. REPLAN must independently
+define the questions, bounded observations, safety limits, cleanup, repair
+branches and stop conditions in a validated READY plan.
+
+For ordinary VERIFY attempts ending in UNKNOWN or ENVIRONMENT, the journal
+also indexes earlier negative checks with their scope, exit status and
+metadata fingerprints. Admission checks those records against the roadmap,
+result protocol and saved files. BLOCKER and corrective feedback receive
+private references and fingerprints for the earlier failures. An altered
+log after admission invalidates the evidence. The prior coding report is
+available by verified reference as untrusted context. Older attempts
+retain their original evidence shape. Pending planning admissions reproduce
+the feedback version that was actually approved.
+
+CODE_FIXUP may observe the unchanged candidate and run authorized unmarked
+checks. A proven defect must match a predetermined repair branch, the
+original objective, architecture and Allowed Paths. CODE_FIXUP checks
+the changed paths before handing off to VERIFY, which independently
+checks scope and executes the whole roster. Under base reconciliation,
+the pinned target is the comparison point for inherited files. No new
+edits are needed if all original obligations hold and all unmarked checks
+pass. A failed observation grants no permission to repeat until green,
+expand scope, change policy or run a host-only command.
 
 ### Operator-directed corrective planning after a diagnosed VERIFY failure
 
@@ -289,8 +313,10 @@ record and ordinary nonzero exit status (1–123). This is not a classifier
 override: retain the original FAILED execution result, failure category
 and check classification, and never infer a passing or negative verdict
 from the operator's diagnosis. Ordinary retry remains available for
-environment repair and classifier improvements. The automatic BLOCKER
-path remains restricted to eligible unclassified failures.
+environment repair and classifier improvements. Automatic BLOCKER admission covers eligible
+unclassified failures and newly recorded ordinary environment failures
+on unmarked checks. Legacy environment stops and host-only environment
+failures retain explicit recovery.
 
 Reuse the existing live failed-VERIFY recovery proof in read-only mode.
 The runner lock, unchanged candidate, completed coding report and audit,
@@ -308,8 +334,8 @@ On restart, the pending correction projects the original stopped source
 for validation, including the prior coding revision, and verifies the
 pinned feedback and all original evidence again. Consume the receipt
 only with a fresh REPLAN attempt journal. An unchanged previous plan
-cannot authorize coding; a new plan must resolve the actual defect within
-scope or BLOCKED. All deterministic checks, publication and review gates
+cannot authorize coding. A new plan must specify an authorized investigation
+or repair. Otherwise the planner returns BLOCKED. All deterministic checks, publication and review gates
 remain mandatory. No roadmap definition amendment accompanies this path.
 
 ### Persistence and crash recovery
@@ -2130,14 +2156,14 @@ or gate bypass follows from operator continuation.
 
 ## Automatic blocker handling
 
-A new, valid functional BLOCKED result from PLAN or REPLAN or STOP from
-REVIEW is eligible for the shared read-only BLOCKER stage. The controller
+The shared read-only BLOCKER stage handles a valid BLOCKED result from
+PLAN or REPLAN, a STOP from REVIEW or an [eligible failed check](#investigating-a-failed-check). The controller
 completes and journals the source attempt, preserves its exact blocker
 and (for REVIEW) the pinned complete STOP response, and admits a handler
 only after proving the source identity, process exit,
 prompt provenance, worktree and published PR identity (or confirmed
-absence), allowed paths, dependencies and remaining budgets. Ordinary
-execution failures and roadmap holds are not handler requests.
+absence), allowed paths, dependencies and remaining budgets. Other
+execution failures and roadmap holds remain outside this path.
 
 The handler owns a distinct per-PR Cycle step counter and routing
 schedule. Omitted configuration inherits the planner's effective
@@ -2163,6 +2189,9 @@ After the completed handler's process and evidence are verified, commit
 the decision reference and transition atomically:
 
 - BLOCKER -> original PLAN/REPLAN on MITIGATION_PROPOSED for a planning source.
+- BLOCKER -> REPLAN on MITIGATION_PROPOSED for a VERIFY source. Allocate
+  one Correction Cycle and independently assess the proposed investigation
+  or repair against the failed candidate and all retained obligations.
 - BLOCKER -> REVIEW on MITIGATION_PROPOSED for a review source; the same
   HEAD receives a new independent review, with the old STOP and handler
   decision as untrusted observations. No STOP is rewritten or converted
@@ -2172,8 +2201,10 @@ the decision reference and transition atomically:
   and stop reason. A deferred planning source admits explicit planning
   resume; a deferred review source admits the existing `resume --ci`
   path after independently validating both source and handler records.
+  A deferred VERIFY source permits explicit corrective planning or ordinary
+  retry after the prerequisite is restored.
 
-No new Correction Cycle is allocated by BLOCKER. Before admitting another
+Planning and review proposals allocate no new Correction Cycle. Before admitting another
 planner/reviewer attempt (or an explicitly admitted review-source CI
 continuation), revalidate the active handler/source and the continuation
 transition. Clear only the active source context in the new attempt's
@@ -2349,8 +2380,8 @@ Each journaled VERIFY command has its own private persistent artifact
 directory, supplied through `CODEGRINDER_CHECK_ARTIFACT_DIR`. Its optional
 versioned result.json is bound to the actual command exit status; absent
 reports retain existing classification and contradictory reports fail
-closed. A completed eligible unclassified VERIFY attempt can be the
-source of a read-only BLOCKER investigation. Admission requires the
+closed. Eligible completed failures can enter a
+[read-only BLOCKER investigation](#investigating-a-failed-check). Admission requires the
 unchanged worktree, frozen plan, valid coding result, exact failed audit,
 pinned check output and live publication evidence. A handler's mitigation
 allocates a new correction revision; deferral permits operator repair and

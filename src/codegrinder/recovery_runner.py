@@ -1472,7 +1472,7 @@ class RecoveryCoordinator:
             if preflight_retry_candidate(ent) or verification_retry_candidate(ent):
                 if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
                     if (ent.get("stage") == "VERIFY" and verification_recovery.blocker_source(record)
-                            and blocker_handler.schedule(self.c, pid, verification_recovery.CODE)):
+                            and blocker_handler.schedule(self.c, pid, record["reason_code"])):
                         continue
                     self.retry_failed_stage(pr, record)
                 continue

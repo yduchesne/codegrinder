@@ -37,6 +37,15 @@
         "summary": "The binding policies still conflict; the operator must resolve which requirement governs the same operation before the reviewer can design a correction. No corrective action is authorized by this investigation.",
         "resolution_prompt": ""
       }
+    },
+    {
+      "id": "blocker-investigate-checks",
+      "scenario": "In a fictional queue PR only src/batch.py and tests/test_batch.py may change. An unmarked batch test failed and a later unmarked integration check exited UNKNOWN. A newly inherited helper outside Allowed Paths reports sanitized queue phases. No diagnosis is available yet. Both checks use isolated disposable directories.",
+      "response": {
+        "status": "MITIGATION_PROPOSED",
+        "summary": "The helper can distinguish a batch error from an unavailable test queue without modifying the helper.",
+        "resolution_prompt": "Plan one bounded observation per failed unmarked check on the unchanged candidate. Compare queue phase and batch size with the documented contract. Report separate outcomes. Prescribe a repair only for a proven in-scope batch defect. Stop for an indispensable external change. Require all checks again in independent VERIFY."
+      }
     }
   ]
 }

@@ -938,7 +938,7 @@ If `[steps.blocker]` is absent, the handler inherits the effective
 `[steps.plan]` adapter, model, reasoning_effort, max_attempts and
 one-based override schedule. No separate review-stop agent configuration
 is necessary. The handler has its own per-PR attempt count shared by
-planning and review blockers: its first invocation is blocker attempt 1,
+planning, verification and review blockers. Its first invocation is blocker attempt 1,
 regardless of how many planning or review attempts have been consumed.
 
 To configure it separately:
@@ -975,7 +975,7 @@ operator authorization. Repeated identical normalized planning blockers in the s
 cycle without new operator input stop rather than loop. Review
 investigation is limited to once per published HEAD. Other changed
 blockers remain subject to the relevant budgets. A held roadmap
-item, execution failure, exhausted budget or unverified worktree/PR
+item, ineligible failure, exhausted budget or unverified worktree/PR
 identity is not a reason to invoke this step.
 
 Each invocation preserves its prompt and manifest in `inputs/`, its
@@ -1726,7 +1726,7 @@ Exactly these four fields are supported:
 
 The declared exit code must match the actual process exit status. The outcome
 is one of `PASS` (zero), `TEST_FAILURE` (ordinary nonzero, directs corrective
-planning), `ENVIRONMENT_FAILURE` (nonzero, stop for environment repair), or
+planning), `ENVIRONMENT_FAILURE` (nonzero, preserve the environment failure), or
 `UNKNOWN` (ordinary nonzero, eligible for bounded BLOCKER investigation).
 Use a short non-secret uppercase identifier for the reason code (letters,
 digits and underscores, starting with a letter, maximum 80 characters).
@@ -1778,13 +1778,20 @@ evidence directory retains the sanitized receipts without `result.json`.
 Invalid supplied directories fail closed without fallback or writes, and prior
 attempt evidence is never overwritten.
 
-For an eligible completed `UNKNOWN` failure, Codegrinder invokes its
-configured/inherited blocker agent read-only. The handler may propose a
-repair (fresh REPLAN, then coding and all mandatory VERIFY checks again)
-or defer to the operator. One completed automatic investigation per exact
-candidate fingerprint and check index plus existing per-step budgets bounds
-the loop. Unproven or unresolved fixture/merge lifecycle state is not admitted
-to this automatic recovery path.
+The configured or inherited BLOCKER agent automatically investigates eligible
+completed `UNKNOWN` failures and newly journaled `ENVIRONMENT` failures on
+unmarked checks. This requires an ordinary exit (1–123), an unchanged
+candidate and valid evidence. Host-only environment failures, legacy environment
+stops, runner errors, reserved exits, signals, timeouts and fixture-linked
+failures keep their existing recovery paths. One completed automatic VERIFY
+investigation per candidate fingerprint and stopping check index plus the
+existing per-step budgets bound the loop. No additional setting is required.
+
+The handler can propose investigation even when a failure appears in a file
+outside Allowed Paths. A fresh REPLAN specifies the observations and permitted
+decisions. Only a validated READY plan allows CODE_FIXUP to run authorized
+unmarked checks. An indispensable external repair or privileged operation
+requires operator action. See [investigation rules](ARCHITECTURE.md#investigating-a-failed-check).
 
 
 The roadmap's `Checks` entries are commands run by Codegrinder to validate
@@ -1794,8 +1801,7 @@ failures as `SUCCEEDED / NEGATIVE / CHECKS_FAILED`, records actionable
 findings and invokes corrective planning. Known environment failures
 (e.g. command not found, disk exhaustion, permission errors or process
 termination) are `FAILED` execution results with category
-`ENVIRONMENT` and **stop** instead of sending the coding agent to
-redesign. Nonzero commands without clear evidence of either condition
+`ENVIRONMENT` and stop the check sequence. Nonzero commands without clear evidence of either condition
 stop conservatively as `VERIFY_CHECK_UNCLASSIFIED` with category
 `PROTOCOL`.
 
@@ -1803,8 +1809,7 @@ A check should therefore emit **machine-recognizable failure diagnostics**
 when it rejects the implementation. Bare nonzero exits without
 explanation are unsafe for automated corrective loops. There is no
 `grind.toml` override to force an infrastructure error into a code
-finding; ambiguous conditions require operator intervention or better
-test reporting.
+finding. Ambiguous conditions may require better diagnostic evidence.
 
 The orchestrator persists the execution status separately from the
 functional outcome for each stage. A valid `REVIEW: CHANGES_REQUIRED` is
