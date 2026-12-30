@@ -465,7 +465,7 @@ state to resolve a refusal.
 
 Legacy stops without a saved exit status, runner errors, exit codes
 124–127, timeouts, signal termination, superseded work, changed evidence,
-fixture-linked failures or active base-reconciliation operations are not
+fixture-linked failures or pending merge requests are not
 eligible. Repair genuine environmental problems or reconcile those unsafe
 checkpoints separately.
 A refusal never authorizes bypassing a failed gate. The classification
@@ -1759,6 +1759,31 @@ and unstaged edits is refused. Leave later edits intact and investigate
 any mismatch. A blocked initial PLAN, an unpublished PR, an unrelated stop
 or exhausted attempt budget cannot use this path. If the base already
 belongs to the published head, use the original recovery guidance.
+
+### When VERIFY fails while incorporating a base update
+
+If the published PR has a staged reconciliation and a completed check
+stopped with `VERIFY_CHECK_UNCLASSIFIED` or `VERIFY_ENVIRONMENT_FAILURE`,
+leave the staged tree intact. Choose the recovery that matches the evidence.
+
+- Use `grind run` to keep the pinned target. An eligible unclassified check
+  can reach the read-only BLOCKER even if the prior runner logged
+  `VERIFY_BLOCKER_SOURCE_INVALID`. Repeat limits still apply.
+- Use `grind resume --pr PR_ID --prompt-file correction.md` for a diagnosed
+  in-scope repair on that same target.
+- If a required upstream change has since merged, use the
+  `--reconcile-base` command above **before** retrying the failed VERIFY.
+  Codegrinder checks the old receipt and failed attempt, fetches a newer
+  descendant and preserves the staged work. The correction planner gets
+  the old failure evidence and the new base. Every gate runs again.
+
+Keep the original options for each command. A refresh requires the direct
+stopped VERIFY checkpoint, a recorded exit of 1–123, the same open PR and
+an unchanged candidate. An active or deferred BLOCKER has its own recovery
+instructions. After a refresh is admitted, use ordinary `grind run` for
+interruption recovery. Never reset the index to update the base.
+
+### Other eligible checkpoints
 
 The other supported checkpoints require a clean worktree at REVIEW,
 WAIT_CI after independent review PASS, WAIT_MERGE, or a recorded

@@ -297,8 +297,10 @@ The runner lock, unchanged candidate, completed coding report and audit,
 frozen plan, attempt history, allowed paths, publication identity,
 dependency completion and remaining budgets are mandatory. Exclude
 unproven/legacy exits, runner errors, reserved exits and signal
-termination, fixture-linked failures and active base reconciliation
-lifecycles. Pin the exact check metadata/output
+termination, fixture-linked failures and pending merge requests. For an
+active base reconciliation, also prove the pinned receipt, published PR
+and staged tree as described under [Published base reconciliation](#published-base-reconciliation).
+Pin the exact check metadata/output
 fingerprints, operator prompt and feedback in the same state transition
 that allocates one correction cycle. The failed journal remains immutable.
 
@@ -2295,6 +2297,21 @@ old merge base for staged and working changes; untracked paths are checked
 separately. Before VERIFY, stage the resolved candidate. VERIFY rejects
 remaining conflict markers or invalid diff hunks and runs every required
 local check; the resulting staged baseline is immutable for PUBLISH.
+
+An eligible completed VERIFY failure can enter the same read-only BLOCKER
+or operator correction flow during ACTIVE reconciliation. Validate the
+index and worktree against the failed snapshot and check the candidate
+delta against the pinned target. Ordinary recovery keeps the pin.
+
+An explicit base refresh at that stop requires a strictly newer descendant.
+Use the exact failed tree with the previous target as its private parent
+for a three-way merge. This preserves unpublished corrections and avoids
+applying the old base changes twice. Pin the original receipt, attempt,
+failed check evidence, merged tree and operator instructions together
+with the pending correction before changing the index. Restart accepts
+only the recorded input or the exact prepared result. A refresh allocates
+one correction cycle and requires fresh qualification on the new target.
+
 PUBLISH creates an unattached commit object with the verified tree and
 exact ordered parents (old HEAD, pinned target), journals the intended
 commit and checks its tree/parents before a compare-and-swap local ref

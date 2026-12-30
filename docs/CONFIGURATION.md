@@ -2047,7 +2047,9 @@ alone never authorizes a retry of an unclassified failed turn. See
 Use `grind resume --pr PR_ID --reconcile-base` to integrate the configured
 base branch into an eligible published PR checkpoint. A `PLANNING_BLOCKED`
 stop during REPLAN can qualify, including after an `OPERATOR_REQUIRED`
-decision. Only edits already recorded in that checkpoint can be retained.
+decision. A completed, operator-correctable VERIFY failure during an
+active reconciliation also qualifies if the base has advanced again.
+Only edits already recorded in that checkpoint can be retained.
 The optional `--prompt CONTENT` or `--prompt-file PATH` supplies instructions
 to REPLAN. This mode is incompatible with `--ci` and `--decomposition-file`.
 It preserves the roadmap, PR, branch, prior attempts and current merge-mode

@@ -3579,7 +3579,9 @@ Original guide sources in priority order:
                     if not base_reconciliation.eligible_stage(checkpoint):
                         raise StopWorkflow("BASE_RECONCILIATION_CHECKPOINT_INVALID")
                     self._check_authentication((GITHUB,), refresh=False, force=True)
-                    self.recover_interrupted()
+                    # Preserve the failed VERIFY until explicit, locked correction admission.
+                    if not base_reconciliation.refresh_candidate(checkpoint):
+                        self.recover_interrupted()
                     self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()
                     self.reconcile_completed()
