@@ -57,8 +57,8 @@ functional verdict and does not prove a remote operation completed.
 | `PUBLISH` | Commit/push the branch and create or reconcile the GitHub PR |
 | `REVIEW` | Independently inspect the published PR and return a structured verdict |
 | `REPLAN` | Produce a revised, bounded correction plan using prior findings/evidence |
-| `BLOCKER` | Independently investigate a completed blocked planning result; propose a mitigation or defer |
-| `CODE_FIXUP` | Execute the approved correction plan through the coding step |
+| `BLOCKER` | Inspect a blocked plan, review STOP or eligible failed verification read-only. Propose a safe next step or defer to the operator |
+| `CODE_FIXUP` | Execute the validated correction plan, including any authorized investigation and in-scope repair |
 | `WAIT_CI` | Reconcile independent review and hosted CI for the exact published HEAD; wait after review PASS or collect diagnostics and cancel obsolete runs after review rejection; failures enter REPLAN |
 | `WAIT_MERGE` | Check required CI and wait for evidence of a GitHub merge |
 | `DONE` | Terminal stage after verified completion/merge |

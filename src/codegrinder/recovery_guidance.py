@@ -315,7 +315,7 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
     if blocker_handler.verify_context(entry):
         if blocker_handler.verify_deferred(entry):
             return RecoveryHint("run", "VERIFY_BLOCKER_DEFERRED",
-                                "Inspect the retained BLOCKER decision; fix the environment and run, or use resume with a correction prompt for an implementation defect.",
+                                "Inspect the BLOCKER decision. Fix the environment and run, or use resume with an in-scope investigation or repair prompt.",
                                 pid, stage, "PENDING (live source and decision validation required)")
         if stage in ("BLOCKER", "REPLAN", "VERIFY"):
             return RecoveryHint("run", "VERIFY_BLOCKER_PENDING",
@@ -337,7 +337,7 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
     if verification_retry_candidate(entry):
         message = "Correct the verification environment or diagnose the failed check, then retry normal execution."
         if verification_recovery.operator_candidate(entry):
-            message += (" For an established implementation defect, instead use grind resume --prompt-file correction.md "
+            message += (" For a bounded investigation or established in-scope repair, use grind resume --prompt-file correction.md "
                         "with the original options (and --pr if selection is ambiguous).")
         if base_reconciliation.refresh_candidate(entry):
             message += (" The staged reconciliation remains pinned. If a required upstream fix has merged "
