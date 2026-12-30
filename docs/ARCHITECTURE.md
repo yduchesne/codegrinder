@@ -1315,6 +1315,169 @@ evidence stops through the bounded `FIXTURE_SELECTION_INVALID` path before
 prompt persistence or planner launch. CODE, REVIEW and BLOCKER prompts are not
 augmented.
 
+## Private Linux process observation (FIXTURE-07)
+
+`resource_audit.py` implements an isolated, read-only Linux process
+observation and deterministic comparison. It is not wired into workflow
+attempts, fixtures, Podman correlation, diagnostics, retry, recovery or
+cleanup paths; it returns in-memory, JSON-compatible private evidence only and
+never persists a file, signals a process, creates a subprocess, acquires a
+lock, schedules work or grants ownership, cleanup or workload-exit authority.
+
+`collect_linux_processes(targets, limits=...)` accepts only explicit
+`WORKTREE` and `CHECK_DIR` target directories and bounded positive limits no
+larger than the defaults: 2,000 elapsed milliseconds, 16,384 enumerated PIDs,
+4,096 retained records, 8 MiB total input bytes, 1 MiB compact-JSON output and
+64 inspected FD links per process. Invalid targets or limits raise fixed,
+sanitized `ValueError` codes before any clock or proc read: malformed limits,
+caller limit-mapping protocol failures and accepted `ProcessAuditLimits` field
+access failures raise `INVALID_LIMIT`; target iterable creation or advancement
+failures and malformed target items, including mapping, accepted
+`ProcessAuditTarget` field and tuple/list access failures, raise
+`INVALID_TARGET` (with `INVALID_TARGET_KIND` for an unsupported kind); failed or
+unsupported target path conversion, absolute/canonical computation or filesystem
+encoding, and empty or NUL paths raise `INVALID_TARGET_PATH`; and failed or
+unsupported proc-root conversion or filesystem encoding, non-string, empty or
+NUL proc roots raise `INVALID_PROC_ROOT`. Caller exceptions never supply error
+text. Caller target iterables, including repeats, are bounded by a count derived
+from the configured output capacity and reject excess before proc access.
+Caller limit and target-item mappings must agree between their declared length
+and their distinct yielded keys: the declared length is checked before iterator
+creation, exact target-item mappings must declare the required key count, and
+traversal rejects keys beyond the declared or allowed bounds, keys outside the
+allowed set and duplicate yielded keys before lookup; normal exhaustion must
+match the declared length. Mappings inspect at most the allowed key count plus
+one before any proc read; caller Mapping length, iteration and lookup protocol
+failures or inconsistent cardinality map to the selected fixed error, and
+normalized values are built only from validated keys. Valid runtime proc read
+failures retain incomplete-evidence handling. Production defaults read
+`/proc` with monotonic and UTC clocks; tests inject a proc root and deterministic
+clocks. UTC clock values use one shared validation boundary: callback failures,
+timezone access, UTC conversion, formatting and formatted-value validation
+failures raise fixed `INVALID_CLOCK_VALUE`, and only an exact 27-character UTC
+timestamp accepted by the observation parser is returned. The collector
+reads only `/proc/sys/kernel/random/boot_id`, numeric `/proc/<pid>/stat`,
+`/proc/<pid>/status`, `/proc/<pid>/exe`, `/proc/<pid>/cwd` and bounded numeric
+`/proc/<pid>/fd` links. It never reads command lines, environments, sockets,
+maps, credentials or provider metadata. Individual stat/status reads and
+symlink targets are capped at 4 KiB.
+
+`/proc` and `/proc/<pid>/fd` are enumerated by streaming directory entries
+instead of materializing full directory listings. PID enumeration admits at
+most `max_pids` canonical positive decimal names within the validated PID
+range, requests at most one further numeric PID to detect overflow, and sorts
+only that bounded sample before reading; overlong, noncanonical or out-of-range
+numeric names are rejected before integer conversion. A repeated canonical
+numeric directory name consumes its raw-entry budget but neither a unique PID
+slot nor the overflow-detection slot; it is omitted from the sample and
+records `PROC_SCAN_ERROR` with incomplete coverage, so each admitted PID is
+read at most once in an observation while `PID_LIMIT` still distinguishes
+unique overflow. Raw PID entries are bounded to `max_pids + 128` plus one
+detection entry, and a boundary that prevents proving exhaustion emits
+`PROC_ENTRY_LIMIT` with incomplete coverage. FD enumeration retains the
+numeric-link cap and one additional raw entry; reaching that boundary without
+proving exhaustion leaves references incomplete with `FD_LINK_LIMIT` even
+when the last entry was nonnumeric. Omission counts are lower bounds on
+detected omissions, not estimates of unseen entries.
+
+The observation has exactly the version-1 top-level fields `version`,
+`visibility` (`PRIVATE`), `boot_id`, UTC ISO-8601 `started_utc`/`ended_utc`,
+`started_monotonic_ns`/`ended_monotonic_ns`, `limits`, `coverage`
+(`COMPLETE`, `PARTIAL` or `UNAVAILABLE`), `omissions`, sorted `targets`, and
+sorted `processes`. An unreadable `/proc` or boot ID is `UNAVAILABLE`.
+Omissions contain only a reason code from the closed version-1 uppercase
+vocabulary and a positive count, with at most 32 distinct codes; the collector
+folds unrecognized producer reasons and excess codes into `OTHER`, and the
+shared validator rejects any code outside the vocabulary. Exception text, raw
+paths and proc content never enter evidence. Targets retain only their kind
+and an opaque SHA-256 digest of kind plus canonical absolute path, sorted by
+kind/digest; target references use that digest as an opaque ID. Each process
+record contains PID, boot ID, canonical decimal start ticks, PPID, PGID,
+session ID, an executable name from a closed allowlist (or `UNKNOWN`),
+verified parent and group-leader identities when observable, sorted weak
+target references with `CWD`/`FD` evidence, and relationship/reference
+completion flags. Raw executable text, comm and link targets are discarded
+after classification/matching. The collector checks the monotonic deadline
+before and after reads, stops at the first exhausted budget, discards raced
+records whose stat identity or boot ID changes, uses the closing parenthesis
+to locate stat fields, verifies effective local UID, and rechecks parent and
+group-leader identities before retaining verified links. The stat parser
+rejects nonnumeric values, out-of-range PPID/PGID/session IDs above the
+31-bit PID maximum and canonical start ticks wider than 32 decimal digits as
+`STAT_MALFORMED` before record construction; malformed initial or closing
+reads discard that PID with incomplete coverage, and malformed relationship
+rechecks leave the affected link unresolved. A vanished parent
+never removes a child record. An individual kernel procfs call that does not
+return cannot be bounded by the in-process deadline; no signal handler or
+worker termination is added to claim otherwise.
+
+Output fitting is bounded: after selecting a deterministic sorted process
+prefix it reconciles every retained parent and group-leader link against the
+retained full-identity set, clearing a link whose target was discarded,
+marking relationships incomplete and recording `PARENT_UNRESOLVED` or
+`GROUP_LEADER_UNRESOLVED` while preserving numeric relationships and target
+references. When records are omitted, `OUTPUT_BYTE_LIMIT` is recorded; a final
+compact-size recheck may trim further by the same bounded rule or fall back to
+an empty-process `PARTIAL` observation without erasing any omission codes.
+Before the terminal clock sample, fitting prepares and validates both a normal
+variant and an elapsed-exhausted variant, reserving the fixed-width UTC
+timestamp and the worst-case valid monotonic integer width for all admissible
+normal end-time widths. The elapsed variant retains all earlier omissions,
+adds `ELAPSED_LIMIT`, and uses `PARTIAL` unless the scan was already
+`UNAVAILABLE`; both variants fit the declared `max_output_bytes` and pass the
+shared observation validator before final timestamp selection. Final UTC and
+then monotonic end timestamps are captured after the last material sizing and
+validation pass; the normal variant is selected only when that final monotonic
+sample is within the inclusive elapsed limit, otherwise the prepared elapsed
+variant is selected. After that sample only bounded clock-value checks and
+scalar replacements occur, with no further whole-observation encoding or
+validation; invalid clock values, including UTC conversion, formatting and
+formatted-value failures, raise sanitized `INVALID_CLOCK_VALUE`, and crossing
+the elapsed limit prevents `COMPLETE`. Each candidate parent and group-leader
+link rereads boot ID and the target stat through the scan budget without
+caching results across links, so a target changing between two link checks
+leaves the later link unresolved.
+
+`compare_process_observations(before, after)` is pure, performs no live read
+and rejects malformed, out-of-order, inconsistent or unsupported input with
+`ValueError`. Both comparison inputs and collector results pass the same
+strict validator, which validates in bounded order before any classification
+or copying: exact top-level shape and scalar types using ordinary JSON-shaped
+dictionary and list containers, fixed key sets checked by container type,
+exact cardinality and actual key types before membership against the finite
+expected-key set, then examining only those validated keys, declared limits,
+O(1) process/omission/target lengths, bounded nested record/reference/evidence
+cardinality and fixed ASCII scalar lengths, then identity, ordering, link,
+coverage and time consistency. Retained process counts must fit both
+`max_records` and `max_pids`; target and per-record reference cardinality are
+bounded by their minimum possible encoded contribution, a running
+minimum-size tally stops once the declared byte budget is impossible, and
+arbitrary positive omission counts whose decimal representation cannot fit are
+rejected from a conservative `bit_length()` bound before conversion. Compact
+ASCII JSON size is counted incrementally with an early stop at
+`max_output_bytes` rather than materializing a whole untrusted encoding, and
+malformed type, encoding, overflow or recursion errors map to fixed
+`ValueError("INVALID_OBSERVATION")` without input text. A single observation
+cannot contain two records sharing a PID even when their start ticks differ;
+cross-observation PID reuse remains ambiguous and produces `PID_REUSED`
+uncertainty rather than ownership evidence. A `COMPLETE` observation's
+recorded monotonic duration cannot exceed `max_elapsed_ms` while an incomplete
+observation may record a delayed return. It returns a version-1 private
+comparison with overall
+`coverage` and sorted identity-keyed `pre_existing`, `surviving`,
+`newly_observed`, `confirmed_removed` and `uncertain` mappings. Identity keys
+bind PID, boot ID and start ticks. An after-only identity is `newly_observed`
+(first seen later, not proven created) and is also uncertain when baseline
+coverage was incomplete. Removal is confirmed only when both scans are
+complete, boot IDs and target sets agree, capture order is valid, the exact
+baseline identity is absent and its PID was not reused. Otherwise the
+baseline identity is retained in `uncertain` with explicit reason codes such
+as `BASELINE_INCOMPLETE`, `FINAL_INCOMPLETE`, `BOOT_ID_CHANGED`,
+`TARGET_SET_CHANGED` or `PID_REUSED`. Missing relationships, incomplete
+reference reads and coverage gaps remain visible in the process records and
+omissions; no comparison field asserts ownership, cleanliness, retry safety
+or aggregate workload exit.
+
 ## Read-only diagnostic collection
 
 The recovery guidance module (`recovery_guidance.py`) classifies saved checkpoint candidates using the existing recovery/admission predicates. Both execution refusals and the prominent `grind explain` recovery section use it. The renderer never edits state, acquires a workflow lock, executes agents, or substitutes for live recovery checks. The state-only view remains independent of the roadmap and guide; the overview also checks pinned input consistency. Only a supported candidate gets a command; manual reconciliation or waiting is explicit otherwise. Explicit CLI input/merge-policy flags are presentation context, not part of the execution identity.
