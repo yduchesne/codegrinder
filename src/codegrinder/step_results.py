@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from .preflight import preflight_failure_category, preflight_failure_reason
 from .coverage_checks import line_coverage_failure
+from .fixture_lifecycle import FixtureLifecycleError, _SAFE_ERROR_CODES
 
 EXECUTION_STATUSES = frozenset({"SUCCEEDED", "FAILED", "INTERRUPTED"})
 FUNCTIONAL_OUTCOMES = frozenset({"POSITIVE", "NEGATIVE", "BLOCKED", "PENDING"})
@@ -97,9 +98,15 @@ def execution_error(exc: Exception) -> tuple[str, str]:
         if exc.errno == errno.EACCES:
             return "ENVIRONMENT", "PERMISSION_DENIED"
         return "ENVIRONMENT", "OS_ERROR"
-    msg = str(exc)
-    code_match = re.match(r"^([A-Z][A-Z0-9_]{2,79})(?=:|[(]|$)", msg)
-    code = code_match.group(1) if code_match else "UNCLASSIFIED_EXCEPTION"
+    if isinstance(exc, FixtureLifecycleError):
+        # The display message includes operation context and optional private
+        # detail. Only the lifecycle's closed set of codes is evidence.
+        code = exc.code
+        if not isinstance(code, str) or code not in _SAFE_ERROR_CODES:
+            return "PROTOCOL", "UNCLASSIFIED_EXCEPTION"
+    else:
+        code_match = re.match(r"^([A-Z][A-Z0-9_]{2,79})(?=:|[(]|$)", str(exc))
+        code = code_match.group(1) if code_match else "UNCLASSIFIED_EXCEPTION"
     if code.startswith("RECOVERY_") or code in {"UNRECONCILED_ATTEMPT", "ATTEMPT_NOT_RUNNING"}:
         return "RECOVERY", code
     if code.startswith(("CONFIG_", "ROADMAP_", "GUIDE_")) or code in {
@@ -117,7 +124,7 @@ def execution_error(exc: Exception) -> tuple[str, str]:
     )):
         return "PROTOCOL", code
     if code == "ADAPTER_PREFLIGHT_FAILED":
-        return preflight_failure_category(preflight_failure_reason(msg) or "UNKNOWN_ERROR"), code
+        return preflight_failure_category(preflight_failure_reason(str(exc)) or "UNKNOWN_ERROR"), code
     if code == "PROVIDER_CREDIT_EXHAUSTED":
         return "ENVIRONMENT", code
     if code.startswith((

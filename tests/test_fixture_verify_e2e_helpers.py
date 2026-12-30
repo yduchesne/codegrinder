@@ -8773,6 +8773,56 @@ def test_public_failure_current_resume_retains_only_allowlisted_stop_and_step(
     assert "secret-detail" not in json.dumps(error2.public_workflow_failure)
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_p25_failed_code_preserves_attempt_reason_without_inventing_stop_or_verdict(tmp_path, legacy):
+    state = _public_probe_state(tmp_path)
+    _write_public_probe_entry(state, counter=2, stage="BLOCKER", entry_stage="STOPPED")
+    baseline = _public_workflow_baseline(state, "P1")
+    code = "FIXTURE_QUALIFICATION_FAILED"
+    result = {
+        "attempt_id": "P1-00000004", "step": "code", "stage": "CODE",
+        "execution_status": "FAILED", "functional_outcome": None, "verdict": None,
+        "error_code": "UNCLASSIFIED_EXCEPTION" if legacy else code,
+        "failure_category": "PROTOCOL" if legacy else "ENVIRONMENT",
+    }
+    entry = _write_public_probe_entry(
+        state, counter=4, stage="CODE", entry_stage="STOPPED", step_result=result,
+    )
+    execution = entry["execution"]
+    execution.update(status="FAILED", reason_code=code, launch_state="NOT_STARTED")
+    if not legacy:
+        execution["fixture_probe_failure"] = {"reason": "INVALID_TOOL_RESULT", "target_index": 2}
+    entry["stopped_reason"] = "private detail"
+    (state / "state.json").write_text(json.dumps({"prs": {"P1": entry}}))
+    audit = state / "attempts/P1/P1-00000004.json"
+    audit.write_text(json.dumps(execution))
+    output = "STOP: FixturePreparationError: FIXTURE_QUALIFICATION_FAILED; operation: private detail"
+    failure = _raise_public_boundary(state, baseline, output).public_workflow_failure
+    assert failure == {
+        "correlation_status": "CURRENT", "workflow_stage": "STOPPED",
+        "attempt_id": "P1-00000004", "step_stage": "CODE", "step_verdict": None, "stop_code": None,
+        "execution_failure": {
+            "execution_status": "FAILED", "failure_category": result["failure_category"],
+            "error_code": result["error_code"], "reason_code": code,
+            "probe": execution.get("fixture_probe_failure"),
+        },
+    }
+    stale = _public_workflow_failure_observation(state, "P1", _public_workflow_baseline(state), output)
+    assert stale["correlation_status"] == "STALE" and "execution_failure" not in stale
+    for conflict in (
+        {"reason_code": "FIXTURE_TIMEOUT"},
+        {"step_result": result | {"error_code": "FIXTURE_TIMEOUT"}},
+        {"fixture_probe_failure": {"reason": "SECRET", "target_index": 1}},
+        {"status": "SUCCEEDED"},
+    ):
+        audit.write_text(json.dumps(execution | conflict))
+        invalid = _public_workflow_failure_observation(state, "P1", baseline, output)
+        assert invalid["correlation_status"] == "INVALID"
+        assert "execution_failure" not in invalid
+    audit.unlink()
+    assert "execution_failure" not in _public_workflow_failure_observation(state, "P1", baseline, output)
+
+
 def test_public_failure_stale_absent_invalid_and_privacy_controls(tmp_path):
     # Unchanged stopped PLANNING_BLOCKED state (same counter/attempt) is STALE
     # even when the current CLI prints a matching stop token.

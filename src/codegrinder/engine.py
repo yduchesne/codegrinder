@@ -49,7 +49,7 @@ from .fixture_workflow import (
     CLAIM_KEY, correlate_v2_operation, validate_cleaned_operation,
 )
 from .adapters.native_probe import (
-    marker_is_valid, probe_environment, result_token, run_probe_process,
+    FixtureProbeFailure, ProbeFailureReason, marker_is_valid, probe_environment, result_token, run_probe_process,
 )
 from .interfaces import (
     AgentExecutionError,
@@ -1610,11 +1610,18 @@ class DefaultOrchestrator:
         )
         return result
 
-    def _record_fixture_failure(self, pid: str, exc: BaseException, session: object | None) -> None:
+    def _record_fixture_failure(
+        self, pid: str, exc: BaseException, session: object | None, *,
+        probe_failure: tuple[int, ProbeFailureReason] | None = None,
+    ) -> None:
         fixture = redacted_operation_record(session)
         if fixture is not None:
+            fields = {"fixture_operation": fixture}
+            if probe_failure is not None:
+                index, reason = probe_failure
+                fields["fixture_probe_failure"] = {"target_index": index, "reason": reason.name}
             try:
-                self._update_attempt(pid, fixture_operation=fixture)
+                self._update_attempt(pid, **fields)
             except StopWorkflow:
                 pass
         evidence = preparation_failure_evidence(exc)
@@ -1685,6 +1692,7 @@ class DefaultOrchestrator:
         item = self._persist_step_prompt(pid, kind, coder, selected, prompt, sources)
         started = time.monotonic()
         session = None
+        probe_failure: tuple[int, ProbeFailureReason] | None = None
         try:
             selection = runtime.source_selector(self.repo, self.config["base_branch"])
             self._record_fixture_claim(pid, attempt_id, stage, requirements, selection)
@@ -1702,6 +1710,7 @@ class DefaultOrchestrator:
             captured: dict[str, dict[str, str]] = {}
 
             def qualify(connections: tuple) -> None:
+                nonlocal probe_failure
                 self.logs.emit("STEP_START", pr_id=pid, step=kind,
                                state=self.entry(pid)["stage"], disposition="STARTED")
                 environment = build_fixture_child_environment(
@@ -1715,12 +1724,19 @@ class DefaultOrchestrator:
                     raise FixtureCodingError(
                         "FIXTURE_QUALIFICATION_FAILED: probe marker is invalid"
                     )
-                for url in targets:
-                    qualify_fixture(FixtureQualificationTask(
-                        worktree=wt, state_dir=self.state_dir, url=url, marker=marker,
-                        timeout_seconds=min(self.config["command_timeout_seconds"], 90),
-                        environment=probe_base,
-                    ))
+                for index, url in enumerate(targets, 1):
+                    try:
+                        qualify_fixture(FixtureQualificationTask(
+                            worktree=wt, state_dir=self.state_dir, url=url, marker=marker,
+                            timeout_seconds=min(self.config["command_timeout_seconds"], 90),
+                            environment=probe_base,
+                        ))
+                    except FixtureProbeFailure as exc:
+                        # The lifecycle deliberately replaces the adapter exception.
+                        # Keep only a static reason and ordinal until cleanup finishes.
+                        if isinstance(exc.reason, ProbeFailureReason):
+                            probe_failure = (index, exc.reason)
+                        raise
                     self._require_unchanged_fixture_baseline(pid, wt)
                 captured["environment"] = environment
 
@@ -1765,7 +1781,7 @@ class DefaultOrchestrator:
                 fixture_operation=outcome.redacted,
             )
         except Exception as exc:
-            self._record_fixture_failure(pid, exc, session)
+            self._record_fixture_failure(pid, exc, session, probe_failure=probe_failure)
             self.logs.emit("STEP_FINISH", pr_id=pid, step=kind,
                            state=self.entry(pid)["stage"], disposition="FAILED",
                            level="ERROR", duration_ms=int((time.monotonic()-started)*1000),

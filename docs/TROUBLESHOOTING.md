@@ -946,6 +946,31 @@ destructive guessing; preserve the journal and reconcile it explicitly. This
 includes a native probe process group that cannot be proven absent after a
 timeout or CLI return.
 
+For a failure during `CODE` or `CODE_FIXUP`, inspect the Step Attempt's
+`reason_code` and `step_result.error_code`. A failed execution has no
+functional verdict. A coding launch state of `NOT_STARTED` still allows
+for an earlier connectivity probe. When available, `fixture_probe_failure`
+identifies the health target by its one-based position in the probe sequence
+and records the failed check without retaining the URL, marker, command or
+output.
+
+| Probe reason | What to check |
+| --- | --- |
+| `LAUNCH_FAILED`, `NONZERO_EXIT`, `TIMEOUT` | Check the installed CLI and its availability under the configured policy. |
+| `INVALID_STREAM`, `INVALID_TOOL_EVENTS`, `NO_TOOL_EXECUTION` | Check whether the CLI supplied a readable event stream with a paired tool execution. |
+| `COMMAND_MISMATCH`, `MULTIPLE_TOOL_EXECUTIONS` | The recorded tool calls did not match the single required command. |
+| `TOOL_FAILED`, `INVALID_TOOL_RESULT` | Check fixture reachability and the controlled command's status. Neither reason alone establishes a network denial. |
+| `INVALID_ASSISTANT_RESULT`, `INVALID_TERMINAL` | Check the final response or turn completion after tool execution. |
+
+For a public workflow that stops before publication, look in the failed
+case receipt under `diagnostic.public_workflow_failure.execution_failure`.
+For example, P25 uses `case-25.json`. The optional `probe` object there
+contains the same `target_index` and `reason`. A null `stop_code` means the
+CLI output supplied no recognized stop token. The attempt's `reason_code`
+can still identify the failure. Older attempts and failures outside the
+native probe may have no probe details. Preserve the original evidence and
+use independent VERIFY for a fresh qualification.
+
 ## Fixture-aware VERIFY failures
 
 A fixture-requiring `VERIFY` attempt fails before any check when export

@@ -919,8 +919,15 @@ sandbox/approval policy is changed and no Podman socket or unrestricted network
 access is enabled. Codex workspace-write network access remains operator
 configuration.
 
-Production probe behavior is unchanged by diagnostics: a private,
-inactive-by-default context-local test observation seam may retain bounded
+When a native probe rejects qualification during `CODE` or `CODE_FIXUP`,
+the engine records `fixture_probe_failure` on that Step Attempt. Its only
+fields are the one-based health target index and a fixed reason from
+`ProbeFailureReason`. This evidence is separate from the lifecycle journal,
+cleanup proof and admission decision. The step classifier reads the validated
+code on the typed lifecycle exception. Formatting operation context for
+display cannot change the classification.
+
+A private, inactive-by-default context-local test observation seam may retain bounded
 in-memory launch, stream, exit, quiescence and decode facts without altering
 argv, environment, limits, return/raise behavior, cleanup or process-group
 proofs. Raw output never enters `FixtureProbeFailure`. The host-only native
@@ -928,6 +935,12 @@ qualification gate uses this seam only to correlate each real subcall's request
 witness, independent forwarder ledger and host-health fact in a private
 sanitized sidecar; the probe command, native matchers, sandbox/approval policy
 and six case oracles remain authoritative.
+
+The public end-to-end gate reports a failed coding execution only when the
+current attempt and its audit record agree. Its private case receipt keeps
+the step error, attempt reason and any probe observation separate from the
+CLI stop token and functional verdict. These observations cannot qualify
+the workflow or establish the cause of an ambiguous gate failure.
 
 Only exact manager-validated exports enter the coding child environment. A
 reserved or duplicate name, an unresolved definition, an ambient collision

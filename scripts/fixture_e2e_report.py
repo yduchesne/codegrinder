@@ -60,7 +60,7 @@ from fixture_e2e_schema import (
     PROCESS_FORMS,
     PUBLIC_CHECK_OBSERVATION_KEYS,
     PUBLIC_INVOCATION_UNAVAILABLE,
-    PUBLIC_WORKFLOW_FAILURE_KEYS,
+    execution_failure_summary,
     native_witness_combination_valid,
     REPOSITORY_ROOTS,
     TEARDOWN_CAUSE_CODES,
@@ -217,6 +217,7 @@ class PublicWorkflowFailure:
     stop_code: str | None
     step_stage: str | None
     step_verdict: str | None
+    execution_failure: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -560,8 +561,6 @@ def _validate_public_workflow_failure(value: object) -> PublicWorkflowFailure:
     normalized = validate_public_workflow_failure(value)
     if normalized is None:
         raise ReportError("diagnostic public workflow failure is malformed")
-    if set(normalized) != PUBLIC_WORKFLOW_FAILURE_KEYS:
-        raise ReportError("diagnostic public workflow failure is malformed")
     return PublicWorkflowFailure(
         correlation_status=str(normalized["correlation_status"]),
         workflow_stage=normalized["workflow_stage"],  # type: ignore[arg-type]
@@ -569,6 +568,7 @@ def _validate_public_workflow_failure(value: object) -> PublicWorkflowFailure:
         stop_code=normalized["stop_code"],  # type: ignore[arg-type]
         step_stage=normalized["step_stage"],  # type: ignore[arg-type]
         step_verdict=normalized["step_verdict"],  # type: ignore[arg-type]
+        execution_failure=normalized.get("execution_failure"),  # type: ignore[arg-type]
     )
 
 
@@ -1228,6 +1228,8 @@ def _diagnostic_body(receipt: CaseReceipt) -> dict[str, object] | None:
             "step_stage": failure.step_stage,
             "step_verdict": failure.step_verdict,
         }
+        if failure.execution_failure is not None:
+            body["public_workflow_failure"]["execution_failure"] = failure.execution_failure
     if diagnostic.public_check_observation is not None:
         check = diagnostic.public_check_observation
         body["public_check_observation"] = {
@@ -1366,6 +1368,7 @@ def _stdout_diagnostic(receipt: CaseReceipt) -> str:
             f"stop_code={failure.stop_code},"
             f"step_stage={failure.step_stage},"
             f"step_verdict={failure.step_verdict}"
+            + execution_failure_summary(failure.execution_failure)
         )
     if diagnostic.public_check_observation is not None:
         check = diagnostic.public_check_observation

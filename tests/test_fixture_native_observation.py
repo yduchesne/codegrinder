@@ -117,6 +117,7 @@ def test_observation_seam_nonzero_retains_stdout_but_not_in_exception(tmp_path):
             _run_child(tmp_path, script)
     failure = excinfo.value
     assert failure.code == "FIXTURE_QUALIFICATION_FAILED"
+    assert failure.reason.name == "NONZERO_EXIT"
     assert failure.quiescent is True
     assert SECRET not in str(failure)
     assert not hasattr(failure, "output")
@@ -159,6 +160,7 @@ def test_observation_seam_timeout_overflow_signal_and_nonquiescence(tmp_path, mo
         with pytest.raises(FixtureProbeFailure) as excinfo:
             _run_child(tmp_path, "import time; time.sleep(5)", timeout=1)
     assert excinfo.value.code == "FIXTURE_TIMEOUT"
+    assert excinfo.value.reason.name == "TIMEOUT"
     assert excinfo.value.quiescent is True
     assert any(name == "pump_failure" and fields.get("category") == "TIMEOUT"
                for name, fields in events)
@@ -170,6 +172,7 @@ def test_observation_seam_timeout_overflow_signal_and_nonquiescence(tmp_path, mo
         with pytest.raises(FixtureProbeFailure) as excinfo:
             _run_child(tmp_path, "import os; os.write(1, b'A' * 512)")
     assert excinfo.value.quiescent is True
+    assert excinfo.value.reason.name == "OUTPUT_LIMIT"
     assert any(name == "pump_failure" and fields.get("category") == "OVERFLOW"
                for name, fields in events)
     retained = b"".join(

@@ -21,6 +21,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import IO, Any, Iterator
 
 from ..recovery import process_identity, process_status
@@ -44,6 +45,29 @@ _PI_TOOL_EVENT_TYPES = frozenset({
 _PIPE_READ_BYTES = 64 * 1024
 
 
+class ProbeFailureReason(Enum):
+    """Only these fixed names can leave a failed native probe."""
+
+    UNSPECIFIED = auto()
+    LAUNCH_FAILED = auto()
+    TIMEOUT = auto()
+    OUTPUT_LIMIT = auto()
+    CAPTURE_IO = auto()
+    QUIESCENCE_UNPROVEN = auto()
+    NONZERO_EXIT = auto()
+    INVALID_UTF8 = auto()
+    INVALID_STREAM = auto()
+    INVALID_MARKER = auto()
+    INVALID_TOOL_EVENTS = auto()
+    NO_TOOL_EXECUTION = auto()
+    MULTIPLE_TOOL_EXECUTIONS = auto()
+    COMMAND_MISMATCH = auto()
+    TOOL_FAILED = auto()
+    INVALID_TOOL_RESULT = auto()
+    INVALID_ASSISTANT_RESULT = auto()
+    INVALID_TERMINAL = auto()
+
+
 class FixtureProbeFailure(RuntimeError):
     """The native boundary did not provide the required probe evidence.
 
@@ -54,10 +78,12 @@ class FixtureProbeFailure(RuntimeError):
     """
 
     def __init__(
-        self, code: str = "FIXTURE_QUALIFICATION_FAILED", *, quiescent: bool | None = None
+        self, code: str = "FIXTURE_QUALIFICATION_FAILED", *, quiescent: bool | None = None,
+        reason: ProbeFailureReason = ProbeFailureReason.UNSPECIFIED,
     ):
         self.code = code
         self.quiescent = quiescent
+        self.reason = reason
         super().__init__(code)
 
 
@@ -310,7 +336,7 @@ def run_probe_process(
     except (OSError, ValueError, UnicodeError):
         # No probe process exists, so a pre-admission cleanup is safe.
         _emit_probe("spawn_failure", category="LAUNCH_FAILED")
-        raise FixtureProbeFailure(quiescent=True) from None
+        raise FixtureProbeFailure(quiescent=True, reason=ProbeFailureReason.LAUNCH_FAILED) from None
     _emit_probe("spawn_success")
     identity = process_identity(process.pid)
     try:
@@ -319,17 +345,17 @@ def run_probe_process(
         _emit_probe("pump_failure", category="TIMEOUT")
         quiescent = _terminate_probe_group(process, identity)
         _emit_probe("quiescence", proven=quiescent)
-        raise FixtureProbeFailure("FIXTURE_TIMEOUT", quiescent=quiescent) from None
+        raise FixtureProbeFailure("FIXTURE_TIMEOUT", quiescent=quiescent, reason=ProbeFailureReason.TIMEOUT) from None
     except _ProbeStreamLimit:
         _emit_probe("pump_failure", category="OVERFLOW")
         quiescent = _terminate_probe_group(process, identity)
         _emit_probe("quiescence", proven=quiescent)
-        raise FixtureProbeFailure(quiescent=quiescent) from None
+        raise FixtureProbeFailure(quiescent=quiescent, reason=ProbeFailureReason.OUTPUT_LIMIT) from None
     except _ProbeCaptureIO:
         _emit_probe("pump_failure", category="CAPTURE_IO")
         quiescent = _terminate_probe_group(process, identity)
         _emit_probe("quiescence", proven=quiescent)
-        raise FixtureProbeFailure(quiescent=quiescent) from None
+        raise FixtureProbeFailure(quiescent=quiescent, reason=ProbeFailureReason.CAPTURE_IO) from None
     except KeyboardInterrupt:
         _emit_probe("pump_failure", category="INTERRUPTED")
         # Preserve cancellation semantics only when the process group is
@@ -338,12 +364,12 @@ def run_probe_process(
         _emit_probe("quiescence", proven=quiescent)
         if quiescent:
             raise
-        raise FixtureProbeFailure("FIXTURE_WORKLOAD_UNKNOWN", quiescent=False) from None
+        raise FixtureProbeFailure("FIXTURE_WORKLOAD_UNKNOWN", quiescent=False, reason=ProbeFailureReason.QUIESCENCE_UNPROVEN) from None
     except BaseException:
         _emit_probe("pump_failure", category="CAPTURE_IO")
         quiescent = _terminate_probe_group(process, identity)
         _emit_probe("quiescence", proven=quiescent)
-        raise FixtureProbeFailure(quiescent=quiescent) from None
+        raise FixtureProbeFailure(quiescent=quiescent, reason=ProbeFailureReason.CAPTURE_IO) from None
     _emit_probe("pump_completed", output_bytes=len(stdout))
     _emit_probe("child_returned", returncode=process.returncode)
     quiescent = _prove_group_exited(identity, grace=1.0)
@@ -353,14 +379,14 @@ def run_probe_process(
             "nonzero_exit", returncode=process.returncode,
             output_bytes=len(stdout),
         )
-        raise FixtureProbeFailure(quiescent=quiescent)
+        raise FixtureProbeFailure(quiescent=quiescent, reason=ProbeFailureReason.NONZERO_EXIT)
     if not quiescent:
-        raise FixtureProbeFailure("FIXTURE_WORKLOAD_UNKNOWN", quiescent=False)
+        raise FixtureProbeFailure("FIXTURE_WORKLOAD_UNKNOWN", quiescent=False, reason=ProbeFailureReason.QUIESCENCE_UNPROVEN)
     try:
         text = stdout.decode("utf-8")
     except UnicodeDecodeError:
         _emit_probe("decode_failure")
-        raise FixtureProbeFailure(quiescent=quiescent) from None
+        raise FixtureProbeFailure(quiescent=quiescent, reason=ProbeFailureReason.INVALID_UTF8) from None
     _emit_probe("decode_success")
     return text
 
@@ -401,13 +427,13 @@ def result_token(marker: str) -> str:
 def parse_probe_stream(output: object) -> tuple[Mapping[str, Any], ...]:
     """Parse a bounded JSONL probe stream and reject malformed/oversized input."""
     if not isinstance(output, str):
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_STREAM)
     try:
         encoded = output.encode("utf-8")
     except UnicodeError:
-        raise FixtureProbeFailure() from None
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_STREAM) from None
     if len(encoded) > _MAX_STREAM_BYTES:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_STREAM)
     events: list[Mapping[str, Any]] = []
     for line in output.split("\n"):
         if not line.strip():
@@ -415,18 +441,18 @@ def parse_probe_stream(output: object) -> tuple[Mapping[str, Any], ...]:
         try:
             line_bytes = line.encode("utf-8", errors="strict")
         except UnicodeError:
-            raise FixtureProbeFailure() from None
+            raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_STREAM) from None
         if len(line_bytes) > _MAX_LINE_BYTES:
-            raise FixtureProbeFailure()
+            raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_STREAM)
         try:
             event = json.loads(line)
         except (RecursionError, ValueError):
-            raise FixtureProbeFailure() from None
+            raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_STREAM) from None
         if not isinstance(event, dict) or not isinstance(event.get("type"), str):
-            raise FixtureProbeFailure()
+            raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_STREAM)
         events.append(event)
         if len(events) > _MAX_EVENTS:
-            raise FixtureProbeFailure()
+            raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_STREAM)
     return tuple(events)
 
 
@@ -464,11 +490,11 @@ def _codex_output(item: Mapping[str, Any]) -> str | None:
     output = item.get("output")
     aggregated = item.get("aggregated_output")
     if output is not None and not isinstance(output, str):
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
     if aggregated is not None and not isinstance(aggregated, str):
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
     if output is not None and aggregated is not None and output != aggregated:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
     return output if output is not None else aggregated
 
 
@@ -482,40 +508,40 @@ def codex_tool_executions(
     for event in events:
         kind = event["type"]
         if kind in {"turn.failed", "error"}:
-            raise FixtureProbeFailure()
+            raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TERMINAL)
         if not kind.startswith("item."):
             continue
         item = event.get("item")
         if not isinstance(item, Mapping) or not isinstance(item.get("type"), str):
-            raise FixtureProbeFailure()
+            raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
         item_type = item["type"]
         if item_type in _CODEX_TOOL_TYPES and item_type != "command_execution":
             # Any additional tool execution is not qualification evidence.
-            raise FixtureProbeFailure()
+            raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
         if item_type != "command_execution":
             continue
         item_id = item.get("id")
         if not isinstance(item_id, str) or not item_id:
-            raise FixtureProbeFailure()
+            raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
         if kind == "item.started":
             if item_id in starts:
-                raise FixtureProbeFailure()
+                raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
             command = item.get("command")
             if not isinstance(command, str):
-                raise FixtureProbeFailure()
+                raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
             starts[item_id] = item
         elif kind in {"item.completed", "item.failed"}:
             if item_id not in starts or item_id in completed:
-                raise FixtureProbeFailure()
+                raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
             completed.add(item_id)
             start = starts.pop(item_id)
             start_command = start.get("command")
             completion_command = item.get("command")
             if completion_command is not None and completion_command != start_command:
-                raise FixtureProbeFailure()
+                raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
             exit_code = item.get("exit_code")
             if exit_code is not None and type(exit_code) is not int:
-                raise FixtureProbeFailure()
+                raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
             output = _codex_output(item)
             failed = kind == "item.failed" or item.get("status") != "completed"
             executions.append(ProbeToolExecution(
@@ -525,9 +551,9 @@ def codex_tool_executions(
                 failed=failed,
             ))
         else:
-            raise FixtureProbeFailure()
+            raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
     if starts:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
     return tuple(executions)
 
 
@@ -542,7 +568,7 @@ def _codex_assistant_texts(
         if isinstance(item, Mapping) and item.get("type") == "agent_message":
             text = item.get("text")
             if not isinstance(text, str):
-                raise FixtureProbeFailure()
+                raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_ASSISTANT_RESULT)
             texts.append((index, text))
     return texts
 
@@ -550,18 +576,19 @@ def _codex_assistant_texts(
 def validate_codex_probe(events: tuple[Mapping[str, Any], ...], marker: str) -> None:
     """Require one exact Codex execution, its paired success and final turn."""
     if not marker_is_valid(marker):
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_MARKER)
     executions = codex_tool_executions(events)
+    if not executions:
+        raise FixtureProbeFailure(reason=ProbeFailureReason.NO_TOOL_EXECUTION)
     if len(executions) != 1:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.MULTIPLE_TOOL_EXECUTIONS)
     execution = executions[0]
-    if (
-        not codex_command_is_controlled(execution.command)
-        or execution.failed
-        or execution.exit_code != 0
-        or not _single_result_line(execution.output, marker)
-    ):
-        raise FixtureProbeFailure()
+    if not codex_command_is_controlled(execution.command):
+        raise FixtureProbeFailure(reason=ProbeFailureReason.COMMAND_MISMATCH)
+    if execution.failed or execution.exit_code != 0:
+        raise FixtureProbeFailure(reason=ProbeFailureReason.TOOL_FAILED)
+    if not _single_result_line(execution.output, marker):
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_RESULT)
     completions = [
         index for index, event in enumerate(events)
         if event.get("type") in {"item.completed", "item.failed"}
@@ -569,22 +596,22 @@ def validate_codex_probe(events: tuple[Mapping[str, Any], ...], marker: str) -> 
         and event["item"].get("type") == "command_execution"
     ]
     if len(completions) != 1:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
     texts = _codex_assistant_texts(events)
     if not texts:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_ASSISTANT_RESULT)
     final_index, final_text = texts[-1]
     if final_index <= completions[0] or not _assistant_result_line(final_text, marker):
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_ASSISTANT_RESULT)
     token = result_token(marker)
     if any(token in text for _index, text in texts[:-1]):
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_ASSISTANT_RESULT)
     completed = [
         index for index, event in enumerate(events)
         if event.get("type") == "turn.completed"
     ]
     if len(completed) != 1 or completed[0] != len(events) - 1:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TERMINAL)
 
 
 def _pi_result_text(result: object) -> str | None:
@@ -618,18 +645,18 @@ def _pi_tool_arguments(args: object) -> Mapping[str, Any]:
     extra argument is not controlled evidence.
     """
     if not isinstance(args, Mapping) or "command" not in args:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
     if set(args) - {"command", "timeout"}:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
     if not isinstance(args.get("command"), str):
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
     timeout = args.get("timeout")
     if timeout is not None and (
         type(timeout) is not int
         or timeout <= 0
         or timeout > _MAX_PI_TIMEOUT_SECONDS
     ):
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
     return args
 
 
@@ -658,7 +685,7 @@ def pi_tool_executions(
     for event in events:
         kind = event.get("type")
         if kind in _PI_TOOL_EVENT_TYPES and event.get("parentToolCallId") is not None:
-            raise FixtureProbeFailure()
+            raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
         if event.get("parentToolCallId") is not None:
             continue
         if kind == "tool_execution_start":
@@ -670,7 +697,7 @@ def pi_tool_executions(
                 or tool_id in ends
                 or event.get("toolName") != "bash"
             ):
-                raise FixtureProbeFailure()
+                raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
             starts[tool_id] = event
             _pi_tool_arguments(event.get("args"))
         elif kind == "tool_execution_update":
@@ -683,7 +710,7 @@ def pi_tool_executions(
                 or len(starts) != 1
                 or event.get("toolName") != "bash"
             ):
-                raise FixtureProbeFailure()
+                raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
             start = starts[tool_id]
             start_args = _pi_tool_arguments(start.get("args"))
             update_args = _pi_tool_arguments(event.get("args"))
@@ -691,7 +718,7 @@ def pi_tool_executions(
                 update_args.get("command") != start_args.get("command")
                 or _pi_timeout(update_args) != _pi_timeout(start_args)
             ):
-                raise FixtureProbeFailure()
+                raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
         elif kind == "tool_execution_end":
             tool_id = event.get("toolCallId")
             if (
@@ -701,12 +728,12 @@ def pi_tool_executions(
                 or tool_id in ends
                 or event.get("toolName") != "bash"
             ):
-                raise FixtureProbeFailure()
+                raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
             if type(event.get("isError")) is not bool:
-                raise FixtureProbeFailure()
+                raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
             ends[tool_id] = event
     if set(starts) != set(ends):
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
     executions: list[ProbeToolExecution] = []
     for tool_id, start in starts.items():
         end = ends[tool_id]
@@ -744,38 +771,40 @@ def _pi_assistant_texts(
 def validate_pi_probe(events: tuple[Mapping[str, Any], ...], marker: str) -> None:
     """Require one exact root Pi execution, its paired success and settled turn."""
     if not marker_is_valid(marker):
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_MARKER)
     executions = pi_tool_executions(events)
+    if not executions:
+        raise FixtureProbeFailure(reason=ProbeFailureReason.NO_TOOL_EXECUTION)
     if len(executions) != 1:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.MULTIPLE_TOOL_EXECUTIONS)
     execution = executions[0]
-    if (
-        execution.command != FIXTURE_PROBE_COMMAND
-        or execution.failed
-        or not _single_result_line(execution.output, marker)
-    ):
-        raise FixtureProbeFailure()
+    if execution.command != FIXTURE_PROBE_COMMAND:
+        raise FixtureProbeFailure(reason=ProbeFailureReason.COMMAND_MISMATCH)
+    if execution.failed:
+        raise FixtureProbeFailure(reason=ProbeFailureReason.TOOL_FAILED)
+    if not _single_result_line(execution.output, marker):
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_RESULT)
     completions = [
         index for index, event in enumerate(events)
         if event.get("type") == "tool_execution_end"
         and event.get("parentToolCallId") is None
     ]
     if len(completions) != 1:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TOOL_EVENTS)
     texts = _pi_assistant_texts(events)
     if not texts:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_ASSISTANT_RESULT)
     final_index, final_text = texts[-1]
     if final_index <= completions[0] or not _assistant_result_line(final_text, marker):
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_ASSISTANT_RESULT)
     token = result_token(marker)
     if any(token in text for _index, text in texts[:-1]):
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_ASSISTANT_RESULT)
     settled = [
         index for index, event in enumerate(events)
         if event.get("type") == "agent_settled"
     ]
     if len(settled) != 1 or settled[0] != len(events) - 1:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TERMINAL)
     if events[settled[0]].get("aborted") is True:
-        raise FixtureProbeFailure()
+        raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TERMINAL)

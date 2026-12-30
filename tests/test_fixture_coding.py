@@ -708,6 +708,7 @@ def test_qualification_failure_is_cleaned_before_admission_and_budget(tmp_path):
         assert entry["step_attempt_admissions"] == []
         assert coder.tasks == []
         execution = entry["execution"]
+        assert execution["fixture_probe_failure"] == {"target_index": 1, "reason": "UNSPECIFIED"}
         assert execution["fixture_pre_admission_failure"]["cleanup_phase"] == "CLEANED"
         operation = FixtureStore(tmp_path / "state").read_operation(execution["id"])
         assert operation["phase"] == FixturePhase.CLEANED.value
@@ -753,6 +754,7 @@ def test_engine_post_prepare_failures_clean_and_never_admit(tmp_path, monkeypatc
         assert entry["step_attempt_admissions"] == []
         assert coder.tasks == []
         execution = entry["execution"]
+        assert "fixture_probe_failure" not in execution
         assert execution["fixture_pre_admission_failure"]["cleanup_phase"] == "CLEANED"
         operation = FixtureStore(tmp_path / "state").read_operation(execution["id"])
         assert operation["phase"] == FixturePhase.CLEANED.value
@@ -1355,9 +1357,58 @@ def test_native_probe_positive_and_negative_controls(
             if mode in ("ok", "root-update"):
                 adapter.qualify_fixture(task)
             else:
-                with pytest.raises(FixtureProbeFailure):
+                with pytest.raises(FixtureProbeFailure) as failed:
                     adapter.qualify_fixture(task)
+                assert failed.value.reason.name == {
+                    "no-tool": "NO_TOOL_EXECUTION",
+                    "failed": "TOOL_FAILED",
+                    "wrong-marker": "INVALID_TOOL_RESULT",
+                    "wrong-url": "INVALID_TOOL_RESULT",
+                    "unrelated-token": "INVALID_TOOL_RESULT",
+                    "unrelated-update": "INVALID_TOOL_EVENTS",
+                }[mode]
         assert health.requests
+
+
+def test_second_codex_probe_failure_is_attempt_bound_and_secret_free(tmp_path, monkeypatch):
+    from codegrinder.step_results import execution_error
+
+    with HealthServer() as health:
+        ambient = _ambient(health.endpoint)
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, FakeExternalProvider(), ambient)
+        coder = RecordingCoder()
+        orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True)
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", gitrepo.root)
+        monkeypatch.setattr(engine, "fixture_health_urls", lambda *_: (
+            health.endpoint + "/first", health.endpoint + "/private-probe-path",
+        ))
+
+        def qualify(task):
+            coder.qualifications.append(task)
+            events = _codex_probe_events(task.marker)
+            if len(coder.qualifications) == 2:
+                events[2]["item"]["command"] = "secret-command"
+            validate_codex_probe(tuple(events), task.marker)
+
+        coder.qualify_fixture = qualify
+        with engine.single_runner(tmp_path / "state"):
+            with pytest.raises(FixturePreparationError) as failed:
+                orchestrator._coding(gitrepo.root, "P1", "code", "implement")
+        assert execution_error(failed.value) == ("ENVIRONMENT", "FIXTURE_QUALIFICATION_FAILED")
+        entry = orchestrator.entry("P1")
+        execution = entry["execution"]
+        audit = json.loads(orchestrator._attempt_path("P1", execution["id"]).read_text())
+        assert execution["fixture_probe_failure"] == audit["fixture_probe_failure"] == {
+            "target_index": 2, "reason": "COMMAND_MISMATCH",
+        }
+        assert execution["fixture_pre_admission_failure"]["cleanup_phase"] == "CLEANED"
+        assert execution["launch_state"] == "NOT_STARTED"
+        assert not coder.tasks and not entry["step_attempt_admissions"]
+        for secret in ("secret-command", "private-probe-path", coder.qualifications[-1].marker,
+                       ambient["FIXTURE_SECRET_KEY"], ambient["FIXTURE_ACCESS_KEY"]):
+            assert secret not in json.dumps([entry, audit])
 
 
 def test_pi_adapter_and_engine_reject_subagent_tool_before_admission(tmp_path):
@@ -1459,6 +1510,7 @@ def test_pi_and_engine_reject_unrelated_root_update_before_admission(
             "validate", "provision", "ready",
         ]
         execution = entry["execution"]
+        assert execution["fixture_probe_failure"] == {"target_index": 1, "reason": "INVALID_TOOL_EVENTS"}
         assert execution["status"] == "RUNNING"
         assert execution["launch_state"] == "NOT_STARTED"
         assert execution["process"] is None

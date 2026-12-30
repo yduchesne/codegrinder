@@ -5,12 +5,31 @@ import errno
 import subprocess
 import unittest
 
+from codegrinder.fixture_lifecycle import FixturePreparationError
 from codegrinder.step_results import (
     StepExecutionError, StepResult, classify_check_failure, execution_error,
 )
 
 
 class TestStepResults(unittest.TestCase):
+    def test_fixture_errors_use_only_the_typed_lifecycle_code(self):
+        for code, category in (
+            ("FIXTURE_QUALIFICATION_FAILED", "ENVIRONMENT"),
+            ("FIXTURE_TIMEOUT", "ENVIRONMENT"),
+            ("FIXTURE_CONFIG_INVALID", "CONFIGURATION"),
+            ("FIXTURE_SOURCE_INVALID", "CONFIGURATION"),
+        ):
+            error = FixturePreparationError(
+                code + ": private detail", operation_id="P1-00000004", pr_id="P1", stage="CODE",
+            )
+            self.assertEqual((category, code), execution_error(error))
+            # Display-form text alone is not a typed fixture failure.
+            self.assertEqual(("PROTOCOL", "UNCLASSIFIED_EXCEPTION"), execution_error(RuntimeError(str(error))))
+        for code in ("FIXTURE_PRIVATE_TOKEN", "malformed code"):
+            self.assertEqual(
+                ("PROTOCOL", "UNCLASSIFIED_EXCEPTION"), execution_error(FixturePreparationError(code)),
+            )
+
     def test_completed_step_can_be_positive_negative_blocked_or_pending(self):
         for outcome, verdict in (
             ("POSITIVE", "PASS"),
