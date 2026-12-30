@@ -919,8 +919,15 @@ sandbox/approval policy is changed and no Podman socket or unrestricted network
 access is enabled. Codex workspace-write network access remains operator
 configuration.
 
-Production probe behavior is unchanged by diagnostics: a private,
-inactive-by-default context-local test observation seam may retain bounded
+When a native probe rejects qualification during `CODE` or `CODE_FIXUP`,
+the engine records `fixture_probe_failure` on that Step Attempt. Its only
+fields are the one-based health target index and a fixed reason from
+`ProbeFailureReason`. This evidence is separate from the lifecycle journal,
+cleanup proof and admission decision. The step classifier reads the validated
+code on the typed lifecycle exception. Formatting operation context for
+display cannot change the classification.
+
+A private, inactive-by-default context-local test observation seam may retain bounded
 in-memory launch, stream, exit, quiescence and decode facts without altering
 argv, environment, limits, return/raise behavior, cleanup or process-group
 proofs. Raw output never enters `FixtureProbeFailure`. The host-only native
@@ -928,6 +935,12 @@ qualification gate uses this seam only to correlate each real subcall's request
 witness, independent forwarder ledger and host-health fact in a private
 sanitized sidecar; the probe command, native matchers, sandbox/approval policy
 and six case oracles remain authoritative.
+
+The public end-to-end gate reports a failed coding execution only when the
+current attempt and its audit record agree. Its private case receipt keeps
+the step error, attempt reason and any probe observation separate from the
+CLI stop token and functional verdict. These observations cannot qualify
+the workflow or establish the cause of an ambiguous gate failure.
 
 Only exact manager-validated exports enter the coding child environment. A
 reserved or duplicate name, an unresolved definition, an ambient collision
@@ -2269,9 +2282,10 @@ receipt under the workflow runner lock. The receipt binds the source
 attempt/audit, exact published HEAD and existing open PR, original
 worktree snapshot, newer base SHA, merge base, prepared merge tree and
 conflict paths, roadmap definition and optional operator instructions.
-PREPARED is durable before applying the tree; only the original snapshot or
-the exact prepared index/worktree may be reconciled. ACTIVE and the new
-Correction Cycle are saved together. Earlier review/CI pointers are removed
+PREPARED is durable before applying the tree. Recovery accepts the original
+snapshot and index, the exact fully staged retained candidate when present,
+or the exact merged index and worktree. ACTIVE and the new Correction Cycle
+are saved together. Earlier review/CI pointers are removed
 from active authorization, while the receipt and original attempt journals
 retain historical evidence.
 
@@ -2293,10 +2307,24 @@ mandatory verification, security and hosted gates remain authoritative.
 On confirmed publication, archive the receipt reference and enter REVIEW.
 Fresh independent review and hosted CI bind the new HEAD; the merge policy
 is unchanged. A future conflicting base advance requires a new explicit
-reconciliation. This initial implementation requires a clean published
-checkpoint; a dirty or unsafe checkpoint remains preserved for ordinary
-recovery before reconciliation. No automatic adoption of externally
-rebased/pushed work, force-push, reset or roadmap amendment is authorized.
+reconciliation.
+
+REVIEW, qualified WAIT_CI, WAIT_MERGE and recorded base-conflict stops
+require a clean worktree. A separate path accepts a published PR stopped
+at a blocked REPLAN. Admission validates the same planning attempt, stop
+history, prompts, feedback, process exit and publication as operator resume.
+For an OPERATOR_REQUIRED deferral it also checks the handler's source,
+journal and pinned decision. The receipt binds both attempt identities.
+It keeps the original blocker and feedback available for reassessment.
+
+Only that REPLAN path can retain edits matching the saved baseline.
+An alternate index captures them before the merge. A private local ref
+keeps the captured candidate inspectable. The merge uses this candidate as
+input while the published commit retains the old PR head as its first parent.
+Recovery checks the original proofs again during PREPARED. The first new
+REPLAN must start from the exact staged result. A later blocked verdict
+requires its own normal recovery. The operation never adopts an external
+push, resets the branch, or amends the roadmap.
 
 ## Attempt-scoped verification artifacts and investigation
 

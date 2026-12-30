@@ -834,10 +834,11 @@ proof of the precise trigger or affected scope.
 See [diagnostic recovery](docs/TROUBLESHOOTING.md#diagnose-a-failed-coding-invocation).
 
 
-### Reconcile a conflicting published PR
+### Reconcile a published PR with a newer base
 
-If the configured base advances and GitHub reports a conflict, preserve the
-existing worktree and PR. After stopping the runner, use
+Use this when GitHub reports a conflict or when a published PR stopped at
+a blocked REPLAN needs a change that has since landed on the base. Leave
+the managed worktree intact. After stopping the runner, use
 `grind resume --pr PR_ID --reconcile-base` with optional `--prompt` or
 `--prompt-file`. The command prepares a three-way merge, allocates a corrective
 plan, runs coding and all independent gates, publishes a two-parent commit

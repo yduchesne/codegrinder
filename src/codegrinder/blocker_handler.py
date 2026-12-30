@@ -227,7 +227,7 @@ def _source(orch: Any, pid: str, context: object) -> dict:
     return source
 
 
-def validate_active_source(orch: Any, pid: str) -> tuple[dict, dict]:
+def validate_active_source(orch: Any, pid: str, *, prepared: dict | None = None) -> tuple[dict, dict]:
     entry = orch.entry(pid)
     context = entry.get("active_blocker")
     if not isinstance(context, dict):
@@ -248,7 +248,7 @@ def validate_active_source(orch: Any, pid: str) -> tuple[dict, dict]:
         pr = selected_pr(orch.config, orch.state, pid)
         verification_recovery.validate_blocker_source(orch, pr, source, context)
     else:
-        validate_blocked_source(orch, pid, source, blocker_suffix=True)
+        validate_blocked_source(orch, pid, source, blocker_suffix=True, prepared=prepared)
     return context, source
 
 
@@ -590,9 +590,9 @@ def prepare_step(orch: Any, pid: str) -> bool:
     return True
 
 
-def _finalized(orch: Any, pid: str) -> tuple[dict, dict]:
+def _finalized(orch: Any, pid: str, *, prepared: dict | None = None) -> tuple[dict, dict]:
     entry = orch.entry(pid)
-    context, source = validate_active_source(orch, pid)
+    context, source = validate_active_source(orch, pid, prepared=prepared)
     record = entry.get("execution")
     counter = entry.get("attempt_counter")
     if (type(counter) is not int or counter < 1 or not isinstance(record, dict)
@@ -605,8 +605,8 @@ def _finalized(orch: Any, pid: str) -> tuple[dict, dict]:
     return source, event
 
 
-def deferred_source(orch: Any, pid: str) -> dict:
-    source, event = _finalized(orch, pid)
+def deferred_source(orch: Any, pid: str, *, prepared: dict | None = None) -> dict:
+    source, event = _finalized(orch, pid, prepared=prepared)
     if event["verdict"] != "OPERATOR_REQUIRED" or source["stage"] not in ("PLAN", "REPLAN"):
         raise ResumeError("BLOCKER_NOT_DEFERRED")
     return source

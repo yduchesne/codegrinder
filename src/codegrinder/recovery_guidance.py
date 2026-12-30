@@ -248,9 +248,11 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                                 "Reconcile the exact journaled merge commit and existing PR; do not push manually.",
                                 pid, stage, "PENDING (live publication evidence required)")
     if planning_resume_candidate(entry):
-        return RecoveryHint("plan", "PLANNING_BLOCKED",
-                            "Resolve the planning blocker, create correction.md with supplemental instructions, "
-                            "then explicitly continue the same PR.", pid, stage,
+        message = ("Resolve the planning blocker, create correction.md with supplemental instructions, "
+                   "then explicitly continue the same PR.")
+        if ref is None and base_reconciliation.blocked_replan(entry):
+            message += " If the published PR needs a change merged into the base, add --reconcile-base."
+        return RecoveryHint("plan", "PLANNING_BLOCKED", message, pid, stage,
                             "PENDING (grind resume with supplemental prompt; live admission required)")
     if ci_resume_candidate(entry):
         context = entry.get("active_blocker")
@@ -534,6 +536,13 @@ def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryH
     ):
         return replace(hint, message="Increase max_attempts for the exhausted step in the TOML configuration "
                        "before retrying. The failed coding attempt and partial edits are retained.")
+    if code == "BASE_RECONCILIATION_REPLAN_BLOCKED" and hint.action == "plan":
+        return replace(hint, message="The base is already prepared. " + hint.message)
+    if requested == "base" and hint.action == "plan":
+        # A plain prompt would continue on the old base after a refused admission.
+        message = ("Increase max_attempts for the exhausted step" if code == "MAX_ATTEMPTS_REACHED"
+                   else "Resolve the reported checkpoint or evidence error")
+        return manual(code, message + " before retrying the same --reconcile-base command.", hint.pid, hint.stage)
     if code == "MAX_ATTEMPTS_REACHED" and (requested == "base" or hint.code == "BASE_RECONCILIATION_PREPARED"):
         return replace(hint, message="Increase max_attempts for the exhausted step and retry the same command; "
                        "the original worktree and attempts are retained.")

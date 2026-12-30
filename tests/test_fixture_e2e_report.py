@@ -5686,6 +5686,90 @@ def test_public_boundary_observations_alone_remain_unknown(tmp_path, with_check)
     ]) != 0
 
 
+def _p25_execution_failure():
+    return _public_failure_body(
+        step_stage="CODE", step_verdict=None, stop_code=None, attempt_id="P1-00000004",
+        execution_failure={
+            "execution_status": "FAILED", "failure_category": "ENVIRONMENT",
+            "error_code": "FIXTURE_QUALIFICATION_FAILED", "reason_code": "FIXTURE_QUALIFICATION_FAILED",
+            "probe": {"target_index": 2, "reason": "NO_TOOL_EXECUTION"},
+        },
+    )
+
+
+def test_p25_private_execution_failure_round_trip_preserves_unknown(tmp_path, capsys):
+    from codegrinder.adapters.native_probe import ProbeFailureReason
+    from fixture_e2e_schema import PROBE_FAILURE_REASONS
+
+    assert PROBE_FAILURE_REASONS == {reason.name for reason in ProbeFailureReason}
+    failure = _p25_execution_failure()
+    source = (
+        f"def {P25_NAME}():\n"
+        f"    error = AssertionError({P25_SECRET!r})\n"
+        "    error.workflow_stage = 'STOPPED'\n"
+        f"    error.public_workflow_failure = {failure!r}\n"
+        "    raise error\n"
+    )
+    result, _, directory = _run_plugin(tmp_path, source, [P25_NAME])
+    assert result.returncode == 1
+    saved = json.loads((directory / f"{P25_NAME}.call.json").read_text())
+    assert saved["public_workflow_failure"] == failure
+    assert P25_SECRET not in result.stdout + result.stderr + json.dumps(saved)
+    assert "probe_reason=NO_TOOL_EXECUTION" in diagnostics._safe_summary(saved)
+
+    # Replay the validated observation in a full-size all-other-cases-pass gate.
+    junit = tmp_path / "complete.xml"
+    _write_real_junit(junit, P25_NAME)
+    diagnostics_dir = _protocol_dir(tmp_path, "all-diagnostics")
+    _write_diagnostic(
+        diagnostics_dir, P25_NODE, "call", workflow_stage="STOPPED",
+        public_workflow_failure=saved["public_workflow_failure"],
+    )
+    evidence = _protocol_dir(tmp_path, "evidence")
+    classification = _protocol_dir(tmp_path, "work") / "classification.json"
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir), "--classification", str(classification),
+        str(evidence), str(junit), "1", *REQUIRED_NODE_IDS,
+    ]) != 0
+    path = evidence / "case-25.json"
+    assert not path.stat().st_mode & 0o077
+    assert json.loads(path.read_text())["diagnostic"]["public_workflow_failure"] == failure
+    assert json.loads(classification.read_text()) == {
+        "version": 1, "outcome": "UNKNOWN", "reason_code": "GATE_RESULT_UNCLASSIFIED",
+    }
+    summary = capsys.readouterr().out
+    assert "reason_code=FIXTURE_QUALIFICATION_FAILED" in summary
+    assert "probe_target=2,probe_reason=NO_TOOL_EXECUTION" in summary
+    assert P25_SECRET not in summary + path.read_text()
+
+
+def test_public_execution_failure_rejects_stale_contradictory_and_unbounded_fields():
+    from fixture_e2e_schema import PUBLIC_WORKFLOW_FAILURE_INVALID, validate_public_workflow_failure
+
+    failure = _p25_execution_failure()
+    details = failure["execution_failure"]
+    for patch in (
+        {"correlation_status": "STALE", "attempt_id": None, "step_stage": None},
+        {"step_stage": "PLAN"}, {"step_verdict": "BLOCKED"},
+        {"execution_failure": None},
+        *({"execution_failure": details | change} for change in (
+            {"execution_status": "SUCCEEDED"}, {"failure_category": "PRIVATE"},
+            {"error_code": "PRIVATE"}, {"reason_code": "PRIVATE"},
+            {"reason_code": "FIXTURE_CONFIG_INVALID"}, {"extra": P25_SECRET},
+            {"probe": {"target_index": True, "reason": "NO_TOOL_EXECUTION"}},
+            {"probe": {"target_index": 3, "reason": "NO_TOOL_EXECUTION"}},
+            {"probe": {"target_index": 1, "reason": "PRIVATE"}},
+            {"probe": details["probe"] | {"stderr": P25_SECRET}},
+        )),
+    ):
+        error = AssertionError()
+        error.public_workflow_failure = failure | patch
+        assert validate_public_workflow_failure(error.public_workflow_failure) is None
+        assert diagnostics._public_workflow_failure_evidence(error) == PUBLIC_WORKFLOW_FAILURE_INVALID
+        with pytest.raises(report.ReportError):
+            report._validate_public_workflow_failure(error.public_workflow_failure)
+
+
 def test_diagnostics_plugin_retains_public_observations_and_sanitizes_hostile(
     tmp_path,
 ):

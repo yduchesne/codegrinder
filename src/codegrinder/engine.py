@@ -49,7 +49,7 @@ from .fixture_workflow import (
     CLAIM_KEY, correlate_v2_operation, validate_cleaned_operation,
 )
 from .adapters.native_probe import (
-    marker_is_valid, probe_environment, result_token, run_probe_process,
+    FixtureProbeFailure, ProbeFailureReason, marker_is_valid, probe_environment, result_token, run_probe_process,
 )
 from .interfaces import (
     AgentExecutionError,
@@ -908,7 +908,14 @@ class DefaultOrchestrator:
             hint = recovery_guidance.rejected_command(hint, safe_error_code(error), requested)
         print("\n".join(hint.lines(self.context.recovery_cli_options)), file=sys.stderr, flush=True)
 
-    def stop(self, pid: str, reason: str, *, blocked: bool = False):
+    def stop(self, pid: str, reason: str | Exception, *, blocked: bool = False):
+        # Preserve the recovery checkpoint's existing display text. Classify
+        # fixture exceptions while their structured code is still available.
+        fixture_code = None
+        if isinstance(reason, Exception):
+            if isinstance(reason, FixtureLifecycleError):
+                fixture_code = execution_error(reason)[1]
+            reason = f"{type(reason).__name__}: {reason}"
         terminal = "BLOCKED" if reason.startswith("MAX_ATTEMPTS_REACHED:") else "STOPPED"
         entry = self.entry(pid)
         entry["stopped_reason"] = reason
@@ -920,7 +927,7 @@ class DefaultOrchestrator:
         self.logs.emit("WORKFLOW_STOPPED", pr_id=pid, state=terminal,
                        disposition="BLOCKED" if blocked else "FAILED",
                        level="WARNING" if blocked else "ERROR",
-                       error_code=preflight_failure_reason(reason)
+                       error_code=fixture_code or preflight_failure_reason(reason)
                        or safe_error_code(StopWorkflow(reason.removeprefix("StopWorkflow: ").removeprefix("StepExecutionError: "))))
         print("STOP: " + reason.removeprefix("StopWorkflow: ").removeprefix("StepExecutionError: "),
               file=sys.stderr, flush=True)
@@ -1610,11 +1617,18 @@ class DefaultOrchestrator:
         )
         return result
 
-    def _record_fixture_failure(self, pid: str, exc: BaseException, session: object | None) -> None:
+    def _record_fixture_failure(
+        self, pid: str, exc: BaseException, session: object | None, *,
+        probe_failure: tuple[int, ProbeFailureReason] | None = None,
+    ) -> None:
         fixture = redacted_operation_record(session)
         if fixture is not None:
+            fields = {"fixture_operation": fixture}
+            if probe_failure is not None:
+                index, reason = probe_failure
+                fields["fixture_probe_failure"] = {"target_index": index, "reason": reason.name}
             try:
-                self._update_attempt(pid, fixture_operation=fixture)
+                self._update_attempt(pid, **fields)
             except StopWorkflow:
                 pass
         evidence = preparation_failure_evidence(exc)
@@ -1685,6 +1699,7 @@ class DefaultOrchestrator:
         item = self._persist_step_prompt(pid, kind, coder, selected, prompt, sources)
         started = time.monotonic()
         session = None
+        probe_failure: tuple[int, ProbeFailureReason] | None = None
         try:
             selection = runtime.source_selector(self.repo, self.config["base_branch"])
             self._record_fixture_claim(pid, attempt_id, stage, requirements, selection)
@@ -1702,6 +1717,7 @@ class DefaultOrchestrator:
             captured: dict[str, dict[str, str]] = {}
 
             def qualify(connections: tuple) -> None:
+                nonlocal probe_failure
                 self.logs.emit("STEP_START", pr_id=pid, step=kind,
                                state=self.entry(pid)["stage"], disposition="STARTED")
                 environment = build_fixture_child_environment(
@@ -1715,12 +1731,19 @@ class DefaultOrchestrator:
                     raise FixtureCodingError(
                         "FIXTURE_QUALIFICATION_FAILED: probe marker is invalid"
                     )
-                for url in targets:
-                    qualify_fixture(FixtureQualificationTask(
-                        worktree=wt, state_dir=self.state_dir, url=url, marker=marker,
-                        timeout_seconds=min(self.config["command_timeout_seconds"], 90),
-                        environment=probe_base,
-                    ))
+                for index, url in enumerate(targets, 1):
+                    try:
+                        qualify_fixture(FixtureQualificationTask(
+                            worktree=wt, state_dir=self.state_dir, url=url, marker=marker,
+                            timeout_seconds=min(self.config["command_timeout_seconds"], 90),
+                            environment=probe_base,
+                        ))
+                    except FixtureProbeFailure as exc:
+                        # The lifecycle deliberately replaces the adapter exception.
+                        # Keep only a static reason and ordinal until cleanup finishes.
+                        if isinstance(exc.reason, ProbeFailureReason):
+                            probe_failure = (index, exc.reason)
+                        raise
                     self._require_unchanged_fixture_baseline(pid, wt)
                 captured["environment"] = environment
 
@@ -1765,7 +1788,7 @@ class DefaultOrchestrator:
                 fixture_operation=outcome.redacted,
             )
         except Exception as exc:
-            self._record_fixture_failure(pid, exc, session)
+            self._record_fixture_failure(pid, exc, session, probe_failure=probe_failure)
             self.logs.emit("STEP_FINISH", pr_id=pid, step=kind,
                            state=self.entry(pid)["stage"], disposition="FAILED",
                            level="ERROR", duration_ms=int((time.monotonic()-started)*1000),
@@ -3220,7 +3243,7 @@ Original guide sources in priority order:
             if blocker_handler.recover_review_block(self, pid):
                 return True
             blocker_handler.check_pending_review(self, pid)
-        if stage in ("PLAN", "REPLAN"):
+        if stage in ("PLAN", "REPLAN") and not base_reconciliation.starting_blocked_replan(self, pid):
             if blocker_handler.recover_planning_block(self, pid):
                 return True
             check_pending_resume(self, pid)
@@ -3552,8 +3575,7 @@ Original guide sources in priority order:
                     if any(c["pr_id"] != pr_id for c in conflicts):
                         raise StopWorkflow("BASE_RECONCILIATION_OTHER_PR_ACTIVE")
                     checkpoint = self.state["prs"].get(pr_id, {})
-                    if base_reconciliation.KEY in checkpoint:
-                        raise StopWorkflow("BASE_RECONCILIATION_ALREADY_ADMITTED_USE_RUN")
+                    base_reconciliation.require_new_admission(checkpoint)
                     if not base_reconciliation.eligible_stage(checkpoint):
                         raise StopWorkflow("BASE_RECONCILIATION_CHECKPOINT_INVALID")
                     self._check_authentication((GITHUB,), refresh=False, force=True)
@@ -3867,7 +3889,7 @@ Original guide sources in priority order:
                                        state=stage_before, disposition="FAILED",
                                        level="ERROR", error_code=safe_error_code(retry_error))
                         print(f"Protocol retry refused: {safe_error_code(retry_error)}", file=sys.stderr)
-                self.stop(pid, f"{type(e).__name__}: {e}")
+                self.stop(pid, e)
                 return 2
             if stage_before in ("WAIT_CI", "WAIT_MERGE") and not moved:
                 if not follow:

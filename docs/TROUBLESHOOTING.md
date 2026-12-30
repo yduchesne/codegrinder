@@ -946,6 +946,31 @@ destructive guessing; preserve the journal and reconcile it explicitly. This
 includes a native probe process group that cannot be proven absent after a
 timeout or CLI return.
 
+For a failure during `CODE` or `CODE_FIXUP`, inspect the Step Attempt's
+`reason_code` and `step_result.error_code`. A failed execution has no
+functional verdict. A coding launch state of `NOT_STARTED` still allows
+for an earlier connectivity probe. When available, `fixture_probe_failure`
+identifies the health target by its one-based position in the probe sequence
+and records the failed check without retaining the URL, marker, command or
+output.
+
+| Probe reason | What to check |
+| --- | --- |
+| `LAUNCH_FAILED`, `NONZERO_EXIT`, `TIMEOUT` | Check the installed CLI and its availability under the configured policy. |
+| `INVALID_STREAM`, `INVALID_TOOL_EVENTS`, `NO_TOOL_EXECUTION` | Check whether the CLI supplied a readable event stream with a paired tool execution. |
+| `COMMAND_MISMATCH`, `MULTIPLE_TOOL_EXECUTIONS` | The recorded tool calls did not match the single required command. |
+| `TOOL_FAILED`, `INVALID_TOOL_RESULT` | Check fixture reachability and the controlled command's status. Neither reason alone establishes a network denial. |
+| `INVALID_ASSISTANT_RESULT`, `INVALID_TERMINAL` | Check the final response or turn completion after tool execution. |
+
+For a public workflow that stops before publication, look in the failed
+case receipt under `diagnostic.public_workflow_failure.execution_failure`.
+For example, P25 uses `case-25.json`. The optional `probe` object there
+contains the same `target_index` and `reason`. A null `stop_code` means the
+CLI output supplied no recognized stop token. The attempt's `reason_code`
+can still identify the failure. Older attempts and failures outside the
+native probe may have no probe details. Preserve the original evidence and
+use independent VERIFY for a fresh qualification.
+
 ## Fixture-aware VERIFY failures
 
 A fixture-requiring `VERIFY` attempt fails before any check when export
@@ -1709,17 +1734,38 @@ Choose one invocation. The optional existing prompt flags are mutually
 exclusive; they provide bounded UTF-8 instructions for the corrective planner.
 They do not authorize scope expansion, changing the roadmap or skipping checks.
 The explicit PR must be the next incomplete roadmap PR. An already admitted
-reconciliation is restarted with ordinary `grind run`, not with another prompt.
+reconciliation interrupted during preparation continues with ordinary `grind run`.
+If the new REPLAN itself returns `PLANNING_BLOCKED`, the base is already
+prepared. Resolve that new blocker and use `grind resume --pr PR_ID
+--prompt-file correction.md` with the original configuration. Omit
+`--reconcile-base` on that continuation.
 
-The supported starting point is a clean, journaled, still-open published
-candidate at REVIEW, WAIT_CI after independent review PASS, WAIT_MERGE, or
-a recorded base-conflict stop. Finish any outstanding rejected review,
-partial coding work or other recovery first. Dirty worktrees, unproven
-workers, another active PR, conflicting publication identity, unresolved
-merge requests, and rewritten base history are refused without discarding
-edits. A local read-only `grind explain -c state -d` identifies the receipt
-and current checkpoint. Reconciliation requires Git's `merge-tree --write-tree`
-support (Git 2.38+); unsupported merge output fails closed.
+A conflict is optional. For example, if the published PR stopped with
+`PLANNING_BLOCKED` during REPLAN because a check lacked diagnostics and
+the base now supplies them, use the original checkout and configuration.
+
+```bash
+grind explain -c state -d --conf out/grind.toml
+grind resume --pr PR_ID --reconcile-base --conf out/grind.toml \
+  --prompt "Preserve the merged diagnostics. Reassess the blocker and require fresh evidence from every check."
+```
+
+This path accepts a completed blocked REPLAN directly or through a
+completed BLOCKER decision of `OPERATOR_REQUIRED`. The PR must still be
+open at the recorded head. Codegrinder validates the original planning
+and decision evidence and preserves edits matching that REPLAN baseline,
+including untracked files within Allowed Paths. A file with both staged
+and unstaged edits is refused. Leave later edits intact and investigate
+any mismatch. A blocked initial PLAN, an unpublished PR, an unrelated stop
+or exhausted attempt budget cannot use this path. If the base already
+belongs to the published head, use the original recovery guidance.
+
+The other supported checkpoints require a clean worktree at REVIEW,
+WAIT_CI after independent review PASS, WAIT_MERGE, or a recorded
+base-conflict stop. Unproven workers, another active PR, conflicting
+publication identity, pending merge requests and rewritten base history
+prevent admission. Reconciliation requires Git's `merge-tree --write-tree`
+support (Git 2.38+).
 
 Codegrinder fetches and pins the exact new base, retains the old published
 HEAD, and prepares a three-way merge candidate. It starts one ordinary

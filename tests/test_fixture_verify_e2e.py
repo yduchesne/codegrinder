@@ -7059,6 +7059,7 @@ def _public_attempt_step_result(
                 elif row_stage != stage:
                     return "INVALID", None, None
                 candidates.append(row)
+    audit = None
     audit_path = Path(state_dir) / "attempts" / pr_id / f"{attempt_id}.json"
     try:
         info = audit_path.lstat()
@@ -7128,6 +7129,25 @@ def _public_attempt_step_result(
         verdicts.add(verdict)
     if len(verdicts) != 1:
         return "INVALID", None, None
+    if require_current and stage in ("CODE", "CODE_FIXUP") and any(
+        row.get("execution_status") == "FAILED" for row in candidates
+    ):
+        # A null verdict alone cannot establish agreement between two failures.
+        # Bind the diagnostic to this execution and its immutable attempt journal.
+        if not isinstance(execution, dict) or not isinstance(audit, dict):
+            return "INVALID", None, None
+        result = execution.get("step_result")
+        if (
+            execution.get("pr_id") != pr_id or execution.get("status") != "FAILED"
+            or any(audit.get(key) != execution.get(key) for key in (
+                "status", "launch_state", "reason_code", "fixture_probe_failure", "step_result",
+            ))
+            or not isinstance(result, dict) or any(row != result for row in candidates)
+            or result.get("step") != "code" or result.get("functional_outcome") is not None
+            or result.get("verdict") is not None
+            or ("fixture_probe_failure" in execution and execution.get("launch_state") != "NOT_STARTED")
+        ):
+            return "INVALID", None, None
     return "VALID", stage, next(iter(verdicts))
 
 
@@ -7192,9 +7212,25 @@ def _public_workflow_failure_observation(
     )
     if result_status == "INVALID":
         return record("INVALID", stage, stop_code=stop_code)
-    return record(
+    failure = record(
         "CURRENT", stage, expected_id, stop_code, step_stage, step_verdict,
     )
+    execution = current.get("execution")
+    if step_stage in ("CODE", "CODE_FIXUP") and isinstance(execution, dict):
+        result = execution.get("step_result")
+        if isinstance(result, dict) and result.get("execution_status") == "FAILED":
+            # A CLI stop token and a durable failure have different provenance.
+            # Never derive either from the exception text or from an older step.
+            failure["execution_failure"] = {
+                "execution_status": "FAILED",
+                "failure_category": result.get("failure_category"),
+                "error_code": result.get("error_code"),
+                "reason_code": execution.get("reason_code"),
+                "probe": execution.get("fixture_probe_failure"),
+            }
+            if validate_public_workflow_failure(failure) is None:
+                return record("INVALID", stage, stop_code=stop_code)
+    return failure
 
 
 def _read_public_child_correlation(
