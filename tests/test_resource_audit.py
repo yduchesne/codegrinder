@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -3254,3 +3255,641 @@ def test_c3_malformed_and_oversized_input_rejections_are_bounded(
     exact["limits"]["max_pids"] = 1
     positive = compare_process_observations(exact, copy.deepcopy(exact))
     assert positive["coverage"] == "COMPLETE"
+
+
+# ---------------------------------------------------------------------------
+# F1-F3: omission vocabulary, stat numeric bounds, bounded fixed-shape input
+# ---------------------------------------------------------------------------
+
+
+def test_f1_closed_omission_vocabulary_validation_and_folding(tmp_path, monkeypatch):
+    root = tmp_path / "proc"
+    _make_boot(root)
+    _add_proc(root, 10, start="110", ppid=999, pgid=10, session=10)
+    partial = _collect(root)
+    assert partial["coverage"] == "PARTIAL"
+
+    known = copy.deepcopy(partial)
+    known["omissions"] = [{"reason_code": "PID_VANISHED", "count": 1}]
+    unknown = copy.deepcopy(known)
+    unknown["omissions"] = [{"reason_code": "NOVEL_REASON", "count": 1}]
+    assert _compact_size(known) == _compact_size(unknown)
+
+    positive = compare_process_observations(known, copy.deepcopy(known))
+    assert positive["version"] == 1
+    assert positive["coverage"] == "PARTIAL"
+
+    for before, after in ((unknown, known), (known, unknown)):
+        encoder_calls: list[object] = []
+        copied: list[bool] = []
+        touched: list[str] = []
+        real_dumps = json.dumps
+        real_deepcopy = copy.deepcopy
+
+        def spy_dumps(value, *args, **kwargs):
+            encoder_calls.append(value)
+            return real_dumps(value, *args, **kwargs)
+
+        def spy_deepcopy(value, *args, **kwargs):
+            copied.append(True)
+            return real_deepcopy(value, *args, **kwargs)
+
+        def forbidden(name):
+            def inner(*args, **kwargs):
+                touched.append(name)
+                raise AssertionError("comparison validation must not read proc")
+
+            return inner
+
+        with monkeypatch.context() as context:
+            context.setattr(resource_audit.json, "dumps", spy_dumps)
+            context.setattr(resource_audit.copy, "deepcopy", spy_deepcopy)
+            context.setattr(resource_audit.os, "open", forbidden("open"))
+            context.setattr(resource_audit.os, "listdir", forbidden("listdir"))
+            context.setattr(resource_audit.os, "scandir", forbidden("scandir"))
+            context.setattr(resource_audit.os, "readlink", forbidden("readlink"))
+            with pytest.raises(ValueError) as excinfo:
+                compare_process_observations(before, after)
+        assert str(excinfo.value) == "INVALID_OBSERVATION"
+        assert "NOVEL_REASON" not in str(excinfo.value)
+        assert encoder_calls == []
+        assert copied == []
+        assert touched == []
+
+    unavailable_root = tmp_path / "unavailable"
+    unavailable_root.mkdir()
+    unavailable = _collect(unavailable_root)
+    assert unavailable["coverage"] == "UNAVAILABLE"
+    bad_unavailable = copy.deepcopy(unavailable)
+    bad_unavailable["omissions"] = [{"reason_code": "NOVEL_REASON", "count": 1}]
+    for before, after in ((bad_unavailable, known), (known, bad_unavailable)):
+        with pytest.raises(ValueError) as excinfo:
+            compare_process_observations(before, after)
+        assert str(excinfo.value) == "INVALID_OBSERVATION"
+
+    omissions = _Omissions()
+    omissions.add("NOVEL_REASON")
+    omissions.add("STAT_MALFORMED")
+    assert omissions.as_list() == [
+        {"reason_code": "OTHER", "count": 1},
+        {"reason_code": "STAT_MALFORMED", "count": 1},
+    ]
+    for entry in partial["omissions"]:
+        assert entry["reason_code"] in resource_audit._OMISSION_REASONS
+
+
+def test_f2_parse_stat_bounds_are_enforced_at_parse_boundary():
+    over = resource_audit._MAX_PID_VALUE + 1
+    for overrides in ({"ppid": over}, {"pgid": over, "session": 10}, {"session": over}):
+        raw = _stat_text(10, **overrides).encode("utf-8")
+        with pytest.raises(resource_audit._ProcReadIssue) as excinfo:
+            resource_audit._parse_stat(raw, 10)
+        assert excinfo.value.reason_code == "STAT_MALFORMED"
+
+    with pytest.raises(resource_audit._ProcReadIssue) as excinfo:
+        resource_audit._parse_stat(_stat_text(10, start="1" * 33).encode("utf-8"), 10)
+    assert excinfo.value.reason_code == "STAT_MALFORMED"
+
+    maximum = resource_audit._MAX_PID_VALUE
+    accepted = resource_audit._parse_stat(
+        _stat_text(
+            10,
+            ppid=maximum,
+            pgid=maximum,
+            session=maximum,
+            start="1" * 32,
+        ).encode("utf-8"),
+        10,
+    )
+    assert accepted.ppid == maximum
+    assert accepted.pgid == maximum
+    assert accepted.session_id == maximum
+    assert accepted.start_ticks == "1" * 32
+    assert len(accepted.start_ticks) == 32
+
+    canonicalized = resource_audit._parse_stat(
+        _stat_text(10, start="0" + "1" * 32).encode("utf-8"),
+        10,
+    )
+    assert canonicalized.start_ticks == "1" * 32
+
+
+def test_f2_malformed_stat_numbers_become_incomplete_evidence(tmp_path, monkeypatch):
+    over = resource_audit._MAX_PID_VALUE + 1
+    cases = (
+        ("ppid", {"ppid": over}),
+        ("pgid", {"pgid": over, "session": 10}),
+        ("session", {"session": over}),
+        ("start", {"start": "1" * 33}),
+    )
+    for name, overrides in cases:
+        root = tmp_path / f"proc-initial-{name}"
+        _make_boot(root)
+        bad_fields = {"ppid": 0, "pgid": 10, "session": 10, "start": "100"}
+        bad_fields.update(overrides)
+        _add_proc(root, 10, **bad_fields)
+        _add_proc(root, 20, start="200", ppid=0, pgid=20, session=20)
+        observation = _collect(root)
+        assert observation["coverage"] == "PARTIAL"
+        assert [record["pid"] for record in observation["processes"]] == [20]
+        assert _omission_map(observation) == {"STAT_MALFORMED": 1}
+        comparable = compare_process_observations(
+            observation,
+            copy.deepcopy(observation),
+        )
+        assert comparable["coverage"] == "PARTIAL"
+
+        root = tmp_path / f"proc-closing-{name}"
+        _make_boot(root)
+        _add_proc(root, 10, ppid=0, pgid=10, session=10, start="100")
+        _add_proc(root, 20, start="200", ppid=0, pgid=20, session=20)
+        malformed_fields = {"ppid": 0, "pgid": 10, "session": 10, "start": "100"}
+        malformed_fields.update(overrides)
+        malformed_text = _stat_text(10, **malformed_fields)
+        stat_path = root / "10" / "stat"
+        real_open = os.open
+        stat_opens = [0]
+
+        def mutate_closing_stat(path, flags, *args, **kwargs):
+            if os.fspath(path) == str(stat_path):
+                stat_opens[0] += 1
+                if stat_opens[0] == 2:
+                    stat_path.write_text(malformed_text)
+            return real_open(path, flags, *args, **kwargs)
+
+        with monkeypatch.context() as context:
+            context.setattr(resource_audit.os, "open", mutate_closing_stat)
+            closing = _collect(root)
+        assert stat_opens[0] >= 2
+        assert closing["coverage"] == "PARTIAL"
+        assert [record["pid"] for record in closing["processes"]] == [20]
+        assert _omission_map(closing) == {"STAT_MALFORMED": 1}
+
+    removal_root = tmp_path / "proc-closing-removal"
+    _make_boot(removal_root)
+    _add_proc(removal_root, 10, start="100", ppid=0, pgid=10, session=10)
+    before = _collect(
+        removal_root,
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    assert before["coverage"] == "COMPLETE"
+    (removal_root / "10" / "stat").write_text(
+        _stat_text(10, ppid=over, pgid=10, session=10, start="100")
+    )
+    after = _collect(
+        removal_root,
+        monotonic=2000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 2, tzinfo=UTC),
+    )
+    assert after["coverage"] == "PARTIAL"
+    assert after["processes"] == []
+    assert _omission_map(after) == {"STAT_MALFORMED": 1}
+    comparison = compare_process_observations(before, after)
+    removed_key = _identity_key(before["processes"][0])
+    assert removed_key in comparison["uncertain"]
+    assert removed_key not in comparison["confirmed_removed"]
+    assert "FINAL_INCOMPLETE" in comparison["uncertain"][removed_key][
+        "reason_codes"
+    ]
+
+    boundary_root = tmp_path / "proc-boundary"
+    _make_boot(boundary_root)
+    _add_proc(
+        boundary_root,
+        10,
+        start="1" * 32,
+        ppid=resource_audit._MAX_PID_VALUE,
+        pgid=10,
+        session=10,
+    )
+    boundary = _collect(boundary_root)
+    assert boundary["coverage"] == "PARTIAL"
+    assert [record["pid"] for record in boundary["processes"]] == [10]
+    boundary_record = boundary["processes"][0]
+    assert boundary_record["start_ticks"] == "1" * 32
+    assert boundary_record["ppid"] == resource_audit._MAX_PID_VALUE
+    assert "STAT_MALFORMED" not in _omission_map(boundary)
+    assert _omission_map(boundary)["PARENT_UNRESOLVED"] == 1
+
+
+def test_f2_malformed_fresh_relationship_rechecks_leave_links_unresolved(
+    tmp_path, monkeypatch
+):
+    over = resource_audit._MAX_PID_VALUE + 1
+    cases = (
+        ("parent", {"ppid": 31, "pgid": 30}, "PARENT_UNRESOLVED"),
+        ("group_leader", {"ppid": 0, "pgid": 31}, "GROUP_LEADER_UNRESOLVED"),
+    )
+    for link, child_fields, unresolved_code in cases:
+        root = tmp_path / f"proc-recheck-{link}"
+        _make_boot(root)
+        _add_proc(root, 30, start="130", session=30, **child_fields)
+        parent_stat = (
+            _add_proc(root, 31, start="131", ppid=0, pgid=31, session=31) / "stat"
+        )
+        before = _collect(
+            root,
+            monotonic=1000,
+            utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+        )
+        assert before["coverage"] == "COMPLETE"
+        malformed_text = _stat_text(31, ppid=over, pgid=31, session=31, start="131")
+        real_open = os.open
+        parent_opens = [0]
+
+        def mutate_parent_recheck(path, flags, *args, **kwargs):
+            if os.fspath(path) == str(parent_stat):
+                parent_opens[0] += 1
+                if parent_opens[0] == 3:
+                    parent_stat.write_text(malformed_text)
+            return real_open(path, flags, *args, **kwargs)
+
+        with monkeypatch.context() as context:
+            context.setattr(resource_audit.os, "open", mutate_parent_recheck)
+            after = _collect(
+                root,
+                monotonic=2000,
+                utc_moment=datetime(2025, 1, 2, 3, 4, 2, tzinfo=UTC),
+            )
+        assert parent_opens[0] >= 3
+        assert after["coverage"] == "PARTIAL"
+        by_pid = {record["pid"]: record for record in after["processes"]}
+        assert set(by_pid) == {30, 31}
+        child = by_pid[30]
+        assert child[link] is None
+        assert child["relationships_complete"] is False
+        codes = _omission_map(after)
+        assert codes["STAT_MALFORMED"] >= 1
+        assert codes[unresolved_code] >= 1
+        comparison = compare_process_observations(before, after)
+        assert comparison["confirmed_removed"] == {}
+        assert set(comparison["surviving"]) == {
+            _identity_key(record) for record in after["processes"]
+        }
+
+
+class _CountingDict(dict):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.iterations = 0
+
+    def __iter__(self):
+        for key in dict.__iter__(self):
+            self.iterations += 1
+            yield key
+
+
+class _CountingList(list):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.iterations = 0
+
+    def __iter__(self):
+        for item in list.__iter__(self):
+            self.iterations += 1
+            yield item
+
+
+class _CountingMapping(Mapping):
+    def __init__(self, data, *, declared_len=None):
+        self._data = dict(data)
+        self._declared_len = declared_len
+        self.iterations = 0
+        self.getitem_calls = 0
+
+    def __len__(self):
+        if self._declared_len is not None:
+            return self._declared_len
+        return len(self._data)
+
+    def __iter__(self):
+        for key in self._data:
+            self.iterations += 1
+            yield key
+
+    def __getitem__(self, key):
+        self.getitem_calls += 1
+        return self._data[key]
+
+
+def _f3_complete_observation(tmp_path: Path) -> dict:
+    root = tmp_path / "proc"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _make_boot(root)
+    _add_proc(
+        root,
+        10,
+        start="110",
+        ppid=20,
+        pgid=20,
+        session=10,
+        cwd=str(worktree),
+    )
+    _add_proc(root, 20, start="120", ppid=0, pgid=20, session=20)
+    observation = _collect(
+        root,
+        [("WORKTREE", worktree)],
+        monotonic=1000,
+        utc_moment=datetime(2025, 1, 2, 3, 4, 1, tzinfo=UTC),
+    )
+    assert observation["coverage"] == "COMPLETE"
+    assert observation["targets"]
+    assert observation["processes"][0]["target_references"]
+    assert observation["processes"][0]["parent"] is not None
+    return observation
+
+
+def _assert_bounded_f3_rejection(candidate, base, monkeypatch, counted) -> None:
+    real_dumps = json.dumps
+    real_deepcopy = copy.deepcopy
+    real_bounded = resource_audit._bounded_compact_json_size
+    for candidate_first in (True, False):
+        encoder_calls: list[object] = []
+        copied: list[bool] = []
+        touched: list[str] = []
+        bounded_inputs: list[object] = []
+
+        def spy_dumps(value, *args, **kwargs):
+            encoder_calls.append(value)
+            return real_dumps(value, *args, **kwargs)
+
+        def spy_deepcopy(value, *args, **kwargs):
+            copied.append(True)
+            return real_deepcopy(value, *args, **kwargs)
+
+        def spy_bounded(value, max_bytes):
+            bounded_inputs.append(value)
+            return real_bounded(value, max_bytes)
+
+        def forbidden(name):
+            def inner(*args, **kwargs):
+                touched.append(name)
+                raise AssertionError("comparison validation must not read proc")
+
+            return inner
+
+        if candidate_first:
+            before, after = candidate, base
+        else:
+            before, after = base, candidate
+        with monkeypatch.context() as context:
+            context.setattr(resource_audit.json, "dumps", spy_dumps)
+            context.setattr(resource_audit.copy, "deepcopy", spy_deepcopy)
+            context.setattr(resource_audit, "_bounded_compact_json_size", spy_bounded)
+            context.setattr(resource_audit.os, "open", forbidden("open"))
+            context.setattr(resource_audit.os, "listdir", forbidden("listdir"))
+            context.setattr(resource_audit.os, "scandir", forbidden("scandir"))
+            context.setattr(resource_audit.os, "readlink", forbidden("readlink"))
+            with pytest.raises(ValueError) as excinfo:
+                compare_process_observations(before, after)
+        assert str(excinfo.value) == "INVALID_OBSERVATION"
+        assert encoder_calls == []
+        assert copied == []
+        assert touched == []
+        assert all(item is not candidate for item in bounded_inputs)
+        assert counted.iterations == 0
+
+
+def test_f3_oversized_fixed_shape_mappings_reject_before_traversal(
+    tmp_path, monkeypatch
+):
+    base = _f3_complete_observation(tmp_path)
+    extras = {f"extra-{index}": 1 for index in range(5000)}
+
+    top_level = _CountingDict(base)
+    top_level.update(extras)
+    _assert_bounded_f3_rejection(top_level, base, monkeypatch, top_level)
+
+    nested_wrappers = (
+        (
+            lambda candidate: candidate["limits"],
+            lambda candidate, value: candidate.__setitem__("limits", value),
+        ),
+        (
+            lambda candidate: candidate["processes"][0],
+            lambda candidate, value: candidate["processes"].__setitem__(0, value),
+        ),
+        (
+            lambda candidate: candidate["processes"][0]["parent"],
+            lambda candidate, value: candidate["processes"][0].__setitem__(
+                "parent",
+                value,
+            ),
+        ),
+        (
+            lambda candidate: candidate["targets"][0],
+            lambda candidate, value: candidate["targets"].__setitem__(0, value),
+        ),
+        (
+            lambda candidate: candidate["processes"][0]["target_references"][0],
+            lambda candidate, value: candidate["processes"][0][
+                "target_references"
+            ].__setitem__(0, value),
+        ),
+    )
+    for select, assign in nested_wrappers:
+        candidate = copy.deepcopy(base)
+        counted = _CountingDict(select(candidate))
+        counted.update(extras)
+        assign(candidate, counted)
+        _assert_bounded_f3_rejection(candidate, base, monkeypatch, counted)
+
+    omission_candidate = copy.deepcopy(base)
+    omission = _CountingDict({"reason_code": "PID_VANISHED", "count": 1})
+    omission.update(extras)
+    omission_candidate["coverage"] = "PARTIAL"
+    omission_candidate["omissions"] = [omission]
+    _assert_bounded_f3_rejection(
+        omission_candidate,
+        base,
+        monkeypatch,
+        omission,
+    )
+
+    list_wrappers = {
+        "processes": lambda candidate: "processes",
+        "targets": lambda candidate: "targets",
+    }
+    for _name, select in list_wrappers.items():
+        candidate = copy.deepcopy(base)
+        key = select(candidate)
+        hostile = _CountingList(candidate[key])
+        candidate[key] = hostile
+        _assert_bounded_f3_rejection(candidate, base, monkeypatch, hostile)
+
+    refs_candidate = copy.deepcopy(base)
+    hostile_refs = _CountingList(refs_candidate["processes"][0]["target_references"])
+    refs_candidate["processes"][0]["target_references"] = hostile_refs
+    _assert_bounded_f3_rejection(refs_candidate, base, monkeypatch, hostile_refs)
+
+    evidence_candidate = copy.deepcopy(base)
+    hostile_evidence = _CountingList(
+        evidence_candidate["processes"][0]["target_references"][0]["evidence"]
+    )
+    evidence_candidate["processes"][0]["target_references"][0][
+        "evidence"
+    ] = hostile_evidence
+    _assert_bounded_f3_rejection(
+        evidence_candidate,
+        base,
+        monkeypatch,
+        hostile_evidence,
+    )
+
+
+def test_f3_fixed_shape_exact_keys_and_missing_or_extra_keys(tmp_path):
+    base = _f3_complete_observation(tmp_path)
+    positive = compare_process_observations(base, copy.deepcopy(base))
+    assert positive["coverage"] == "COMPLETE"
+
+    def expect_invalid(mutator) -> None:
+        candidate = copy.deepcopy(base)
+        mutator(candidate)
+        for before, after in ((candidate, base), (base, candidate)):
+            with pytest.raises(ValueError) as excinfo:
+                compare_process_observations(before, after)
+            assert str(excinfo.value) == "INVALID_OBSERVATION"
+
+    expect_invalid(lambda candidate: candidate.pop("version"))
+    expect_invalid(lambda candidate: candidate.__setitem__("extra", True))
+    expect_invalid(lambda candidate: candidate["limits"].pop("max_pids"))
+    expect_invalid(lambda candidate: candidate["limits"].__setitem__("extra", 1))
+    expect_invalid(lambda candidate: candidate["processes"][0].pop("ppid"))
+    expect_invalid(
+        lambda candidate: candidate["processes"][0].__setitem__("extra", 1)
+    )
+    expect_invalid(
+        lambda candidate: candidate["processes"][0]["parent"].pop("start_ticks")
+    )
+    expect_invalid(
+        lambda candidate: candidate["processes"][0]["parent"].__setitem__(
+            "extra",
+            1,
+        )
+    )
+    expect_invalid(lambda candidate: candidate["targets"][0].pop("digest"))
+    expect_invalid(lambda candidate: candidate["targets"][0].__setitem__("extra", 1))
+    expect_invalid(
+        lambda candidate: candidate["processes"][0]["target_references"][0].pop(
+            "evidence"
+        )
+    )
+    expect_invalid(
+        lambda candidate: candidate["processes"][0]["target_references"][0].__setitem__(
+            "extra",
+            1,
+        )
+    )
+
+    def omission_missing(candidate):
+        candidate["coverage"] = "PARTIAL"
+        candidate["omissions"] = [{"reason_code": "PID_VANISHED"}]
+
+    def omission_extra(candidate):
+        candidate["coverage"] = "PARTIAL"
+        candidate["omissions"] = [
+            {"reason_code": "PID_VANISHED", "count": 1, "extra": True}
+        ]
+
+    expect_invalid(omission_missing)
+    expect_invalid(omission_extra)
+
+
+def test_f3_caller_mappings_bound_keys_before_proc_access(tmp_path, monkeypatch):
+    root = tmp_path / "proc"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _make_boot(root)
+    _add_proc(root, 10, start="110", cwd=str(worktree))
+    limits_data = {
+        **resource_audit._LIMIT_DEFAULTS,
+        **{f"extra-{index}": 1 for index in range(5000)},
+    }
+    target_data = {
+        "kind": "WORKTREE",
+        "path": str(worktree),
+        **{f"extra-{index}": 1 for index in range(5000)},
+    }
+    touched: list[str] = []
+
+    def forbidden(name):
+        def inner(*args, **kwargs):
+            touched.append(name)
+            raise AssertionError("proc access before caller validation")
+
+        return inner
+
+    def with_no_proc_reads(action):
+        with monkeypatch.context() as context:
+            context.setattr(resource_audit.os, "open", forbidden("open"))
+            context.setattr(resource_audit.os, "listdir", forbidden("listdir"))
+            context.setattr(resource_audit.os, "scandir", forbidden("scandir"))
+            context.setattr(resource_audit.os, "readlink", forbidden("readlink"))
+            return action()
+
+    oversized_limits = _CountingMapping(limits_data)
+    with pytest.raises(ValueError) as excinfo:
+        with_no_proc_reads(lambda: _collect(root, limits=oversized_limits))
+    assert str(excinfo.value) == "INVALID_LIMIT"
+    assert oversized_limits.iterations == 0
+    assert oversized_limits.getitem_calls == 0
+    assert touched == []
+
+    lying_limits = _CountingMapping(limits_data, declared_len=1)
+    with pytest.raises(ValueError) as excinfo:
+        with_no_proc_reads(lambda: _collect(root, limits=lying_limits))
+    assert str(excinfo.value) == "INVALID_LIMIT"
+    assert lying_limits.iterations == len(resource_audit._LIMIT_KEYS) + 1
+    assert lying_limits.getitem_calls <= len(resource_audit._LIMIT_KEYS)
+    assert touched == []
+
+    oversized_target = _CountingMapping(target_data)
+    with pytest.raises(ValueError) as excinfo:
+        with_no_proc_reads(lambda: _collect(root, [oversized_target]))
+    assert str(excinfo.value) == "INVALID_TARGET"
+    assert oversized_target.iterations == 0
+    assert oversized_target.getitem_calls == 0
+    assert touched == []
+
+    lying_target = _CountingMapping(target_data, declared_len=1)
+    with pytest.raises(ValueError) as excinfo:
+        with_no_proc_reads(lambda: _collect(root, [lying_target]))
+    assert str(excinfo.value) == "INVALID_TARGET"
+    assert lying_target.iterations == 3
+    assert lying_target.getitem_calls == 2
+    assert touched == []
+
+    missing_target = _CountingMapping(
+        {"kind": "WORKTREE", "unexpected": 1},
+        declared_len=2,
+    )
+    with pytest.raises(ValueError) as excinfo:
+        with_no_proc_reads(lambda: _collect(root, [missing_target]))
+    assert str(excinfo.value) == "INVALID_TARGET"
+    assert missing_target.iterations == 2
+    assert missing_target.getitem_calls == 1
+    assert touched == []
+
+    good_limits = _CountingMapping({"max_pids": 8})
+    accepted_limits = _collect(root, limits=good_limits)
+    assert accepted_limits["limits"]["max_pids"] == 8
+    assert accepted_limits["limits"]["max_output_bytes"] == (
+        resource_audit.DEFAULT_MAX_OUTPUT_BYTES
+    )
+    assert good_limits.iterations == 1
+    assert good_limits.getitem_calls == 1
+
+    good_target = _CountingMapping(
+        {"kind": "WORKTREE", "path": str(worktree)}
+    )
+    accepted_target = _collect(root, [good_target])
+    assert accepted_target["targets"] == [
+        {
+            "kind": "WORKTREE",
+            "digest": _target_digest("WORKTREE", worktree),
+        }
+    ]
+    assert good_target.iterations == 2
+    assert good_target.getitem_calls == 2

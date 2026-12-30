@@ -1331,7 +1331,10 @@ larger than the defaults: 2,000 elapsed milliseconds, 16,384 enumerated PIDs,
 64 inspected FD links per process. Invalid targets or limits raise
 `ValueError` before any proc read; caller target iterables, including repeats,
 are bounded by a count derived from the configured output capacity and reject
-excess before proc access. Production defaults read `/proc` with monotonic and
+excess before proc access. Caller limit and target-item mappings are checked by
+declared length and inspect at most the allowed key count plus one before any
+proc read, and normalized values are built only from validated keys. Production
+defaults read `/proc` with monotonic and
 UTC clocks; tests inject a proc root and deterministic clocks. The collector
 reads only `/proc/sys/kernel/random/boot_id`, numeric `/proc/<pid>/stat`,
 `/proc/<pid>/status`, `/proc/<pid>/exe`, `/proc/<pid>/cwd` and bounded numeric
@@ -1362,8 +1365,10 @@ The observation has exactly the version-1 top-level fields `version`,
 `started_monotonic_ns`/`ended_monotonic_ns`, `limits`, `coverage`
 (`COMPLETE`, `PARTIAL` or `UNAVAILABLE`), `omissions`, sorted `targets`, and
 sorted `processes`. An unreadable `/proc` or boot ID is `UNAVAILABLE`.
-Omissions contain only a fixed uppercase reason code and positive count, with
-at most 32 distinct codes and excess folded into `OTHER`; exception text, raw
+Omissions contain only a reason code from the closed version-1 uppercase
+vocabulary and a positive count, with at most 32 distinct codes; the collector
+folds unrecognized producer reasons and excess codes into `OTHER`, and the
+shared validator rejects any code outside the vocabulary. Exception text, raw
 paths and proc content never enter evidence. Targets retain only their kind
 and an opaque SHA-256 digest of kind plus canonical absolute path, sorted by
 kind/digest; target references use that digest as an opaque ID. Each process
@@ -1376,7 +1381,12 @@ after classification/matching. The collector checks the monotonic deadline
 before and after reads, stops at the first exhausted budget, discards raced
 records whose stat identity or boot ID changes, uses the closing parenthesis
 to locate stat fields, verifies effective local UID, and rechecks parent and
-group-leader identities before retaining verified links. A vanished parent
+group-leader identities before retaining verified links. The stat parser
+rejects nonnumeric values, out-of-range PPID/PGID/session IDs above the
+31-bit PID maximum and canonical start ticks wider than 32 decimal digits as
+`STAT_MALFORMED` before record construction; malformed initial or closing
+reads discard that PID with incomplete coverage, and malformed relationship
+rechecks leave the affected link unresolved. A vanished parent
 never removes a child record. An individual kernel procfs call that does not
 return cannot be bounded by the in-process deadline; no signal handler or
 worker termination is added to claim otherwise.
@@ -1411,8 +1421,10 @@ leaves the later link unresolved.
 and rejects malformed, out-of-order, inconsistent or unsupported input with
 `ValueError`. Both comparison inputs and collector results pass the same
 strict validator, which validates in bounded order before any classification
-or copying: exact top-level shape and scalar types, declared limits, O(1)
-process/omission/target lengths, bounded nested record/reference/evidence
+or copying: exact top-level shape and scalar types using ordinary JSON-shaped
+dictionary and list containers, fixed key sets checked by container type and
+cardinality before examining only the finite expected keys, declared limits,
+O(1) process/omission/target lengths, bounded nested record/reference/evidence
 cardinality and fixed ASCII scalar lengths, then identity, ordering, link,
 coverage and time consistency. Retained process counts must fit both
 `max_records` and `max_pids`; target and per-record reference cardinality are

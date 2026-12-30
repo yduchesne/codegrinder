@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timezone
+from typing import TypeGuard
 
 
 SCHEMA_VERSION = 1
@@ -123,6 +124,7 @@ _LIMIT_KEYS = (
     "max_output_bytes",
     "max_fd_links_per_process",
 )
+_LIMIT_KEY_SET = frozenset(_LIMIT_KEYS)
 _LIMIT_DEFAULTS = {
     "max_elapsed_ms": DEFAULT_MAX_ELAPSED_MS,
     "max_pids": DEFAULT_MAX_PIDS,
@@ -147,6 +149,7 @@ _PROCESS_KEYS = frozenset({
 })
 _IDENTITY_KEYS = frozenset({"pid", "boot_id", "start_ticks"})
 _TARGET_KEYS = frozenset({"kind", "digest"})
+_TARGET_INPUT_KEYS = frozenset({"kind", "path"})
 _OMISSION_KEYS = frozenset({"reason_code", "count"})
 _REFERENCE_KEYS = frozenset({"target_id", "evidence"})
 _EVIDENCE_VALUES = frozenset({"CWD", "FD"})
@@ -423,8 +426,45 @@ def _parse_utc(value: object) -> datetime:
         raise ValueError("INVALID_OBSERVATION") from None
 
 
+def _is_fixed_shape_dict(
+    value: object,
+    expected_keys: frozenset[str],
+) -> TypeGuard[dict]:
+    if type(value) is not dict:
+        return False
+    if len(value) != len(expected_keys):
+        return False
+    for key in expected_keys:
+        if key not in value:
+            return False
+    return True
+
+
+def _bounded_mapping_values(
+    mapping: Mapping,
+    allowed_keys: frozenset[str],
+    *,
+    exact: bool,
+    error: str,
+) -> dict[str, object]:
+    if len(mapping) > len(allowed_keys):
+        raise ValueError(error)
+    values: dict[str, object] = {}
+    inspected = 0
+    for key in mapping:
+        inspected += 1
+        if inspected > len(allowed_keys):
+            raise ValueError(error)
+        if type(key) is not str or key not in allowed_keys:
+            raise ValueError(error)
+        values[key] = mapping[key]
+    if exact and len(values) != len(allowed_keys):
+        raise ValueError(error)
+    return values
+
+
 def _validate_limits_payload(value: object) -> dict[str, int]:
-    if not isinstance(value, Mapping) or set(value) != set(_LIMIT_KEYS):
+    if not _is_fixed_shape_dict(value, _LIMIT_KEY_SET):
         raise ValueError("INVALID_OBSERVATION")
     limits: dict[str, int] = {}
     for key in _LIMIT_KEYS:
@@ -445,10 +485,14 @@ def _normalize_limits(limits: object) -> ProcessAuditLimits:
     if isinstance(limits, ProcessAuditLimits):
         raw = {key: getattr(limits, key) for key in _LIMIT_KEYS}
     elif isinstance(limits, Mapping):
-        if not set(limits).issubset(set(_LIMIT_KEYS)):
-            raise ValueError("INVALID_LIMIT")
+        values = _bounded_mapping_values(
+            limits,
+            _LIMIT_KEY_SET,
+            exact=False,
+            error="INVALID_LIMIT",
+        )
         raw = dict(_LIMIT_DEFAULTS)
-        raw.update(limits)
+        raw.update(values)
     else:
         raise ValueError("INVALID_LIMIT")
     for key in _LIMIT_KEYS:
@@ -479,14 +523,20 @@ def _normalize_targets(
         item_count += 1
         if item_count > max_target_items:
             raise ValueError("INVALID_TARGET")
+        kind: object
+        raw_path: object
         if isinstance(item, ProcessAuditTarget):
             kind = item.kind
             raw_path = item.path
         elif isinstance(item, Mapping):
-            if set(item) != {"kind", "path"}:
-                raise ValueError("INVALID_TARGET")
-            kind = item["kind"]
-            raw_path = item["path"]
+            values = _bounded_mapping_values(
+                item,
+                _TARGET_INPUT_KEYS,
+                exact=True,
+                error="INVALID_TARGET",
+            )
+            kind = values["kind"]
+            raw_path = values["path"]
         elif isinstance(item, (tuple, list)) and len(item) == 2:
             kind, raw_path = item
         else:
@@ -559,7 +609,16 @@ def _parse_stat(raw: bytes, expected_pid: int) -> _StatInfo:
         start_number = _parse_nonnegative_int(fields[19])
     except ValueError:
         raise _ProcReadIssue("STAT_MALFORMED") from None
-    return _StatInfo(pid, comm, ppid, pgid, session_id, str(start_number))
+    if (
+        ppid > _MAX_PID_VALUE
+        or pgid > _MAX_PID_VALUE
+        or session_id > _MAX_PID_VALUE
+    ):
+        raise _ProcReadIssue("STAT_MALFORMED")
+    start_ticks = str(start_number)
+    if len(start_ticks) > _MAX_START_TICKS_LENGTH:
+        raise _ProcReadIssue("STAT_MALFORMED")
+    return _StatInfo(pid, comm, ppid, pgid, session_id, start_ticks)
 
 
 def _parse_effective_uid(raw: bytes) -> int:
@@ -1157,10 +1216,10 @@ def _bounded_compact_json_size(value: object, max_bytes: int) -> int:
         if type(item) is int:
             emit(str(item))
             return
-        if isinstance(item, str):
+        if type(item) is str:
             emit(encode_string(item))
             return
-        if isinstance(item, list):
+        if type(item) is list:
             emit("[")
             for index, element in enumerate(item):
                 if index:
@@ -1168,7 +1227,7 @@ def _bounded_compact_json_size(value: object, max_bytes: int) -> int:
                 walk(element, depth + 1)
             emit("]")
             return
-        if isinstance(item, dict):
+        if type(item) is dict:
             emit("{")
             keys = sorted(item)
             for index, key in enumerate(keys):
@@ -1435,7 +1494,7 @@ def _fit_output_budget(
 
 
 def _validate_observation(observation: object) -> dict:
-    if not isinstance(observation, dict) or set(observation) != _OBSERVATION_KEYS:
+    if not _is_fixed_shape_dict(observation, _OBSERVATION_KEYS):
         raise ValueError("INVALID_OBSERVATION")
     if type(observation["version"]) is not int or observation["version"] != SCHEMA_VERSION:
         raise ValueError("INVALID_OBSERVATION")
@@ -1487,15 +1546,15 @@ def _validate_observation(observation: object) -> dict:
     max_output_bytes = limits["max_output_bytes"]
 
     omissions = observation["omissions"]
-    if not isinstance(omissions, list) or len(omissions) > _MAX_OMISSION_CODES:
+    if type(omissions) is not list or len(omissions) > _MAX_OMISSION_CODES:
         raise ValueError("INVALID_OBSERVATION")
     targets = observation["targets"]
-    if not isinstance(targets, list):
+    if type(targets) is not list:
         raise ValueError("INVALID_OBSERVATION")
     if len(targets) * _MIN_TARGET_RECORD_BYTES > max_output_bytes:
         raise ValueError("INVALID_OBSERVATION")
     processes = observation["processes"]
-    if not isinstance(processes, list):
+    if type(processes) is not list:
         raise ValueError("INVALID_OBSERVATION")
     if (
         len(processes) > limits["max_records"]
@@ -1517,7 +1576,7 @@ def _validate_observation(observation: object) -> dict:
 
     omission_codes: list[str] = []
     for entry in omissions:
-        if not isinstance(entry, dict) or set(entry) != _OMISSION_KEYS:
+        if not _is_fixed_shape_dict(entry, _OMISSION_KEYS):
             raise ValueError("INVALID_OBSERVATION")
         charge_minimum(_MIN_OMISSION_RECORD_BYTES)
         code = entry["reason_code"]
@@ -1528,6 +1587,8 @@ def _validate_observation(observation: object) -> dict:
             or not code.isascii()
             or not _REASON_CODE_RE.fullmatch(code)
         ):
+            raise ValueError("INVALID_OBSERVATION")
+        if code not in _OMISSION_REASONS:
             raise ValueError("INVALID_OBSERVATION")
         if type(count) is not int or count < 1:
             raise ValueError("INVALID_OBSERVATION")
@@ -1541,7 +1602,7 @@ def _validate_observation(observation: object) -> dict:
     target_order: list[tuple[str, str]] = []
     target_ids: set[str] = set()
     for entry in targets:
-        if not isinstance(entry, dict) or set(entry) != _TARGET_KEYS:
+        if not _is_fixed_shape_dict(entry, _TARGET_KEYS):
             raise ValueError("INVALID_OBSERVATION")
         charge_minimum(_MIN_TARGET_RECORD_BYTES)
         kind = entry["kind"]
@@ -1567,7 +1628,7 @@ def _validate_observation(observation: object) -> dict:
     observed_pids: set[int] = set()
     order: list[tuple[int, str, str]] = []
     for record in processes:
-        if not isinstance(record, dict) or set(record) != _PROCESS_KEYS:
+        if not _is_fixed_shape_dict(record, _PROCESS_KEYS):
             raise ValueError("INVALID_OBSERVATION")
         charge_minimum(_MIN_PROCESS_RECORD_BYTES)
         parsed = _validate_process(
@@ -1619,7 +1680,7 @@ def _validate_observation(observation: object) -> dict:
 
 
 def _validate_identity(value: object, boot_id: object) -> dict:
-    if not isinstance(value, dict) or set(value) != _IDENTITY_KEYS:
+    if not _is_fixed_shape_dict(value, _IDENTITY_KEYS):
         raise ValueError("INVALID_OBSERVATION")
     pid = value["pid"]
     link_boot = value["boot_id"]
@@ -1654,7 +1715,7 @@ def _validate_process(
     max_output_bytes: int,
     charge_minimum: Callable[[int], None],
 ) -> dict:
-    if not isinstance(record, dict) or set(record) != _PROCESS_KEYS:
+    if not _is_fixed_shape_dict(record, _PROCESS_KEYS):
         raise ValueError("INVALID_OBSERVATION")
     pid = record["pid"]
     if type(pid) is not int or pid <= 0 or pid > _MAX_PID_VALUE:
@@ -1701,14 +1762,14 @@ def _validate_process(
         if type(record[flag]) is not bool:
             raise ValueError("INVALID_OBSERVATION")
     refs = record["target_references"]
-    if not isinstance(refs, list):
+    if type(refs) is not list:
         raise ValueError("INVALID_OBSERVATION")
     if len(refs) * _MIN_REFERENCE_RECORD_BYTES > max_output_bytes:
         raise ValueError("INVALID_OBSERVATION")
     charge_minimum(len(refs) * _MIN_REFERENCE_RECORD_BYTES)
     ref_order: list[str] = []
     for ref in refs:
-        if not isinstance(ref, dict) or set(ref) != _REFERENCE_KEYS:
+        if not _is_fixed_shape_dict(ref, _REFERENCE_KEYS):
             raise ValueError("INVALID_OBSERVATION")
         target_id = ref["target_id"]
         evidence = ref["evidence"]
@@ -1720,7 +1781,7 @@ def _validate_process(
         ):
             raise ValueError("INVALID_OBSERVATION")
         if (
-            not isinstance(evidence, list)
+            type(evidence) is not list
             or not evidence
             or len(evidence) > len(_EVIDENCE_VALUES)
         ):
