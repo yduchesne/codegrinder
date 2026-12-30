@@ -61,6 +61,8 @@ from fixture_e2e_schema import (
     PUBLIC_CHECK_OBSERVATION_KEYS,
     PUBLIC_INVOCATION_UNAVAILABLE,
     PUBLIC_WORKFLOW_FAILURE_KEYS,
+    R14_SETUP_CAUSES,
+    R14_SETUP_CODE_VALUES,
     native_witness_combination_valid,
     REPOSITORY_ROOTS,
     TEARDOWN_CAUSE_CODES,
@@ -75,6 +77,8 @@ from fixture_e2e_schema import (
     validate_public_check_observation,
     validate_public_invocation,
     validate_public_workflow_failure,
+    validate_r14_aggregate,
+    validate_r14_context,
     workflow_attempt_id_valid,
 )
 
@@ -130,6 +134,7 @@ _TEARDOWN_UNKNOWN_CODES = frozenset({
     "COMMAND_NONZERO",
     "MALFORMED_OUTPUT",
     "CONSUMER_PRESENT",
+    "UNPROVED_RESOURCE_PRESENT",
     "UNRESOLVED",
 })
 _RECORD_KEYS = frozenset({
@@ -140,7 +145,8 @@ _OPTIONAL_RECORD_KEYS = frozenset({
     "process_form", "teardown", "native_evidence", "cause", "child",
     "native_witness", "workflow_stage", "workflow_observation",
     "workflow_attempt_id", "public_workflow_failure",
-    "public_check_observation", "public_invocation",
+    "public_check_observation", "public_invocation", "r14_context",
+    "r14_aggregate",
 })
 _SAFE_STDOUT = re.compile(r"[^A-Za-z0-9_ .(){}\[\],:;=+\-*/%<>!&|^~?@#\\]")
 
@@ -255,6 +261,8 @@ class Diagnostic:
     public_workflow_failure: PublicWorkflowFailure | None = None
     public_check_observation: PublicCheckObservation | None = None
     public_invocation: dict[str, object] | None = None
+    r14_context: dict[str, object] | None = None
+    r14_aggregate: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -589,6 +597,20 @@ def _validate_public_check_observation(value: object) -> PublicCheckObservation:
     )
 
 
+def _validate_r14_context(value: object) -> dict[str, object]:
+    normalized = validate_r14_context(value)
+    if normalized is None:
+        raise ReportError("diagnostic R14 context is malformed")
+    return normalized
+
+
+def _validate_r14_aggregate(value: object) -> dict[str, object]:
+    normalized = validate_r14_aggregate(value)
+    if normalized is None:
+        raise ReportError("diagnostic R14 failure aggregation is malformed")
+    return normalized
+
+
 def _validate_native_witness(value: object) -> NativeWitness | None:
     if value is None:
         return None
@@ -685,6 +707,12 @@ def _validate_record(data: object, required: Mapping[str, str]) -> Diagnostic:
         public_check_observation = _validate_public_check_observation(
             data["public_check_observation"],
         )
+    r14_context = None
+    if "r14_context" in data:
+        r14_context = _validate_r14_context(data["r14_context"])
+    r14_aggregate = None
+    if "r14_aggregate" in data:
+        r14_aggregate = _validate_r14_aggregate(data["r14_aggregate"])
     native_evidence = _validate_native_evidence(data.get("native_evidence"))
     native_witness = _validate_native_witness(data.get("native_witness"))
     cause = _validate_cause(data.get("cause"))
@@ -750,6 +778,8 @@ def _validate_record(data: object, required: Mapping[str, str]) -> Diagnostic:
         public_workflow_failure=public_workflow_failure,
         public_check_observation=public_check_observation,
         public_invocation=public_invocation,
+        r14_context=r14_context,
+        r14_aggregate=r14_aggregate,
     )
 
 
@@ -849,6 +879,13 @@ def _verified_assertion_failure(receipts: Sequence[CaseReceipt]) -> bool:
             # A bounded workflow stage explains an unclassified missing
             # transition; it is not itself proof of a source/test defect.
             return False
+        if diagnostic is not None and _aggregate_cleanup_causes(diagnostic):
+            # A masking cleanup failure is primary; an earlier assertion does
+            # not prove a source or harness defect.
+            return False
+        if diagnostic is not None and _r14_setup_preceding_code(diagnostic):
+            # A tagged setup failure is not a separately proven assertion.
+            return False
         if diagnostic is not None and (
             diagnostic.public_workflow_failure is not None
             or diagnostic.public_check_observation is not None
@@ -880,6 +917,73 @@ def _child_bound_to_current(diagnostic: Diagnostic) -> bool:
     if failure.attempt_id is None or child.attempt_id != failure.attempt_id:
         return False
     return True
+
+
+def _r14_aggregate_summary(aggregate: dict[str, object]) -> str:
+    preceding = aggregate.get("preceding")
+    if isinstance(preceding, dict):
+        preceding_text = (
+            f"{preceding.get('stage')}/"
+            f"{preceding.get('failure_kind')}/"
+            f"{preceding.get('code') or 'NONE'}"
+        )
+    else:
+        preceding_text = "NONE"
+    failures = aggregate.get("cleanup_failures")
+    failure_text = ",".join(
+        f"{entry.get('harness')}:{entry.get('context')}/"
+        f"{entry.get('resource_kind')}/{entry.get('cause_code')}"
+        for entry in failures
+        if isinstance(entry, dict)
+    ) if isinstance(failures, list) else ""
+    return (
+        f"r14_aggregate=preceding={preceding_text},"
+        f"cleanup={failure_text or 'NONE'}"
+    )
+
+
+def _aggregate_cleanup_causes(diagnostic: Diagnostic | None) -> tuple[str, ...]:
+    if diagnostic is None or diagnostic.r14_aggregate is None:
+        return ()
+    failures = diagnostic.r14_aggregate.get("cleanup_failures")
+    if not isinstance(failures, list):
+        return ()
+    causes: list[str] = []
+    for entry in failures:
+        if not isinstance(entry, dict):
+            continue
+        cause = entry.get("cause_code")
+        if isinstance(cause, str):
+            causes.append(cause)
+    return tuple(causes)
+
+
+def _r14_preceding_code(diagnostic: Diagnostic | None) -> object:
+    if diagnostic is None or diagnostic.r14_aggregate is None:
+        return None
+    preceding = diagnostic.r14_aggregate.get("preceding")
+    if not isinstance(preceding, dict):
+        return None
+    return preceding.get("code")
+
+
+def _r14_setup_preceding_code(diagnostic: Diagnostic | None) -> str | None:
+    code = _r14_preceding_code(diagnostic)
+    if isinstance(code, str) and code in R14_SETUP_CODE_VALUES:
+        return code
+    return None
+
+
+def _r14_setup_environment_reason(
+    diagnostic: Diagnostic | None,
+) -> str | None:
+    code = _r14_setup_preceding_code(diagnostic)
+    if code is None or _aggregate_cleanup_causes(diagnostic):
+        return None
+    for cause in R14_SETUP_CAUSES:
+        if code.endswith("_" + cause):
+            return _TEARDOWN_ENVIRONMENT_CODES.get(cause)
+    return None
 
 
 def _diagnostic_error_codes(diagnostic: Diagnostic | None) -> tuple[str, ...]:
@@ -944,9 +1048,14 @@ def classify_gate(
         for receipt in receipts:
             if receipt.status not in ("fail", "error"):
                 continue
-            teardown = receipt.diagnostic.teardown if receipt.diagnostic else None
+            diagnostic = receipt.diagnostic
+            teardown = diagnostic.teardown if diagnostic else None
+            causes: list[str] = []
             if teardown is not None:
-                reason = _TEARDOWN_ENVIRONMENT_CODES.get(teardown.cause_code)
+                causes.append(teardown.cause_code)
+            causes.extend(_aggregate_cleanup_causes(diagnostic))
+            for cause_code in causes:
+                reason = _TEARDOWN_ENVIRONMENT_CODES.get(cause_code)
                 if reason is not None:
                     return GateClassification("ENVIRONMENT_FAILURE", reason)
         for receipt in receipts:
@@ -959,16 +1068,22 @@ def classify_gate(
         for receipt in receipts:
             if receipt.status not in ("fail", "error"):
                 continue
-            teardown = receipt.diagnostic.teardown if receipt.diagnostic else None
-            if teardown is not None and (
-                teardown.cause_code in _TEARDOWN_UNKNOWN_CODES
-                or teardown.cause_code not in _TEARDOWN_ENVIRONMENT_CODES
+            diagnostic = receipt.diagnostic
+            teardown = diagnostic.teardown if diagnostic else None
+            causes = []
+            if teardown is not None:
+                causes.append(teardown.cause_code)
+            causes.extend(_aggregate_cleanup_causes(diagnostic))
+            if any(
+                cause_code in _TEARDOWN_UNKNOWN_CODES
+                or cause_code not in _TEARDOWN_ENVIRONMENT_CODES
+                for cause_code in causes
             ):
                 return GateClassification("UNKNOWN", "GATE_RESULT_UNCLASSIFIED")
             if any(
                 code in _UNKNOWN_DIAGNOSTIC_CODES
                 or code in _AMBIGUOUS_DIAGNOSTIC_CODES
-                for code in _diagnostic_error_codes(receipt.diagnostic)
+                for code in _diagnostic_error_codes(diagnostic)
             ):
                 return GateClassification("UNKNOWN", "GATE_RESULT_UNCLASSIFIED")
             child = receipt.diagnostic.child if receipt.diagnostic else None
@@ -979,6 +1094,12 @@ def classify_gate(
                 and child.error_code is None
             ):
                 return GateClassification("UNKNOWN", "GATE_RESULT_UNCLASSIFIED")
+        for receipt in receipts:
+            if receipt.status not in ("fail", "error"):
+                continue
+            reason = _r14_setup_environment_reason(receipt.diagnostic)
+            if reason is not None:
+                return GateClassification("ENVIRONMENT_FAILURE", reason)
         for receipt in receipts:
             diagnostic = receipt.diagnostic
             if receipt.status not in ("fail", "error") or diagnostic is None:
@@ -1246,6 +1367,12 @@ def _diagnostic_body(receipt: CaseReceipt) -> dict[str, object] | None:
             body["public_invocation"] = validate_public_invocation(
                 diagnostic.public_invocation,
             )
+    if diagnostic.r14_context is not None:
+        body["r14_context"] = validate_r14_context(diagnostic.r14_context)
+    if diagnostic.r14_aggregate is not None:
+        body["r14_aggregate"] = validate_r14_aggregate(
+            diagnostic.r14_aggregate,
+        )
     if diagnostic.native_evidence is not None:
         native = diagnostic.native_evidence
         native_body: dict[str, object] = {
@@ -1422,6 +1549,27 @@ def _stdout_diagnostic(receipt: CaseReceipt) -> str:
             "cause_reason=" + _bounded_stdout(cause.reason),
             f"cause_location={cause.location}:{cause.file}:{cause.line}",
         ])
+    if diagnostic.r14_context is not None:
+        context = diagnostic.r14_context
+        omissions = context.get("omissions")
+        omission_text = ",".join(
+            f"{entry.get('reason_code')}:{entry.get('count')}"
+            for entry in omissions
+            if isinstance(entry, dict)
+        ) if isinstance(omissions, list) else ""
+        parts.append(
+            "r14="
+            f"stage={context.get('stage')},"
+            f"runtime={context.get('runtime')},"
+            f"coverage={context.get('coverage')},"
+            f"phase={context.get('phase') or 'NONE'},"
+            f"phase_status={context.get('phase_status') or 'NONE'},"
+            f"reason={context.get('reason_code') or 'NONE'},"
+            f"target={context.get('target_code') or 'NONE'},"
+            f"omissions={omission_text or 'NONE'}"
+        )
+    if diagnostic.r14_aggregate is not None:
+        parts.append(_r14_aggregate_summary(diagnostic.r14_aggregate))
     if diagnostic.child is not None:
         parts.append(safe_child_summary(diagnostic.child))
     return " ".join(parts)

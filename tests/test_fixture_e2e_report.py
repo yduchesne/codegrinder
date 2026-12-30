@@ -6550,3 +6550,835 @@ def test_reporter_and_plugin_retain_current_plan_stop_privately_non_pass(
         (plugin_evidence / "case-01.json").read_text(encoding="utf-8"),
     )
     assert plugin_receipt["diagnostic"]["public_workflow_failure"] == failure
+
+
+# ---------------------------------------------------------------------------
+# FIXTURE-07-B bounded R14 failure diagnostic context
+# ---------------------------------------------------------------------------
+
+
+def _r14_context_body(**overrides: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "stage": "FINAL",
+        "runtime": "PARTIAL",
+        "coverage": "PARTIAL",
+        "phase": None,
+        "phase_status": None,
+        "reason_code": "LINUX_RELATIONSHIPS_INCOMPLETE",
+        "target_code": "PROCESS_LINK_MISMATCH",
+        "omissions": [{
+            "reason_code": "LINUX_RELATIONSHIPS_INCOMPLETE", "count": 2,
+        }],
+    }
+    body.update(overrides)
+    return body
+
+
+def test_reporter_retains_valid_r14_context_privately(tmp_path, capsys):
+    evidence = _protocol_dir(tmp_path, "r14-evidence")
+    diagnostics_dir = _protocol_dir(tmp_path, "r14-diagnostics")
+    junit = tmp_path / "r14-junit.xml"
+    _write_junit(junit, [(NAME_ONE, "fail", 1.0)])
+    context = _r14_context_body()
+    _write_diagnostic(
+        diagnostics_dir, NODE_ONE, "call",
+        exception_type="AssertionError",
+        r14_context=context,
+    )
+    parsed = report.read_diagnostics(diagnostics_dir, (NODE_ONE,))
+    diagnostic = parsed[NODE_ONE]["call"]
+    assert diagnostic.r14_context == context
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        str(evidence), str(junit), "1", NODE_ONE,
+    ]) == 1
+    receipt = json.loads((evidence / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["r14_context"] == context
+    captured = capsys.readouterr().out
+    assert (
+        "r14=stage=FINAL,runtime=PARTIAL,coverage=PARTIAL,"
+        "phase=NONE,phase_status=NONE,"
+        "reason=LINUX_RELATIONSHIPS_INCOMPLETE,"
+        "target=PROCESS_LINK_MISMATCH,"
+        "omissions=LINUX_RELATIONSHIPS_INCOMPLETE:2"
+    ) in captured
+
+
+@pytest.mark.parametrize("context", [
+    {**_r14_context_body(), "extra": "secret-extra"},
+    {k: v for k, v in _r14_context_body().items() if k != "target_code"},
+    _r14_context_body(stage="SECRET_STAGE"),
+    _r14_context_body(runtime="SECRET_RUNTIME"),
+    _r14_context_body(coverage="SECRET_COVERAGE"),
+    _r14_context_body(phase="secret-phase"),
+    _r14_context_body(phase_status="SECRET_STATUS"),
+    _r14_context_body(reason_code="SECRET_REASON"),
+    _r14_context_body(target_code="SECRET_TARGET"),
+    _r14_context_body(omissions=[{
+        "reason_code": "SECRET_OMISSION", "count": 1,
+    }]),
+    _r14_context_body(omissions=[{
+        "reason_code": "LINUX_RELATIONSHIPS_INCOMPLETE", "count": 0,
+    }]),
+    _r14_context_body(omissions=[{
+        "reason_code": "LINUX_RELATIONSHIPS_INCOMPLETE", "count": 10**9 + 1,
+    }]),
+    _r14_context_body(omissions=[{
+        "reason_code": "LINUX_RELATIONSHIPS_INCOMPLETE", "count": True,
+    }]),
+    _r14_context_body(omissions=[{
+        "reason_code": "LINUX_RELATIONSHIPS_INCOMPLETE", "count": 1,
+        "extra": "secret",
+    }]),
+    _r14_context_body(omissions=[
+        {"reason_code": "PID_NOT_OBSERVED", "count": 1},
+        {"reason_code": "LINUX_RELATIONSHIPS_INCOMPLETE", "count": 1},
+    ]),
+    _r14_context_body(omissions="LINUX_RELATIONSHIPS_INCOMPLETE"),
+    _r14_context_body(omissions=[
+        {"reason_code": "LINUX_RELATIONSHIPS_INCOMPLETE", "count": 1},
+    ] * 33),
+    None,
+    "secret-context-string",
+])
+def test_reporter_rejects_malformed_r14_context(tmp_path, context):
+    diagnostics_dir = _protocol_dir(
+        tmp_path, f"r14-invalid-{abs(hash(repr(context))) % 100000}",
+    )
+    body = _diagnostic_body(NODE_ONE, "call", r14_context=context)
+    _write_body(diagnostics_dir, "r14.json", body)
+    with pytest.raises(report.ReportError):
+        report.read_diagnostics(diagnostics_dir, (NODE_ONE,))
+
+
+def test_diagnostics_plugin_normalizes_and_redacts_r14_context(tmp_path):
+    secret = "secret-r14-plugin-sentinel"
+    valid_context = _r14_context_body()
+    source = (
+        "def test_r14_valid():\n"
+        f"    print({secret!r})\n"
+        f"    error = AssertionError({secret!r})\n"
+        f"    error.r14_context = {valid_context!r}\n"
+        "    raise error\n"
+        "\n"
+        "def test_r14_hostile():\n"
+        f"    error = AssertionError({secret!r})\n"
+        "    error.r14_context = {\n"
+        f"        'stage': {secret!r}, 'runtime': {secret!r},\n"
+        f"        'coverage': {secret!r}, 'phase': {secret!r},\n"
+        f"        'phase_status': {secret!r}, 'reason_code': {secret!r},\n"
+        f"        'target_code': {secret!r},\n"
+        f"        'omissions': [{{'reason_code': {secret!r}, 'count': 3}}],\n"
+        f"        'extra': {secret!r},\n"
+        "    }\n"
+        "    raise error\n"
+        "\n"
+        "def test_r14_wrong_shape():\n"
+        f"    error = AssertionError({secret!r})\n"
+        f"    error.r14_context = {secret!r}\n"
+        "    raise error\n"
+    )
+    required = [
+        "test_r14_valid", "test_r14_hostile", "test_r14_wrong_shape",
+    ]
+    result, junit, diagnostics_dir = _run_plugin(tmp_path, source, required)
+    assert result.returncode != 0
+    records = {
+        name: json.loads(
+            (diagnostics_dir / f"{name}.call.json").read_text(encoding="utf-8"),
+        )
+        for name in required
+    }
+    assert records["test_r14_valid"]["r14_context"] == valid_context
+    assert records["test_r14_hostile"]["r14_context"] == {
+        "stage": "UNKNOWN",
+        "runtime": "UNKNOWN",
+        "coverage": "UNKNOWN",
+        "phase": None,
+        "phase_status": "UNKNOWN",
+        "reason_code": "UNKNOWN",
+        "target_code": "UNKNOWN",
+        "omissions": [{"reason_code": "UNKNOWN", "count": 3}],
+    }
+    assert records["test_r14_wrong_shape"]["r14_context"] == {
+        "stage": "UNKNOWN",
+        "runtime": "UNKNOWN",
+        "coverage": "UNKNOWN",
+        "phase": None,
+        "phase_status": None,
+        "reason_code": None,
+        "target_code": None,
+        "omissions": [],
+    }
+    retained = (
+        json.dumps(records)
+        + result.stdout
+        + result.stderr
+        + junit.read_text(encoding="utf-8")
+    )
+    assert secret not in retained
+    assert "r14=stage=FINAL,runtime=PARTIAL" in result.stdout
+    assert "r14=stage=UNKNOWN,runtime=UNKNOWN" in result.stdout
+
+    evidence = _protocol_dir(tmp_path, "r14-plugin-evidence")
+    work = _protocol_dir(tmp_path, "r14-plugin-work")
+    classification = work / "classification.json"
+    nodes = [f"test_gate_case.py::{name}" for name in required]
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), str(result.returncode), *nodes,
+    ]) != 0
+    receipt = json.loads((evidence / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["r14_context"] == valid_context
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "outcome": "TEST_FAILURE",
+        "reason_code": "REQUIRED_CASE_ASSERTION_FAILED",
+    }
+    report_retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in evidence.iterdir()
+    )
+    assert secret not in report_retained
+
+
+@pytest.mark.parametrize("target_code", [
+    "NETWORK_TARGET_RECORD_MISSING",
+    "NETWORK_TARGET_MEMBERSHIP_MISSING",
+    "NETWORK_TARGET_LINK_MISSING",
+    "NETWORK_TARGET_UNRESOLVED",
+    "VOLUME_TARGET_RECORD_MISSING",
+    "VOLUME_TARGET_MOUNT_MISSING",
+    "VOLUME_TARGET_LINK_MISSING",
+    "VOLUME_TARGET_UNRESOLVED",
+])
+def test_reporter_accepts_bounded_target_resource_r14_codes(
+    tmp_path, target_code,
+):
+    diagnostics_dir = _protocol_dir(tmp_path, f"r14-target-{target_code}")
+    context = _r14_context_body(
+        phase="networks",
+        phase_status="PARTIAL",
+        reason_code="NETWORK_RECORD_LIMIT",
+        target_code=target_code,
+        omissions=[{"reason_code": "NETWORK_RECORD_LIMIT", "count": 2}],
+    )
+    _write_diagnostic(
+        diagnostics_dir, NODE_ONE, "call",
+        exception_type="AssertionError",
+        r14_context=context,
+    )
+    parsed = report.read_diagnostics(diagnostics_dir, (NODE_ONE,))
+    assert parsed[NODE_ONE]["call"].r14_context == context
+
+
+# ---------------------------------------------------------------------------
+# FIXTURE-07-B bounded R14 failure-aggregation diagnostics
+# ---------------------------------------------------------------------------
+
+
+def _r14_aggregate_body(**overrides: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "preceding": {
+            "stage": "SERVICE_SETUP",
+            "failure_kind": "PREREQUISITE",
+            "code": "FIXTURE_PROVIDER_UNAVAILABLE",
+        },
+        "cleanup_failures": [
+            {
+                "harness": "SERVICE",
+                "context": "PROOF",
+                "resource_kind": "container",
+                "cause_code": "UNPROVED_RESOURCE_PRESENT",
+            },
+            {
+                "harness": "CONTROL",
+                "context": "PRESENCE",
+                "resource_kind": "network",
+                "cause_code": "COMMAND_NONZERO",
+            },
+        ],
+    }
+    body.update(overrides)
+    return body
+
+
+def test_reporter_retains_r14_aggregate_and_classifies_proof_refusal_unknown(
+    tmp_path, capsys,
+):
+    evidence = _protocol_dir(tmp_path, "r14-agg-evidence")
+    diagnostics_dir = _protocol_dir(tmp_path, "r14-agg-diagnostics")
+    junit = tmp_path / "r14-agg-junit.xml"
+    _write_junit(junit, [(NAME_ONE, "fail", 1.0)])
+    aggregate = _r14_aggregate_body()
+    _write_diagnostic(
+        diagnostics_dir, NODE_ONE, "call",
+        exception_type="OTHER_EXCEPTION",
+        reason="raise TeardownError",
+        teardown={
+            "context": "PROOF",
+            "resource_kind": "container",
+            "cause_code": "UNPROVED_RESOURCE_PRESENT",
+        },
+        r14_aggregate=aggregate,
+    )
+    work = _protocol_dir(tmp_path, "r14-agg-work")
+    classification = work / "classification.json"
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), "1", NODE_ONE,
+    ]) == 1
+    receipt = json.loads((evidence / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["r14_aggregate"] == aggregate
+    assert receipt["diagnostic"]["teardown"] == {
+        "context": "PROOF",
+        "resource_kind": "container",
+        "cause_code": "UNPROVED_RESOURCE_PRESENT",
+    }
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "outcome": "UNKNOWN",
+        "reason_code": "GATE_RESULT_UNCLASSIFIED",
+    }
+    captured = capsys.readouterr().out
+    assert (
+        "r14_aggregate=preceding=SERVICE_SETUP/PREREQUISITE/"
+        "FIXTURE_PROVIDER_UNAVAILABLE,"
+        "cleanup=SERVICE:PROOF/container/UNPROVED_RESOURCE_PRESENT,"
+        "CONTROL:PRESENCE/network/COMMAND_NONZERO"
+    ) in captured
+
+
+@pytest.mark.parametrize("aggregate", [
+    {**_r14_aggregate_body(), "extra": "secret-extra"},
+    {"preceding": _r14_aggregate_body()["preceding"]},
+    {"cleanup_failures": []},
+    "secret-aggregate-string",
+    _r14_aggregate_body(preceding="secret-preceding"),
+    _r14_aggregate_body(preceding={
+        "stage": "SERVICE_SETUP", "failure_kind": "PREREQUISITE",
+        "code": "FIXTURE_PROVIDER_UNAVAILABLE", "extra": "secret",
+    }),
+    _r14_aggregate_body(preceding={
+        "stage": "SERVICE_SETUP", "failure_kind": "PREREQUISITE",
+    }),
+    _r14_aggregate_body(preceding={
+        "stage": "SECRET_STAGE", "failure_kind": "PREREQUISITE",
+        "code": "FIXTURE_PROVIDER_UNAVAILABLE",
+    }),
+    _r14_aggregate_body(preceding={
+        "stage": "SERVICE_SETUP", "failure_kind": "SECRET_KIND",
+        "code": "FIXTURE_PROVIDER_UNAVAILABLE",
+    }),
+    _r14_aggregate_body(preceding={
+        "stage": "SERVICE_SETUP", "failure_kind": "PREREQUISITE",
+        "code": "SECRET_CODE",
+    }),
+    _r14_aggregate_body(cleanup_failures="secret-cleanup"),
+    _r14_aggregate_body(cleanup_failures=[
+        {
+            "harness": "SERVICE", "context": "PROOF",
+            "resource_kind": "container",
+            "cause_code": "UNPROVED_RESOURCE_PRESENT",
+        },
+    ] * 3),
+    _r14_aggregate_body(cleanup_failures=[
+        {
+            "harness": "CONTROL", "context": "PROOF",
+            "resource_kind": "container",
+            "cause_code": "UNPROVED_RESOURCE_PRESENT",
+        },
+        {
+            "harness": "SERVICE", "context": "PROOF",
+            "resource_kind": "container",
+            "cause_code": "UNPROVED_RESOURCE_PRESENT",
+        },
+    ]),
+    _r14_aggregate_body(cleanup_failures=[
+        {
+            "harness": "SERVICE", "context": "PROOF",
+            "resource_kind": "container",
+            "cause_code": "UNPROVED_RESOURCE_PRESENT",
+        },
+        {
+            "harness": "SERVICE", "context": "PRESENCE",
+            "resource_kind": "network",
+            "cause_code": "COMMAND_NONZERO",
+        },
+    ]),
+    _r14_aggregate_body(cleanup_failures=[
+        "secret-cleanup-entry",
+    ]),
+    _r14_aggregate_body(cleanup_failures=[{
+        "harness": "SECRET_HARNESS", "context": "PROOF",
+        "resource_kind": "container",
+        "cause_code": "UNPROVED_RESOURCE_PRESENT",
+    }]),
+    _r14_aggregate_body(cleanup_failures=[{
+        "harness": "SERVICE", "context": "SECRET_CONTEXT",
+        "resource_kind": "container",
+        "cause_code": "UNPROVED_RESOURCE_PRESENT",
+    }]),
+    _r14_aggregate_body(cleanup_failures=[{
+        "harness": "SERVICE", "context": "PROOF",
+        "resource_kind": "secret-kind",
+        "cause_code": "UNPROVED_RESOURCE_PRESENT",
+    }]),
+    _r14_aggregate_body(cleanup_failures=[{
+        "harness": "SERVICE", "context": "PROOF",
+        "resource_kind": "container",
+        "cause_code": "SECRET_CAUSE",
+    }]),
+    _r14_aggregate_body(cleanup_failures=[{
+        "harness": "SERVICE", "context": "PROOF",
+        "resource_kind": "container",
+        "cause_code": "UNPROVED_RESOURCE_PRESENT",
+        "extra": "secret-extra",
+    }]),
+])
+def test_reporter_rejects_malformed_r14_aggregate(tmp_path, aggregate):
+    diagnostics_dir = _protocol_dir(
+        tmp_path, f"r14-agg-invalid-{abs(hash(repr(aggregate))) % 100000}",
+    )
+    body = _diagnostic_body(NODE_ONE, "call", r14_aggregate=aggregate)
+    _write_body(diagnostics_dir, "r14.json", body)
+    with pytest.raises(report.ReportError):
+        report.read_diagnostics(diagnostics_dir, (NODE_ONE,))
+
+
+def test_diagnostics_plugin_normalizes_and_redacts_r14_aggregate(tmp_path):
+    secret = "secret-r14-aggregate-plugin-sentinel"
+    valid_aggregate = _r14_aggregate_body()
+    reversed_aggregate = _r14_aggregate_body(cleanup_failures=list(
+        reversed(_r14_aggregate_body()["cleanup_failures"]),
+    ))
+    source = (
+        "def test_aggregate_valid():\n"
+        f"    print({secret!r})\n"
+        f"    error = AssertionError({secret!r})\n"
+        f"    error.r14_failure_aggregate = {valid_aggregate!r}\n"
+        "    raise error\n"
+        "\n"
+        "def test_aggregate_hostile():\n"
+        f"    error = AssertionError({secret!r})\n"
+        "    error.r14_failure_aggregate = {\n"
+        f"        'preceding': {{'stage': {secret!r}, 'failure_kind': {secret!r},\n"
+        f"                      'code': {secret!r}, 'extra': {secret!r}}},\n"
+        f"        'cleanup_failures': [{{'harness': {secret!r},\n"
+        f"                              'context': {secret!r},\n"
+        f"                              'resource_kind': {secret!r},\n"
+        f"                              'cause_code': {secret!r}, 'extra': {secret!r}}}],\n"
+        f"        'extra': {secret!r},\n"
+        "    }\n"
+        "    raise error\n"
+        "\n"
+        "def test_aggregate_wrong_shape():\n"
+        f"    error = AssertionError({secret!r})\n"
+        f"    error.r14_failure_aggregate = [{secret!r}]\n"
+        "    raise error\n"
+        "\n"
+        "def test_aggregate_reordered():\n"
+        f"    error = AssertionError({secret!r})\n"
+        f"    error.r14_failure_aggregate = {reversed_aggregate!r}\n"
+        "    raise error\n"
+    )
+    required = [
+        "test_aggregate_valid", "test_aggregate_hostile",
+        "test_aggregate_wrong_shape", "test_aggregate_reordered",
+    ]
+    result, junit, diagnostics_dir = _run_plugin(tmp_path, source, required)
+    assert result.returncode != 0
+    records = {
+        name: json.loads(
+            (diagnostics_dir / f"{name}.call.json").read_text(encoding="utf-8"),
+        )
+        for name in required
+    }
+    assert records["test_aggregate_valid"]["r14_aggregate"] == valid_aggregate
+    assert records["test_aggregate_hostile"]["r14_aggregate"] == {
+        "preceding": {
+            "stage": "UNKNOWN", "failure_kind": "UNKNOWN",
+            "code": "UNRESOLVED",
+        },
+        "cleanup_failures": [{
+            "harness": "UNKNOWN", "context": "UNKNOWN",
+            "resource_kind": "UNKNOWN", "cause_code": "UNRESOLVED",
+        }],
+    }
+    assert records["test_aggregate_wrong_shape"]["r14_aggregate"] == {
+        "preceding": {
+            "stage": "UNKNOWN", "failure_kind": "UNKNOWN", "code": None,
+        },
+        "cleanup_failures": [],
+    }
+    assert records["test_aggregate_reordered"]["r14_aggregate"] == (
+        valid_aggregate
+    )
+    retained = (
+        json.dumps(records)
+        + result.stdout
+        + result.stderr
+        + junit.read_text(encoding="utf-8")
+    )
+    assert secret not in retained
+    assert "r14_aggregate=preceding=SERVICE_SETUP/PREREQUISITE" in result.stdout
+    assert "r14_aggregate=preceding=UNKNOWN/UNKNOWN/UNRESOLVED" in result.stdout
+
+    evidence = _protocol_dir(tmp_path, "r14-agg-plugin-evidence")
+    work = _protocol_dir(tmp_path, "r14-agg-plugin-work")
+    classification = work / "classification.json"
+    nodes = [f"test_gate_case.py::{name}" for name in required]
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), str(result.returncode), *nodes,
+    ]) != 0
+    receipt = json.loads((evidence / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["r14_aggregate"] == valid_aggregate
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "outcome": "UNKNOWN",
+        "reason_code": "GATE_RESULT_UNCLASSIFIED",
+    }
+    report_retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in evidence.iterdir()
+    )
+    assert secret not in report_retained
+
+
+def _aggregate_diagnostic(
+    *, teardown: report.TeardownDiagnostic | None = None,
+    aggregate: dict[str, object] | None = None,
+    exception_type: str = "AssertionError",
+    error_code: str | None = None,
+) -> report.Diagnostic:
+    return report.Diagnostic(
+        node_id=NODE_TWO, case_id=NAME_TWO, phase="call",
+        exception_type=exception_type,
+        reason="raise TeardownError",
+        location="repository", file=SOURCE_FILE, line=10,
+        frames=((SOURCE_FILE, 10),), fixture_phase=None,
+        error_code=error_code, teardown=teardown,
+        r14_aggregate=aggregate,
+    )
+
+
+@pytest.mark.parametrize(("cause_code", "outcome", "reason_code"), [
+    ("UNPROVED_RESOURCE_PRESENT", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("COMMAND_LAUNCH", "ENVIRONMENT_FAILURE", "GATE_PROCESS_FAILURE"),
+    ("COMMAND_TIMEOUT", "ENVIRONMENT_FAILURE", "GATE_TIMEOUT"),
+    ("COMMAND_SIGNALED", "ENVIRONMENT_FAILURE", "GATE_SIGNALED"),
+    ("COMMAND_NONZERO", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("UNRESOLVED", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+])
+def test_classification_maps_r14_aggregate_cleanup_causes(
+    cause_code, outcome, reason_code,
+):
+    aggregate = _r14_aggregate_body(
+        preceding={
+            "stage": "INJECTED_FAILURE",
+            "failure_kind": "ASSERTION",
+            "code": "FIXTURE_PROVIDER_UNAVAILABLE",
+        },
+        cleanup_failures=[{
+            "harness": "SERVICE",
+            "context": "PROOF",
+            "resource_kind": "container",
+            "cause_code": cause_code,
+        }],
+    )
+    diagnostic = _aggregate_diagnostic(
+        teardown=report.TeardownDiagnostic(
+            "PROOF", "container", "UNPROVED_RESOURCE_PRESENT",
+        ) if cause_code == "UNPROVED_RESOURCE_PRESENT" else None,
+        aggregate=aggregate,
+    )
+    receipts = [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, "fail", 1.0, diagnostic),
+    ]
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        outcome, reason_code,
+    )
+
+
+@pytest.mark.parametrize(("cause_code", "outcome", "reason_code"), [
+    ("UNPROVED_RESOURCE_PRESENT", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("COMMAND_LAUNCH", "ENVIRONMENT_FAILURE", "GATE_PROCESS_FAILURE"),
+    ("COMMAND_TIMEOUT", "ENVIRONMENT_FAILURE", "GATE_TIMEOUT"),
+    ("COMMAND_SIGNALED", "ENVIRONMENT_FAILURE", "GATE_SIGNALED"),
+    ("COMMAND_NONZERO", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+])
+def test_classification_maps_primary_proof_refusal_without_preceding_leak(
+    cause_code, outcome, reason_code,
+):
+    aggregate = _r14_aggregate_body(
+        preceding={
+            "stage": "BASELINE",
+            "failure_kind": "PREREQUISITE",
+            "code": "FIXTURE_PROVIDER_UNAVAILABLE",
+        },
+        cleanup_failures=[{
+            "harness": "CONTROL",
+            "context": "PROOF",
+            "resource_kind": "container",
+            "cause_code": cause_code,
+        }],
+    )
+    diagnostic = _aggregate_diagnostic(
+        teardown=report.TeardownDiagnostic(
+            "PROOF", "container", cause_code,
+        ),
+        aggregate=aggregate,
+        exception_type="OTHER_EXCEPTION",
+    )
+    receipts = [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, "fail", 1.0, diagnostic),
+    ]
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        outcome, reason_code,
+    )
+
+
+def test_classification_keeps_body_classification_without_cleanup_failure():
+    assertion = _aggregate_diagnostic(
+        aggregate=_r14_aggregate_body(
+            preceding={
+                "stage": "INJECTED_FAILURE",
+                "failure_kind": "ASSERTION",
+                "code": None,
+            },
+            cleanup_failures=[],
+        ),
+    )
+    receipts = [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, "fail", 1.0, assertion),
+    ]
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        "TEST_FAILURE", "REQUIRED_CASE_ASSERTION_FAILED",
+    )
+
+    prerequisite = _aggregate_diagnostic(
+        exception_type="OTHER_EXCEPTION",
+        error_code="FIXTURE_PROVIDER_UNAVAILABLE",
+        aggregate=_r14_aggregate_body(
+            cleanup_failures=[],
+        ),
+    )
+    receipts = [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, "fail", 1.0, prerequisite),
+    ]
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        "ENVIRONMENT_FAILURE", "GATE_PREREQUISITE_FAILED",
+    )
+
+
+def test_classification_does_not_use_preceding_prerequisite_or_assertion():
+    diagnostic = _aggregate_diagnostic(
+        aggregate=_r14_aggregate_body(
+            preceding={
+                "stage": "BASELINE",
+                "failure_kind": "PREREQUISITE",
+                "code": "FIXTURE_PROVIDER_UNAVAILABLE",
+            },
+            cleanup_failures=[{
+                "harness": "SERVICE",
+                "context": "UNKNOWN",
+                "resource_kind": "UNKNOWN",
+                "cause_code": "UNRESOLVED",
+            }],
+        ),
+    )
+    receipts = [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, "fail", 1.0, diagnostic),
+    ]
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    )
+
+
+@pytest.mark.parametrize("code", [
+    "R14_SETUP_NETWORK_CREATE",
+    "R14_SETUP_UNKNOWN_POINT_COMMAND_TIMEOUT",
+    "R14_SETUP_NETWORK_CREATE_secret",
+    "r14_setup_network_create_command_timeout",
+    "R14_SETUP_NETWORK_CREATE_COMMAND_TIMEOUT_EXTRA",
+])
+def test_reporter_rejects_unknown_r14_setup_code_variants(tmp_path, code):
+    diagnostics_dir = _protocol_dir(tmp_path, "r14-setup-invalid")
+    body = _diagnostic_body(
+        NODE_ONE, "call",
+        r14_aggregate=_r14_aggregate_body(
+            preceding={
+                "stage": "SERVICE_SETUP",
+                "failure_kind": "TEARDOWN",
+                "code": code,
+            },
+            cleanup_failures=[],
+        ),
+    )
+    _write_body(diagnostics_dir, "r14.json", body)
+    with pytest.raises(report.ReportError):
+        report.read_diagnostics(diagnostics_dir, (NODE_ONE,))
+
+
+def test_diagnostics_plugin_retains_setup_code_relative_source_and_classifies(
+    tmp_path,
+):
+    secret = "secret-r14-setup-plugin-sentinel"
+    aggregate = _r14_aggregate_body(
+        preceding={
+            "stage": "SERVICE_SETUP",
+            "failure_kind": "TEARDOWN",
+            "code": "R14_SETUP_CONTAINER_START_COMMAND_TIMEOUT",
+        },
+        cleanup_failures=[],
+    )
+    source = (
+        "def test_setup_timeout():\n"
+        f"    print({secret!r})\n"
+        f"    error = AssertionError({secret!r})\n"
+        f"    error.r14_failure_aggregate = {aggregate!r}\n"
+        "    raise error\n"
+    )
+    required = ["test_setup_timeout"]
+    result, junit, diagnostics_dir = _run_plugin(tmp_path, source, required)
+    assert result.returncode != 0
+    record = json.loads(
+        (diagnostics_dir / "test_setup_timeout.call.json").read_text(
+            encoding="utf-8",
+        ),
+    )
+    assert record["r14_aggregate"] == aggregate
+    assert record["location"] == "fallback"
+    assert record["file"] == "test_gate_case.py"
+    assert not record["file"].startswith("/")
+    retained = (
+        json.dumps(record)
+        + result.stdout
+        + result.stderr
+        + junit.read_text(encoding="utf-8")
+    )
+    assert secret not in retained
+    assert (
+        "r14_aggregate=preceding=SERVICE_SETUP/TEARDOWN/"
+        "R14_SETUP_CONTAINER_START_COMMAND_TIMEOUT,cleanup=NONE"
+    ) in result.stdout
+
+    evidence = _protocol_dir(tmp_path, "r14-setup-plugin-evidence")
+    work = _protocol_dir(tmp_path, "r14-setup-plugin-work")
+    classification = work / "classification.json"
+    nodes = [f"test_gate_case.py::{name}" for name in required]
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        "--classification", str(classification),
+        str(evidence), str(junit), str(result.returncode), *nodes,
+    ]) != 0
+    receipt = json.loads((evidence / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["r14_aggregate"] == aggregate
+    assert json.loads(classification.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "outcome": "ENVIRONMENT_FAILURE",
+        "reason_code": "GATE_TIMEOUT",
+    }
+    report_retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in evidence.iterdir()
+    )
+    assert secret not in report_retained
+
+
+@pytest.mark.parametrize(("point", "cause", "outcome", "reason_code"), [
+    ("NETWORK_CREATE", "COMMAND_LAUNCH", "ENVIRONMENT_FAILURE", "GATE_PROCESS_FAILURE"),
+    ("CONTAINER_INSPECT", "COMMAND_TIMEOUT", "ENVIRONMENT_FAILURE", "GATE_TIMEOUT"),
+    ("HEALTH", "COMMAND_SIGNALED", "ENVIRONMENT_FAILURE", "GATE_SIGNALED"),
+    ("CONTAINER_NAME", "COMMAND_NONZERO", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("CONTAINER_NAME", "IDENTITY_MISMATCH", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("CREATE_ACK", "MALFORMED_OUTPUT", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("CONTAINER_PROOF", "PROOF_UNAVAILABLE", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+    ("S3_READY", "UNRESOLVED", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+])
+def test_classification_maps_tagged_setup_causes_conservatively(
+    point, cause, outcome, reason_code,
+):
+    aggregate = _r14_aggregate_body(
+        preceding={
+            "stage": "SERVICE_SETUP",
+            "failure_kind": "ASSERTION",
+            "code": f"R14_SETUP_{point}_{cause}",
+        },
+        cleanup_failures=[],
+    )
+    diagnostic = _aggregate_diagnostic(
+        aggregate=aggregate,
+        exception_type="AssertionError",
+    )
+    receipts = [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, "fail", 1.0, diagnostic),
+    ]
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        outcome, reason_code,
+    )
+
+
+def test_classification_cleanup_masks_preceding_setup_command_cause():
+    masked_unknown = _r14_aggregate_body(
+        preceding={
+            "stage": "SERVICE_SETUP",
+            "failure_kind": "TEARDOWN",
+            "code": "R14_SETUP_CONTAINER_START_COMMAND_TIMEOUT",
+        },
+        cleanup_failures=[{
+            "harness": "SERVICE",
+            "context": "PROOF",
+            "resource_kind": "container",
+            "cause_code": "UNPROVED_RESOURCE_PRESENT",
+        }],
+    )
+    diagnostic = _aggregate_diagnostic(
+        teardown=report.TeardownDiagnostic(
+            "PROOF", "container", "UNPROVED_RESOURCE_PRESENT",
+        ),
+        aggregate=masked_unknown,
+        exception_type="OTHER_EXCEPTION",
+    )
+    receipts = [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, "fail", 1.0, diagnostic),
+    ]
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    )
+
+    cleanup_launch = _r14_aggregate_body(
+        preceding={
+            "stage": "SERVICE_SETUP",
+            "failure_kind": "TEARDOWN",
+            "code": "R14_SETUP_CONTAINER_START_COMMAND_TIMEOUT",
+        },
+        cleanup_failures=[{
+            "harness": "SERVICE",
+            "context": "COMMAND",
+            "resource_kind": "container",
+            "cause_code": "COMMAND_LAUNCH",
+        }],
+    )
+    diagnostic = _aggregate_diagnostic(
+        teardown=report.TeardownDiagnostic(
+            "COMMAND", "container", "COMMAND_LAUNCH",
+        ),
+        aggregate=cleanup_launch,
+        exception_type="OTHER_EXCEPTION",
+    )
+    receipts = [
+        report.CaseReceipt(NAME_ONE, "pass", 1.0),
+        report.CaseReceipt(NAME_TWO, "fail", 1.0, diagnostic),
+    ]
+    assert report.classify_gate(receipts, 1) == report.GateClassification(
+        "ENVIRONMENT_FAILURE", "GATE_PROCESS_FAILURE",
+    )

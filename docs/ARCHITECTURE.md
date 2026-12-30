@@ -1478,6 +1478,157 @@ reference reads and coverage gaps remain visible in the process records and
 omissions; no comparison field asserts ownership, cleanliness, retry safety
 or aggregate workload exit.
 
+## Private rootless Podman correlation (FIXTURE-07-B)
+
+`podman_audit.py` implements an isolated, read-only correlation layer between
+one already validated Linux process observation and bounded local rootless
+Podman metadata. It is not wired into workflow attempts, fixtures, durable
+evidence, diagnostics, enforcement, retry, recovery or cleanup; it returns
+in-memory, JSON-compatible `PRIVATE` version-1 evidence only and neither
+modifies nor embeds the Linux input. No observation grants ownership or
+cleanup authority. Workflow capture, durable attempt evidence, enforcement and
+recovery remain planned for FIXTURE-07-C/D and FIXTURE-08.
+
+`collect_podman_observation(process_observation, limits=..., *, runner=None,
+executable_resolver=None, monotonic=None)` validates the Linux observation and
+bounded positive limits (no larger than the defaults: 15,000 elapsed
+milliseconds, 128 records per resource kind, 512 links, 8 MiB aggregate command
+bytes, 1 MiB per command and 1 MiB compact-JSON output) before any Podman call.
+A missing local `podman` executable is reported as `runtime=ABSENT`,
+`coverage=NOT_APPLICABLE`, empty Podman/helper/link records and unchanged
+Linux coverage without spawning a command. Unsupported versions, non-rootless
+runtimes, launch or permission failures, nonzero queries, malformed output,
+timeouts, byte limits and truncated counts remain distinct `FAILED`,
+`INACCESSIBLE`, `TRUNCATED` or `PARTIAL` evidence with fixed reason codes;
+they are never converted into `ABSENT` or a complete empty result. Independent
+query phases finish within the shared deadline and aggregate input bound even
+when another phase fails, and earlier successful records and omissions are
+retained.
+
+Discovery executes only the fixed read-only argv forms `--version`,
+`info --format {{.Host.Security.Rootless}}`, `ps --all --no-trunc --format
+json`, `network ls --no-trunc --format json`, `volume ls --format json` and
+`container inspect --format json <full-id>` for at most the retained container
+limit through the existing minimal-environment, deadline-based runner (with a
+typed output-bound subclass preserving provider handling). Raw stdout, stderr,
+inspect objects, names, labels, port numbers, paths, images, configuration,
+environments, creation times, sockets and API access are discarded after
+projection. Whole JSON arrays and full 64-hex container/network IDs are
+validated before selection; duplicate, contradictory, malformed or stale
+relationships make evidence partial rather than authoritative.
+
+The observation has fixed top-level fields: version, visibility, monotonic
+start/end samples, `linux_coverage`, `linux_boot_id`, `runtime`, `coverage`,
+`runtime_context_digest`, limits, sorted omissions, per-phase statuses,
+sorted container/network/volume/helper records and sorted link records.
+`runtime_context_digest` binds effective UID, resolved executable and the
+existing Podman runner's allowlisted environment selectors without exposing
+their values. Container records retain the full ID, running state, optional
+positive `State.Pid`/`State.ConmonPid`, port-publication fact, resolved network
+membership IDs with opaque name digests, weak named-volume mount digests and a
+relationship-completion flag. Network records retain the full ID and an
+opaque kind-separated SHA-256 name digest; volume records retain only the
+kind-separated SHA-256 name digest explicitly marked weak, because a volume
+name has no strong runtime identity. Whole network and volume lists are
+validated before bounded selection. When valid entries fit within the
+128-record budget, every entry is retained; on overflow, valid entries
+referenced by an inspected retained container's network ID/name references or
+named-volume digests receive first claim on the existing budget in
+deterministic ID/digest order, and remaining slots are filled with
+unreferenced valid entries in the same order. Final serialized records remain
+sorted by ID or digest. Referenced entries that alone exceed the cap retain
+only their deterministic prefix. Every omitted valid entry is counted under
+the matching kind-specific record-limit omission and leaves that list phase
+and global coverage `PARTIAL`; truncation never labels the global inventory
+complete or proves absence. Transient in-memory inspect data derives selected
+references without a new Podman command, target-ID parameter or label filter,
+and all existing byte, time, link and output bounds remain in force. Helpers
+are allowlisted local processes (`conmon`, `rootlessport`, `pasta`,
+`slirp4netns`, `aardvark-dns`).
+
+Process links carry `RUNTIME_PID_CANDIDATE` to the exact validated Linux
+identity key only when that PID occurs once in the Linux observation.
+`conmon`, rootless helper chains use only verified full-identity
+parent/group-leader links and carry `VERIFIED_PROCESS_RELATIONSHIP`; multiple
+candidates, missing links, PID reuse, boot changes, stale network IDs,
+unresolved names or incomplete Linux relationships remain explicit
+`AMBIGUOUS`/`UNLINKED` records and partial coverage. Output fitting retains
+deterministic ID-sorted prefixes, records every detected omission and
+revalidates the final compact byte bound.
+
+`compare_podman_observations(before, after)` is pure, validates both
+observations and capture time order, and returns sorted `pre_existing`,
+`surviving`, `newly_observed`, `confirmed_removed` and `uncertain` maps.
+After-only objects are first observed later, not proven created by a workflow.
+Exact container and network IDs are confirmed removed only when both relevant
+list/inspect coverages are complete, runtime-context digests and Linux boot and
+coverage agree, and no contradictory or replaced ID is seen. Volume-name
+digests are weak: they never confirm volume removal or identity continuity and
+remain uncertain. PID reuse, changed process start ticks, replaced IDs,
+incomplete observations and context changes remain explicit uncertainty, and
+incomplete baseline coverage never turns absence into ownership evidence. No
+comparison result contains an owner, cleanup action or retry verdict.
+
+The mandatory R14 qualification gate keeps target-scoped list evidence
+distinct from aggregate comparison coverage. A relationship-only `PARTIAL`
+observation remains admissible when all six query phases are `OK`, no count,
+byte, elapsed, output-fit or link-trimming limit was hit, and independent
+control/service identity and process-link proofs still hold. In addition, the
+`networks` and `volumes` phases may be `PARTIAL` only with their matching
+`NETWORK_RECORD_LIMIT` or `VOLUME_RECORD_LIMIT` reason and omission; every
+other query-phase failure, malformed, duplicate or contradictory evidence,
+nonrelationship omission and command/output/link truncation remains
+inadmissible. For the control at baseline and both targets at final, R14
+receives the harness-proved network full ID and volume name, independently
+derives the expected weak SHA-256 digest from `volume\0` plus the UTF-8 name,
+and requires the retained network/volume records, the target container's
+memberships and mounts, and matching `LINKED` relationship records to resolve.
+Every exposed target network membership and named-volume mount must resolve so
+one good link cannot mask a missing one. A missing required target record under
+a documented list limit is an environmental prerequisite failure; a complete
+list or retained target record with a missing or wrong relationship is a proven
+assertion failure, while malformed or unestablished evidence remains
+`UNKNOWN`. Conservative comparison removal rules are unchanged: partial
+coverage never confirms removal. Aggregate comparison coverage remains
+independent and never grants ownership or cleanup authority. R14 failure
+receipts retain only bounded fixed stage, runtime, coverage, failed-phase/target
+and omission fields with no identities, names, paths, environment, raw child
+output or exception text. Harness allocation accepts an inspected container
+name only as the exact allocated name or that name with one leading slash;
+network and volume names must match exactly, and malformed types, extra
+slashes, suffixes or other differences fail before proof or start. An
+unlabelled container starts only after its create acknowledgement is exactly
+one lowercase 64-character hex ID with at most one trailing LF, a fresh
+inspection matches that full ID and one of the two accepted name forms with
+empty ownership labels, and the returned proof is saved. Setup failures before
+proof are recorded as one fixed setup point and cause encoded as the finite
+`R14_SETUP_<POINT>_<CAUSE>` token in the preceding code field, without names,
+identities, credentials, raw output or exception text; an untagged setup
+exception remains `OTHER`/`UNRESOLVED` rather than an invented prerequisite.
+When an allocated harness resource is positively
+present without fresh saved proof, cleanup refuses deletion with the fixed
+`PROOF` context and `UNPROVED_RESOURCE_PRESENT` cause (keeping private
+credentials and any proved resources intact); this unproved-resource refusal is
+classified `UNKNOWN`, never a source/test defect or an assumed environmental
+cause. A harness body failure is preserved unchanged when both service and
+control cleanup succeed; a tagged setup failure retains the same bounded
+preceding record with an empty cleanup list on the original exception. If
+either cleanup path fails, cleanup is the primary
+failure and the bounded `r14_aggregate` receipt retains only the active fixed
+stage, a fixed preceding failure kind with an optional validated fixture/R14
+code, and at most two cleanup records ordered `SERVICE` then `CONTROL` carrying
+only harness, validated teardown context, resource kind and cause code; the
+independent control cleanup is still attempted after partial control setup
+without an ID, and missing or malformed values project to fixed
+`UNKNOWN`/`UNRESOLVED` tokens. Current cleanup causes are classified before a
+preceding setup or assertion code: an unmasked tagged setup command launch,
+timeout or signal failure maps to the existing environment process, timeout or
+signal reason, while generic setup mismatches, `COMMAND_NONZERO`, malformed or
+ambiguous evidence and proof refusals remain `UNKNOWN` with genuine
+prerequisite classifications preserved. A setup failure or a cleanup-masked
+assertion never becomes `TEST_FAILURE`; only a separately proven unmasked
+assertion does.
+
 ## Read-only diagnostic collection
 
 The recovery guidance module (`recovery_guidance.py`) classifies saved checkpoint candidates using the existing recovery/admission predicates. Both execution refusals and the prominent `grind explain` recovery section use it. The renderer never edits state, acquires a workflow lock, executes agents, or substitutes for live recovery checks. The state-only view remains independent of the roadmap and guide; the overview also checks pinned input consistency. Only a supported candidate gets a command; manual reconciliation or waiting is explicit otherwise. Explicit CLI input/merge-policy flags are presentation context, not part of the execution identity.

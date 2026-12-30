@@ -112,6 +112,14 @@ class _PodmanTimeout(_PodmanError):
     """A command exceeded the shared absolute deadline."""
 
 
+class _PodmanOutputLimit(_PodmanError):
+    """A command completed but its output exceeded the configured bound."""
+
+
+class _PodmanPermissionDenied(_PodmanError):
+    """The operating system denied permission to launch the command."""
+
+
 class _EvidenceError(RuntimeError):
     """Private receipt or credential evidence is missing, malformed or unsafe."""
 
@@ -180,6 +188,10 @@ class SubprocessPodmanRunner:
                         close_fds=True,
                         start_new_session=True,
                     )
+                except PermissionError:
+                    raise _PodmanPermissionDenied(
+                        "command permission was denied"
+                    ) from None
                 except (OSError, ValueError):
                     raise _PodmanError("command could not be started") from None
                 try:
@@ -219,7 +231,7 @@ class SubprocessPodmanRunner:
         except OSError:
             raise _PodmanError("command output could not be read") from None
         if len(data) > self._max_output:
-            raise _PodmanError("command output exceeded its bound")
+            raise _PodmanOutputLimit("command output exceeded its bound")
         return data
 
 

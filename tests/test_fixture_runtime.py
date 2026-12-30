@@ -29,7 +29,9 @@ from codegrinder.fixture_lifecycle import (
     FixtureStore,
 )
 from codegrinder.fixture_podman import PodmanComposeFixtureProvider, SubprocessPodmanRunner
+from codegrinder.podman_audit import collect_podman_observation
 from codegrinder.recovery import process_identity
+from codegrinder.resource_audit import collect_linux_processes
 
 from fixture_podman_support import (
     make_repo,
@@ -44,7 +46,10 @@ from fixture_runtime_support import (
     LoggingRunner,
     RecordingRunner,
     TamperRunner,
+    TeardownError,
+    UnlabelledRustFS,
     assert_crash_child_reached_hook,
+    assert_r14_podman_audit_detection,
     assert_exact_inspect_tamper,
     assert_no_provider_destructive,
     assert_runtime,
@@ -67,9 +72,20 @@ from fixture_runtime_support import (
     owned_setup,
     pods_with_filter,
     podman,
+    r14_setup_code,
+    r14_setup_failure,
     run_crash_child,
     scratch_path,
     unique_suffix,
+    validate_r14_observation,
+)
+
+from fixture_e2e_schema import (
+    R14_AGGREGATE_CODE_VALUES,
+    R14_FAILURE_STAGE_VALUES,
+    TEARDOWN_CAUSE_CODES,
+    TEARDOWN_CONTEXTS,
+    TEARDOWN_RESOURCE_KINDS,
 )
 
 pytestmark = pytest.mark.fixture_runtime
@@ -90,6 +106,8 @@ REQUIRED_NODE_IDS = [
     "test_r10_foreign_and_tampered_evidence_never_deletes",
     "test_r11_external_interruption_never_reprobes_or_reuses_namespace",
     "test_r12_gate_rejects_missing_skip_xfail_failure",
+    "test_r13_native_coding_child_qualification_and_cleanup",
+    "test_r14_unlabelled_podman_audit_and_control",
 ]
 
 
@@ -2118,3 +2136,305 @@ def test_r13_native_coding_child_qualification_and_cleanup(tmp_path):
                 ("volume", setup.records[0]["binding"]["volume_name"]),
             )
         )
+
+def _r14_observe() -> tuple[dict, dict]:
+    linux = collect_linux_processes(())
+    observation = collect_podman_observation(linux)
+    return observation, linux
+
+
+def _r14_failure_kind(exc: BaseException) -> str:
+    if isinstance(exc, fixture_lifecycle.FixtureLifecycleError):
+        return "PREREQUISITE"
+    if isinstance(exc, AssertionError):
+        return "ASSERTION"
+    if isinstance(exc, TeardownError):
+        return "TEARDOWN"
+    if getattr(exc, "args", ()) == ("R14_OBSERVATION_INCONCLUSIVE",):
+        return "INCONCLUSIVE"
+    return "OTHER"
+
+
+def _r14_failure_code(exc: BaseException) -> str | None:
+    candidates: list[object] = [getattr(exc, "code", None)]
+    context = getattr(exc, "r14_context", None)
+    if isinstance(context, dict):
+        candidates.extend([
+            context.get("target_code"), context.get("reason_code"),
+        ])
+    evidence = getattr(exc, "teardown_evidence", None)
+    if isinstance(evidence, tuple) and len(evidence) == 3:
+        candidates.append(evidence[2])
+    for value in candidates:
+        if isinstance(value, str) and value in R14_AGGREGATE_CODE_VALUES:
+            return value
+    return None
+
+
+def _r14_cleanup_failure_record(
+    harness: str, exc: BaseException,
+) -> dict[str, object]:
+    context = "UNKNOWN"
+    resource_kind = "UNKNOWN"
+    cause_code = "UNRESOLVED"
+    evidence = getattr(exc, "teardown_evidence", None)
+    if isinstance(evidence, tuple) and len(evidence) == 3:
+        raw_context, raw_kind, raw_cause = evidence
+        if (
+            isinstance(raw_context, str)
+            and raw_context in TEARDOWN_CONTEXTS
+        ):
+            context = raw_context
+        if (
+            isinstance(raw_kind, str)
+            and raw_kind in TEARDOWN_RESOURCE_KINDS
+        ):
+            resource_kind = raw_kind
+        if (
+            isinstance(raw_cause, str)
+            and raw_cause in TEARDOWN_CAUSE_CODES
+        ):
+            cause_code = raw_cause
+    return {
+        "harness": harness,
+        "context": context,
+        "resource_kind": resource_kind,
+        "cause_code": cause_code,
+    }
+
+
+def _r14_aggregate_record(
+    stage: str,
+    body_failure: BaseException | None,
+    cleanup_failures: list[dict[str, object]],
+    *,
+    start_failed: bool = False,
+    setup_failure: tuple[str, str] | None = None,
+) -> dict[str, object]:
+    preceding: dict[str, object] | None = None
+    if body_failure is not None:
+        valid_stage = (
+            stage if stage in R14_FAILURE_STAGE_VALUES else "UNKNOWN"
+        )
+        if start_failed:
+            if setup_failure is None:
+                preceding = {
+                    "stage": valid_stage,
+                    "failure_kind": "OTHER",
+                    "code": "UNRESOLVED",
+                }
+            else:
+                point, cause = setup_failure
+                preceding = {
+                    "stage": valid_stage,
+                    "failure_kind": _r14_failure_kind(body_failure),
+                    "code": r14_setup_code(point, cause),
+                }
+        else:
+            preceding = {
+                "stage": valid_stage,
+                "failure_kind": _r14_failure_kind(body_failure),
+                "code": _r14_failure_code(body_failure),
+            }
+    return {
+        "preceding": preceding,
+        "cleanup_failures": cleanup_failures,
+    }
+
+
+def _r14_cycle(root: Path, *, inject_failure: bool) -> None:
+    root.mkdir()
+    control = HarnessRustFS()
+    service = UnlabelledRustFS()
+    control_id: str | None = None
+    stage = "CONTROL_SETUP"
+    body_failure: BaseException | None = None
+    control_start_failed = False
+    control_setup_failure: tuple[str, str] | None = None
+    service_start_failed = False
+    service_setup_failure: tuple[str, str] | None = None
+    try:
+        try:
+            control.start()
+        except BaseException as exc:
+            control_start_failed = True
+            control_setup_failure = r14_setup_failure(exc)
+            raise
+        control_id = inspect_json("container", control.container)["Id"]
+        assert exists("container", control.container) == 0
+        control_container_proof = next(
+            proof for proof in control.proofs if proof.kind == "container"
+        )
+        assert control_container_proof.identity == control_id
+        control_network_proof = next(
+            proof for proof in control.proofs if proof.kind == "network"
+        )
+        control_volume_proof = next(
+            proof for proof in control.proofs if proof.kind == "volume"
+        )
+        control_network_id = control_network_proof.identity
+        assert control_network_id is not None
+        stage = "BASELINE"
+        before, before_linux = _r14_observe()
+        validate_r14_observation(
+            before,
+            stage="BASELINE",
+            control_container_id=control_id,
+            control_network_id=control_network_id,
+            control_volume_name=control_volume_proof.name,
+            linux=before_linux,
+        )
+
+        stage = "SERVICE_SETUP"
+        try:
+            service.start()
+        except BaseException as exc:
+            service_start_failed = True
+            service_setup_failure = r14_setup_failure(exc)
+            raise
+        assert service.container_id is not None
+        assert service.create_acknowledgement == service.container_id
+        assert inspect_json(
+            "container", service.container,
+        )["Id"] == service.container_id
+        service_container_proof = next(
+            proof for proof in service.proofs if proof.kind == "container"
+        )
+        assert service_container_proof.identity == service.container_id
+        assert service_container_proof.label_map() == {}
+        service_network_proof = next(
+            proof for proof in service.proofs if proof.kind == "network"
+        )
+        service_volume_proof = next(
+            proof for proof in service.proofs if proof.kind == "volume"
+        )
+        service_network_id = service_network_proof.identity
+        assert service_network_id is not None
+        stage = "FINAL"
+        after, after_linux = _r14_observe()
+        comparison = assert_r14_podman_audit_detection(
+            before,
+            after,
+            new_container_id=service.container_id,
+            control_container_id=control_id,
+            control_network_id=control_network_id,
+            control_volume_name=control_volume_proof.name,
+            new_network_id=service_network_id,
+            new_volume_name=service_volume_proof.name,
+            before_linux=before_linux,
+            after_linux=after_linux,
+        )
+        assert (
+            "container:" + service.container_id
+            in comparison["newly_observed"]
+        )
+        if inject_failure:
+            stage = "INJECTED_FAILURE"
+            raise AssertionError(
+                "injected R14 failure after both services were proved"
+            )
+    except BaseException as exc:
+        body_failure = exc
+
+    cleanup_failures: list[dict[str, object]] = []
+    service_failure: BaseException | None = None
+    control_failure: BaseException | None = None
+    try:
+        if service.container_id is not None:
+            assert (
+                inspect_json("container", service.container)["Id"]
+                == service.container_id
+            )
+        network_proofs = [
+            proof for proof in service.proofs if proof.kind == "network"
+        ]
+        if network_proofs:
+            assert (
+                inspect_json("network", service.network)["id"]
+                == network_proofs[0].identity
+            )
+        service.cleanup()
+        assert exists("container", service.container) == 1
+        assert exists("network", service.network) == 1
+        assert exists("volume", service.volume) == 1
+    except BaseException as exc:
+        service_failure = exc
+        cleanup_failures.append(
+            _r14_cleanup_failure_record("SERVICE", exc)
+        )
+    try:
+        if control_id is not None:
+            assert exists("container", control.container) == 0
+            assert inspect_json(
+                "container", control.container,
+            )["Id"] == control_id
+            assert control.alive()
+        control.cleanup()
+        assert exists("container", control.container) == 1
+        assert exists("network", control.network) == 1
+        assert exists("volume", control.volume) == 1
+    except BaseException as exc:
+        control_failure = exc
+        cleanup_failures.append(
+            _r14_cleanup_failure_record("CONTROL", exc)
+        )
+
+    if stage == "CONTROL_SETUP" and control_start_failed:
+        start_failed = True
+        setup_failure = control_setup_failure
+    elif stage == "SERVICE_SETUP" and service_start_failed:
+        start_failed = True
+        setup_failure = service_setup_failure
+    else:
+        start_failed = False
+        setup_failure = None
+
+    if cleanup_failures:
+        primary = (
+            service_failure
+            if service_failure is not None
+            else control_failure
+        )
+        assert primary is not None
+        if body_failure is not None:
+            context = getattr(body_failure, "r14_context", None)
+            if context is not None:
+                try:
+                    setattr(primary, "r14_context", context)
+                except Exception:
+                    pass
+        try:
+            setattr(
+                primary,
+                "r14_failure_aggregate",
+                _r14_aggregate_record(
+                    stage, body_failure, cleanup_failures,
+                    start_failed=start_failed,
+                    setup_failure=setup_failure,
+                ),
+            )
+        except Exception:
+            pass
+        raise primary
+    if body_failure is not None:
+        if start_failed:
+            try:
+                setattr(
+                    body_failure,
+                    "r14_failure_aggregate",
+                    _r14_aggregate_record(
+                        stage, body_failure, [],
+                        start_failed=True,
+                        setup_failure=setup_failure,
+                    ),
+                )
+            except Exception:
+                pass
+        raise body_failure
+
+def test_r14_unlabelled_podman_audit_and_control(tmp_path):
+    """Real unlabelled disposable service, unrelated control and clean teardown."""
+    assert_runtime()
+    _r14_cycle(tmp_path / "success", inject_failure=False)
+    with pytest.raises(AssertionError, match="injected R14 failure"):
+        _r14_cycle(tmp_path / "failure", inject_failure=True)
