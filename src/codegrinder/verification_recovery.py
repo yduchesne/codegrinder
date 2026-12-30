@@ -58,13 +58,14 @@ def source_view(entry: dict) -> dict:
     pending = entry[KEY]
     history = entry.get("history")
     revision = entry.get("fixups")
+    source = "base_reconciliation" if isinstance(pending, dict) and "refresh" in pending else SOURCE
     if (not isinstance(pending, dict) or entry.get("stage") != "REPLAN"
             or not isinstance(history, list) or len(history) < 2
             or not all(isinstance(item, dict) for item in history)
             or type(revision) is not int or revision < 1
             or pending.get("revision") != revision
             or history[-1].get("from") != "STOPPED" or history[-1].get("to") != "REPLAN"
-            or history[-1].get("reason") != f"{SOURCE}: correction cycle {revision}"
+            or history[-1].get("reason") != f"{source}: correction cycle {revision}"
             or entry.get("active_feedback") != f"feedback-{revision}.json"
             or entry.get("stopped_reason") is not None):
         raise ValueError("RESUME_VERIFY_CORRECTION_HISTORY_INVALID")
@@ -111,10 +112,24 @@ def _evidence(orch: Any, pr: dict, record: dict) -> tuple[dict, dict]:
     return expected, {"paths": {name: str(path) for name, path in paths.items()}, "pins": pins}
 
 
-def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
-          on_admit: Any = None, proof_only: bool = False) -> None:
-    """Admit once under the lock, or revalidate the exact pending admission."""
+def _validate_scope(orch: Any, pr: dict, record: dict, *, refresh: dict | None = None) -> None:
     from .engine import git, validate_paths
+    pid = pr["id"]
+    wt = orch.wt(pid)
+    if base_reconciliation.KEY in orch.entry(pid):
+        # The staged delta against HEAD includes inherited base-only files.
+        # Both index and worktree must instead agree with the pinned target.
+        base_reconciliation.verify_tree(orch, pr, record, refresh=refresh)
+        return
+    paths = base_reconciliation.modified_paths(orch, pid, wt)
+    paths.update(filter(None, git(wt, "diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")))
+    validate_paths(paths, pr["allowed_paths"])
+
+
+def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
+          on_admit: Any = None, proof_only: bool = False, refresh_base: bool = False) -> None:
+    """Admit once under the lock, or revalidate the exact pending admission."""
+    from .engine import git
     from .recovery_runner import RecoveryCoordinator
 
     try:
@@ -133,10 +148,10 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
     record = entry["execution"]
     from .fixture_selection import is_fixture_linked
 
-    if (not record.get("finished_at") or base_reconciliation.KEY in entry
+    if (not record.get("finished_at") or record.get("merge_intent") is not None
             or is_fixture_linked(pr, record) or record.get("fixture_operation") is not None
             or entry.get("active_blocker") is not None):
-        # Active fixture/merge lifecycles require their own recovery proof.
+        # Fixture lifecycles and live merge requests require their own recovery proof.
         raise ValueError("RESUME_VERIFY_LIFECYCLE_UNSUPPORTED")
     if pending is None and correction is None:
         raise ValueError("RESUME_VERIFY_CORRECTION_REQUIRED: supply --prompt or --prompt-file")
@@ -145,7 +160,14 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
     # Reuse the full unchanged-worktree, journal, plan, admission, completed
     # coding and report checks from ordinary VERIFY recovery, without moving
     # the stage or authorizing retry.
-    RecoveryCoordinator(orch).retry_failed_stage(pr, record, verify_correction=True)
+    refresh = None
+    if pending is not None and "refresh" in pending:
+        refresh = base_reconciliation.active(orch, pid)
+        if (refresh is None or "verify_refresh" not in refresh
+                or entry[base_reconciliation.KEY] != pending["refresh"]
+                or refresh["source_attempt_id"] != record["id"] or refresh["baseline"] != record["baseline"]):
+            raise ValueError("RESUME_VERIFY_REFRESH_INVALID")
+    RecoveryCoordinator(orch).retry_failed_stage(pr, record, verify_correction=True, verify_refresh=refresh)
     _, failure_category = OPERATOR_FAILURES[record["reason_code"]]
     if record["step_result"].get("failure_category") != failure_category:
         raise ValueError("RESUME_VERIFY_CHECK_EVIDENCE_INVALID")
@@ -155,10 +177,9 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
     wt = orch.wt(pid)
     if git(wt, "ls-files", "--unmerged"):
         raise ValueError("RESUME_VERIFY_WORKTREE_UNMERGED")
-    paths = base_reconciliation.modified_paths(orch, pid, wt)
-    paths.update(filter(None, git(wt, "diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")))
-    validate_paths(paths, pr["allowed_paths"])
-    _validate_publication(orch, pid, entry, "REPLAN", baseline["head"])
+    _validate_scope(orch, pr, record, refresh=refresh)
+    if base_reconciliation.KEY not in entry:
+        _validate_publication(orch, pid, entry, "REPLAN", baseline["head"])
     meta, evidence = _evidence(orch, pr, record)
     previous_revision = view["fixups"]
     for index in range(1, previous_revision + 1):
@@ -189,16 +210,33 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
             "Operator correction proposal:\n" + correction.decode("utf-8")
         ),
     }]
+    for step in ("plan", "code", "review"):
+        orch._check_attempt_budget(pid, step)
+    source, reviewed_head = SOURCE, None
+    if refresh_base:
+        if pending is not None or proof_only:
+            raise ValueError("RESUME_VERIFY_REFRESH_INVALID")
+        receipt["refresh"], refresh = base_reconciliation.prepare_verify_refresh(
+            orch, pr, record, meta, evidence, correction.decode("utf-8"),
+        )
+    elif refresh is not None:
+        receipt["refresh"] = pending["refresh"]
+    if refresh is not None:
+        if (refresh["verify_refresh"]["evidence"] != evidence or refresh["verify_refresh"]["check"] != meta
+                or refresh["revision"] != revision or refresh["instructions"] != correction.decode("utf-8")):
+            raise ValueError("RESUME_VERIFY_REFRESH_CHANGED")
+        source, reviewed_head = "base_reconciliation", refresh["head"]
+        findings = base_reconciliation._feedback(refresh)
+    elif base_reconciliation.KEY in entry:
+        receipt["reconciliation"] = entry[base_reconciliation.KEY]
     if pending is not None:
         if pending != receipt:
             raise ValueError("RESUME_VERIFY_CORRECTION_EVIDENCE_CHANGED")
         feedback = orch._load_feedback(pid, revision, role="current_feedback")
-        if (feedback.get("source") != SOURCE or feedback.get("summary") != summary
+        if (feedback.get("source") != source or feedback.get("summary") != summary
                 or feedback.get("revision") != revision or feedback.get("previous_plan") != entry.get("active_plan")
-                or feedback.get("findings") != findings or feedback.get("reviewed_head") is not None):
+                or feedback.get("findings") != findings or feedback.get("reviewed_head") != reviewed_head):
             raise ValueError("RESUME_VERIFY_CORRECTION_FEEDBACK_CHANGED")
-    for step in ("plan", "code", "review"):
-        orch._check_attempt_budget(pid, step)
     if proof_only:
         return
     if pending is None:
@@ -208,9 +246,13 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
             raise ValueError("RESUME_VERIFY_CORRECTION_PIN_INVALID")
         entry[KEY] = receipt
         entry.pop("stopped_reason")
-        orch._start_replan(pid, source=SOURCE, summary=summary, findings=findings)
+        if refresh is not None:
+            entry[base_reconciliation.KEY] = receipt["refresh"]
+        orch._start_replan(pid, source=source, summary=summary, findings=findings, reviewed_head=reviewed_head)
         orch.logs.emit("VERIFY_OPERATOR_CORRECTION_ADMITTED", pr_id=pid, step="verify",
                        state="REPLAN", disposition="SUCCEEDED", error_code=record["reason_code"])
+    if refresh is not None:
+        base_reconciliation.apply_verify_refresh(orch, pr, refresh)
     orch._failed_attempt_retries[pid] = record["id"]
 
 
@@ -230,7 +272,7 @@ def validate_blocker_source(orch: Any, pr: dict, record: dict, context: dict | N
 
     This never changes the current execution pointer or grants coding authority.
     """
-    from .engine import git, validate_paths
+    from .engine import git
     from .recovery_runner import RecoveryCoordinator
     from .operator_resume import _attempt_id
 
@@ -241,7 +283,7 @@ def validate_blocker_source(orch: Any, pr: dict, record: dict, context: dict | N
     from .fixture_selection import is_fixture_linked
 
     if (not blocker_source(record) or entry.get("superseded_by")
-            or base_reconciliation.KEY in entry or is_fixture_linked(pr, record)
+            or record.get("merge_intent") is not None or is_fixture_linked(pr, record)
             or record.get("fixture_operation") is not None
             or KEY in entry or any(item["pr_id"] != pid for item in selection_conflicts(orch.config, orch.state, pid))
             or not _attempt_id(pid, record.get("id"))):
@@ -284,10 +326,9 @@ def validate_blocker_source(orch: Any, pr: dict, record: dict, context: dict | N
     wt = orch.wt(pid)
     if not publication.sha_valid(baseline.get("head")) or git(wt, "ls-files", "--unmerged"):
         raise ValueError("VERIFY_BLOCKER_BASELINE_INVALID")
-    paths = base_reconciliation.modified_paths(orch, pid, wt)
-    paths.update(filter(None, git(wt, "diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")))
-    validate_paths(paths, pr["allowed_paths"])
-    _validate_publication(orch, pid, entry, "REPLAN", baseline["head"])
+    _validate_scope(orch, pr, record)
+    if base_reconciliation.KEY not in entry:
+        _validate_publication(orch, pid, entry, "REPLAN", baseline["head"])
     _, evidence = _evidence(orch, pr, record)
     if context is not None and context.get("verify_evidence") != evidence:
         raise ValueError("VERIFY_BLOCKER_EVIDENCE_CHANGED")

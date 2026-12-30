@@ -339,6 +339,10 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
         if verification_recovery.operator_candidate(entry):
             message += (" For an established implementation defect, instead use grind resume --prompt-file correction.md "
                         "with the original options (and --pr if selection is ambiguous).")
+        if base_reconciliation.refresh_candidate(entry):
+            message += (" The staged reconciliation remains pinned. If a required upstream fix has merged "
+                        "since then, use grind resume --pr " + pid + " --reconcile-base with the original options "
+                        "before retrying.")
         return RecoveryHint("run", "VERIFY_RETRY_PENDING", message,
                             pid, stage, "PENDING (run must verify completed-check recovery evidence)")
     if merge_execution.recovery_candidate(entry):

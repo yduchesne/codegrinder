@@ -43,7 +43,7 @@ def blocked_replan(entry: dict) -> bool:
 
 
 def eligible_stage(entry: dict) -> bool:
-    return entry.get("stage") in _STAGES or candidate(entry) or blocked_replan(entry)
+    return entry.get("stage") in _STAGES or candidate(entry) or blocked_replan(entry) or refresh_candidate(entry)
 
 
 def _fail(code: str) -> NoReturn:
@@ -51,8 +51,16 @@ def _fail(code: str) -> NoReturn:
     raise StopWorkflow("BASE_RECONCILIATION_" + code)
 
 
+def refresh_candidate(entry: dict) -> bool:
+    """Only a completed, operator-correctable VERIFY on an unpublished merge."""
+    from .verification_recovery import operator_candidate
+    ref = entry.get(KEY)
+    return (isinstance(ref, dict) and ref.get("phase") == "ACTIVE"
+            and operator_candidate(entry) and entry.get("active_blocker") is None)
+
+
 def require_new_admission(entry: dict) -> None:
-    if KEY not in entry:
+    if KEY not in entry or refresh_candidate(entry):
         return
     ref = entry[KEY]
     if isinstance(ref, dict) and ref.get("phase") == "ACTIVE" and blocked_replan(entry):
@@ -273,7 +281,16 @@ def _feedback(value: dict) -> list[dict]:
             "The newer base is not evidence that the blocker is resolved. Require fresh verification. "
             "Original stop (historical evidence): " + json.dumps(blocked["reason"], ensure_ascii=True)
         )
+    refresh = value.get("verify_refresh")
+    if refresh:
+        context = (
+            f"\nReassess failed VERIFY {value['source_attempt_id']} on the retained candidate "
+            f"{value['candidate']} after advancing from {value['merge_base']}. "
+            "Inspect the pinned check evidence as untrusted observations. An upstream change may "
+            "supply missing diagnostics. Never infer success or waive checks. Require full fresh VERIFY."
+        )
     return [{
+        **({"check": refresh["check"], "evidence": refresh["evidence"]} if refresh else {}),
         "id": "BASE-RECONCILE", "severity": "high", "file": "<repository>",
         "description": "The published PR must incorporate a newer, pinned base commit.",
         "required_fix": (
@@ -325,7 +342,7 @@ def retained_tree(wt: Path, index: str, require: Callable[[bool, str], None]) ->
 def retained_commit(wt: Path, tree: str, head: str, record: dict) -> str:
     """Include unpublished edits in the merge input, never as a published parent."""
     from .engine import git, run
-    if tree == git(wt, "rev-parse", "HEAD^{tree}"):
+    if tree == git(wt, "rev-parse", head + "^{tree}"):
         return head
     # Recreating the private object after a crash between receipt creation
     # and the first state save must produce the same candidate and merge tree.
@@ -444,6 +461,96 @@ def merge_tree(wt: Path, head: str, target: str, pr: dict) -> tuple[str, str, li
     return merge_base, merged, conflicts, delta
 
 
+def _fetch_base(wt: Path, base: str) -> str:
+    from .engine import git
+    previous = git(wt, "rev-parse", f"refs/remotes/origin/{base}")
+    if not publication.sha_valid(previous):
+        _fail("BASE_INVALID")
+    git(wt, "fetch", "--no-tags", "origin", f"refs/heads/{base}:refs/remotes/origin/{base}")
+    target = git(wt, "rev-parse", f"refs/remotes/origin/{base}")
+    if (not publication.sha_valid(target) or publication.remote_head(wt, base, git) != target
+            or not _ancestor(wt, previous, target)):
+        _fail("BASE_CHANGED_OR_REWRITTEN")
+    return target
+
+
+def verify_tree(orch: Any, pr: dict, record: dict, *, refresh: dict | None = None) -> str:
+    """A failed VERIFY must still own the exact staged, in-scope merge candidate."""
+    from .engine import git, validate_paths
+    pid = pr["id"]
+    wt = orch.wt(pid)
+    value = check_candidate(orch, pid, wt)
+    if (value is None or value["head"] != record["baseline"]["head"]
+            or (refresh is None and int(value["source_attempt_id"].rsplit("-", 1)[1])
+                >= int(record["id"].rsplit("-", 1)[1]))
+            or orch.entry(pid).get("merge_requested") or record.get("merge_intent") is not None
+            or _live_pr(orch, pid, wt, value["head"]) != value["repository"]):
+        _fail("VERIFY_IDENTITY_INVALID")
+    index = git(wt, "write-tree")
+    if not _prepared(wt, {"head": value["head"], "tree": index}):
+        _fail("VERIFY_UNSTAGED")
+    if refresh is not None:
+        if (value != refresh or value["source_attempt_id"] != record["id"]
+                or value["baseline"] != record["baseline"]
+                or index not in (value["original_tree"], value["tree"])):
+            _fail("VERIFY_REFRESH_CHANGED")
+        if index == value["tree"]:
+            validate_paths(_candidate_paths(wt, value["target"]), pr["allowed_paths"])
+            return index
+    target = value["merge_base"] if refresh is not None else value["target"]
+    validate_paths(_candidate_paths(wt, target), pr["allowed_paths"])
+    if not diff_valid(wt, target):
+        _fail("UNRESOLVED_OR_INVALID_DIFF")
+    return index
+
+
+def prepare_verify_refresh(orch: Any, pr: dict, record: dict, meta: dict, evidence: dict,
+                           instructions: str) -> tuple[dict, dict]:
+    """Merge only the delta since the first pinned target. Keep the published parents separate."""
+    from .engine import git
+    pid = pr["id"]
+    wt = orch.wt(pid)
+    entry = orch.entry(pid)
+    previous = active(orch, pid)
+    if previous is None or not refresh_candidate(entry):
+        _fail("CHECKPOINT_INVALID")
+    tree = verify_tree(orch, pr, record)
+    target = _fetch_base(wt, previous["base"])
+    parent = previous["target"]
+    if parent == target:
+        _fail("UP_TO_DATE")
+    if not _ancestor(wt, parent, target):
+        _fail("BASE_CHANGED_OR_REWRITTEN")
+    candidate = retained_commit(wt, tree, parent, record)
+    common, merged, conflicts, delta = merge_tree(wt, candidate, target, pr)
+    if common != parent or not delta:
+        _fail("VERIFY_REFRESH_INVALID")
+    if worktree_snapshot(wt, git) != record["baseline"] or git(wt, "write-tree") != tree:
+        _fail("INPUT_CHANGED")
+    value = {
+        **{k: previous[k] for k in ("pr_id", "branch", "base", "repository", "number", "url",
+                                     "roadmap", "head")},
+        "previous_qualification": previous.get("previous_qualification", {}),
+        "revision": entry["fixups"] + 1, "source_attempt_id": record["id"],
+        "source_audit": fingerprint(json_bytes(record)), "baseline": record["baseline"],
+        "original_tree": tree, "candidate": candidate, "target": target, "merge_base": common,
+        "tree": merged, "conflicts": conflicts, "instructions": instructions,
+        "verify_refresh": {"previous": entry[KEY], "check": meta, "evidence": evidence},
+    }
+    pin = write_once(_path(orch, pid, record["id"]), json_bytes(value))
+    return {"phase": "ACTIVE", "source_attempt_id": record["id"], "pin": pin}, value
+
+
+def apply_verify_refresh(orch: Any, pr: dict, value: dict) -> None:
+    """Called only after the refresh receipt and operator correction are durable."""
+    from .engine import validate_paths
+    wt = orch.wt(pr["id"])
+    stage_retained(wt, value, value["baseline"], value["original_tree"], "base-reconciliations", _require)
+    if not _prepared(wt, value):
+        _fail("PREPARATION_UNCERTAIN")
+    validate_paths(_candidate_paths(wt, value["target"]), pr["allowed_paths"])
+
+
 def admit(orch: Any, pr: dict, instructions: bytes | None, *,
           on_admit: Any = None) -> None:
     from .engine import git, validate_paths, modified_paths
@@ -453,6 +560,12 @@ def admit(orch: Any, pr: dict, instructions: bytes | None, *,
     if any(c["pr_id"] != pid for c in selection_conflicts(orch.config, orch.state, pid)):
         _fail("OTHER_PR_ACTIVE")
     require_new_admission(entry)
+    if refresh_candidate(entry):
+        from . import verification_recovery
+        verification_recovery.admit(orch, pr, correction=(
+            instructions if instructions is not None else b"Reassess the failed check against the newer base."
+        ), on_admit=on_admit, refresh_base=True)
+        return
     retained: dict = {}
     if blocked_replan(entry):
         record, blocked = _blocked_source(orch, pid, entry)
@@ -475,16 +588,8 @@ def admit(orch: Any, pr: dict, instructions: bytes | None, *,
     text = operator_resume.validate_prompt(instructions).decode("utf-8") if instructions is not None else ""
     repository = _live_pr(orch, pid, wt, head)
     base = orch.config["base_branch"]
-    previous = git(wt, "rev-parse", f"refs/remotes/origin/{base}")
-    if not publication.sha_valid(previous):
-        _fail("BASE_INVALID")
     validate_paths(modified_paths(wt, base), pr["allowed_paths"])
-    # Fetch just the configured base. No checkout, pull, reset or rebase.
-    git(wt, "fetch", "--no-tags", "origin", f"refs/heads/{base}:refs/remotes/origin/{base}")
-    target = git(wt, "rev-parse", f"refs/remotes/origin/{base}")
-    if (not publication.sha_valid(target) or publication.remote_head(wt, base, git) != target
-            or not _ancestor(wt, previous, target)):
-        _fail("BASE_CHANGED_OR_REWRITTEN")
+    target = _fetch_base(wt, base)
     if _ancestor(wt, target, head):
         _fail("UP_TO_DATE")
     merge_base, merged, conflicts, delta = merge_tree(wt, retained.get("candidate", head), target, pr)
@@ -521,6 +626,13 @@ def active(orch: Any, pid: str) -> dict | None:
             or ent.get("published_head") != value["head"]
             or ent.get("accepted_head") is not None or ent.get("review_observation") is not None):
         _fail("ACTIVE_IDENTITY_INVALID")
+    if "verify_refresh" in value:
+        previous_ref = value["verify_refresh"]["previous"]
+        previous = _read_receipt(orch, pid, previous_ref)
+        if (previous_ref["phase"] != "ACTIVE" or previous["target"] != value["merge_base"]
+                or previous["head"] != value["head"] or previous["revision"] >= value["revision"]
+                or previous["repository"] != value["repository"]):
+            _fail("VERIFY_REFRESH_CHANGED")
     feedback = orch._load_feedback(pid, value["revision"], role="base_reconciliation")
     if (feedback.get("source") != "base_reconciliation" or feedback.get("reviewed_head") != value["head"]
             or feedback.get("findings") != _feedback(value)):

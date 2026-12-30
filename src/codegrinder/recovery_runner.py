@@ -599,7 +599,8 @@ class RecoveryCoordinator:
         self.block(pid, "RECOVERY_UNSUPPORTED_STAGE")
 
     def retry_failed_stage(self, pr: dict, record: dict, *, verify_correction: bool = False,
-                           verify_source: dict | None = None, proof_only: bool = False) -> None:
+                           verify_source: dict | None = None, proof_only: bool = False,
+                           verify_refresh: dict | None = None) -> None:
         """Retry unlaunched preflight or completed nonzero deterministic checks.
 
         The old FAILED result remains historical truth. A crash after the
@@ -747,7 +748,12 @@ class RecoveryCoordinator:
             snapshot = worktree_snapshot(wt, git)
         except (RecoveryError, StopWorkflow, OSError, ValueError):
             refuse("RECOVERY_PREFLIGHT_WORKTREE_UNREADABLE")
-        if current_branch != self.c._branch(pid) or snapshot != baseline:
+        # Only a previously admitted operator refresh may have replaced the
+        # failed staged tree. Its exact pinned result is the sole alternative.
+        refreshed = (verify_correction and verify_refresh is not None
+                     and verify_refresh["baseline"] == baseline and verify_refresh["source_attempt_id"] == attempt_id
+                     and base_reconciliation._prepared(wt, verify_refresh))
+        if current_branch != self.c._branch(pid) or (snapshot != baseline and not refreshed):
             refuse("RECOVERY_PREFLIGHT_WORKTREE_CHANGED")
         if stage in ("PLAN", "REVIEW") and baseline.get("dirty") is not False:
             refuse("RECOVERY_PREFLIGHT_WORKTREE_CHANGED")
@@ -840,6 +846,10 @@ class RecoveryCoordinator:
             # configured checks on the unchanged candidate under a new attempt.
         if verify_correction or verify_source is not None or proof_only:
             return  # Read-only proof; the correction or blocker owns the transition.
+        if verify_retry and base_reconciliation.KEY in entry and incomplete is None:
+            base_reconciliation.verify_tree(self.c, pr, record)
+            if verification_recovery.blocker_source(record):
+                verification_recovery._evidence(self.c, pr, record)
         # Restore stage atomically with transition history, retaining the old
         # failed result and journal. No counter, branch or plan is reset.
         if entry["stage"] == "STOPPED":
