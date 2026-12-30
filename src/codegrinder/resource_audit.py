@@ -434,8 +434,10 @@ def _is_fixed_shape_dict(
         return False
     if len(value) != len(expected_keys):
         return False
-    for key in expected_keys:
-        if key not in value:
+    for key in value:
+        if type(key) is not str:
+            return False
+        if key not in expected_keys:
             return False
     return True
 
@@ -447,17 +449,34 @@ def _bounded_mapping_values(
     exact: bool,
     error: str,
 ) -> dict[str, object]:
-    if len(mapping) > len(allowed_keys):
+    try:
+        declared_length = len(mapping)
+    except Exception:
+        raise ValueError(error) from None
+    if declared_length > len(allowed_keys):
         raise ValueError(error)
+    try:
+        iterator = iter(mapping)
+    except Exception:
+        raise ValueError(error) from None
     values: dict[str, object] = {}
     inspected = 0
-    for key in mapping:
+    while True:
+        try:
+            key = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError(error) from None
         inspected += 1
         if inspected > len(allowed_keys):
             raise ValueError(error)
         if type(key) is not str or key not in allowed_keys:
             raise ValueError(error)
-        values[key] = mapping[key]
+        try:
+            values[key] = mapping[key]
+        except Exception:
+            raise ValueError(error) from None
     if exact and len(values) != len(allowed_keys):
         raise ValueError(error)
     return values
@@ -483,7 +502,10 @@ def _normalize_limits(limits: object) -> ProcessAuditLimits:
     if limits is None:
         return ProcessAuditLimits()
     if isinstance(limits, ProcessAuditLimits):
-        raw = {key: getattr(limits, key) for key in _LIMIT_KEYS}
+        try:
+            raw = {key: getattr(limits, key) for key in _LIMIT_KEYS}
+        except Exception:
+            raise ValueError("INVALID_LIMIT") from None
     elif isinstance(limits, Mapping):
         values = _bounded_mapping_values(
             limits,
@@ -515,19 +537,31 @@ def _normalize_targets(
     if not isinstance(targets, Iterable):
         raise ValueError("INVALID_TARGET")
     max_target_items = max(1, max_output_bytes // _MIN_TARGET_RECORD_BYTES)
-    iterator = iter(targets)
+    try:
+        iterator = iter(targets)
+    except Exception:
+        raise ValueError("INVALID_TARGET") from None
     target_records: dict[str, dict] = {}
     path_to_ids: dict[str, set[str]] = {}
     item_count = 0
-    for item in iterator:
+    while True:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError("INVALID_TARGET") from None
         item_count += 1
         if item_count > max_target_items:
             raise ValueError("INVALID_TARGET")
         kind: object
         raw_path: object
         if isinstance(item, ProcessAuditTarget):
-            kind = item.kind
-            raw_path = item.path
+            try:
+                kind = item.kind
+                raw_path = item.path
+            except Exception:
+                raise ValueError("INVALID_TARGET") from None
         elif isinstance(item, Mapping):
             values = _bounded_mapping_values(
                 item,
@@ -537,23 +571,37 @@ def _normalize_targets(
             )
             kind = values["kind"]
             raw_path = values["path"]
-        elif isinstance(item, (tuple, list)) and len(item) == 2:
-            kind, raw_path = item
+        elif isinstance(item, (tuple, list)):
+            try:
+                item_length = len(item)
+                if item_length == 2:
+                    kind, raw_path = item
+            except Exception:
+                raise ValueError("INVALID_TARGET") from None
+            if item_length != 2:
+                raise ValueError("INVALID_TARGET")
         else:
             raise ValueError("INVALID_TARGET")
         if type(kind) is not str or kind not in TARGET_KINDS:
             raise ValueError("INVALID_TARGET_KIND")
         if not isinstance(raw_path, (str, os.PathLike)):
             raise ValueError("INVALID_TARGET_PATH")
-        path_text = os.fspath(raw_path)
+        try:
+            path_text = os.fspath(raw_path)
+        except Exception:
+            raise ValueError("INVALID_TARGET_PATH") from None
         if not isinstance(path_text, str) or not path_text or "\0" in path_text:
             raise ValueError("INVALID_TARGET_PATH")
         try:
             canonical = os.path.realpath(os.path.abspath(path_text))
-        except (OSError, ValueError):
+        except Exception:
+            raise ValueError("INVALID_TARGET_PATH") from None
+        try:
+            canonical_bytes = os.fsencode(canonical)
+        except Exception:
             raise ValueError("INVALID_TARGET_PATH") from None
         digest = hashlib.sha256(
-            kind.encode("ascii") + b"\0" + os.fsencode(canonical)
+            kind.encode("ascii") + b"\0" + canonical_bytes
         ).hexdigest()
         target_records[digest] = {"kind": kind, "digest": digest}
         path_to_ids.setdefault(canonical, set()).add(digest)
@@ -795,9 +843,20 @@ def collect_linux_processes(
     normalized_targets, target_paths = _normalize_targets(
         targets, normalized_limits.max_output_bytes
     )
-    proc_root_text = os.fspath(proc_root)
-    if not isinstance(proc_root_text, str) or not proc_root_text:
+    try:
+        proc_root_text = os.fspath(proc_root)
+    except Exception:
+        raise ValueError("INVALID_PROC_ROOT") from None
+    if (
+        not isinstance(proc_root_text, str)
+        or not proc_root_text
+        or "\0" in proc_root_text
+    ):
         raise ValueError("INVALID_PROC_ROOT")
+    try:
+        os.fsencode(proc_root_text)
+    except Exception:
+        raise ValueError("INVALID_PROC_ROOT") from None
     limits_dict = {
         key: getattr(normalized_limits, key) for key in _LIMIT_KEYS
     }

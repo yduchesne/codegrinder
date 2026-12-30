@@ -1328,14 +1328,26 @@ lock, schedules work or grants ownership, cleanup or workload-exit authority.
 `WORKTREE` and `CHECK_DIR` target directories and bounded positive limits no
 larger than the defaults: 2,000 elapsed milliseconds, 16,384 enumerated PIDs,
 4,096 retained records, 8 MiB total input bytes, 1 MiB compact-JSON output and
-64 inspected FD links per process. Invalid targets or limits raise
-`ValueError` before any proc read; caller target iterables, including repeats,
-are bounded by a count derived from the configured output capacity and reject
-excess before proc access. Caller limit and target-item mappings are checked by
-declared length and inspect at most the allowed key count plus one before any
-proc read, and normalized values are built only from validated keys. Production
-defaults read `/proc` with monotonic and
-UTC clocks; tests inject a proc root and deterministic clocks. The collector
+64 inspected FD links per process. Invalid targets or limits raise fixed,
+sanitized `ValueError` codes before any clock or proc read: malformed limits,
+caller limit-mapping protocol failures and accepted `ProcessAuditLimits` field
+access failures raise `INVALID_LIMIT`; target iterable creation or advancement
+failures and malformed target items, including mapping, accepted
+`ProcessAuditTarget` field and tuple/list access failures, raise
+`INVALID_TARGET` (with `INVALID_TARGET_KIND` for an unsupported kind); failed or
+unsupported target path conversion, absolute/canonical computation or filesystem
+encoding, and empty or NUL paths raise `INVALID_TARGET_PATH`; and failed or
+unsupported proc-root conversion or filesystem encoding, non-string, empty or
+NUL proc roots raise `INVALID_PROC_ROOT`. Caller exceptions never supply error
+text. Caller target iterables, including repeats, are bounded by a count derived
+from the configured output capacity and reject excess before proc access.
+Caller limit and target-item mappings are checked by declared length and inspect
+at most the allowed key count plus one before any proc read; caller Mapping
+length, iteration and lookup protocol failures map to the selected fixed error,
+and normalized values are built only from validated keys. Valid runtime proc
+read failures retain incomplete-evidence handling. Production defaults read
+`/proc` with monotonic and UTC clocks; tests inject a proc root and deterministic
+clocks. The collector
 reads only `/proc/sys/kernel/random/boot_id`, numeric `/proc/<pid>/stat`,
 `/proc/<pid>/status`, `/proc/<pid>/exe`, `/proc/<pid>/cwd` and bounded numeric
 `/proc/<pid>/fd` links. It never reads command lines, environments, sockets,
@@ -1422,8 +1434,9 @@ and rejects malformed, out-of-order, inconsistent or unsupported input with
 `ValueError`. Both comparison inputs and collector results pass the same
 strict validator, which validates in bounded order before any classification
 or copying: exact top-level shape and scalar types using ordinary JSON-shaped
-dictionary and list containers, fixed key sets checked by container type and
-cardinality before examining only the finite expected keys, declared limits,
+dictionary and list containers, fixed key sets checked by container type,
+exact cardinality and actual key types before membership against the finite
+expected-key set, then examining only those validated keys, declared limits,
 O(1) process/omission/target lengths, bounded nested record/reference/evidence
 cardinality and fixed ASCII scalar lengths, then identity, ordering, link,
 coverage and time consistency. Retained process counts must fit both

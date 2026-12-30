@@ -19,6 +19,7 @@ import pytest
 
 from codegrinder import recovery, resource_audit
 from codegrinder.resource_audit import (
+    ProcessAuditLimits,
     ProcessAuditTarget,
     _Omissions,
     collect_linux_processes,
@@ -3893,3 +3894,684 @@ def test_f3_caller_mappings_bound_keys_before_proc_access(tmp_path, monkeypatch)
     ]
     assert good_target.iterations == 2
     assert good_target.getitem_calls == 2
+
+
+# ---------------------------------------------------------------------------
+# F4: hostile comparison keys and sanitized caller protocol failures
+# ---------------------------------------------------------------------------
+
+
+_PROTOCOL_SECRET = "PROTOCOL-SECRET-MARKER"
+
+
+class _ProtocolError(RuntimeError):
+    pass
+
+
+class _EqualHashHostileKey:
+    def __init__(self, target: str, calls: list[tuple[str, str]]) -> None:
+        self._target = target
+        self._calls = calls
+
+    def __hash__(self) -> int:
+        return hash(self._target)
+
+    def __eq__(self, other: object) -> bool:
+        self._calls.append((self._target, type(other).__name__))
+        raise _ProtocolError(f"HOSTILE-EQUALITY-{_PROTOCOL_SECRET}")
+
+
+class _FailingMapping(Mapping):
+    def __init__(
+        self,
+        items,
+        *,
+        fail: str | None = None,
+        declared_len: int | None = None,
+        fail_key: str | None = None,
+    ) -> None:
+        self._items = list(items)
+        self._fail = fail
+        self._declared_len = len(self._items) if declared_len is None else declared_len
+        self._fail_key = fail_key
+        self.iterations = 0
+        self.getitem_calls = 0
+
+    def __len__(self) -> int:
+        if self._fail == "len":
+            raise _ProtocolError(f"MAPPING-LEN-{_PROTOCOL_SECRET}")
+        return self._declared_len
+
+    def __iter__(self):
+        if self._fail == "iter":
+            raise _ProtocolError(f"MAPPING-ITER-{_PROTOCOL_SECRET}")
+        if self._fail == "next":
+            def failing():
+                raise _ProtocolError(f"MAPPING-NEXT-{_PROTOCOL_SECRET}")
+                yield
+
+            return failing()
+
+        def iterating():
+            for key, _value in self._items:
+                self.iterations += 1
+                yield key
+
+        return iterating()
+
+    def __getitem__(self, key: str):
+        self.getitem_calls += 1
+        if self._fail == "getitem" and (
+            self._fail_key is None or key == self._fail_key
+        ):
+            raise _ProtocolError(f"MAPPING-GETITEM-{_PROTOCOL_SECRET}")
+        if self._fail == "stopiteration" and (
+            self._fail_key is None or key == self._fail_key
+        ):
+            raise StopIteration(f"MAPPING-LOOKUP-STOP-{_PROTOCOL_SECRET}")
+        return dict(self._items)[key]
+
+
+class _FailingTargets:
+    def __init__(self, fail: str, target: tuple[str, str]) -> None:
+        self._fail = fail
+        self._target = target
+        self.yielded = 0
+
+    def __iter__(self):
+        if self._fail == "iter":
+            raise _ProtocolError(f"TARGETS-ITER-{_PROTOCOL_SECRET}")
+        return self._iterate()
+
+    def _iterate(self):
+        self.yielded += 1
+        yield self._target
+        raise _ProtocolError(f"TARGETS-NEXT-{_PROTOCOL_SECRET}")
+
+
+class _FailingLimits(ProcessAuditLimits):
+    def __getattribute__(self, name: str):
+        if name == "max_pids":
+            raise _ProtocolError(f"LIMITS-FIELD-{_PROTOCOL_SECRET}")
+        return super().__getattribute__(name)
+
+
+class _FailingTargetPath(ProcessAuditTarget):
+    def __getattribute__(self, name: str):
+        if name == "path":
+            raise _ProtocolError(f"TARGET-PATH-FIELD-{_PROTOCOL_SECRET}")
+        return super().__getattribute__(name)
+
+
+class _FailingTargetKind(ProcessAuditTarget):
+    def __getattribute__(self, name: str):
+        if name == "kind":
+            raise _ProtocolError(f"TARGET-KIND-FIELD-{_PROTOCOL_SECRET}")
+        return super().__getattribute__(name)
+
+
+class _FailingTupleIter(tuple):
+    def __iter__(self):
+        raise _ProtocolError(f"TUPLE-ITER-{_PROTOCOL_SECRET}")
+
+
+class _FailingTupleLen(tuple):
+    def __len__(self):
+        raise _ProtocolError(f"TUPLE-LEN-{_PROTOCOL_SECRET}")
+
+
+class _FailingListIter(list):
+    def __iter__(self):
+        raise _ProtocolError(f"LIST-ITER-{_PROTOCOL_SECRET}")
+
+
+class _FailingListLen(list):
+    def __len__(self):
+        raise _ProtocolError(f"LIST-LEN-{_PROTOCOL_SECRET}")
+
+
+class _ThrowingPathLike(os.PathLike):
+    def __fspath__(self):
+        raise _ProtocolError(f"PATH-FSPATH-{_PROTOCOL_SECRET}")
+
+
+class _ValuePathLike(os.PathLike):
+    def __init__(self, value: object) -> None:
+        self._value = value
+
+    def __fspath__(self):
+        return self._value
+
+
+def _assert_pre_scan_rejection(
+    monkeypatch,
+    action,
+    *,
+    expected: str,
+    marker: str,
+) -> None:
+    touched: list[str] = []
+
+    def forbidden(name: str):
+        def inner(*args, **kwargs):
+            touched.append(name)
+            raise AssertionError(f"unexpected side effect: {name}")
+
+        return inner
+
+    def forbidden_clock():
+        touched.append("clock")
+        raise AssertionError("clock read before validation")
+
+    with monkeypatch.context() as context:
+        for name in (
+            "open",
+            "listdir",
+            "scandir",
+            "readlink",
+            "kill",
+            "killpg",
+            "remove",
+            "unlink",
+            "rename",
+            "replace",
+            "mkdir",
+            "rmdir",
+            "system",
+            "posix_spawn",
+        ):
+            if hasattr(resource_audit.os, name):
+                context.setattr(resource_audit.os, name, forbidden(name))
+        with pytest.raises(ValueError) as excinfo:
+            action(forbidden_clock)
+    assert type(excinfo.value) is ValueError
+    assert str(excinfo.value) == expected
+    assert marker not in str(excinfo.value)
+    assert marker not in repr(excinfo.value)
+    assert excinfo.value.__cause__ is None
+    assert touched == []
+
+
+def _assert_hostile_shape_rejected(
+    candidate: dict,
+    base: dict,
+    calls: list[tuple[str, str]],
+    monkeypatch,
+) -> None:
+    for candidate_first in (True, False):
+        if candidate_first:
+            before, after = candidate, base
+        else:
+            before, after = base, candidate
+        encoder_calls: list[object] = []
+        copied: list[object] = []
+        bounded_inputs: list[object] = []
+        touched: list[str] = []
+        real_dumps = json.dumps
+        real_deepcopy = copy.deepcopy
+        real_bounded = resource_audit._bounded_compact_json_size
+
+        def spy_dumps(value, *args, **kwargs):
+            encoder_calls.append(value)
+            return real_dumps(value, *args, **kwargs)
+
+        def spy_deepcopy(value, *args, **kwargs):
+            copied.append(value)
+            return real_deepcopy(value, *args, **kwargs)
+
+        def spy_bounded(value, max_bytes):
+            bounded_inputs.append(value)
+            return real_bounded(value, max_bytes)
+
+        def forbidden(name: str):
+            def inner(*args, **kwargs):
+                touched.append(name)
+                raise AssertionError("comparison validation must not read proc")
+
+            return inner
+
+        with monkeypatch.context() as context:
+            context.setattr(resource_audit.json, "dumps", spy_dumps)
+            context.setattr(resource_audit.copy, "deepcopy", spy_deepcopy)
+            context.setattr(
+                resource_audit, "_bounded_compact_json_size", spy_bounded
+            )
+            context.setattr(resource_audit.os, "open", forbidden("open"))
+            context.setattr(resource_audit.os, "listdir", forbidden("listdir"))
+            context.setattr(resource_audit.os, "scandir", forbidden("scandir"))
+            context.setattr(resource_audit.os, "readlink", forbidden("readlink"))
+            with pytest.raises(ValueError) as excinfo:
+                compare_process_observations(before, after)
+        assert type(excinfo.value) is ValueError
+        assert str(excinfo.value) == "INVALID_OBSERVATION"
+        assert _PROTOCOL_SECRET not in str(excinfo.value)
+        assert excinfo.value.__cause__ is None
+        assert calls == []
+        assert encoder_calls == []
+        assert copied == []
+        assert all(item is not candidate for item in bounded_inputs)
+        assert touched == []
+
+
+def test_f4_hostile_typed_keys_rejected_in_every_fixed_shape(
+    tmp_path, monkeypatch
+):
+    base = _f3_complete_observation(tmp_path)
+    positive = compare_process_observations(base, copy.deepcopy(base))
+    assert positive["coverage"] == "COMPLETE"
+    assert base["processes"][0]["target_references"]
+    assert base["processes"][0]["parent"] is not None
+    assert base["processes"][0]["group_leader"] is not None
+
+    partial = copy.deepcopy(base)
+    partial["coverage"] = "PARTIAL"
+    partial["omissions"] = [{"reason_code": "PID_VANISHED", "count": 1}]
+    assert (
+        compare_process_observations(partial, copy.deepcopy(partial))["coverage"]
+        == "PARTIAL"
+    )
+
+    shapes = (
+        ("top", base, "version", lambda candidate: candidate),
+        ("limits", base, "max_pids", lambda candidate: candidate["limits"]),
+        (
+            "process",
+            base,
+            "ppid",
+            lambda candidate: candidate["processes"][0],
+        ),
+        (
+            "parent",
+            base,
+            "start_ticks",
+            lambda candidate: candidate["processes"][0]["parent"],
+        ),
+        (
+            "group_leader",
+            base,
+            "pid",
+            lambda candidate: candidate["processes"][0]["group_leader"],
+        ),
+        (
+            "omission",
+            partial,
+            "reason_code",
+            lambda candidate: candidate["omissions"][0],
+        ),
+        (
+            "target",
+            base,
+            "digest",
+            lambda candidate: candidate["targets"][0],
+        ),
+        (
+            "reference",
+            base,
+            "evidence",
+            lambda candidate: candidate["processes"][0]["target_references"][0],
+        ),
+    )
+    for label, base_case, key, select in shapes:
+        candidate = copy.deepcopy(base_case)
+        calls: list[tuple[str, str]] = []
+        container = select(candidate)
+        value = container.pop(key)
+        container[_EqualHashHostileKey(key, calls)] = value
+        assert calls == [], label
+        _assert_hostile_shape_rejected(
+            candidate,
+            base_case,
+            calls,
+            monkeypatch,
+        )
+
+        wrong_key_candidate = copy.deepcopy(base_case)
+        wrong_container = select(wrong_key_candidate)
+        wrong_value = wrong_container.pop(key)
+        wrong_container[f"UNEXPECTED-{key}"] = wrong_value
+        _assert_hostile_shape_rejected(
+            wrong_key_candidate,
+            base_case,
+            [],
+            monkeypatch,
+        )
+
+
+def test_f4_caller_mapping_protocol_failures_are_sanitized(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "proc"
+    root.mkdir()
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    limit_items = [("max_pids", 8)]
+    target_items = [("kind", "WORKTREE"), ("path", str(worktree))]
+
+    for failure in ("len", "iter", "next", "getitem", "stopiteration"):
+        for label, expected, items, as_target in (
+            ("limit", "INVALID_LIMIT", limit_items, False),
+            ("target", "INVALID_TARGET", target_items, True),
+        ):
+            mapping = _FailingMapping(items, fail=failure)
+            if as_target:
+
+                def action(clock, m=mapping):
+                    return collect_linux_processes(
+                        [m],
+                        proc_root=root,
+                        monotonic_ns=clock,
+                        utc_now=clock,
+                    )
+
+            else:
+
+                def action(clock, m=mapping):
+                    return collect_linux_processes(
+                        [],
+                        m,
+                        proc_root=root,
+                        monotonic_ns=clock,
+                        utc_now=clock,
+                    )
+
+            _assert_pre_scan_rejection(
+                monkeypatch,
+                action,
+                expected=expected,
+                marker=_PROTOCOL_SECRET,
+            )
+            if failure in ("len", "iter", "next"):
+                assert mapping.iterations == 0, (label, failure)
+                assert mapping.getitem_calls == 0, (label, failure)
+            else:
+                assert mapping.iterations == 1, (label, failure)
+                assert mapping.getitem_calls == 1, (label, failure)
+
+    for fail_key in ("kind", "path"):
+        mapping = _FailingMapping(
+            target_items,
+            fail="stopiteration",
+            fail_key=fail_key,
+        )
+        _assert_pre_scan_rejection(
+            monkeypatch,
+            lambda clock, m=mapping: collect_linux_processes(
+                [m],
+                proc_root=root,
+                monotonic_ns=clock,
+                utc_now=clock,
+            ),
+            expected="INVALID_TARGET",
+            marker=_PROTOCOL_SECRET,
+        )
+        expected_calls = 1 if fail_key == "kind" else 2
+        assert mapping.getitem_calls == expected_calls
+
+    allowed_limit_items = [
+        (key, resource_audit._LIMIT_DEFAULTS[key])
+        for key in resource_audit._LIMIT_KEYS
+    ]
+    oversized_limits = _FailingMapping(
+        allowed_limit_items,
+        declared_len=len(resource_audit._LIMIT_KEYS) + 1,
+    )
+    _assert_pre_scan_rejection(
+        monkeypatch,
+        lambda clock: collect_linux_processes(
+            [],
+            oversized_limits,
+            proc_root=root,
+            monotonic_ns=clock,
+            utc_now=clock,
+        ),
+        expected="INVALID_LIMIT",
+        marker=_PROTOCOL_SECRET,
+    )
+    assert oversized_limits.iterations == 0
+    assert oversized_limits.getitem_calls == 0
+
+    oversized_target = _FailingMapping(
+        target_items + [("extra", 1)],
+        declared_len=len(resource_audit._TARGET_INPUT_KEYS) + 1,
+    )
+    _assert_pre_scan_rejection(
+        monkeypatch,
+        lambda clock: collect_linux_processes(
+            [oversized_target],
+            proc_root=root,
+            monotonic_ns=clock,
+            utc_now=clock,
+        ),
+        expected="INVALID_TARGET",
+        marker=_PROTOCOL_SECRET,
+    )
+    assert oversized_target.iterations == 0
+    assert oversized_target.getitem_calls == 0
+
+    lying_limits = _FailingMapping(
+        allowed_limit_items + [("extra", 1)],
+        declared_len=1,
+    )
+    _assert_pre_scan_rejection(
+        monkeypatch,
+        lambda clock: collect_linux_processes(
+            [],
+            lying_limits,
+            proc_root=root,
+            monotonic_ns=clock,
+            utc_now=clock,
+        ),
+        expected="INVALID_LIMIT",
+        marker=_PROTOCOL_SECRET,
+    )
+    assert lying_limits.iterations == len(resource_audit._LIMIT_KEYS) + 1
+    assert lying_limits.getitem_calls == len(resource_audit._LIMIT_KEYS)
+
+    lying_target = _FailingMapping(
+        target_items + [("extra", 1)],
+        declared_len=1,
+    )
+    _assert_pre_scan_rejection(
+        monkeypatch,
+        lambda clock: collect_linux_processes(
+            [lying_target],
+            proc_root=root,
+            monotonic_ns=clock,
+            utc_now=clock,
+        ),
+        expected="INVALID_TARGET",
+        marker=_PROTOCOL_SECRET,
+    )
+    assert lying_target.iterations == len(resource_audit._TARGET_INPUT_KEYS) + 1
+    assert lying_target.getitem_calls == len(resource_audit._TARGET_INPUT_KEYS)
+
+
+def test_f4_target_iterable_and_item_protocol_failures_are_sanitized(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "proc"
+    root.mkdir()
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    valid_target = ("WORKTREE", str(worktree))
+
+    for fail, expected_yielded in (("iter", 0), ("next", 1)):
+        targets = _FailingTargets(fail, valid_target)
+        _assert_pre_scan_rejection(
+            monkeypatch,
+            lambda clock, t=targets: collect_linux_processes(
+                t,
+                proc_root=root,
+                monotonic_ns=clock,
+                utc_now=clock,
+            ),
+            expected="INVALID_TARGET",
+            marker=_PROTOCOL_SECRET,
+        )
+        assert targets.yielded == expected_yielded
+
+    limits_failure = _FailingLimits()
+    _assert_pre_scan_rejection(
+        monkeypatch,
+        lambda clock: collect_linux_processes(
+            [],
+            limits_failure,
+            proc_root=root,
+            monotonic_ns=clock,
+            utc_now=clock,
+        ),
+        expected="INVALID_LIMIT",
+        marker=_PROTOCOL_SECRET,
+    )
+
+    for target in (
+        _FailingTargetPath("WORKTREE", str(worktree)),
+        _FailingTargetKind("WORKTREE", str(worktree)),
+        _FailingTupleIter(valid_target),
+        _FailingTupleLen(valid_target),
+        _FailingListIter(list(valid_target)),
+        _FailingListLen(list(valid_target)),
+    ):
+        _assert_pre_scan_rejection(
+            monkeypatch,
+            lambda clock, item=target: collect_linux_processes(
+                [item],
+                proc_root=root,
+                monotonic_ns=clock,
+                utc_now=clock,
+            ),
+            expected="INVALID_TARGET",
+            marker=_PROTOCOL_SECRET,
+        )
+
+
+def test_f4_path_normalization_failures_and_controls(tmp_path, monkeypatch):
+    root = tmp_path / "proc"
+    worktree = tmp_path / "worktree"
+    check_dir = tmp_path / "check"
+    worktree.mkdir()
+    check_dir.mkdir()
+    _make_boot(root)
+    _add_proc(
+        root,
+        10,
+        start="110",
+        cwd=str(worktree),
+        fds=(str(check_dir),),
+    )
+
+    def reject_target_path(path_value) -> None:
+        _assert_pre_scan_rejection(
+            monkeypatch,
+            lambda clock, p=path_value: collect_linux_processes(
+                [("WORKTREE", p)],
+                proc_root=root,
+                monotonic_ns=clock,
+                utc_now=clock,
+            ),
+            expected="INVALID_TARGET_PATH",
+            marker=_PROTOCOL_SECRET,
+        )
+
+    def reject_proc_root(proc_root_value) -> None:
+        _assert_pre_scan_rejection(
+            monkeypatch,
+            lambda clock, p=proc_root_value: collect_linux_processes(
+                [],
+                proc_root=p,
+                monotonic_ns=clock,
+                utc_now=clock,
+            ),
+            expected="INVALID_PROC_ROOT",
+            marker=_PROTOCOL_SECRET,
+        )
+
+    for bad_target in (
+        _ThrowingPathLike(),
+        _ValuePathLike(123),
+        _ValuePathLike(b"/tmp/bytes"),
+        "",
+        "/tmp/bad\0path",
+        "/tmp/\ud800",
+    ):
+        reject_target_path(bad_target)
+
+    for bad_root in (
+        _ThrowingPathLike(),
+        _ValuePathLike(123),
+        _ValuePathLike(b"/proc"),
+        b"/proc",
+        "",
+        "/proc\0bad",
+        "/proc/\ud800",
+    ):
+        reject_proc_root(bad_root)
+
+    def raise_marker(*args, **kwargs):
+        raise _ProtocolError(f"FSENCODE-{_PROTOCOL_SECRET}")
+
+    for attribute in ("abspath", "realpath"):
+        with monkeypatch.context() as context:
+            context.setattr(resource_audit.os.path, attribute, raise_marker)
+            reject_target_path(str(worktree))
+
+    with monkeypatch.context() as context:
+        context.setattr(
+            resource_audit.os.path,
+            "realpath",
+            lambda path_value: path_value + "/\ud800",
+        )
+        reject_target_path(str(worktree))
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "fsencode", raise_marker)
+        reject_target_path(str(worktree))
+
+    with monkeypatch.context() as context:
+        context.setattr(resource_audit.os, "fsencode", raise_marker)
+        reject_proc_root(str(root))
+
+    valid_limits = _FailingMapping([("max_pids", 8)])
+    valid_target_mapping = _FailingMapping(
+        [("kind", "WORKTREE"), ("path", str(worktree))]
+    )
+    observation = collect_linux_processes(
+        [
+            ProcessAuditTarget("WORKTREE", _ValuePathLike(str(worktree))),
+            ("CHECK_DIR", _ValuePathLike(str(check_dir))),
+            ["WORKTREE", str(worktree)],
+            valid_target_mapping,
+        ],
+        valid_limits,
+        proc_root=_ValuePathLike(str(root)),
+        monotonic_ns=lambda: 1000,
+        utc_now=lambda: UTC_TIME,
+    )
+    assert observation["coverage"] == "COMPLETE"
+    assert observation["limits"]["max_pids"] == 8
+    worktree_id = _target_digest("WORKTREE", worktree)
+    check_id = _target_digest("CHECK_DIR", check_dir)
+    assert observation["targets"] == [
+        {"kind": "CHECK_DIR", "digest": check_id},
+        {"kind": "WORKTREE", "digest": worktree_id},
+    ]
+    assert observation["processes"][0]["target_references"] == [
+        {"target_id": target_id, "evidence": evidence}
+        for target_id, evidence in sorted(
+            ((check_id, ["FD"]), (worktree_id, ["CWD"]))
+        )
+    ]
+    assert valid_limits.iterations == 1
+    assert valid_limits.getitem_calls == 1
+    assert valid_target_mapping.iterations == 2
+    assert valid_target_mapping.getitem_calls == 2
+
+    missing_root = tmp_path / "missing-proc"
+    missing = collect_linux_processes(
+        [],
+        proc_root=_ValuePathLike(str(missing_root)),
+        monotonic_ns=lambda: 1000,
+        utc_now=lambda: UTC_TIME,
+    )
+    assert missing["coverage"] == "UNAVAILABLE"
+    assert _omission_map(missing) == {"BOOT_ID_UNAVAILABLE": 1}
