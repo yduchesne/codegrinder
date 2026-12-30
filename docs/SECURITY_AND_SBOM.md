@@ -26,7 +26,8 @@ the commit; developers must resolve findings rather than bypass them.
 | pytest | Unit and mock-adapter integration tests | At least 85% statement+branch-aware coverage |
 
 The CI full-history scan reads `security/.gitleaksignore`, which contains
-**seven exact historical fingerprints**, all for proven non-secret values:
+only exact historical fingerprints for verified non-secret values.
+The following cases have been reviewed.
 
 - the synthetic redaction sentinel committed at
   `tests/test_fixture_lifecycle.py:41` in the frozen FIXTURE-02 candidate;
@@ -45,10 +46,21 @@ The CI full-history scan reads `security/.gitleaksignore`, which contains
 - the synthetic redaction-test sentinel at
   `tests/test_fixture_diagnostics.py:446` in the FIXTURE-06 candidate
   `48f741dc7c1ca060d4fbd9cb875f869b5c3a61bb`, which asserts that fixture
-  diagnostics never disclose test-only values; and
+  diagnostics never disclose test-only values;
 - the same reviewed synthetic redaction-test sentinel at
   `tests/test_fixture_standalone.py:65` in the merged FIXTURE-05-B commit
   `d00420cccb8359d21fb11da33094c283059594e9`.
+- The private receipt redaction test in the merged FIXTURE-06 commit
+  `9c61a4aab1e45b84667bc84c7b3164da1c2ec4a4` uses a synthetic value at
+  `tests/test_fixture_diagnostics.py:573`.
+- The full history includes FIXTURE-07-B commit
+  `1e9b780bf3161354b682ef8993e7c127b1caeea3`. The test at
+  `tests/test_fixture_runtime_gate.py:1413` injects synthetic assertion
+  text and checks its absence from output and retained artifacts.
+  The test at `tests/test_fixture_runtime_teardown.py:2636` supplies
+  a fake create acknowledgement and checks that the error, aggregate
+  and teardown evidence omit it. Both fingerprints apply only to the
+  reported `generic-api-key` match at the named line in that commit.
 
 None of these values is a credential. Each ignore entry is commit-, file-, line-,
 rule- and fingerprint-specific; no wildcard, file-wide, rule-wide or
