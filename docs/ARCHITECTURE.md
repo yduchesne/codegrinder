@@ -1494,13 +1494,17 @@ executable_resolver=None, monotonic=None)` validates the Linux observation and
 bounded positive limits (no larger than the defaults: 15,000 elapsed
 milliseconds, 128 records per resource kind, 512 links, 8 MiB aggregate command
 bytes, 1 MiB per command and 1 MiB compact-JSON output) before any Podman call.
-A missing local `podman` executable is reported as `runtime=ABSENT`,
-`coverage=NOT_APPLICABLE`, empty Podman/helper/link records and unchanged
-Linux coverage without spawning a command. Unsupported versions, non-rootless
-runtimes, launch or permission failures, nonzero queries, malformed output,
-timeouts, byte limits and truncated counts remain distinct `FAILED`,
-`INACCESSIBLE`, `TRUNCATED` or `PARTIAL` evidence with fixed reason codes;
-they are never converted into `ABSENT` or a complete empty result. Independent
+Only a successful executable lookup that finds no local `podman` executable is
+reported as `runtime=ABSENT`, `coverage=NOT_APPLICABLE`, empty
+Podman/helper/link records and unchanged Linux coverage without spawning a
+command; a failed or malformed lookup, or a callback invoked with an
+unsupported signature, raises the sanitized `EXECUTABLE_RESOLVE_FAILED` error
+without running a command and is never reported as absence. Unsupported
+versions, non-rootless runtimes, launch or permission failures, nonzero
+queries, malformed output, timeouts, byte limits and truncated counts remain
+distinct `FAILED`, `INACCESSIBLE`, `TRUNCATED` or `PARTIAL` evidence with fixed
+reason codes; they are never converted into `ABSENT` or a complete empty
+result. Independent
 query phases finish within the shared deadline and aggregate input bound even
 when another phase fails, and earlier successful records and omissions are
 retained.
@@ -1510,7 +1514,10 @@ Discovery executes only the fixed read-only argv forms `--version`,
 json`, `network ls --no-trunc --format json`, `volume ls --format json` and
 `container inspect --format json <full-id>` for at most the retained container
 limit through the existing minimal-environment, deadline-based runner (with a
-typed output-bound subclass preserving provider handling). Raw stdout, stderr,
+typed output-bound subclass preserving provider handling). That shared runner
+bounds stdout and stderr while draining them, kills and reaps the process
+group on the first stream overflow or deadline expiry, and never spools raw
+output to temporary files. Raw stdout, stderr,
 inspect objects, names, labels, port numbers, paths, images, configuration,
 environments, creation times, sockets and API access are discarded after
 projection. Whole JSON arrays and full 64-hex container/network IDs are

@@ -370,6 +370,224 @@ def test_t1_absent_empty_resolver_and_validation_before_podman(tmp_path):
         )
 
 
+class _NoCallRunner:
+    def run(self, argv, *, deadline):
+        raise AssertionError("runner must not be called")
+
+
+def test_default_resolver_true_absence_and_found_path(tmp_path, monkeypatch):
+    absent_linux = _make_linux(tmp_path, name="proc-default-absent")
+    absent_before = copy.deepcopy(absent_linux)
+    which_calls = []
+
+    def returns_none(name):
+        which_calls.append(name)
+        return None
+
+    monkeypatch.setattr(podman_audit.shutil, "which", returns_none)
+    absent = collect_podman_observation(
+        absent_linux,
+        runner=_NoCallRunner(),
+        executable_resolver=None,
+        monotonic=lambda: 0,
+    )
+    assert which_calls == ["podman"]
+    assert absent["runtime"] == "ABSENT"
+    assert absent["coverage"] == "NOT_APPLICABLE"
+    assert absent["omissions"] == []
+    assert absent["linux_coverage"] == "COMPLETE"
+    assert all(
+        entry["status"] == "NOT_APPLICABLE"
+        for entry in absent["phases"].values()
+    )
+    assert absent_linux == absent_before
+
+    found_linux = _make_linux(tmp_path, name="proc-default-found")
+    found_before = copy.deepcopy(found_linux)
+    found_calls = []
+
+    def returns_path(name):
+        found_calls.append(name)
+        return "/usr/bin/podman"
+
+    monkeypatch.setattr(podman_audit.shutil, "which", returns_path)
+    runner = FakeRunner()
+    runner.add_container(CID_A)
+    found = collect_podman_observation(
+        found_linux,
+        runner=runner,
+        executable_resolver=None,
+        monotonic=lambda: 0,
+    )
+    assert found_calls == ["podman"]
+    assert found["runtime"] == "AVAILABLE"
+    assert found["coverage"] == "COMPLETE"
+    assert runner.calls[0] == ("--version",)
+    assert found_linux == found_before
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [PermissionError(SECRET), RuntimeError(SECRET)],
+)
+def test_default_lookup_failure_is_not_reported_as_absence(
+    tmp_path, monkeypatch, failure
+):
+    linux = _make_linux(tmp_path)
+    before = copy.deepcopy(linux)
+    which_calls = []
+
+    def failing_which(name):
+        which_calls.append(name)
+        raise failure
+
+    monkeypatch.setattr(podman_audit.shutil, "which", failing_which)
+    with pytest.raises(ValueError) as caught:
+        collect_podman_observation(
+            linux,
+            runner=_NoCallRunner(),
+            executable_resolver=None,
+            monotonic=lambda: 0,
+        )
+    assert which_calls == ["podman"]
+    assert str(caught.value) == "EXECUTABLE_RESOLVE_FAILED"
+    assert SECRET not in str(caught.value)
+    assert SECRET not in repr(caught.value)
+    assert linux == before
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        3,
+        object(),
+        "",
+        "bad\0" + SECRET,
+        Path("/usr/bin/podman"),
+    ],
+)
+def test_default_lookup_malformed_result_is_not_absence(
+    tmp_path, monkeypatch, malformed
+):
+    linux = _make_linux(tmp_path)
+    before = copy.deepcopy(linux)
+    which_calls = []
+
+    def malformed_which(name):
+        which_calls.append(name)
+        return malformed
+
+    monkeypatch.setattr(podman_audit.shutil, "which", malformed_which)
+    with pytest.raises(ValueError) as caught:
+        collect_podman_observation(
+            linux,
+            runner=_NoCallRunner(),
+            executable_resolver=None,
+            monotonic=lambda: 0,
+        )
+    assert which_calls == ["podman"]
+    assert str(caught.value) == "EXECUTABLE_RESOLVE_FAILED"
+    assert SECRET not in str(caught.value)
+    assert linux == before
+
+
+def test_explicit_resolver_is_invoked_once_with_selected_arity(tmp_path):
+    linux = _make_linux(tmp_path)
+    before = copy.deepcopy(linux)
+
+    internal_calls = []
+
+    def raises_internal_type_error(*args):
+        internal_calls.append(args)
+        if args:
+            raise TypeError(SECRET)
+        return None
+
+    with pytest.raises(ValueError) as caught:
+        collect_podman_observation(
+            linux,
+            runner=_NoCallRunner(),
+            executable_resolver=raises_internal_type_error,
+            monotonic=lambda: 0,
+        )
+    assert internal_calls == [("podman",)]
+    assert str(caught.value) == "EXECUTABLE_RESOLVE_FAILED"
+    assert SECRET not in repr(caught.value)
+    assert linux == before
+
+    one_calls = []
+
+    def one_argument(name):
+        one_calls.append(name)
+        return None
+
+    one_obs = collect_podman_observation(
+        linux,
+        runner=_NoCallRunner(),
+        executable_resolver=one_argument,
+        monotonic=lambda: 0,
+    )
+    assert one_calls == ["podman"]
+    assert one_obs["runtime"] == "ABSENT"
+
+    zero_calls = []
+
+    def zero_arguments():
+        zero_calls.append("called")
+        return None
+
+    zero_obs = collect_podman_observation(
+        linux,
+        runner=_NoCallRunner(),
+        executable_resolver=zero_arguments,
+        monotonic=lambda: 0,
+    )
+    assert zero_calls == ["called"]
+    assert zero_obs["runtime"] == "ABSENT"
+    assert linux == before
+
+
+def test_explicit_resolver_unsupported_signature_fails_sanitized(tmp_path):
+    linux = _make_linux(tmp_path)
+    before = copy.deepcopy(linux)
+
+    class BadSignature:
+        def __call__(self, name):
+            raise AssertionError("must not be invoked")
+
+        @property
+        def __signature__(self):
+            raise ValueError(SECRET)
+
+    with pytest.raises(ValueError) as caught:
+        collect_podman_observation(
+            linux,
+            runner=_NoCallRunner(),
+            executable_resolver=BadSignature(),
+            monotonic=lambda: 0,
+        )
+    assert str(caught.value) == "EXECUTABLE_RESOLVE_FAILED"
+    assert SECRET not in repr(caught.value)
+
+    invoked = []
+
+    class NeedsTwoArguments:
+        def __call__(self, first, second):
+            invoked.append((first, second))
+            return None
+
+    with pytest.raises(ValueError) as caught:
+        collect_podman_observation(
+            linux,
+            runner=_NoCallRunner(),
+            executable_resolver=NeedsTwoArguments(),
+            monotonic=lambda: 0,
+        )
+    assert str(caught.value) == "EXECUTABLE_RESOLVE_FAILED"
+    assert invoked == []
+    assert linux == before
+
+
 # ---------------------------------------------------------------------------
 # T2: runtime/query failure taxonomy, bounds and continued phases
 # ---------------------------------------------------------------------------

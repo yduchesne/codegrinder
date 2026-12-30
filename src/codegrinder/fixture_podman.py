@@ -14,10 +14,10 @@ import os
 import platform
 import re
 import secrets
+import selectors
 import signal
 import stat
 import subprocess
-import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -149,6 +149,8 @@ class PodmanResult:
 class SubprocessPodmanRunner:
     """Run Podman with structured argv, a minimal environment and a deadline."""
 
+    _READ_CHUNK = 64 * 1024
+
     def __init__(
         self,
         *,
@@ -164,51 +166,126 @@ class SubprocessPodmanRunner:
         if not argv or any(type(item) is not str or not item for item in argv):
             raise _PodmanError("invalid command vector")
         try:
-            remaining = float(deadline) - float(self._clock())
+            started = float(self._clock())
+            deadline_value = float(deadline)
         except (TypeError, ValueError):
             raise _PodmanError("invalid deadline") from None
+        remaining = deadline_value - started
         if not remaining > 0:
             raise _PodmanTimeout("deadline exceeded")
         remaining = min(remaining, _MAX_COMMAND_SECONDS)
+        injected_deadline = started + remaining
+        real_deadline = time.monotonic() + remaining
         environment = {
             name: os.environ[name]
             for name in _PODMAN_ENV_ALLOWLIST
             if name in os.environ
         }
         try:
-            with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
-                try:
-                    process = subprocess.Popen(
-                        [self._executable, *argv],
-                        stdin=subprocess.DEVNULL,
-                        stdout=stdout_file,
-                        stderr=stderr_file,
-                        env=environment,
-                        cwd="/",
-                        close_fds=True,
-                        start_new_session=True,
-                    )
-                except PermissionError:
-                    raise _PodmanPermissionDenied(
-                        "command permission was denied"
-                    ) from None
-                except (OSError, ValueError):
-                    raise _PodmanError("command could not be started") from None
-                try:
-                    returncode = process.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    self._kill_and_reap(process)
-                    raise _PodmanTimeout("command exceeded its deadline") from None
-                except BaseException:
-                    self._kill_and_reap(process)
-                    raise
-                return PodmanResult(
-                    returncode,
-                    self._read_bounded(stdout_file),
-                    self._read_bounded(stderr_file),
+            process = subprocess.Popen(
+                [self._executable, *argv],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=environment,
+                cwd="/",
+                close_fds=True,
+                start_new_session=True,
+            )
+        except PermissionError:
+            raise _PodmanPermissionDenied(
+                "command permission was denied"
+            ) from None
+        except (OSError, ValueError):
+            raise _PodmanError("command could not be started") from None
+        selector = None
+        try:
+            stdout = process.stdout
+            stderr = process.stderr
+            if stdout is None or stderr is None:
+                raise _PodmanError("command output could not be read")
+            stdout_fd = stdout.fileno()
+            stderr_fd = stderr.fileno()
+            states = {
+                stdout_fd: bytearray(),
+                stderr_fd: bytearray(),
+            }
+            selector = selectors.DefaultSelector()
+            try:
+                for fd in states:
+                    os.set_blocking(fd, False)
+                    selector.register(fd, selectors.EVENT_READ)
+            except (OSError, ValueError):
+                raise _PodmanError("command output could not be read") from None
+            open_streams = len(states)
+            while open_streams:
+                remaining = self._deadline_remaining(
+                    injected_deadline, real_deadline
                 )
-        except OSError:
-            raise _PodmanError("command output could not be read") from None
+                if remaining <= 0:
+                    raise _PodmanTimeout("command exceeded its deadline")
+                try:
+                    events = selector.select(timeout=remaining)
+                except OSError:
+                    raise _PodmanError("command output could not be read") from None
+                for key, _ in events:
+                    buffer = states[key.fd]
+                    allowance = self._max_output - len(buffer) + 1
+                    request = max(1, min(self._READ_CHUNK, allowance))
+                    try:
+                        chunk = os.read(key.fd, request)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        raise _PodmanError(
+                            "command output could not be read"
+                        ) from None
+                    if not chunk:
+                        try:
+                            selector.unregister(key.fd)
+                        except (KeyError, ValueError):
+                            pass
+                        open_streams -= 1
+                        continue
+                    if len(buffer) + len(chunk) > self._max_output:
+                        raise _PodmanOutputLimit(
+                            "command output exceeded its bound"
+                        )
+                    buffer.extend(chunk)
+            remaining = self._deadline_remaining(injected_deadline, real_deadline)
+            if remaining <= 0:
+                raise _PodmanTimeout("command exceeded its deadline")
+            try:
+                returncode = process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                raise _PodmanTimeout("command exceeded its deadline") from None
+            return PodmanResult(
+                returncode,
+                bytes(states[stdout_fd]),
+                bytes(states[stderr_fd]),
+            )
+        except BaseException:
+            self._kill_and_reap(process)
+            raise
+        finally:
+            if selector is not None:
+                try:
+                    selector.close()
+                except OSError:
+                    pass
+            self._close_pipes(process)
+
+    def _deadline_remaining(
+        self, injected_deadline: float, real_deadline: float
+    ) -> float:
+        try:
+            now = float(self._clock())
+        except (TypeError, ValueError):
+            raise _PodmanError("invalid deadline") from None
+        remaining = min(injected_deadline - now, real_deadline - time.monotonic())
+        if not remaining > 0:
+            return 0.0
+        return remaining
 
     @staticmethod
     def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
@@ -224,15 +301,14 @@ class SubprocessPodmanRunner:
         except BaseException:
             pass
 
-    def _read_bounded(self, stream: object) -> bytes:
-        try:
-            stream.seek(0)  # type: ignore[attr-defined]
-            data = stream.read(self._max_output + 1)  # type: ignore[attr-defined]
-        except OSError:
-            raise _PodmanError("command output could not be read") from None
-        if len(data) > self._max_output:
-            raise _PodmanOutputLimit("command output exceeded its bound")
-        return data
+    @staticmethod
+    def _close_pipes(process: subprocess.Popen[bytes]) -> None:
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 # ---------------------------------------------------------------------------

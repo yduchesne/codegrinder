@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -437,8 +438,12 @@ def _default_executable_resolver() -> str | None:
     try:
         found = shutil.which("podman")
     except Exception:
+        raise ValueError("EXECUTABLE_RESOLVE_FAILED") from None
+    if found is None:
         return None
-    return found if isinstance(found, str) and found else None
+    if type(found) is not str or not found or "\0" in found:
+        raise ValueError("EXECUTABLE_RESOLVE_FAILED") from None
+    return found
 
 
 def _resolve_executable(resolver: object) -> str | None:
@@ -447,10 +452,21 @@ def _resolve_executable(resolver: object) -> str | None:
     if not callable(resolver):
         raise ValueError("INVALID_RESOLVER")
     try:
+        signature = inspect.signature(resolver)
+    except Exception:
+        raise ValueError("EXECUTABLE_RESOLVE_FAILED") from None
+    try:
+        signature.bind("podman")
+    except Exception:
         try:
-            value = resolver("podman")  # type: ignore[call-arg]
-        except TypeError:
-            value = resolver()  # type: ignore[call-arg]
+            signature.bind()
+        except Exception:
+            raise ValueError("EXECUTABLE_RESOLVE_FAILED") from None
+        arguments: tuple[object, ...] = ()
+    else:
+        arguments = ("podman",)
+    try:
+        value = resolver(*arguments)
     except Exception:
         raise ValueError("EXECUTABLE_RESOLVE_FAILED") from None
     if value is None:

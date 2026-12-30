@@ -3225,6 +3225,235 @@ def test_runner_enforces_deadline_and_output_bounds():
     assert success.run(["-c", "printf ok"], deadline=time.monotonic() + 5).stdout == b"ok"
 
 
+def _read_recorded_pid(path: Path) -> int:
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            text = path.read_text().strip()
+        except FileNotFoundError:
+            text = ""
+        if text:
+            return int(text)
+        time.sleep(0.01)
+    raise AssertionError("child did not record its pid")
+
+
+def _assert_process_reaped(pid: int, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not Path(f"/proc/{pid}").exists():
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"process {pid} was not reaped")
+
+
+@pytest.mark.parametrize(
+    "script,expected_stdout,expected_stderr",
+    [
+        ("exit 0", b"", b""),
+        ("printf 1234", b"1234", b""),
+        ("printf 1234 >&2", b"", b"1234"),
+        ("printf ab; printf cd >&2; printf ef", b"abef", b"cd"),
+    ],
+)
+def test_runner_returns_bounded_streams(
+    script, expected_stdout, expected_stderr
+):
+    runner = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh", max_output_bytes=4
+    )
+    result = runner.run(
+        ["-c", script], deadline=time.monotonic() + 5
+    )
+    assert result.returncode == 0
+    assert result.stdout == expected_stdout
+    assert result.stderr == expected_stderr
+
+
+def test_runner_preserves_nonzero_status_and_bounded_output():
+    runner = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh", max_output_bytes=10
+    )
+    result = runner.run(
+        ["-c", "printf out; printf err >&2; exit 7"],
+        deadline=time.monotonic() + 5,
+    )
+    assert result.returncode == 7
+    assert result.stdout == b"out"
+    assert result.stderr == b"err"
+
+
+@pytest.mark.parametrize(
+    "emit",
+    ["printf secret-runner-sentinel-9c1", "printf secret-runner-sentinel-9c1 >&2"],
+)
+def test_runner_detects_overflow_before_delayed_exit_and_reaps(tmp_path, emit):
+    pid_path = tmp_path / "child.pid"
+    script = f'echo $$ > "$1"; {emit}; sleep 5'
+    runner = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh", max_output_bytes=1
+    )
+    started = time.monotonic()
+    with pytest.raises(fixture_podman._PodmanOutputLimit) as caught:
+        runner.run(
+            ["-c", script, "sh", str(pid_path)],
+            deadline=time.monotonic() + 3.0,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0
+    assert str(caught.value) == "command output exceeded its bound"
+    assert "secret-runner-sentinel-9c1" not in str(caught.value)
+    assert "secret-runner-sentinel-9c1" not in repr(caught.value)
+    _assert_process_reaped(_read_recorded_pid(pid_path))
+
+
+def test_runner_timeout_without_overflow_reaps_and_is_distinct(tmp_path):
+    pid_path = tmp_path / "child.pid"
+    runner = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh", max_output_bytes=16
+    )
+    started = time.monotonic()
+    with pytest.raises(fixture_podman._PodmanTimeout) as caught:
+        runner.run(
+            ["-c", 'echo $$ > "$1"; sleep 5', "sh", str(pid_path)],
+            deadline=time.monotonic() + 0.4,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.0
+    assert str(caught.value) == "command exceeded its deadline"
+    _assert_process_reaped(_read_recorded_pid(pid_path))
+
+
+def test_runner_real_elapsed_ceiling_with_frozen_injected_clock(tmp_path):
+    pid_path = tmp_path / "child.pid"
+    runner = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh",
+        clock=lambda: 0.0,
+        max_output_bytes=16,
+    )
+    started = time.monotonic()
+    with pytest.raises(fixture_podman._PodmanTimeout):
+        runner.run(
+            ["-c", 'echo $$ > "$1"; sleep 5', "sh", str(pid_path)],
+            deadline=0.35,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.0
+    _assert_process_reaped(_read_recorded_pid(pid_path))
+
+
+def test_runner_injected_deadline_is_enforced_during_drain(tmp_path):
+    pid_path = tmp_path / "child.pid"
+    readings = [10.0, 10.0]
+
+    def advancing_clock():
+        if readings:
+            return readings.pop(0)
+        return 20.0
+
+    runner = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh",
+        clock=advancing_clock,
+        max_output_bytes=16,
+    )
+    started = time.monotonic()
+    with pytest.raises(fixture_podman._PodmanTimeout):
+        runner.run(
+            ["-c", 'echo $$ > "$1"; printf x; sleep 5', "sh", str(pid_path)],
+            deadline=15.0,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0
+    _assert_process_reaped(_read_recorded_pid(pid_path))
+
+
+def test_runner_timeout_terminates_process_group_holding_pipes(tmp_path):
+    parent_path = tmp_path / "parent.pid"
+    child_path = tmp_path / "child.pid"
+    script = (
+        'echo $$ > "$1"; '
+        'sleep 5 & '
+        'echo $! > "$2"; '
+        'exit 0'
+    )
+    runner = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh", max_output_bytes=16
+    )
+    started = time.monotonic()
+    with pytest.raises(fixture_podman._PodmanTimeout):
+        runner.run(
+            ["-c", script, "sh", str(parent_path), str(child_path)],
+            deadline=time.monotonic() + 0.4,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.0
+    parent_pid = _read_recorded_pid(parent_path)
+    child_pid = _read_recorded_pid(child_path)
+    assert parent_pid != child_pid
+    _assert_process_reaped(parent_pid)
+    _assert_process_reaped(child_pid)
+
+
+def test_runner_overflow_terminates_process_group_descendant(tmp_path):
+    parent_path = tmp_path / "parent.pid"
+    child_path = tmp_path / "child.pid"
+    script = (
+        'echo $$ > "$1"; '
+        '(printf secret-runner-sentinel-9c1; sleep 5) & '
+        'echo $! > "$2"; '
+        'wait'
+    )
+    runner = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh", max_output_bytes=1
+    )
+    started = time.monotonic()
+    with pytest.raises(fixture_podman._PodmanOutputLimit) as caught:
+        runner.run(
+            ["-c", script, "sh", str(parent_path), str(child_path)],
+            deadline=time.monotonic() + 3.0,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0
+    assert "secret-runner-sentinel-9c1" not in repr(caught.value)
+    parent_pid = _read_recorded_pid(parent_path)
+    child_pid = _read_recorded_pid(child_path)
+    assert parent_pid != child_pid
+    _assert_process_reaped(parent_pid)
+    _assert_process_reaped(child_pid)
+
+
+def test_runner_never_spools_output_to_temporary_files(monkeypatch):
+    import tempfile
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("temporary output spool must not be used")
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", forbidden)
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", forbidden)
+    monkeypatch.setattr(tempfile, "mkstemp", forbidden)
+    runner = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh", max_output_bytes=16
+    )
+    result = runner.run(
+        ["-c", "printf ok"], deadline=time.monotonic() + 5
+    )
+    assert result.stdout == b"ok"
+
+
+def test_runner_permission_denied_and_launch_errors_unchanged(tmp_path):
+    with pytest.raises(fixture_podman._PodmanPermissionDenied) as denied:
+        fixture_podman.SubprocessPodmanRunner(executable=str(tmp_path)).run(
+            ["x"], deadline=time.monotonic() + 5
+        )
+    assert str(denied.value) == "command permission was denied"
+    with pytest.raises(fixture_podman._PodmanError) as launch:
+        fixture_podman.SubprocessPodmanRunner(
+            executable="/does/not/exist"
+        ).run(["x"], deadline=time.monotonic() + 5)
+    assert type(launch.value) is fixture_podman._PodmanError
+    assert str(launch.value) == "command could not be started"
+
+
 def _helper_authority(tmp_path: Path):
     repo = make_repo(tmp_path)
     spec, context = make_context(repo, tmp_path / "helper")
