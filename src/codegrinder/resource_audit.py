@@ -398,9 +398,13 @@ def _format_utc(moment: datetime) -> str:
 def _read_utc_now(utc_now: Callable[[], datetime]) -> str:
     try:
         moment = utc_now()
+        formatted = _format_utc(moment)
+        if type(formatted) is not str:
+            raise ValueError("INVALID_OBSERVATION")
+        _parse_utc(formatted)
     except Exception:
         raise _InvalidClockValue("INVALID_CLOCK_VALUE") from None
-    return _format_utc(moment)
+    return formatted
 
 
 def _read_monotonic_ns(monotonic_ns: Callable[[], int]) -> int:
@@ -455,6 +459,8 @@ def _bounded_mapping_values(
         raise ValueError(error) from None
     if declared_length > len(allowed_keys):
         raise ValueError(error)
+    if exact and declared_length != len(allowed_keys):
+        raise ValueError(error)
     try:
         iterator = iter(mapping)
     except Exception:
@@ -469,14 +475,18 @@ def _bounded_mapping_values(
         except Exception:
             raise ValueError(error) from None
         inspected += 1
-        if inspected > len(allowed_keys):
+        if inspected > declared_length or inspected > len(allowed_keys):
             raise ValueError(error)
         if type(key) is not str or key not in allowed_keys:
+            raise ValueError(error)
+        if key in values:
             raise ValueError(error)
         try:
             values[key] = mapping[key]
         except Exception:
             raise ValueError(error) from None
+    if inspected != declared_length or len(values) != inspected:
+        raise ValueError(error)
     if exact and len(values) != len(allowed_keys):
         raise ValueError(error)
     return values

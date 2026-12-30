@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -3842,8 +3842,9 @@ def test_f3_caller_mappings_bound_keys_before_proc_access(tmp_path, monkeypatch)
     with pytest.raises(ValueError) as excinfo:
         with_no_proc_reads(lambda: _collect(root, limits=lying_limits))
     assert str(excinfo.value) == "INVALID_LIMIT"
-    assert lying_limits.iterations == len(resource_audit._LIMIT_KEYS) + 1
-    assert lying_limits.getitem_calls <= len(resource_audit._LIMIT_KEYS)
+    # The second yielded key exceeds the declared length and is never looked up.
+    assert lying_limits.iterations == 2
+    assert lying_limits.getitem_calls == 1
     assert touched == []
 
     oversized_target = _CountingMapping(target_data)
@@ -3858,8 +3859,9 @@ def test_f3_caller_mappings_bound_keys_before_proc_access(tmp_path, monkeypatch)
     with pytest.raises(ValueError) as excinfo:
         with_no_proc_reads(lambda: _collect(root, [lying_target]))
     assert str(excinfo.value) == "INVALID_TARGET"
-    assert lying_target.iterations == 3
-    assert lying_target.getitem_calls == 2
+    # Exact target mappings with a wrong declared length reject before traversal.
+    assert lying_target.iterations == 0
+    assert lying_target.getitem_calls == 0
     assert touched == []
 
     missing_target = _CountingMapping(
@@ -4364,8 +4366,8 @@ def test_f4_caller_mapping_protocol_failures_are_sanitized(
         expected="INVALID_LIMIT",
         marker=_PROTOCOL_SECRET,
     )
-    assert lying_limits.iterations == len(resource_audit._LIMIT_KEYS) + 1
-    assert lying_limits.getitem_calls == len(resource_audit._LIMIT_KEYS)
+    assert lying_limits.iterations == 2
+    assert lying_limits.getitem_calls == 1
 
     lying_target = _FailingMapping(
         target_items + [("extra", 1)],
@@ -4382,8 +4384,8 @@ def test_f4_caller_mapping_protocol_failures_are_sanitized(
         expected="INVALID_TARGET",
         marker=_PROTOCOL_SECRET,
     )
-    assert lying_target.iterations == len(resource_audit._TARGET_INPUT_KEYS) + 1
-    assert lying_target.getitem_calls == len(resource_audit._TARGET_INPUT_KEYS)
+    assert lying_target.iterations == 0
+    assert lying_target.getitem_calls == 0
 
 
 def test_f4_target_iterable_and_item_protocol_failures_are_sanitized(
@@ -4575,3 +4577,553 @@ def test_f4_path_normalization_failures_and_controls(tmp_path, monkeypatch):
     )
     assert missing["coverage"] == "UNAVAILABLE"
     assert _omission_map(missing) == {"BOOT_ID_UNAVAILABLE": 1}
+
+
+# ---------------------------------------------------------------------------
+# Review-5: shared UTC clock boundary and Mapping cardinality consistency
+# ---------------------------------------------------------------------------
+
+
+_CLOCK_SECRET = "CLOCK-SECRET-MARKER"
+_FORBIDDEN_OS_NAMES = (
+    "open",
+    "listdir",
+    "scandir",
+    "readlink",
+    "kill",
+    "killpg",
+    "remove",
+    "unlink",
+    "rename",
+    "replace",
+    "mkdir",
+    "rmdir",
+    "system",
+    "posix_spawn",
+)
+_CONTROL_OS_NAMES = (
+    "kill",
+    "killpg",
+    "remove",
+    "unlink",
+    "rename",
+    "replace",
+    "mkdir",
+    "rmdir",
+    "system",
+    "posix_spawn",
+)
+
+
+def _forbid_os_effects(context, touched: list[str], names) -> None:
+    def forbidden(name: str):
+        def inner(*args, **kwargs):
+            touched.append(name)
+            raise AssertionError(f"unexpected side effect: {name}")
+
+        return inner
+
+    for name in names:
+        if hasattr(resource_audit.os, name):
+            context.setattr(resource_audit.os, name, forbidden(name))
+
+
+class _InstrumentedMapping(Mapping):
+    def __init__(self, items, *, declared_len: int | None = None) -> None:
+        self._items = list(items)
+        self._declared_len = (
+            len(self._items) if declared_len is None else declared_len
+        )
+        self.len_calls = 0
+        self.iterations = 0
+        self.getitem_calls = 0
+
+    def __len__(self) -> int:
+        self.len_calls += 1
+        return self._declared_len
+
+    def __iter__(self):
+        for key, _value in self._items:
+            self.iterations += 1
+            yield key
+
+    def __getitem__(self, key: str):
+        self.getitem_calls += 1
+        for candidate, value in self._items:
+            if candidate == key:
+                return value
+        raise KeyError(f"{_PROTOCOL_SECRET}:{key}")
+
+
+def test_fixup5_f1_utc_conversion_formatting_and_validation_share_clock_error(
+    tmp_path, monkeypatch
+):
+    root, worktree = _complete_root(tmp_path)
+    offset_moment = datetime(
+        2025,
+        1,
+        2,
+        4,
+        4,
+        5,
+        123456,
+        tzinfo=timezone(timedelta(hours=1)),
+    )
+    before = collect_linux_processes(
+        [("WORKTREE", str(worktree))],
+        proc_root=root,
+        monotonic_ns=_constant_clock(0),
+        utc_now=_constant_clock(offset_moment),
+    )
+    assert before["started_utc"] == "2025-01-02T03:04:05.123456Z"
+    assert before["ended_utc"] == "2025-01-02T03:04:05.123456Z"
+
+    class _WellBehavedDateTime(datetime):
+        pass
+
+    after_moment = _WellBehavedDateTime(
+        2025,
+        1,
+        2,
+        5,
+        4,
+        6,
+        123456,
+        tzinfo=timezone(timedelta(hours=2)),
+    )
+    after = collect_linux_processes(
+        [("WORKTREE", str(worktree))],
+        proc_root=root,
+        monotonic_ns=_constant_clock(1_000_000),
+        utc_now=_constant_clock(after_moment),
+    )
+    assert after["started_utc"] == "2025-01-02T03:04:06.123456Z"
+    assert after["ended_utc"] == "2025-01-02T03:04:06.123456Z"
+    comparison = compare_process_observations(before, after)
+    assert comparison["version"] == 1
+    assert comparison["coverage"] == "COMPLETE"
+    assert set(comparison["surviving"]) == {
+        _identity_key(record) for record in before["processes"]
+    }
+
+    boundary = datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=1)))
+    returned: list[bool] = []
+
+    def boundary_initial_clock():
+        returned.append(True)
+        return boundary
+
+    touched: list[str] = []
+    with monkeypatch.context() as context:
+        _forbid_os_effects(context, touched, _FORBIDDEN_OS_NAMES)
+        with pytest.raises(ValueError) as initial_error:
+            collect_linux_processes(
+                [("WORKTREE", str(worktree))],
+                proc_root=root,
+                monotonic_ns=_constant_clock(0),
+                utc_now=boundary_initial_clock,
+            )
+    assert returned == [True]
+    assert str(initial_error.value) == "INVALID_CLOCK_VALUE"
+    assert initial_error.value.__cause__ is None
+    assert "date value out of range" not in repr(initial_error.value)
+    assert _CLOCK_SECRET not in str(initial_error.value)
+    assert touched == []
+
+    calls = [0]
+
+    def boundary_terminal_clock():
+        calls[0] += 1
+        return UTC_TIME if calls[0] == 1 else boundary
+
+    reads: list[str] = []
+    real_open = os.open
+
+    def counting_open(path, *args, **kwargs):
+        reads.append(os.fspath(path))
+        return real_open(path, *args, **kwargs)
+
+    control_touched: list[str] = []
+    with monkeypatch.context() as context:
+        _forbid_os_effects(context, control_touched, _CONTROL_OS_NAMES)
+        context.setattr(resource_audit.os, "open", counting_open)
+        with pytest.raises(ValueError) as terminal_error:
+            collect_linux_processes(
+                [("WORKTREE", str(worktree))],
+                proc_root=root,
+                monotonic_ns=_constant_clock(0),
+                utc_now=boundary_terminal_clock,
+            )
+    assert calls[0] == 2
+    assert reads
+    assert str(terminal_error.value) == "INVALID_CLOCK_VALUE"
+    assert terminal_error.value.__cause__ is None
+    assert "date value out of range" not in repr(terminal_error.value)
+    assert control_touched == []
+
+    class _TimezoneRaisingDateTime(datetime):
+        calls: list[str] = []
+
+        @property
+        def tzinfo(self):
+            type(self).calls.append("tzinfo")
+            raise RuntimeError(f"TZ-{_CLOCK_SECRET}")
+
+    class _ConversionRaisingDateTime(datetime):
+        calls: list[str] = []
+
+        def astimezone(self, tz=None):
+            type(self).calls.append("astimezone")
+            raise RuntimeError(f"CONVERSION-{_CLOCK_SECRET}")
+
+    class _FormattingDateTime(datetime):
+        def astimezone(self, tz=None):
+            self.calls.append("astimezone")
+            return self
+
+        def strftime(self, fmt):
+            self.calls.append("strftime")
+            return self.result
+
+    class _StringSubclass(str):
+        pass
+
+    def make_formatting_moment(result):
+        moment = _FormattingDateTime(2025, 1, 2, 3, 4, 5, 123456, tzinfo=UTC)
+        moment.result = result
+        moment.calls = []
+        return moment
+
+    def expect_subtype_rejected(moment, calls_trace, expected_member: str) -> None:
+        def clock():
+            calls_trace.append("callback")
+            return moment
+
+        touched_subtype: list[str] = []
+        with monkeypatch.context() as context:
+            _forbid_os_effects(
+                context,
+                touched_subtype,
+                _FORBIDDEN_OS_NAMES,
+            )
+            with pytest.raises(ValueError) as subtype_error:
+                collect_linux_processes(
+                    [("WORKTREE", str(worktree))],
+                    proc_root=root,
+                    monotonic_ns=_constant_clock(0),
+                    utc_now=clock,
+                )
+        assert str(subtype_error.value) == "INVALID_CLOCK_VALUE"
+        assert subtype_error.value.__cause__ is None
+        assert _CLOCK_SECRET not in str(subtype_error.value)
+        assert "BAD-CLOCK-OUTPUT" not in str(subtype_error.value)
+        assert calls_trace[0] == "callback"
+        assert expected_member in calls_trace
+        assert touched_subtype == []
+
+    _TimezoneRaisingDateTime.calls = []
+    tz_moment = _TimezoneRaisingDateTime(
+        2025,
+        1,
+        2,
+        3,
+        4,
+        5,
+        123456,
+        tzinfo=UTC,
+    )
+    expect_subtype_rejected(
+        tz_moment,
+        _TimezoneRaisingDateTime.calls,
+        "tzinfo",
+    )
+
+    _ConversionRaisingDateTime.calls = []
+    conversion_moment = _ConversionRaisingDateTime(
+        2025,
+        1,
+        2,
+        3,
+        4,
+        5,
+        123456,
+        tzinfo=UTC,
+    )
+    expect_subtype_rejected(
+        conversion_moment,
+        _ConversionRaisingDateTime.calls,
+        "astimezone",
+    )
+
+    malformed = make_formatting_moment("BAD-CLOCK-OUTPUT")
+    expect_subtype_rejected(malformed, malformed.calls, "strftime")
+    assert malformed.calls == ["callback", "astimezone", "strftime"]
+
+    oversized = make_formatting_moment("2025-01-02T03:04:05.123456Z" + "0" * 200)
+    expect_subtype_rejected(oversized, oversized.calls, "strftime")
+
+    str_subclass = make_formatting_moment(
+        _StringSubclass("2025-01-02T03:04:05.123456Z")
+    )
+    expect_subtype_rejected(str_subclass, str_subclass.calls, "strftime")
+
+    terminal_moment = make_formatting_moment("BAD-CLOCK-OUTPUT")
+    terminal_calls = [0]
+
+    def terminal_formatting_clock():
+        terminal_calls[0] += 1
+        terminal_moment.calls.append("callback")
+        if terminal_calls[0] == 1:
+            return UTC_TIME
+        return terminal_moment
+
+    terminal_reads: list[str] = []
+
+    def terminal_counting_open(path, *args, **kwargs):
+        terminal_reads.append(os.fspath(path))
+        return real_open(path, *args, **kwargs)
+
+    terminal_control_touched: list[str] = []
+    with monkeypatch.context() as context:
+        _forbid_os_effects(
+            context,
+            terminal_control_touched,
+            _CONTROL_OS_NAMES,
+        )
+        context.setattr(resource_audit.os, "open", terminal_counting_open)
+        with pytest.raises(ValueError) as terminal_format_error:
+            collect_linux_processes(
+                [("WORKTREE", str(worktree))],
+                proc_root=root,
+                monotonic_ns=_constant_clock(0),
+                utc_now=terminal_formatting_clock,
+            )
+    assert terminal_calls[0] == 2
+    assert terminal_reads
+    assert terminal_control_touched == []
+    assert str(terminal_format_error.value) == "INVALID_CLOCK_VALUE"
+    assert terminal_format_error.value.__cause__ is None
+    assert terminal_moment.calls == [
+        "callback",
+        "callback",
+        "astimezone",
+        "strftime",
+    ]
+
+
+def test_fixup5_f2_mapping_cardinality_is_reconciled_before_use(
+    tmp_path, monkeypatch
+):
+    root, worktree = _complete_root(tmp_path)
+    all_limit_items = [
+        (key, resource_audit._LIMIT_DEFAULTS[key])
+        for key in resource_audit._LIMIT_KEYS
+    ]
+
+    zero_limits = _InstrumentedMapping([], declared_len=0)
+    zero_observation = _collect(root, limits=zero_limits)
+    assert zero_observation["limits"]["max_pids"] == resource_audit.DEFAULT_MAX_PIDS
+    assert zero_observation["limits"]["max_records"] == (
+        resource_audit.DEFAULT_MAX_RECORDS
+    )
+    assert zero_limits.len_calls == 1
+    assert zero_limits.iterations == 0
+    assert zero_limits.getitem_calls == 0
+
+    one_limit = _InstrumentedMapping([("max_pids", 8)], declared_len=1)
+    one_observation = _collect(root, limits=one_limit)
+    assert one_observation["limits"]["max_pids"] == 8
+    assert one_observation["limits"]["max_output_bytes"] == (
+        resource_audit.DEFAULT_MAX_OUTPUT_BYTES
+    )
+    assert one_limit.len_calls == 1
+    assert one_limit.iterations == 1
+    assert one_limit.getitem_calls == 1
+
+    exact_limits = _InstrumentedMapping(
+        all_limit_items,
+        declared_len=len(resource_audit._LIMIT_KEYS),
+    )
+    exact_observation = _collect(root, limits=exact_limits)
+    assert exact_observation["limits"] == resource_audit._LIMIT_DEFAULTS
+    assert exact_limits.len_calls == 1
+    assert exact_limits.iterations == len(resource_audit._LIMIT_KEYS)
+    assert exact_limits.getitem_calls == len(resource_audit._LIMIT_KEYS)
+
+    valid_target = _InstrumentedMapping(
+        [("kind", "WORKTREE"), ("path", str(worktree))],
+        declared_len=2,
+    )
+    repeated_target = _InstrumentedMapping(
+        [("kind", "WORKTREE"), ("path", str(worktree))],
+        declared_len=2,
+    )
+    target_observation = _collect(
+        root,
+        [
+            valid_target,
+            repeated_target,
+            ("WORKTREE", str(worktree)),
+        ],
+    )
+    assert target_observation["targets"] == [
+        {
+            "kind": "WORKTREE",
+            "digest": _target_digest("WORKTREE", worktree),
+        }
+    ]
+    for mapping in (valid_target, repeated_target):
+        assert mapping.len_calls == 1
+        assert mapping.iterations == 2
+        assert mapping.getitem_calls == 2
+
+    def reject_limits(
+        mapping: _InstrumentedMapping,
+        expected_iterations: int,
+        expected_lookups: int,
+    ) -> None:
+        _assert_pre_scan_rejection(
+            monkeypatch,
+            lambda clock, m=mapping: collect_linux_processes(
+                [],
+                m,
+                proc_root=root,
+                monotonic_ns=clock,
+                utc_now=clock,
+            ),
+            expected="INVALID_LIMIT",
+            marker=_PROTOCOL_SECRET,
+        )
+        assert mapping.len_calls == 1
+        assert mapping.iterations == expected_iterations
+        assert mapping.iterations <= len(resource_audit._LIMIT_KEY_SET) + 1
+        assert mapping.getitem_calls == expected_lookups
+
+    def reject_target(
+        mapping: _InstrumentedMapping,
+        expected_iterations: int,
+        expected_lookups: int,
+    ) -> None:
+        _assert_pre_scan_rejection(
+            monkeypatch,
+            lambda clock, m=mapping: collect_linux_processes(
+                [m],
+                proc_root=root,
+                monotonic_ns=clock,
+                utc_now=clock,
+            ),
+            expected="INVALID_TARGET",
+            marker=_PROTOCOL_SECRET,
+        )
+        assert mapping.len_calls == 1
+        assert mapping.iterations == expected_iterations
+        assert mapping.iterations <= len(resource_audit._TARGET_INPUT_KEYS) + 1
+        assert mapping.getitem_calls == expected_lookups
+
+    def limit_mapping(items, declared_len):
+        return _InstrumentedMapping(items, declared_len=declared_len)
+
+    reject_limits(
+        limit_mapping([("max_pids", 8)], declared_len=0),
+        1,
+        0,
+    )
+    reject_limits(
+        limit_mapping([], declared_len=1),
+        0,
+        0,
+    )
+    reject_limits(
+        limit_mapping(
+            [("max_pids", 8), ("max_records", 16)],
+            declared_len=1,
+        ),
+        2,
+        1,
+    )
+    reject_limits(
+        limit_mapping(
+            [("max_pids", 8), ("max_pids", 16)],
+            declared_len=2,
+        ),
+        2,
+        1,
+    )
+    reject_limits(
+        limit_mapping(
+            [],
+            declared_len=len(resource_audit._LIMIT_KEYS) + 1,
+        ),
+        0,
+        0,
+    )
+    reject_limits(
+        limit_mapping(
+            all_limit_items + [("max_pids", 8)],
+            declared_len=len(resource_audit._LIMIT_KEYS),
+        ),
+        len(resource_audit._LIMIT_KEYS) + 1,
+        len(resource_audit._LIMIT_KEYS),
+    )
+
+    def target_mapping(items, declared_len):
+        return _InstrumentedMapping(items, declared_len=declared_len)
+
+    reject_target(
+        target_mapping([], declared_len=0),
+        0,
+        0,
+    )
+    reject_target(
+        target_mapping(
+            [("kind", "WORKTREE"), ("path", str(worktree))],
+            declared_len=1,
+        ),
+        0,
+        0,
+    )
+    reject_target(
+        target_mapping([("kind", "WORKTREE")], declared_len=1),
+        0,
+        0,
+    )
+    reject_target(
+        target_mapping(
+            [("kind", "WORKTREE"), ("path", str(worktree))],
+            declared_len=len(resource_audit._TARGET_INPUT_KEYS) + 1,
+        ),
+        0,
+        0,
+    )
+    reject_target(
+        target_mapping([("kind", "WORKTREE")], declared_len=2),
+        1,
+        1,
+    )
+    reject_target(
+        target_mapping(
+            [
+                ("kind", "WORKTREE"),
+                ("path", str(worktree)),
+                ("kind", "CHECK_DIR"),
+            ],
+            declared_len=2,
+        ),
+        3,
+        2,
+    )
+    reject_target(
+        target_mapping(
+            [("kind", "WORKTREE"), ("kind", "WORKTREE")],
+            declared_len=2,
+        ),
+        2,
+        1,
+    )
+
+    partial_root = tmp_path / "partial-proc"
+    _make_boot(partial_root)
+    (partial_root / "10").mkdir()
+    partial = _collect(partial_root)
+    assert partial["coverage"] == "PARTIAL"
+    assert _omission_map(partial) == {"PID_VANISHED": 1}

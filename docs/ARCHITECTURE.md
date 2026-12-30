@@ -1341,13 +1341,21 @@ unsupported proc-root conversion or filesystem encoding, non-string, empty or
 NUL proc roots raise `INVALID_PROC_ROOT`. Caller exceptions never supply error
 text. Caller target iterables, including repeats, are bounded by a count derived
 from the configured output capacity and reject excess before proc access.
-Caller limit and target-item mappings are checked by declared length and inspect
-at most the allowed key count plus one before any proc read; caller Mapping
-length, iteration and lookup protocol failures map to the selected fixed error,
-and normalized values are built only from validated keys. Valid runtime proc
-read failures retain incomplete-evidence handling. Production defaults read
+Caller limit and target-item mappings must agree between their declared length
+and their distinct yielded keys: the declared length is checked before iterator
+creation, exact target-item mappings must declare the required key count, and
+traversal rejects keys beyond the declared or allowed bounds, keys outside the
+allowed set and duplicate yielded keys before lookup; normal exhaustion must
+match the declared length. Mappings inspect at most the allowed key count plus
+one before any proc read; caller Mapping length, iteration and lookup protocol
+failures or inconsistent cardinality map to the selected fixed error, and
+normalized values are built only from validated keys. Valid runtime proc read
+failures retain incomplete-evidence handling. Production defaults read
 `/proc` with monotonic and UTC clocks; tests inject a proc root and deterministic
-clocks. The collector
+clocks. UTC clock values use one shared validation boundary: callback failures,
+timezone access, UTC conversion, formatting and formatted-value validation
+failures raise fixed `INVALID_CLOCK_VALUE`, and only an exact 27-character UTC
+timestamp accepted by the observation parser is returned. The collector
 reads only `/proc/sys/kernel/random/boot_id`, numeric `/proc/<pid>/stat`,
 `/proc/<pid>/status`, `/proc/<pid>/exe`, `/proc/<pid>/cwd` and bounded numeric
 `/proc/<pid>/fd` links. It never reads command lines, environments, sockets,
@@ -1423,7 +1431,8 @@ validation pass; the normal variant is selected only when that final monotonic
 sample is within the inclusive elapsed limit, otherwise the prepared elapsed
 variant is selected. After that sample only bounded clock-value checks and
 scalar replacements occur, with no further whole-observation encoding or
-validation; invalid clock values raise sanitized `ValueError`, and crossing
+validation; invalid clock values, including UTC conversion, formatting and
+formatted-value failures, raise sanitized `INVALID_CLOCK_VALUE`, and crossing
 the elapsed limit prevents `COMPLETE`. Each candidate parent and group-leader
 link rereads boot ID and the target stat through the scan budget without
 caching results across links, so a target changing between two link checks
