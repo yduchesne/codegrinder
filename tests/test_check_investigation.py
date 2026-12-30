@@ -20,7 +20,8 @@ def investigation(tmp_path, monkeypatch):
     repo = case.context.repo
     roadmap = repo / "roadmap.md"
     roadmap.write_text(roadmap.read_text().rstrip() + "\n" + "".join(
-        f"- true {i}\n" for i in range(1, 7)
+        ("- test ! -f src/retained.py || grep -qx 'base contract' src/file.py\n"
+         if i == 2 else f"- true {i}\n") for i in range(1, 7)
     ) + "- host-only: true final\n")
     engine.git(repo, "commit", "-am", "Require eight independent checks")
     engine.git(repo, "push", "origin", "main")
@@ -51,11 +52,15 @@ exit 101"""]
     return checks
 
 
-@pytest.mark.parametrize("outcome,violation", [
-    ("UNKNOWN", False), ("ENVIRONMENT_FAILURE", False), ("UNKNOWN", True),
+@pytest.mark.parametrize("outcome,action", [
+    ("UNKNOWN", "unchanged"), ("ENVIRONMENT_FAILURE", "unchanged"),
+    ("UNKNOWN", "repair"), ("UNKNOWN", "violation"),
 ])
-def test_automatic_investigation_keeps_all_failures_and_scope(investigation, monkeypatch, outcome, violation):
+def test_automatic_investigation_keeps_all_failures_and_scope(investigation, monkeypatch, outcome, action):
     case, worker, pr, wt, old, target = investigation
+    if action == "repair":
+        # The first coding turn drops an inherited requirement during reconciliation.
+        case.script.write_text(case.script.read_text().replace("base contract", "broken contract"))
     checks = failures(monkeypatch, outcome)
     handler = worker.blocker.execute
     revise = case.planner.execute
@@ -76,7 +81,9 @@ def test_automatic_investigation_keeps_all_failures_and_scope(investigation, mon
             return revise(task)
         prompts["planner"] = task.prompt
         handler(task)  # Register the read-only child process.
-        return {"status": "READY", "plan_markdown": VALID_PLAN + "\nObserve both checks on the unchanged tree."}
+        return {"status": "READY", "plan_markdown": VALID_PLAN
+                + "\nObserve both checks on the unchanged tree. Only if the required contract line is "
+                "missing in src/file.py, restore it there and rerun all unmarked checks."}
 
     coder = case.coder.execute
 
@@ -84,8 +91,22 @@ def test_automatic_investigation_keeps_all_failures_and_scope(investigation, mon
         if checks:
             prompts["coder"] = task.prompt
             assert (wt / "base-only.txt").read_text() == "inherited base change\n"
-            if violation:
+            assert worker.entry(PID)["stage"] == "CODE_FIXUP"
+            assert "Only if the required contract line" in task.prompt
+            local = pr["checks"][:-1]
+            assert pr["checks"][-1].startswith("host-only: ")
+            observations = [engine.run(["bash", "-lc", local[i]], wt, check=False).returncode for i in (2, 6)]
+            if action == "repair":
+                assert observations == [1, 0]
+                case.script.write_text(case.script.read_text().replace("broken contract", "base contract"))
+            else:
+                assert observations == [0, 0]
+            if action == "violation":
                 (wt / "base-only.txt").write_text("unauthorized edit\n")
+            result = coder(task)
+            for check in local:
+                engine.run(["bash", "-lc", check], wt)
+            return result
         return coder(task)
 
     monkeypatch.setattr(worker.blocker, "execute", investigate)
@@ -111,12 +132,13 @@ def test_automatic_investigation_keeps_all_failures_and_scope(investigation, mon
     assert [(item["index"], item["classification"]) for item in audit["verify_failed_checks"]] == [
         (2, "NEGATIVE"), (6, expected),
     ]
-    if violation:
+    if action == "violation":
         assert result == 2 and entry["stage"] == "STOPPED"
         assert "SCOPE_VIOLATION" in entry["stopped_reason"]
         assert len(checks) == 7 and publication.remote_head(wt, f"prflow/{PID}", engine.git) == old
     else:
         assert result == 0 and entry["stage"] == "DONE"
+        assert engine.git(wt, "show", "HEAD:src/file.py") == "published\nbase contract"
         assert [path.name for path in checks[7:]] == [f"check-{n}" for n in range(8)]
         assert all(entry["latest_verify_attempt"] in str(path) for path in checks[7:])
         assert engine.git(wt, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:] == [old, target]

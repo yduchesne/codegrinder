@@ -223,7 +223,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | `PLAN` or `REPLAN`, validated `READY` plan | `SUCCEEDED` | `POSITIVE / READY` | Advance to coding |
 | `PLAN` or `REPLAN`, valid `BLOCKED` response | `SUCCEEDED` | `BLOCKED / BLOCKED` | Invoke eligible BLOCKER or stop; **not** an adapter malfunction |
-| `BLOCKER`, compatible mitigation proposed | `SUCCEEDED` | `POSITIVE / MITIGATION_PROPOSED` | Preserve findings; return to original PLAN/REPLAN or fresh REVIEW of same HEAD |
+| `BLOCKER`, compatible mitigation proposed | `SUCCEEDED` | `POSITIVE / MITIGATION_PROPOSED` | Preserve findings and return to planning or fresh REVIEW of the same HEAD. A VERIFY proposal starts a new REPLAN |
 | `BLOCKER`, operator input required | `SUCCEEDED` | `BLOCKED / OPERATOR_REQUIRED` | Preserve findings; stop for manual resume |
 | `CODE`/`CODE_FIXUP`, valid terminal result and final report | `SUCCEEDED` | `POSITIVE / COMPLETED` | Verify implementation; this does **not** certify code quality |
 | `VERIFY`, all checks pass | `SUCCEEDED` | `POSITIVE / CHECKS_PASSED` | Publish |
@@ -2156,14 +2156,14 @@ or gate bypass follows from operator continuation.
 
 ## Automatic blocker handling
 
-A new, valid functional BLOCKED result from PLAN or REPLAN or STOP from
-REVIEW is eligible for the shared read-only BLOCKER stage. The controller
+The shared read-only BLOCKER stage handles a valid BLOCKED result from
+PLAN or REPLAN, a STOP from REVIEW or an [eligible failed check](#investigating-a-failed-check). The controller
 completes and journals the source attempt, preserves its exact blocker
 and (for REVIEW) the pinned complete STOP response, and admits a handler
 only after proving the source identity, process exit,
 prompt provenance, worktree and published PR identity (or confirmed
-absence), allowed paths, dependencies and remaining budgets. Ordinary
-execution failures and roadmap holds are not handler requests.
+absence), allowed paths, dependencies and remaining budgets. Other
+execution failures and roadmap holds remain outside this path.
 
 The handler owns a distinct per-PR Cycle step counter and routing
 schedule. Omitted configuration inherits the planner's effective
@@ -2189,6 +2189,9 @@ After the completed handler's process and evidence are verified, commit
 the decision reference and transition atomically:
 
 - BLOCKER -> original PLAN/REPLAN on MITIGATION_PROPOSED for a planning source.
+- BLOCKER -> REPLAN on MITIGATION_PROPOSED for a VERIFY source. Allocate
+  one Correction Cycle and independently assess the proposed investigation
+  or repair against the failed candidate and all retained obligations.
 - BLOCKER -> REVIEW on MITIGATION_PROPOSED for a review source; the same
   HEAD receives a new independent review, with the old STOP and handler
   decision as untrusted observations. No STOP is rewritten or converted
@@ -2198,8 +2201,10 @@ the decision reference and transition atomically:
   and stop reason. A deferred planning source admits explicit planning
   resume; a deferred review source admits the existing `resume --ci`
   path after independently validating both source and handler records.
+  A deferred VERIFY source permits explicit corrective planning or ordinary
+  retry after the prerequisite is restored.
 
-No new Correction Cycle is allocated by BLOCKER. Before admitting another
+Planning and review proposals allocate no new Correction Cycle. Before admitting another
 planner/reviewer attempt (or an explicitly admitted review-source CI
 continuation), revalidate the active handler/source and the continuation
 transition. Clear only the active source context in the new attempt's
