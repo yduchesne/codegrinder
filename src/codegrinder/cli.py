@@ -96,7 +96,8 @@ def parser() -> argparse.ArgumentParser:
     supplemental.add_argument("--ci", action="store_true",
                               help="Reconcile an eligible REVIEW_STOP or CI stop and wait for hosted CI again")
     resume.add_argument("--reconcile-base", action="store_true",
-                        help="Integrate the current base into the existing published PR; optional --prompt or --prompt-file")
+                        help="Integrate the current base into an eligible published PR, including a stopped "
+                             "blocked REPLAN (optional --prompt or --prompt-file)")
     resume.add_argument("--decomposition-file", type=Path, metavar="PATH",
                         help="Approve a blocked initial PLAN roadmap decomposition using a JSON transfer manifest")
     resume.add_argument("--merge-mode", choices=MERGE_MODES, help="Override merge policy for this invocation")

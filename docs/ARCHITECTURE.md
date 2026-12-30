@@ -2119,9 +2119,10 @@ receipt under the workflow runner lock. The receipt binds the source
 attempt/audit, exact published HEAD and existing open PR, original
 worktree snapshot, newer base SHA, merge base, prepared merge tree and
 conflict paths, roadmap definition and optional operator instructions.
-PREPARED is durable before applying the tree; only the original snapshot or
-the exact prepared index/worktree may be reconciled. ACTIVE and the new
-Correction Cycle are saved together. Earlier review/CI pointers are removed
+PREPARED is durable before applying the tree. Recovery accepts the original
+snapshot and index, the exact fully staged retained candidate when present,
+or the exact merged index and worktree. ACTIVE and the new Correction Cycle
+are saved together. Earlier review/CI pointers are removed
 from active authorization, while the receipt and original attempt journals
 retain historical evidence.
 
@@ -2143,10 +2144,24 @@ mandatory verification, security and hosted gates remain authoritative.
 On confirmed publication, archive the receipt reference and enter REVIEW.
 Fresh independent review and hosted CI bind the new HEAD; the merge policy
 is unchanged. A future conflicting base advance requires a new explicit
-reconciliation. This initial implementation requires a clean published
-checkpoint; a dirty or unsafe checkpoint remains preserved for ordinary
-recovery before reconciliation. No automatic adoption of externally
-rebased/pushed work, force-push, reset or roadmap amendment is authorized.
+reconciliation.
+
+REVIEW, qualified WAIT_CI, WAIT_MERGE and recorded base-conflict stops
+require a clean worktree. A separate path accepts a published PR stopped
+at a blocked REPLAN. Admission validates the same planning attempt, stop
+history, prompts, feedback, process exit and publication as operator resume.
+For an OPERATOR_REQUIRED deferral it also checks the handler's source,
+journal and pinned decision. The receipt binds both attempt identities.
+It keeps the original blocker and feedback available for reassessment.
+
+Only that REPLAN path can retain edits matching the saved baseline.
+An alternate index captures them before the merge. A private local ref
+keeps the captured candidate inspectable. The merge uses this candidate as
+input while the published commit retains the old PR head as its first parent.
+Recovery checks the original proofs again during PREPARED. The first new
+REPLAN must start from the exact staged result. A later blocked verdict
+requires its own normal recovery. The operation never adopts an external
+push, resets the branch, or amends the roadmap.
 
 ## Attempt-scoped verification artifacts and investigation
 

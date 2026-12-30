@@ -2045,8 +2045,10 @@ alone never authorizes a retry of an unclassified failed turn. See
 ### Base-branch reconciliation
 
 Use `grind resume --pr PR_ID --reconcile-base` to integrate the configured
-base branch into a clean published PR checkpoint. The usual optional
-`--prompt CONTENT` or `--prompt-file PATH` supplies reconciliation instructions
+base branch into an eligible published PR checkpoint. A `PLANNING_BLOCKED`
+stop during REPLAN can qualify, including after an `OPERATOR_REQUIRED`
+decision. Only edits already recorded in that checkpoint can be retained.
+The optional `--prompt CONTENT` or `--prompt-file PATH` supplies instructions
 to REPLAN. This mode is incompatible with `--ci` and `--decomposition-file`.
 It preserves the roadmap, PR, branch, prior attempts and current merge-mode
 policy, and requires a fresh coding report, VERIFY, independent REVIEW and

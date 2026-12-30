@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from unittest.mock import Mock, patch
 
@@ -22,18 +23,38 @@ def case(tmp_path, monkeypatch):
         worker.logs.close()
 
 
-def prepare(case, monkeypatch, *, conflict=True, stop=True):
+def prepare(case, monkeypatch, *, conflict=True, stop=True, blocked=False, dirty=False):
     worker = case.worker()
     case.reviewer.first_review_requires_changes = False
     events = good_events(case.coder.model, case.coder.provider)
     case.script_agent(events, "published\n")
     pr = worker.config["prs"][0]
     with engine.single_runner(worker.state_dir):
-        for stage in ("PLAN", "CODE", "VERIFY", "PUBLISH", "REVIEW", "WAIT_CI"):
+        stages = ("PLAN", "CODE", "VERIFY", "PUBLISH")
+        for stage in stages if blocked else (*stages, "REVIEW", "WAIT_CI"):
             assert worker.entry(PID)["stage"] == stage
             assert worker.advance(pr)
-    assert worker.entry(PID)["stage"] == "WAIT_MERGE"
-    wt = worker.wt(PID)
+        wt = worker.wt(PID)
+        if blocked:
+            if dirty:
+                (wt / "src/retained.py").write_text("unpublished correction\n")
+                (wt / "src/file.py").write_text("published\nnew edit\n")
+            worker._start_replan(PID, source="deterministic_checks", findings=[{
+                "id": "CHECK-6", "severity": "high", "file": "src/file.py",
+                "description": "Unknown service failure", "required_fix": "Recover the missing evidence.",
+            }])
+
+            def blocked_plan(task):
+                with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                      stdin=subprocess.PIPE) as child:
+                    task.on_process_started(child.pid)
+                return {"status": "BLOCKED", "blocker": "Missing service diagnostics.", "plan_markdown": ""}
+
+            monkeypatch.setattr(case.planner, "execute", blocked_plan)
+            assert worker.process() == 2
+            assert worker.entry(PID)["stopped_reason"] == "PLANNING_BLOCKED: Missing service diagnostics."
+        else:
+            assert worker.entry(PID)["stage"] == "WAIT_MERGE"
     old = worker.entry(PID)["published_head"]
     repo = case.context.repo
     (repo / "base-only.txt").write_text("inherited base change\n")
@@ -61,7 +82,7 @@ def prepare(case, monkeypatch, *, conflict=True, stop=True):
 
     monkeypatch.setattr(engine, "run", command)
     if stop:
-        assert conflict
+        assert conflict and not blocked
         with engine.single_runner(worker.state_dir):
             assert worker.process() == 2
         assert worker.entry(PID)["stopped_reason"] == base_reconciliation.STOP
@@ -70,6 +91,11 @@ def prepare(case, monkeypatch, *, conflict=True, stop=True):
         )
 
     def revise(task):
+        if blocked:
+            assert (wt / "base-only.txt").read_text() == "inherited base change\n"
+            if dirty:
+                assert (wt / "src/retained.py").read_text() == "unpublished correction\n"
+                assert "new edit" in (wt / "src/file.py").read_text()
         case.planner.calls.append(task)
         return {"status": "READY", "plan_markdown": VALID_PLAN + "\nPreserve both sides of the pinned base merge."}
 
@@ -345,3 +371,139 @@ def test_active_candidate_requires_resolved_diff_and_pinned_feedback(case, monke
     assert worktree_snapshot(wt, engine.git) == snapshot
     assert engine.git(wt, "rev-parse", "HEAD") == old
     assert publication.remote_head(wt, worker._branch(PID), engine.git) == old
+
+def blocked_checkpoint(case, monkeypatch, *, deferred=True, dirty=True):
+    if deferred:
+        from test_roadmap_suspension import Deferred
+
+        blocker = Deferred()
+        blocker.preflight = case.planner.preflight
+
+        def worker():
+            instance = engine.DefaultOrchestrator(case.context, planner=case.planner, coder=case.coder,
+                                                  reviewer=case.reviewer, blocker=blocker)
+            case.workers.append(instance)
+            return instance
+
+        monkeypatch.setattr(case, "worker", worker)
+    before, pr, wt, old, target = prepare(case, monkeypatch, conflict=False, stop=False, blocked=True, dirty=dirty)
+    assert before.entry(PID)["execution"]["stage"] == ("BLOCKER" if deferred else "REPLAN")
+    return before, pr, wt, old, target
+
+
+@pytest.mark.parametrize("deferred,dirty", [(True, True), (False, False)])
+def test_reconcile_stopped_replan(case, monkeypatch, deferred, dirty):
+    before, _, wt, old, target = blocked_checkpoint(case, monkeypatch, deferred=deferred, dirty=dirty)
+    saved = before.entry(PID)
+    audit = before._attempt_path(PID, saved["execution"]["id"])
+    original = audit.read_bytes()
+    worker = case.worker()
+    with engine.single_runner(worker.state_dir):
+        assert worker.resume_base(pr_id=PID, prompt=b"Use the new diagnostics." if deferred else None) == 0
+    entry = worker.entry(PID)
+    assert entry["stage"] == "DONE" and entry["pr_number"] == 173
+    assert entry["fixups"] == saved["fixups"] + 1
+    assert "active_blocker" not in entry and "stopped_reason" not in entry
+    assert audit.read_bytes() == original
+    assert entry.get("blocker_results") == saved.get("blocker_results")
+    assert all(entry["step_attempt_counts"][k] == saved["step_attempt_counts"][k] + 1
+               for k in ("plan", "code", "review"))
+    head = entry["published_head"]
+    assert engine.git(wt, "rev-list", "--parents", "-n", "1", head).split() == [head, old, target]
+    assert entry["accepted_head"] == entry["review_observation"]["head"] == entry["hosted_ci"]["head"] == head
+    assert entry["latest_verify_attempt"] != saved["latest_verify_attempt"]
+    assert "Missing service diagnostics." in case.planner.calls[-1].prompt
+    assert target in case.planner.calls[-1].prompt
+    if deferred:
+        assert "Use the new diagnostics." in case.planner.calls[-1].prompt
+        assert "Investigate failed service." in case.planner.calls[-1].prompt
+    if dirty:
+        assert engine.git(wt, "show", "HEAD:src/retained.py") == "unpublished correction"
+
+
+@pytest.mark.parametrize("window", ["receipt", "prepared", "staged", "merged", "active"])
+def test_blocked_reconciliation_restarts_exactly_once(case, monkeypatch, window):
+    before, pr, wt, old, target = blocked_checkpoint(case, monkeypatch)
+    saved = before.entry(PID)
+    worker = case.worker()
+    original = engine.git
+
+    def interrupt(cwd, *args, **kwargs):
+        result = original(cwd, *args, **kwargs)
+        if args == ("add", "--all") and "env" not in kwargs:
+            raise KeyboardInterrupt
+        return result
+
+    with engine.single_runner(worker.state_dir):
+        if window == "active":
+            base_reconciliation.admit(worker, pr, None)
+        else:
+            fault = {
+                "receipt": patch.object(worker, "save", side_effect=KeyboardInterrupt),
+                "prepared": patch.object(base_reconciliation, "prepare_pending", side_effect=KeyboardInterrupt),
+                "staged": patch.object(engine, "git", side_effect=interrupt),
+                "merged": patch.object(worker, "_start_replan", side_effect=KeyboardInterrupt),
+            }[window]
+            with fault, pytest.raises(KeyboardInterrupt):
+                base_reconciliation.admit(worker, pr, None)
+    assert engine.git(wt, "rev-parse", "HEAD") == old
+    fresh = case.worker()
+    with engine.single_runner(fresh.state_dir):
+        assert (fresh.resume_base(pr_id=PID) if window == "receipt" else fresh.run()) == 0
+    entry = fresh.entry(PID)
+    assert entry["stage"] == "DONE" and entry["fixups"] == saved["fixups"] + 1
+    assert len(entry["base_reconciliation_history"]) == 1
+    assert entry["step_attempt_counts"]["blocker"] == saved["step_attempt_counts"]["blocker"]
+    head = entry["published_head"]
+    assert engine.git(wt, "rev-list", "--parents", "-n", "1", head).split() == [head, old, target]
+    assert engine.git(wt, "show", "HEAD:src/retained.py") == "unpublished correction"
+
+
+@pytest.mark.parametrize("problem", ["edited", "decision", "budget", "stale", "edited_after_merge", "decision_after_merge"])
+def test_blocked_reconciliation_refuses_unproven_checkpoint(case, monkeypatch, problem):
+    before, pr, wt, old, _ = blocked_checkpoint(case, monkeypatch)
+    entry = before.entry(PID)
+    assert "--reconcile-base" in recovery_guidance.entry_hint(PID, entry).message
+    decision = before.artifact(PID) / "blockers" / entry["execution"]["id"] / "decision.json"
+    if problem.endswith("_after_merge"):
+        with engine.single_runner(before.state_dir), patch.object(
+            before, "_start_replan", side_effect=KeyboardInterrupt
+        ), pytest.raises(KeyboardInterrupt):
+            base_reconciliation.admit(before, pr, None)
+    if problem.startswith("edited"):
+        (wt / "src/retained.py").write_text("extra edits after stop\\n")
+    elif problem.startswith("decision"):
+        decision.write_text("{}")
+    elif problem == "stale":
+        remote = case.context.repo.parent / "origin.git"
+        engine.git(remote, "update-ref", f"refs/heads/prflow/{PID}", "refs/heads/main", old)
+    snapshot = worktree_snapshot(wt, engine.git)
+    remote_before = publication.remote_head(wt, before._branch(PID), engine.git)
+    worker = case.worker()
+    if problem == "budget":
+        worker.attempt_limits["code"] = entry["step_attempt_counts"]["code"]
+    with engine.single_runner(worker.state_dir):
+        assert (worker.run() if problem.endswith("_after_merge") else worker.resume_base(pr_id=PID)) == 2
+    assert worker.entry(PID)["step_attempt_counts"] == entry["step_attempt_counts"]
+    assert worker.entry(PID)["stage"] == "STOPPED"
+    assert worktree_snapshot(wt, engine.git) == snapshot
+    assert publication.remote_head(wt, before._branch(PID), engine.git) == remote_before
+
+
+def test_blocked_reconciliation_rejects_unpublished_or_unrelated_stop(case, monkeypatch):
+    before, _, wt, old, _ = blocked_checkpoint(case, monkeypatch, deferred=False)
+    entry = before.entry(PID)
+    snapshot = worktree_snapshot(wt, engine.git)
+    for invalid in (
+        {**entry, "published_head": None},
+        {**entry, "stage": "BLOCKED"},
+        {**entry, "execution": {**entry["execution"], "stage": "PLAN"}},
+        {**entry, "stopped_reason": "VERIFY_CHECK_UNCLASSIFIED"},
+        {**entry, "execution": {**entry["execution"], "status": "RUNNING"}},
+    ):
+        assert not base_reconciliation.eligible_stage(invalid)
+    with engine.single_runner(before.state_dir):
+        assert before.run() == 2
+    assert base_reconciliation.KEY not in before.entry(PID)
+    assert worktree_snapshot(wt, engine.git) == snapshot
+    assert publication.remote_head(wt, before._branch(PID), engine.git) == old

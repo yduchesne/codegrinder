@@ -3243,7 +3243,7 @@ Original guide sources in priority order:
             if blocker_handler.recover_review_block(self, pid):
                 return True
             blocker_handler.check_pending_review(self, pid)
-        if stage in ("PLAN", "REPLAN"):
+        if stage in ("PLAN", "REPLAN") and not base_reconciliation.starting_blocked_replan(self, pid):
             if blocker_handler.recover_planning_block(self, pid):
                 return True
             check_pending_resume(self, pid)

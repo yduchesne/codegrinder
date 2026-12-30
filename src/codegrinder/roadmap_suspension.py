@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import copy
 import json
-import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -287,22 +285,6 @@ def guard(orch: Any, selected: str | None, force: bool) -> None:
         _require(selected is None or selected == first, "USE_ORDINARY_RUN")
 
 
-def _source_tree(wt: Path, index: str) -> str:
-    """Snapshot untracked and unstaged edits without touching the real index."""
-    from .engine import run
-    staged = base._paths(wt, "diff", "--cached", "--no-renames", "--name-only", "-z")
-    unstaged = base._paths(wt, "diff", "--no-renames", "--name-only", "-z")
-    unstaged |= base._paths(wt, "ls-files", "--others", "--exclude-standard", "-z")
-    _require(not staged.intersection(unstaged), "PARTIAL_STAGING")
-    if not unstaged:
-        return index
-    with tempfile.TemporaryDirectory() as temp:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(temp) / "index"))
-        run(["git", "read-tree", index], wt, env=env)
-        run(["git", "add", "--all"], wt, env=env)
-        return run(["git", "write-tree"], wt, env=env).stdout.strip()
-
-
 def _check_branch(orch: Any, pid: str, event: dict, head: str) -> None:
     from .engine import git
 
@@ -324,14 +306,13 @@ def _prepare_return(orch: Any, change: Insertion, source: dict, pr: dict, target
     baseline = _validate_source(orch, change)
     _require(source["snapshot"] == baseline and git(wt, "write-tree") == source["index"], "WORKTREE_CHANGED")
     head = baseline["head"]
-    tree = _source_tree(wt, source["index"])
+    tree = base.retained_tree(wt, source["index"], _require)
     _require(publication.sha_valid(tree), "TREE_INVALID")
     validate_paths(base._paths(wt, "diff", "--no-renames", "--name-only", "-z", head, tree),
                    pr["allowed_paths"])
     # Keep the exact pre-merge content inspectable, including files added by
     # the coder. This local object is never a parent of a published commit.
-    candidate = head if tree == git(wt, "rev-parse", "HEAD^{tree}") else git(
-        wt, "commit-tree", tree, "-p", head, "-m", "Retained candidate " + event["source_attempt_id"])
+    candidate = base.retained_commit(wt, tree, head, entry["execution"])
     merge_base, merged, conflicts, _ = base.merge_tree(wt, candidate, target, pr)
     _require(worktree_snapshot(wt, git) == baseline and git(wt, "write-tree") == source["index"],
              "WORKTREE_CHANGED")
@@ -360,27 +341,9 @@ def _apply(orch: Any, pid: str, value: dict, source: dict) -> None:
 
     wt = orch.wt(pid)
     head, target = value["head"], value["target"]
-    before, after = value["original_tree"], value["tree"]
+    after = value["tree"]
     published = value["number"] is not None
-    ref = "refs/codegrinder/suspensions/" + value["source_attempt_id"]
-    saved = git(wt, "rev-parse", "--verify", "--quiet", ref, check=False)
-    if not saved:
-        git(wt, "update-ref", ref, value["candidate"], "")
-    else:
-        _require(saved == value["candidate"], "CANDIDATE_CHANGED")
-    current = worktree_snapshot(wt, git)
-    if current == source["snapshot"] and git(wt, "write-tree") == source["index"]:
-        _require(_source_tree(wt, source["index"]) == before, "WORKTREE_CHANGED")
-        git(wt, "add", "--all")
-    if base._prepared(wt, {"head": head, "tree": before}):
-        # Two-tree checkout protects local edits and untracked files. Do not
-        # replace ignored files either (including a directory/file collision).
-        changed = base._paths(wt, "diff", "--name-only", "--no-renames", "-z", before, after)
-        ignored = git(wt, "ls-files", "-z", "--others", "--ignored", "--exclude-standard").split("\0")
-        parents = {str(p) for path in changed for p in Path(path).parents}
-        _require(not any(p in changed or p in parents or any(str(d) in changed for d in Path(p).parents)
-                         for p in ignored if p), "IGNORED_FILE_CONFLICT")
-        git(wt, "read-tree", "-m", "-u", before, after)
+    base.stage_retained(wt, value, source["snapshot"], source["index"], "suspensions", _require)
     if not published and base._prepared(wt, value):
         _require(base._ancestor(wt, head, target), "BASE_REWRITTEN")
         git(wt, "update-ref", "refs/heads/" + value["branch"], target, head)
