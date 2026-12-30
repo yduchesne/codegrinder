@@ -1370,17 +1370,16 @@ def test_native_probe_positive_and_negative_controls(
         assert health.requests
 
 
-def test_second_codex_probe_failure_is_attempt_bound_and_secret_free(tmp_path, monkeypatch):
-    from codegrinder.step_results import execution_error
-
+def test_second_codex_probe_failure_is_attempt_bound_and_secret_free(tmp_path, monkeypatch, capsys):
     with HealthServer() as health:
         ambient = _ambient(health.endpoint)
         gitrepo = make_repo(tmp_path)
         runtime = _runtime(tmp_path, gitrepo, FakeExternalProvider(), ambient)
         coder = RecordingCoder()
         orchestrator = _orchestrator(tmp_path, gitrepo, _spec(), runtime, coder, fixtures=True)
-        orchestrator._begin_attempt("P1", "CODE")
-        orchestrator._capture_baseline("P1", gitrepo.root)
+        orchestrator.transition("P1", "CODE", "test")
+        monkeypatch.setattr(orchestrator, "prepare", lambda pid: (gitrepo.root, "test"))
+        monkeypatch.setattr(orchestrator, "coding_prompt", lambda *args, **kwargs: "implement")
         monkeypatch.setattr(engine, "fixture_health_urls", lambda *_: (
             health.endpoint + "/first", health.endpoint + "/private-probe-path",
         ))
@@ -1395,11 +1394,19 @@ def test_second_codex_probe_failure_is_attempt_bound_and_secret_free(tmp_path, m
         coder.qualify_fixture = qualify
         with engine.single_runner(tmp_path / "state"):
             with pytest.raises(FixturePreparationError) as failed:
-                orchestrator._coding(gitrepo.root, "P1", "code", "implement")
-        assert execution_error(failed.value) == ("ENVIRONMENT", "FIXTURE_QUALIFICATION_FAILED")
+                orchestrator.advance({"id": "P1"})
+            orchestrator.stop("P1", failed.value)
         entry = orchestrator.entry("P1")
+        assert entry["stopped_reason"] == f"FixturePreparationError: {failed.value}"
         execution = entry["execution"]
         audit = json.loads(orchestrator._attempt_path("P1", execution["id"]).read_text())
+        assert audit["step_result"] == execution["step_result"]
+        assert audit["step_result"]["error_code"] == audit["reason_code"] == "FIXTURE_QUALIFICATION_FAILED"
+        assert audit["step_result"]["failure_category"] == "ENVIRONMENT"
+        assert audit["step_result"]["verdict"] is None
+        captured = capsys.readouterr()
+        assert any("event=WORKFLOW_STOPPED " in line and "error_code=FIXTURE_QUALIFICATION_FAILED" in line
+                   for line in captured.out.splitlines())
         assert execution["fixture_probe_failure"] == audit["fixture_probe_failure"] == {
             "target_index": 2, "reason": "COMMAND_MISMATCH",
         }
@@ -1408,7 +1415,7 @@ def test_second_codex_probe_failure_is_attempt_bound_and_secret_free(tmp_path, m
         assert not coder.tasks and not entry["step_attempt_admissions"]
         for secret in ("secret-command", "private-probe-path", coder.qualifications[-1].marker,
                        ambient["FIXTURE_SECRET_KEY"], ambient["FIXTURE_ACCESS_KEY"]):
-            assert secret not in json.dumps([entry, audit])
+            assert secret not in json.dumps([entry, audit]) + captured.out + captured.err
 
 
 def test_pi_adapter_and_engine_reject_subagent_tool_before_admission(tmp_path):

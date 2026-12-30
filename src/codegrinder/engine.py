@@ -908,7 +908,14 @@ class DefaultOrchestrator:
             hint = recovery_guidance.rejected_command(hint, safe_error_code(error), requested)
         print("\n".join(hint.lines(self.context.recovery_cli_options)), file=sys.stderr, flush=True)
 
-    def stop(self, pid: str, reason: str, *, blocked: bool = False):
+    def stop(self, pid: str, reason: str | Exception, *, blocked: bool = False):
+        # Preserve the recovery checkpoint's existing display text. Classify
+        # fixture exceptions while their structured code is still available.
+        fixture_code = None
+        if isinstance(reason, Exception):
+            if isinstance(reason, FixtureLifecycleError):
+                fixture_code = execution_error(reason)[1]
+            reason = f"{type(reason).__name__}: {reason}"
         terminal = "BLOCKED" if reason.startswith("MAX_ATTEMPTS_REACHED:") else "STOPPED"
         entry = self.entry(pid)
         entry["stopped_reason"] = reason
@@ -920,7 +927,7 @@ class DefaultOrchestrator:
         self.logs.emit("WORKFLOW_STOPPED", pr_id=pid, state=terminal,
                        disposition="BLOCKED" if blocked else "FAILED",
                        level="WARNING" if blocked else "ERROR",
-                       error_code=preflight_failure_reason(reason)
+                       error_code=fixture_code or preflight_failure_reason(reason)
                        or safe_error_code(StopWorkflow(reason.removeprefix("StopWorkflow: ").removeprefix("StepExecutionError: "))))
         print("STOP: " + reason.removeprefix("StopWorkflow: ").removeprefix("StepExecutionError: "),
               file=sys.stderr, flush=True)
@@ -3883,7 +3890,7 @@ Original guide sources in priority order:
                                        state=stage_before, disposition="FAILED",
                                        level="ERROR", error_code=safe_error_code(retry_error))
                         print(f"Protocol retry refused: {safe_error_code(retry_error)}", file=sys.stderr)
-                self.stop(pid, f"{type(e).__name__}: {e}")
+                self.stop(pid, e)
                 return 2
             if stage_before in ("WAIT_CI", "WAIT_MERGE") and not moved:
                 if not follow:

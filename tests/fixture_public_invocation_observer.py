@@ -129,7 +129,7 @@ DEFAULT_SITE_TABLE = (
     ("engine_process", "PROCESS_ADVANCE_PENDING_REFUSAL",
      "# Keep admitted initial PLAN refresh or VERIFY correction", 4, None),
     ("engine_process", "PROCESS_ADVANCE_STOP",
-     'self.stop(pid, f"{type(e).__name__}: {e}")', 1, None),
+     "self.stop(pid, e)", 1, None),
     ("engine_process", "PROCESS_WAIT_PENDING",
      "if not follow:", 1, None),
     ("engine_process", "PROCESS_WAIT_BUDGET_EXHAUSTED",
