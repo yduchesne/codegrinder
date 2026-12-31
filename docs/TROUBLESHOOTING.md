@@ -369,6 +369,7 @@ Valid guide updates no longer require a workflow reset or the original guide byt
 
 | Error | Meaning and response |
 | --- | --- |
+| `NO_CHANGE` | VERIFY found no changed paths. If the preceding coding turn had a verified failed tool, check the BLOCKER decision and [empty diff recovery](#empty-diff-after-a-failed-tool). |
 | `VERIFY_ENVIRONMENT_FAILURE` | A completed check may have detected a host prerequisite or a defect in its own harness. Use prompt-free `grind resume` for eligible saved failures. Repair external prerequisites before retrying. Signals and timeouts require separate recovery. |
 | `VERIFY_CHECK_UNCLASSIFIED` | Check returned nonzero without recognizable diagnostic evidence. Inspect the reported check index, actual exit code, private command record and output; after correcting the cause or upgrading the classifier, retry the unchanged candidate with ordinary `grind run` |
 | `COVERAGE_BELOW_THRESHOLD` | Recognized cargo-llvm-cov line floor rejection; the report proves insufficient line coverage | Negative `CHECKS_FAILED` → REPLAN; the revised coding invocation must add meaningful tests and meet the configured floor before handing off |
@@ -385,6 +386,27 @@ two separate validation gates. Refer to the
 [GitHub CLI PR checks reference](https://cli.github.com/manual/gh_pr_checks)
 and the target repository's CI workflow.
 
+
+### Empty diff after a failed tool
+
+A zero exit from the coding CLI means that its turn completed. A file write
+or shell command within that turn can still have failed. For an eligible
+new `NO_CHANGE` stop, Codegrinder automatically asks BLOCKER to investigate.
+No correction file is needed to start the investigation.
+
+Compare `tool_signal` with `report_signal` in the VERIFY journal's
+`no_change.summary`. The tool exit code belongs to the failed call.
+For a nested qualification case, see the private receipt under
+`diagnostic.public_workflow_failure.no_change`. For example,
+`PATH_NOT_FOUND` together with `source_parent=ABSENT` warrants inspecting
+whether the disposable Git baseline supplies `src/`. An absent directory
+observed after a stop cannot prove by itself when it disappeared.
+
+If BLOCKER defers, inspect the decision and use the printed
+`grind resume --pr PR_ID --prompt-file correction.md` command with the
+original configuration once you have an in-scope correction. Ordinary
+`run` preserves this deferral. Older stops without a pinned stream cannot
+acquire evidence retroactively. Keep private reports and transcripts local.
 
 <a id="correct-an-unclassified-verification-failure"></a>
 ### Investigate or correct a verification failure

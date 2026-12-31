@@ -48,6 +48,7 @@ from fixture_e2e_schema import (
     PUBLIC_INVOCATION_UNAVAILABLE,
     PUBLIC_WORKFLOW_FAILURE_INVALID,
     execution_failure_summary,
+    no_change_summary,
     native_witness_combination_valid,
     normalize_r14_aggregate,
     normalize_r14_context,
@@ -791,6 +792,7 @@ def _safe_summary(record: dict[str, object]) -> str:
             f"step_stage={public_failure.get('step_stage')},"
             f"step_verdict={public_failure.get('step_verdict')}"
             + execution_failure_summary(public_failure.get("execution_failure"))
+            + no_change_summary(public_failure.get("no_change"))
         )
     public_check = record.get("public_check_observation")
     if isinstance(public_check, dict):

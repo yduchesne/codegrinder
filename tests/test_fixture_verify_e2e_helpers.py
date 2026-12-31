@@ -11815,3 +11815,59 @@ def test_p28_pre_verify_plan_stop_cleanup_proof_and_fail_closed_negatives(
         assert cleaned is not None and cleaned["phase"] == FixturePhase.CLEANED.value
     finally:
         _stop_identity(identity)
+
+
+def test_nested_no_change_is_bound_to_both_current_attempts(tmp_path):
+    from dataclasses import asdict
+
+    from codegrinder import no_change
+    from codegrinder.interfaces import CodingResult
+
+    state = _public_probe_state(tmp_path)
+    _write_public_probe_entry(state, counter=2, stage="BLOCKER", entry_stage="STOPPED")
+    baseline = _public_workflow_baseline(state)
+    code_id, verify_id = "P1-00000004", "P1-00000005"
+    worktree = state / "worktrees" / "P1"
+    worktree.mkdir(parents=True)
+    directory = state / "artifacts" / "P1"
+    path = report_path(directory, phase="code", fixup_number=0, attempt_id=code_id)
+    digest = persist_report(path, "Missing directory. Private report text")
+    stream = directory / f"code-0-{code_id}.stdout"
+    start = {"type": "command_execution", "id": "i", "command": "private command"}
+    end = dict(start, status="failed", exit_code=1, aggregated_output="private output: No such file or directory")
+    stream.write_text("\n".join(json.dumps({"type": event, "item": item}) for event, item in (
+        ("item.started", start), ("item.completed", end),
+    )))
+    result = CodingResult("P1", "code", "codex", "model", "COMPLETED", 0, 0.1, 2, 1, 1, None,
+                          str(stream), "", "", code_id, str(path), digest)
+    coding = {
+        "id": code_id, "pr_id": "P1", "stage": "CODE", "stage_after": "VERIFY",
+        "worktree": str(worktree), "status": "SUCCEEDED", "result": asdict(result),
+        "step_result": {"attempt_id": code_id, "stage": "CODE", "step": "code", "execution_status": "SUCCEEDED",
+                        "functional_outcome": "POSITIVE", "verdict": "COMPLETED"},
+        **no_change.pin(directory, result, 0),
+    }
+    (state / "attempts/P1/P1-00000004.json").write_text(json.dumps(coding))
+    step = {"attempt_id": verify_id, "stage": "VERIFY", "step": "verify", "execution_status": "FAILED",
+            "functional_outcome": None, "verdict": None, "failure_category": "PROTOCOL", "error_code": "NO_CHANGE"}
+    entry = _write_public_probe_entry(state, counter=5, stage="VERIFY", entry_stage="STOPPED", step_result=step)
+    entry.update(fixups=0, latest_coding_attempt=code_id, coding_results=[asdict(result)])
+    verify = entry["execution"]
+    verify.update(status="FAILED", reason_code="NO_CHANGE", worktree=str(worktree))
+    verify["no_change"] = no_change.from_audit(directory, "P1", verify, 0, coding)
+    (state / "state.json").write_text(json.dumps({"prs": {"P1": entry}}))
+    audit = state / "attempts/P1/P1-00000005.json"
+    audit.write_text(json.dumps(verify))
+    output = "STOP: NO_CHANGE: PR branch has no changes"
+    failure = _public_workflow_failure_observation(state, "P1", baseline, output)
+    assert failure["no_change"]["coding_attempt_id"] == code_id
+    assert failure["no_change"]["tool_signal"] == "PATH_NOT_FOUND"
+    assert failure["no_change"]["source_parent"] == "ABSENT"
+    assert "private" not in json.dumps(failure).lower()
+    for stale in (_public_workflow_baseline(state), dict(baseline, attempt_counter=4, attempt_id=code_id)):
+        assert "no_change" not in _public_workflow_failure_observation(state, "P1", stale, output)
+    audit.write_text(json.dumps(verify | {"reason_code": "OTHER"}))
+    assert "no_change" not in _public_workflow_failure_observation(state, "P1", baseline, output)
+    audit.write_text(json.dumps(verify))
+    stream.write_text("different turn")
+    assert "no_change" not in _public_workflow_failure_observation(state, "P1", baseline, output)

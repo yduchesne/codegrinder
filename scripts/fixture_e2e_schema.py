@@ -489,9 +489,44 @@ def execution_failure_summary(failure: dict | None) -> str:
     return summary
 
 
+# This reporter also runs under the system Python without Codegrinder installed.
+NO_CHANGE_SIGNALS = frozenset({
+    "UNKNOWN", "MISSING_DIRECTORY", "PATH_NOT_FOUND", "PERMISSION_DENIED", "READ_ONLY",
+    "COMMAND_NOT_FOUND", "DISK_FULL", "TIMEOUT", "CONNECTION_REFUSED", "PATCH_FAILED",
+})
+_NO_CHANGE_FIELDS = ("coding_attempt_id", "adapter", "tool_calls", "failed_tools", "tool",
+                     "exit_code", "tool_signal", "report_signal", "source_parent")
+
+
+def _valid_no_change(data: object, attempt: str) -> bool:
+    if not isinstance(data, dict) or set(data) != set(_NO_CHANGE_FIELDS):
+        return False
+    if not re.fullmatch(r"P1-[0-9]{8}", attempt) or int(attempt[3:]) < 2:
+        return False
+    code = data["exit_code"]
+    return (
+        data["coding_attempt_id"] == f"P1-{int(attempt[3:]) - 1:08d}"
+        and data["source_parent"] in ("ABSENT", "DIRECTORY", "UNKNOWN")
+        and data["adapter"] in ("pi", "codex")
+        and type(data["tool_calls"]) is int and type(data["failed_tools"]) is int
+        and 0 < data["failed_tools"] <= data["tool_calls"] <= 20000
+        and data["tool"] in (("COMMAND", "FILE_CHANGE", "MCP") if data["adapter"] == "codex"
+                             else ("COMMAND", "FILE_CHANGE", "READ", "OTHER"))
+        and (code is None or (type(code) is int and -128 <= code <= 255))
+        and all(isinstance(data[k], str) and data[k] in NO_CHANGE_SIGNALS for k in ("tool_signal", "report_signal"))
+    )
+
+
+def no_change_summary(data: dict | None) -> str:
+    if data is None:
+        return ""
+    return ",no_change=" + ",".join(f"{k}={data[k]}" for k in _NO_CHANGE_FIELDS)
+
+
 def validate_public_workflow_failure(value: object) -> dict[str, object] | None:
     if not isinstance(value, dict) or set(value) not in (
         PUBLIC_WORKFLOW_FAILURE_KEYS, PUBLIC_WORKFLOW_FAILURE_KEYS | {"execution_failure"},
+        PUBLIC_WORKFLOW_FAILURE_KEYS | {"no_change"},
     ):
         return None
     correlation = value["correlation_status"]
@@ -506,6 +541,12 @@ def validate_public_workflow_failure(value: object) -> dict[str, object] | None:
     stop_code = value["stop_code"]
     step_stage = value["step_stage"]
     step_verdict = value["step_verdict"]
+    if "no_change" in value and (
+        correlation != "CURRENT" or stage != "STOPPED" or stop_code != "NO_CHANGE"
+        or step_stage != "VERIFY" or step_verdict is not None or not isinstance(attempt_id, str)
+        or not _valid_no_change(value["no_change"], attempt_id)
+    ):
+        return None
     if "execution_failure" in value and (
         correlation != "CURRENT" or step_stage not in ("CODE", "CODE_FIXUP")
         or step_verdict is not None or not _valid_execution_failure(value["execution_failure"])

@@ -217,6 +217,148 @@ class TestBlockerWorkflow(unittest.TestCase):
         return result
 
 
+
+    def prepare_no_change(self, adapter="codex", *, fail=True):
+        self.planner.execute.side_effect = self.ready_plan
+        self.worker.advance(self.pr())
+
+        def code(task):
+            path = report_path(task.artifacts, phase=task.phase,
+                               fixup_number=task.fixup_number, attempt_id=task.attempt_id)
+            digest = persist_report(path, "Missing directory. private-report")
+            stream = path.with_suffix("").with_suffix(".stdout")
+            if adapter == "codex":
+                events = [
+                    {"type": "item.started", "item": {"type": "command_execution", "id": "t"}},
+                    {"type": "item.completed", "item": {"type": "command_execution", "id": "t",
+                     "exit_code": 1, "status": "failed" if fail else "completed",
+                     "aggregated_output": "private-output: No such file or directory"}},
+                ]
+            else:
+                events = [
+                    {"type": "tool_execution_start", "toolCallId": "t", "toolName": "write"},
+                    {"type": "tool_execution_end", "toolCallId": "t", "toolName": "write", "isError": fail,
+                     "result": {"content": [{"type": "text", "text": "private-output: ENOENT"}]}},
+                ]
+            stream.write_text("\n".join(map(json.dumps, events)))
+            return CodingResult(task.pr_id, task.phase, adapter, "fake-model", "COMPLETED",
+                                0, 0.0, len(events), 1, int(fail), None, str(stream), "", "", task.attempt_id,
+                                str(path), digest)
+
+        self.coder.execute.side_effect = code
+        self.worker.advance(self.pr())
+        return self.entry["execution"]
+
+    def test_empty_diff_routes_current_failed_tool_to_blocker_without_operator(self):
+        with engine.single_runner(self.state):
+            coding = self.prepare_no_change()
+            self.blocker.execute.side_effect = self.defer
+            self.assertEqual(2, self.worker.process(once=True))
+            self.blocker.execute.assert_called_once()
+            prompt = self.blocker.execute.call_args.args[0].prompt
+            for term in ("NO_CHANGE", "PATH_NOT_FOUND", "MISSING_DIRECTORY", coding["id"], "COMMAND"):
+                self.assertIn(term, prompt)
+            self.assertNotIn("private-output", prompt)
+            self.assertNotIn("private-report", prompt)
+            self.assertIn(coding["result"]["final_report_path"], prompt)
+            self.assertIn("plan.md", prompt)
+            self.assertTrue(handler.verify_deferred(self.entry))
+            self.assertEqual("NO_CHANGE", self.entry["stopped_reason"])
+            self.worker.recover_interrupted()
+            self.assertEqual("STOPPED", self.entry["stage"])
+            self.assertEqual("coding", recovery_guidance.entry_hint(PID, self.entry).action)
+            handler.resume_verify(self.worker, PID, b"Fix missing directory.")
+            self.assertEqual("REPLAN", self.entry["stage"])
+
+    def test_empty_diff_restart_after_failed_verify_revalidates_pi_and_replans(self):
+        with engine.single_runner(self.state):
+            self.prepare_no_change("pi")
+            with self.assertRaisesRegex(engine.StopWorkflow, "NO_CHANGE"):
+                self.worker.advance(self.pr())
+            verify = self.entry["execution"]
+            self.assertNotIn("verify_failure", verify)
+            self.assertEqual("FILE_CHANGE", verify["no_change"]["summary"]["tool"])
+            self.assertIsNone(verify["no_change"]["summary"]["exit_code"])
+            worker = self.new_worker()
+            worker.recover_interrupted()
+            self.assertEqual("BLOCKER", worker.entry(PID)["stage"])
+            worker.advance(self.pr())
+            worker.advance(self.pr())
+            self.assertEqual("REPLAN", worker.entry(PID)["stage"])
+            self.planner.execute.side_effect = lambda task: self.response(
+                task, {"status": "READY", "plan_markdown": PLAN + "\nEnsure the parent directory exists."})
+            worker.advance(self.pr())
+            self.assertEqual("CODE_FIXUP", worker.entry(PID)["stage"])
+            prompt = self.planner.execute.call_args.args[0].prompt
+            self.assertIn("PATH_NOT_FOUND", prompt)
+            self.assertNotIn("private-output", prompt)
+            self.assertEqual(1, self.coder.execute.call_count)
+            self.assertEqual(verify, json.loads(worker._attempt_path(PID, verify["id"]).read_bytes()))
+
+    def test_empty_diff_successful_tool_retains_existing_stop(self):
+        with engine.single_runner(self.state):
+            self.prepare_no_change(fail=False)
+            self.assertEqual(2, self.worker.process(once=True))
+            self.assertEqual("NO_CHANGE", self.entry["execution"]["reason_code"])
+            self.blocker.execute.assert_not_called()
+
+    def test_empty_diff_changed_tool_stream_blocks_investigation(self):
+        with engine.single_runner(self.state):
+            coding = self.prepare_no_change()
+            with self.assertRaisesRegex(engine.StopWorkflow, "NO_CHANGE"):
+                self.worker.advance(self.pr())
+            path = Path(coding["result"]["stdout_path"])
+            before = path.read_bytes()
+            path.write_bytes(before + b"\n")
+            self.assertFalse(handler.schedule(self.worker, PID, "NO_CHANGE"))
+            path.write_bytes(before)
+            self.assertTrue(handler.schedule(self.worker, PID, "NO_CHANGE"))
+            path.write_bytes(before + b"\n")
+            with self.assertRaisesRegex(ValueError, "NO_CHANGE_EVIDENCE_INVALID"):
+                self.worker.advance(self.pr())
+            self.blocker.execute.assert_not_called()
+
+    def test_empty_diff_repeat_guard_applies_after_fixup_with_another_failed_tool(self):
+        with engine.single_runner(self.state):
+            self.prepare_no_change()
+            with self.assertRaisesRegex(engine.StopWorkflow, "NO_CHANGE"):
+                self.worker.advance(self.pr())
+            self.assertTrue(handler.schedule(self.worker, PID, "NO_CHANGE"))
+            self.execute_handler()
+            self.planner.execute.side_effect = lambda task: self.response(
+                task, {"status": "READY", "plan_markdown": PLAN + "\nUse the correct target path."})
+            self.worker.advance(self.pr())
+            self.worker.advance(self.pr())
+            coding = self.entry["execution"]
+            self.assertEqual("CODE_FIXUP", coding["stage"])
+            with self.assertRaisesRegex(engine.StopWorkflow, "NO_CHANGE"):
+                self.worker.advance(self.pr())
+            observation = self.entry["execution"]["no_change"]
+            self.assertEqual(coding["id"], observation["summary"]["coding_attempt_id"])
+            self.assertEqual(1, observation["revision"])
+            self.assertFalse(handler.schedule(self.worker, PID, "NO_CHANGE"))
+            self.blocker.execute.assert_called_once()
+
+    def test_empty_diff_requires_matching_coding_evidence_and_budget(self):
+        with engine.single_runner(self.state):
+            coding = self.prepare_no_change()
+            with self.assertRaisesRegex(engine.StopWorkflow, "NO_CHANGE"):
+                self.worker.advance(self.pr())
+            verify = self.entry["execution"]
+            for changes in ({"fixture_ids": ["database"]}, {"verify_failure": {}}, {"no_change": None}):
+                with patch.dict(verify, changes):
+                    self.assertFalse(verification_recovery.blocker_source(verify))
+            with patch.dict(self.worker.attempt_limits, blocker=0):
+                self.assertFalse(handler.schedule(self.worker, PID, "NO_CHANGE"))
+            with patch.dict(self.entry, latest_coding_attempt=PID + "-00000001"):
+                self.assertFalse(handler.schedule(self.worker, PID, "NO_CHANGE"))
+            with patch.dict(verify["no_change"]["summary"], tool_signal="OTHER"):
+                self.assertFalse(handler.schedule(self.worker, PID, "NO_CHANGE"))
+            report = Path(coding["result"]["final_report_path"])
+            report.write_text("different report")
+            self.assertFalse(handler.schedule(self.worker, PID, "NO_CHANGE"))
+            self.blocker.execute.assert_not_called()
+
     def prepare_verify_failure(self, *, environment=False):
         self.planner.execute.side_effect = self.ready_plan
         self.worker.advance(self.pr())

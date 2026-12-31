@@ -274,6 +274,42 @@ outcome** and enter `REPLAN`. A nonzero cargo-llvm-cov result with an explicit c
 
 Check start/finish events identify the zero-based `Checks` index, and completed checks record their actual exit code. The private `artifacts/<PR-ID>/verify-<attempt-id>/check-N.{json,stdout,stderr}` files identify the exact configured command, outcome and raw output. The review uses the latest successful verification attempt's logs, with legacy `check-N` paths supported for older checkpoints. A new retry never overwrites legacy logs or another attempt's logs. Lifecycle logs do not expose raw shell arguments or output; the diagnostic points to the private command record.
 
+### Investigating an empty diff after a failed tool
+
+A completed Codex or Pi turn may contain failed tool calls. When that
+happens, CODE or CODE_FIXUP pins its private event stream at completion.
+If VERIFY then finds no changed paths, it records the original failed
+`NO_CHANGE` attempt before any check runs. A check index, exit code or
+check verdict would misrepresent this stop.
+
+For a fixture-free attempt, the controller can route `VERIFY → BLOCKER`
+without an operator prompt. It requires the immediately preceding successful
+coding journal for the same PR, worktree and revision, a verified final
+report, matching event counts and paired tool IDs. The stream reader accepts
+up to 8 MiB and 20,000 events. It records the counts, last failed tool kind,
+available numeric exit status and separate allowlisted signals from tool
+output and the report. A signal describes text that was observed. It cannot
+establish the cause or authorize a repair. No raw command, argument, output
+or report text is interpolated into the investigation prompt.
+
+Normal runner lock, candidate, publication, plan, budget and history checks
+apply. The controller revalidates the pins before and after investigation
+and on restart. One completed investigation is permitted per unchanged
+candidate for this guard. Missing or inconsistent evidence leaves the
+failure in place. A mitigation requires a revised independent READY plan
+before CODE_FIXUP and fresh verification. An operator deferral stays
+stopped until explicit correction. Rerunning checks on an empty diff
+cannot resolve it.
+
+Fixture-linked stops retain their existing recovery rules. For a nested
+public qualification failure the test validates the current VERIFY and
+preceding coding journals while the temporary worktree still exists. Its
+private case receipt includes the sanitized summary and a separate
+observation of the expected source parent after the stop. The enclosing
+check's BLOCKER can inspect those observations without access to the
+temporary repository. The version-1 check result and classification rules
+are unchanged.
+
 ### Investigating a failed check
 
 A failed execution retains its classification. BLOCKER may investigate

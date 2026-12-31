@@ -275,7 +275,9 @@ skip the normal attempt, verification, review or merge contracts.
 ### Blocker handler
 
 The read-only `BLOCKER` step investigates a blocked PLAN or REPLAN, a
-REVIEW stop or an eligible failed VERIFY check within the same PR Cycle.
+REVIEW stop or an eligible VERIFY failure within the same PR Cycle.
+VERIFY failures include completed checks and the pre-check `NO_CHANGE`
+guard when a failed tool is proven for the preceding coding turn.
 `MITIGATION_PROPOSED` provides advice for independent assessment. For VERIFY
 it initiates a new REPLAN. `OPERATOR_REQUIRED` records a successful deferral
 to an operator. Each handler invocation consumes its independent Step

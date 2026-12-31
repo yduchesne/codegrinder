@@ -14,7 +14,7 @@ from typing import Any, NoReturn
 
 from .interfaces import CodingResult
 from . import (
-    base_reconciliation, blocker_handler, coding_recovery, config_history, hosted_ci, merge_execution,
+    base_reconciliation, blocker_handler, coding_recovery, config_history, hosted_ci, merge_execution, no_change,
     parallel_review, protocol_retry, provider_backoff, publication, verification_recovery, roadmap_suspension,
 )
 from .coding_reports import CodingReportError, verified_report
@@ -622,7 +622,11 @@ class RecoveryCoordinator:
             entry = verify_source
             if not verification_recovery.blocker_source(record) or entry.get("execution") != record:
                 raise StopWorkflow("VERIFY_BLOCKER_SOURCE_INVALID")
-        verify_retry = verification_retry_candidate(entry)
+        # Prove an empty-diff stop for read-only investigation only. It
+        # authorizes neither a check retry nor admission of a coding attempt.
+        verify_retry = verification_retry_candidate(entry) or (
+            verify_source is not None and record.get("reason_code") == no_change.CODE
+        )
         incomplete = incomplete_check_index(entry) if verify_retry else None
         retry_code = record["reason_code"]
         timed_out = incomplete is not None and retry_code == "VERIFY_CHECK_TIMEOUT"
@@ -1466,8 +1470,15 @@ class RecoveryCoordinator:
                         raise StopWorkflow(f"RECOVERY_VERIFY_CORRECTION_REFUSED: {pid}: {exc}") from exc
                 continue
             if blocker_handler.verify_deferred(ent):
-                if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
+                if (ent.get("stopped_reason") != no_change.CODE and pr.get("status") != "DONE"
+                        and roadmap_hold_reason(pr, ent) is None):
                     blocker_handler.retry_deferred_verify(self.c, pid)
+                continue
+            if (ent.get("stage") == "VERIFY" and isinstance(record, dict) and record.get("reason_code") == no_change.CODE
+                    and verification_recovery.blocker_source(record)):
+                if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
+                    if not blocker_handler.schedule(self.c, pid, no_change.CODE):
+                        self.c.stop(pid, no_change.CODE)
                 continue
             if preflight_retry_candidate(ent) or verification_retry_candidate(ent):
                 if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
