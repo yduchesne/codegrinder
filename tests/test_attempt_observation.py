@@ -17,6 +17,7 @@ import pytest
 
 from codegrinder import (
     attempt_observation,
+    check_artifacts,
     engine,
     fixture_lifecycle,
     podman_audit,
@@ -319,6 +320,66 @@ def test_t2_fixture_free_verify_checks_capture_unmodified_classification(
         assert comparison["check_index"] == index
     # An unlaunched check has no metadata or PASS receipt.
     assert not (folder / "check-2.json").exists()
+
+
+def test_t7_fixture_free_verify_check_receives_its_own_artifact_directory(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    case = tmp_path / "verify-artifact"
+    case.mkdir()
+    outer = case / "outer-artifacts"
+    outer.mkdir(mode=0o700)
+    outer.chmod(0o700)
+    observation = case / "check-observation.json"
+    check = _py(
+        "import json, os, pathlib; "
+        f"pathlib.Path({str(observation)!r}).write_text(json.dumps("
+        "{'artifact_dir': os.environ['CODEGRINDER_CHECK_ARTIFACT_DIR'], "
+        "'ordinary': os.environ.get('CG_FIXTURE_FREE_AMBIENT')}))"
+    )
+    monkeypatch.setenv(check_artifacts.ENV, str(outer))
+    monkeypatch.setenv("CG_FIXTURE_FREE_AMBIENT", "ordinary-ambient-value")
+    repo = make_repo(case)
+    orchestrator = _orchestrator(
+        case, repo, _spec(), None, RecordingCoder(),
+        checks=[check], fixtures=False,
+    )
+    orchestrator.transition("P1", "VERIFY", "test")
+    orchestrator._begin_attempt("P1", "VERIFY")
+    orchestrator._capture_baseline("P1", repo.root)
+    orchestrator._capture_attempt_observation_baseline("P1", repo.root)
+    record = orchestrator.entry("P1")["execution"]
+    attempt_id = record["id"]
+    _verify(orchestrator, repo.root)
+    assert orchestrator.entry("P1")["stage"] == "PUBLISH"
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    expected = folder / "check-0-artifacts"
+    observed = json.loads(observation.read_text(encoding="utf-8"))
+    assert observed == {
+        "artifact_dir": str(expected),
+        "ordinary": "ordinary-ambient-value",
+    }
+    assert observed["artifact_dir"] != str(outer)
+    assert expected.is_dir()
+    assert expected.stat().st_mode & 0o077 == 0
+    assert not list(outer.iterdir())
+    metadata = json.loads((folder / "check-0.json").read_text(encoding="utf-8"))
+    assert metadata["index"] == 0
+    assert metadata["artifact_dir"] == str(expected)
+    identity = attempt_observation.identity_from_marker(
+        orchestrator.state_dir, record["attempt_observation"],
+        pr_id="P1", stage="VERIFY", attempt_id=attempt_id,
+    )
+    check_identity = attempt_observation.check_identity(identity, 0)
+    baseline, _ = attempt_observation.read_snapshot(
+        orchestrator.state_dir, check_identity,
+        attempt_observation.attempt_name("baseline", 0),
+    )
+    assert baseline["check_index"] == 0
+    directory = orchestrator.state_dir / "attempt-observations" / "P1" / attempt_id
+    assert not (directory / "check-1-baseline.json").exists()
+    assert not (directory / "check-1-final.json").exists()
 
 
 def test_t2_verify_timeout_and_handled_interruption_still_capture_final(
@@ -1264,8 +1325,15 @@ def test_t4_check_observation_recovery_not_started_and_missing_final(
     tmp_path, monkeypatch, fast_collectors,
 ):
     _patch_scope(monkeypatch)
-    for launched in (False, True):
-        case = tmp_path / f"check-{launched}"
+    cases = (
+        ("prepared", False, "PREPARED", "CHECK_NOT_STARTED", False),
+        ("legacy-false", False, None, "CHECK_LAUNCH_UNCERTAIN", False),
+        ("launching", False, "LAUNCHING", "CHECK_LAUNCH_UNCERTAIN", False),
+        ("legacy-true", True, None, None, True),
+        ("launched", True, "LAUNCHED", None, True),
+    )
+    for name, launched, launch_state, expected_reason, capture in cases:
+        case = tmp_path / name
         case.mkdir()
         repo = make_repo(case)
         orchestrator = _orchestrator(
@@ -1293,8 +1361,11 @@ def test_t4_check_observation_recovery_not_started_and_missing_final(
                 {"kind": "CHECK_DIR", "path": str(check_dir)},
             ],
         )
+        kwargs = {"baseline_pin": pin, "launched": launched}
+        if launch_state is not None:
+            kwargs["launch_state"] = launch_state
         updated = attempt_observation.set_check_entry(
-            record["attempt_observation"], 0, baseline_pin=pin, launched=launched,
+            record["attempt_observation"], 0, **kwargs,
         )
         orchestrator._update_attempt("P1", attempt_observation=updated)
         with engine.single_runner(orchestrator.state_dir):
@@ -1302,7 +1373,7 @@ def test_t4_check_observation_recovery_not_started_and_missing_final(
         directory = (
             orchestrator.state_dir / "attempt-observations" / "P1" / attempt_id
         )
-        if launched:
+        if capture:
             check_final, check_fpin = attempt_observation.read_snapshot(
                 orchestrator.state_dir, check_identity,
                 "check-0-recovery-final.json",
@@ -1315,6 +1386,7 @@ def test_t4_check_observation_recovery_not_started_and_missing_final(
                 "check-0-comparison.json", check_baseline, check_bpin,
                 check_final, check_fpin,
             )
+            assert not (directory / "check-0-final-incomplete.json").exists()
         else:
             assert not (directory / "check-0-recovery-final.json").exists()
             assert not (directory / "check-0-final.json").exists()
@@ -1322,8 +1394,7 @@ def test_t4_check_observation_recovery_not_started_and_missing_final(
             incomplete = attempt_observation.read_incomplete(
                 orchestrator.state_dir, check_identity, "check-0-final.json",
             )
-            assert incomplete["reason_code"] == "CHECK_NOT_STARTED"
-        # A normal final pinned in the marker but missing on disk is refused.
+            assert incomplete["reason_code"] == expected_reason
         marker_entry = attempt_observation.marker_check_entry(
             orchestrator.entry("P1")["execution"]["attempt_observation"], 0,
         )
@@ -1607,3 +1678,691 @@ def test_t5_identity_helper_aliases_manifest_updates_and_conflicts(
     )
     assert path_like is not None
     assert json.loads(path_like.read_text(encoding="utf-8"))["reason_code"] == "EVIDENCE_INVALID"
+
+
+# ---------------------------------------------------------------------------
+# FIXTURE-07-C fixup: quiescence ordering, durable publication, check launch
+# reconciliation, unbounded check-consumer conflicts and unconditional lock.
+# ---------------------------------------------------------------------------
+
+
+def _full_reconcile_case(tmp_path, monkeypatch, stage="CODE", *, checks=("true",)):
+    _patch_scope(monkeypatch)
+    repo = make_repo(tmp_path)
+    orchestrator = _orchestrator(
+        tmp_path, repo, _spec(), None, RecordingCoder(),
+        checks=list(checks), fixtures=False,
+    )
+    monkeypatch.setattr(orchestrator, "wt", lambda pid, repo=repo: repo.root)
+    orchestrator.transition("P1", stage, "test")
+    record = orchestrator._begin_attempt("P1", stage)
+    orchestrator._capture_baseline("P1", repo.root)
+    orchestrator._capture_attempt_observation_baseline("P1", repo.root)
+    attempt_id = record["id"]
+    identity = attempt_observation.identity_from_marker(
+        orchestrator.state_dir, record["attempt_observation"],
+        pr_id="P1", stage=stage, attempt_id=attempt_id,
+    )
+    directory = orchestrator.state_dir / "attempt-observations" / "P1" / attempt_id
+    return orchestrator, repo, record, identity, directory
+
+
+def test_f1_full_reconcile_refuses_active_and_unknown_before_final_capture(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    import subprocess as _subprocess
+
+    # Active saved process: existing ACTIVE refusal, no final or comparison.
+    active_case = tmp_path / "active"
+    active_case.mkdir()
+    orchestrator, repo, record, _identity, directory = _full_reconcile_case(
+        active_case, monkeypatch,
+    )
+    child = _subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        from codegrinder.recovery import process_identity as _identity_of
+
+        orchestrator._update_attempt(
+            "P1", launch_state="LAUNCHED", process=_identity_of(child.pid),
+        )
+        record = orchestrator.entry("P1")["execution"]
+        before_counts = (
+            orchestrator.entry("P1")["attempt_counter"],
+            json.loads(json.dumps(orchestrator.entry("P1")["step_attempt_counts"])),
+            json.loads(json.dumps(orchestrator.entry("P1")["step_attempt_admissions"])),
+        )
+        assert child.poll() is None
+        with engine.single_runner(orchestrator.state_dir):
+            with pytest.raises(
+                engine.StopWorkflow, match="RECOVERY_PREVIOUS_PROCESS_ACTIVE",
+            ):
+                RecoveryCoordinator(orchestrator).reconcile()
+        assert not (directory / "attempt-recovery-final.json").exists()
+        assert not (directory / "attempt-final.json").exists()
+        assert not (directory / "attempt-comparison.json").exists()
+        assert (
+            orchestrator.entry("P1")["attempt_counter"],
+            orchestrator.entry("P1")["step_attempt_counts"],
+            orchestrator.entry("P1")["step_attempt_admissions"],
+        ) == before_counts
+        assert record["id"] == orchestrator.entry("P1")["execution"]["id"]
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+
+    # Unknown saved process identity: existing UNKNOWN refusal, no observation.
+    unknown_case = tmp_path / "unknown"
+    unknown_case.mkdir()
+    orchestrator, repo, record, _identity, directory = _full_reconcile_case(
+        unknown_case, monkeypatch,
+    )
+    orchestrator._update_attempt(
+        "P1", launch_state="LAUNCHED", process={"pid": child.pid},
+    )
+    with engine.single_runner(orchestrator.state_dir):
+        with pytest.raises(
+            engine.StopWorkflow, match="RECOVERY_PROCESS_IDENTITY_UNKNOWN",
+        ):
+            RecoveryCoordinator(orchestrator).reconcile()
+    assert not (directory / "attempt-recovery-final.json").exists()
+    assert not (directory / "attempt-comparison.json").exists()
+
+    # Launch without saved identity: fixed incomplete, not a final/comparison.
+    missing_case = tmp_path / "missing-identity"
+    missing_case.mkdir()
+    orchestrator, repo, record, _identity, directory = _full_reconcile_case(
+        missing_case, monkeypatch,
+    )
+    orchestrator._update_attempt("P1", launch_state="LAUNCHED", process=None)
+    with engine.single_runner(orchestrator.state_dir):
+        with pytest.raises(
+            engine.StopWorkflow, match="RECOVERY_CODING_PROCESS_UNKNOWN",
+        ):
+            RecoveryCoordinator(orchestrator).reconcile()
+    assert not (directory / "attempt-recovery-final.json").exists()
+    assert not (directory / "attempt-final.json").exists()
+    assert not (directory / "attempt-comparison.json").exists()
+    incomplete = attempt_observation.read_incomplete(
+        orchestrator.state_dir, _identity,
+        "attempt-recovery-final.json",
+    )
+    assert incomplete is not None
+    assert incomplete["reason_code"] == "ATTEMPT_LAUNCH_UNCERTAIN"
+
+
+def test_f1_full_reconcile_captures_exited_recovery_final_before_resolution(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    import subprocess as _subprocess
+    from codegrinder.recovery import process_identity as _identity_of
+
+    orchestrator, repo, record, _identity, directory = _full_reconcile_case(
+        tmp_path, monkeypatch, stage="VERIFY",
+    )
+    exited = _subprocess.Popen(["true"], start_new_session=True)
+    identity = _identity_of(exited.pid)
+    exited.wait(timeout=10)
+    orchestrator._update_attempt(
+        "P1", launch_state="LAUNCHED", process=identity,
+    )
+    original_resolved = RecoveryCoordinator.resolved
+    observed: list[tuple] = []
+
+    def resolved(self, pid, decision, *, retry):
+        observed.append((
+            decision,
+            (directory / "attempt-recovery-final.json").is_file(),
+            (directory / "attempt-comparison.json").is_file(),
+        ))
+        return original_resolved(self, pid, decision, retry=retry)
+
+    monkeypatch.setattr(RecoveryCoordinator, "resolved", resolved)
+    with engine.single_runner(orchestrator.state_dir):
+        RecoveryCoordinator(orchestrator).reconcile()
+    assert observed
+    assert all(final and comparison for _decision, final, comparison in observed)
+    assert (directory / "attempt-recovery-final.json").is_file()
+    assert (directory / "attempt-comparison.json").is_file()
+    assert not (directory / "attempt-final.json").exists()
+
+
+def test_f2_publication_unlink_fsync_and_parent_directory_durability(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    state = tmp_path / "parent-fsync"
+    state.mkdir()
+    calls: list[Path] = []
+    original_directory_fsync = attempt_observation._fsync_directory_path
+
+    def record_directory_fsync(path):
+        calls.append(path)
+        return original_directory_fsync(path)
+
+    monkeypatch.setattr(
+        attempt_observation, "_fsync_directory_path", record_directory_fsync,
+    )
+    attempt_observation.evidence_directory(
+        state, "P1", "P1-00000001", create=True,
+    )
+    assert calls == [
+        state,
+        state / attempt_observation.ROOT_NAME,
+        state / attempt_observation.ROOT_NAME / "P1",
+    ]
+    monkeypatch.setattr(
+        attempt_observation, "_fsync_directory_path", original_directory_fsync,
+    )
+
+    # Unlink failure after a successful link returns no pin and leaves the
+    # published leaf with two links rather than silently pinning it.
+    unlink_case = tmp_path / "unlink"
+    unlink_case.mkdir()
+    orchestrator, repo, record, identity, directory = _full_reconcile_case(
+        unlink_case, monkeypatch,
+    )
+    baseline, _bpin = attempt_observation.read_snapshot(
+        orchestrator.state_dir, identity, "attempt-baseline.json",
+    )
+    envelope = attempt_observation.build_snapshot_envelope(
+        identity, "FINAL", baseline["linux"], baseline["podman"],
+    )
+    real_unlink = os.unlink
+    witness = {"failed": False}
+
+    def fail_temp_unlink(path, *args, **kwargs):
+        if (
+            isinstance(path, str)
+            and path.startswith(".attempt-final.json.")
+            and path.endswith(".tmp")
+        ):
+            witness["failed"] = True
+            raise OSError("simulated unlink failure")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", fail_temp_unlink)
+    with pytest.raises(attempt_observation.ObservationError) as excinfo:
+        attempt_observation.write_snapshot(
+            orchestrator.state_dir, identity, "attempt-final.json", envelope,
+        )
+    assert excinfo.value.code == "PUBLICATION_FAILED"
+    assert witness["failed"] is True
+    final_path = directory / "attempt-final.json"
+    assert final_path.is_file()
+    assert final_path.stat().st_nlink == 2
+    assert record["attempt_observation"]["final"] is None
+    # Cleanup the disposable two-link witness before restoring the writer.
+    monkeypatch.setattr(os, "unlink", real_unlink)
+    for leftover in directory.iterdir():
+        if leftover.name.startswith(".attempt-final.json.") and leftover.name.endswith(".tmp"):
+            leftover.unlink()
+    final_path.unlink()
+
+    # Parent directory fsync failure returns no pin; positive retry pins and
+    # validates the durable one-link file after restart.
+    real_fsync = os.fsync
+    fsync_witness = {"directory_failures": 0}
+
+    def fail_directory_fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            fsync_witness["directory_failures"] += 1
+            raise OSError("simulated directory fsync failure")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_directory_fsync)
+    with pytest.raises(attempt_observation.ObservationError) as excinfo:
+        attempt_observation.write_snapshot(
+            orchestrator.state_dir, identity, "attempt-final.json", envelope,
+        )
+    assert excinfo.value.code == "PUBLICATION_FAILED"
+    assert fsync_witness["directory_failures"] >= 1
+    assert record["attempt_observation"]["final"] is None
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    pin = attempt_observation.write_snapshot(
+        orchestrator.state_dir, identity, "attempt-final.json", envelope,
+    )
+    assert pin["size_bytes"] == len(attempt_observation._json_bytes(envelope))
+    info = final_path.lstat()
+    assert info.st_nlink == 1
+    assert stat.S_IMODE(info.st_mode) == 0o600
+    restored, restored_pin = attempt_observation.read_snapshot(
+        orchestrator.state_dir, identity, "attempt-final.json",
+    )
+    assert restored == envelope
+    assert restored_pin == pin
+
+
+def test_f2_baseline_unlink_failure_stops_before_coding_launch(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    repo = make_repo(tmp_path)
+    coder = RecordingCoder()
+    orchestrator = _orchestrator(
+        tmp_path, repo, _spec(), None, coder,
+        checks=[_py("print('ok')")], fixtures=False,
+    )
+    _seed_planned(orchestrator, "CODE")
+    monkeypatch.setattr(orchestrator, "prepare", lambda pid: (repo.root, "prflow/P1"))
+    real_unlink = os.unlink
+    witness = {"failed": False}
+
+    def fail_baseline_temp_unlink(path, *args, **kwargs):
+        if (
+            isinstance(path, str)
+            and path.startswith(".attempt-baseline.json.")
+            and path.endswith(".tmp")
+        ):
+            witness["failed"] = True
+            raise OSError("simulated baseline unlink failure")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", fail_baseline_temp_unlink)
+    with engine.single_runner(orchestrator.state_dir):
+        with pytest.raises(
+            engine.StepExecutionError,
+            match="ATTEMPT_OBSERVATION_BASELINE_FAILED",
+        ):
+            orchestrator.advance(orchestrator.config["prs"][0])
+    assert witness["failed"] is True
+    assert coder.tasks == []
+    record = orchestrator.entry("P1")["execution"]
+    assert record["attempt_observation"]["baseline"] is None
+    assert record["status"] == "FAILED"
+    identity = attempt_observation.identity_from_marker(
+        orchestrator.state_dir, record["attempt_observation"],
+        pr_id="P1", stage="CODE", attempt_id=record["id"],
+    )
+    incomplete = attempt_observation.read_incomplete(
+        orchestrator.state_dir, identity, "attempt-baseline.json",
+    )
+    assert incomplete is not None
+    assert incomplete["reason_code"] == "BASELINE_PERSIST_FAILED"
+    assert not (
+        orchestrator.state_dir / "attempt-observations" / "P1" / record["id"] /
+        "attempt-recovery-final.json"
+    ).exists()
+
+
+def test_f3_launch_state_validation_progression_and_manifest_legacy(
+    tmp_path,
+):
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    pin_a = {"sha256": "a" * 64, "size_bytes": 10}
+    pin_b = {"sha256": "b" * 64, "size_bytes": 11}
+    marker = attempt_observation.new_marker(state)
+    marker = attempt_observation.set_check_entry(
+        marker, 0, baseline_pin=pin_a, launched=False, launch_state="PREPARED",
+    )
+    marker = attempt_observation.set_check_entry(
+        marker, 0, launched=False, launch_state="LAUNCHING",
+    )
+    marker = attempt_observation.set_check_entry(
+        marker, 0, launched=True, launch_state="LAUNCHED",
+    )
+    with pytest.raises(attempt_observation.ObservationError, match="EVIDENCE_CONFLICT"):
+        attempt_observation.set_check_entry(
+            marker, 0, launch_state="PREPARED",
+        )
+    with pytest.raises(attempt_observation.ObservationError):
+        attempt_observation.set_check_entry(
+            marker, 0, launched=False,
+        )
+    with pytest.raises(attempt_observation.ObservationError):
+        attempt_observation.set_check_entry(
+            attempt_observation.new_marker(state), 0,
+            baseline_pin=pin_b, launched=True, launch_state="PREPARED",
+        )
+    legacy = attempt_observation.set_check_entry(
+        attempt_observation.new_marker(state), 0, baseline_pin=pin_a,
+        launched=True,
+    )
+    assert "launch_state" not in legacy["checks"]["0"]
+    assert legacy["checks"]["0"]["launched"] is True
+    validated = attempt_observation.validate_marker(
+        marker, state_dir=state, pr_id="P1", stage="VERIFY",
+        attempt_id="P1-00000001",
+    )
+    assert validated["checks"]["0"]["launch_state"] == "LAUNCHED"
+    assert validated["checks"]["0"]["launched"] is True
+
+    attempt_id = "P1-00000001"
+    folder = state / "artifacts" / "P1" / f"verify-{attempt_id}"
+    folder.mkdir(parents=True, mode=0o700)
+    folder.chmod(0o700)
+    manifest_path = folder / "checks.json"
+    observation = attempt_observation.manifest_observation_identity(
+        state, attempt_observation.new_marker(state), pr_id="P1",
+        stage="VERIFY", attempt_id=attempt_id,
+    )
+    manifest = {"observation": observation}
+    attempt_observation.update_manifest_observation_check(
+        manifest_path, manifest["observation"], manifest, index=0,
+        baseline_pin=pin_a, launched=False, launch_state="PREPARED",
+    )
+    attempt_observation.update_manifest_observation_check(
+        manifest_path, manifest["observation"], manifest, index=0,
+        launch_state="LAUNCHING",
+    )
+    attempt_observation.update_manifest_observation_check(
+        manifest_path, manifest["observation"], manifest, index=0,
+        launch_state="LAUNCHED",
+    )
+    with pytest.raises(attempt_observation.ObservationError, match="EVIDENCE_CONFLICT"):
+        attempt_observation.update_manifest_observation_check(
+            manifest_path, manifest["observation"], manifest, index=0,
+            launch_state="PREPARED",
+        )
+    with pytest.raises(attempt_observation.ObservationError):
+        attempt_observation.update_manifest_observation_check(
+            manifest_path, manifest["observation"], manifest, index=0,
+            launched=False,
+        )
+    assert manifest["observation"]["checks"]["0"]["launch_state"] == "LAUNCHED"
+
+
+def test_f3_fixture_free_check_launch_state_is_durable_before_spawn(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    repo = make_repo(tmp_path)
+    marker = tmp_path / "check-ran"
+    check = _py(
+        "import pathlib; pathlib.Path(" + repr(str(marker)) + ").write_text('ran')"
+    )
+    orchestrator = _orchestrator(
+        tmp_path, repo, _spec(), None, RecordingCoder(),
+        checks=[check], fixtures=False,
+    )
+    orchestrator.transition("P1", "VERIFY", "test")
+    orchestrator._begin_attempt("P1", "VERIFY")
+    orchestrator._capture_baseline("P1", repo.root)
+    orchestrator._capture_attempt_observation_baseline("P1", repo.root)
+    original_run_check = engine.verify_runner.run_check
+    observed_before_spawn: list[tuple[str, str]] = []
+
+    def observe_then_run(*args, **kwargs):
+        record = orchestrator.entry("P1")["execution"]
+        entry = record["attempt_observation"]["checks"]["0"]
+        observed_before_spawn.append((
+            entry["launch_state"], record["launch_state"],
+        ))
+        return original_run_check(*args, **kwargs)
+
+    monkeypatch.setattr(engine.verify_runner, "run_check", observe_then_run)
+    _verify(orchestrator, repo.root)
+    assert marker.exists()
+    assert observed_before_spawn == [("LAUNCHING", "LAUNCHING")]
+    record = orchestrator.entry("P1")["execution"]
+    entry = record["attempt_observation"]["checks"]["0"]
+    assert entry["launch_state"] == "LAUNCHED"
+    assert entry["launched"] is True
+    assert record["launch_state"] == "NOT_STARTED"
+    assert record["process"] is None
+
+
+def test_f3_spawned_check_without_started_callback_is_launch_uncertain(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    repo = make_repo(tmp_path)
+    orchestrator = _orchestrator(
+        tmp_path, repo, _spec(), None, RecordingCoder(),
+        checks=["true"], fixtures=False,
+    )
+    monkeypatch.setattr(orchestrator, "wt", lambda pid: repo.root)
+    orchestrator.transition("P1", "VERIFY", "test")
+    orchestrator._begin_attempt("P1", "VERIFY")
+    orchestrator._capture_baseline("P1", repo.root)
+    orchestrator._capture_attempt_observation_baseline("P1", repo.root)
+    record = orchestrator.entry("P1")["execution"]
+    attempt_id = record["id"]
+    identity = attempt_observation.identity_from_marker(
+        orchestrator.state_dir, record["attempt_observation"],
+        pr_id="P1", stage="VERIFY", attempt_id=attempt_id,
+    )
+    check_identity = attempt_observation.check_identity(identity, 0)
+    check_dir = (
+        orchestrator.artifact("P1") / f"verify-{attempt_id}" /
+        "check-0-artifacts"
+    )
+    check_dir.mkdir(parents=True, mode=0o700)
+    check_dir.chmod(0o700)
+    pin, _ = attempt_observation.capture_and_write_snapshot(
+        orchestrator.state_dir, check_identity, "check-0-baseline.json",
+        "BASELINE", [
+            {"kind": "WORKTREE", "path": str(repo.root)},
+            {"kind": "CHECK_DIR", "path": str(check_dir)},
+        ],
+    )
+    updated = attempt_observation.set_check_entry(
+        record["attempt_observation"], 0,
+        baseline_pin=pin, launched=False, launch_state="LAUNCHING",
+    )
+    orchestrator._update_attempt("P1", attempt_observation=updated)
+    witness = tmp_path / "spawned-before-callback"
+    witness.write_text("check process spawned")
+    with engine.single_runner(orchestrator.state_dir):
+        RecoveryCoordinator(orchestrator)._reconcile_attempt_observations()
+    assert witness.exists()
+    directory = (
+        orchestrator.state_dir / "attempt-observations" / "P1" / attempt_id
+    )
+    assert not (directory / "check-0-recovery-final.json").exists()
+    assert not (directory / "check-0-final.json").exists()
+    assert not (directory / "check-0-comparison.json").exists()
+    incomplete = attempt_observation.read_incomplete(
+        orchestrator.state_dir, check_identity, "check-0-final.json",
+    )
+    assert incomplete is not None
+    assert incomplete["reason_code"] == "CHECK_LAUNCH_UNCERTAIN"
+
+
+def test_f3_worker_callback_persistence_failure_is_environment_and_truthful(
+    tmp_path, monkeypatch,
+):
+    import sys as _sys
+    from codegrinder import fixture_verify_worker as worker
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    repo = make_repo(tmp_path / "repo")
+    attempt_id = "P1-00000001"
+    folder = state / "artifacts" / "P1" / f"verify-{attempt_id}"
+    folder.mkdir(parents=True, mode=0o700)
+    folder.chmod(0o700)
+    manifest_path = folder / "checks.json"
+    observation = attempt_observation.manifest_observation_identity(
+        state, attempt_observation.new_marker(state), pr_id="P1",
+        stage="VERIFY", attempt_id=attempt_id,
+    )
+    manifest = {
+        "version": 2,
+        "pr_id": "P1",
+        "attempt_id": attempt_id,
+        "worktree": str(repo.root),
+        "result_path": str(folder / "result.json"),
+        "timeout_seconds": 10,
+        "redact_names": [],
+        "observation": observation,
+        "checks": [{
+            "index": 0,
+            "command": _py("import time; time.sleep(30)"),
+            "host_only": False,
+            "metadata_path": str(folder / "check-0.json"),
+            "stdout_path": str(folder / "check-0.stdout"),
+            "stderr_path": str(folder / "check-0.stderr"),
+        }],
+    }
+    manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+    original_write_state = worker._write_manifest_state
+    witness = {"failed_launch": False}
+
+    def fail_launched(*args, **kwargs):
+        if kwargs.get("launch_state") == "LAUNCHED":
+            witness["failed_launch"] = True
+            return False
+        return original_write_state(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "_write_manifest_state", fail_launched)
+    monkeypatch.setattr(_sys, "argv", ["fixture_verify_worker", str(manifest_path)])
+    assert worker.main() == 1
+    assert witness["failed_launch"] is True
+    metadata = json.loads((folder / "check-0.json").read_text(encoding="utf-8"))
+    assert metadata["classification"] == "ENVIRONMENT"
+    assert metadata["reason"] == "VERIFY_ENVIRONMENT_FAILURE"
+    assert metadata["exit_code"] is None
+    summary = json.loads((folder / "result.json").read_text(encoding="utf-8"))
+    assert summary["status"] == "FAILED"
+    assert summary["failure_reason"] == "VERIFY_ENVIRONMENT_FAILURE"
+    assert all(item["classification"] != "PASS" for item in summary["checks"])
+    saved = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = saved["observation"]["checks"]["0"]
+    assert entry["launch_state"] == "LAUNCHING"
+    assert entry["launched"] is False
+
+
+def test_f3_check_consumer_out_of_range_foreign_and_conflicting_state(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    cases = ("out-of-range", "foreign-manifest", "conflicting-state")
+    for name in cases:
+        case = tmp_path / name
+        case.mkdir()
+        orchestrator, repo, record, identity, directory = _full_reconcile_case(
+            case, monkeypatch, stage="VERIFY", checks=("true",),
+        )
+        attempt_id = record["id"]
+        artifact_folder = (
+            orchestrator.artifact("P1") / f"verify-{attempt_id}"
+        )
+        artifact_folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+        artifact_folder.chmod(0o700)
+        if name == "out-of-range":
+            out_identity = attempt_observation.check_identity(identity, 1)
+            attempt_observation.capture_and_write_snapshot(
+                orchestrator.state_dir, out_identity,
+                "check-1-baseline.json", "BASELINE",
+                [{"kind": "WORKTREE", "path": str(repo.root)}],
+            )
+            with engine.single_runner(orchestrator.state_dir):
+                RecoveryCoordinator(orchestrator)._reconcile_attempt_observations()
+            assert (
+                directory / "check-1-baseline-incomplete.json"
+            ).is_file()
+            assert not (directory / "check-1-recovery-final.json").exists()
+            assert not (directory / "check-1-comparison.json").exists()
+            continue
+        check_identity = attempt_observation.check_identity(identity, 0)
+        check_dir = artifact_folder / "check-0-artifacts"
+        check_dir.mkdir(mode=0o700)
+        check_dir.chmod(0o700)
+        baseline_pin, _ = attempt_observation.capture_and_write_snapshot(
+            orchestrator.state_dir, check_identity,
+            "check-0-baseline.json", "BASELINE", [
+                {"kind": "WORKTREE", "path": str(repo.root)},
+                {"kind": "CHECK_DIR", "path": str(check_dir)},
+            ],
+        )
+        if name == "foreign-manifest":
+            manifest_observation = attempt_observation.manifest_observation_identity(
+                orchestrator.state_dir, record["attempt_observation"],
+                pr_id="P1", stage="VERIFY", attempt_id=attempt_id,
+            )
+            manifest_observation["nonce"] = "0" * 32
+            manifest_path = artifact_folder / "checks.json"
+            manifest_path.write_text(json.dumps({
+                "checks": [{
+                    "index": 0,
+                    "metadata_path": str(artifact_folder / "check-0.json"),
+                }],
+                "observation": manifest_observation,
+            }) + "\n", encoding="utf-8")
+            with engine.single_runner(orchestrator.state_dir):
+                RecoveryCoordinator(orchestrator)._reconcile_attempt_observations()
+            incomplete = attempt_observation.read_incomplete(
+                orchestrator.state_dir, check_identity, "check-0-final.json",
+            )
+            assert incomplete is not None
+            assert incomplete["reason_code"] == "IDENTITY_INVALID"
+            assert not (directory / "check-0-comparison.json").exists()
+            continue
+        # Matching identity but conflicting baseline pin across marker/manifest.
+        manifest_observation = attempt_observation.manifest_observation_identity(
+            orchestrator.state_dir, record["attempt_observation"],
+            pr_id="P1", stage="VERIFY", attempt_id=attempt_id,
+        )
+        manifest_observation["checks"] = {"0": {
+            "baseline": {"sha256": "f" * 64, "size_bytes": 99},
+            "final": None,
+            "launched": True,
+            "launch_state": "LAUNCHED",
+        }}
+        manifest_path = artifact_folder / "checks.json"
+        manifest_path.write_text(json.dumps({
+            "checks": [{
+                "index": 0,
+                "metadata_path": str(artifact_folder / "check-0.json"),
+            }],
+            "observation": manifest_observation,
+        }) + "\n", encoding="utf-8")
+        updated = attempt_observation.set_check_entry(
+            record["attempt_observation"], 0,
+            baseline_pin=baseline_pin, launched=False,
+            launch_state="PREPARED",
+        )
+        orchestrator._update_attempt("P1", attempt_observation=updated)
+        with engine.single_runner(orchestrator.state_dir):
+            RecoveryCoordinator(orchestrator)._reconcile_attempt_observations()
+        incomplete = attempt_observation.read_incomplete(
+            orchestrator.state_dir, check_identity, "check-0-baseline.json",
+        )
+        assert incomplete is not None
+        assert incomplete["reason_code"] == "EVIDENCE_CONFLICT"
+        assert not (directory / "check-0-recovery-final.json").exists()
+        assert not (directory / "check-0-comparison.json").exists()
+
+
+def test_f5_observation_entry_requires_live_lock_even_when_path_absent(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    for name in ("direct", "full"):
+        case = tmp_path / name
+        case.mkdir()
+        orchestrator, repo, record, identity, directory = _full_reconcile_case(
+            case, monkeypatch,
+        )
+        lock_path = orchestrator.state_dir / "runner.lock"
+        assert not lock_path.exists()
+        with pytest.raises(
+            engine.StopWorkflow, match="RECOVERY_OBSERVATION_LOCK_REQUIRED",
+        ):
+            if name == "direct":
+                RecoveryCoordinator(orchestrator)._reconcile_attempt_observations()
+            else:
+                RecoveryCoordinator(orchestrator).reconcile()
+        assert not (directory / "attempt-recovery-final.json").exists()
+        assert not (directory / "attempt-comparison.json").exists()
+        with engine.single_runner(orchestrator.state_dir):
+            RecoveryCoordinator(orchestrator).reconcile()
+        assert (directory / "attempt-recovery-final.json").is_file()
+        assert (directory / "attempt-comparison.json").is_file()
+        # A displaced lock path loses authority before any new observation write.
+        second = tmp_path / f"{name}-displaced"
+        second.mkdir()
+        orchestrator2, repo2, record2, identity2, directory2 = _full_reconcile_case(
+            second, monkeypatch,
+        )
+        with engine.single_runner(orchestrator2.state_dir):
+            (orchestrator2.state_dir / "runner.lock").rename(
+                orchestrator2.state_dir / "runner.lock.displaced",
+            )
+            with pytest.raises(
+                engine.StopWorkflow,
+                match="RECOVERY_OBSERVATION_LOCK_REQUIRED",
+            ):
+                RecoveryCoordinator(orchestrator2)._reconcile_attempt_observations()
+        assert not (directory2 / "attempt-recovery-final.json").exists()
+        assert not (directory2 / "attempt-comparison.json").exists()

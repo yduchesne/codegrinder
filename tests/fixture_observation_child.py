@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 from codegrinder import attempt_observation, engine, fixture_lifecycle
+from codegrinder.recovery import process_identity
 from fixture_podman_support import GitRepo, make_repo
 from test_fixture_coding import (
     FakeExternalProvider,
@@ -112,9 +113,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with engine.single_runner(case / "state"):
                 coordinator = RecoveryCoordinator(orchestrator)
-                if args.fixture:
-                    coordinator._reconcile_workflow_fixtures()
-                coordinator._reconcile_attempt_observations()
+                coordinator.reconcile()
         finally:
             if health is not None:
                 health.__exit__(None, None, None)
@@ -132,13 +131,36 @@ def main(argv: list[str] | None = None) -> int:
         )
     orchestrator.prepare = lambda pid: (worktree, "prflow/P1")  # type: ignore[method-assign]
     action = args.action
+    if action in ("active", "unknown"):
+        orchestrator._begin_attempt("P1", "CODE")
+        orchestrator._capture_baseline("P1", worktree)
+        orchestrator._capture_attempt_observation_baseline("P1", worktree)
+        if action == "active":
+            child = subprocess.Popen(
+                ["sleep", "30"], start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            (case / "active-pid").write_text(str(child.pid), encoding="utf-8")
+            orchestrator._update_attempt(
+                "P1", launch_state="LAUNCHED", process=process_identity(child.pid),
+            )
+        else:
+            orchestrator._update_attempt(
+                "P1", launch_state="LAUNCHED",
+                process={"pid": 999999, "boot_id": None, "start_ticks": None},
+            )
+        if health is not None:
+            health.__exit__(None, None, None)
+        return 0
     if action == "prelaunch":
         def advance_stage(*_a, **_k):
             _crash()
         orchestrator._advance_stage = advance_stage  # type: ignore[method-assign]
     elif action == "launched":
         def execute(task):
-            subprocess.Popen(["true"], start_new_session=True)
+            child = subprocess.Popen(["true"], start_new_session=True)
+            (case / "launched-child-pid").write_text(str(child.pid), encoding="utf-8")
             _crash()
         coder.execute = execute  # type: ignore[method-assign]
     elif action == "persistence":
@@ -173,6 +195,12 @@ def main(argv: list[str] | None = None) -> int:
     elif action == "teardown":
         real_cleanup = fixture_lifecycle._cleanup_operation
         crashed = {"done": False}
+        original_execute = coder.execute
+
+        def execute(task):
+            result = original_execute(task)
+            (case / "teardown-child").write_text("ran", encoding="utf-8")
+            return result
 
         def cleanup(**kwargs):
             operation = kwargs.get("operation")
@@ -187,7 +215,11 @@ def main(argv: list[str] | None = None) -> int:
                 _crash()
             return real_cleanup(**kwargs)
 
+        coder.execute = execute  # type: ignore[method-assign]
         fixture_lifecycle._cleanup_operation = cleanup
+    elif action not in ("prelaunch", "launched", "persistence",
+                        "final_publication", "before_comparison", "teardown"):
+        parser.error(f"unknown action: {action}")
     try:
         with engine.single_runner(case / "state"):
             orchestrator.advance(orchestrator.config["prs"][0])

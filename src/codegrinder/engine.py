@@ -1374,6 +1374,7 @@ class DefaultOrchestrator:
             )
             updated = attempt_observation.set_check_entry(
                 marker, index, baseline_pin=pin, launched=False,
+                launch_state="PREPARED",
             )
             self._replace_attempt_observation(pid, updated)
         except Exception:
@@ -1385,14 +1386,21 @@ class DefaultOrchestrator:
                 f"CHECK-{index} observation baseline could not be pinned",
             ) from None
 
+    def _mark_check_observation_launching(self, pid: str, index: int) -> dict | None:
+        record, marker = self._observation_record(pid)
+        if record is None or marker is None:
+            return None
+        return attempt_observation.set_check_entry(
+            marker, index, launched=False, launch_state="LAUNCHING",
+        )
+
     def _mark_check_observation_launched(self, pid: str, index: int) -> dict | None:
         record, marker = self._observation_record(pid)
         if record is None or marker is None:
             return None
-        try:
-            return attempt_observation.set_check_entry(marker, index, launched=True)
-        except (ValueError, TypeError):
-            return None
+        return attempt_observation.set_check_entry(
+            marker, index, launched=True, launch_state="LAUNCHED",
+        )
 
     def _capture_check_observation_final(
         self, pid: str, wt: Path, index: int, directory: Path,
@@ -2208,6 +2216,8 @@ class DefaultOrchestrator:
         coder = self.coder
         if self.routing_active:
             coder, selected, matched = self._selected_adapter(pid, "code")
+        environment = dict(os.environ)
+        environment.pop(CHECK_ARTIFACT_ENV, None)
         if self.routing_active or provider_backoff.journaled_preflight(self, coder) or (
             self.context.coding_settings.backoff.enabled and provider_backoff.supports(coder)
         ):
@@ -2230,7 +2240,8 @@ class DefaultOrchestrator:
                 fixup_number=self.entry(pid)["fixups"],
                 timeout_seconds=timeout,
                 on_progress=progress, attempt_id=attempt_id,
-                on_process_started=callback, prompt_input=item, **self._health_options(pid, coder),
+                on_process_started=callback, prompt_input=item,
+                environment=environment, **self._health_options(pid, coder),
             ))
             if not isinstance(result, CodingResult):
                 raise StopWorkflow("CODING_RESULT_INVALID: adapter did not return CodingResult")
@@ -3146,7 +3157,11 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                     self._capture_check_observation_baseline(
                         pid, wt, n, directory,
                     )
-                    self._update_attempt(pid, launch_state="LAUNCHING")
+                    launch_fields: dict = {"launch_state": "LAUNCHING"}
+                    marker = self._mark_check_observation_launching(pid, n)
+                    if marker is not None:
+                        launch_fields["attempt_observation"] = marker
+                    self._update_attempt(pid, **launch_fields)
                 run_primary: BaseException | None = None
                 try:
                     res = run(["bash", "-lc", check], wt, timeout=self.config["command_timeout_seconds"],

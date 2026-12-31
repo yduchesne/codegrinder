@@ -1679,6 +1679,82 @@ def test_gate_script_declares_protocol_environment_and_finalizer():
     assert "GATE_CLEANUP_FAILED" in script
     assert "GATE_PREREQUISITE_FAILED" in script
 
+
+def test_gate_script_strips_artifact_directory_before_children():
+    script = (ROOT / "scripts" / "qualify-fixtures-e2e.sh").read_text()
+    assert script.count("unset CODEGRINDER_CHECK_ARTIFACT_DIR") == 1
+    assert "export CODEGRINDER_CHECK_ARTIFACT_DIR" not in script
+    validation = script.index("private_supplied_evidence")
+    unset = script.index("unset CODEGRINDER_CHECK_ARTIFACT_DIR")
+    assert validation < unset
+    for later in (
+        'command -v "$PODMAN"',
+        "run_bounded uv sync",
+        "run_bounded_reserved",
+    ):
+        assert unset < script.index(later), later
+
+
+def test_copied_e2e_gate_strips_artifact_directory_from_pytest(tmp_path):
+    case = _make_e2e_gate_case(tmp_path)
+    artifact = _protocol_dir(tmp_path, "artifacts")
+    witness = tmp_path / "pytest-witness.json"
+    result = _run_copied_e2e_gate(
+        case, artifact=artifact,
+        E2E_PYTEST_WITNESS=str(witness),
+        E2E_AMBIENT_SENTINEL="ambient-ok",
+        E2E_UV_SECRET="secret-e2e-witness-sentinel",
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    info = witness.lstat()
+    assert witness.is_file() and not witness.is_symlink()
+    assert info.st_mode & 0o777 == 0o600
+    assert json.loads(witness.read_text(encoding="utf-8")) == {
+        "pytest_branch_ran": True,
+        "artifact_variable_present": False,
+        "ordinary_ambient_present": True,
+    }
+    _assert_copied_final_result(
+        artifact, outcome="PASS", reason_code="ALL_REQUIRED_CASES_PASSED",
+        exit_code=0,
+    )
+    assert {item.name for item in artifact.iterdir()} == {
+        "case-01.json", "summary.json", "result.json",
+    }
+    receipt = json.loads((artifact / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["status"] == "pass"
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert "secret-e2e-witness-sentinel" not in result.stdout + result.stderr + retained
+
+
+def test_copied_e2e_gate_standalone_strips_artifact_directory_from_pytest(tmp_path):
+    case = _make_e2e_gate_case(tmp_path)
+    standalone = _protocol_dir(tmp_path, "standalone")
+    witness = tmp_path / "standalone-witness.json"
+    result = _run_copied_e2e_gate(
+        case, artifact=None,
+        CODEGRINDER_FIXTURE_VERIFY_E2E_EVIDENCE=str(standalone),
+        E2E_PYTEST_WITNESS=str(witness),
+        E2E_AMBIENT_SENTINEL="ambient-ok",
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    info = witness.lstat()
+    assert witness.is_file() and not witness.is_symlink()
+    assert info.st_mode & 0o777 == 0o600
+    assert json.loads(witness.read_text(encoding="utf-8")) == {
+        "pytest_branch_ran": True,
+        "artifact_variable_present": False,
+        "ordinary_ambient_present": True,
+    }
+    assert {item.name for item in standalone.iterdir()} == {
+        "case-01.json", "summary.json",
+    }
+    assert not (standalone / "result.json").exists()
+    receipt = json.loads((standalone / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["status"] == "pass"
+
 def test_final_result_refuses_actual_unwritable_directory(tmp_path):
     from codegrinder import check_artifacts
 
@@ -2217,6 +2293,24 @@ def _make_e2e_gate_case(base: Path) -> Path:
         marker = os.environ.get('E2E_PYTEST_MARKER')
         if marker:
             pathlib.Path(marker).write_text('pytest entered', encoding='utf-8')
+        witness = os.environ.get('E2E_PYTEST_WITNESS')
+        if witness:
+            payload = json.dumps({{
+                'pytest_branch_ran': True,
+                'artifact_variable_present': (
+                    'CODEGRINDER_CHECK_ARTIFACT_DIR' in os.environ
+                ),
+                'ordinary_ambient_present': (
+                    os.environ.get('E2E_AMBIENT_SENTINEL') == 'ambient-ok'
+                ),
+            }}, sort_keys=True) + '\\n'
+            descriptor = os.open(
+                witness, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+            )
+            try:
+                os.write(descriptor, payload.encode('utf-8'))
+            finally:
+                os.close(descriptor)
         secret = os.environ.get('E2E_UV_SECRET')
         if secret:
             print(secret)

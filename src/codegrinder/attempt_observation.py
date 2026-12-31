@@ -64,6 +64,8 @@ PHASES = frozenset({
 })
 SNAPSHOT_PHASES = frozenset({PHASE_BASELINE, PHASE_FINAL, PHASE_RECOVERY_FINAL})
 FINAL_PHASES = frozenset({PHASE_FINAL, PHASE_RECOVERY_FINAL})
+LAUNCH_STATES = frozenset({"PREPARED", "LAUNCHING", "LAUNCHED"})
+_LAUNCH_RANK = {"PREPARED": 1, "LAUNCHING": 2, "LAUNCHED": 3}
 PERSISTENCE_CODE = "ATTEMPT_OBSERVATION_BASELINE_FAILED"
 LOCK_CODE = "RECOVERY_OBSERVATION_LOCK_REQUIRED"
 
@@ -99,6 +101,9 @@ REASON_CODES = frozenset({
     "PATH_UNSAFE",
     "READ_FAILED",
     "CHECK_NOT_STARTED",
+    "CHECK_LAUNCH_UNCERTAIN",
+    "ATTEMPT_LAUNCH_UNCERTAIN",
+    "PUBLICATION_FAILED",
     "EVIDENCE_INVALID",
     "SNAPSHOT_INVALID",
 })
@@ -130,12 +135,15 @@ _MARKER_KEYS = frozenset({
 })
 _CHECK_MARKER_KEYS = frozenset({
     "baseline", "baseline_pin", "final", "final_pin", "launched",
+    "launch_state",
 })
 _MANIFEST_OBSERVATION_KEYS = frozenset({
     "version", "workflow_digest", "nonce", "pr_id", "stage", "attempt_id",
     "checks",
 })
-_MANIFEST_CHECK_KEYS = frozenset({"baseline", "launched", "final"})
+_MANIFEST_CHECK_KEYS = frozenset({
+    "baseline", "launched", "final", "launch_state",
+})
 
 
 class ObservationError(ValueError):
@@ -276,6 +284,56 @@ def new_marker(state_dir: Path | str) -> dict[str, Any]:
     }
 
 
+def _launch_fields(
+    value: Mapping[str, Any], error_code: str,
+) -> tuple[bool, str | None]:
+    launched = value.get("launched", False)
+    if type(launched) is not bool:
+        raise ObservationError(error_code)
+    launch_state = value.get("launch_state")
+    if launch_state is not None:
+        if not isinstance(launch_state, str) or launch_state not in LAUNCH_STATES:
+            raise ObservationError(error_code)
+        expected = launch_state == "LAUNCHED"
+        if launched != expected:
+            raise ObservationError(error_code)
+    return launched, launch_state
+
+
+def _advance_launch_state(
+    entry: dict[str, Any],
+    launch_state: object,
+    launched: object,
+    error_code: str,
+) -> None:
+    existing_state = entry.get("launch_state")
+    existing_launched = bool(entry.get("launched", False))
+    new_state = existing_state
+    if launch_state != "__same__":
+        if not isinstance(launch_state, str) or launch_state not in LAUNCH_STATES:
+            raise ObservationError(error_code)
+        if existing_state is not None and _LAUNCH_RANK[launch_state] < _LAUNCH_RANK[existing_state]:
+            raise ObservationError("EVIDENCE_CONFLICT")
+        if existing_launched and launch_state != "LAUNCHED":
+            raise ObservationError("EVIDENCE_CONFLICT")
+        new_state = launch_state
+    new_launched = existing_launched
+    if launched != "__same__":
+        if type(launched) is not bool:
+            raise ObservationError("EVIDENCE_INVALID")
+        new_launched = launched
+    if new_state is not None:
+        expected = new_state == "LAUNCHED"
+        if launch_state == "__same__" and launched != "__same__" and new_launched != expected:
+            raise ObservationError(error_code)
+        if launch_state != "__same__":
+            if launched != "__same__" and new_launched != expected:
+                raise ObservationError(error_code)
+            new_launched = expected
+    entry["launched"] = new_launched
+    entry["launch_state"] = new_state
+
+
 def _check_marker(value: object) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ObservationError("MARKER_INVALID")
@@ -293,16 +351,29 @@ def _check_marker(value: object) -> dict[str, Any]:
         resolved_baseline = _pin(resolved_baseline)
     if resolved_final is not None:
         resolved_final = _pin(resolved_final)
-    launched = value.get("launched", False)
-    if type(launched) is not bool:
-        raise ObservationError("MARKER_INVALID")
+    launched, launch_state = _launch_fields(value, "MARKER_INVALID")
     return {
         "baseline": resolved_baseline,
         "baseline_pin": resolved_baseline,
         "final": resolved_final,
         "final_pin": resolved_final,
         "launched": launched,
+        "launch_state": launch_state,
     }
+
+
+def _copy_check_marker_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
+    checked = _check_marker(entry)
+    result = {
+        "baseline": None if checked["baseline"] is None else dict(checked["baseline"]),
+        "baseline_pin": None if checked["baseline_pin"] is None else dict(checked["baseline_pin"]),
+        "final": None if checked["final"] is None else dict(checked["final"]),
+        "final_pin": None if checked["final_pin"] is None else dict(checked["final_pin"]),
+        "launched": checked["launched"],
+    }
+    if checked.get("launch_state") is not None:
+        result["launch_state"] = checked["launch_state"]
+    return result
 
 
 def validate_marker(
@@ -382,7 +453,7 @@ def _copy_marker(marker: Mapping[str, Any]) -> dict[str, Any]:
         "final": None if marker.get("final") is None else dict(marker["final"]),
         "final_pin": None if marker.get("final_pin") is None else dict(marker["final_pin"]),
         "checks": {
-            str(index): _check_marker(entry)
+            str(index): _copy_check_marker_entry(entry)
             for index, entry in (marker.get("checks") or {}).items()
         },
     }
@@ -462,6 +533,7 @@ def set_check_entry(
     baseline_pin: object = "__same__",
     final_pin: object = "__same__",
     launched: object = "__same__",
+    launch_state: object = "__same__",
 ) -> dict[str, Any]:
     if type(index) is not int or index < 0 or index > 10**9:
         raise ObservationError("IDENTITY_INVALID")
@@ -480,11 +552,8 @@ def set_check_entry(
             raise ObservationError("EVIDENCE_CONFLICT")
         entry["final"] = dict(checked)
         entry["final_pin"] = dict(checked)
-    if launched != "__same__":
-        if type(launched) is not bool:
-            raise ObservationError("EVIDENCE_INVALID")
-        entry["launched"] = launched
-    value["checks"][key] = _check_marker(entry)
+    _advance_launch_state(entry, launch_state, launched, "MARKER_INVALID")
+    value["checks"][key] = _copy_check_marker_entry(entry)
     return value
 
 
@@ -508,9 +577,39 @@ def _validate_components(state_dir: Path | str) -> Path:
     return path
 
 
+def _fsync_directory_path(path: Path) -> None:
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except OSError:
+        raise ObservationError("PUBLICATION_FAILED") from None
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+        ):
+            raise ObservationError("PATH_UNSAFE")
+        os.fsync(descriptor)
+    except ObservationError:
+        raise
+    except OSError:
+        raise ObservationError("PUBLICATION_FAILED") from None
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+
 def _private_directory(path: Path, *, create: bool) -> Path:
     if not path.is_absolute() or any(part in ("", ".", "..") for part in path.parts[1:]):
         raise ObservationError("PATH_UNSAFE")
+    created = False
     try:
         info = os.lstat(path)
     except FileNotFoundError:
@@ -518,6 +617,7 @@ def _private_directory(path: Path, *, create: bool) -> Path:
             raise
         try:
             os.mkdir(path, 0o700)
+            created = True
             os.chmod(path, 0o700)
             info = os.lstat(path)
         except OSError:
@@ -531,6 +631,8 @@ def _private_directory(path: Path, *, create: bool) -> Path:
         or stat.S_IMODE(info.st_mode) != 0o700
     ):
         raise ObservationError("PATH_UNSAFE")
+    if created:
+        _fsync_directory_path(path.parent)
     return path
 
 
@@ -720,6 +822,52 @@ def _json_bytes(value: object) -> bytes:
         raise ObservationError("EVIDENCE_INVALID") from None
 
 
+def _validate_published_leaf(
+    descriptor: int, filename: str, payload: bytes, limit: int,
+) -> None:
+    try:
+        leaf = os.open(
+            filename,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=descriptor,
+        )
+    except OSError:
+        raise ObservationError("PUBLICATION_FAILED") from None
+    try:
+        try:
+            info = os.fstat(leaf)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size != len(payload)
+                or info.st_size > limit
+            ):
+                raise ObservationError("PUBLICATION_FAILED")
+            chunks = bytearray()
+            while True:
+                block = os.read(leaf, min(65536, limit + 1 - len(chunks)))
+                if not block:
+                    break
+                chunks.extend(block)
+                if len(chunks) > limit:
+                    raise ObservationError("PUBLICATION_FAILED")
+            if bytes(chunks) != payload:
+                raise ObservationError("PUBLICATION_FAILED")
+        except ObservationError:
+            raise
+        except OSError:
+            raise ObservationError("PUBLICATION_FAILED") from None
+    finally:
+        try:
+            os.close(leaf)
+        except OSError:
+            pass
+
+
 def _write_once_scoped(
     state_dir: Path | str,
     identity: Mapping[str, Any],
@@ -741,13 +889,27 @@ def _write_once_scoped(
     except ObservationError:
         raise ObservationError("EVIDENCE_CONFLICT") from None
     if existing_raw is not None:
-        if allow_existing_identical and existing_raw == payload:
-            return fingerprint(payload)
-        raise ObservationError("EVIDENCE_CONFLICT")
+        if not (allow_existing_identical and existing_raw == payload):
+            raise ObservationError("EVIDENCE_CONFLICT")
+        directory = _state_evidence_dir(state_dir, checked_identity, create=False)
+        descriptor = _open_directory_nofollow(directory)
+        try:
+            _validate_published_leaf(descriptor, checked, payload, limit)
+            try:
+                os.fsync(descriptor)
+            except OSError:
+                raise ObservationError("PUBLICATION_FAILED") from None
+        finally:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        return fingerprint(payload)
     directory = _state_evidence_dir(state_dir, checked_identity, create=True)
     descriptor = _open_directory_nofollow(directory)
     temporary = f".{checked}.{uuid.uuid4().hex}.tmp"
     created = False
+    removed = False
     try:
         try:
             fd = os.open(
@@ -764,7 +926,10 @@ def _write_once_scoped(
                 os.fchmod(fd, 0o600)
                 offset = 0
                 while offset < len(payload):
-                    offset += os.write(fd, payload[offset:])
+                    written = os.write(fd, payload[offset:])
+                    if written <= 0:
+                        raise OSError("short write")
+                    offset += written
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -781,18 +946,32 @@ def _write_once_scoped(
                     raise ObservationError("EVIDENCE_CONFLICT") from None
                 if existing != payload:
                     raise ObservationError("EVIDENCE_CONFLICT") from None
-            os.fsync(descriptor)
+            except OSError:
+                raise ObservationError("PUBLICATION_FAILED") from None
+            try:
+                os.unlink(temporary, dir_fd=descriptor)
+                removed = True
+            except OSError:
+                raise ObservationError("PUBLICATION_FAILED") from None
+            _validate_published_leaf(descriptor, checked, payload, limit)
+            try:
+                os.fsync(descriptor)
+            except OSError:
+                raise ObservationError("PUBLICATION_FAILED") from None
         except ObservationError:
             raise
         except OSError:
-            raise ObservationError("READ_FAILED") from None
+            raise ObservationError("PUBLICATION_FAILED") from None
     finally:
-        if created:
+        if created and not removed:
             try:
                 os.unlink(temporary, dir_fd=descriptor)
             except OSError:
                 pass
-        os.close(descriptor)
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
     return fingerprint(payload)
 
 
@@ -1027,7 +1206,21 @@ def write_snapshot(
     except ObservationError as exc:
         if exc.code == "EVIDENCE_CONFLICT":
             raise
-        write_incomplete(state_dir, checked, checked_name, "SNAPSHOT_INVALID")
+        if exc.code == "PUBLICATION_FAILED":
+            persistence = {
+                PHASE_BASELINE: "BASELINE_PERSIST_FAILED",
+                PHASE_FINAL: "FINAL_PERSIST_FAILED",
+                PHASE_RECOVERY_FINAL: "RECOVERY_FINAL_PERSIST_FAILED",
+            }.get(expected_phase, "SNAPSHOT_INVALID")
+            try:
+                write_incomplete(state_dir, checked, checked_name, persistence)
+            except Exception:
+                pass
+            raise ObservationError("PUBLICATION_FAILED") from None
+        try:
+            write_incomplete(state_dir, checked, checked_name, "SNAPSHOT_INVALID")
+        except Exception:
+            pass
         raise ObservationError("SNAPSHOT_INVALID") from None
 
 
@@ -1376,15 +1569,14 @@ def _validate_manifest_observation(value: object) -> dict[str, Any]:
             raise ObservationError("IDENTITY_INVALID")
         if not isinstance(entry, Mapping) or set(entry) - _MANIFEST_CHECK_KEYS:
             raise ObservationError("IDENTITY_INVALID")
-        launched = entry.get("launched", False)
-        if type(launched) is not bool:
-            raise ObservationError("IDENTITY_INVALID")
+        launched, launch_state = _launch_fields(entry, "IDENTITY_INVALID")
         baseline = entry.get("baseline")
         final = entry.get("final")
         checks[key] = {
             "baseline": None if baseline is None else _pin(baseline),
             "final": None if final is None else _pin(final),
             "launched": launched,
+            "launch_state": launch_state,
         }
     return {
         "version": SCHEMA_VERSION,
@@ -1412,14 +1604,16 @@ def update_manifest_observation_check(
     baseline_pin: object = "__same__",
     final_pin: object = "__same__",
     launched: object = "__same__",
+    launch_state: object = "__same__",
 ) -> dict[str, Any]:
     state_dir, checked = derive_state_dir_from_manifest(manifest_path, observation)
     if type(index) is not int or index < 0 or index > 10**9:
         raise ObservationError("IDENTITY_INVALID")
     key = str(index)
     entry = dict(checked["checks"].get(key, {
-        "baseline": None, "final": None, "launched": False,
+        "baseline": None, "final": None, "launched": False, "launch_state": None,
     }))
+    entry.setdefault("launch_state", None)
     if baseline_pin != "__same__":
         checked_pin = _pin(baseline_pin)
         if entry.get("baseline") is not None and entry["baseline"] != checked_pin:
@@ -1430,10 +1624,14 @@ def update_manifest_observation_check(
         if entry.get("final") is not None and entry["final"] != checked_pin:
             raise ObservationError("EVIDENCE_CONFLICT")
         entry["final"] = dict(checked_pin)
-    if launched != "__same__":
-        if type(launched) is not bool:
-            raise ObservationError("EVIDENCE_INVALID")
-        entry["launched"] = launched
+    _advance_launch_state(entry, launch_state, launched, "IDENTITY_INVALID")
+    serialized = {
+        "baseline": None if entry.get("baseline") is None else dict(entry["baseline"]),
+        "final": None if entry.get("final") is None else dict(entry["final"]),
+        "launched": bool(entry.get("launched", False)),
+    }
+    if entry.get("launch_state") is not None:
+        serialized["launch_state"] = entry["launch_state"]
     updated = {
         "version": SCHEMA_VERSION,
         "workflow_digest": checked["workflow_digest"],
@@ -1441,7 +1639,7 @@ def update_manifest_observation_check(
         "pr_id": checked["pr_id"],
         "stage": "VERIFY",
         "attempt_id": checked["attempt_id"],
-        "checks": {**checked["checks"], key: entry},
+        "checks": {**checked["checks"], key: serialized},
     }
     manifest["observation"] = updated
     return updated

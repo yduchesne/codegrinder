@@ -131,7 +131,25 @@ def _run_check(command: str, cwd: str, timeout_seconds: int, *,
         try:
             started()
         except Exception:
-            pass
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            return None, b"", b"", "VERIFY_ENVIRONMENT_FAILURE"
+        except BaseException:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            raise
     deadline = time.monotonic() + timeout_seconds
     try:
         stdout, stderr, failed = _pump(process, deadline)
@@ -217,11 +235,13 @@ def _write_manifest_state(
     manifest_path: Path, manifest: dict, observation: object,
     *, index: int, baseline_pin: object = "__same__",
     final_pin: object = "__same__", launched: object = "__same__",
+    launch_state: object = "__same__",
 ) -> bool:
     try:
         attempt_observation.update_manifest_observation_check(
             manifest_path, observation, manifest, index=index,
             baseline_pin=baseline_pin, final_pin=final_pin, launched=launched,
+            launch_state=launch_state,
         )
         _write(manifest_path, _json_bytes(manifest))
         return True
@@ -253,7 +273,7 @@ def _observe_check_baseline(
         return None
     if not _write_manifest_state(
         manifest_path, manifest, manifest["observation"], index=index,
-        baseline_pin=pin, launched=False,
+        baseline_pin=pin, launched=False, launch_state="PREPARED",
     ):
         try:
             attempt_observation.write_incomplete(
@@ -309,7 +329,7 @@ def _observe_check_final(
         return
     _write_manifest_state(
         manifest_path, manifest, manifest["observation"], index=index,
-        final_pin=final_pin, launched=True,
+        final_pin=final_pin,
     )
     try:
         baseline_result = attempt_observation.read_snapshot(
@@ -443,13 +463,27 @@ def main() -> int:
                     exit_code, stdout_bytes, stderr_bytes, runner_failure = (
                         None, b"", b"", "VERIFY_ENVIRONMENT_FAILURE",
                     )
+                elif (
+                    observation_state is not None
+                    and observation is not None
+                    and not _write_manifest_state(
+                        manifest_path, manifest, observation,
+                        index=expected_index, launched=False,
+                        launch_state="LAUNCHING",
+                    )
+                ):
+                    exit_code, stdout_bytes, stderr_bytes, runner_failure = (
+                        None, b"", b"", "VERIFY_ENVIRONMENT_FAILURE",
+                    )
                 else:
                     def mark_launched() -> None:
                         if observation_state is not None and observation is not None:
-                            _write_manifest_state(
+                            if not _write_manifest_state(
                                 manifest_path, manifest, observation,
                                 index=expected_index, launched=True,
-                            )
+                                launch_state="LAUNCHED",
+                            ):
+                                raise RuntimeError("manifest launch persistence failed")
 
                     primary_error: BaseException | None = None
                     try:

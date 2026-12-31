@@ -236,6 +236,11 @@ if (( artifact_dir_set )); then
   protocol_ready=1
 fi
 
+# The supplied artifact directory is retained in shell state for reporting,
+# finalization and cleanup, but must never leak into preflight commands, the
+# pytest run or any nested coding/check child.
+unset CODEGRINDER_CHECK_ARTIFACT_DIR
+
 if (( ${#required_tests[@]} == 0 )); then
   fail "no mandatory cases are registered"
 fi
