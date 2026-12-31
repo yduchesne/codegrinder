@@ -677,10 +677,19 @@ For a timed-out check, preserve the worktree and inspect
 [verification timeout procedure](TROUBLESHOOTING.md#retry-an-incomplete-verification-check)
 before retrying with ordinary `grind run` and your original options.
 
-When a completed VERIFY command stops as `VERIFY_CHECK_UNCLASSIFIED` or
-`VERIFY_ENVIRONMENT_FAILURE`, read the private check metadata and
-stdout/stderr paths reported by the stop. For an actual environmental
-failure, restore the authorized environment and use ordinary run. For a
+Eligible failures go to the read-only BLOCKER agent automatically. If
+`grind explain` recommends investigating a saved `VERIFY_ENVIRONMENT_FAILURE`,
+use the original checkout and options. No correction file is needed.
+
+```bash
+grind resume --pr PR_ID --conf out/grind.toml
+```
+
+The handler inspects retained evidence for both unmarked and host-only
+checks. A proposal goes to independent REPLAN. If the handler defers,
+read the decision and the private check metadata and stdout/stderr paths.
+For an actual host prerequisite, restore the authorized environment and
+use ordinary run. For a
 diagnosed implementation defect (including a check that misclassified
 its own defect as environmental), create a UTF-8 correction file with
 the evidence and requested in-scope repair, then run from the original

@@ -3534,7 +3534,7 @@ Original guide sources in priority order:
                            duration_ms=int((time.monotonic()-started)*1000))
 
     def resume(self, *, pr_id: str, prompt: bytes | None = None) -> int:
-        """Explicitly continue blocked planning or an operator-corrected coding stop."""
+        """Continue planning, investigate a stopped check or request a correction."""
         return self.run(pr_id=pr_id, resume_prompt=prompt, resume_planning=True)
 
     def resume_ci(self, *, pr_id: str) -> int:
@@ -3629,7 +3629,7 @@ Original guide sources in priority order:
                     assert pr_id is not None
                     if amendment is not None or self.context.roadmap_decomposition is not None:
                         raise StopWorkflow("RESUME_VERIFY_ROADMAP_AMENDMENT_UNSUPPORTED")
-                    if resume_prompt is None:
+                    if resume_prompt is None and not verification_recovery.investigation_candidate(self.entry(pr_id)):
                         raise StopWorkflow("RESUME_VERIFY_CORRECTION_REQUIRED: supply --prompt or --prompt-file")
                     pr = selected_pr(self.config, self.state, pr_id, check_dependencies=False)
                     self._check_authentication((GITHUB,), refresh=False, force=True)
@@ -3637,7 +3637,14 @@ Original guide sources in priority order:
                     self.preflight()
                     self.reconcile_completed()
                     selection_cb = fixture_selection.selection_callback(self, pr_id)
-                    if blocker_handler.verify_deferred(self.entry(pr_id)):
+                    if resume_prompt is None:
+                        if self.context.fixture_selection:
+                            raise StopWorkflow("RESUME_VERIFY_BLOCKER_FIXTURES_UNSUPPORTED")
+                        if not blocker_handler.schedule(
+                            self, pr_id, verification_recovery.ENVIRONMENT_CODE, resume_verify=True,
+                        ):
+                            raise StopWorkflow("RESUME_VERIFY_BLOCKER_UNAVAILABLE")
+                    elif blocker_handler.verify_deferred(self.entry(pr_id)):
                         blocker_handler.resume_verify(
                             self, pr_id, resume_prompt, on_admit=selection_cb,
                         )

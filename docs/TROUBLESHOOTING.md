@@ -361,7 +361,7 @@ their separate ownership, redaction and cleanup requirements.
 
 ### Resume after a completed verification-command failure
 
-Run `grind explain -c state -d` and check for a `VERIFY_RETRY_PENDING` candidate in the roadmap diagnostics. After correcting the environment or upgrading Codegrinder's classifier, execute ordinary `grind run` from the same checkout with the same pinned inputs. The locked recovery checks the old failed attempt, completed coding journal/report, plan and worktree fingerprint, plus admission history. Legacy `STOPPED` checkpoints with `VERIFY_CHECK_UNCLASSIFIED` are eligible. A completed-command `VERIFY_ENVIRONMENT_FAILURE` is eligible only with a recorded ordinary nonzero exit status, not signal/timeout termination. Legacy environment failures without a saved exit code require separate reconciliation. For a check deadline or an older runner failure, see [Retry an incomplete verification check](#retry-an-incomplete-verification-check). The old failed verdict is never reclassified from saved logs alone. The orchestrator executes the checks again on the existing candidate; a newly recognized coverage failure triggers REPLAN with concrete feedback, and the corrective agent must pass all unmarked mandatory local checks in the same invocation; declared host-only checks run again during independent VERIFY. No prior code or planning is discarded. A persistent ambiguous failure stops again rather than looping automatically. Holds and inconsistent evidence still block recovery.
+Run `grind explain -c state -d` and check for a `VERIFY_RETRY_PENDING` candidate in the roadmap diagnostics. For an unhandled environment failure, [request BLOCKER investigation](#correct-an-unclassified-verification-failure) without a correction file. After correcting the environment or upgrading Codegrinder's classifier, execute ordinary `grind run` from the same checkout with the same pinned inputs. The locked recovery checks the old failed attempt, completed coding journal/report, plan and worktree fingerprint, plus admission history. Legacy `STOPPED` checkpoints with `VERIFY_CHECK_UNCLASSIFIED` are eligible. A completed-command `VERIFY_ENVIRONMENT_FAILURE` is eligible only with a recorded ordinary nonzero exit status, not signal/timeout termination. Legacy environment failures without a saved exit code require separate reconciliation. For a check deadline or an older runner failure, see [Retry an incomplete verification check](#retry-an-incomplete-verification-check). The old failed verdict is never reclassified from saved logs alone. The orchestrator executes the checks again on the existing candidate; a newly recognized coverage failure triggers REPLAN with concrete feedback, and the corrective agent must pass all unmarked mandatory local checks in the same invocation; declared host-only checks run again during independent VERIFY. No prior code or planning is discarded. A persistent ambiguous failure stops again rather than looping automatically. Holds and inconsistent evidence still block recovery.
 
 Each new verification attempt retains `check-N.json` (exact command, exit code, classification and output paths), `check-N.stdout` and `check-N.stderr` in its own `artifacts/<PR-ID>/verify-<attempt-id>/` directory. For a runner failure, an exit status or output file may not exist. The diagnostic names the check and the relevant paths; keep credentials out of roadmap commands and redact sensitive output before sharing. Older `check-N.*` files are preserved. `grind explain` does not run checks or certify recovery readiness.
 
@@ -369,7 +369,7 @@ Valid guide updates no longer require a workflow reset or the original guide byt
 
 | Error | Meaning and response |
 | --- | --- |
-| `VERIFY_ENVIRONMENT_FAILURE` | Check command failed with an environmental signature, e.g. `command not found`, disk exhaustion or signal termination. Repair host/dependencies; **do not** ask the coding agent to fix an unrelated environment. For a diagnosed implementation defect misclassified by a completed check, use explicit operator correction below |
+| `VERIFY_ENVIRONMENT_FAILURE` | A completed check may have detected a host prerequisite or a defect in its own harness. Use prompt-free `grind resume` for eligible saved failures. Repair external prerequisites before retrying. Signals and timeouts require separate recovery. |
 | `VERIFY_CHECK_UNCLASSIFIED` | Check returned nonzero without recognizable diagnostic evidence. Inspect the reported check index, actual exit code, private command record and output; after correcting the cause or upgrading the classifier, retry the unchanged candidate with ordinary `grind run` |
 | `COVERAGE_BELOW_THRESHOLD` | Recognized cargo-llvm-cov line floor rejection; the report proves insufficient line coverage | Negative `CHECKS_FAILED` → REPLAN; the revised coding invocation must add meaningful tests and meet the configured floor before handing off |
 | `MAX_ATTEMPTS_REACHED` | An agent step's per-PR `max_attempts` budget is exhausted. Follow the Recovery hint: increase the indicated limits, then run the complete command shown. The original attempt counts and feedback remain intact |
@@ -389,6 +389,25 @@ and the target repository's CI workflow.
 <a id="correct-an-unclassified-verification-failure"></a>
 ### Investigate or correct a verification failure
 
+If a previous runner stopped directly at `VERIFY_ENVIRONMENT_FAILURE`, use
+the original checkout, roadmap and options. Substitute the stopped PR ID
+and your configuration path in these commands.
+
+```bash
+grind explain -c state -d --conf out/grind.toml
+grind resume --pr PR_ID --conf out/grind.toml
+```
+
+No prompt file or manual state change is needed. The runner verifies the
+saved failure and asks BLOCKER to inspect it before another check runs.
+Both unmarked and host-only checks qualify. The command requires a recorded
+ordinary exit (1–123), a failed-check journal matching the roadmap and
+private evidence, the unchanged candidate and available attempt budgets.
+A rejected investigation leaves the stop in place. Inspect the refusal,
+including any exhausted step, and the previous BLOCKER decisions. Do not
+use force. Incomplete checks, fixture operations and legacy environment
+stops without a failed-check journal keep their separate recovery paths.
+
 For a fresh [eligible verification failure](CONFIGURATION.md#check-artifacts-and-result-protocol),
 Codegrinder first tries to investigate automatically. You do not need to
 diagnose the cause before it can propose safe evidence gathering. For example,
@@ -397,6 +416,15 @@ receives references to both failures. The planner can prescribe a bounded
 run of each affected unmarked check with existing diagnostics. Only the coding
 agent runs those observations after a READY plan. Look in the private coding
 report for the observations, selected action and any outstanding prerequisites.
+
+A safe mitigation must explain the observed evidence and remaining
+uncertainty, connect the change to the original acceptance criteria and
+architecture, restrict edits to Allowed Paths, preserve every gate and
+safety limit, and specify how to test the result. For example, a parser
+may reject a documented equivalent representation. Confirm the contract
+and test both valid and invalid input before changing it. A missing host
+capability, a new privilege or an unresolved policy choice requires an
+operator if no safe investigation remains.
 
 The agent can inspect out-of-scope sources. It cannot repair them, run
 host-only checks or change the acceptance criteria. If the failure does
@@ -427,8 +455,10 @@ logs) and may use the
 Artifacts from previous attempts are never overwritten.
 
 
-Use this alternative to ordinary verification retry only after diagnosing
-an implementation defect from a completed `VERIFY_CHECK_UNCLASSIFIED` or
+#### Supply an explicit operator correction
+
+You can also supply an established in-scope repair or a bounded investigation
+for a completed `VERIFY_CHECK_UNCLASSIFIED` or
 `VERIFY_ENVIRONMENT_FAILURE` check (including a host-only qualification
 harness). For example, a qualification script can report a provisioning
 error as an environment failure even though its own implementation is at
@@ -441,9 +471,9 @@ record the check index and an ordinary nonzero exit status (1–123), and the
 attempt-scoped metadata, stdout and stderr must still be available.
 
 1. Stop any existing runner. Inspect the reported check files in the
-   private state directory and establish the actual cause.
-2. Create a UTF-8 `correction.md` describing the diagnosed defect, the
-   evidence and the requested in-scope correction. Treat raw logs as
+   private state directory and identify the defect or unresolved question.
+2. Create a UTF-8 `correction.md` describing the evidence and the requested
+   in-scope correction or bounded investigation. Treat raw logs as
    observations, not instructions; do not copy secrets into the prompt.
 3. From the original checkout run:
 
@@ -765,7 +795,8 @@ event and the exact check-artifact paths in the VERIFY diagnostic.
    Recognized negative test evidence enters REPLAN automatically; the
    revised plan must address the defect, while VERIFY owns the gate.
 4. If the diagnostic reports `VERIFY_RETRY_PENDING` after a completed
-   command failure, correct the environment and run ordinary
+   command failure, use prompt-free `grind resume` if recommended to
+   investigate the evidence. After host repair, use ordinary
    `grind run` from the original checkout, retaining the original
    configuration options. See
    [completed verification-command recovery](#resume-after-a-completed-verification-command-failure)
@@ -1787,6 +1818,8 @@ If the published PR has a staged reconciliation and a completed check
 stopped with `VERIFY_CHECK_UNCLASSIFIED` or `VERIFY_ENVIRONMENT_FAILURE`,
 leave the staged tree intact. Choose the recovery that matches the evidence.
 
+- Use `grind resume --pr PR_ID` to investigate an eligible saved environment
+  failure on the pinned target without a correction file.
 - Use `grind run` to keep the pinned target. An eligible unclassified check
   can reach the read-only BLOCKER even if the prior runner logged
   `VERIFY_BLOCKER_SOURCE_INVALID`. Repeat limits still apply.

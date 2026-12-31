@@ -83,7 +83,10 @@ def parser() -> argparse.ArgumentParser:
     resume = commands.add_parser(
         "resume", help="Continue stopped planning, correct an eligible coding/VERIFY stop or re-enter hosted CI",
         description="Resume the same PR after a blocked PLAN, REPLAN, eligible terminal coding or completed unclassified/environment-classified VERIFY failure, or review/CI stop. "
-                    "Accepts compatible roadmap amendments on explicit planning resume. Eligible coding/VERIFY failures require a correction prompt and fresh REPLAN. "
+                    "Accepts compatible roadmap amendments on explicit planning resume. "
+                    "Use resume without a prompt for read-only BLOCKER investigation of an eligible saved VERIFY "
+                    "environment failure, including host-only checks. A correction prompt requests fresh REPLAN "
+                    "for eligible coding/VERIFY failures. "
                     "Preserves the branch, worktree, attempts and all review gates.",
     )
     resume.add_argument("--pr", metavar="PR_ID",

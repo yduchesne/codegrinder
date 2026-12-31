@@ -88,7 +88,25 @@ scripts, tests, generated plan files, prompts or retained evidence. Do not modif
 workflow state, Git, services or the environment. Do not run checks or start services.
 Return only the required structured response; Codegrinder persists it."""
 
+MITIGATION = """Assess each proposed mitigation against the original goal, acceptance criteria,
+architecture, frozen design and Allowed Paths. Cite concrete observations and
+source locations. Separate proven causes from hypotheses and unresolved questions.
+Explain why the proposed actions and edit targets fit that scope, preserve all
+mandatory checks, thresholds, isolation and resource limits, and require no new
+privileges, host changes or operator decisions. Specify a regression test or
+other objective validation and the remaining uncertainty. Reject shortcuts,
+including swallowing errors, weakening assertions or changing execution scope.
+An ENVIRONMENT result alone establishes neither a source defect nor a need
+for manual intervention. For a host-only check inspect retained evidence and
+the relevant code. Only independent VERIFY may execute the host gate.
+If the cause is uncertain, propose only a bounded investigation with a specific
+question, authorized observations, expected signals, limits and stop conditions.
+A demonstrated gap in required sanitized diagnostics may itself warrant a
+scoped harness repair. Never authorize a speculative fix to the underlying issue."""
+
 PLANNING = """For PLAN and REPLAN, inspect the actual roadmap checks and relevant scripts.
+Independently reassess any BLOCKER proposal against the evidence and these criteria.
+""" + MITIGATION + """
 If a safe investigation remains, return a complete conditional READY plan even
 before a root cause is known. Specify observations and stop branches instead of
 delegating design. A plan may require no edits when the failure does not recur,
@@ -104,7 +122,13 @@ is outside the approved scope, return BLOCKED with the needed authorization, rat
 than changing the roadmap or expanding allowed paths. The validated READY plan is
 the only design authority for subsequent CODE or CODE_FIXUP."""
 
-BLOCKER = """When investigating a check failure, inspect the actual script and retained
+BLOCKER = MITIGATION + """
+In summary, record the evidence, confidence in the diagnosis, scope and safety
+assessment, and unresolved decisions. For MITIGATION_PROPOSED, put the concrete
+investigation or established repair and validation steps in resolution_prompt.
+For OPERATOR_REQUIRED, name the exact missing authority, evidence or prerequisite
+and why no safe alternative remains. Leave resolution_prompt empty.
+When investigating a check failure, inspect the actual script and retained
 metadata, sanitized outputs and auxiliary evidence. Determine whether missing
 persistent diagnostics or a missing/invalid result protocol is an actionable
 in-scope harness defect, separately from any underlying failed test.

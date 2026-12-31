@@ -274,12 +274,12 @@ skip the normal attempt, verification, review or merge contracts.
 
 ### Blocker handler
 
-The read-only `BLOCKER` step that investigates a completed blocked PLAN or
-REPLAN within the same PR Cycle and Correction Cycle (if applicable). A
-`MITIGATION_PROPOSED` result is supplemental planning advice, not operator
-authorization; `OPERATOR_REQUIRED` is a successful functional deferral,
-not an execution failure. Each handler invocation consumes its independent
-Step Attempt budget and preserves its pinned decision and raw artifacts.
+The read-only `BLOCKER` step investigates a blocked PLAN or REPLAN, a
+REVIEW stop or an eligible failed VERIFY check within the same PR Cycle.
+`MITIGATION_PROPOSED` provides advice for independent assessment. For VERIFY
+it initiates a new REPLAN. `OPERATOR_REQUIRED` records a successful deferral
+to an operator. Each handler invocation consumes its independent Step
+Attempt budget and preserves its pinned decision and raw artifacts.
 
 ## Sandbox terms (planned)
 

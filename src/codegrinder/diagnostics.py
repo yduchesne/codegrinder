@@ -28,7 +28,7 @@ from .recovery import (preflight_retry_candidate, process_status, verification_r
                        publication_recovery_candidate)
 from .preflight import preflight_failure_reason, safe_preflight_code
 from .step_results import StepResult
-from . import fixture_selection
+from . import fixture_selection, verification_recovery
 from .operator_resume import planning_resume_candidate
 from .hosted_ci import resume_candidate as ci_resume_candidate
 from .recovery_guidance import RecoveryHint, entry_hint, manual, roadmap_amendment_hint, workflow_hint
@@ -329,6 +329,8 @@ def _offline_next(prs: list[dict], entries: dict) -> str:
         return f"{pid} ({code}; run must verify recovery evidence)"
     if preflight_retry_candidate(entries.get(pid, {})):
         return f"{pid} (PREFLIGHT_RETRY_PENDING; run must verify recovery evidence)"
+    if verification_recovery.investigation_candidate(entries.get(pid, {})):
+        return f"{pid} (VERIFY_RETRY_PENDING; resume can request BLOCKER investigation after live validation)"
     if verification_retry_candidate(entries.get(pid, {})):
         return f"{pid} (VERIFY_RETRY_PENDING; run must verify recovery evidence)"
     if publication_recovery_candidate(entries.get(pid, {})):

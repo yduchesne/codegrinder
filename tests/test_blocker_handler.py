@@ -217,7 +217,7 @@ class TestBlockerWorkflow(unittest.TestCase):
         return result
 
 
-    def prepare_verify_failure(self):
+    def prepare_verify_failure(self, *, environment=False):
         self.planner.execute.side_effect = self.ready_plan
         self.worker.advance(self.pr())
 
@@ -239,17 +239,77 @@ class TestBlockerWorkflow(unittest.TestCase):
             self.assertEqual(check_artifacts.path_for(base), directory)
             self.assertEqual(0o700, directory.stat().st_mode & 0o777)
             base.with_suffix(".stdout").write_text("Ambiguous harness report")
-            base.with_suffix(".stderr").write_text("")
+            stderr = "Permission denied" if environment else ""
+            base.with_suffix(".stderr").write_text(stderr)
             (directory / "sanitized.json").write_text('{"diagnosis":"unknown"}')
-            return subprocess.CompletedProcess(args, 1, "Ambiguous harness report", "")
+            return subprocess.CompletedProcess(args, 1, "Ambiguous harness report", stderr)
 
+        reason = verification_recovery.ENVIRONMENT_CODE if environment else verification_recovery.CODE
         with patch.object(engine, "run", side_effect=run):
-            with self.assertRaisesRegex(engine.StepExecutionError, verification_recovery.CODE):
+            with self.assertRaisesRegex(engine.StepExecutionError, reason):
                 self.worker.advance(self.pr())
         source = self.entry["execution"].copy()
         self.assertEqual("FAILED", source["status"])
         self.assertEqual("VERIFY", self.entry["stage"])
         return source
+
+    def test_saved_environment_resume_rejects_invalid_evidence_and_exhausted_budgets(self):
+        reason = verification_recovery.ENVIRONMENT_CODE
+        with engine.single_runner(self.state):
+            source = self.prepare_verify_failure(environment=True)
+            self.worker.stop(PID, reason)
+            check = self.worker.artifact(PID) / f"verify-{source['id']}" / "check-0.json"
+            saved = check.read_bytes()
+            checkpoint = json.dumps(self.entry, sort_keys=True)
+
+            def refused(step=None):
+                worker = self.new_worker()
+                if step:
+                    worker.attempt_limits[step] = worker.entry(PID)["step_attempt_counts"][step]
+                with patch.object(worker, "process") as process:
+                    self.assertEqual(2, worker.resume(pr_id=PID))
+                    process.assert_not_called()
+                self.assertEqual(checkpoint, json.dumps(worker.entry(PID), sort_keys=True))
+
+            for step in ("blocker", "plan", "code", "review"):
+                with self.subTest(step=step):
+                    refused(step)
+            check.write_bytes(saved + b" ")
+            refused()
+            check.write_bytes(saved)
+            with patch.dict(self.entry["history"][-1], reason="manual hold"):
+                with self.assertRaisesRegex(operator_resume.ResumeError, "STOP_UNPROVEN"):
+                    handler.schedule(self.worker, PID, reason, resume_verify=True)
+            self.blocker.execute.assert_not_called()
+            self.assertEqual(checkpoint, json.dumps(self.entry, sort_keys=True))
+
+    def test_saved_environment_resume_restarts_at_blocker_and_rechecks_stop(self):
+        with engine.single_runner(self.state):
+            source = self.prepare_verify_failure(environment=True)
+            self.worker.stop(PID, verification_recovery.ENVIRONMENT_CODE)
+            with patch.object(self.worker, "process", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.worker.resume(pr_id=PID)
+            self.worker = self.new_worker()
+            self.entry = self.worker.entry(PID)
+            self.assertEqual("BLOCKER", self.entry["stage"])
+            self.assertEqual("STOPPED", self.entry["history"][-1]["from"])
+            self.assertEqual(source, self.entry["execution"])
+            with patch.dict(self.entry["history"][-2], reason="changed"):
+                with self.assertRaisesRegex(operator_resume.ResumeError, "VERIFY_BLOCKER_STOP_INVALID"):
+                    handler.validate_active_source(self.worker, PID)
+            check = self.worker.artifact(PID) / f"verify-{source['id']}" / "check-0.stderr"
+            saved = check.read_bytes()
+            check.write_text("changed")
+            with self.assertRaisesRegex(operator_resume.ResumeError, "EVIDENCE_CHANGED"):
+                handler.validate_active_source(self.worker, PID)
+            check.write_bytes(saved)
+            self.blocker.execute.assert_not_called()
+            self.blocker.execute.side_effect = self.defer
+            self.worker.recover_interrupted()
+            self.execute_handler()
+            self.assertTrue(handler.verify_deferred(self.entry))
+            self.blocker.execute.assert_called_once()
 
     def test_verify_mitigation_allocates_fresh_replan_and_preserves_failure(self):
         with engine.single_runner(self.state):

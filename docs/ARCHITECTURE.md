@@ -276,8 +276,24 @@ Check start/finish events identify the zero-based `Checks` index, and completed 
 
 ### Investigating a failed check
 
-A failed execution retains its classification. For eligible completed checks,
-BLOCKER can propose gathering missing evidence before a repair is known.
+A failed execution retains its classification. BLOCKER may investigate
+completed unclassified checks and journaled environment failures in either
+execution scope. A host-only declaration reserves execution for VERIFY.
+It permits read-only analysis of the retained evidence and relevant source.
+
+For a fresh eligible failure, the transition is `VERIFY → BLOCKER`. For an
+unhandled saved environment failure, prompt-free `grind resume` validates
+the actual `VERIFY → STOPPED` event, last result, journal and unchanged
+candidate under the runner lock. It records `STOPPED → BLOCKER` and pins
+the stop, source attempt and check evidence in one save. Refusal leaves
+the stop in place. Restart revalidates that history before continuing.
+Both paths require an ordinary exit (1–123), valid evidence and available
+BLOCKER, plan, code and review budgets. The same candidate fingerprint
+and check index can receive only one completed automatic investigation.
+
+BLOCKER must separate observations from hypotheses, explain why each
+proposed change fits the original scope and identify regression checks.
+A bounded investigation may be possible even when the cause is unknown.
 This also applies when a planner blocks on missing diagnostics. Read-only
 stages inspect relevant source and retained evidence, including source
 outside Allowed Paths. They cannot execute checks. REPLAN must independently
@@ -313,10 +329,8 @@ record and ordinary nonzero exit status (1–123). This is not a classifier
 override: retain the original FAILED execution result, failure category
 and check classification, and never infer a passing or negative verdict
 from the operator's diagnosis. Ordinary retry remains available for
-environment repair and classifier improvements. Automatic BLOCKER admission covers eligible
-unclassified failures and newly recorded ordinary environment failures
-on unmarked checks. Legacy environment stops and host-only environment
-failures retain explicit recovery.
+environment repair and classifier improvements. An older environment stop
+without the failed-check index retains its explicit recovery options.
 
 Reuse the existing live failed-VERIFY recovery proof in read-only mode.
 The runner lock, unchanged candidate, completed coding report and audit,
@@ -2077,6 +2091,7 @@ This table summarizes the *implemented* conservative outcomes. Rows are evaluate
 | Interrupted `CODE` or `CODE_FIXUP`, trusted successful `CodingResult` | Same attempt/PR/phase/model; successful exit; validated allowed paths and HEAD | Record result and resume at `VERIFY`; **do not recode** |
 | Coding not launched | `NOT_STARTED` with identical baseline snapshot | Retry coding |
 | Incomplete ordinary `VERIFY` check | Locked retry proof for the failed attempt, unchanged candidate, active plan, coding report, scope and publication. Check the saved process group for exit and bind timeout metadata to its journal. [Older runner stops](TROUBLESHOOTING.md#retry-an-incomplete-verification-check) require a separate evidence check. | Ordinary `grind run` allocates a fresh VERIFY and repeats every gate. It preserves the original failure and cannot authorize a corrective plan or pass from partial output. |
+| Saved unhandled environment failure | [Investigation criteria](#investigating-a-failed-check) and a proven stopped checkpoint | Prompt-free `grind resume` requests read-only BLOCKER investigation of the existing evidence. |
 | Failed completed `VERIFY` command (`VERIFY_CHECK_UNCLASSIFIED` or eligible `VERIFY_ENVIRONMENT_FAILURE`) | Matching full failed journal and result history, unchanged branch/worktree, intact pinned plan and successful coding journal/report; no agent admission during VERIFY, no roadmap hold | Restore VERIFY on ordinary `grind run`, run the exact checks again under a new attempt; pass → PUBLISH, recognized negative → REPLAN, unresolved → STOP. Preserve all prior evidence and attempt counts. |
 | Coding process exited, no valid result, *partial changed* worktree | Known exited process; same HEAD; every changed file is in allowed scope | Keep partial edits; create recovery feedback; enter `REPLAN` before any further coding |
 | Failed `CODE` or `CODE_FIXUP` with a [recognized terminal error](TROUBLESHOOTING.md#recover-a-failed-coding-attempt) | Exact stopped reason, failed journal, unsuccessful step result, confirmed exit, admission history, pinned inputs, in-scope worktree and verified publication | On the next ordinary run, retry coding if the original snapshot matches. Preserve changes and allocate one corrective plan if it differs. Require a new report in either case. |

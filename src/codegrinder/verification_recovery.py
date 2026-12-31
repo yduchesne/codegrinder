@@ -318,7 +318,7 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
 
 
 def blocker_source(record: object) -> bool:
-    """Ordinary UNKNOWN stops and newly journaled, agent-owned environment stops."""
+    """Completed UNKNOWN stops and journaled environment stops in either check scope."""
     if (not isinstance(record, dict) or not record.get("finished_at")
             or not operator_candidate({"stage": "STOPPED", "execution": record})
             or record.get("stage_after") != "VERIFY" or not isinstance(record.get("step_result"), dict)):
@@ -328,11 +328,21 @@ def blocker_source(record: object) -> bool:
         return False
     if reason == CODE:
         return True
-    # Older environment stops and host-only prerequisites retain their
-    # explicit recovery policy. Admission verifies the roadmap and pins.
+    # Execution ownership doesn't restrict read-only investigation. Require
+    # the failure index from the journal. _evidence checks every reference
+    # against the declaration, metadata fingerprint and result protocol.
     checks = record.get("verify_failed_checks")
     return (isinstance(checks, list) and bool(checks) and isinstance(checks[-1], dict)
-            and checks[-1].get("scope") == "agent")
+            and checks[-1].get("scope") in ("agent", "host-only"))
+
+
+def investigation_candidate(entry: dict) -> bool:
+    """Offline hint for a direct, still-unhandled environment stop."""
+    record = entry.get("execution")
+    return (isinstance(record, dict) and operator_candidate(entry) and record["reason_code"] == ENVIRONMENT_CODE
+            and not record.get("fixture_ids") and record.get("fixture_operation") is None
+            and record.get("merge_intent") is None and entry.get("active_blocker") is None
+            and blocker_source(record))
 
 
 def validate_blocker_source(orch: Any, pr: dict, record: dict, context: dict | None = None) -> dict:
@@ -360,7 +370,8 @@ def validate_blocker_source(orch: Any, pr: dict, record: dict, context: dict | N
     current_number = entry.get("attempt_counter")
     if type(current_number) is not int or not 1 <= source_number <= current_number:
         raise ValueError("VERIFY_BLOCKER_SOURCE_INVALID")
-    if context is None and (entry.get("stage") != "VERIFY" or entry.get("execution") != record
+    if context is None and ((entry.get("stage") != "VERIFY" and not investigation_candidate(entry))
+                            or entry.get("execution") != record
                             or source_number != current_number or entry.get("active_blocker") is not None):
         raise ValueError("VERIFY_BLOCKER_SOURCE_INVALID")
     # The intervening attempts may only investigate this source. A current
@@ -385,10 +396,13 @@ def validate_blocker_source(orch: Any, pr: dict, record: dict, context: dict | N
                     or (int(item["attempt_id"].rsplit("-", 1)[1]) > source_number
                         and item.get("stage") != "BLOCKER")):
                 raise ValueError("VERIFY_BLOCKER_SUFFIX_INVALID")
-    projected = dict(entry, stage="VERIFY", execution=record, attempt_counter=source_number,
-                     fixups=context["fixups"] if context is not None else entry["fixups"],
-                     last_step_result=record["step_result"])
-    projected.pop("stopped_reason", None)
+    # On initial admission prove the actual checkpoint, including the last
+    # result and VERIFY -> STOPPED history. Project only for handler replay.
+    projected = entry
+    if context is not None:
+        projected = dict(entry, stage="VERIFY", execution=record, attempt_counter=source_number,
+                         fixups=context["fixups"], last_step_result=record["step_result"])
+        projected.pop("stopped_reason", None)
     RecoveryCoordinator(orch).retry_failed_stage(pr, record, verify_source=projected)
     baseline = record["baseline"]
     wt = orch.wt(pid)

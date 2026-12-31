@@ -54,7 +54,7 @@ class RecoveryHint:
             args = ["grind", "run"]
         elif self.action == "budget" and self.pid is not None:
             args = ["grind", "run", "--pr", self.pid]
-        elif self.action in ("plan", "ci", "amend", "coding", "base") and self.pid is not None:
+        elif self.action in ("plan", "ci", "amend", "coding", "base", "investigate") and self.pid is not None:
             args = ["grind", "resume", "--pr", self.pid]
             if self.action in ("plan", "coding"):
                 args.extend(["--prompt-file", "correction.md"])
@@ -337,7 +337,12 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "Normal run revalidates the unchanged candidate and repeats every check from the start.",
                             pid, stage, "PENDING (locked incomplete-check reconciliation required)")
     if verification_retry_candidate(entry):
-        message = "Correct the verification environment or diagnose the failed check, then retry normal execution."
+        investigate = verification_recovery.investigation_candidate(entry)
+        if investigate:
+            message = ("Resume without a prompt for read-only BLOCKER investigation of the saved failure. "
+                       "After environment repair use ordinary grind run.")
+        else:
+            message = "Correct the verification environment or diagnose the failed check, then retry normal execution."
         if verification_recovery.operator_candidate(entry):
             message += (" For a bounded investigation or established in-scope repair, use grind resume --prompt-file correction.md "
                         "with the original options (and --pr if selection is ambiguous).")
@@ -345,6 +350,9 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
             message += (" The staged reconciliation remains pinned. If a required upstream fix has merged "
                         "since then, use grind resume --pr " + pid + " --reconcile-base with the original options "
                         "before retrying.")
+        if investigate:
+            return RecoveryHint("investigate", "VERIFY_RETRY_PENDING", message,
+                                pid, stage, "PENDING (live evidence, budgets and repeat guard required)")
         return RecoveryHint("run", "VERIFY_RETRY_PENDING", message,
                             pid, stage, "PENDING (run must verify completed-check recovery evidence)")
     if merge_execution.recovery_candidate(entry):
@@ -534,6 +542,11 @@ def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryH
     if code == "RESUME_VERIFY_CORRECTION_REQUIRED" and hint.code == "VERIFY_RETRY_PENDING":
         return replace(hint, action="coding", message="Supply correction.md identifying the diagnosed defect; "
                        "the same candidate will enter corrective planning after live validation.")
+    if code.startswith("RESUME_VERIFY_BLOCKER_"):
+        return manual(code, "Inspect the saved failure and BLOCKER history. Check evidence and attempt limits. "
+                      "An unchanged candidate and check cannot receive a second investigation. "
+                      "After environment repair use ordinary grind run, or provide an in-scope correction.",
+                      hint.pid, hint.stage)
     if code == "RESUME_CODING_CORRECTION_REQUIRED" and hint.action == "coding":
         return hint
     if code == "MAX_ATTEMPTS_REACHED" and hint.code in (

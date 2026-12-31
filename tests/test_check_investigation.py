@@ -162,10 +162,9 @@ def test_deferred_environment_stop_and_changed_prior_log(investigation, monkeypa
         assert len(checks) == 7 and entry["stage"] == "STOPPED"
 
 
-@pytest.mark.parametrize("scope,exit_code", [
-    ("host-only", 1), ("agent", 124), ("agent", 125), ("agent", 127), ("agent", -9),
-])
-def test_environment_investigation_excludes_host_and_nonordinary_exits(scope, exit_code):
+@pytest.mark.parametrize("scope", ["host-only", "agent", "unrecognized"])
+@pytest.mark.parametrize("exit_code", [1, 2, 123, 124, 125, 126, 127, -9, None])
+def test_environment_investigation_requires_known_scope_and_completed_exit(scope, exit_code):
     code = verification_recovery.ENVIRONMENT_CODE
     record = {
         "stage": "VERIFY", "stage_after": "VERIFY", "status": "FAILED", "reason_code": code,
@@ -174,7 +173,47 @@ def test_environment_investigation_excludes_host_and_nonordinary_exits(scope, ex
     }
     assert not verification_recovery.blocker_source(record)
     record["verify_failed_checks"] = [{"scope": scope}]
-    assert not verification_recovery.blocker_source(record)
+    eligible = scope in ("host-only", "agent") and exit_code in (1, 2, 123)
+    assert verification_recovery.blocker_source(record) is eligible
+
+
+@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize("index", [1, 7])
+def test_environment_investigation_in_both_scopes(investigation, monkeypatch, saved, index):
+    case, worker, pr, wt, old, target = investigation
+    command = engine.run
+    checks = []
+    prior = worker.entry(PID)["step_attempt_counts"]["blocker"]
+
+    def fail(args, cwd, **kwargs):
+        if args[:2] == ["bash", "-lc"] and kwargs.get("output_base"):
+            checks.append(kwargs["output_base"])
+            if len(checks) == index + 1:
+                args = ["bash", "-lc", "echo 'Permission denied' >&2; exit 13"]
+        return command(args, cwd, **kwargs)
+
+    monkeypatch.setattr(engine, "run", fail)
+    with monkeypatch.context() as previous:
+        if saved:
+            previous.setattr(blocker_handler, "schedule", lambda *_: False)
+        with engine.single_runner(worker.state_dir):
+            assert worker.resume_base(pr_id=PID) == 2
+    if saved:
+        assert worker.entry(PID)["stage"] == "STOPPED"
+        worker = case.worker()
+        with engine.single_runner(worker.state_dir):
+            assert worker.resume(pr_id=PID) == 2  # handler deferral
+    entry = worker.entry(PID)
+    assert blocker_handler.verify_deferred(entry)
+    assert len(checks) == index + 1
+    assert entry["step_attempt_counts"]["blocker"] == prior + 1
+    # A deferral is final for this candidate and check. Prompt-free resume
+    # cannot re-dispatch the handler or silently retry the check.
+    again = case.worker()
+    with engine.single_runner(again.state_dir):
+        assert again.resume(pr_id=PID) == 2
+    assert again.entry(PID) == entry
+    assert len(checks) == index + 1
 
 
 def test_staged_rename_cannot_hide_out_of_scope_source(tmp_path, monkeypatch):
