@@ -19,6 +19,15 @@
         "blocker": "F1 cannot be reconciled with the binding security rule for the identical size-100 call. Retaining the current guard violates the review requirement; accepting 100 violates the security rule. No authorized distinction was found. The operator must resolve the conflicting requirements before a revised plan can be approved.",
         "plan_markdown": ""
       }
+    },
+    {
+      "id": "replan-investigate-checks",
+      "scenario": "In a fictional queue PR only src/batch.py and tests/test_batch.py may change. An unmarked batch test failed and a later unmarked integration check exited UNKNOWN. A newly inherited helper outside Allowed Paths reports sanitized queue phases. No diagnosis is available yet. Both checks use isolated disposable directories. The batch must reject empty input before enqueue. Checks are pytest tests/test_batch.py, ./check-queue and host-only: ./qualify. Each local check owns and cleans its temporary directory within a 120-second deadline.",
+      "response": {
+        "status": "READY",
+        "blocker": "",
+        "plan_markdown": "## Scope\nPreserve rejection of empty batches before enqueue. Inspect the helper read-only. Changes are limited to src/batch.py and tests/test_batch.py.\n## Steps\nObserve the unchanged worktree first. Run pytest tests/test_batch.py and ./check-queue once each in order under the existing 120-second limit. Record the first failing phase, batch length, enqueue count, exit status and cleanup separately. Verify both temporary directories were removed.\n## Tests\nFor an in-scope repair, prove an empty batch raises the documented validation error with zero enqueue calls, then prove a one-item batch enqueues once. Require both unmarked checks on the final candidate. Leave host-only: ./qualify pending. Independent VERIFY runs all three.\n## Decision Matrix\nIf an empty batch reaches enqueue because submit in src/batch.py lacks its guard, move the existing empty check before enqueue and add both regression cases. If both checks pass unchanged and the original contract holds, report non-reproduction and hand off without edits. Otherwise stop and report the exact evidence gap or needed external repair.\n## Stop Conditions\nStop for unsafe cleanup, a missing prerequisite, any unplanned change or a required helper edit. Do not rerun an unchanged failure until green."
+      }
     }
   ]
 }

@@ -387,12 +387,22 @@ and the target repository's CI workflow.
 
 
 <a id="correct-an-unclassified-verification-failure"></a>
-### Correct a diagnosed verification failure
+### Investigate or correct a verification failure
 
-For a fresh eligible unclassified VERIFY failure, the configured BLOCKER
-agent investigates the exact retained check evidence before a manual stop.
-The handler can propose an in-scope corrective REPLAN, or return
-`OPERATOR_REQUIRED`. The original failed execution is retained unchanged.
+For a fresh [eligible verification failure](CONFIGURATION.md#check-artifacts-and-result-protocol),
+Codegrinder first tries to investigate automatically. You do not need to
+diagnose the cause before it can propose safe evidence gathering. For example,
+if a test suite fails and a later service check stops VERIFY, the handler
+receives references to both failures. The planner can prescribe a bounded
+run of each affected unmarked check with existing diagnostics. Only the coding
+agent runs those observations after a READY plan. Look in the private coding
+report for the observations, selected action and any outstanding prerequisites.
+
+The agent can inspect out-of-scope sources. It cannot repair them, run
+host-only checks or change the acceptance criteria. If the failure does
+not recur, it must still satisfy all unmarked checks. Publication requires
+a fresh independent VERIFY of every check, including previously unrun ones.
+The original failed execution is retained unchanged.
 Inspect the private `blockers/<attempt-id>/decision.json`. After a deferral,
 repair the environment and use ordinary `grind run` to repeat all checks,
 or use `grind resume --prompt-file correction.md` for an established source
@@ -401,8 +411,8 @@ automatic investigation; the ordinary blocker and correction budgets also apply.
 If a budget prevents finalization, increase the relevant limit and rerun.
 Evidence inconsistency or unsupported lifecycle recovery still stops safely.
 
-For a relevant failing qualification script, the core blocker and planning
-prompts explicitly ask the read-only agents to investigate missing evidence
+For an authorized qualification script repair, the core blocker and planning
+prompts ask the read-only agents to investigate missing evidence
 and specify an in-scope migration to the supplied artifact directory and
 result protocol. A proposed fix still requires a validated REPLAN and is
 implemented only by the coding agent. No operator environment export is
@@ -422,8 +432,10 @@ an implementation defect from a completed `VERIFY_CHECK_UNCLASSIFIED` or
 `VERIFY_ENVIRONMENT_FAILURE` check (including a host-only qualification
 harness). For example, a qualification script can report a provisioning
 error as an environment failure even though its own implementation is at
-fault. Environmental classification does not trigger automatic BLOCKER or
-REPLAN; the operator must explicitly supply the diagnosed correction.
+fault. If an existing planning decision already says `OPERATOR_REQUIRED`,
+upgrading preserves the stop. Use the suggested explicit resume with the
+missing information or a specific authorized investigation, keeping the
+original scope and gates.
 Do not change the managed candidate manually. The failed VERIFY journal must
 record the check index and an ordinary nonzero exit status (1–123), and the
 attempt-scoped metadata, stdout and stderr must still be available.
@@ -465,7 +477,7 @@ state to resolve a refusal.
 
 Legacy stops without a saved exit status, runner errors, exit codes
 124–127, timeouts, signal termination, superseded work, changed evidence,
-fixture-linked failures or active base-reconciliation operations are not
+fixture-linked failures or pending merge requests are not
 eligible. Repair genuine environmental problems or reconcile those unsafe
 checkpoints separately.
 A refusal never authorizes bypassing a failed gate. The classification
@@ -945,6 +957,31 @@ unchanged and there is no admission, result or process. A retained
 destructive guessing; preserve the journal and reconcile it explicitly. This
 includes a native probe process group that cannot be proven absent after a
 timeout or CLI return.
+
+For a failure during `CODE` or `CODE_FIXUP`, inspect the Step Attempt's
+`reason_code` and `step_result.error_code`. A failed execution has no
+functional verdict. A coding launch state of `NOT_STARTED` still allows
+for an earlier connectivity probe. When available, `fixture_probe_failure`
+identifies the health target by its one-based position in the probe sequence
+and records the failed check without retaining the URL, marker, command or
+output.
+
+| Probe reason | What to check |
+| --- | --- |
+| `LAUNCH_FAILED`, `NONZERO_EXIT`, `TIMEOUT` | Check the installed CLI and its availability under the configured policy. |
+| `INVALID_STREAM`, `INVALID_TOOL_EVENTS`, `NO_TOOL_EXECUTION` | Check whether the CLI supplied a readable event stream with a paired tool execution. |
+| `COMMAND_MISMATCH`, `MULTIPLE_TOOL_EXECUTIONS` | The recorded tool calls did not match the single required command. |
+| `TOOL_FAILED`, `INVALID_TOOL_RESULT` | Check fixture reachability and the controlled command's status. Neither reason alone establishes a network denial. |
+| `INVALID_ASSISTANT_RESULT`, `INVALID_TERMINAL` | Check the final response or turn completion after tool execution. |
+
+For a public workflow that stops before publication, look in the failed
+case receipt under `diagnostic.public_workflow_failure.execution_failure`.
+For example, P25 uses `case-25.json`. The optional `probe` object there
+contains the same `target_index` and `reason`. A null `stop_code` means the
+CLI output supplied no recognized stop token. The attempt's `reason_code`
+can still identify the failure. Older attempts and failures outside the
+native probe may have no probe details. Preserve the original evidence and
+use independent VERIFY for a fresh qualification.
 
 ## Fixture-aware VERIFY failures
 
@@ -1709,17 +1746,63 @@ Choose one invocation. The optional existing prompt flags are mutually
 exclusive; they provide bounded UTF-8 instructions for the corrective planner.
 They do not authorize scope expansion, changing the roadmap or skipping checks.
 The explicit PR must be the next incomplete roadmap PR. An already admitted
-reconciliation is restarted with ordinary `grind run`, not with another prompt.
+reconciliation interrupted during preparation continues with ordinary `grind run`.
+If the new REPLAN itself returns `PLANNING_BLOCKED`, the base is already
+prepared. Resolve that new blocker and use `grind resume --pr PR_ID
+--prompt-file correction.md` with the original configuration. Omit
+`--reconcile-base` on that continuation.
 
-The supported starting point is a clean, journaled, still-open published
-candidate at REVIEW, WAIT_CI after independent review PASS, WAIT_MERGE, or
-a recorded base-conflict stop. Finish any outstanding rejected review,
-partial coding work or other recovery first. Dirty worktrees, unproven
-workers, another active PR, conflicting publication identity, unresolved
-merge requests, and rewritten base history are refused without discarding
-edits. A local read-only `grind explain -c state -d` identifies the receipt
-and current checkpoint. Reconciliation requires Git's `merge-tree --write-tree`
-support (Git 2.38+); unsupported merge output fails closed.
+A conflict is optional. For example, if the published PR stopped with
+`PLANNING_BLOCKED` during REPLAN because a check lacked diagnostics and
+the base now supplies them, use the original checkout and configuration.
+
+```bash
+grind explain -c state -d --conf out/grind.toml
+grind resume --pr PR_ID --reconcile-base --conf out/grind.toml \
+  --prompt "Preserve the merged diagnostics. Reassess the blocker and require fresh evidence from every check."
+```
+
+This path accepts a completed blocked REPLAN directly or through a
+completed BLOCKER decision of `OPERATOR_REQUIRED`. The PR must still be
+open at the recorded head. Codegrinder validates the original planning
+and decision evidence and preserves edits matching that REPLAN baseline,
+including untracked files within Allowed Paths. A file with both staged
+and unstaged edits is refused. Leave later edits intact and investigate
+any mismatch. A blocked initial PLAN, an unpublished PR, an unrelated stop
+or exhausted attempt budget cannot use this path. If the base already
+belongs to the published head, use the original recovery guidance.
+
+### When VERIFY fails while incorporating a base update
+
+If the published PR has a staged reconciliation and a completed check
+stopped with `VERIFY_CHECK_UNCLASSIFIED` or `VERIFY_ENVIRONMENT_FAILURE`,
+leave the staged tree intact. Choose the recovery that matches the evidence.
+
+- Use `grind run` to keep the pinned target. An eligible unclassified check
+  can reach the read-only BLOCKER even if the prior runner logged
+  `VERIFY_BLOCKER_SOURCE_INVALID`. Repeat limits still apply.
+- Use `grind resume --pr PR_ID --prompt-file correction.md` for a diagnosed
+  in-scope repair on that same target.
+- If a required upstream change has since merged, use the
+  `--reconcile-base` command above **before** retrying the failed VERIFY.
+  Codegrinder checks the old receipt and failed attempt, fetches a newer
+  descendant and preserves the staged work. The correction planner gets
+  the old failure evidence and the new base. Every gate runs again.
+
+Keep the original options for each command. A refresh requires the direct
+stopped VERIFY checkpoint, a recorded exit of 1–123, the same open PR and
+an unchanged candidate. An active or deferred BLOCKER has its own recovery
+instructions. After a refresh is admitted, use ordinary `grind run` for
+interruption recovery. Never reset the index to update the base.
+
+### Other eligible checkpoints
+
+The other supported checkpoints require a clean worktree at REVIEW,
+WAIT_CI after independent review PASS, WAIT_MERGE, or a recorded
+base-conflict stop. Unproven workers, another active PR, conflicting
+publication identity, pending merge requests and rewritten base history
+prevent admission. Reconciliation requires Git's `merge-tree --write-tree`
+support (Git 2.38+).
 
 Codegrinder fetches and pins the exact new base, retains the old published
 HEAD, and prepares a three-way merge candidate. It starts one ordinary

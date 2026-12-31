@@ -23,7 +23,7 @@ from ..coding_reports import CodingReportError, extract_final_report, persist_re
 from ..authentication import AuthTarget, auth_code, pi_event_auth_code, runtime_failure, wait_with_health
 from ..prompt_artifacts import read_snapshot, verified_prompt
 from .native_probe import (
-    FixtureProbeFailure, parse_probe_stream, probe_environment, probe_prompt,
+    FixtureProbeFailure, ProbeFailureReason, parse_probe_stream, probe_environment, probe_prompt,
     run_probe_process, validate_pi_probe,
 )
 
@@ -436,7 +436,7 @@ class PiAdapter:
                 completion.observe(dict(event))
             completion.finish()
         except PiCompletionError:
-            raise FixtureProbeFailure() from None
+            raise FixtureProbeFailure(reason=ProbeFailureReason.INVALID_TERMINAL) from None
 
     def execute(self, task: CodingTask) -> CodingResult:
         """Sync compatibility wrapper; async hosts should await execute_async()."""

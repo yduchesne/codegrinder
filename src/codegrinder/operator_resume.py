@@ -245,7 +245,8 @@ def _validate_publication(orch: Any, pid: str, entry: dict, stage: str, head: st
         raise ResumeError("RESUME_PUBLICATION_MISMATCH")
 
 
-def validate_blocked_source(orch: Any, pid: str, record: dict, *, blocker_suffix: bool = False) -> str:
+def validate_blocked_source(orch: Any, pid: str, record: dict, *, blocker_suffix: bool = False,
+                            prepared: dict | None = None) -> str:
     """Shared live admission for operator and automated planning continuation.
 
     The source remains the immutable planning attempt, not the handler's
@@ -297,10 +298,16 @@ def validate_blocked_source(orch: Any, pid: str, record: dict, *, blocker_suffix
             or wt.resolve() != wt or not (wt / ".git").exists()
             or git(wt, "branch", "--show-current") != orch._branch(pid)
             or not publication.sha_valid(baseline.get("head"))
-            or not snapshot_matches(orch, pid, record, worktree_snapshot(wt, git))
             or (stage == "PLAN" and baseline.get("dirty") is not False)):
         raise ResumeError("RESUME_WORKTREE_CHANGED")
-    validate_paths(base_reconciliation.modified_paths(orch, pid, wt), pr["allowed_paths"])
+    if prepared is None:
+        if not snapshot_matches(orch, pid, record, worktree_snapshot(wt, git)):
+            raise ResumeError("RESUME_WORKTREE_CHANGED")
+        validate_paths(base_reconciliation.modified_paths(orch, pid, wt), pr["allowed_paths"])
+    else:
+        # Only recovery of an admitted base reconciliation may have staged
+        # a different tree. Bind each permissible state to the original proof.
+        base_reconciliation.check_retained_worktree(wt, record, prepared, pr)
     if stage == "PLAN":
         if entry.get("fixups") != 0 or entry.get("active_plan") or entry.get("active_feedback"):
             raise ResumeError("RESUME_PLAN_STATE_INVALID")
@@ -320,8 +327,11 @@ def validate_blocked_source(orch: Any, pid: str, record: dict, *, blocker_suffix
     return stage
 
 
-def validate_resume(orch: Any, pid: str, data: bytes | None = None) -> tuple[dict, dict, str, bool]:
-    """Read-only admission; re-used immediately before the next agent attempt."""
+def validate_resume(orch: Any, pid: str, data: bytes | None = None, *,
+                    reconcile_base: bool = False, prepared: dict | None = None) -> tuple[dict, dict, str, bool]:
+    """Prove the checkpoint for a prompt resume or an explicit base reconciliation."""
+    if prepared is not None and not reconcile_base:
+        raise ResumeError("RESUME_NOT_ELIGIBLE")
     selected_pr(orch.config, orch.state, pid)
     entry = orch.state["prs"].get(pid)
     if not isinstance(entry, dict) or entry.get("superseded_by"):
@@ -330,7 +340,7 @@ def validate_resume(orch: Any, pid: str, data: bytes | None = None) -> tuple[dic
     record: object
     if context is not None:
         from .blocker_handler import deferred_source
-        record = deferred_source(orch, pid)
+        record = deferred_source(orch, pid, prepared=prepared)
     else:
         record = entry.get("execution")
     if not _blocked_planning(record):
@@ -350,9 +360,10 @@ def validate_resume(orch: Any, pid: str, data: bytes | None = None) -> tuple[dic
             raise ResumeError("RESUME_PROMPT_CONFLICT")
     elif events and events[-1]["attempt_id"] == aid:
         raise ResumeError("RESUME_HISTORY_CONFLICT")
-    elif data is None:
+    elif data is None and not (reconcile_base and stage == "REPLAN"):
         raise ResumeError("RESUME_PROMPT_REQUIRED")
-    validate_blocked_source(orch, pid, record, blocker_suffix=context is not None)
+    if context is None:  # deferred_source already validated the underlying planner
+        validate_blocked_source(orch, pid, record, prepared=prepared)
     return entry, record, stage, pending
 
 

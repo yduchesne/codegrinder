@@ -223,7 +223,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | `PLAN` or `REPLAN`, validated `READY` plan | `SUCCEEDED` | `POSITIVE / READY` | Advance to coding |
 | `PLAN` or `REPLAN`, valid `BLOCKED` response | `SUCCEEDED` | `BLOCKED / BLOCKED` | Invoke eligible BLOCKER or stop; **not** an adapter malfunction |
-| `BLOCKER`, compatible mitigation proposed | `SUCCEEDED` | `POSITIVE / MITIGATION_PROPOSED` | Preserve findings; return to original PLAN/REPLAN or fresh REVIEW of same HEAD |
+| `BLOCKER`, compatible mitigation proposed | `SUCCEEDED` | `POSITIVE / MITIGATION_PROPOSED` | Preserve findings and return to planning or fresh REVIEW of the same HEAD. A VERIFY proposal starts a new REPLAN |
 | `BLOCKER`, operator input required | `SUCCEEDED` | `BLOCKED / OPERATOR_REQUIRED` | Preserve findings; stop for manual resume |
 | `CODE`/`CODE_FIXUP`, valid terminal result and final report | `SUCCEEDED` | `POSITIVE / COMPLETED` | Verify implementation; this does **not** certify code quality |
 | `VERIFY`, all checks pass | `SUCCEEDED` | `POSITIVE / CHECKS_PASSED` | Publish |
@@ -274,11 +274,35 @@ outcome** and enter `REPLAN`. A nonzero cargo-llvm-cov result with an explicit c
 
 Check start/finish events identify the zero-based `Checks` index, and completed checks record their actual exit code. The private `artifacts/<PR-ID>/verify-<attempt-id>/check-N.{json,stdout,stderr}` files identify the exact configured command, outcome and raw output. The review uses the latest successful verification attempt's logs, with legacy `check-N` paths supported for older checkpoints. A new retry never overwrites legacy logs or another attempt's logs. Lifecycle logs do not expose raw shell arguments or output; the diagnostic points to the private command record.
 
-These signatures are deliberately conservative; they are not a semantic
-diagnosis of every shell tool. If a check does not expose recognizable failure
-evidence, the operator must investigate or improve the check contract.
-The orchestrator must not classify infrastructure failures as code defects
-merely to keep the automation running.
+### Investigating a failed check
+
+A failed execution retains its classification. For eligible completed checks,
+BLOCKER can propose gathering missing evidence before a repair is known.
+This also applies when a planner blocks on missing diagnostics. Read-only
+stages inspect relevant source and retained evidence, including source
+outside Allowed Paths. They cannot execute checks. REPLAN must independently
+define the questions, bounded observations, safety limits, cleanup, repair
+branches and stop conditions in a validated READY plan.
+
+For ordinary VERIFY attempts ending in UNKNOWN or ENVIRONMENT, the journal
+also indexes earlier negative checks with their scope, exit status and
+metadata fingerprints. Admission checks those records against the roadmap,
+result protocol and saved files. BLOCKER and corrective feedback receive
+private references and fingerprints for the earlier failures. An altered
+log after admission invalidates the evidence. The prior coding report is
+available by verified reference as untrusted context. Older attempts
+retain their original evidence shape. Pending planning admissions reproduce
+the feedback version that was actually approved.
+
+CODE_FIXUP may observe the unchanged candidate and run authorized unmarked
+checks. A proven defect must match a predetermined repair branch, the
+original objective, architecture and Allowed Paths. CODE_FIXUP checks
+the changed paths before handing off to VERIFY, which independently
+checks scope and executes the whole roster. Under base reconciliation,
+the pinned target is the comparison point for inherited files. No new
+edits are needed if all original obligations hold and all unmarked checks
+pass. A failed observation grants no permission to repeat until green,
+expand scope, change policy or run a host-only command.
 
 ### Operator-directed corrective planning after a diagnosed VERIFY failure
 
@@ -289,16 +313,20 @@ record and ordinary nonzero exit status (1–123). This is not a classifier
 override: retain the original FAILED execution result, failure category
 and check classification, and never infer a passing or negative verdict
 from the operator's diagnosis. Ordinary retry remains available for
-environment repair and classifier improvements. The automatic BLOCKER
-path remains restricted to eligible unclassified failures.
+environment repair and classifier improvements. Automatic BLOCKER admission covers eligible
+unclassified failures and newly recorded ordinary environment failures
+on unmarked checks. Legacy environment stops and host-only environment
+failures retain explicit recovery.
 
 Reuse the existing live failed-VERIFY recovery proof in read-only mode.
 The runner lock, unchanged candidate, completed coding report and audit,
 frozen plan, attempt history, allowed paths, publication identity,
 dependency completion and remaining budgets are mandatory. Exclude
 unproven/legacy exits, runner errors, reserved exits and signal
-termination, fixture-linked failures and active base reconciliation
-lifecycles. Pin the exact check metadata/output
+termination, fixture-linked failures and pending merge requests. For an
+active base reconciliation, also prove the pinned receipt, published PR
+and staged tree as described under [Published base reconciliation](#published-base-reconciliation).
+Pin the exact check metadata/output
 fingerprints, operator prompt and feedback in the same state transition
 that allocates one correction cycle. The failed journal remains immutable.
 
@@ -306,8 +334,8 @@ On restart, the pending correction projects the original stopped source
 for validation, including the prior coding revision, and verifies the
 pinned feedback and all original evidence again. Consume the receipt
 only with a fresh REPLAN attempt journal. An unchanged previous plan
-cannot authorize coding; a new plan must resolve the actual defect within
-scope or BLOCKED. All deterministic checks, publication and review gates
+cannot authorize coding. A new plan must specify an authorized investigation
+or repair. Otherwise the planner returns BLOCKED. All deterministic checks, publication and review gates
 remain mandatory. No roadmap definition amendment accompanies this path.
 
 ### Persistence and crash recovery
@@ -919,8 +947,15 @@ sandbox/approval policy is changed and no Podman socket or unrestricted network
 access is enabled. Codex workspace-write network access remains operator
 configuration.
 
-Production probe behavior is unchanged by diagnostics: a private,
-inactive-by-default context-local test observation seam may retain bounded
+When a native probe rejects qualification during `CODE` or `CODE_FIXUP`,
+the engine records `fixture_probe_failure` on that Step Attempt. Its only
+fields are the one-based health target index and a fixed reason from
+`ProbeFailureReason`. This evidence is separate from the lifecycle journal,
+cleanup proof and admission decision. The step classifier reads the validated
+code on the typed lifecycle exception. Formatting operation context for
+display cannot change the classification.
+
+A private, inactive-by-default context-local test observation seam may retain bounded
 in-memory launch, stream, exit, quiescence and decode facts without altering
 argv, environment, limits, return/raise behavior, cleanup or process-group
 proofs. Raw output never enters `FixtureProbeFailure`. The host-only native
@@ -928,6 +963,12 @@ qualification gate uses this seam only to correlate each real subcall's request
 witness, independent forwarder ledger and host-health fact in a private
 sanitized sidecar; the probe command, native matchers, sandbox/approval policy
 and six case oracles remain authoritative.
+
+The public end-to-end gate reports a failed coding execution only when the
+current attempt and its audit record agree. Its private case receipt keeps
+the step error, attempt reason and any probe observation separate from the
+CLI stop token and functional verdict. These observations cannot qualify
+the workflow or establish the cause of an ambiguous gate failure.
 
 Only exact manager-validated exports enter the coding child environment. A
 reserved or duplicate name, an unresolved definition, an ambient collision
@@ -2273,14 +2314,14 @@ or gate bypass follows from operator continuation.
 
 ## Automatic blocker handling
 
-A new, valid functional BLOCKED result from PLAN or REPLAN or STOP from
-REVIEW is eligible for the shared read-only BLOCKER stage. The controller
+The shared read-only BLOCKER stage handles a valid BLOCKED result from
+PLAN or REPLAN, a STOP from REVIEW or an [eligible failed check](#investigating-a-failed-check). The controller
 completes and journals the source attempt, preserves its exact blocker
 and (for REVIEW) the pinned complete STOP response, and admits a handler
 only after proving the source identity, process exit,
 prompt provenance, worktree and published PR identity (or confirmed
-absence), allowed paths, dependencies and remaining budgets. Ordinary
-execution failures and roadmap holds are not handler requests.
+absence), allowed paths, dependencies and remaining budgets. Other
+execution failures and roadmap holds remain outside this path.
 
 The handler owns a distinct per-PR Cycle step counter and routing
 schedule. Omitted configuration inherits the planner's effective
@@ -2306,6 +2347,9 @@ After the completed handler's process and evidence are verified, commit
 the decision reference and transition atomically:
 
 - BLOCKER -> original PLAN/REPLAN on MITIGATION_PROPOSED for a planning source.
+- BLOCKER -> REPLAN on MITIGATION_PROPOSED for a VERIFY source. Allocate
+  one Correction Cycle and independently assess the proposed investigation
+  or repair against the failed candidate and all retained obligations.
 - BLOCKER -> REVIEW on MITIGATION_PROPOSED for a review source; the same
   HEAD receives a new independent review, with the old STOP and handler
   decision as untrusted observations. No STOP is rewritten or converted
@@ -2315,8 +2359,10 @@ the decision reference and transition atomically:
   and stop reason. A deferred planning source admits explicit planning
   resume; a deferred review source admits the existing `resume --ci`
   path after independently validating both source and handler records.
+  A deferred VERIFY source permits explicit corrective planning or ordinary
+  retry after the prerequisite is restored.
 
-No new Correction Cycle is allocated by BLOCKER. Before admitting another
+Planning and review proposals allocate no new Correction Cycle. Before admitting another
 planner/reviewer attempt (or an explicitly admitted review-source CI
 continuation), revalidate the active handler/source and the continuation
 transition. Clear only the active source context in the new attempt's
@@ -2427,9 +2473,10 @@ receipt under the workflow runner lock. The receipt binds the source
 attempt/audit, exact published HEAD and existing open PR, original
 worktree snapshot, newer base SHA, merge base, prepared merge tree and
 conflict paths, roadmap definition and optional operator instructions.
-PREPARED is durable before applying the tree; only the original snapshot or
-the exact prepared index/worktree may be reconciled. ACTIVE and the new
-Correction Cycle are saved together. Earlier review/CI pointers are removed
+PREPARED is durable before applying the tree. Recovery accepts the original
+snapshot and index, the exact fully staged retained candidate when present,
+or the exact merged index and worktree. ACTIVE and the new Correction Cycle
+are saved together. Earlier review/CI pointers are removed
 from active authorization, while the receipt and original attempt journals
 retain historical evidence.
 
@@ -2439,6 +2486,21 @@ old merge base for staged and working changes; untracked paths are checked
 separately. Before VERIFY, stage the resolved candidate. VERIFY rejects
 remaining conflict markers or invalid diff hunks and runs every required
 local check; the resulting staged baseline is immutable for PUBLISH.
+
+An eligible completed VERIFY failure can enter the same read-only BLOCKER
+or operator correction flow during ACTIVE reconciliation. Validate the
+index and worktree against the failed snapshot and check the candidate
+delta against the pinned target. Ordinary recovery keeps the pin.
+
+An explicit base refresh at that stop requires a strictly newer descendant.
+Use the exact failed tree with the previous target as its private parent
+for a three-way merge. This preserves unpublished corrections and avoids
+applying the old base changes twice. Pin the original receipt, attempt,
+failed check evidence, merged tree and operator instructions together
+with the pending correction before changing the index. Restart accepts
+only the recorded input or the exact prepared result. A refresh allocates
+one correction cycle and requires fresh qualification on the new target.
+
 PUBLISH creates an unattached commit object with the verified tree and
 exact ordered parents (old HEAD, pinned target), journals the intended
 commit and checks its tree/parents before a compare-and-swap local ref
@@ -2451,10 +2513,24 @@ mandatory verification, security and hosted gates remain authoritative.
 On confirmed publication, archive the receipt reference and enter REVIEW.
 Fresh independent review and hosted CI bind the new HEAD; the merge policy
 is unchanged. A future conflicting base advance requires a new explicit
-reconciliation. This initial implementation requires a clean published
-checkpoint; a dirty or unsafe checkpoint remains preserved for ordinary
-recovery before reconciliation. No automatic adoption of externally
-rebased/pushed work, force-push, reset or roadmap amendment is authorized.
+reconciliation.
+
+REVIEW, qualified WAIT_CI, WAIT_MERGE and recorded base-conflict stops
+require a clean worktree. A separate path accepts a published PR stopped
+at a blocked REPLAN. Admission validates the same planning attempt, stop
+history, prompts, feedback, process exit and publication as operator resume.
+For an OPERATOR_REQUIRED deferral it also checks the handler's source,
+journal and pinned decision. The receipt binds both attempt identities.
+It keeps the original blocker and feedback available for reassessment.
+
+Only that REPLAN path can retain edits matching the saved baseline.
+An alternate index captures them before the merge. A private local ref
+keeps the captured candidate inspectable. The merge uses this candidate as
+input while the published commit retains the old PR head as its first parent.
+Recovery checks the original proofs again during PREPARED. The first new
+REPLAN must start from the exact staged result. A later blocked verdict
+requires its own normal recovery. The operation never adopts an external
+push, resets the branch, or amends the roadmap.
 
 ## Attempt-scoped verification artifacts and investigation
 
@@ -2462,8 +2538,8 @@ Each journaled VERIFY command has its own private persistent artifact
 directory, supplied through `CODEGRINDER_CHECK_ARTIFACT_DIR`. Its optional
 versioned result.json is bound to the actual command exit status; absent
 reports retain existing classification and contradictory reports fail
-closed. A completed eligible unclassified VERIFY attempt can be the
-source of a read-only BLOCKER investigation. Admission requires the
+closed. Eligible completed failures can enter a
+[read-only BLOCKER investigation](#investigating-a-failed-check). Admission requires the
 unchanged worktree, frozen plan, valid coding result, exact failed audit,
 pinned check output and live publication evidence. A handler's mitigation
 allocates a new correction revision; deferral permits operator repair and

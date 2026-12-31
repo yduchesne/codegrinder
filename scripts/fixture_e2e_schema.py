@@ -438,12 +438,64 @@ PUBLIC_WORKFLOW_FAILURE_INVALID = {
     "step_verdict": None,
 }
 
+# Standalone reporters cannot import the candidate package. Keep this vocabulary
+# synchronized with ProbeFailureReason via the deterministic schema test.
+PROBE_FAILURE_REASONS = frozenset("""
+UNSPECIFIED LAUNCH_FAILED TIMEOUT OUTPUT_LIMIT CAPTURE_IO QUIESCENCE_UNPROVEN
+NONZERO_EXIT INVALID_UTF8 INVALID_STREAM INVALID_MARKER INVALID_TOOL_EVENTS
+NO_TOOL_EXECUTION MULTIPLE_TOOL_EXECUTIONS COMMAND_MISMATCH TOOL_FAILED
+INVALID_TOOL_RESULT INVALID_ASSISTANT_RESULT INVALID_TERMINAL
+""".split())
+
+
+def _valid_execution_failure(value: object) -> bool:
+    if not isinstance(value, dict) or set(value) != {
+        "execution_status", "failure_category", "error_code", "reason_code", "probe",
+    }:
+        return False
+    if value["execution_status"] != "FAILED" or value["failure_category"] not in (
+        "CONFIGURATION", "ENVIRONMENT", "PROTOCOL", "RECOVERY",
+    ):
+        return False
+    code, reason = value["error_code"], value["reason_code"]
+    if not workflow_stop_code_valid(code) and code != "UNCLASSIFIED_EXCEPTION":
+        return False
+    if reason is not None and not workflow_stop_code_valid(reason):
+        return False
+    probe = value["probe"]
+    if probe is None:
+        return True
+    return (
+        isinstance(probe, dict) and set(probe) == {"target_index", "reason"}
+        and type(probe["target_index"]) is int and 1 <= probe["target_index"] <= 2
+        and isinstance(probe["reason"], str) and probe["reason"] in PROBE_FAILURE_REASONS
+        and code == reason and code in (
+            "FIXTURE_QUALIFICATION_FAILED", "FIXTURE_TIMEOUT",
+            "FIXTURE_WORKLOAD_UNKNOWN", "FIXTURE_CLEANUP_INCOMPLETE",
+        )
+    )
+
+
+def execution_failure_summary(failure: dict | None) -> str:
+    if failure is None:
+        return ""
+    summary = (
+        f",execution_status={failure['execution_status']},failure_category={failure['failure_category']}"
+        f",error_code={failure['error_code']},reason_code={failure['reason_code']}"
+    )
+    probe = failure["probe"]
+    if probe is not None:
+        summary += f",probe_target={probe['target_index']},probe_reason={probe['reason']}"
+    return summary
+
 
 def validate_public_workflow_failure(value: object) -> dict[str, object] | None:
-    if not isinstance(value, dict) or set(value) != PUBLIC_WORKFLOW_FAILURE_KEYS:
+    if not isinstance(value, dict) or set(value) not in (
+        PUBLIC_WORKFLOW_FAILURE_KEYS, PUBLIC_WORKFLOW_FAILURE_KEYS | {"execution_failure"},
+    ):
         return None
     correlation = value["correlation_status"]
-    if correlation not in PUBLIC_WORKFLOW_CORRELATION_STATUSES:
+    if not isinstance(correlation, str) or correlation not in PUBLIC_WORKFLOW_CORRELATION_STATUSES:
         return None
     stage = value["workflow_stage"]
     if stage is not None and (
@@ -454,6 +506,11 @@ def validate_public_workflow_failure(value: object) -> dict[str, object] | None:
     stop_code = value["stop_code"]
     step_stage = value["step_stage"]
     step_verdict = value["step_verdict"]
+    if "execution_failure" in value and (
+        correlation != "CURRENT" or step_stage not in ("CODE", "CODE_FIXUP")
+        or step_verdict is not None or not _valid_execution_failure(value["execution_failure"])
+    ):
+        return None
     if stop_code is not None and not workflow_stop_code_valid(stop_code):
         return None
     if correlation != "CURRENT":
@@ -480,14 +537,7 @@ def validate_public_workflow_failure(value: object) -> dict[str, object] | None:
         return None
     if step_verdict is not None and step_stage is None:
         return None
-    return {
-        "correlation_status": "CURRENT",
-        "workflow_stage": stage,
-        "attempt_id": attempt_id,
-        "stop_code": stop_code,
-        "step_stage": step_stage,
-        "step_verdict": step_verdict,
-    }
+    return dict(value)
 
 
 PUBLIC_CHECK_OBSERVATION_STATUSES = frozenset({
