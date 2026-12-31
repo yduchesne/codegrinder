@@ -6,10 +6,12 @@ fresh, exact identity rather than an allocated name.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -107,12 +109,13 @@ class FakeRuntime:
             name = self._option(command, "--name")
             if name is None:
                 raise AssertionError("container create lacks a name")
+            identity = self._identity()
             self.objects["container"][name] = {
-                "Id": self._identity(), "Name": "/" + name,
+                "Id": identity, "Name": "/" + name,
                 "Config": {"Labels": self._labels(command)},
                 "State": {"Running": False},
             }
-            return _Result()
+            return _Result(0, identity + "\n")
         if command[:1] == ("start",):
             self.objects["container"][command[-1]]["State"]["Running"] = True
             return _Result()
@@ -1014,11 +1017,18 @@ def test_harness_uncaptured_created_resource_refuses_before_deletion(monkeypatch
     assert kind not in {proof.kind for proof in harness.proofs}
     assert getattr(harness, kind) in runtime.objects[kind]
 
-    with pytest.raises(support.TeardownError, match="unproved allocated resource is present"):
+    with pytest.raises(
+        support.TeardownError, match="unproved allocated resource is present",
+    ) as caught:
         harness.cleanup()
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "PROOF", kind, "UNPROVED_RESOURCE_PRESENT",
+    )
     assert _destructive(runtime) == []
     assert harness.tempdir.is_dir() and harness.env_file.is_file()
     assert getattr(harness, kind) in runtime.objects[kind]
+    assert getattr(harness, kind) not in str(caught.value)
+    assert getattr(harness, kind) not in repr(caught.value.teardown_evidence)
 
     del runtime.objects[kind][getattr(harness, kind)]
     harness.cleanup()
@@ -1034,11 +1044,18 @@ def test_harness_unproved_foreign_exact_name_is_never_deleted(monkeypatch):
         "network", harness.network, "f" * 64, marker="foreign"
     )
 
-    with pytest.raises(support.TeardownError, match="unproved allocated resource is present"):
+    with pytest.raises(
+        support.TeardownError, match="unproved allocated resource is present",
+    ) as caught:
         harness.cleanup()
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "PROOF", "network", "UNPROVED_RESOURCE_PRESENT",
+    )
     assert _destructive(runtime) == []
     assert runtime.objects["network"][harness.network]["id"] == "f" * 64
     assert harness.tempdir.is_dir() and harness.env_file.is_file()
+    assert harness.network not in str(caught.value)
+    assert "f" * 64 not in repr(caught.value.teardown_evidence)
     del runtime.objects["network"][harness.network]
     harness.cleanup()
 
@@ -1050,10 +1067,15 @@ def test_harness_unknown_unproved_name_presence_retains_credentials(monkeypatch,
     harness = support.HarnessRustFS()
     runtime.exists_overrides[("container", harness.container)] = status
 
-    with pytest.raises(support.TeardownError, match="presence query"):
+    with pytest.raises(support.TeardownError, match="presence query") as caught:
         harness.cleanup()
+    expected = "COMMAND_SIGNALED" if status < 0 else "COMMAND_NONZERO"
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "PRESENCE", "container", expected,
+    )
     assert _destructive(runtime) == []
     assert harness.tempdir.is_dir() and harness.env_file.is_file()
+    assert harness.container not in str(caught.value)
     del runtime.exists_overrides[("container", harness.container)]
     harness.cleanup()
     assert not os.path.lexists(harness.tempdir)
@@ -1171,3 +1193,1857 @@ def test_r10_outer_recorder_rejects_only_the_synthetic_destructive_command():
         support.assert_no_provider_destructive(recorder)
     assert str(caught.value) == f"provider issued destructive commands: {[destructive]!r}"
     assert recorder.destructive() == [destructive]
+
+
+def test_unlabelled_harness_proves_exact_create_identity_and_cleans(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    monkeypatch.setattr(
+        support.HarnessRustFS, "wait_health",
+        lambda self, timeout=60.0: None,
+    )
+    monkeypatch.setattr(
+        support.HarnessRustFS, "wait_s3_ready",
+        lambda self: None,
+    )
+    harness = support.UnlabelledRustFS()
+    try:
+        harness.start()
+        assert harness.container_id is not None
+        assert harness.create_acknowledgement == harness.container_id
+        assert runtime.objects["container"][harness.container]["Id"] == harness.container_id
+        assert runtime.objects["container"][harness.container]["Config"]["Labels"] == {}
+        container_proof = next(
+            proof for proof in harness.proofs if proof.kind == "container"
+        )
+        assert container_proof.identity == harness.container_id
+        assert container_proof.label_map() == {}
+        assert _destructive(runtime) == []
+    finally:
+        harness.cleanup()
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+    assert not os.path.lexists(harness.tempdir)
+
+
+def test_unlabelled_harness_setup_failure_before_proof_never_deletes(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    harness = support.UnlabelledRustFS()
+    real_capture = support.capture_unlabelled_container_proof
+    hits = []
+
+    def fail_capture(name, identifier):
+        hits.append((name, identifier))
+        raise support.TeardownError("injected unlabelled proof failure")
+
+    monkeypatch.setattr(support, "capture_unlabelled_container_proof", fail_capture)
+    with pytest.raises(support.TeardownError, match="injected unlabelled proof failure"):
+        harness.start()
+    assert hits and hits[0][0] == harness.container
+    assert harness.container_id is None
+    assert harness.container in runtime.objects["container"]
+    assert _destructive(runtime) == []
+
+    with pytest.raises(
+        support.TeardownError, match="unproved allocated resource is present",
+    ) as caught:
+        harness.cleanup()
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "PROOF", "container", "UNPROVED_RESOURCE_PRESENT",
+    )
+    assert _destructive(runtime) == []
+    assert harness.container in runtime.objects["container"]
+    assert harness.container not in str(caught.value)
+    assert harness.tempdir.is_dir() and harness.env_file.is_file()
+
+    # A changed inspect identity is refused by proof capture as well.
+    del runtime.objects["container"][harness.container]
+    monkeypatch.setattr(support, "capture_unlabelled_container_proof", real_capture)
+    with pytest.raises(support.TeardownError, match="inspected identity is malformed"):
+        support.capture_unlabelled_container_proof(harness.container, "not-an-id")
+    assert _destructive(runtime) == []
+    del runtime.objects["network"][harness.network]
+    del runtime.objects["volume"][harness.volume]
+    harness.cleanup()
+    assert not os.path.lexists(harness.tempdir)
+
+
+def _neutralize_readiness(monkeypatch):
+    monkeypatch.setattr(
+        support.HarnessRustFS, "wait_health",
+        lambda self, *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        support.HarnessRustFS, "wait_s3_ready",
+        lambda self, *args, **kwargs: None,
+    )
+
+
+def _wrap_podman_results(monkeypatch, transform):
+    real_podman = support.podman
+
+    def wrapper(*args, check=True):
+        result = real_podman(*args, check=check)
+        replacement = transform(tuple(args), result)
+        return result if replacement is None else replacement
+
+    monkeypatch.setattr(support, "podman", wrapper)
+
+
+def _mutate_container_inspect(mutate):
+    def transform(command, result):
+        if command[:2] != ("container", "inspect"):
+            return None
+        if result.returncode != 0:
+            return None
+        entries = json.loads(result.stdout)
+        mutate(entries[0])
+        return _Result(0, json.dumps(entries))
+
+    return transform
+
+
+@pytest.mark.parametrize("form", ["bare", "slash"])
+def test_unlabelled_harness_accepts_exact_bare_and_slashed_name(
+    monkeypatch, form,
+):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    _neutralize_readiness(monkeypatch)
+    if form == "bare":
+        _wrap_podman_results(monkeypatch, _mutate_container_inspect(
+            lambda entry: entry.__setitem__(
+                "Name", entry["Name"].lstrip("/"),
+            ),
+        ))
+    harness = support.UnlabelledRustFS()
+    try:
+        harness.start()
+        assert harness.container_id is not None
+        assert harness.create_acknowledgement == harness.container_id
+        container_proof = next(
+            proof for proof in harness.proofs if proof.kind == "container"
+        )
+        assert container_proof.name == harness.container
+        assert container_proof.identity == harness.container_id
+        assert container_proof.label_map() == {}
+        assert ("start", harness.container) in runtime.commands
+        assert runtime.objects["container"][harness.container]["State"]["Running"]
+    finally:
+        harness.cleanup()
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+    assert not os.path.lexists(harness.tempdir)
+
+
+@pytest.mark.parametrize("ack_form", ["with-lf", "without-lf"])
+def test_unlabelled_harness_accepts_exact_create_acknowledgement(
+    monkeypatch, ack_form,
+):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    _neutralize_readiness(monkeypatch)
+
+    def transform(command, result):
+        if command[:1] == ("create",) and ack_form == "without-lf":
+            return _Result(0, result.stdout.rstrip("\n"))
+        return None
+
+    _wrap_podman_results(monkeypatch, transform)
+    harness = support.UnlabelledRustFS()
+    try:
+        harness.start()
+        assert harness.create_acknowledgement == harness.container_id
+        assert harness.create_acknowledgement is not None
+        assert len(harness.create_acknowledgement) == 64
+        assert harness.create_acknowledgement == (
+            harness.create_acknowledgement.lower()
+        )
+    finally:
+        harness.cleanup()
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+    assert not os.path.lexists(harness.tempdir)
+
+
+@pytest.mark.parametrize(
+    ("case", "mutate"),
+    [
+        ("wrong-name", lambda entry, name: entry.__setitem__(
+            "Name", "wrong-secret-r14-name",
+        )),
+        ("double-slash", lambda entry, name: entry.__setitem__(
+            "Name", "//" + name,
+        )),
+        ("suffix", lambda entry, name: entry.__setitem__(
+            "Name", "/" + name + "-suffix",
+        )),
+        ("malformed-type", lambda entry, name: entry.__setitem__(
+            "Name", None,
+        )),
+        ("missing-name", lambda entry, name: entry.pop("Name")),
+    ],
+)
+def test_unlabelled_harness_rejects_non_exact_container_names(
+    monkeypatch, case, mutate,
+):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    _neutralize_readiness(monkeypatch)
+    harness = support.UnlabelledRustFS()
+    _wrap_podman_results(monkeypatch, _mutate_container_inspect(
+        lambda entry: mutate(entry, harness.container),
+    ))
+    with pytest.raises(support.TeardownError) as caught:
+        harness.start()
+    expected_cause = (
+        "MALFORMED_OUTPUT"
+        if case in ("malformed-type", "missing-name")
+        else "IDENTITY_MISMATCH"
+    )
+    assert support.r14_setup_failure(caught.value) == (
+        "CONTAINER_NAME", expected_cause,
+    )
+    assert caught.value.teardown_evidence is None
+    assert "create acknowledgement" not in str(caught.value)
+    assert harness.container_id is None
+    assert "container" not in {proof.kind for proof in harness.proofs}
+    assert harness.container in runtime.objects["container"]
+    assert ("start", harness.container) not in runtime.commands
+    assert "wrong-secret-r14-name" not in str(caught.value)
+    with pytest.raises(
+        support.TeardownError, match="unproved allocated resource is present",
+    ) as refusal:
+        harness.cleanup()
+    assert refusal.value.teardown_evidence == support.TeardownEvidence(
+        "PROOF", "container", "UNPROVED_RESOURCE_PRESENT",
+    )
+    assert _destructive(runtime) == []
+    assert set(runtime.objects["container"]) == {harness.container}
+    assert harness.container in runtime.objects["container"]
+    assert set(runtime.objects["network"]) == {harness.network}
+    assert set(runtime.objects["volume"]) == {harness.volume}
+    assert harness.tempdir.is_dir() and harness.env_file.is_file()
+    assert harness.secret_key not in str(refusal.value)
+
+
+def test_unlabelled_proof_rejects_double_slash_name(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    harness = support.UnlabelledRustFS()
+    runtime.objects["container"][harness.container] = {
+        "Id": "b" * 64,
+        "Name": "//" + harness.container,
+        "Config": {"Labels": {}},
+        "State": {"Running": False},
+    }
+    assert support._observed_name(
+        "container", {"Name": "//" + harness.container},
+    ) == "//" + harness.container
+    with pytest.raises(
+        support.TeardownError, match="inspected name does not match the allocation",
+    ):
+        support.capture_unlabelled_container_proof(
+            harness.container, "b" * 64,
+        )
+    assert _destructive(runtime) == []
+    del runtime.objects["container"][harness.container]
+    harness.cleanup()
+    assert not os.path.lexists(harness.tempdir)
+
+
+@pytest.mark.parametrize(
+    ("case", "render"),
+    [
+        ("leading-space", lambda raw: " " + raw),
+        ("trailing-space", lambda raw: raw.rstrip("\n") + " \n"),
+        ("crlf", lambda raw: raw.rstrip("\n") + "\r\n"),
+        ("extra-line", lambda raw: raw + "secret-ack-sentinel\n"),
+        ("double-newline", lambda raw: raw + "\n"),
+        ("partial", lambda raw: raw[:63]),
+        ("uppercase", lambda raw: "A" * 64 + "\n"),
+        ("nonhex", lambda raw: "g" * 64 + "\n"),
+        ("empty", lambda raw: ""),
+    ],
+)
+def test_unlabelled_harness_rejects_malformed_create_acknowledgement(
+    monkeypatch, case, render,
+):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    _neutralize_readiness(monkeypatch)
+    harness = support.UnlabelledRustFS()
+
+    def transform(command, result):
+        if command[:1] == ("create",):
+            return _Result(0, render(result.stdout))
+        return None
+
+    _wrap_podman_results(monkeypatch, transform)
+    with pytest.raises(
+        support.TeardownError, match="create acknowledgement is malformed",
+    ) as caught:
+        harness.start()
+    assert support.r14_setup_failure(caught.value) == (
+        "CREATE_ACK", "MALFORMED_OUTPUT",
+    )
+    assert harness.create_acknowledgement is None
+    assert harness.container_id is None
+    assert "container" not in {proof.kind for proof in harness.proofs}
+    assert ("start", harness.container) not in runtime.commands
+    assert "secret-ack-sentinel" not in str(caught.value)
+    with pytest.raises(
+        support.TeardownError, match="unproved allocated resource is present",
+    ) as refusal:
+        harness.cleanup()
+    assert refusal.value.teardown_evidence == support.TeardownEvidence(
+        "PROOF", "container", "UNPROVED_RESOURCE_PRESENT",
+    )
+    assert _destructive(runtime) == []
+    assert set(runtime.objects["container"]) == {harness.container}
+    assert set(runtime.objects["network"]) == {harness.network}
+    assert set(runtime.objects["volume"]) == {harness.volume}
+    assert harness.tempdir.is_dir() and harness.env_file.is_file()
+
+
+def test_unlabelled_harness_rejects_wrong_create_identity(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    _neutralize_readiness(monkeypatch)
+    harness = support.UnlabelledRustFS()
+
+    def transform(command, result):
+        if command[:1] == ("create",):
+            return _Result(0, "e" * 64 + "\n")
+        return None
+
+    _wrap_podman_results(monkeypatch, transform)
+    with pytest.raises(
+        support.TeardownError,
+        match="create acknowledgement does not match inspected identity",
+    ) as caught:
+        harness.start()
+    assert support.r14_setup_failure(caught.value) == (
+        "CREATE_ID", "IDENTITY_MISMATCH",
+    )
+    assert harness.create_acknowledgement == "e" * 64
+    assert harness.container_id is None
+    assert "container" not in {proof.kind for proof in harness.proofs}
+    assert ("start", harness.container) not in runtime.commands
+    with pytest.raises(
+        support.TeardownError, match="unproved allocated resource is present",
+    ):
+        harness.cleanup()
+    assert _destructive(runtime) == []
+    assert set(runtime.objects["container"]) == {harness.container}
+    assert harness.tempdir.is_dir() and harness.env_file.is_file()
+
+
+def test_unlabelled_harness_rejects_malformed_inspected_identity(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    _neutralize_readiness(monkeypatch)
+    harness = support.UnlabelledRustFS()
+    _wrap_podman_results(monkeypatch, _mutate_container_inspect(
+        lambda entry: entry.__setitem__("Id", "not-an-id"),
+    ))
+    with pytest.raises(
+        support.TeardownError, match="inspected identity is malformed",
+    ) as caught:
+        harness.start()
+    assert support.r14_setup_failure(caught.value) == (
+        "CONTAINER_ID", "MALFORMED_OUTPUT",
+    )
+    assert harness.container_id is None
+    assert "container" not in {proof.kind for proof in harness.proofs}
+    with pytest.raises(
+        support.TeardownError, match="unproved allocated resource is present",
+    ):
+        harness.cleanup()
+    assert _destructive(runtime) == []
+    assert set(runtime.objects["container"]) == {harness.container}
+    assert set(runtime.objects["network"]) == {harness.network}
+    assert set(runtime.objects["volume"]) == {harness.volume}
+    assert harness.tempdir.is_dir() and harness.env_file.is_file()
+
+
+@pytest.mark.parametrize("failure", ["nonzero", "malformed"])
+def test_unlabelled_harness_rejects_failed_container_inspection(
+    monkeypatch, failure,
+):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    _neutralize_readiness(monkeypatch)
+    harness = support.UnlabelledRustFS()
+    if failure == "nonzero":
+        runtime.fail.add(("container", "inspect"))
+        expected_cause = "COMMAND_NONZERO"
+    else:
+        _wrap_podman_results(monkeypatch, lambda command, result: (
+            _Result(0, "not-json") if command[:2] == (
+                "container", "inspect",
+            ) else None
+        ))
+        expected_cause = "MALFORMED_OUTPUT"
+    with pytest.raises(support.TeardownError) as caught:
+        harness.start()
+    assert support.r14_setup_failure(caught.value) == (
+        "CONTAINER_INSPECT", expected_cause,
+    )
+    assert harness.container_id is None
+    assert "container" not in {proof.kind for proof in harness.proofs}
+    assert ("start", harness.container) not in runtime.commands
+    with pytest.raises(
+        support.TeardownError, match="unproved allocated resource is present",
+    ):
+        harness.cleanup()
+    assert _destructive(runtime) == []
+    assert set(runtime.objects["container"]) == {harness.container}
+    assert set(runtime.objects["network"]) == {harness.network}
+    assert set(runtime.objects["volume"]) == {harness.volume}
+    assert harness.tempdir.is_dir() and harness.env_file.is_file()
+
+
+def test_unlabelled_harness_rejects_changed_identity_before_proof(monkeypatch):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    _neutralize_readiness(monkeypatch)
+    harness = support.UnlabelledRustFS()
+    inspections = {"count": 0}
+
+    def transform(command, result):
+        if command[:2] != ("container", "inspect") or result.returncode != 0:
+            return None
+        inspections["count"] += 1
+        if inspections["count"] == 2:
+            entries = json.loads(result.stdout)
+            entries[0]["Id"] = "9" * 64
+            return _Result(0, json.dumps(entries))
+        return None
+
+    _wrap_podman_results(monkeypatch, transform)
+    with pytest.raises(support.TeardownError) as caught:
+        harness.start()
+    assert support.r14_setup_failure(caught.value) == (
+        "CONTAINER_PROOF", "PROOF_UNAVAILABLE",
+    )
+    assert inspections["count"] == 2
+    assert harness.container_id is None
+    assert "container" not in {proof.kind for proof in harness.proofs}
+    assert ("start", harness.container) not in runtime.commands
+    with pytest.raises(
+        support.TeardownError, match="unproved allocated resource is present",
+    ):
+        harness.cleanup()
+    assert _destructive(runtime) == []
+    assert set(runtime.objects["container"]) == {harness.container}
+    assert set(runtime.objects["network"]) == {harness.network}
+    assert set(runtime.objects["volume"]) == {harness.volume}
+    assert harness.tempdir.is_dir() and harness.env_file.is_file()
+
+
+def _install_setup_point_fault(
+    monkeypatch, runtime, harness, point, secret,
+):
+    original_capture = support.capture_direct_proof
+
+    def capture_fault(kind, name, marker):
+        if (point == "NETWORK_PROOF" and kind == "network") or (
+            point == "VOLUME_PROOF" and kind == "volume"
+        ) or (
+            point == "CONTAINER_PROOF" and kind == "container"
+            and isinstance(harness, support.HarnessRustFS)
+            and not isinstance(harness, support.UnlabelledRustFS)
+        ):
+            raise support.TeardownError(secret)
+        return original_capture(kind, name, marker)
+
+    if point in ("NETWORK_PROOF", "VOLUME_PROOF") or (
+        point == "CONTAINER_PROOF"
+        and not isinstance(harness, support.UnlabelledRustFS)
+    ):
+        monkeypatch.setattr(support, "capture_direct_proof", capture_fault)
+        return "PROOF_UNAVAILABLE"
+    if point == "CONTAINER_PROOF":
+        def unlabelled_fault(name, identifier):
+            raise support.TeardownError(secret)
+
+        monkeypatch.setattr(
+            support, "capture_unlabelled_container_proof",
+            unlabelled_fault,
+        )
+        return "PROOF_UNAVAILABLE"
+    if point == "NETWORK_CREATE":
+        runtime.fail.add(("network", "create"))
+        return "COMMAND_NONZERO"
+    if point == "VOLUME_CREATE":
+        runtime.fail.add(("volume", "create"))
+        return "COMMAND_NONZERO"
+    if point == "IMAGE_INSPECT":
+        runtime.fail.add(("image", "inspect"))
+        return "COMMAND_NONZERO"
+    if point == "IMAGE_ID":
+        _wrap_podman_results(monkeypatch, lambda command, result: (
+            _Result(0, json.dumps([{"Id": "bad-" + secret}]))
+            if command[:2] == ("image", "inspect") else None
+        ))
+        return "MALFORMED_OUTPUT"
+    if point == "CONTAINER_CREATE":
+        runtime.fail.add(("create",))
+        return "COMMAND_NONZERO"
+    if point == "CREATE_ACK":
+        _wrap_podman_results(monkeypatch, lambda command, result: (
+            _Result(0, "bad-" + secret)
+            if command[:1] == ("create",) else None
+        ))
+        return "MALFORMED_OUTPUT"
+    if point == "CONTAINER_INSPECT":
+        _wrap_podman_results(monkeypatch, lambda command, result: (
+            _Result(0, "bad-" + secret)
+            if command[:2] == ("container", "inspect") else None
+        ))
+        return "MALFORMED_OUTPUT"
+    if point == "CONTAINER_ID":
+        _wrap_podman_results(monkeypatch, _mutate_container_inspect(
+            lambda entry: entry.__setitem__("Id", "bad-" + secret),
+        ))
+        return "MALFORMED_OUTPUT"
+    if point == "CONTAINER_NAME":
+        _wrap_podman_results(monkeypatch, _mutate_container_inspect(
+            lambda entry: entry.__setitem__(
+                "Name", "//" + harness.container,
+            ),
+        ))
+        return "IDENTITY_MISMATCH"
+    if point == "CREATE_ID":
+        _wrap_podman_results(monkeypatch, lambda command, result: (
+            _Result(0, "e" * 64 + "\n")
+            if command[:1] == ("create",) else None
+        ))
+        return "IDENTITY_MISMATCH"
+    if point == "CONTAINER_START":
+        runtime.fail.add(("start",))
+        return "COMMAND_NONZERO"
+    if point == "HEALTH":
+        monkeypatch.setattr(
+            support.HarnessRustFS, "wait_health",
+            lambda self, *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError(secret)
+            ),
+        )
+        return "UNRESOLVED"
+    if point == "S3_READY":
+        monkeypatch.setattr(
+            support.HarnessRustFS, "wait_s3_ready",
+            lambda self, *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError(secret)
+            ),
+        )
+        return "UNRESOLVED"
+    raise AssertionError(f"unhandled point: {point}")
+
+
+@pytest.mark.parametrize(
+    ("harness_kind", "point", "refused", "destructive_count"),
+    [
+        ("harness", "NETWORK_CREATE", None, 0),
+        ("harness", "NETWORK_PROOF", "network", 0),
+        ("harness", "VOLUME_CREATE", None, 1),
+        ("harness", "VOLUME_PROOF", "volume", 0),
+        ("harness", "IMAGE_INSPECT", None, 2),
+        ("harness", "IMAGE_ID", None, 2),
+        ("harness", "CONTAINER_CREATE", None, 2),
+        ("harness", "CONTAINER_PROOF", "container", 0),
+        ("harness", "CONTAINER_START", None, 3),
+        ("harness", "HEALTH", None, 4),
+        ("harness", "S3_READY", None, 4),
+        ("unlabelled", "NETWORK_CREATE", None, 0),
+        ("unlabelled", "NETWORK_PROOF", "network", 0),
+        ("unlabelled", "VOLUME_CREATE", None, 1),
+        ("unlabelled", "VOLUME_PROOF", "volume", 0),
+        ("unlabelled", "IMAGE_INSPECT", None, 2),
+        ("unlabelled", "IMAGE_ID", None, 2),
+        ("unlabelled", "CONTAINER_CREATE", None, 2),
+        ("unlabelled", "CREATE_ACK", "container", 0),
+        ("unlabelled", "CONTAINER_INSPECT", "container", 0),
+        ("unlabelled", "CONTAINER_ID", "container", 0),
+        ("unlabelled", "CONTAINER_NAME", "container", 0),
+        ("unlabelled", "CREATE_ID", "container", 0),
+        ("unlabelled", "CONTAINER_PROOF", "container", 0),
+        ("unlabelled", "CONTAINER_START", None, 3),
+        ("unlabelled", "HEALTH", None, 4),
+        ("unlabelled", "S3_READY", None, 4),
+    ],
+)
+def test_harness_setup_points_record_fixed_safe_evidence(
+    monkeypatch, harness_kind, point, refused, destructive_count,
+):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    _neutralize_readiness(monkeypatch)
+    harness = (
+        support.HarnessRustFS()
+        if harness_kind == "harness"
+        else support.UnlabelledRustFS()
+    )
+    secret = "secret-r14-setup-point-sentinel"
+    expected_cause = _install_setup_point_fault(
+        monkeypatch, runtime, harness, point, secret,
+    )
+    with pytest.raises(BaseException) as caught:
+        harness.start()
+    assert support.r14_setup_failure(caught.value) == (
+        point, expected_cause,
+    )
+    if point in (
+        "IMAGE_ID", "CREATE_ACK", "CONTAINER_INSPECT",
+        "CONTAINER_ID", "CONTAINER_NAME", "CREATE_ID",
+    ):
+        assert secret not in str(caught.value)
+    assert secret not in repr(getattr(caught.value, "teardown_evidence", None))
+    assert secret not in repr(support.r14_setup_failure(caught.value))
+    expected_started = point in ("HEALTH", "S3_READY")
+    assert harness.started is expected_started
+    if point in ("HEALTH", "S3_READY", "CONTAINER_START"):
+        assert ("start", harness.container) in runtime.commands
+    else:
+        assert ("start", harness.container) not in runtime.commands
+
+    if refused is not None:
+        with pytest.raises(
+            support.TeardownError,
+            match="unproved allocated resource is present",
+        ) as cleanup:
+            harness.cleanup()
+        assert cleanup.value.teardown_evidence == support.TeardownEvidence(
+            "PROOF", refused, "UNPROVED_RESOURCE_PRESENT",
+        )
+        assert _destructive(runtime) == []
+        assert harness.tempdir.is_dir() and harness.env_file.is_file()
+        assert harness.secret_key not in str(cleanup.value)
+        if refused == "container":
+            assert set(runtime.objects["container"]) == {harness.container}
+            assert set(runtime.objects["network"]) == {harness.network}
+            assert set(runtime.objects["volume"]) == {harness.volume}
+        elif refused == "network":
+            assert set(runtime.objects["network"]) == {harness.network}
+            assert not runtime.objects["container"]
+            assert not runtime.objects["volume"]
+        else:
+            assert set(runtime.objects["network"]) == {harness.network}
+            assert set(runtime.objects["volume"]) == {harness.volume}
+            assert not runtime.objects["container"]
+        del runtime.objects[refused][getattr(harness, refused)]
+        harness.cleanup()
+        assert not os.path.lexists(harness.tempdir)
+    else:
+        harness.cleanup()
+        assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+        assert not os.path.lexists(harness.tempdir)
+        assert len(_destructive(runtime)) == destructive_count
+
+
+@pytest.mark.parametrize(
+    "point",
+    ["NETWORK_CREATE", "CONTAINER_CREATE", "CONTAINER_START", "HEALTH"],
+)
+def test_unlabelled_start_accepts_genuine_lifecycle_error_unchanged(
+    monkeypatch, point,
+):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    _neutralize_readiness(monkeypatch)
+    harness = support.UnlabelledRustFS()
+    error = support.fixture_lifecycle.FixtureLifecycleError(
+        "FIXTURE_PROVIDER_UNAVAILABLE"
+    )
+
+    def raise_inside():
+        raise error
+
+    if point == "NETWORK_CREATE":
+        monkeypatch.setattr(support, "_checked", lambda *a, **k: raise_inside())
+    elif point == "CONTAINER_CREATE":
+        real_podman = support.podman
+
+        def create_fault(*args, check=True):
+            if args[:1] == ("create",):
+                raise_inside()
+            return real_podman(*args, check=check)
+
+        monkeypatch.setattr(support, "podman", create_fault)
+    elif point == "CONTAINER_START":
+        real_podman = support.podman
+
+        def start_fault(*args, check=True):
+            if args[:1] == ("start",):
+                raise_inside()
+            return real_podman(*args, check=check)
+
+        monkeypatch.setattr(support, "podman", start_fault)
+    else:
+        monkeypatch.setattr(
+            support.HarnessRustFS, "wait_health",
+            lambda self, *args, **kwargs: raise_inside(),
+        )
+    with pytest.raises(
+        support.fixture_lifecycle.FixtureLifecycleError,
+    ) as caught:
+        harness.start()
+    assert caught.value is error
+    assert caught.value.code == "FIXTURE_PROVIDER_UNAVAILABLE"
+    assert support.r14_setup_failure(caught.value) == (
+        point, "UNRESOLVED",
+    )
+    harness.cleanup()
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+    assert not os.path.lexists(harness.tempdir)
+
+
+# ---------------------------------------------------------------------------
+# R14 deterministic gate fixtures using the proof-based FakeRuntime harness
+# ---------------------------------------------------------------------------
+
+
+def _r14_observation_runner(runtime: "FakeRuntime"):
+    from test_podman_audit import (
+        FakeRunner as ObservationRunner,
+        _inspect_entry,
+    )
+    containers = runtime.objects["container"]
+    bindings: dict[str, tuple[str, str]] = {}
+    for command in runtime.commands:
+        if command[:1] != ("create",):
+            continue
+        name = network = volume = None
+        for index, item in enumerate(command[:-1]):
+            if item == "--name":
+                name = command[index + 1]
+            elif item == "--network":
+                network = command[index + 1]
+            elif item == "--volume" and volume is None:
+                volume = command[index + 1].split(":", 1)[0]
+        if name and network and volume:
+            bindings[name] = (network, volume)
+    network_ids = {
+        name: observed["id"]
+        for name, observed in runtime.objects["network"].items()
+    }
+    runner = ObservationRunner()
+    runner.networks = [
+        {"id": observed["id"], "name": name}
+        for name, observed in sorted(runtime.objects["network"].items())
+    ]
+    runner.volumes = [
+        {"Name": name} for name in sorted(runtime.objects["volume"])
+    ]
+    control_entries = [
+        observed for observed in containers.values()
+        if observed.get("Config", {}).get("Labels")
+    ]
+    service_entries = [
+        observed for observed in containers.values()
+        if not observed.get("Config", {}).get("Labels")
+    ]
+    assert len(control_entries) == 1
+
+    def attach(observed_container: dict, pid: int, conmon_pid: int) -> str:
+        identifier = observed_container["Id"]
+        name = observed_container["Name"].lstrip("/")
+        network_name, volume_name = bindings[name]
+        runner.add_container(identifier)
+        runner.inspect_override[identifier] = _inspect_entry(
+            identifier, pid=pid, conmon_pid=conmon_pid,
+            networks={
+                network_name: {"NetworkID": network_ids[network_name]},
+            },
+            mounts=[{"Type": "volume", "Name": volume_name}],
+        )
+        return identifier
+
+    control_id = attach(control_entries[0], 111, 110)
+    service_id = (
+        attach(service_entries[0], 211, 210) if service_entries else None
+    )
+    return runner, control_id, service_id
+
+def _install_r14_fake(monkeypatch, runtime: "FakeRuntime", tmp_path: Path):
+    import test_fixture_runtime as runtime_cases
+    from test_podman_audit import _collect
+
+    _install(monkeypatch, runtime)
+    monkeypatch.setattr(runtime_cases, "exists", runtime.exists)
+
+    def inspect_json(kind: str, name: str) -> dict:
+        result = runtime.podman(
+            kind, "inspect", "--format", "json", name, check=False,
+        )
+        assert result.returncode == 0
+        entries = json.loads(result.stdout)
+        assert isinstance(entries, list) and len(entries) == 1
+        return entries[0]
+
+    monkeypatch.setattr(runtime_cases, "inspect_json", inspect_json)
+    monkeypatch.setattr(
+        support.HarnessRustFS, "wait_health",
+        lambda self, *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        support.HarnessRustFS, "wait_s3_ready",
+        lambda self, *args, **kwargs: None,
+    )
+    counter = {"value": 0}
+
+    def observe():
+        from test_podman_audit import _make_linux
+
+        counter["value"] += 1
+        index = counter["value"]
+        runner, _control_id, service_id = _r14_observation_runner(
+            runtime,
+        )
+        processes = [
+            {"pid": 111, "exe": "/usr/bin/rustfs", "ppid": 110, "start": "1000"},
+            {"pid": 110, "exe": "/usr/bin/conmon", "ppid": 0, "start": "900"},
+        ]
+        if service_id is not None:
+            processes.extend([
+                {"pid": 211, "exe": "/usr/bin/rustfs", "ppid": 210, "start": "1200"},
+                {"pid": 210, "exe": "/usr/bin/conmon", "ppid": 0, "start": "1100"},
+            ])
+        processes.append({
+            "pid": 999, "exe": "/usr/bin/rootlessport", "ppid": 777,
+            "start": "950",
+        })
+        linux = _make_linux(
+            tmp_path / f"r14-linux-{index}", processes,
+            name="proc",
+        )
+        return _collect(linux, runner), linux
+
+    monkeypatch.setattr(runtime_cases, "_r14_observe", observe)
+    return runtime_cases
+
+
+def test_r14_cycle_admits_relationship_partial_and_cleans_both_paths(
+    monkeypatch, tmp_path,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+
+    runtime_cases._r14_cycle(tmp_path / "success", inject_failure=False)
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+    assert len([c for c in runtime.commands if c[:1] == ("create",)]) == 2
+    container_removals = [
+        c for c in runtime.commands if c[:2] == ("container", "rm")
+    ]
+    assert len(container_removals) == 2
+    assert len({c[-1] for c in container_removals}) == 2
+
+    runtime.commands.clear()
+    with pytest.raises(AssertionError, match="injected R14 failure"):
+        runtime_cases._r14_cycle(tmp_path / "failure", inject_failure=True)
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+    assert len([c for c in runtime.commands if c[:1] == ("create",)]) == 2
+    assert len([c for c in runtime.commands if c[:2] == ("container", "rm")]) == 2
+
+
+@pytest.mark.parametrize("kind", ["failed-query", "list-limited", "output-trim"])
+def test_r14_cycle_rejects_inadmissible_baseline_before_service_creation(
+    monkeypatch, tmp_path, kind,
+):
+    from test_podman_audit import (
+        _inspect_entry,
+        _make_linux,
+        _collect,
+        CID_C as EXTRA_ID,
+    )
+
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+
+    def observe():
+        runner, control_id, service_id = _r14_observation_runner(
+            runtime,
+        )
+        assert service_id is None
+        processes = [
+            {"pid": 111, "exe": "/usr/bin/rustfs", "ppid": 110, "start": "1000"},
+            {"pid": 110, "exe": "/usr/bin/conmon", "ppid": 0, "start": "900"},
+            {"pid": 999, "exe": "/usr/bin/rootlessport", "ppid": 777, "start": "950"},
+        ]
+        linux = _make_linux(
+            tmp_path / f"r14-bad-{kind}", processes, name="proc",
+        )
+        if kind == "failed-query":
+            from test_podman_audit import PodmanResult
+            runner.ps_override = PodmanResult(
+                1, b"", b"secret-r14-query-sentinel",
+            )
+            return _collect(linux, runner), linux
+        if kind == "list-limited":
+            runner.add_container(EXTRA_ID)
+            runner.inspect_override[EXTRA_ID] = _inspect_entry(
+                EXTRA_ID, pid=111, conmon_pid=110,
+            )
+            limited = _collect(
+                linux, runner, limits={"max_records": 1},
+            )
+            assert any(
+                entry["reason_code"] == "CONTAINER_RECORD_LIMIT"
+                for entry in limited["omissions"]
+            )
+            return limited, linux
+        full = _collect(linux, runner)
+        full_size = len(
+            json.dumps(
+                full, sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        trimmed = _collect(
+            linux, runner, limits={"max_output_bytes": full_size - 100},
+        )
+        assert any(
+            entry["reason_code"] == "OUTPUT_BYTE_LIMIT"
+            for entry in trimmed["omissions"]
+        )
+        return trimmed, linux
+
+    monkeypatch.setattr(runtime_cases, "_r14_observe", observe)
+    expected_exception = (
+        support.fixture_lifecycle.FixtureLifecycleError
+        if kind in ("list-limited", "output-trim")
+        else RuntimeError
+    )
+    with pytest.raises(expected_exception) as caught:
+        runtime_cases._r14_cycle(tmp_path / f"case-{kind}", inject_failure=False)
+    if kind in ("list-limited", "output-trim"):
+        assert caught.value.code == "FIXTURE_PROVIDER_UNAVAILABLE"
+    context = getattr(caught.value, "r14_context")
+    assert context["stage"] == "BASELINE"
+    expected_reason = {
+        "failed-query": "COMMAND_NONZERO",
+        "list-limited": "CONTAINER_RECORD_LIMIT",
+        "output-trim": "OUTPUT_BYTE_LIMIT",
+    }[kind]
+    assert context["reason_code"] == expected_reason
+    assert len([c for c in runtime.commands if c[:1] == ("create",)]) == 1
+    assert len([
+        c for c in runtime.commands if c[:2] == ("network", "create")
+    ]) == 1
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+
+
+def _busy_high_digest_suffixes(count: int) -> list[str]:
+    found: list[str] = []
+    index = 0
+    while len(found) < count:
+        suffix = f"busy{index}"
+        name = f"cg-harness-{suffix}-data"
+        digest = hashlib.sha256(
+            b"volume\0" + name.encode("utf-8")
+        ).hexdigest()
+        if digest > "e" * 64:
+            found.append(suffix)
+        index += 1
+    return found
+
+
+@pytest.mark.parametrize("inject_failure", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_r14_cycle_busy_inventory_retains_targets_and_cleans_both_paths(
+    monkeypatch, tmp_path, inject_failure, reverse,
+):
+    runtime = FakeRuntime()
+    suffixes = iter(_busy_high_digest_suffixes(2))
+    monkeypatch.setattr(support, "unique_suffix", lambda: next(suffixes))
+    identity_counter = [int("e" + "0" * 62 + "1", 16)]
+
+    def next_identity() -> str:
+        value = identity_counter[0]
+        identity_counter[0] += 1
+        return f"{value:064x}"
+
+    monkeypatch.setattr(runtime, "_identity", next_identity)
+    original_runner = _r14_observation_runner
+
+    def busy_runner(candidate_runtime):
+        runner, control_id, service_id = original_runner(candidate_runtime)
+        target_networks = list(runner.networks)
+        target_volumes = list(runner.volumes)
+        assert target_networks and target_volumes
+        threshold = min(
+            hashlib.sha256(
+                b"volume\0" + record["Name"].encode("utf-8")
+            ).hexdigest()
+            for record in target_volumes
+        )
+        unrelated_networks = [
+            {"id": f"{index:064x}", "name": f"unrelated-net-{index}"}
+            for index in range(1, 130)
+        ]
+        unrelated_volumes: list[dict] = []
+        index = 0
+        while len(unrelated_volumes) < 129:
+            name = f"unrelated-vol-{index}"
+            digest = hashlib.sha256(
+                b"volume\0" + name.encode("utf-8")
+            ).hexdigest()
+            if digest < threshold:
+                unrelated_volumes.append({"Name": name})
+            index += 1
+        networks = [*unrelated_networks, *target_networks]
+        volumes = [*unrelated_volumes, *target_volumes]
+        if reverse:
+            networks = list(reversed(networks))
+            volumes = list(reversed(volumes))
+        runner.networks = networks
+        runner.volumes = volumes
+        return runner, control_id, service_id
+
+    monkeypatch.setattr(
+        __name__ + "._r14_observation_runner", busy_runner,
+    )
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    base_observe = runtime_cases._r14_observe
+    observations: list[dict] = []
+    snapshots: list[dict] = []
+
+    def observe_and_capture():
+        observation, linux = base_observe()
+        observations.append(observation)
+        snapshots.append({
+            "network_ids": {
+                record["id"]
+                for record in runtime.objects["network"].values()
+            },
+            "volume_names": set(runtime.objects["volume"]),
+            "container_ids": {
+                record["Id"]
+                for record in runtime.objects["container"].values()
+            },
+        })
+        return observation, linux
+
+    monkeypatch.setattr(runtime_cases, "_r14_observe", observe_and_capture)
+    root = tmp_path / f"busy-{inject_failure}-{reverse}"
+    if inject_failure:
+        with pytest.raises(AssertionError, match="injected R14 failure"):
+            runtime_cases._r14_cycle(root, inject_failure=True)
+    else:
+        runtime_cases._r14_cycle(root, inject_failure=False)
+
+    assert len(observations) == 2
+    assert len(snapshots) == 2
+    for observation, snapshot in zip(observations, snapshots):
+        assert observation["runtime"] == "PARTIAL"
+        assert observation["coverage"] == "PARTIAL"
+        assert observation["phases"]["version"]["status"] == "OK"
+        assert observation["phases"]["info"]["status"] == "OK"
+        assert observation["phases"]["containers"]["status"] == "OK"
+        assert observation["phases"]["container_inspect"]["status"] == "OK"
+        assert observation["phases"]["networks"] == {
+            "status": "PARTIAL", "reason_code": "NETWORK_RECORD_LIMIT",
+        }
+        assert observation["phases"]["volumes"] == {
+            "status": "PARTIAL", "reason_code": "VOLUME_RECORD_LIMIT",
+        }
+        omissions = {
+            entry["reason_code"]: entry["count"]
+            for entry in observation["omissions"]
+        }
+        assert omissions["NETWORK_RECORD_LIMIT"] == (
+            129 + len(snapshot["network_ids"]) - 128
+        )
+        assert omissions["VOLUME_RECORD_LIMIT"] == (
+            129 + len(snapshot["volume_names"]) - 128
+        )
+        assert snapshot["network_ids"] <= {
+            record["id"] for record in observation["networks"]
+        }
+        expected_volume_digests = {
+            hashlib.sha256(
+                b"volume\0" + name.encode("utf-8")
+            ).hexdigest()
+            for name in snapshot["volume_names"]
+        }
+        assert expected_volume_digests <= {
+            record["digest"] for record in observation["volumes"]
+        }
+        for container_id in snapshot["container_ids"]:
+            links = [
+                link for link in observation["links"]
+                if link["container_id"] == container_id
+            ]
+            assert any(
+                link["relation"] == "NETWORK"
+                and link["status"] == "LINKED"
+                and link["target"] in snapshot["network_ids"]
+                for link in links
+            )
+            assert any(
+                link["relation"] == "VOLUME"
+                and link["status"] == "LINKED"
+                and link["target"] in expected_volume_digests
+                for link in links
+            )
+
+    baseline_containers = snapshots[0]["container_ids"]
+    final_containers = snapshots[1]["container_ids"]
+    service_ids = final_containers - baseline_containers
+    assert len(baseline_containers) == 1
+    assert len(service_ids) == 1
+    control_id = next(iter(baseline_containers))
+    service_id = next(iter(service_ids))
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+    assert len([
+        command for command in runtime.commands if command[:1] == ("create",)
+    ]) == 2
+    assert len([
+        command for command in runtime.commands
+        if command[:2] == ("network", "create")
+    ]) == 2
+    assert len([
+        command for command in runtime.commands
+        if command[:2] == ("volume", "create")
+    ]) == 2
+    container_removals = [
+        command for command in runtime.commands
+        if command[:2] == ("container", "rm")
+    ]
+    assert len(container_removals) == 2
+    assert {command[-1] for command in container_removals} == {
+        control_id, service_id,
+    }
+    service_remove = runtime.commands.index(
+        ("container", "rm", service_id),
+    )
+    control_remove = runtime.commands.index(
+        ("container", "rm", control_id),
+    )
+    assert service_remove < control_remove
+
+
+@pytest.mark.parametrize("kind", [
+    "network-record", "volume-record", "network-link", "volume-link",
+])
+def test_r14_cycle_rejects_target_loss_after_service_creation(
+    monkeypatch, tmp_path, kind,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    base_observe = runtime_cases._r14_observe
+    calls = {"count": 0}
+
+    def observe():
+        observation, linux = base_observe()
+        calls["count"] += 1
+        if calls["count"] < 2:
+            return observation, linux
+        service_entries = [
+            record for record in runtime.objects["container"].values()
+            if not record.get("Config", {}).get("Labels")
+        ]
+        assert len(service_entries) == 1
+        service_id = service_entries[0]["Id"]
+        service_record = next(
+            record for record in observation["containers"]
+            if record["id"] == service_id
+        )
+        network_id = service_record["networks"][0]["network_id"]
+        volume_digest = service_record["volume_mounts"][0]["digest"]
+        if kind == "network-record":
+            observation["networks"] = [
+                record for record in observation["networks"]
+                if record["id"] != network_id
+            ]
+        elif kind == "volume-record":
+            observation["volumes"] = [
+                record for record in observation["volumes"]
+                if record["digest"] != volume_digest
+            ]
+        elif kind == "network-link":
+            observation["links"] = [
+                link for link in observation["links"]
+                if not (
+                    link["container_id"] == service_id
+                    and link["relation"] == "NETWORK"
+                    and link["target"] == network_id
+                )
+            ]
+        else:
+            observation["links"] = [
+                link for link in observation["links"]
+                if not (
+                    link["container_id"] == service_id
+                    and link["relation"] == "VOLUME"
+                    and link["target"] == volume_digest
+                )
+            ]
+        return observation, linux
+
+    monkeypatch.setattr(runtime_cases, "_r14_observe", observe)
+    expected = {
+        "network-record": "NETWORK_TARGET_RECORD_MISSING",
+        "volume-record": "VOLUME_TARGET_RECORD_MISSING",
+        "network-link": "NETWORK_TARGET_LINK_MISSING",
+        "volume-link": "VOLUME_TARGET_LINK_MISSING",
+    }[kind]
+    with pytest.raises(AssertionError) as caught:
+        runtime_cases._r14_cycle(
+            tmp_path / f"target-loss-{kind}", inject_failure=False,
+        )
+    context = caught.value.r14_context
+    assert context["stage"] == "FINAL"
+    assert context["target_code"] == expected
+    assert len([
+        command for command in runtime.commands if command[:1] == ("create",)
+    ]) == 2
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+
+
+def test_harness_changed_exact_identity_refuses_without_deletion_or_credentials(
+    monkeypatch,
+):
+    runtime = FakeRuntime()
+    _install(monkeypatch, runtime)
+    harness = support.HarnessRustFS()
+    proof = _direct_proof(
+        runtime, "container", harness.container, "1" * 64,
+        marker=harness.marker,
+    )
+    harness.proofs.append(proof)
+    runtime.objects["container"][harness.container]["Id"] = "9" * 64
+
+    with pytest.raises(
+        support.TeardownError, match="container: inspected identity changed",
+    ) as caught:
+        harness.cleanup()
+    assert getattr(caught.value, "teardown_evidence", None) is None
+    assert _destructive(runtime) == []
+    assert runtime.objects["container"][harness.container]["Id"] == "9" * 64
+    assert harness.tempdir.is_dir() and harness.env_file.is_file()
+    assert harness.secret_key not in str(caught.value)
+
+
+def _track_r14_harnesses(monkeypatch, runtime_cases):
+    created: dict[str, object] = {}
+
+    class TrackedControl(support.HarnessRustFS):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created["control"] = self
+
+    class TrackedService(support.UnlabelledRustFS):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created["service"] = self
+
+    monkeypatch.setattr(runtime_cases, "HarnessRustFS", TrackedControl)
+    monkeypatch.setattr(runtime_cases, "UnlabelledRustFS", TrackedService)
+    return created
+
+
+def test_r14_cycle_control_failure_before_proof_retains_aggregate_and_refusal(
+    monkeypatch, tmp_path,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    harnesses = _track_r14_harnesses(monkeypatch, runtime_cases)
+    original_capture = support.capture_direct_proof
+    hits: list[tuple[str, str]] = []
+    secret = "secret-r14-control-proof-sentinel"
+
+    def fail_control_network(kind, name, marker):
+        if kind == "network" and not hits:
+            hits.append((kind, name))
+            raise support.TeardownError(secret)
+        return original_capture(kind, name, marker)
+
+    monkeypatch.setattr(support, "capture_direct_proof", fail_control_network)
+    with pytest.raises(support.TeardownError) as caught:
+        runtime_cases._r14_cycle(tmp_path / "control-fail", inject_failure=False)
+
+    control = harnesses["control"]
+    service = harnesses["service"]
+    assert hits == [("network", control.network)]
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "PROOF", "network", "UNPROVED_RESOURCE_PRESENT",
+    )
+    aggregate = caught.value.r14_failure_aggregate
+    assert aggregate == {
+        "preceding": {
+            "stage": "CONTROL_SETUP",
+            "failure_kind": "TEARDOWN",
+            "code": "R14_SETUP_NETWORK_PROOF_PROOF_UNAVAILABLE",
+        },
+        "cleanup_failures": [{
+            "harness": "CONTROL",
+            "context": "PROOF",
+            "resource_kind": "network",
+            "cause_code": "UNPROVED_RESOURCE_PRESENT",
+        }],
+    }
+    assert _destructive(runtime) == []
+    assert control.network in runtime.objects["network"]
+    assert control.tempdir.is_dir() and control.env_file.is_file()
+    assert not os.path.lexists(service.tempdir)
+    assert control.network not in repr(aggregate)
+    assert control.network not in repr(caught.value.teardown_evidence)
+    assert secret not in repr(aggregate) + str(caught.value)
+
+
+def test_r14_cycle_control_failure_before_allocation_propagates_body_failure(
+    monkeypatch, tmp_path,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    harnesses = _track_r14_harnesses(monkeypatch, runtime_cases)
+    runtime.fail.add(("network", "create"))
+
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        runtime_cases._r14_cycle(tmp_path / "no-control", inject_failure=False)
+    assert caught.value.returncode == 125
+    assert caught.value.r14_failure_aggregate == {
+        "preceding": {
+            "stage": "CONTROL_SETUP",
+            "failure_kind": "OTHER",
+            "code": "R14_SETUP_NETWORK_CREATE_COMMAND_NONZERO",
+        },
+        "cleanup_failures": [],
+    }
+    assert _destructive(runtime) == []
+    assert not os.path.lexists(harnesses["control"].tempdir)
+    assert not os.path.lexists(harnesses["service"].tempdir)
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+
+
+def test_r14_cycle_service_failure_before_container_proof_reports_both_paths(
+    monkeypatch, tmp_path,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    harnesses = _track_r14_harnesses(monkeypatch, runtime_cases)
+    secret = "secret-r14-service-proof-sentinel"
+
+    def fail_unlabelled_proof(name, identifier):
+        raise support.TeardownError(secret)
+
+    monkeypatch.setattr(
+        support, "capture_unlabelled_container_proof", fail_unlabelled_proof,
+    )
+    with pytest.raises(support.TeardownError) as caught:
+        runtime_cases._r14_cycle(tmp_path / "service-fail", inject_failure=False)
+
+    control = harnesses["control"]
+    service = harnesses["service"]
+    service_container_id = runtime.objects["container"][service.container]["Id"]
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "PROOF", "container", "UNPROVED_RESOURCE_PRESENT",
+    )
+    assert caught.value.r14_failure_aggregate == {
+        "preceding": {
+            "stage": "SERVICE_SETUP",
+            "failure_kind": "TEARDOWN",
+            "code": "R14_SETUP_CONTAINER_PROOF_PROOF_UNAVAILABLE",
+        },
+        "cleanup_failures": [{
+            "harness": "SERVICE",
+            "context": "PROOF",
+            "resource_kind": "container",
+            "cause_code": "UNPROVED_RESOURCE_PRESENT",
+        }],
+    }
+    assert service.container in runtime.objects["container"]
+    assert service.network in runtime.objects["network"]
+    assert service.volume in runtime.objects["volume"]
+    assert service.tempdir.is_dir() and service.env_file.is_file()
+    assert not os.path.lexists(control.tempdir)
+    assert control.container not in runtime.objects["container"]
+    assert control.network not in runtime.objects["network"]
+    assert control.volume not in runtime.objects["volume"]
+    destructive = _destructive(runtime)
+    assert len(destructive) == 4
+    flattened = {item for command in destructive for item in command}
+    assert service.container not in flattened
+    assert service.network not in flattened
+    assert service.volume not in flattened
+    assert service_container_id not in flattened
+    assert secret not in repr(caught.value.r14_failure_aggregate)
+    assert secret not in str(caught.value)
+
+
+def test_r14_cycle_service_name_mismatch_masks_with_cleanup_refusal(
+    monkeypatch, tmp_path,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    harnesses = _track_r14_harnesses(monkeypatch, runtime_cases)
+
+    def transform(command, result):
+        if command[:2] != ("container", "inspect") or result.returncode != 0:
+            return None
+        entries = json.loads(result.stdout)
+        entry = entries[0]
+        labels = entry.get("Config", {}).get("Labels")
+        if labels == {}:
+            entry["Name"] = "//" + entry["Name"].lstrip("/")
+            return _Result(0, json.dumps(entries))
+        return None
+
+    _wrap_podman_results(monkeypatch, transform)
+    with pytest.raises(support.TeardownError) as caught:
+        runtime_cases._r14_cycle(tmp_path / "service-name", inject_failure=False)
+
+    control = harnesses["control"]
+    service = harnesses["service"]
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "PROOF", "container", "UNPROVED_RESOURCE_PRESENT",
+    )
+    assert caught.value.r14_failure_aggregate == {
+        "preceding": {
+            "stage": "SERVICE_SETUP",
+            "failure_kind": "TEARDOWN",
+            "code": "R14_SETUP_CONTAINER_NAME_IDENTITY_MISMATCH",
+        },
+        "cleanup_failures": [{
+            "harness": "SERVICE",
+            "context": "PROOF",
+            "resource_kind": "container",
+            "cause_code": "UNPROVED_RESOURCE_PRESENT",
+        }],
+    }
+    assert service.container_id is None
+    assert "container" not in {proof.kind for proof in service.proofs}
+    assert set(runtime.objects["container"]) == {service.container}
+    assert set(runtime.objects["network"]) == {service.network}
+    assert set(runtime.objects["volume"]) == {service.volume}
+    assert service.tempdir.is_dir() and service.env_file.is_file()
+    assert not os.path.lexists(control.tempdir)
+    assert control.container not in runtime.objects["container"]
+    destructive = _destructive(runtime)
+    flattened = {item for command in destructive for item in command}
+    assert service.container not in flattened
+    assert service.network not in flattened
+    assert service.volume not in flattened
+    assert service.container_id is None
+
+
+def test_r14_cycle_malformed_ack_hides_secret_and_refuses_cleanup(
+    monkeypatch, tmp_path,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    harnesses = _track_r14_harnesses(monkeypatch, runtime_cases)
+    secret = "secret-r14-cycle-ack-sentinel"
+
+    def transform(command, result):
+        if command[:1] == ("create",) and "--label" not in command:
+            return _Result(0, secret + "\n")
+        return None
+
+    _wrap_podman_results(monkeypatch, transform)
+    with pytest.raises(support.TeardownError) as caught:
+        runtime_cases._r14_cycle(tmp_path / "bad-ack", inject_failure=False)
+
+    control = harnesses["control"]
+    service = harnesses["service"]
+    assert support.r14_setup_failure(caught.value) is None
+    assert caught.value.r14_failure_aggregate == {
+        "preceding": {
+            "stage": "SERVICE_SETUP",
+            "failure_kind": "TEARDOWN",
+            "code": "R14_SETUP_CREATE_ACK_MALFORMED_OUTPUT",
+        },
+        "cleanup_failures": [{
+            "harness": "SERVICE",
+            "context": "PROOF",
+            "resource_kind": "container",
+            "cause_code": "UNPROVED_RESOURCE_PRESENT",
+        }],
+    }
+    assert service.create_acknowledgement is None
+    assert service.container_id is None
+    assert set(runtime.objects["container"]) == {service.container}
+    assert set(runtime.objects["network"]) == {service.network}
+    assert set(runtime.objects["volume"]) == {service.volume}
+    assert service.tempdir.is_dir() and service.env_file.is_file()
+    assert not os.path.lexists(control.tempdir)
+    destructive = _destructive(runtime)
+    flattened = {item for command in destructive for item in command}
+    assert service.container not in flattened
+    assert service.network not in flattened
+    assert service.volume not in flattened
+    assert secret not in str(caught.value)
+    assert secret not in repr(caught.value.r14_failure_aggregate)
+    assert secret not in repr(caught.value.teardown_evidence)
+
+
+def test_r14_cycle_service_start_failure_both_cleanups_succeed_keeps_original(
+    monkeypatch, tmp_path,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    harnesses = _track_r14_harnesses(monkeypatch, runtime_cases)
+    network_creates = {"count": 0}
+    real_podman = support.podman
+
+    def fail_second_service_network(*args, check=True):
+        if args[:2] == ("network", "create"):
+            network_creates["count"] += 1
+            if network_creates["count"] == 2:
+                if check:
+                    raise subprocess.CalledProcessError(125, args)
+                return _Result(125)
+        return real_podman(*args, check=check)
+
+    monkeypatch.setattr(support, "podman", fail_second_service_network)
+    with pytest.raises(support.TeardownError) as caught:
+        runtime_cases._r14_cycle(tmp_path / "service-create", inject_failure=False)
+
+    control = harnesses["control"]
+    service = harnesses["service"]
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "COMMAND", "network", "COMMAND_NONZERO",
+    )
+    assert caught.value.r14_failure_aggregate == {
+        "preceding": {
+            "stage": "SERVICE_SETUP",
+            "failure_kind": "TEARDOWN",
+            "code": "R14_SETUP_NETWORK_CREATE_COMMAND_NONZERO",
+        },
+        "cleanup_failures": [],
+    }
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+    assert not os.path.lexists(control.tempdir)
+    assert not os.path.lexists(service.tempdir)
+    assert len(_destructive(runtime)) == 4
+
+
+def test_r14_cycle_untagged_setup_exception_is_other_unresolved(
+    monkeypatch, tmp_path,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    harnesses = _track_r14_harnesses(monkeypatch, runtime_cases)
+    secret = "secret-r14-untagged-setup-sentinel"
+    unexpected = RuntimeError(secret)
+
+    def fail_start(self):
+        raise unexpected
+
+    monkeypatch.setattr(support.HarnessRustFS, "start", fail_start)
+    with pytest.raises(RuntimeError) as caught:
+        runtime_cases._r14_cycle(tmp_path / "untagged", inject_failure=False)
+
+    control = harnesses["control"]
+    service = harnesses["service"]
+    assert caught.value is unexpected
+    assert unexpected.r14_failure_aggregate == {
+        "preceding": {
+            "stage": "CONTROL_SETUP",
+            "failure_kind": "OTHER",
+            "code": "UNRESOLVED",
+        },
+        "cleanup_failures": [],
+    }
+    assert secret not in repr(unexpected.r14_failure_aggregate)
+    assert runtime.objects == {"container": {}, "network": {}, "volume": {}}
+    assert not os.path.lexists(control.tempdir)
+    assert not os.path.lexists(service.tempdir)
+
+
+@pytest.mark.parametrize("inject_failure", [False, True])
+def test_r14_cycle_one_cleanup_failure_records_preceding_and_cleans_control(
+    monkeypatch, tmp_path, inject_failure,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    harnesses = _track_r14_harnesses(monkeypatch, runtime_cases)
+    real_podman = runtime.podman
+    failed: list[tuple[str, ...]] = []
+
+    def fail_first_volume_removal(*args, check=True):
+        if args[:2] == ("volume", "rm") and not failed:
+            failed.append(tuple(args))
+            runtime.commands.append(tuple(args))
+            return _Result(125)
+        return real_podman(*args, check=check)
+
+    monkeypatch.setattr(support, "podman", fail_first_volume_removal)
+    with pytest.raises(support.TeardownError) as caught:
+        runtime_cases._r14_cycle(
+            tmp_path / f"one-failure-{inject_failure}",
+            inject_failure=inject_failure,
+        )
+
+    control = harnesses["control"]
+    service = harnesses["service"]
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "COMMAND", "volume", "COMMAND_NONZERO",
+    )
+    expected_preceding = (
+        {
+            "stage": "INJECTED_FAILURE",
+            "failure_kind": "ASSERTION",
+            "code": None,
+        }
+        if inject_failure else None
+    )
+    assert caught.value.r14_failure_aggregate == {
+        "preceding": expected_preceding,
+        "cleanup_failures": [{
+            "harness": "SERVICE",
+            "context": "COMMAND",
+            "resource_kind": "volume",
+            "cause_code": "COMMAND_NONZERO",
+        }],
+    }
+    assert failed == [("volume", "rm", service.volume)]
+    assert service.volume in runtime.objects["volume"]
+    assert service.container not in runtime.objects["container"]
+    assert service.network not in runtime.objects["network"]
+    assert service.tempdir.is_dir() and service.env_file.is_file()
+    assert not os.path.lexists(control.tempdir)
+    assert control.container not in runtime.objects["container"]
+    assert control.network not in runtime.objects["network"]
+    assert control.volume not in runtime.objects["volume"]
+    if inject_failure:
+        assert "injected R14 failure" not in repr(
+            caught.value.r14_failure_aggregate,
+        )
+
+
+def test_r14_cycle_two_cleanup_failures_preserve_order_and_all_resources(
+    monkeypatch, tmp_path,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    harnesses = _track_r14_harnesses(monkeypatch, runtime_cases)
+    runtime.fail.add(("stop",))
+    with pytest.raises(support.TeardownError) as caught:
+        runtime_cases._r14_cycle(tmp_path / "two-failures", inject_failure=True)
+
+    control = harnesses["control"]
+    service = harnesses["service"]
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "COMMAND", "container", "COMMAND_NONZERO",
+    )
+    assert caught.value.r14_failure_aggregate == {
+        "preceding": {
+            "stage": "INJECTED_FAILURE",
+            "failure_kind": "ASSERTION",
+            "code": None,
+        },
+        "cleanup_failures": [
+            {
+                "harness": "SERVICE",
+                "context": "COMMAND",
+                "resource_kind": "container",
+                "cause_code": "COMMAND_NONZERO",
+            },
+            {
+                "harness": "CONTROL",
+                "context": "COMMAND",
+                "resource_kind": "container",
+                "cause_code": "COMMAND_NONZERO",
+            },
+        ],
+    }
+    assert service.container in runtime.objects["container"]
+    assert control.container in runtime.objects["container"]
+    assert service.tempdir.is_dir() and service.env_file.is_file()
+    assert control.tempdir.is_dir() and control.env_file.is_file()
+    destructive = _destructive(runtime)
+    assert len(destructive) == 2
+    assert all(command[:1] == ("stop",) for command in destructive)
+    service_id = runtime.objects["container"][service.container]["Id"]
+    control_id = runtime.objects["container"][control.container]["Id"]
+    assert destructive == [
+        ("stop", "--time", "10", service_id),
+        ("stop", "--time", "10", control_id),
+    ]
+
+
+def test_r14_cycle_changed_service_identity_refuses_precheck_and_cleans_control(
+    monkeypatch, tmp_path,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    harnesses = _track_r14_harnesses(monkeypatch, runtime_cases)
+    base_observe = runtime_cases._r14_observe
+    calls = {"count": 0}
+
+    def observe_and_change_identity():
+        observation, linux = base_observe()
+        calls["count"] += 1
+        if calls["count"] == 2:
+            service_entries = [
+                record for record in runtime.objects["container"].values()
+                if not record.get("Config", {}).get("Labels")
+            ]
+            assert len(service_entries) == 1
+            service_entries[0]["Id"] = "9" * 64
+        return observation, linux
+
+    monkeypatch.setattr(
+        runtime_cases, "_r14_observe", observe_and_change_identity,
+    )
+    with pytest.raises(AssertionError) as caught:
+        runtime_cases._r14_cycle(tmp_path / "changed", inject_failure=False)
+
+    control = harnesses["control"]
+    service = harnesses["service"]
+    assert getattr(caught.value, "teardown_evidence", None) is None
+    assert caught.value.r14_failure_aggregate == {
+        "preceding": None,
+        "cleanup_failures": [{
+            "harness": "SERVICE",
+            "context": "UNKNOWN",
+            "resource_kind": "UNKNOWN",
+            "cause_code": "UNRESOLVED",
+        }],
+    }
+    assert runtime.objects["container"][service.container]["Id"] == "9" * 64
+    assert service.network in runtime.objects["network"]
+    assert service.volume in runtime.objects["volume"]
+    assert service.tempdir.is_dir() and service.env_file.is_file()
+    assert not os.path.lexists(control.tempdir)
+    assert control.container not in runtime.objects["container"]
+    destructive = _destructive(runtime)
+    assert len(destructive) == 4
+    flattened = {item for command in destructive for item in command}
+    assert service.container not in flattened
+    assert service.network not in flattened
+    assert service.volume not in flattened
+    assert "9" * 64 not in flattened
+
+
+def test_r14_cycle_baseline_failure_retains_context_and_control_refusal(
+    monkeypatch, tmp_path,
+):
+    from test_podman_audit import _make_linux, _collect, PodmanResult
+
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    harnesses = _track_r14_harnesses(monkeypatch, runtime_cases)
+    runtime.fail.add(("stop",))
+
+    def observe():
+        runner, control_id, service_id = _r14_observation_runner(runtime)
+        assert control_id is not None and service_id is None
+        processes = [
+            {"pid": 111, "exe": "/usr/bin/rustfs", "ppid": 110, "start": "1000"},
+            {"pid": 110, "exe": "/usr/bin/conmon", "ppid": 0, "start": "900"},
+            {"pid": 999, "exe": "/usr/bin/rootlessport", "ppid": 777, "start": "950"},
+        ]
+        linux = _make_linux(
+            tmp_path / "baseline-refusal", processes, name="proc",
+        )
+        runner.ps_override = PodmanResult(1, b"", b"secret-baseline-sentinel")
+        return _collect(linux, runner), linux
+
+    monkeypatch.setattr(runtime_cases, "_r14_observe", observe)
+    with pytest.raises(support.TeardownError) as caught:
+        runtime_cases._r14_cycle(tmp_path / "baseline", inject_failure=False)
+
+    control = harnesses["control"]
+    service = harnesses["service"]
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "COMMAND", "container", "COMMAND_NONZERO",
+    )
+    assert caught.value.r14_context["stage"] == "BASELINE"
+    assert caught.value.r14_context["reason_code"] == "COMMAND_NONZERO"
+    assert caught.value.r14_failure_aggregate == {
+        "preceding": {
+            "stage": "BASELINE",
+            "failure_kind": "INCONCLUSIVE",
+            "code": "INCONCLUSIVE_OBSERVATION",
+        },
+        "cleanup_failures": [{
+            "harness": "CONTROL",
+            "context": "COMMAND",
+            "resource_kind": "container",
+            "cause_code": "COMMAND_NONZERO",
+        }],
+    }
+    assert control.container in runtime.objects["container"]
+    assert control.network in runtime.objects["network"]
+    assert control.volume in runtime.objects["volume"]
+    assert control.tempdir.is_dir() and control.env_file.is_file()
+    assert not os.path.lexists(service.tempdir)
+    assert len(_destructive(runtime)) == 1
+    assert "secret-baseline-sentinel" not in repr(
+        caught.value.r14_failure_aggregate,
+    )
+
+
+def test_r14_cycle_final_failure_retains_context_and_cleanup_refusals(
+    monkeypatch, tmp_path,
+):
+    runtime = FakeRuntime()
+    runtime_cases = _install_r14_fake(monkeypatch, runtime, tmp_path)
+    harnesses = _track_r14_harnesses(monkeypatch, runtime_cases)
+    base_observe = runtime_cases._r14_observe
+    calls = {"count": 0}
+
+    def observe_target_loss():
+        observation, linux = base_observe()
+        calls["count"] += 1
+        if calls["count"] < 2:
+            return observation, linux
+        service_entries = [
+            record for record in runtime.objects["container"].values()
+            if not record.get("Config", {}).get("Labels")
+        ]
+        assert len(service_entries) == 1
+        service_id = service_entries[0]["Id"]
+        service_record = next(
+            record for record in observation["containers"]
+            if record["id"] == service_id
+        )
+        network_id = service_record["networks"][0]["network_id"]
+        observation["networks"] = [
+            record for record in observation["networks"]
+            if record["id"] != network_id
+        ]
+        return observation, linux
+
+    runtime.fail.add(("stop",))
+    monkeypatch.setattr(runtime_cases, "_r14_observe", observe_target_loss)
+    with pytest.raises(support.TeardownError) as caught:
+        runtime_cases._r14_cycle(tmp_path / "final", inject_failure=False)
+
+    control = harnesses["control"]
+    service = harnesses["service"]
+    assert caught.value.teardown_evidence == support.TeardownEvidence(
+        "COMMAND", "container", "COMMAND_NONZERO",
+    )
+    assert caught.value.r14_context["stage"] == "FINAL"
+    assert caught.value.r14_context["target_code"] == (
+        "NETWORK_TARGET_RECORD_MISSING"
+    )
+    assert caught.value.r14_failure_aggregate == {
+        "preceding": {
+            "stage": "FINAL",
+            "failure_kind": "ASSERTION",
+            "code": "NETWORK_TARGET_RECORD_MISSING",
+        },
+        "cleanup_failures": [
+            {
+                "harness": "SERVICE",
+                "context": "COMMAND",
+                "resource_kind": "container",
+                "cause_code": "COMMAND_NONZERO",
+            },
+            {
+                "harness": "CONTROL",
+                "context": "COMMAND",
+                "resource_kind": "container",
+                "cause_code": "COMMAND_NONZERO",
+            },
+        ],
+    }
+    assert service.container in runtime.objects["container"]
+    assert control.container in runtime.objects["container"]
+    assert service.tempdir.is_dir() and service.env_file.is_file()
+    assert control.tempdir.is_dir() and control.env_file.is_file()
+    assert len(_destructive(runtime)) == 2

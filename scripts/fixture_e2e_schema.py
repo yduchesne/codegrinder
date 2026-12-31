@@ -14,7 +14,7 @@ DIAGNOSTIC_CAUSE_KEYS = frozenset({
     "exception_type", "reason", "location", "file", "line", "frames",
 })
 TEARDOWN_CONTEXTS = frozenset({
-    "PRESENCE", "INSPECT", "CONSUMER_QUERY", "COMMAND",
+    "PRESENCE", "INSPECT", "CONSUMER_QUERY", "COMMAND", "PROOF",
 })
 TEARDOWN_RESOURCE_KINDS = frozenset({
     "container", "network", "volume", "UNKNOWN",
@@ -26,6 +26,7 @@ TEARDOWN_CAUSE_CODES = frozenset({
     "COMMAND_NONZERO",
     "MALFORMED_OUTPUT",
     "CONSUMER_PRESENT",
+    "UNPROVED_RESOURCE_PRESENT",
     "UNRESOLVED",
 })
 TEARDOWN_KEYS = frozenset({"context", "resource_kind", "cause_code"})
@@ -906,6 +907,497 @@ MAX_REASON_CHARS = 200
 MAX_DIAGNOSTIC_BYTES = 8192
 MAX_SOURCE_LINE = 10_000_000
 MAX_RECEIPT_SUMMARY_CHARS = 240
+
+
+# ---------------------------------------------------------------------------
+# Bounded R14 Podman-observation failure context (FIXTURE-07-B diagnostic)
+# ---------------------------------------------------------------------------
+# These sets mirror the fixed vocabulary of codegrinder.podman_audit without
+# importing the runtime package into the stdlib-only reporter schema.
+R14_STAGE_VALUES = frozenset({"BASELINE", "FINAL", "UNKNOWN"})
+R14_RUNTIME_VALUES = frozenset({
+    "AVAILABLE", "ABSENT", "UNSUPPORTED", "NON_ROOTLESS", "FAILED",
+    "INACCESSIBLE", "PARTIAL", "TRUNCATED", "UNKNOWN",
+})
+R14_COVERAGE_VALUES = frozenset({
+    "COMPLETE", "PARTIAL", "UNAVAILABLE", "NOT_APPLICABLE", "UNKNOWN",
+})
+R14_PHASE_NAMES = (
+    "version",
+    "info",
+    "containers",
+    "container_inspect",
+    "networks",
+    "volumes",
+)
+R14_PHASE_NAME_VALUES = frozenset(R14_PHASE_NAMES)
+R14_PHASE_STATUS_VALUES = frozenset({
+    "OK", "PARTIAL", "FAILED", "INACCESSIBLE", "TRUNCATED", "SKIPPED",
+    "NOT_APPLICABLE", "UNAVAILABLE", "UNKNOWN",
+})
+R14_CONTRACT_REASON_CODES = frozenset({
+    "ELAPSED_LIMIT",
+    "AGGREGATE_BYTE_LIMIT",
+    "COMMAND_BYTE_LIMIT",
+    "OUTPUT_BYTE_LIMIT",
+    "COMMAND_LAUNCH_FAILED",
+    "COMMAND_PERMISSION_DENIED",
+    "COMMAND_TIMEOUT",
+    "COMMAND_NONZERO",
+    "COMMAND_FAILED",
+    "MALFORMED_OUTPUT",
+    "UNSUPPORTED_VERSION",
+    "NON_ROOTLESS",
+    "DUPLICATE_ID",
+    "CONTRADICTORY_ID",
+    "INVALID_ID",
+    "MALFORMED_RECORD",
+    "INVALID_PID",
+    "MISSING_PID",
+    "INVALID_CONTAINER_STATE",
+    "MISSING_NETWORK_FIELDS",
+    "NETWORK_MEMBERSHIP_MALFORMED",
+    "NETWORK_UNRESOLVED",
+    "STALE_NETWORK_ID",
+    "NETWORK_CONTRADICTION",
+    "DUPLICATE_NETWORK_NAME",
+    "MISSING_MOUNT_FIELDS",
+    "VOLUME_MOUNT_MALFORMED",
+    "VOLUME_NOT_LISTED",
+    "CONTAINER_RECORD_LIMIT",
+    "NETWORK_RECORD_LIMIT",
+    "VOLUME_RECORD_LIMIT",
+    "HELPER_RECORD_LIMIT",
+    "LINK_LIMIT",
+    "INSPECT_FAILED",
+    "INSPECT_INACCESSIBLE",
+    "INSPECT_TRUNCATED",
+    "INSPECT_MALFORMED",
+    "PID_NOT_OBSERVED",
+    "PID_AMBIGUOUS",
+    "LINUX_RELATIONSHIPS_INCOMPLETE",
+    "PROCESS_RELATIONSHIP_AMBIGUOUS",
+    "VOLUME_WEAK_IDENTITY",
+    "EXECUTABLE_RESOLVE_FAILED",
+    "OTHER",
+})
+R14_REASON_CODES = R14_CONTRACT_REASON_CODES | frozenset({"UNKNOWN"})
+R14_TARGET_CODES = frozenset({
+    "UNKNOWN",
+    "OBSERVATION_INVALID",
+    "RUNTIME_NOT_ADMISSIBLE",
+    "COVERAGE_NOT_ADMISSIBLE",
+    "PHASE_NOT_OK",
+    "NON_RELATIONSHIP_OMISSION",
+    "OBSERVATION_INCONSISTENT",
+    "TARGET_ID_INVALID",
+    "CONTROL_RECORD_MISSING",
+    "CONTROL_RECORD_NOT_UNIQUE",
+    "CONTROL_NOT_PREEXISTING",
+    "CONTROL_NOT_SURVIVING",
+    "SERVICE_RECORD_MISSING",
+    "SERVICE_RECORD_NOT_UNIQUE",
+    "SERVICE_NOT_NEWLY_OBSERVED",
+    "NETWORK_TARGET_RECORD_MISSING",
+    "NETWORK_TARGET_MEMBERSHIP_MISSING",
+    "NETWORK_TARGET_LINK_MISSING",
+    "NETWORK_TARGET_UNRESOLVED",
+    "VOLUME_TARGET_RECORD_MISSING",
+    "VOLUME_TARGET_MOUNT_MISSING",
+    "VOLUME_TARGET_LINK_MISSING",
+    "VOLUME_TARGET_UNRESOLVED",
+    "PROCESS_LINK_MISSING",
+    "PROCESS_LINK_DUPLICATE",
+    "PROCESS_LINK_MISMATCH",
+    "PROCESS_LINK_UNEXPECTED",
+    "FORBIDDEN_ACTION_FIELD",
+    "INCONCLUSIVE_OBSERVATION",
+    "PREREQUISITE_FAILED",
+})
+R14_CONTEXT_KEYS = frozenset({
+    "stage", "runtime", "coverage", "phase", "phase_status",
+    "reason_code", "target_code", "omissions",
+})
+R14_OMISSION_KEYS = frozenset({"reason_code", "count"})
+MAX_R14_OMISSIONS = 32
+MAX_R14_OMISSION_COUNT = 1_000_000_000
+R14_CONTEXT_UNAVAILABLE = {
+    "stage": "UNKNOWN",
+    "runtime": "UNKNOWN",
+    "coverage": "UNKNOWN",
+    "phase": None,
+    "phase_status": None,
+    "reason_code": None,
+    "target_code": None,
+    "omissions": [],
+}
+
+
+def validate_r14_context(value: object) -> dict[str, object] | None:
+    """Validate one bounded, allowlisted R14 failure-context record."""
+    if not isinstance(value, dict) or set(value) != R14_CONTEXT_KEYS:
+        return None
+    stage = value["stage"]
+    runtime = value["runtime"]
+    coverage = value["coverage"]
+    phase = value["phase"]
+    phase_status = value["phase_status"]
+    reason_code = value["reason_code"]
+    target_code = value["target_code"]
+    if stage not in R14_STAGE_VALUES or runtime not in R14_RUNTIME_VALUES:
+        return None
+    if coverage not in R14_COVERAGE_VALUES:
+        return None
+    if phase is not None and (
+        not isinstance(phase, str) or phase not in R14_PHASE_NAME_VALUES
+    ):
+        return None
+    if phase_status is not None and (
+        not isinstance(phase_status, str)
+        or phase_status not in R14_PHASE_STATUS_VALUES
+    ):
+        return None
+    if reason_code is not None and (
+        not isinstance(reason_code, str)
+        or reason_code not in R14_REASON_CODES
+    ):
+        return None
+    if target_code is not None and (
+        not isinstance(target_code, str)
+        or target_code not in R14_TARGET_CODES
+    ):
+        return None
+    raw_omissions = value["omissions"]
+    if (
+        not isinstance(raw_omissions, list)
+        or len(raw_omissions) > MAX_R14_OMISSIONS
+    ):
+        return None
+    omissions: list[dict[str, object]] = []
+    codes: list[str] = []
+    for entry in raw_omissions:
+        if not isinstance(entry, dict) or set(entry) != R14_OMISSION_KEYS:
+            return None
+        code = entry["reason_code"]
+        count = entry["count"]
+        if not isinstance(code, str) or code not in R14_REASON_CODES:
+            return None
+        if type(count) is not int or not 1 <= count <= MAX_R14_OMISSION_COUNT:
+            return None
+        codes.append(code)
+        omissions.append({"reason_code": code, "count": count})
+    if codes != sorted(set(codes)):
+        return None
+    return {
+        "stage": stage,
+        "runtime": runtime,
+        "coverage": coverage,
+        "phase": phase,
+        "phase_status": phase_status,
+        "reason_code": reason_code,
+        "target_code": target_code,
+        "omissions": omissions,
+    }
+
+
+def normalize_r14_context(value: object) -> dict[str, object]:
+    """Project untrusted R14 context onto fixed enums or UNKNOWN sentinels."""
+    if not isinstance(value, dict):
+        return {**R14_CONTEXT_UNAVAILABLE, "omissions": []}
+
+    def pick(key: str, allowed: frozenset[str], *, nullable: bool = False):
+        raw = value.get(key)
+        if raw is None and nullable:
+            return None
+        if isinstance(raw, str) and raw in allowed:
+            return raw
+        return "UNKNOWN"
+
+    stage = pick("stage", R14_STAGE_VALUES)
+    runtime = pick("runtime", R14_RUNTIME_VALUES)
+    coverage = pick("coverage", R14_COVERAGE_VALUES)
+    raw_phase = value.get("phase")
+    phase = (
+        raw_phase
+        if isinstance(raw_phase, str) and raw_phase in R14_PHASE_NAME_VALUES
+        else None
+    )
+    phase_status = pick(
+        "phase_status", R14_PHASE_STATUS_VALUES, nullable=True,
+    )
+    reason_code = pick("reason_code", R14_REASON_CODES, nullable=True)
+    target_code = pick("target_code", R14_TARGET_CODES, nullable=True)
+    raw_omissions = value.get("omissions")
+    counts: dict[str, int] = {}
+    if isinstance(raw_omissions, list):
+        for entry in raw_omissions[:MAX_R14_OMISSIONS]:
+            if not isinstance(entry, dict):
+                continue
+            code = entry.get("reason_code")
+            if not isinstance(code, str) or code not in R14_REASON_CODES:
+                code = "UNKNOWN"
+            count = entry.get("count")
+            if type(count) is not int or count < 1:
+                continue
+            count = min(count, MAX_R14_OMISSION_COUNT)
+            prior = counts.get(code, 0)
+            counts[code] = min(prior + count, MAX_R14_OMISSION_COUNT)
+    omissions = [
+        {"reason_code": code, "count": counts[code]}
+        for code in sorted(counts)[:MAX_R14_OMISSIONS]
+    ]
+    return {
+        "stage": stage,
+        "runtime": runtime,
+        "coverage": coverage,
+        "phase": phase,
+        "phase_status": phase_status,
+        "reason_code": reason_code,
+        "target_code": target_code,
+        "omissions": omissions,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Bounded R14 failure aggregation (FIXTURE-07-B cleanup diagnostics)
+# ---------------------------------------------------------------------------
+R14_FAILURE_STAGE_VALUES = frozenset({
+    "CONTROL_SETUP", "BASELINE", "SERVICE_SETUP", "FINAL",
+    "INJECTED_FAILURE", "UNKNOWN",
+})
+R14_FAILURE_KIND_VALUES = frozenset({
+    "PREREQUISITE", "ASSERTION", "INCONCLUSIVE", "TEARDOWN",
+    "OTHER", "UNKNOWN",
+})
+R14_CLEANUP_HARNESS_VALUES = frozenset({"SERVICE", "CONTROL", "UNKNOWN"})
+R14_CLEANUP_CONTEXT_VALUES = TEARDOWN_CONTEXTS | frozenset({"UNKNOWN"})
+R14_SETUP_POINTS = (
+    "NETWORK_CREATE",
+    "NETWORK_PROOF",
+    "VOLUME_CREATE",
+    "VOLUME_PROOF",
+    "IMAGE_INSPECT",
+    "IMAGE_ID",
+    "CONTAINER_CREATE",
+    "CREATE_ACK",
+    "CONTAINER_INSPECT",
+    "CONTAINER_ID",
+    "CONTAINER_NAME",
+    "CREATE_ID",
+    "CONTAINER_PROOF",
+    "CONTAINER_START",
+    "HEALTH",
+    "S3_READY",
+)
+R14_SETUP_CAUSES = (
+    "COMMAND_LAUNCH",
+    "COMMAND_TIMEOUT",
+    "COMMAND_SIGNALED",
+    "COMMAND_NONZERO",
+    "MALFORMED_OUTPUT",
+    "IDENTITY_MISMATCH",
+    "PROOF_UNAVAILABLE",
+    "UNRESOLVED",
+)
+R14_SETUP_CODE_VALUES = frozenset(
+    f"R14_SETUP_{point}_{cause}"
+    for point in R14_SETUP_POINTS
+    for cause in R14_SETUP_CAUSES
+)
+R14_AGGREGATE_CODE_VALUES = (
+    FIXTURE_ERROR_CODES
+    | R14_REASON_CODES
+    | R14_TARGET_CODES
+    | TEARDOWN_CAUSE_CODES
+    | R14_SETUP_CODE_VALUES
+)
+R14_PRECEDING_KEYS = frozenset({"stage", "failure_kind", "code"})
+R14_CLEANUP_FAILURE_KEYS = frozenset({
+    "harness", "context", "resource_kind", "cause_code",
+})
+R14_AGGREGATE_KEYS = frozenset({"preceding", "cleanup_failures"})
+MAX_R14_CLEANUP_FAILURES = 2
+_R14_AGGREGATE_SCAN_LIMIT = 8
+_R14_HARNESS_ORDER = {"SERVICE": 0, "CONTROL": 1, "UNKNOWN": 2}
+R14_AGGREGATE_UNAVAILABLE = {
+    "preceding": None,
+    "cleanup_failures": [],
+}
+
+
+def _validate_r14_preceding(value: object) -> dict[str, object] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != R14_PRECEDING_KEYS:
+        return None
+    stage = value["stage"]
+    failure_kind = value["failure_kind"]
+    code = value["code"]
+    if stage not in R14_FAILURE_STAGE_VALUES:
+        return None
+    if failure_kind not in R14_FAILURE_KIND_VALUES:
+        return None
+    if code is not None and (
+        not isinstance(code, str) or code not in R14_AGGREGATE_CODE_VALUES
+    ):
+        return None
+    return {"stage": stage, "failure_kind": failure_kind, "code": code}
+
+
+def _validate_r14_cleanup_failure(value: object) -> dict[str, object] | None:
+    if not isinstance(value, dict) or set(value) != R14_CLEANUP_FAILURE_KEYS:
+        return None
+    harness = value["harness"]
+    context = value["context"]
+    resource_kind = value["resource_kind"]
+    cause_code = value["cause_code"]
+    if harness not in R14_CLEANUP_HARNESS_VALUES:
+        return None
+    if context not in R14_CLEANUP_CONTEXT_VALUES:
+        return None
+    if resource_kind not in TEARDOWN_RESOURCE_KINDS:
+        return None
+    if cause_code not in TEARDOWN_CAUSE_CODES:
+        return None
+    return {
+        "harness": harness,
+        "context": context,
+        "resource_kind": resource_kind,
+        "cause_code": cause_code,
+    }
+
+
+def validate_r14_aggregate(value: object) -> dict[str, object] | None:
+    """Validate one bounded R14 preceding-failure/cleanup aggregation."""
+    if not isinstance(value, dict) or set(value) != R14_AGGREGATE_KEYS:
+        return None
+    preceding = _validate_r14_preceding(value["preceding"])
+    if value["preceding"] is not None and preceding is None:
+        return None
+    raw_cleanup = value["cleanup_failures"]
+    if (
+        not isinstance(raw_cleanup, list)
+        or len(raw_cleanup) > MAX_R14_CLEANUP_FAILURES
+    ):
+        return None
+    cleanup: list[dict[str, object]] = []
+    seen: set[str] = set()
+    last_rank = -1
+    for entry in raw_cleanup:
+        normalized = _validate_r14_cleanup_failure(entry)
+        if normalized is None:
+            return None
+        harness = str(normalized["harness"])
+        rank = _R14_HARNESS_ORDER[harness]
+        if harness in seen or rank < last_rank:
+            return None
+        seen.add(harness)
+        last_rank = rank
+        cleanup.append(normalized)
+    return {"preceding": preceding, "cleanup_failures": cleanup}
+
+
+def _normalize_r14_preceding(value: object) -> dict[str, object] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return {"stage": "UNKNOWN", "failure_kind": "UNKNOWN", "code": None}
+    stage = value.get("stage")
+    if not isinstance(stage, str) or stage not in R14_FAILURE_STAGE_VALUES:
+        stage = "UNKNOWN"
+    failure_kind = value.get("failure_kind")
+    if (
+        not isinstance(failure_kind, str)
+        or failure_kind not in R14_FAILURE_KIND_VALUES
+    ):
+        failure_kind = "UNKNOWN"
+    code = value.get("code")
+    if code is None:
+        normalized_code: str | None = None
+    elif isinstance(code, str) and code in R14_AGGREGATE_CODE_VALUES:
+        normalized_code = code
+    else:
+        normalized_code = "UNRESOLVED"
+    return {
+        "stage": stage,
+        "failure_kind": failure_kind,
+        "code": normalized_code,
+    }
+
+
+def _normalize_r14_cleanup_failure(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        return {
+            "harness": "UNKNOWN",
+            "context": "UNKNOWN",
+            "resource_kind": "UNKNOWN",
+            "cause_code": "UNRESOLVED",
+        }
+    harness = value.get("harness")
+    if (
+        not isinstance(harness, str)
+        or harness not in R14_CLEANUP_HARNESS_VALUES
+    ):
+        harness = "UNKNOWN"
+    context = value.get("context")
+    if (
+        not isinstance(context, str)
+        or context not in R14_CLEANUP_CONTEXT_VALUES
+    ):
+        context = "UNKNOWN"
+    resource_kind = value.get("resource_kind")
+    if (
+        not isinstance(resource_kind, str)
+        or resource_kind not in TEARDOWN_RESOURCE_KINDS
+    ):
+        resource_kind = "UNKNOWN"
+    cause_code = value.get("cause_code")
+    if (
+        not isinstance(cause_code, str)
+        or cause_code not in TEARDOWN_CAUSE_CODES
+    ):
+        cause_code = "UNRESOLVED"
+    return {
+        "harness": harness,
+        "context": context,
+        "resource_kind": resource_kind,
+        "cause_code": cause_code,
+    }
+
+
+def normalize_r14_aggregate(value: object) -> dict[str, object]:
+    """Project untrusted R14 failure aggregation onto fixed bounded enums."""
+    if not isinstance(value, dict):
+        return {
+            "preceding": {
+                "stage": "UNKNOWN",
+                "failure_kind": "UNKNOWN",
+                "code": None,
+            },
+            "cleanup_failures": [],
+        }
+    raw_preceding = value.get("preceding")
+    preceding = _normalize_r14_preceding(raw_preceding)
+    raw_cleanup = value.get("cleanup_failures")
+    normalized: list[dict[str, object]] = []
+    if isinstance(raw_cleanup, list):
+        for entry in raw_cleanup[:_R14_AGGREGATE_SCAN_LIMIT]:
+            candidate = _normalize_r14_cleanup_failure(entry)
+            if any(
+                item["harness"] == candidate["harness"]
+                for item in normalized
+            ):
+                continue
+            normalized.append(candidate)
+    else:
+        normalized.append(_normalize_r14_cleanup_failure(None))
+    normalized.sort(
+        key=lambda entry: _R14_HARNESS_ORDER[str(entry["harness"])],
+    )
+    return {
+        "preceding": preceding,
+        "cleanup_failures": normalized[:MAX_R14_CLEANUP_FAILURES],
+    }
 
 
 # ---------------------------------------------------------------------------

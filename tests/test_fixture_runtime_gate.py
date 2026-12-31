@@ -988,16 +988,17 @@ REAL_RUNTIME_CASE_IDS = (
     "test_r11_external_interruption_never_reprobes_or_reuses_namespace",
     "test_r12_gate_rejects_missing_skip_xfail_failure",
     "test_r13_native_coding_child_qualification_and_cleanup",
+    "test_r14_unlabelled_podman_audit_and_control",
 )
 
 
-def test_runtime_gate_registers_all_13_mandatory_real_case_ids():
+def test_runtime_gate_registers_all_14_mandatory_real_case_ids():
     script = SCRIPT.read_text(encoding="utf-8")
     registered = script.split("required_tests=(", 1)[1].split(")", 1)[0]
-    assert len(REAL_RUNTIME_CASE_IDS) == 13
+    assert len(REAL_RUNTIME_CASE_IDS) == 14
     for case_id in REAL_RUNTIME_CASE_IDS:
         assert f'"tests/test_fixture_runtime.py::{case_id}"' in registered
-    assert registered.count('"tests/test_fixture_runtime.py::') == 13
+    assert registered.count('"tests/test_fixture_runtime.py::') == 14
 
 
 @pytest.mark.parametrize("kind", [
@@ -1126,6 +1127,508 @@ def test_runtime_gate_teardown_evidence_receipt_and_classification(
         "cause_code": cause_code,
     }
     assert f"teardown=CONSUMER_QUERY,network,{cause_code}" in result.stdout
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert secret not in result.stdout + result.stderr + retained
+
+
+@pytest.mark.parametrize("kind", [
+    "missing", "duplicate", "skipped", "xfailed", "failed", "unexecuted",
+])
+def test_runtime_gate_r14_nonpassing_never_passes_and_redacts(tmp_path, kind):
+    r14 = "test_r14_unlabelled_podman_audit_and_control"
+    secret = "secret-r14-gate-sentinel"
+    if kind == "missing":
+        source = (
+            "import pytest\npytestmark = pytest.mark.fixture_runtime\n"
+            "def test_other():\n    assert True\n"
+        )
+        required: str | tuple[str, ...] = (r14, "test_other")
+    elif kind == "duplicate":
+        source = (
+            "import pytest\npytestmark = pytest.mark.fixture_runtime\n"
+            f"def {r14}():\n    assert True\n"
+        )
+        required = (r14, r14)
+    elif kind == "skipped":
+        source = (
+            "import pytest\npytestmark = pytest.mark.fixture_runtime\n"
+            f"def {r14}():\n    pytest.skip({secret!r})\n"
+        )
+        required = r14
+    elif kind == "xfailed":
+        source = (
+            "import pytest\npytestmark = pytest.mark.fixture_runtime\n"
+            f"@pytest.mark.xfail(reason={secret!r})\n"
+            f"def {r14}():\n    assert False\n"
+        )
+        required = r14
+    elif kind == "failed":
+        source = (
+            "import pytest\npytestmark = pytest.mark.fixture_runtime\n"
+            f"def {r14}():\n    assert {secret!r} == 'other'\n"
+        )
+        required = r14
+    else:
+        source = f"def {r14}():\n    assert True\n"
+        required = r14
+    case, podman, _uv = _make_case(tmp_path / kind, source, required=required)
+    artifact = _private_dir(tmp_path, "artifacts")
+    result = _run(case, _environment(case, podman, artifact=artifact))
+    assert result.returncode != 0, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, result.returncode)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"]["outcome"] != "PASS"
+    _assert_final_result(
+        artifact,
+        outcome=oracle["report"]["outcome"],
+        reason_code=oracle["report"]["reason_code"],
+        exit_code=result.returncode,
+    )
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert secret not in result.stdout + result.stderr + retained
+
+
+@pytest.mark.parametrize((
+    "kind", "outcome", "reason_code",
+), [
+    ("prerequisite", "ENVIRONMENT_FAILURE", "GATE_PREREQUISITE_FAILED"),
+    ("target-assertion", "TEST_FAILURE", "REQUIRED_CASE_ASSERTION_FAILED"),
+    ("unknown-query", "UNKNOWN", "GATE_RESULT_UNCLASSIFIED"),
+])
+def test_runtime_gate_r14_context_classification_and_redaction(
+    tmp_path, kind, outcome, reason_code,
+):
+    r14 = "test_r14_unlabelled_podman_audit_and_control"
+    secret = "secret-r14-context-gate-sentinel"
+    context = {
+        "stage": "BASELINE",
+        "runtime": "PARTIAL",
+        "coverage": "PARTIAL",
+        "phase": None,
+        "phase_status": None,
+        "reason_code": "LINUX_RELATIONSHIPS_INCOMPLETE",
+        "target_code": "INCONCLUSIVE_OBSERVATION",
+        "omissions": [{
+            "reason_code": "LINUX_RELATIONSHIPS_INCOMPLETE", "count": 1,
+        }],
+        "extra": secret,
+    }
+    if kind == "prerequisite":
+        context.update(
+            stage="BASELINE", runtime="TRUNCATED", coverage="PARTIAL",
+            phase="containers", phase_status="TRUNCATED",
+            reason_code="COMMAND_TIMEOUT",
+            target_code="PREREQUISITE_FAILED",
+            omissions=[{"reason_code": "COMMAND_TIMEOUT", "count": 1}],
+        )
+        raise_source = (
+            "    error = FixtureLifecycleError('FIXTURE_PROVIDER_UNAVAILABLE')\n"
+        )
+    elif kind == "target-assertion":
+        context.update(
+            stage="FINAL", runtime="AVAILABLE", coverage="COMPLETE",
+            phase=None, phase_status=None,
+            reason_code=None, target_code="PROCESS_LINK_MISMATCH",
+            omissions=[],
+        )
+        raise_source = f"    error = AssertionError({secret!r})\n"
+    else:
+        context.update(
+            stage="BASELINE", runtime="FAILED", coverage="PARTIAL",
+            phase="containers", phase_status="FAILED",
+            reason_code="MALFORMED_OUTPUT",
+            target_code="INCONCLUSIVE_OBSERVATION",
+            omissions=[{"reason_code": "MALFORMED_OUTPUT", "count": 1}],
+        )
+        raise_source = f"    error = RuntimeError({secret!r})\n"
+    source = (
+        "import pytest\n"
+        "class FixtureLifecycleError(RuntimeError):\n"
+        "    def __init__(self, code):\n"
+        "        super().__init__(code)\n"
+        "        self.code = code\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        f"def {r14}():\n"
+        f"    print({secret!r})\n"
+        + raise_source
+        + f"    error.r14_context = {context!r}\n"
+        "    raise error\n"
+    )
+    case, podman, _uv = _make_case(tmp_path / kind, source, required=r14)
+    artifact = _private_dir(tmp_path, "artifacts")
+    result = _run(case, _environment(case, podman, artifact=artifact))
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": outcome,
+        "exit_code": 1,
+        "reason_code": reason_code,
+    }
+    _assert_final_result(
+        artifact, outcome=outcome, reason_code=reason_code, exit_code=1,
+    )
+    receipt = json.loads((artifact / "case-01.json").read_text(encoding="utf-8"))
+    saved = receipt["diagnostic"]["r14_context"]
+    assert set(saved) == {
+        "stage", "runtime", "coverage", "phase", "phase_status",
+        "reason_code", "target_code", "omissions",
+    }
+    assert saved["stage"] == context["stage"]
+    assert saved["runtime"] == context["runtime"]
+    assert saved["coverage"] == context["coverage"]
+    assert saved["phase"] == context["phase"]
+    assert saved["phase_status"] == context["phase_status"]
+    assert saved["reason_code"] == context["reason_code"]
+    assert saved["target_code"] == context["target_code"]
+    assert saved["omissions"] == context["omissions"]
+    assert "r14=stage=" + context["stage"] in result.stdout
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert secret not in result.stdout + result.stderr + retained
+
+
+@pytest.mark.parametrize((
+    "kind", "context", "cause_code", "outcome", "reason_code",
+), [
+    (
+        "proof-refusal", "PROOF", "UNPROVED_RESOURCE_PRESENT",
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    ),
+    (
+        "proof-launch", "COMMAND", "COMMAND_LAUNCH",
+        "ENVIRONMENT_FAILURE", "GATE_PROCESS_FAILURE",
+    ),
+    (
+        "proof-timeout", "COMMAND", "COMMAND_TIMEOUT",
+        "ENVIRONMENT_FAILURE", "GATE_TIMEOUT",
+    ),
+    (
+        "proof-signal", "COMMAND", "COMMAND_SIGNALED",
+        "ENVIRONMENT_FAILURE", "GATE_SIGNALED",
+    ),
+    (
+        "proof-nonzero", "COMMAND", "COMMAND_NONZERO",
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    ),
+    (
+        "masked-assertion", "PROOF", "UNPROVED_RESOURCE_PRESENT",
+        "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    ),
+])
+def test_runtime_gate_r14_aggregate_cleanup_receipt_and_classification(
+    tmp_path, kind, context, cause_code, outcome, reason_code,
+):
+    r14 = "test_r14_unlabelled_podman_audit_and_control"
+    secret = "secret-r14-aggregate-gate-sentinel"
+    failure_kind = "ASSERTION" if kind == "masked-assertion" else "PREREQUISITE"
+    stage = "INJECTED_FAILURE" if kind == "masked-assertion" else "SERVICE_SETUP"
+    aggregate = {
+        "preceding": {
+            "stage": stage,
+            "failure_kind": failure_kind,
+            "code": "FIXTURE_PROVIDER_UNAVAILABLE",
+        },
+        "cleanup_failures": [{
+            "harness": "SERVICE",
+            "context": context,
+            "resource_kind": "container",
+            "cause_code": cause_code,
+        }],
+        "extra": secret,
+    }
+    source = (
+        "import pytest\n"
+        "class TeardownError(RuntimeError):\n"
+        "    def __init__(self, message, evidence):\n"
+        "        super().__init__(message)\n"
+        "        self.teardown_evidence = evidence\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        f"def {r14}():\n"
+        f"    print({secret!r})\n"
+        "    error = TeardownError(\n"
+        f"        {secret!r},\n"
+        f"        ({context!r}, 'container', {cause_code!r}),\n"
+        "    )\n"
+        f"    error.r14_failure_aggregate = {aggregate!r}\n"
+        "    raise error\n"
+    )
+    case, podman, _uv = _make_case(tmp_path / kind, source, required=r14)
+    artifact = _private_dir(tmp_path, "artifacts")
+    result = _run(case, _environment(case, podman, artifact=artifact))
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": outcome,
+        "exit_code": 1,
+        "reason_code": reason_code,
+    }
+    _assert_final_result(
+        artifact, outcome=outcome, reason_code=reason_code, exit_code=1,
+    )
+    receipt = json.loads((artifact / "case-01.json").read_text(encoding="utf-8"))
+    diagnostic = receipt["diagnostic"]
+    assert diagnostic["teardown"] == {
+        "context": context,
+        "resource_kind": "container",
+        "cause_code": cause_code,
+    }
+    assert diagnostic["r14_aggregate"] == {
+        "preceding": {
+            "stage": stage,
+            "failure_kind": failure_kind,
+            "code": "FIXTURE_PROVIDER_UNAVAILABLE",
+        },
+        "cleanup_failures": [{
+            "harness": "SERVICE",
+            "context": context,
+            "resource_kind": "container",
+            "cause_code": cause_code,
+        }],
+    }
+    assert f"teardown={context},container,{cause_code}" in result.stdout
+    assert (
+        f"r14_aggregate=preceding={stage}/{failure_kind}/"
+        "FIXTURE_PROVIDER_UNAVAILABLE,"
+        f"cleanup=SERVICE:{context}/container/{cause_code}"
+    ) in result.stdout
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert secret not in result.stdout + result.stderr + retained
+
+
+def test_runtime_gate_r14_body_assertion_is_test_failure_without_masking(
+    tmp_path,
+):
+    r14 = "test_r14_unlabelled_podman_audit_and_control"
+    secret = "secret-r14-body-assertion-sentinel"
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        f"def {r14}():\n"
+        f"    print({secret!r})\n"
+        f"    assert {secret!r} == 'other'\n"
+    )
+    case, podman, _uv = _make_case(tmp_path / "body-assertion", source, required=r14)
+    artifact = _private_dir(tmp_path, "artifacts")
+    result = _run(case, _environment(case, podman, artifact=artifact))
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "TEST_FAILURE",
+        "exit_code": 1,
+        "reason_code": "REQUIRED_CASE_ASSERTION_FAILED",
+    }
+    _assert_final_result(
+        artifact,
+        outcome="TEST_FAILURE",
+        reason_code="REQUIRED_CASE_ASSERTION_FAILED",
+        exit_code=1,
+    )
+    receipt = json.loads((artifact / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"].get("r14_aggregate") is None
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert secret not in result.stdout + result.stderr + retained
+
+
+def test_runtime_gate_r14_passes_only_when_every_required_case_passes(
+    tmp_path,
+):
+    r14 = "test_r14_unlabelled_podman_audit_and_control"
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        f"def {r14}():\n"
+        "    assert True\n"
+    )
+    case, podman, _uv = _make_case(tmp_path / "pass", source, required=r14)
+    artifact = _private_dir(tmp_path, "artifacts")
+    result = _run(case, _environment(case, podman, artifact=artifact))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, 0)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "PASS",
+        "exit_code": 0,
+        "reason_code": "ALL_REQUIRED_CASES_PASSED",
+    }
+    _assert_final_result(
+        artifact,
+        outcome="PASS",
+        reason_code="ALL_REQUIRED_CASES_PASSED",
+        exit_code=0,
+    )
+
+
+def test_runtime_gate_r14_hostile_aggregate_normalizes_and_redacts(tmp_path):
+    r14 = "test_r14_unlabelled_podman_audit_and_control"
+    secret = "secret-r14-hostile-aggregate-gate"
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.fixture_runtime\n"
+        f"def {r14}():\n"
+        f"    print({secret!r})\n"
+        f"    error = AssertionError({secret!r})\n"
+        "    error.r14_failure_aggregate = {\n"
+        f"        'preceding': {{'stage': {secret!r}, 'failure_kind': {secret!r},\n"
+        f"                      'code': {secret!r}, 'extra': {secret!r}}},\n"
+        f"        'cleanup_failures': [{{'harness': {secret!r},\n"
+        f"                              'context': {secret!r},\n"
+        f"                              'resource_kind': {secret!r},\n"
+        f"                              'cause_code': {secret!r}, 'extra': {secret!r}}}],\n"
+        f"        'extra': {secret!r},\n"
+        "    }\n"
+        "    raise error\n"
+    )
+    case, podman, _uv = _make_case(
+        tmp_path / "hostile-aggregate", source, required=r14,
+    )
+    artifact = _private_dir(tmp_path, "artifacts")
+    result = _run(case, _environment(case, podman, artifact=artifact))
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": "UNKNOWN",
+        "exit_code": 1,
+        "reason_code": "GATE_RESULT_UNCLASSIFIED",
+    }
+    _assert_final_result(
+        artifact,
+        outcome="UNKNOWN",
+        reason_code="GATE_RESULT_UNCLASSIFIED",
+        exit_code=1,
+    )
+    receipt = json.loads((artifact / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["r14_aggregate"] == {
+        "preceding": {
+            "stage": "UNKNOWN",
+            "failure_kind": "UNKNOWN",
+            "code": "UNRESOLVED",
+        },
+        "cleanup_failures": [{
+            "harness": "UNKNOWN",
+            "context": "UNKNOWN",
+            "resource_kind": "UNKNOWN",
+            "cause_code": "UNRESOLVED",
+        }],
+    }
+    assert (
+        "r14_aggregate=preceding=UNKNOWN/UNKNOWN/UNRESOLVED,"
+        "cleanup=UNKNOWN:UNKNOWN/UNKNOWN/UNRESOLVED"
+    ) in result.stdout
+    retained = "\n".join(
+        path.read_text(encoding="utf-8") for path in artifact.iterdir()
+    )
+    assert secret not in result.stdout + result.stderr + retained
+
+
+@pytest.mark.parametrize((
+    "kind", "point", "cause", "masked", "outcome", "reason_code",
+), [
+    (
+        "setup-timeout", "CONTAINER_START", "COMMAND_TIMEOUT",
+        False, "ENVIRONMENT_FAILURE", "GATE_TIMEOUT",
+    ),
+    (
+        "setup-mismatch", "CONTAINER_NAME", "IDENTITY_MISMATCH",
+        False, "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    ),
+    (
+        "setup-timeout-masked", "CONTAINER_START", "COMMAND_TIMEOUT",
+        True, "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
+    ),
+])
+def test_runtime_gate_r14_setup_code_receipt_and_classification(
+    tmp_path, kind, point, cause, masked, outcome, reason_code,
+):
+    r14 = "test_r14_unlabelled_podman_audit_and_control"
+    secret = "secret-r14-setup-gate-sentinel"
+    cleanup_failures = [{
+        "harness": "SERVICE",
+        "context": "PROOF",
+        "resource_kind": "container",
+        "cause_code": "UNPROVED_RESOURCE_PRESENT",
+    }] if masked else []
+    aggregate = {
+        "preceding": {
+            "stage": "SERVICE_SETUP",
+            "failure_kind": "TEARDOWN",
+            "code": f"R14_SETUP_{point}_{cause}",
+        },
+        "cleanup_failures": cleanup_failures,
+        "extra": secret,
+    }
+    if masked:
+        source = (
+            "import pytest\n"
+            "class TeardownError(RuntimeError):\n"
+            "    def __init__(self, message, evidence):\n"
+            "        super().__init__(message)\n"
+            "        self.teardown_evidence = evidence\n"
+            "pytestmark = pytest.mark.fixture_runtime\n"
+            f"def {r14}():\n"
+            f"    print({secret!r})\n"
+            "    error = TeardownError(\n"
+            f"        {secret!r},\n"
+            "        ('PROOF', 'container', 'UNPROVED_RESOURCE_PRESENT'),\n"
+            "    )\n"
+            f"    error.r14_failure_aggregate = {aggregate!r}\n"
+            "    raise error\n"
+        )
+    else:
+        source = (
+            "import pytest\n"
+            "pytestmark = pytest.mark.fixture_runtime\n"
+            f"def {r14}():\n"
+            f"    print({secret!r})\n"
+            f"    error = AssertionError({secret!r})\n"
+            f"    error.r14_failure_aggregate = {aggregate!r}\n"
+            "    raise error\n"
+        )
+    case, podman, _uv = _make_case(tmp_path / kind, source, required=r14)
+    artifact = _private_dir(tmp_path, "artifacts")
+    result = _run(case, _environment(case, podman, artifact=artifact))
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    oracle = check_artifacts.result(artifact, 1)
+    assert oracle["status"] == "VALID"
+    assert oracle["report"] == {
+        "version": 1,
+        "outcome": outcome,
+        "exit_code": 1,
+        "reason_code": reason_code,
+    }
+    _assert_final_result(
+        artifact, outcome=outcome, reason_code=reason_code, exit_code=1,
+    )
+    receipt = json.loads((artifact / "case-01.json").read_text(encoding="utf-8"))
+    assert receipt["diagnostic"]["r14_aggregate"] == {
+        "preceding": aggregate["preceding"],
+        "cleanup_failures": cleanup_failures,
+    }
+    assert (
+        "r14_aggregate=preceding=SERVICE_SETUP/TEARDOWN/"
+        f"R14_SETUP_{point}_{cause},"
+        + (
+            "cleanup=SERVICE:PROOF/container/UNPROVED_RESOURCE_PRESENT"
+            if masked else "cleanup=NONE"
+        )
+    ) in result.stdout
     retained = "\n".join(
         path.read_text(encoding="utf-8") for path in artifact.iterdir()
     )

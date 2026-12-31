@@ -44,6 +44,7 @@ required_tests=(
   "tests/test_fixture_runtime.py::test_r11_external_interruption_never_reprobes_or_reuses_namespace"
   "tests/test_fixture_runtime.py::test_r12_gate_rejects_missing_skip_xfail_failure"
   "tests/test_fixture_runtime.py::test_r13_native_coding_child_qualification_and_cleanup"
+  "tests/test_fixture_runtime.py::test_r14_unlabelled_podman_audit_and_control"
 )
 
 fail() {

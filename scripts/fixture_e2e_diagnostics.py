@@ -49,6 +49,8 @@ from fixture_e2e_schema import (
     PUBLIC_WORKFLOW_FAILURE_INVALID,
     execution_failure_summary,
     native_witness_combination_valid,
+    normalize_r14_aggregate,
+    normalize_r14_context,
     public_invocation_summary,
     validate_native_command_shape,
     validate_public_invocation,
@@ -490,6 +492,32 @@ def _public_invocation_evidence(exc: BaseException) -> dict[str, object] | None:
     return normalized
 
 
+def _r14_context_evidence(exc: BaseException) -> dict[str, object] | None:
+    try:
+        raw = getattr(exc, "r14_context", _UNSET)
+    except Exception:
+        return None
+    if raw is _UNSET:
+        return None
+    try:
+        return normalize_r14_context(raw)
+    except Exception:
+        return normalize_r14_context(None)
+
+
+def _r14_aggregate_evidence(exc: BaseException) -> dict[str, object] | None:
+    try:
+        raw = getattr(exc, "r14_failure_aggregate", _UNSET)
+    except Exception:
+        return None
+    if raw is _UNSET:
+        return None
+    try:
+        return normalize_r14_aggregate(raw)
+    except Exception:
+        return normalize_r14_aggregate(None)
+
+
 def _operation_evidence(item: pytest.Item) -> tuple[str | None, str | None]:
     case = item.funcargs.get("case")
     attempt_id = item.funcargs.get("attempt_id")
@@ -588,6 +616,12 @@ def _build_record(
     public_invocation = _public_invocation_evidence(exc)
     if public_invocation is not None:
         record["public_invocation"] = public_invocation
+    r14_context = _r14_context_evidence(exc)
+    if r14_context is not None:
+        record["r14_context"] = r14_context
+    r14_aggregate = _r14_aggregate_evidence(exc)
+    if r14_aggregate is not None:
+        record["r14_aggregate"] = r14_aggregate
     if child is not None:
         record["child"] = child.payload()
     return record
@@ -636,6 +670,29 @@ def _write_record(directory: Path, record: dict[str, object]) -> None:
         except OSError:
             pass
         raise
+
+
+def _r14_aggregate_summary(aggregate: dict[str, object]) -> str:
+    preceding = aggregate.get("preceding")
+    if isinstance(preceding, dict):
+        preceding_text = (
+            f"{preceding.get('stage')}/"
+            f"{preceding.get('failure_kind')}/"
+            f"{preceding.get('code') or 'NONE'}"
+        )
+    else:
+        preceding_text = "NONE"
+    failures = aggregate.get("cleanup_failures")
+    failure_text = ",".join(
+        f"{entry.get('harness')}:{entry.get('context')}/"
+        f"{entry.get('resource_kind')}/{entry.get('cause_code')}"
+        for entry in failures
+        if isinstance(entry, dict)
+    ) if isinstance(failures, list) else ""
+    return (
+        f"r14_aggregate=preceding={preceding_text},"
+        f"cleanup={failure_text or 'NONE'}"
+    )
 
 
 def _safe_summary(record: dict[str, object]) -> str:
@@ -752,6 +809,28 @@ def _safe_summary(record: dict[str, object]) -> str:
             parts.append("public_invocation=DIAGNOSTIC_UNAVAILABLE")
         else:
             parts.append(public_invocation_summary(record["public_invocation"]))
+    r14_context = record.get("r14_context")
+    if isinstance(r14_context, dict):
+        omissions = r14_context.get("omissions")
+        omission_text = ",".join(
+            f"{entry.get('reason_code')}:{entry.get('count')}"
+            for entry in omissions
+            if isinstance(entry, dict)
+        ) if isinstance(omissions, list) else ""
+        parts.append(
+            "r14="
+            f"stage={r14_context.get('stage')},"
+            f"runtime={r14_context.get('runtime')},"
+            f"coverage={r14_context.get('coverage')},"
+            f"phase={r14_context.get('phase') or 'NONE'},"
+            f"phase_status={r14_context.get('phase_status') or 'NONE'},"
+            f"reason={r14_context.get('reason_code') or 'NONE'},"
+            f"target={r14_context.get('target_code') or 'NONE'},"
+            f"omissions={omission_text or 'NONE'}"
+        )
+    r14_aggregate = record.get("r14_aggregate")
+    if isinstance(r14_aggregate, dict):
+        parts.append(_r14_aggregate_summary(r14_aggregate))
     return _bounded_text("; ".join(parts), 1800)
 
 
