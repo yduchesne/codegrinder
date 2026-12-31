@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import base_reconciliation, check_artifacts, publication, runner_lock
+from . import base_reconciliation, check_artifacts, no_change, publication, runner_lock
 from .operator_resume import _validate_publication, validate_prompt
 from .prompt_artifacts import MAX_CHECK_LOG_BYTES, fingerprint, json_bytes, read_pinned, read_snapshot, write_once
 from .roadmap import check_command, is_host_only_check
@@ -136,6 +136,8 @@ def _check_evidence(orch: Any, pr: dict, record: dict, failure: dict,
 
 def _evidence(orch: Any, pr: dict, record: dict) -> tuple[dict, dict]:
     """Revalidate every observed failure, preserving legacy terminal-only receipts."""
+    if record.get("reason_code") == no_change.CODE:
+        return {"reason": no_change.CODE}, no_change.validated(orch, pr["id"], record)
     failure = record["verify_failure"]
     classification, _ = OPERATOR_FAILURES[record["reason_code"]]
     if failure["reason"] != record["reason_code"]:
@@ -318,7 +320,16 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
 
 
 def blocker_source(record: object) -> bool:
-    """Completed UNKNOWN stops and journaled environment stops in either check scope."""
+    """A failed empty-diff guard or a completed, eligible check failure."""
+    if isinstance(record, dict) and record.get("reason_code") == no_change.CODE:
+        step = record.get("step_result")
+        return (record.get("stage") == record.get("stage_after") == "VERIFY"
+                and record.get("status") == "FAILED" and bool(record.get("finished_at"))
+                and isinstance(step, dict) and step.get("error_code") == no_change.CODE
+                and step.get("failure_category") == "PROTOCOL" and step.get("execution_status") == "FAILED"
+                and isinstance(record.get("no_change"), dict) and "verify_failure" not in record
+                and "verify_failed_checks" not in record and not record.get("fixture_ids")
+                and record.get("fixture_operation") is None and record.get("merge_intent") is None)
     if (not isinstance(record, dict) or not record.get("finished_at")
             or not operator_candidate({"stage": "STOPPED", "execution": record})
             or record.get("stage_after") != "VERIFY" or not isinstance(record.get("step_result"), dict)):
@@ -404,6 +415,10 @@ def validate_blocker_source(orch: Any, pr: dict, record: dict, context: dict | N
                          fixups=context["fixups"], last_step_result=record["step_result"])
         projected.pop("stopped_reason", None)
     RecoveryCoordinator(orch).retry_failed_stage(pr, record, verify_source=projected)
+    if record["reason_code"] == no_change.CODE:
+        if (record["no_change"].get("revision") != projected.get("fixups")
+                or base_reconciliation.modified_paths(orch, pid, orch.wt(pid))):
+            raise ValueError("NO_CHANGE_CANDIDATE_CHANGED")
     baseline = record["baseline"]
     wt = orch.wt(pid)
     if not publication.sha_valid(baseline.get("head")) or git(wt, "ls-files", "--unmerged"):

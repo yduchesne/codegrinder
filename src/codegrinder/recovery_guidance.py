@@ -316,6 +316,10 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             pid, stage, "PENDING (live correction evidence required)")
     if blocker_handler.verify_context(entry):
         if blocker_handler.verify_deferred(entry):
+            if entry.get("stopped_reason") == "NO_CHANGE":
+                return RecoveryHint("coding", "VERIFY_BLOCKER_DEFERRED",
+                                    "Inspect the failed tool evidence and resume with an in-scope correction.",
+                                    pid, stage, "PENDING (live source and decision validation required)")
             return RecoveryHint("run", "VERIFY_BLOCKER_DEFERRED",
                                 "Inspect the BLOCKER decision. Fix the environment and run, or use resume with an in-scope investigation or repair prompt.",
                                 pid, stage, "PENDING (live source and decision validation required)")

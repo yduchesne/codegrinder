@@ -7129,6 +7129,14 @@ def _public_attempt_step_result(
         verdicts.add(verdict)
     if len(verdicts) != 1:
         return "INVALID", None, None
+    if (require_current and stage == "VERIFY" and isinstance(execution, dict)
+            and "no_change" in execution):
+        if (audit != execution or execution.get("status") != "FAILED"
+                or execution.get("reason_code") != "NO_CHANGE"
+                or any(row != execution.get("step_result") for row in candidates)
+                or candidates[0].get("error_code") != "NO_CHANGE"
+                or candidates[0].get("execution_status") != "FAILED"):
+            return "INVALID", None, None
     if require_current and stage in ("CODE", "CODE_FIXUP") and any(
         row.get("execution_status") == "FAILED" for row in candidates
     ):
@@ -7216,6 +7224,43 @@ def _public_workflow_failure_observation(
         "CURRENT", stage, expected_id, stop_code, step_stage, step_verdict,
     )
     execution = current.get("execution")
+    if step_stage == "VERIFY" and isinstance(execution, dict) and "no_change" in execution:
+        # Export only current, journal-bound observations before pytest rotates
+        # the private repository. No runtime import is needed by the reporter.
+        from codegrinder import no_change
+        from codegrinder.prompt_artifacts import json_bytes, read_snapshot
+
+        entry = current["entry"]
+        coding_id = f"{pr_id}-{post_counter - 1:08d}"
+        path = state_dir / "attempts" / pr_id / f"{coding_id}.json"
+        try:
+            if (not isinstance(entry, dict) or post_counter - 1 <= baseline_counter
+                    or path.resolve() != path or entry.get("latest_coding_attempt") != coding_id):
+                return record("INVALID", stage, stop_code=stop_code)
+            audit = json.loads(read_snapshot(path, limit=1024 * 1024), object_pairs_hook=_unique_json_object)
+            evidence = no_change.from_audit(
+                state_dir / "artifacts" / pr_id, pr_id, execution, entry["fixups"], audit,
+            )
+            if (json_bytes(evidence) != json_bytes(execution["no_change"])
+                    or entry["coding_results"][-1] != audit["result"]):
+                return record("INVALID", stage, stop_code=stop_code)
+        except (AttributeError, IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return record("INVALID", stage, stop_code=stop_code)
+        # Observe the known qualification target's parent after the stop.
+        # Never publish a command argument, repository path or report text.
+        worktree = state_dir / "worktrees" / pr_id
+        parent = "UNKNOWN"
+        if execution.get("worktree") == str(worktree) and worktree.is_dir() and worktree.resolve() == worktree:
+            try:
+                if stat.S_ISDIR((worktree / "src").lstat().st_mode):
+                    parent = "DIRECTORY"
+            except FileNotFoundError:
+                parent = "ABSENT"
+            except OSError:
+                pass
+        failure["no_change"] = dict(evidence["summary"], source_parent=parent)
+        if validate_public_workflow_failure(failure) is None:
+            return record("INVALID", stage, stop_code=stop_code)
     if step_stage in ("CODE", "CODE_FIXUP") and isinstance(execution, dict):
         result = execution.get("step_result")
         if isinstance(result, dict) and result.get("execution_status") == "FAILED":

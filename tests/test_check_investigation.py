@@ -225,3 +225,83 @@ def test_staged_rename_cannot_hide_out_of_scope_source(tmp_path, monkeypatch):
     assert changed == {"roadmap.md", "src/moved.md"}
     with pytest.raises(engine.StopWorkflow, match="SCOPE_VIOLATION: roadmap.md"):
         engine.validate_paths(changed, ["src/**"])
+
+
+def test_real_worktree_empty_diff_replans_and_requires_fresh_verification(tmp_path, monkeypatch):
+    from codegrinder.adapters.codex_coding import CodexCodingAdapter
+    from test_codex_coding import event, successful_stream
+    from test_roadmap_suspension import Deferred
+
+    case = Scenario(tmp_path, monkeypatch)
+    case.reviewer.first_review_requires_changes = False
+    blocker = Deferred()
+    blocker.preflight = case.planner.preflight
+    coder = CodexCodingAdapter(executable=str(case.script))
+    worker = engine.DefaultOrchestrator(case.context, planner=case.planner, coder=coder,
+                                        reviewer=case.reviewer, blocker=blocker)
+    calls = []
+    script = [json.loads(row) for row in successful_stream("Parent directory is missing").splitlines()]
+    script[3]["item"].update(status="failed", exit_code=1, aggregated_output="private: No such file or directory")
+    case.script_agent(b"".join(map(event, script)))
+    execute, plan = blocker.execute, case.planner.execute
+
+    def investigate(task):
+        calls.append(task.prompt)
+        execute(task)
+        assert not case.created
+        assert not list(worker.artifact(PID).glob("verify-*/check-*"))
+        return {"status": "MITIGATION_PROPOSED", "summary": "Check source directory.",
+                "resolution_prompt": "Check the write precondition and restore the intended file."}
+
+    def replan(task):
+        response = plan(task)
+        if task.phase.startswith("replan-"):
+            assert "NO_CHANGE" in task.prompt and "PATH_NOT_FOUND" in task.prompt
+            assert not case.created
+            response["plan_markdown"] += "\nCreate the intended src/file.py and run the mandatory check."
+            case.script_agent(successful_stream(), "verified\n")
+        return response
+
+    monkeypatch.setattr(blocker, "execute", investigate)
+    monkeypatch.setattr(case.planner, "execute", replan)
+    try:
+        with engine.single_runner(worker.state_dir):
+            assert worker.run() == 0
+        entry = worker.entry(PID)
+        assert len(calls) == 1 and "PATH_NOT_FOUND" in calls[0]
+        assert "private:" not in calls[0] and "CONFIDENTIAL_PARAMETERS" not in calls[0]
+        assert entry["stage"] == "DONE" and entry["fixups"] == 1
+        assert entry["step_attempt_counts"]["code"] == 2
+        assert (worker.artifact(PID) / f"verify-{entry['latest_verify_attempt']}/check-0.json").is_file()
+        assert engine.git(worker.wt(PID), "show", "HEAD:src/file.py") == "verified"
+    finally:
+        worker.logs.close()
+
+
+def test_failed_tools_match_ids_and_bound_disclosure():
+    from codegrinder import no_change
+    from codegrinder.interfaces import CodingResult
+
+    items = [{"type": "command_execution", "id": str(i)} for i in range(6)]
+    starts = [{"type": "item.started", "item": item} for item in items]
+    ends = [{"type": "item.completed", "item": dict(
+        item, status="failed", exit_code=i + 1, aggregated_output="untrusted command output",
+    )} for i, item in enumerate(items)]
+    result = CodingResult(PID, "code", "codex", "model", "COMPLETED", 0, 0.1, 12, 6, 6, None, "", "", "")
+
+    def stream(events):
+        return "\n".join(map(json.dumps, events)).encode()
+
+    transcript = stream(starts + ends[::-1])
+    rows = no_change._failed_tools(transcript, result)
+    assert [row["exit_code"] for row in rows] == [4, 3, 2, 1]
+    assert all(row["tool_signal"] == "UNKNOWN" for row in rows)
+    assert "untrusted" not in json.dumps(rows)
+    assert no_change._signal("The directory `src/` does not exist.") == "MISSING_DIRECTORY"
+    for data in (stream(starts + ends[:-1]), stream(starts + ends[:-1] + ends[:1]),
+                 stream(starts[:1] + starts), stream(ends + starts), b'{"type":"one","type":"two"}'):
+        with pytest.raises(ValueError):
+            no_change._failed_tools(data, result)
+    for changes in ({"tool_calls": 7}, {"failed_tools": False}, {"event_count": 20001}):
+        with pytest.raises(ValueError):
+            no_change._failed_tools(transcript, replace(result, **changes))

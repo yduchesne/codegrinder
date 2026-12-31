@@ -29,7 +29,7 @@ from .roadmap import (
 )
 from .merge_policy import resolve_merge_policy
 from .config_identity import historical_limits
-from . import config_history
+from . import config_history, no_change
 from .pr_identifiers import pr_identifier_key
 from .pr_history import PRHistoryError, latest_pr
 from .authoring_guides import guide_changed, resolve_authoring_guide, saved_guide, saved_guide_valid
@@ -1789,6 +1789,7 @@ class DefaultOrchestrator:
             self._update_attempt(
                 pid, result=asdict(result),
                 fixture_operation=outcome.redacted,
+                **no_change.pin(self.artifact(pid), result, ent["fixups"]),
             )
         except Exception as exc:
             self._record_fixture_failure(pid, exc, session, probe_failure=probe_failure)
@@ -1891,7 +1892,8 @@ class DefaultOrchestrator:
             ent["latest_coding_attempt"] = attempt_id or None
             ent.setdefault("coding_results", []).append(asdict(result))
             if attempt_id:
-                self._update_attempt(pid, result=asdict(result))
+                self._update_attempt(pid, result=asdict(result),
+                                     **no_change.pin(self.artifact(pid), result, ent["fixups"]))
             else:
                 self.save()  # Persist before advancing to VERIFY.
         except Exception as exc:
@@ -2692,6 +2694,7 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
         changed = base_reconciliation.modified_paths(self, pid, wt)
         validate_paths(changed, pr["allowed_paths"])
         if not changed:
+            no_change.observe(self, pid)
             raise StopWorkflow("NO_CHANGE: PR branch has no changes")
         target = merge_context["target"] if merge_context is not None else None
         entry = self.entry(pid)
@@ -3885,6 +3888,10 @@ Original guide sources in priority order:
                 return 2
             except (StopWorkflow, StepExecutionError, AgentExecutionError, publication.PublicationError,
                     RecoveryError, FixtureLifecycleError, subprocess.TimeoutExpired, OSError, ValueError) as e:
+                if (stage_before == "VERIFY" and isinstance(e, StopWorkflow)
+                        and safe_error_code(e) == no_change.CODE
+                        and blocker_handler.schedule(self, pid, no_change.CODE)):
+                    continue
                 if (stage_before == "VERIFY" and isinstance(e, StepExecutionError)
                         and e.code in verification_recovery.OPERATOR_FAILURES
                         and blocker_handler.schedule(self, pid, e.code)):

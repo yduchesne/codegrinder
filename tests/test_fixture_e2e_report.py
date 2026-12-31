@@ -5697,12 +5697,48 @@ def _p25_execution_failure():
     )
 
 
-def test_p25_private_execution_failure_round_trip_preserves_unknown(tmp_path, capsys):
+def _p25_no_change():
+    return _public_failure_body(
+        step_stage="VERIFY", step_verdict=None, stop_code="NO_CHANGE", attempt_id="P1-00000005",
+        no_change={
+            "coding_attempt_id": "P1-00000004", "adapter": "codex", "tool_calls": 1,
+            "failed_tools": 1, "failures": [{"tool": "COMMAND", "exit_code": 1, "tool_signal": "PATH_NOT_FOUND"}],
+            "report_signal": "MISSING_DIRECTORY", "source_parent": "ABSENT",
+        },
+    )
+
+
+def test_no_change_rejects_foreign_malformed_and_unsafe_evidence():
+    from codegrinder import no_change
+    from fixture_e2e_schema import NO_CHANGE_SIGNALS, validate_public_workflow_failure
+
+    assert NO_CHANGE_SIGNALS == set(no_change.SIGNALS) | {"UNKNOWN"}
+    failure = _p25_no_change()
+    row = failure["no_change"]["failures"][0]
+    for update in (
+        {"correlation_status": "STALE"}, {"stop_code": "OTHER"}, {"step_stage": "CODE"},
+        {"step_verdict": "COMPLETED"}, {"attempt_id": "P1-00000007"}, {"workflow_stage": "PUBLISH"},
+        *({"no_change": failure["no_change"] | delta} for delta in (
+            {"coding_attempt_id": "P2-00000004"}, {"failed_tools": True}, {"tool_calls": 0},
+            {"tool_calls": 20001}, {"failed_tools": 2}, {"failures": []}, {"failures": [row] * 5},
+            {"adapter": "pi", "failures": [row | {"tool": "MCP"}]}, {"source_parent": P25_SECRET},
+            {"report_signal": ["UNKNOWN"]}, {"command": P25_SECRET},
+            *({"failures": [row | field]} for field in (
+                {"tool": P25_SECRET}, {"tool_signal": P25_SECRET}, {"exit_code": True}, {"exit_code": 256},
+                {"command": P25_SECRET},
+            )),
+        )),
+    ):
+        assert validate_public_workflow_failure(failure | update) is None
+
+
+@pytest.mark.parametrize("empty_diff", [True, False])
+def test_p25_private_execution_failure_round_trip_preserves_unknown(tmp_path, capsys, empty_diff):
     from codegrinder.adapters.native_probe import ProbeFailureReason
     from fixture_e2e_schema import PROBE_FAILURE_REASONS
 
     assert PROBE_FAILURE_REASONS == {reason.name for reason in ProbeFailureReason}
-    failure = _p25_execution_failure()
+    failure = _p25_no_change() if empty_diff else _p25_execution_failure()
     source = (
         f"def {P25_NAME}():\n"
         f"    error = AssertionError({P25_SECRET!r})\n"
@@ -5715,7 +5751,8 @@ def test_p25_private_execution_failure_round_trip_preserves_unknown(tmp_path, ca
     saved = json.loads((directory / f"{P25_NAME}.call.json").read_text())
     assert saved["public_workflow_failure"] == failure
     assert P25_SECRET not in result.stdout + result.stderr + json.dumps(saved)
-    assert "probe_reason=NO_TOOL_EXECUTION" in diagnostics._safe_summary(saved)
+    expected = "source_parent=ABSENT" if empty_diff else "probe_reason=NO_TOOL_EXECUTION"
+    assert expected in diagnostics._safe_summary(saved)
 
     # Replay the validated observation in a full-size all-other-cases-pass gate.
     junit = tmp_path / "complete.xml"
@@ -5738,8 +5775,11 @@ def test_p25_private_execution_failure_round_trip_preserves_unknown(tmp_path, ca
         "version": 1, "outcome": "UNKNOWN", "reason_code": "GATE_RESULT_UNCLASSIFIED",
     }
     summary = capsys.readouterr().out
-    assert "reason_code=FIXTURE_QUALIFICATION_FAILED" in summary
-    assert "probe_target=2,probe_reason=NO_TOOL_EXECUTION" in summary
+    if empty_diff:
+        assert "tool_signal=PATH_NOT_FOUND" in summary and "source_parent=ABSENT" in summary
+    else:
+        assert "reason_code=FIXTURE_QUALIFICATION_FAILED" in summary
+        assert "probe_target=2,probe_reason=NO_TOOL_EXECUTION" in summary
     assert P25_SECRET not in summary + path.read_text()
 
 
