@@ -401,6 +401,21 @@ source checkpoint, worktree fingerprint and index tree. The saved stage
 stays intact. Recovery excludes the suspended entry only after validating
 the receipt. Explicit selection cannot advance it or skip a prerequisite.
 
+While the suspension is active, explicit planning resume can admit
+[additive qualification checks](#additive-qualification-amendment-during-blocked-initial-plan)
+for the first unfinished corrective PR alone. The completed prefix still
+requires live merge proof. The single suspended entry remains outside
+that prefix. Admission revalidates the retained source, worktree and
+publication and requires the new base to descend from the suspension base.
+Return preparation closes this amendment path.
+
+The original suspension event and receipt remain immutable. Each accepted
+`initial_plan_checks` event records the fingerprint of that suspension
+alongside the planning refresh receipt. Recovery follows the contiguous
+history from the admitted insertion to the current roadmap. It verifies
+the snapshots, the exact verification changes and their pinned manifests.
+A missing link or changed contract stops recovery before scheduling.
+
 At the return boundary the runner checks budgets, revalidates merge
 identities and ancestry, and checks the retained worktree and publication.
 It computes a three-way tree with a temporary index for uncommitted work.

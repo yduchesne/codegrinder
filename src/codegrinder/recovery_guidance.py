@@ -107,10 +107,12 @@ def roadmap_amendment_hint(hint: RecoveryHint) -> RecoveryHint:
     if hint.action != "plan" or hint.pid is None:
         return manual("ROADMAP_CHANGED", "Restore pinned inputs or reconcile the roadmap before continuing.")
     return replace(hint, action="amend", code="ROADMAP_AMENDMENT_PENDING",
-                   message="If the roadmap now contains an authorized additive scope correction or initial PLAN qualification amendment, explicitly resume "
-                           "the stopped PR. Codegrinder must prove the prior definition and accept only compatible edits; "
-                           "add --prompt-file correction.md if additional instructions are needed. "
-                           "For a blocked initial PLAN split, supply an approved --decomposition-file JSON manifest.",
+                   message="Explicitly resume the stopped PR for a reviewed additive scope correction or initial PLAN "
+                           "qualification amendment. During a roadmap suspension, only the first unfinished "
+                           "prerequisite can accept new checks and appended acceptance criteria. "
+                           "Keep the suspended PR and all other entries unchanged. "
+                           "Add --prompt-file correction.md for optional instructions. "
+                           "Outside suspension, a blocked initial PLAN split requires --decomposition-file.",
                    eligibility="PENDING (roadmap amendment and live admission not verified)")
 
 

@@ -273,17 +273,12 @@ def prepare_refresh(orch: Any, pid: str, record: dict, raw: bytes, manifest: byt
     return {"source_attempt_id": record["id"], "receipt": pin, "target_head": target}
 
 
-def _pending(orch: Any, pid: str, record: dict) -> dict | None:
-    """Resolve an admitted refresh only against the same immutable PLAN source."""
-    entry = orch.state["prs"][pid]
-    pending = entry.get("decomposition_refresh")
-    if pending is None:
-        return None
-    aid = record.get("id")
+def read_refresh(orch: Any, pid: str, aid: str, pending: dict) -> dict:
+    """Read an immutable planning refresh, including after the PLAN consumed it."""
     from .operator_resume import _attempt_id
 
-    if (entry.get("stage") != "PLAN" or record.get("stage") != "PLAN" or not _attempt_id(pid, aid)
-            or not isinstance(pending, dict) or set(pending) != {"source_attempt_id", "receipt", "target_head"}
+    if (not _attempt_id(pid, aid) or not isinstance(pending, dict)
+            or set(pending) != {"source_attempt_id", "receipt", "target_head"}
             or pending["source_attempt_id"] != aid):
         raise _error("REFRESH_INVALID")
     path = orch.state_dir / "roadmap-decompositions"
@@ -291,17 +286,31 @@ def _pending(orch: Any, pid: str, record: dict) -> dict | None:
     if (not isinstance(receipt, dict) or set(receipt) != {
         "pr_id", "source_attempt_id", "baseline", "target_head", "worktree", "roadmap", "manifest", "definition",
     } or receipt["pr_id"] != pid or receipt["source_attempt_id"] != aid
-            or receipt["baseline"] != record.get("baseline") or receipt["worktree"] != record.get("worktree")
-            or receipt["target_head"] != pending["target_head"] or not publication.sha_valid(receipt["target_head"])
-            or receipt["definition"] != orch.definition_hash
-            or receipt["definition"] != orch.state.get("roadmap_definition_sha256")
-            or receipt["roadmap"] != fingerprint(read_snapshot(orch.roadmap))):
+            or receipt["target_head"] != pending["target_head"] or not publication.sha_valid(receipt["target_head"])):
         raise _error("REFRESH_INVALID")
     from .prompt_artifacts import valid_fingerprint
 
     if not valid_fingerprint(receipt["manifest"]):
         raise _error("MANIFEST_PIN_INVALID")
     read_pinned(path / (receipt["manifest"]["sha256"] + ".json"), receipt["manifest"])
+    return receipt
+
+
+def _pending(orch: Any, pid: str, record: dict) -> dict | None:
+    """Resolve an admitted refresh only against the same immutable PLAN source."""
+    entry = orch.state["prs"][pid]
+    pending = entry.get("decomposition_refresh")
+    if pending is None:
+        return None
+    aid = record.get("id")
+    if not isinstance(aid, str) or entry.get("stage") != "PLAN" or record.get("stage") != "PLAN":
+        raise _error("REFRESH_INVALID")
+    receipt = read_refresh(orch, pid, aid, pending)
+    if (receipt["baseline"] != record.get("baseline") or receipt["worktree"] != record.get("worktree")
+            or receipt["definition"] != orch.definition_hash
+            or receipt["definition"] != orch.state.get("roadmap_definition_sha256")
+            or receipt["roadmap"] != fingerprint(read_snapshot(orch.roadmap))):
+        raise _error("REFRESH_INVALID")
     events = orch.state.get("roadmap_amendment_history", [])
     prompts = entry.get("resume_prompts", [])
     if (not isinstance(events, list) or not events or not isinstance(events[-1], dict)

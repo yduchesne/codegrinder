@@ -204,9 +204,19 @@ def _additive_checks(before: dict, after: dict, *, error: str) -> dict:
             "added_acceptance": new_acceptance[len(old_acceptance):]}
 
 
+def _check_manifest(old: dict, new: dict, pid: str, changes: dict) -> bytes:
+    ids = [pr["id"] for pr in old["prs"]]
+    return json_bytes({
+        "version": 1, "kind": "initial_plan_checks", "pr_id": pid,
+        "from_definition_sha256": roadmap_definition_sha256(old),
+        "to_definition_sha256": roadmap_definition_sha256(new),
+        "completed_prefix": ids[:ids.index(pid)], "changes": changes,
+    })
+
+
 def initial_check_changes(old: dict, new: dict, state: dict, pid: str) -> tuple[dict[str, list[str]], bytes]:
     """Approve only additive verification changes before any implementation."""
-    from . import roadmap_decomposition
+    from . import roadmap_decomposition, roadmap_suspension
 
     if {k: v for k, v in old.items() if k not in {"prs", "merge_mode"}} != {
         k: v for k, v in new.items() if k not in {"prs", "merge_mode"}
@@ -217,7 +227,11 @@ def initial_check_changes(old: dict, new: dict, state: dict, pid: str) -> tuple[
         raise RoadmapAmendmentError("ROADMAP_INITIAL_CHECKS_PR_ORDER_CHANGED")
     start = ids.index(pid)
     entries = state["prs"]
-    if set(entries) != set(ids[:start + 1]):
+    parked = roadmap_suspension.qualification_target(old, new, state, pid)
+    expected = set(ids[:start + 1])
+    if parked is not None:
+        expected.add(parked)
+    if set(entries) != expected:
         raise RoadmapAmendmentError("ROADMAP_INITIAL_CHECKS_REQUIRE_COMPLETED_PREFIX")
     entry = entries[pid]
     # Reuse the stricter pre-implementation boundary used for decomposition,
@@ -230,6 +244,9 @@ def initial_check_changes(old: dict, new: dict, state: dict, pid: str) -> tuple[
     changes: dict[str, dict] = {}
     for index, (before, after) in enumerate(zip(old["prs"], new["prs"], strict=True)):
         key = before["id"]
+        if key == parked:
+            # This separate, unchanged checkpoint is revalidated under the lock.
+            continue
         if index < start:
             saved = entries[key]
             if (_semantic_pr(before) != _semantic_pr(after) or not is_completed(saved.get("stage"))
@@ -253,12 +270,7 @@ def initial_check_changes(old: dict, new: dict, state: dict, pid: str) -> tuple[
                                  if before[k] != after[k])
     if pid not in changes:
         raise RoadmapAmendmentError("ROADMAP_INITIAL_CHECKS_NO_ACTIVE_CHANGE")
-    return future, json_bytes({
-        "version": 1, "kind": "initial_plan_checks", "pr_id": pid,
-        "from_definition_sha256": roadmap_definition_sha256(old),
-        "to_definition_sha256": roadmap_definition_sha256(new),
-        "completed_prefix": ids[:start], "changes": changes,
-    })
+    return future, _check_manifest(old, new, pid, changes)
 
 
 @dataclass(frozen=True)
@@ -316,10 +328,15 @@ class Amendment:
 
 
 def prepare(orch: Any, pid: str, raw: bytes, *, decomposition: bytes | None = None) -> Amendment:
+    from . import roadmap_suspension
+
     entry = orch.state["prs"].get(pid)
     if not isinstance(entry, dict) or not planning_resume_candidate(entry) or entry.get("superseded_by"):
         raise RoadmapAmendmentError("ROADMAP_AMENDMENT_NOT_BLOCKED_PLANNING")
     prior, old, proof = _prior_snapshot(orch, pid)
+    if any(roadmap_suspension.KEY in e or roadmap_suspension.RETURN in e for e in orch.state["prs"].values()):
+        if decomposition is not None or not _active_checks_changed(old, orch.config, pid):
+            raise RoadmapAmendmentError("ROADMAP_SUSPENSION_QUALIFICATION_REQUIRED")
     qualification = None
     if decomposition is None:
         if _active_checks_changed(old, orch.config, pid):
@@ -351,6 +368,7 @@ def commit(orch: Any, amendment: Amendment, record: dict) -> None:
             or _parse(amendment.current_raw) != orch.config):
         raise RoadmapAmendmentError("ROADMAP_AMENDMENT_CHANGED_DURING_RESUME")
     refresh = None
+    suspension = None
     if amendment.qualification is None and amendment.decomposition is None:
         additions, added_fixtures, future = compatible_changes(
             amendment.old_config, orch.config, orch.state, amendment.pr_id,
@@ -359,7 +377,7 @@ def commit(orch: Any, amendment: Amendment, record: dict) -> None:
                 or future != amendment.future):
             raise RoadmapAmendmentError("ROADMAP_AMENDMENT_CHANGED_DURING_ADMISSION")
     if amendment.qualification is not None:
-        from . import roadmap_decomposition, runner_lock
+        from . import roadmap_decomposition, roadmap_suspension, runner_lock
 
         runner_lock.require(orch.state_dir)
         prior, old, proof = _prior_snapshot(orch, amendment.pr_id)
@@ -372,6 +390,9 @@ def commit(orch: Any, amendment: Amendment, record: dict) -> None:
         # The clean base refresh must also contain every completed merge.
         ancestors = tuple(orch.state["prs"][p["id"]]["merge_commit"]
                           for p in old["prs"][:[p["id"] for p in old["prs"]].index(amendment.pr_id)])
+        suspension = roadmap_suspension.verify_qualification(orch, amendment)
+        if suspension is not None:
+            ancestors += (suspension["base"],)
         refresh = roadmap_decomposition.prepare_refresh(
             orch, amendment.pr_id, record, amendment.current_raw, approval,
             required_ancestors=ancestors,
@@ -398,6 +419,10 @@ def commit(orch: Any, amendment: Amendment, record: dict) -> None:
         "future_pr_fields": amendment.future,
     }
     if refresh is not None:
+        if suspension is not None:
+            from .prompt_artifacts import fingerprint
+
+            event["suspension"] = fingerprint(json_bytes(suspension))
         event["decomposition_refresh"] = refresh
         # Preserve the existing refresh receipt format and restart path.
         event["kind"] = "initial_plan_checks" if amendment.qualification is not None else "decomposition"

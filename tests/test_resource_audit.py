@@ -372,15 +372,32 @@ def test_t2_elapsed_limit_exact_and_one_over(tmp_path):
     assert len(_compact(over).encode()) <= over["limits"]["max_output_bytes"]
 
 
-def test_t2_pid_and_record_limit_boundaries(tmp_path):
+@pytest.mark.parametrize(
+    ("order", "sample"),
+    [
+        (["101", "100", "102"], [100, 101]),
+        (["102", "101", "100"], [101, 102]),
+    ],
+)
+def test_t2_pid_and_record_limit_boundaries(tmp_path, monkeypatch, order, sample):
     root, _ = _complete_root(tmp_path, count=3)
+    # The collector sorts only admitted PIDs. Control the root stream so the
+    # overflow entry is independent of the filesystem's directory order.
+    real_scandir = os.scandir
+
+    def scan(path="."):
+        if os.fspath(path) == str(root):
+            return _FakeScandir(["sys", *order])
+        return real_scandir(path)
+
+    monkeypatch.setattr(resource_audit.os, "scandir", scan)
     exact_pids = _collect(root, limits={"max_pids": 3})
     assert exact_pids["coverage"] == "COMPLETE"
     assert [record["pid"] for record in exact_pids["processes"]] == [100, 101, 102]
 
     over_pids = _collect(root, limits={"max_pids": 2})
     assert over_pids["coverage"] == "PARTIAL"
-    assert [record["pid"] for record in over_pids["processes"]] == [100, 101]
+    assert [record["pid"] for record in over_pids["processes"]] == sample
     assert _omission_map(over_pids)["PID_LIMIT"] == 1
 
     exact_records = _collect(root, limits={"max_records": 3})

@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from copy import deepcopy
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -43,8 +45,9 @@ class Workflow(Scenario):
         self.fail = True
         self.script_agent(good_events(self.coder.model, self.coder.provider), "retained\n")
 
-    def worker(self):
-        worker = engine.DefaultOrchestrator(self.context, planner=self.planner, coder=self.coder,
+    def worker(self, *, resume=None):
+        context = replace(self.context, roadmap_resume_pr=resume)
+        worker = engine.DefaultOrchestrator(context, planner=self.planner, coder=self.coder,
                                             reviewer=self.reviewer, blocker=self.handler)
         self.workers.append(worker)
         return worker
@@ -131,6 +134,140 @@ def test_deferred_verify_returns_after_corrective_merges(workflow):
     assert entry["step_attempt_counts"]["code"] == 2
     assert (workflow.repo / "src/file.py").read_text() == "retained\nfinished\n"
     assert [task.pr_id for task in workflow.reviewer.calls] == ["FIX-A", "FIX-B", PID]
+
+
+def blocked_prerequisite(workflow):
+    """Retain an open PR, merge one prerequisite and defer the next PLAN to the operator."""
+    workflow.fail = False
+    workflow.stop(published=True, partial=True)
+    workflow.commit(amended(workflow.original, ("FIX-A", "FIX-B", "FIX-C")))
+    workflow.corrective_agent()
+    ready = workflow.planner.execute
+
+    def plan(task):
+        if task.pr_id != "FIX-B":
+            return ready(task)
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(.1)"]) as child:
+            task.on_process_started(child.pid)
+        return {"status": "BLOCKED", "blocker": "Missing host check", "plan_markdown": ""}
+
+    workflow.planner.execute = plan
+    worker = workflow.worker()
+    with engine.single_runner(worker.state_dir):
+        assert worker.run() == 2
+    assert worker.entry("FIX-A")["stage"] == "DONE"
+    assert worker.entry("FIX-B")["active_blocker"]["source_stage"] == "PLAN"
+    assert worker.entry("FIX-B")["execution"]["id"] == "FIX-B-00000002"
+    workflow.planner.execute = ready
+    raw = workflow.roadmap.read_text()
+    start = raw.index("## FIX-B:")
+    updated = raw[:start] + raw[start:].replace(
+        "### Allowed Paths", "- Verify the filesystem limit.\n\n### Allowed Paths", 1
+    ).replace("- test -s src/FIX-B", "- test -s src/FIX-B\n- host-only: test -f src/FIX-B", 1)
+    workflow.commit(updated)
+    return worker
+
+
+def test_qualify_blocked_prerequisite_and_return_to_published_pr(workflow):
+    stopped = blocked_prerequisite(workflow)
+    parked = deepcopy(stopped.entry(PID))
+    audit = workflow.audit.read_bytes()
+    counts = dict(stopped.entry("FIX-B")["step_attempt_counts"])
+    old_head = engine.git(workflow.wt, "rev-parse", "HEAD")
+    target = engine.git(workflow.repo, "rev-parse", "HEAD")
+    with pytest.raises(engine.StopWorkflow, match="ROADMAP_CHANGED"):
+        workflow.worker()
+    snapshot = diagnostics.DiagnosticSnapshot(load_config(cwd=workflow.repo), workflow.repo,
+                                              stopped.state_dir, workflow.roadmap, workflow.context.guide, False)
+    guidance = "\n".join(diagnostics._recovery_summary(snapshot, full=True))
+    assert "grind resume --pr FIX-B" in guidance
+    assert "Keep the suspended PR" in guidance
+    worker = workflow.worker(resume="FIX-B")
+    with engine.single_runner(worker.state_dir):
+        assert worker.resume(pr_id="FIX-B") == 0
+    assert worker.entry("FIX-B")["stage"] == "DONE"
+    assert worker.entry("FIX-B")["step_attempt_counts"]["plan"] == counts["plan"] + 1
+    assert worker.entry(PID) == parked
+    assert workflow.audit.read_bytes() == audit
+    assert engine.git(workflow.wt, "rev-parse", "HEAD") == old_head
+    assert workflow.rows["prflow/PR-001"]["state"] == "OPEN"
+    assert "FIX-C" not in worker.state["prs"]
+    plan = next(t for t in workflow.planner.calls if t.pr_id == "FIX-B")
+    assert "host-only: test -f src/FIX-B" in plan.prompt
+    assert "Verify the filesystem limit." in plan.prompt
+    assert engine.git(workflow.repo, "rev-parse", "HEAD^") == target
+    again = workflow.worker()
+    with engine.single_runner(again.state_dir):
+        assert again.run() == 0
+    assert again.entry(PID)["pr_number"] == 1
+    assert engine.git(workflow.repo, "rev-parse", "HEAD^1") == old_head
+    assert engine.git(workflow.repo, "rev-parse", "HEAD^2") == again.entry("FIX-C")["merge_commit"]
+    assert workflow.audit.read_bytes() == audit
+
+
+def test_qualification_restart_requires_unbroken_suspension_evidence(workflow):
+    stopped = blocked_prerequisite(workflow)
+    parked = deepcopy(stopped.entry(PID))
+    before = engine.git(stopped.wt("FIX-B"), "rev-parse", "HEAD")
+    worker = workflow.worker(resume="FIX-B")
+    with (engine.single_runner(worker.state_dir), patch.object(worker, "process", side_effect=KeyboardInterrupt),
+          pytest.raises(KeyboardInterrupt)):
+        worker.resume(pr_id="FIX-B")
+    restart = workflow.worker()
+    assert restart.entry(PID) == parked
+    assert engine.git(restart.wt("FIX-B"), "rev-parse", "HEAD") == before
+    assert restart.entry("FIX-B")["stage"] == "PLAN"
+    history = restart.state["roadmap_amendment_history"]
+    assert history[0] == parked[suspension.KEY]
+    assert history[1]["kind"] == "initial_plan_checks"
+    assert history[1]["from_sha256"] == history[0]["to_sha256"]
+    for key in ("suspension", "from_sha256", "to_definition_sha256", "pr_id", "decomposition_refresh"):
+        with patch.dict(history[1], {key: None}), pytest.raises(ValueError):
+            suspension.suspended(restart)
+    with patch.dict(restart.state, roadmap_amendment_history=history[:1]), pytest.raises(ValueError):
+        suspension.suspended(restart)
+    assert suspension.suspended(restart)[0].new == workflow.roadmap.read_bytes()
+    with engine.single_runner(restart.state_dir):
+        assert restart.run() == 0
+    assert all(entry["stage"] == "DONE" for entry in restart.state["prs"].values())
+    assert len(restart.entry("FIX-B")["resume_prompts"]) == 1
+    assert len(restart.entry(PID)["suspension_history"]) == 1
+
+
+def test_qualification_rejects_other_edits_and_changed_parked_work(workflow):
+    stopped = blocked_prerequisite(workflow)
+    state = deepcopy(stopped.state)
+    before = stopped.config
+    after = suspension.amend._parse(workflow.roadmap.read_bytes())
+    check = suspension.amend.initial_check_changes
+    for target in ("FIX-A", "FIX-C", PID):
+        changed = deepcopy(after)
+        next(p for p in changed["prs"] if p["id"] == target)["checks"].append("other check")
+        with pytest.raises(ValueError, match="QUALIFICATION_SCOPE_CHANGED"):
+            check(before, changed, state, "FIX-B")
+    for field in ("allowed_paths", "depends_on", "status"):
+        changed = deepcopy(after)
+        changed["prs"][1][field] = None
+        with pytest.raises(ValueError, match="QUALIFICATION_SCOPE_CHANGED"):
+            check(before, changed, state, "FIX-B")
+    with patch.dict(state["prs"], {"FIX-C": {"stage": "PLAN"}}), pytest.raises(ValueError, match="PREFIX"):
+        check(before, after, state, "FIX-B")
+    with patch.dict(state["prs"][PID][suspension.KEY], prepared={}), pytest.raises(ValueError, match="ADMISSION"):
+        check(before, after, state, "FIX-B")
+    with pytest.raises(ValueError, match="NOT_BLOCKED_PLANNING"):
+        workflow.worker(resume="FIX-C")
+    changed_path = workflow.wt / "src/file.py"
+    changed_path.write_text("manual edit\n")
+    worker = workflow.worker(resume="FIX-B")
+    with engine.single_runner(worker.state_dir):
+        with pytest.raises(engine.StopWorkflow, match="EXPLICIT_RESUME_REQUIRED"):
+            worker.process(follow=False)
+        assert worker.resume(pr_id="FIX-B") == 2
+    saved = json.loads(worker.state_file.read_bytes())
+    assert saved["roadmap_sha256"] == state["roadmap_sha256"]
+    assert saved["roadmap_amendment_history"] == state["roadmap_amendment_history"]
+    assert saved["prs"] == state["prs"]
+    assert changed_path.read_text() == "manual edit\n"
 
 
 @pytest.mark.parametrize("window", ["applied", "planning"])
