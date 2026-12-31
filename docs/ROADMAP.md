@@ -505,8 +505,10 @@ initial PLAN or REPLAN, a completed eligible VERIFY failure (including
 an operator-deferred VERIFY blocker), a recoverable interrupted coding
 turn, and stable published checkpoints eligible for base reconciliation.
 An unresolved worker, pending merge, active base reconciliation, or linked
-fixture lifecycle prevents admission. Leave the admitted roadmap unchanged
-while the corrective chain runs. Only one suspension can be active at a time.
+fixture lifecycle prevents admission. Only one suspension can be active
+at a time. Keep the admitted roadmap unchanged except for a reviewed
+[qualification amendment](#add-qualification-checks-after-a-blocked-initial-plan)
+to the first unfinished corrective PR.
 
 Each corrective PR uses its own budgets and normal merge policy. Failure
 of a prerequisite leaves the original PR suspended. Use its ordinary
@@ -634,6 +636,27 @@ agent-owned. Acceptance items cannot be removed or reordered. This
 special procedure does not change PR IDs/order, goals, dependencies,
 allowed paths, fixture declarations or shared execution metadata.
 It does not authorize changing a PR that has begun coding.
+
+**During a suspension**, only the first unfinished corrective PR may
+receive this amendment. Keep every other PR unchanged, including the
+suspended PR, completed predecessors and later prerequisites. Keep the
+revision, all statuses, dependencies, scope and shared settings unchanged.
+The suspended PR retains its checkpoint, branch, PR number and budgets.
+Neither scope expansion nor decomposition is available through this path.
+
+For example, if `DPOD-FIX-A` merged and `DPOD-FIX-B` stopped in its
+initial PLAN, merge the reviewed verification amendment into the base
+and use the original checkout and configuration. For a base named
+`main` and a custom configuration, run
+
+```bash
+git pull --ff-only origin main &&
+  grind resume --pr DPOD-FIX-B --conf out/grind.toml
+```
+
+This command selects only `DPOD-FIX-B`. After it merges, use
+`grind run --conf out/grind.toml` to continue in order. The suspended
+PR can return only after all prerequisite merges are verified.
 
 Codegrinder verifies the old saved roadmap snapshot, the stopped
 attempt and blocker decision, absence of publication, the completed

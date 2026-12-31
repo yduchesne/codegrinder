@@ -240,7 +240,67 @@ def admit(orch: Any, change: Insertion) -> None:
     orch.logs.emit("ROADMAP_SUSPENSION_ACCEPTED", pr_id=pid, state="SUSPENDED", disposition="SUCCEEDED")
 
 
-def suspended(orch: Any) -> tuple[Insertion, dict] | None:
+def _only_prerequisite(old: dict, new: dict, pid: str, prerequisites: list[str]) -> tuple[dict, dict]:
+    """Only this corrective PR's checks and acceptance may differ."""
+    before = {p["id"]: p for p in old["prs"]}
+    after = {p["id"]: p for p in new["prs"]}
+    _require(pid in prerequisites and pid in before and pid in after, "PREREQUISITE_REQUIRED")
+    updated = dict(before[pid], checks=after[pid]["checks"], acceptance=after[pid]["acceptance"])
+    expected = [updated if pr["id"] == pid else pr for pr in old["prs"]]
+    _require(new == dict(old, prs=expected), "QUALIFICATION_SCOPE_CHANGED")
+    return before[pid], after[pid]
+
+
+def qualification_target(old: dict, new: dict, state: dict, pid: str) -> str | None:
+    """Recognize the one parked checkpoint allowed outside the completed prefix."""
+    entries = state["prs"]
+    active = [key for key, entry in entries.items() if KEY in entry]
+    _require(not any(RETURN in entry for entry in entries.values()), "RETURN_PENDING")
+    if not active:
+        return None
+    _require(len(active) == 1, "ONE_TARGET_REQUIRED")
+    target = active[0]
+    event = entries[target][KEY]
+    _require(isinstance(event, dict) and event.get("pr_id") == target and "prepared" not in event
+             and isinstance(event.get("prerequisites"), list)
+             and all(isinstance(key, str) for key in event["prerequisites"]), "ADMISSION_CHANGED")
+    first = next((key for key in event["prerequisites"] if not is_completed(
+        entries.get(key, {}).get("stage"))), None)
+    _require(first == pid and any(p["id"] == target and p.get("status") == "SUSPENDED"
+                                  for p in old["prs"]), "PREREQUISITE_REQUIRED")
+    _only_prerequisite(old, new, pid, event["prerequisites"])
+    return target
+
+
+def _snapshot(orch: Any, digest: object) -> bytes:
+    return amend._read_prior(amend._snapshot_path(orch.state_dir, digest), digest)
+
+
+def _follow_qualifications(orch: Any, event: dict, links: list, raw: bytes, prior: dict) -> tuple[bytes, dict]:
+    """Replay the exact chain without replacing the original suspension evidence."""
+    _require(event.get("to_definition_sha256") == roadmap_definition_sha256(prior), "ADMISSION_CHANGED")
+    for link in links:
+        _require(isinstance(link, dict) and link.get("kind") == "initial_plan_checks"
+                 and link.get("suspension") == fingerprint(json_bytes(event))
+                 and link.get("from_sha256") == amend._sha(raw)
+                 and link.get("from_definition_sha256") == roadmap_definition_sha256(prior),
+                 "QUALIFICATION_HISTORY_INVALID")
+        pid = link.get("pr_id")
+        raw = _snapshot(orch, link.get("to_sha256"))
+        current = amend._parse(raw)
+        before, after = _only_prerequisite(prior, current, pid, event["prerequisites"])
+        delta = amend._additive_checks(before, after, error="ROADMAP_SUSPENSION_QUALIFICATION")
+        manifest = amend._check_manifest(prior, current, pid, {pid: delta})
+        receipt = roadmap_decomposition.read_refresh(
+            orch, pid, link.get("source_attempt_id"), link.get("decomposition_refresh"))
+        _require(receipt["roadmap"] == fingerprint(raw) and receipt["manifest"] == fingerprint(manifest)
+                 and receipt["definition"] == link.get("to_definition_sha256") == roadmap_definition_sha256(current),
+                 "QUALIFICATION_HISTORY_INVALID")
+        prior = current
+    return raw, prior
+
+
+def suspended(orch: Any, *, proposal: amend.Amendment | None = None) -> tuple[Insertion, dict] | None:
     """Validate the parked entry before excluding it from ordinary recovery."""
     active = [pid for pid, e in orch.state["prs"].items() if KEY in e]
     if not active:
@@ -251,25 +311,56 @@ def suspended(orch: Any) -> tuple[Insertion, dict] | None:
     _require(isinstance(entry[KEY], dict), "ADMISSION_CHANGED")
     event = dict(entry.pop(KEY))
     event.pop("prepared", None)
+    history = orch.state.get("roadmap_amendment_history")
     _require(event.get("kind") == SOURCE and event.get("pr_id") == pid
-             and event in orch.state.get("roadmap_amendment_history", [])
-             and event["to_definition_sha256"] == orch.definition_hash == orch.state["roadmap_definition_sha256"]
-             and event["to_sha256"] == orch.hash, "ADMISSION_CHANGED")
-    source = _load(orch, pid, event["source"])
+             and isinstance(history, list) and history.count(event) == 1, "ADMISSION_CHANGED")
+    source = _load(orch, pid, event.get("source", {}))
     _require(entry == source.get("checkpoint")
              and (entry.get("execution") or {}).get("id") == event.get("source_attempt_id"),
              "CHECKPOINT_CHANGED")
-    old, new = (read_snapshot(amend._snapshot_path(orch.state_dir, event[k]))
-                for k in ("from_sha256", "to_sha256"))
-    _require(amend._sha(old) == event["from_sha256"] and amend._sha(new) == orch.hash
-             and amend._parse(new) == orch.config and read_snapshot(orch.roadmap) == new, "SNAPSHOT_CHANGED")
-    prefix, added = _shape(amend._parse(old), orch.config, pid)
-    _require(list(added) == event["prerequisites"], "CHAIN_CHANGED")
+    old, new = (_snapshot(orch, event.get(k)) for k in ("from_sha256", "to_sha256"))
+    config = amend._parse(new)
+    prefix, added = _shape(amend._parse(old), config, pid)
+    _require(list(added) == event.get("prerequisites"), "CHAIN_CHANGED")
+    new, config = _follow_qualifications(orch, event, history[history.index(event) + 1:], new, config)
+    _require(amend._sha(new) == orch.state.get("roadmap_sha256")
+             and roadmap_definition_sha256(config) == orch.state.get("roadmap_definition_sha256"),
+             "ADMISSION_CHANGED")
+    if proposal is not None:
+        _require(proposal.qualification is not None and proposal.prior_raw == new
+                 and qualification_target(config, orch.config, orch.state, proposal.pr_id) == pid,
+                 "QUALIFICATION_INVALID")
+        new = proposal.current_raw
+        config = amend._parse(new)
+    _require(amend._sha(new) == orch.hash and config == orch.config
+             and roadmap_definition_sha256(orch.config) == orch.definition_hash
+             and read_snapshot(orch.roadmap) == new, "SNAPSHOT_CHANGED")
     return Insertion(pid, prefix, added, old, new), source
 
 
-def guard(orch: Any, selected: str | None, force: bool) -> None:
-    parked = suspended(orch)
+def _retained_baseline(orch: Any, change: Insertion, source: dict) -> dict:
+    from .engine import git
+
+    baseline = _validate_source(orch, change)
+    _require(baseline == source["snapshot"] and git(orch.wt(change.pid), "write-tree") == source["index"],
+             "WORKTREE_CHANGED")
+    return baseline
+
+
+def verify_qualification(orch: Any, proposal: amend.Amendment) -> dict | None:
+    """Verify the suspended work before admitting a prerequisite change."""
+    parked = suspended(orch, proposal=proposal)
+    if parked is None:
+        return None
+    change, source = parked
+    event = orch.entry(change.pid)[KEY]
+    baseline = _retained_baseline(orch, change, source)
+    _check_branch(orch, change.pid, event, baseline["head"])
+    return event
+
+
+def guard(orch: Any, selected: str | None, force: bool, *, proposal: amend.Amendment | None = None) -> None:
+    parked = suspended(orch, proposal=proposal)
     returning = [pid for pid, e in orch.state["prs"].items() if RETURN in e]
     if returning or parked:
         runner_lock.require(orch.state_dir)
@@ -303,8 +394,7 @@ def _prepare_return(orch: Any, change: Insertion, source: dict, pr: dict, target
     pid = change.pid
     entry, wt = orch.entry(pid), orch.wt(pid)
     event = entry[KEY]
-    baseline = _validate_source(orch, change)
-    _require(source["snapshot"] == baseline and git(wt, "write-tree") == source["index"], "WORKTREE_CHANGED")
+    baseline = _retained_baseline(orch, change, source)
     head = baseline["head"]
     tree = base.retained_tree(wt, source["index"], _require)
     _require(publication.sha_valid(tree), "TREE_INVALID")

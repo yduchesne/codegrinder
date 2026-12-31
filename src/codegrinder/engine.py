@@ -477,7 +477,10 @@ class DefaultOrchestrator:
                                                 legacy_roadmap_definitions(self.config))
             parked = any(roadmap_suspension.KEY in e or roadmap_suspension.RETURN in e
                          for e in self.state["prs"].values())
-            if parked and input_status != "MATCH":
+            if parked and input_status != "MATCH" and not (
+                input_status == "DEFINITION_CHANGED" and context.roadmap_resume_pr is not None
+                and context.roadmap_decomposition is None
+            ):
                 raise StopWorkflow("ROADMAP_CHANGED: restore the admitted suspension roadmap before continuing")
             if roadmap_suspension.requested(self.config, self.state):
                 if input_status != "DEFINITION_CHANGED" or context.roadmap_resume_pr is not None:
@@ -3574,7 +3577,7 @@ Original guide sources in priority order:
                     self._check_authentication((GITHUB,), refresh=False, force=True)
                     roadmap_suspension.admit(self, self.pending_suspension)
                     self.pending_suspension = None
-                roadmap_suspension.guard(self, pr_id, force)
+                roadmap_suspension.guard(self, pr_id, force, proposal=amendment)
                 if self.pending_cycle_amendment is not None:
                     if pr_id is not None or force or planning or resume_hosted_ci or reconcile_base:
                         raise StopWorkflow("ROADMAP_CHANGED: use ordinary grind run to admit changes between PR cycles")
@@ -3777,6 +3780,8 @@ Original guide sources in priority order:
                 max_wait_minutes=None, selected_pr_id: str | None = None):
         if self.pending_suspension is not None:
             raise StopWorkflow("ROADMAP_SUSPENSION_USE_ORDINARY_RUN")
+        if self.pending_roadmap_amendment is not None:
+            raise StopWorkflow("ROADMAP_AMENDMENT_EXPLICIT_RESUME_REQUIRED")
         roadmap_suspension.guard(self, selected_pr_id, False)
         if self.pending_cycle_amendment is not None:
             raise StopWorkflow("ROADMAP_CHANGED: changes between PR cycles require ordinary run admission")

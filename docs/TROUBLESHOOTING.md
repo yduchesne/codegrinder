@@ -821,6 +821,15 @@ from the original checkout. Use `grind explain -c state -d` and
   and ensure the new PRs appear immediately before the retained ID.
 - For `ROADMAP_SUSPENSION_PULL_REVIEWED_BASE_REQUIRED` verify that the
   amendment was merged, then pull the configured base with `git pull --ff-only`.
+- If the first unfinished corrective PR stopped in initial PLAN for missing
+  checks, use the [qualification amendment procedure](ROADMAP.md#add-qualification-checks-after-a-blocked-initial-plan).
+  Select the corrective PR with `grind resume --pr PR_ID` and keep the
+  original configuration options. Leave the retained PR suspended.
+- For `ROADMAP_SUSPENSION_QUALIFICATION_SCOPE_CHANGED`, compare the
+  amendment with the admitted roadmap. Limit the diff to the active
+  prerequisite's additive checks and appended acceptance items.
+  For `ROADMAP_SUSPENSION_QUALIFICATION_HISTORY_INVALID`, preserve the
+  snapshots, refresh receipts and attempt journals for investigation.
 - For a changed checkpoint, worktree, publication or merge, inspect the
   saved evidence and Git state before retrying. Preserve all edits and
   the original worktree. Never change saved hashes to force admission.
