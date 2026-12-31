@@ -232,21 +232,23 @@ def _manifest_identity(checked: dict, index: int) -> dict:
 
 
 def _write_manifest_state(
-    manifest_path: Path, manifest: dict, observation: object,
+    manifest_path: Path, manifest: dict,
     *, index: int, baseline_pin: object = "__same__",
     final_pin: object = "__same__", launched: object = "__same__",
     launch_state: object = "__same__",
 ) -> bool:
+    staged = dict(manifest)
     try:
         attempt_observation.update_manifest_observation_check(
-            manifest_path, observation, manifest, index=index,
+            manifest_path, manifest.get("observation"), staged, index=index,
             baseline_pin=baseline_pin, final_pin=final_pin, launched=launched,
             launch_state=launch_state,
         )
-        _write(manifest_path, _json_bytes(manifest))
-        return True
+        _write(manifest_path, _json_bytes(staged))
     except Exception:
         return False
+    manifest["observation"] = staged["observation"]
+    return True
 
 
 def _observe_check_baseline(
@@ -272,7 +274,7 @@ def _observe_check_baseline(
     except BaseException:
         return None
     if not _write_manifest_state(
-        manifest_path, manifest, manifest["observation"], index=index,
+        manifest_path, manifest, index=index,
         baseline_pin=pin, launched=False, launch_state="PREPARED",
     ):
         try:
@@ -327,10 +329,16 @@ def _observe_check_final(
             except Exception:
                 pass
         return
-    _write_manifest_state(
-        manifest_path, manifest, manifest["observation"], index=index,
-        final_pin=final_pin,
-    )
+    if not _write_manifest_state(
+        manifest_path, manifest, index=index, final_pin=final_pin,
+    ):
+        try:
+            attempt_observation.write_incomplete(
+                state_dir, identity, final_name, "FINAL_PERSIST_FAILED",
+            )
+        except Exception:
+            pass
+        return
     try:
         baseline_result = attempt_observation.read_snapshot(
             state_dir, identity, baseline_name,
@@ -467,7 +475,7 @@ def main() -> int:
                     observation_state is not None
                     and observation is not None
                     and not _write_manifest_state(
-                        manifest_path, manifest, observation,
+                        manifest_path, manifest,
                         index=expected_index, launched=False,
                         launch_state="LAUNCHING",
                     )
@@ -479,7 +487,7 @@ def main() -> int:
                     def mark_launched() -> None:
                         if observation_state is not None and observation is not None:
                             if not _write_manifest_state(
-                                manifest_path, manifest, observation,
+                                manifest_path, manifest,
                                 index=expected_index, launched=True,
                                 launch_state="LAUNCHED",
                             ):

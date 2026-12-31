@@ -2159,9 +2159,7 @@ def test_f3_spawned_check_without_started_callback_is_launch_uncertain(
     assert incomplete["reason_code"] == "CHECK_LAUNCH_UNCERTAIN"
 
 
-def test_f3_worker_callback_persistence_failure_is_environment_and_truthful(
-    tmp_path, monkeypatch,
-):
+def _worker_manifest_case(tmp_path, monkeypatch, *, commands):
     import sys as _sys
     from codegrinder import fixture_verify_worker as worker
 
@@ -2177,6 +2175,16 @@ def test_f3_worker_callback_persistence_failure_is_environment_and_truthful(
         state, attempt_observation.new_marker(state), pr_id="P1",
         stage="VERIFY", attempt_id=attempt_id,
     )
+    checks = []
+    for index, command in enumerate(commands):
+        checks.append({
+            "index": index,
+            "command": command,
+            "host_only": False,
+            "metadata_path": str(folder / f"check-{index}.json"),
+            "stdout_path": str(folder / f"check-{index}.stdout"),
+            "stderr_path": str(folder / f"check-{index}.stderr"),
+        })
     manifest = {
         "version": 2,
         "pr_id": "P1",
@@ -2186,29 +2194,64 @@ def test_f3_worker_callback_persistence_failure_is_environment_and_truthful(
         "timeout_seconds": 10,
         "redact_names": [],
         "observation": observation,
-        "checks": [{
-            "index": 0,
-            "command": _py("import time; time.sleep(30)"),
-            "host_only": False,
-            "metadata_path": str(folder / "check-0.json"),
-            "stdout_path": str(folder / "check-0.stdout"),
-            "stderr_path": str(folder / "check-0.stderr"),
-        }],
+        "checks": checks,
     }
     manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
-    original_write_state = worker._write_manifest_state
-    witness = {"failed_launch": False}
-
-    def fail_launched(*args, **kwargs):
-        if kwargs.get("launch_state") == "LAUNCHED":
-            witness["failed_launch"] = True
-            return False
-        return original_write_state(*args, **kwargs)
-
-    monkeypatch.setattr(worker, "_write_manifest_state", fail_launched)
     monkeypatch.setattr(_sys, "argv", ["fixture_verify_worker", str(manifest_path)])
+    evidence_dir = state / "attempt-observations" / "P1" / attempt_id
+    return {
+        "worker": worker,
+        "state": state,
+        "repo": repo,
+        "folder": folder,
+        "manifest_path": manifest_path,
+        "observation": observation,
+        "attempt_id": attempt_id,
+        "evidence_dir": evidence_dir,
+    }
+
+
+def _manifest_write_injector(worker, manifest_path, trigger):
+    original_write = worker._write
+    witness = {"failed": False, "writes": []}
+
+    def write(path, payload):
+        is_manifest = Path(path) == manifest_path
+        proposed = None
+        if is_manifest:
+            proposed = json.loads(payload.decode("utf-8"))
+            entry = proposed.get("observation", {}).get("checks", {}).get("0", {})
+            if not witness["failed"] and trigger(proposed, entry):
+                witness["failed"] = True
+                witness["writes"].append(("failed", proposed))
+                raise OSError("injected manifest persistence failure")
+        original_write(path, payload)
+        if is_manifest:
+            witness["writes"].append(("saved", proposed))
+
+    return write, witness
+
+
+def test_f3_worker_callback_persistence_failure_is_environment_and_truthful(
+    tmp_path, monkeypatch,
+):
+    case = _worker_manifest_case(
+        tmp_path, monkeypatch,
+        commands=[_py("import time; time.sleep(30)")],
+    )
+    worker = case["worker"]
+    manifest_path = case["manifest_path"]
+    folder = case["folder"]
+    write, witness = _manifest_write_injector(
+        worker, manifest_path,
+        lambda proposed, entry: (
+            entry.get("launch_state") == "LAUNCHED"
+            and entry.get("launched") is True
+        ),
+    )
+    monkeypatch.setattr(worker, "_write", write)
     assert worker.main() == 1
-    assert witness["failed_launch"] is True
+    assert witness["failed"] is True
     metadata = json.loads((folder / "check-0.json").read_text(encoding="utf-8"))
     assert metadata["classification"] == "ENVIRONMENT"
     assert metadata["reason"] == "VERIFY_ENVIRONMENT_FAILURE"
@@ -2221,6 +2264,408 @@ def test_f3_worker_callback_persistence_failure_is_environment_and_truthful(
     entry = saved["observation"]["checks"]["0"]
     assert entry["launch_state"] == "LAUNCHING"
     assert entry["launched"] is False
+    assert entry["final"] is not None
+
+
+def test_f5_worker_baseline_and_launching_persistence_failures_refuse_child(
+    tmp_path, monkeypatch,
+):
+    for name, trigger_state in (
+        ("baseline", "PREPARED"),
+        ("launching", "LAUNCHING"),
+    ):
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        marker = case_dir / "check-ran"
+        command = _py(
+            "import pathlib; pathlib.Path(" + repr(str(marker)) + ").write_text('ran')",
+        )
+        case = _worker_manifest_case(case_dir, monkeypatch, commands=[command])
+        worker = case["worker"]
+        observation = case["observation"]
+
+        def trigger(proposed, entry, expected=trigger_state):
+            if expected == "PREPARED":
+                return (
+                    entry.get("baseline") is not None
+                    and entry.get("launch_state") == "PREPARED"
+                )
+            return entry.get("launch_state") == expected
+
+        write, witness = _manifest_write_injector(
+            worker, case["manifest_path"], trigger,
+        )
+        monkeypatch.setattr(worker, "_write", write)
+        assert worker.main() == 1
+        assert witness["failed"] is True
+        assert not marker.exists()
+        metadata = json.loads(
+            (case["folder"] / "check-0.json").read_text(encoding="utf-8"),
+        )
+        assert metadata["classification"] == "ENVIRONMENT"
+        assert metadata["reason"] == "VERIFY_ENVIRONMENT_FAILURE"
+        assert metadata["exit_code"] is None
+        summary = json.loads(
+            (case["folder"] / "result.json").read_text(encoding="utf-8"),
+        )
+        assert summary["status"] == "FAILED"
+        assert summary["failure_reason"] == "VERIFY_ENVIRONMENT_FAILURE"
+        saved = json.loads(
+            case["manifest_path"].read_text(encoding="utf-8"),
+        )
+        check_identity = attempt_observation.check_identity(observation, 0)
+        if trigger_state == "PREPARED":
+            assert saved["observation"]["checks"] == {}
+            incomplete = attempt_observation.read_incomplete(
+                case["state"], check_identity,
+                attempt_observation.attempt_name("baseline", 0),
+            )
+            assert incomplete is not None
+            assert incomplete["reason_code"] == "BASELINE_PERSIST_FAILED"
+        else:
+            entry = saved["observation"]["checks"]["0"]
+            assert entry["baseline"] is not None
+            assert entry["final"] is None
+            assert entry["launch_state"] == "PREPARED"
+            assert entry["launched"] is False
+            assert attempt_observation.read_snapshot(
+                case["state"], check_identity,
+                attempt_observation.attempt_name("final", 0),
+            ) is None
+            assert attempt_observation.read_snapshot(
+                case["state"], check_identity,
+                attempt_observation.attempt_name("baseline", 0),
+            ) is not None
+
+
+def test_f5_worker_manifest_retains_two_check_pins_and_ordered_results(
+    tmp_path, monkeypatch,
+):
+    marker_zero = tmp_path / "zero-ran"
+    marker_one = tmp_path / "one-ran"
+    commands = [
+        _py("import pathlib; pathlib.Path(" + repr(str(marker_zero)) + ").write_text('ran')"),
+        _py("import pathlib; pathlib.Path(" + repr(str(marker_one)) + ").write_text('ran')"),
+    ]
+    case = _worker_manifest_case(tmp_path, monkeypatch, commands=commands)
+    worker = case["worker"]
+    observation = case["observation"]
+    evidence_dir = case["evidence_dir"]
+    assert worker.main() == 0
+    assert marker_zero.exists()
+    assert marker_one.exists()
+    manifest = json.loads(
+        case["manifest_path"].read_text(encoding="utf-8"),
+    )
+    saved = manifest["observation"]
+    assert list(saved["checks"]) == ["0", "1"]
+    for index in (0, 1):
+        entry = saved["checks"][str(index)]
+        check_identity = attempt_observation.check_identity(observation, index)
+        baseline, baseline_pin = attempt_observation.read_snapshot(
+            case["state"], check_identity,
+            attempt_observation.attempt_name("baseline", index),
+        )
+        final, final_pin = attempt_observation.read_snapshot(
+            case["state"], check_identity,
+            attempt_observation.attempt_name("final", index),
+        )
+        assert entry["baseline"] == baseline_pin
+        assert entry["final"] == final_pin
+        assert entry["launch_state"] == "LAUNCHED"
+        assert entry["launched"] is True
+        assert not (
+            evidence_dir / f"check-{index}-final-incomplete.json"
+        ).exists()
+        attempt_observation.read_comparison(
+            case["state"], check_identity,
+            attempt_observation.attempt_name("comparison", index),
+            baseline, baseline_pin, final, final_pin,
+        )
+        metadata = json.loads(
+            (case["folder"] / f"check-{index}.json").read_text(encoding="utf-8"),
+        )
+        assert metadata["index"] == index
+        assert metadata["classification"] == "PASS"
+        assert metadata["reason"] == "CHECK_PASSED"
+        assert metadata["exit_code"] == 0
+    summary = json.loads(
+        (case["folder"] / "result.json").read_text(encoding="utf-8"),
+    )
+    assert summary["status"] == "COMPLETE"
+    assert [item["index"] for item in summary["checks"]] == [0, 1]
+    assert [item["classification"] for item in summary["checks"]] == ["PASS", "PASS"]
+
+
+def test_f5_worker_final_pin_persistence_failure_records_incomplete(
+    tmp_path, monkeypatch,
+):
+    marker = tmp_path / "check-ran"
+    command = _py(
+        "import pathlib; pathlib.Path(" + repr(str(marker)) + ").write_text('ran')",
+    )
+    case = _worker_manifest_case(tmp_path, monkeypatch, commands=[command])
+    worker = case["worker"]
+    observation = case["observation"]
+    evidence_dir = case["evidence_dir"]
+    write, witness = _manifest_write_injector(
+        worker, case["manifest_path"],
+        lambda proposed, entry: entry.get("final") is not None,
+    )
+    monkeypatch.setattr(worker, "_write", write)
+    assert worker.main() == 0
+    assert witness["failed"] is True
+    assert marker.exists()
+    saved_states = [
+        payload["observation"]["checks"].get("0", {})
+        for status, payload in witness["writes"]
+        if status == "saved"
+    ]
+    assert any(
+        entry.get("baseline") is not None
+        and entry.get("launch_state") == "PREPARED"
+        for entry in saved_states
+    )
+    assert any(
+        entry.get("launch_state") == "LAUNCHING"
+        for entry in saved_states
+    )
+    assert any(
+        entry.get("launch_state") == "LAUNCHED"
+        and entry.get("launched") is True
+        and entry.get("final") is None
+        for entry in saved_states
+    )
+    check_identity = attempt_observation.check_identity(observation, 0)
+    final_snapshot = attempt_observation.read_snapshot(
+        case["state"], check_identity,
+        attempt_observation.attempt_name("final", 0),
+    )
+    assert final_snapshot is not None
+    incomplete = attempt_observation.read_incomplete(
+        case["state"], check_identity,
+        attempt_observation.attempt_name("final", 0),
+    )
+    assert incomplete is not None
+    assert incomplete["reason_code"] == "FINAL_PERSIST_FAILED"
+    assert not (
+        evidence_dir / attempt_observation.attempt_name("comparison", 0)
+    ).exists()
+    saved = json.loads(
+        case["manifest_path"].read_text(encoding="utf-8"),
+    )
+    entry = saved["observation"]["checks"]["0"]
+    assert entry["baseline"] is not None
+    assert entry["final"] is None
+    assert entry["launch_state"] == "LAUNCHED"
+    assert entry["launched"] is True
+    metadata = json.loads(
+        (case["folder"] / "check-0.json").read_text(encoding="utf-8"),
+    )
+    assert metadata["classification"] == "PASS"
+    assert metadata["reason"] == "CHECK_PASSED"
+    assert metadata["exit_code"] == 0
+    summary = json.loads(
+        (case["folder"] / "result.json").read_text(encoding="utf-8"),
+    )
+    assert summary["status"] == "COMPLETE"
+    assert [item["classification"] for item in summary["checks"]] == ["PASS"]
+
+
+def test_f5_worker_final_pin_failure_does_not_leak_to_next_check(
+    tmp_path, monkeypatch,
+):
+    marker_zero = tmp_path / "zero-ran"
+    marker_one = tmp_path / "one-ran"
+    commands = [
+        _py("import pathlib; pathlib.Path(" + repr(str(marker_zero)) + ").write_text('ran')"),
+        _py("import pathlib; pathlib.Path(" + repr(str(marker_one)) + ").write_text('ran')"),
+    ]
+    case = _worker_manifest_case(tmp_path, monkeypatch, commands=commands)
+    worker = case["worker"]
+    observation = case["observation"]
+    evidence_dir = case["evidence_dir"]
+    write, witness = _manifest_write_injector(
+        worker, case["manifest_path"],
+        lambda proposed, entry: entry.get("final") is not None,
+    )
+    monkeypatch.setattr(worker, "_write", write)
+    assert worker.main() == 0
+    assert witness["failed"] is True
+    assert marker_zero.exists()
+    assert marker_one.exists()
+    check_zero = attempt_observation.check_identity(observation, 0)
+    check_one = attempt_observation.check_identity(observation, 1)
+    incomplete = attempt_observation.read_incomplete(
+        case["state"], check_zero,
+        attempt_observation.attempt_name("final", 0),
+    )
+    assert incomplete is not None
+    assert incomplete["reason_code"] == "FINAL_PERSIST_FAILED"
+    assert not (
+        evidence_dir / attempt_observation.attempt_name("comparison", 0)
+    ).exists()
+    assert attempt_observation.read_snapshot(
+        case["state"], check_zero,
+        attempt_observation.attempt_name("final", 0),
+    ) is not None
+    first_baseline, first_baseline_pin = attempt_observation.read_snapshot(
+        case["state"], check_one,
+        attempt_observation.attempt_name("baseline", 1),
+    )
+    first_final, first_final_pin = attempt_observation.read_snapshot(
+        case["state"], check_one,
+        attempt_observation.attempt_name("final", 1),
+    )
+    attempt_observation.read_comparison(
+        case["state"], check_one,
+        attempt_observation.attempt_name("comparison", 1),
+        first_baseline, first_baseline_pin,
+        first_final, first_final_pin,
+    )
+    saved = json.loads(
+        case["manifest_path"].read_text(encoding="utf-8"),
+    )
+    saved_checks = saved["observation"]["checks"]
+    assert saved_checks["0"]["final"] is None
+    assert saved_checks["0"]["baseline"] is not None
+    assert saved_checks["1"]["baseline"] == first_baseline_pin
+    assert saved_checks["1"]["final"] == first_final_pin
+    assert saved_checks["1"]["launch_state"] == "LAUNCHED"
+    summary = json.loads(
+        (case["folder"] / "result.json").read_text(encoding="utf-8"),
+    )
+    assert summary["status"] == "COMPLETE"
+    assert [item["index"] for item in summary["checks"]] == [0, 1]
+    assert [item["classification"] for item in summary["checks"]] == ["PASS", "PASS"]
+
+
+def test_f5_recovery_preserves_saved_final_incomplete_without_recapture(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    orchestrator, repo, _record, identity, directory = _full_reconcile_case(
+        tmp_path, monkeypatch, stage="VERIFY", checks=("true",),
+    )
+    orchestrator._capture_attempt_observation_final("P1", repo.root)
+    record = orchestrator.entry("P1")["execution"]
+    attempt_id = record["id"]
+    check_identity = attempt_observation.check_identity(identity, 0)
+    artifact_folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    artifact_folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    artifact_folder.chmod(0o700)
+    check_dir = check_artifacts.path_for(artifact_folder / "check-0")
+    check_dir.mkdir(mode=0o700)
+    check_dir.chmod(0o700)
+    targets = [
+        {"kind": "WORKTREE", "path": str(repo.root)},
+        {"kind": "CHECK_DIR", "path": str(check_dir)},
+    ]
+    baseline_pin, _ = attempt_observation.capture_and_write_snapshot(
+        orchestrator.state_dir, check_identity,
+        attempt_observation.attempt_name("baseline", 0),
+        attempt_observation.PHASE_BASELINE, targets,
+    )
+    final_pin, _ = attempt_observation.capture_and_write_snapshot(
+        orchestrator.state_dir, check_identity,
+        attempt_observation.attempt_name("final", 0),
+        attempt_observation.PHASE_FINAL, targets,
+    )
+    attempt_observation.write_incomplete(
+        orchestrator.state_dir, check_identity,
+        attempt_observation.attempt_name("final", 0),
+        "FINAL_PERSIST_FAILED",
+    )
+    metadata_path = artifact_folder / "check-0.json"
+    metadata_bytes = json.dumps({
+        "index": 0, "command": "true", "exit_code": 0,
+        "classification": "PASS", "reason": "CHECK_PASSED",
+        "stdout_path": str(artifact_folder / "check-0.stdout"),
+        "stderr_path": str(artifact_folder / "check-0.stderr"),
+    }, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+    metadata_path.write_bytes(metadata_bytes)
+    metadata_path.chmod(0o600)
+    result_path = artifact_folder / "result.json"
+    result_bytes = json.dumps({
+        "version": 1, "status": "COMPLETE",
+        "checks": [{
+            "index": 0, "exit_code": 0, "classification": "PASS",
+            "reason": "CHECK_PASSED",
+        }],
+    }, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+    result_path.write_bytes(result_bytes)
+    result_path.chmod(0o600)
+    updated = attempt_observation.set_check_entry(
+        record["attempt_observation"], 0,
+        baseline_pin=baseline_pin, launched=True, launch_state="LAUNCHED",
+    )
+    orchestrator._update_attempt("P1", attempt_observation=updated)
+    observation = attempt_observation.manifest_observation_identity(
+        orchestrator.state_dir, updated, pr_id="P1", stage="VERIFY",
+        attempt_id=attempt_id,
+    )
+    manifest_path = artifact_folder / "checks.json"
+    manifest = {
+        "version": 2,
+        "pr_id": "P1",
+        "attempt_id": attempt_id,
+        "worktree": str(repo.root),
+        "result_path": str(result_path),
+        "timeout_seconds": 10,
+        "redact_names": [],
+        "observation": observation,
+        "checks": [{
+            "index": 0,
+            "command": "true",
+            "host_only": False,
+            "metadata_path": str(metadata_path),
+            "stdout_path": str(artifact_folder / "check-0.stdout"),
+            "stderr_path": str(artifact_folder / "check-0.stderr"),
+        }],
+    }
+    attempt_observation.update_manifest_observation_check(
+        manifest_path, observation, manifest, index=0,
+        baseline_pin=baseline_pin, launched=True, launch_state="LAUNCHED",
+    )
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    manifest_path.chmod(0o600)
+    final_path = directory / attempt_observation.attempt_name("final", 0)
+    incomplete_path = directory / "check-0-final-incomplete.json"
+    final_bytes = final_path.read_bytes()
+    incomplete_bytes = incomplete_path.read_bytes()
+    manifest_bytes = manifest_path.read_bytes()
+    calls_before = len(fast_collectors)
+    with engine.single_runner(orchestrator.state_dir):
+        RecoveryCoordinator(orchestrator)._reconcile_attempt_observations()
+    assert len(fast_collectors) == calls_before
+    assert final_path.read_bytes() == final_bytes
+    assert incomplete_path.read_bytes() == incomplete_bytes
+    assert attempt_observation.read_incomplete(
+        orchestrator.state_dir, check_identity,
+        attempt_observation.attempt_name("final", 0),
+    )["reason_code"] == "FINAL_PERSIST_FAILED"
+    assert not (directory / "check-0-recovery-final.json").exists()
+    assert metadata_path.read_bytes() == metadata_bytes
+    assert result_path.read_bytes() == result_bytes
+    assert manifest_path.read_bytes() == manifest_bytes
+    baseline, saved_baseline_pin = attempt_observation.read_snapshot(
+        orchestrator.state_dir, check_identity,
+        attempt_observation.attempt_name("baseline", 0),
+    )
+    final, saved_final_pin = attempt_observation.read_snapshot(
+        orchestrator.state_dir, check_identity,
+        attempt_observation.attempt_name("final", 0),
+    )
+    assert saved_baseline_pin == baseline_pin
+    assert saved_final_pin == final_pin
+    attempt_observation.read_comparison(
+        orchestrator.state_dir, check_identity,
+        attempt_observation.attempt_name("comparison", 0),
+        baseline, baseline_pin, final, final_pin,
+    )
 
 
 def test_f3_check_consumer_out_of_range_foreign_and_conflicting_state(
