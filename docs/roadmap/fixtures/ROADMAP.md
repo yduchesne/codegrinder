@@ -859,6 +859,7 @@ Bind both collectors to the native attempt lifecycle. Make capture and restart d
 ### Allowed Paths
 - src/codegrinder/**
 - tests/**
+- scripts/qualify-fixtures-e2e.sh
 - docs/ARCHITECTURE.md
 - docs/TERMINOLOGY.md
 

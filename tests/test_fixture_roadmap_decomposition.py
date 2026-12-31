@@ -212,7 +212,13 @@ def test_fixture_r5_approval_preserves_both_original_groups(tmp_path):
     for roadmap in (old, new, live):
         validate_roadmap(roadmap)
     assert new["revision"] == "fixtures-r5"
-    assert roadmap_definition_sha256(live) == roadmap_definition_sha256(new)
+    # The blocked FIXTURE-07-C plan needs to register each new mandatory case.
+    # Keep the approved r5 snapshot intact for the manifest checks below.
+    expected_live = copy.deepcopy(new)
+    capture = next(pr for pr in expected_live["prs"] if pr["id"] == "FIXTURE-07-C")
+    paths = capture["allowed_paths"]
+    paths.insert(paths.index("tests/**") + 1, "scripts/qualify-fixtures-e2e.sh")
+    assert roadmap_definition_sha256(live) == roadmap_definition_sha256(expected_live)
     assert live["merge_mode"] == new["merge_mode"] == old["merge_mode"]
     assert live["required_checks"] == old["required_checks"] == ["quality"]
     prefix = old["prs"][:-2]

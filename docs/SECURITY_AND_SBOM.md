@@ -61,6 +61,10 @@ The following cases have been reviewed.
   a fake create acknowledgement and checks that the error, aggregate
   and teardown evidence omit it. Both fingerprints apply only to the
   reported `generic-api-key` match at the named line in that commit.
+- The FIXTURE-07-B squash merge
+  `7f17dba14b63c509237a9b10770dc577a2c10dfd` preserved both synthetic
+  values at the same file paths and line numbers. The two additional
+  fingerprints cover only those `generic-api-key` matches in the merge.
 
 None of these values is a credential. Each ignore entry is commit-, file-, line-,
 rule- and fingerprint-specific; no wildcard, file-wide, rule-wide or

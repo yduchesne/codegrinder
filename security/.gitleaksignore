@@ -18,3 +18,6 @@ d00420cccb8359d21fb11da33094c283059594e9:tests/test_fixture_standalone.py:generi
 1e9b780bf3161354b682ef8993e7c127b1caeea3:tests/test_fixture_runtime_gate.py:generic-api-key:1413
 # FIXTURE-07-B synthetic create acknowledgement checked for redaction in teardown evidence.
 1e9b780bf3161354b682ef8993e7c127b1caeea3:tests/test_fixture_runtime_teardown.py:generic-api-key:2636
+# The FIXTURE-07-B squash merge retained the same synthetic assertion and create acknowledgement.
+7f17dba14b63c509237a9b10770dc577a2c10dfd:tests/test_fixture_runtime_gate.py:generic-api-key:1413
+7f17dba14b63c509237a9b10770dc577a2c10dfd:tests/test_fixture_runtime_teardown.py:generic-api-key:2636
