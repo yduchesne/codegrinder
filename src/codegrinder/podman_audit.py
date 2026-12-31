@@ -434,16 +434,25 @@ def _make_clock_seconds(monotonic: Callable[[], object]) -> Callable[[], float]:
     return lambda: _read_monotonic_ns(monotonic) / 1_000_000_000.0
 
 
+def _normalize_executable(value: object, *, allow_pathlike: bool) -> str | None:
+    if value is None:
+        return None
+    if allow_pathlike and isinstance(value, os.PathLike):
+        try:
+            value = os.fspath(value)
+        except Exception:
+            raise ValueError("EXECUTABLE_RESOLVE_FAILED") from None
+    if type(value) is not str or not value or "\0" in value:
+        raise ValueError("EXECUTABLE_RESOLVE_FAILED")
+    return value
+
+
 def _default_executable_resolver() -> str | None:
     try:
         found = shutil.which("podman")
     except Exception:
         raise ValueError("EXECUTABLE_RESOLVE_FAILED") from None
-    if found is None:
-        return None
-    if type(found) is not str or not found or "\0" in found:
-        raise ValueError("EXECUTABLE_RESOLVE_FAILED") from None
-    return found
+    return _normalize_executable(found, allow_pathlike=False)
 
 
 def _resolve_executable(resolver: object) -> str | None:
@@ -469,20 +478,7 @@ def _resolve_executable(resolver: object) -> str | None:
         value = resolver(*arguments)
     except Exception:
         raise ValueError("EXECUTABLE_RESOLVE_FAILED") from None
-    if value is None:
-        return None
-    if isinstance(value, os.PathLike):
-        try:
-            value = os.fspath(value)
-        except Exception:
-            raise ValueError("EXECUTABLE_RESOLVE_FAILED") from None
-    if type(value) is not str:
-        raise ValueError("EXECUTABLE_RESOLVE_FAILED")
-    if not value:
-        return None
-    if "\0" in value:
-        raise ValueError("EXECUTABLE_RESOLVE_FAILED")
-    return value
+    return _normalize_executable(value, allow_pathlike=True)
 
 
 def _runtime_context_digest(executable: str | None) -> str:
@@ -1067,10 +1063,7 @@ class _Collector:
         if type(returncode) is not int or type(stdout) is not bytes or type(stderr) is not bytes:
             self.omissions.add("COMMAND_FAILED")
             return _QueryOutcome(status="FAILED", reason_code="COMMAND_FAILED")
-        if (
-            len(stdout) > self.limits.max_command_bytes
-            or len(stderr) > self.limits.max_command_bytes
-        ):
+        if len(stdout) + len(stderr) > self.limits.max_command_bytes:
             self.omissions.add("COMMAND_BYTE_LIMIT")
             return _QueryOutcome(status="TRUNCATED", reason_code="COMMAND_BYTE_LIMIT")
         self.total_bytes += len(stdout) + len(stderr)
@@ -1819,20 +1812,16 @@ class _Collector:
         by_name: dict[str, list[dict]] = {}
         for record in self.networks:
             by_name.setdefault(record["name_digest"], []).append(record)
-        id_match = by_id.get(explicit_id) if explicit_id is not None else None
-        name_matches: list[dict] = []
-        for digest in (key_digest, name_digest):
-            for candidate in by_name.get(digest, ()):
-                if candidate not in name_matches:
-                    name_matches.append(candidate)
-        if id_match is not None:
-            if name_matches and any(
-                candidate["id"] != id_match["id"] for candidate in name_matches
-            ):
+        if explicit_id is not None:
+            id_match = by_id.get(explicit_id)
+            if id_match is None:
+                return None, "STALE_NETWORK_ID"
+            if key_digest != id_match["name_digest"]:
                 return None, "NETWORK_CONTRADICTION"
             return (id_match["id"], id_match["name_digest"]), ""
-        if explicit_id is not None:
-            return None, "STALE_NETWORK_ID"
+        if name_digest != key_digest:
+            return None, "NETWORK_CONTRADICTION"
+        name_matches = by_name.get(key_digest, [])
         if len(name_matches) == 1:
             match = name_matches[0]
             return (match["id"], match["name_digest"]), ""
@@ -2272,6 +2261,7 @@ def collect_podman_observation(
             executable=executable,
             clock=_make_clock_seconds(clock),
             max_output_bytes=normalized_limits.max_command_bytes,
+            max_total_output_bytes=normalized_limits.max_command_bytes,
         )
     collector = _Collector(
         linux,

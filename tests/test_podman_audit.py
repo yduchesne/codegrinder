@@ -345,13 +345,24 @@ def test_t1_absent_preserves_partial_linux_coverage_byte_for_byte(tmp_path):
     assert observation["coverage"] == "NOT_APPLICABLE"
 
 
-def test_t1_absent_empty_resolver_and_validation_before_podman(tmp_path):
+def test_t1_absent_and_invalid_resolver_validation_before_podman(tmp_path):
     linux = _make_linux(tmp_path)
-    absent = collect_podman_observation(
-        linux, runner=FakeRunner(), executable_resolver=lambda: "",
-        monotonic=lambda: 0,
-    )
-    assert absent["runtime"] == "ABSENT"
+    before = copy.deepcopy(linux)
+    empty_calls = []
+
+    class RecordingRunner:
+        def run(self, argv, *, deadline):
+            empty_calls.append(argv)
+            raise AssertionError("runner must not be called")
+
+    with pytest.raises(ValueError) as caught:
+        collect_podman_observation(
+            linux, runner=RecordingRunner(), executable_resolver=lambda: "",
+            monotonic=lambda: 0,
+        )
+    assert str(caught.value) == "EXECUTABLE_RESOLVE_FAILED"
+    assert empty_calls == []
+    assert linux == before
     with pytest.raises(ValueError, match="INVALID_OBSERVATION"):
         collect_podman_observation(
             {"bad": True}, runner=FakeRunner(),
@@ -488,6 +499,75 @@ def test_default_lookup_malformed_result_is_not_absence(
     assert which_calls == ["podman"]
     assert str(caught.value) == "EXECUTABLE_RESOLVE_FAILED"
     assert SECRET not in str(caught.value)
+    assert linux == before
+
+
+def test_executable_lookup_normalization_is_shared_and_sanitized(tmp_path):
+    class EmptyPathLike:
+        def __fspath__(self):
+            return ""
+
+    class BytesPathLike:
+        def __fspath__(self):
+            return b"/usr/bin/podman"
+
+    class RaisingPathLike:
+        def __fspath__(self):
+            raise RuntimeError(SECRET)
+
+    linux = _make_linux(tmp_path)
+    before = copy.deepcopy(linux)
+    bad_results = [
+        "",
+        EmptyPathLike(),
+        BytesPathLike(),
+        RaisingPathLike(),
+        3,
+        object(),
+        "bad\0" + SECRET,
+        b"/usr/bin/podman",
+    ]
+    for result in bad_results:
+        with pytest.raises(ValueError) as caught:
+            collect_podman_observation(
+                linux,
+                runner=_NoCallRunner(),
+                executable_resolver=lambda name, value=result: value,
+                monotonic=lambda: 0,
+            )
+        assert str(caught.value) == "EXECUTABLE_RESOLVE_FAILED"
+        assert SECRET not in str(caught.value)
+        assert SECRET not in repr(caught.value)
+        assert linux == before
+
+    original_which = podman_audit.shutil.which
+    try:
+        for malformed in ("", Path("/usr/bin/podman"), EmptyPathLike()):
+            podman_audit.shutil.which = lambda name, value=malformed: value
+            with pytest.raises(ValueError) as caught:
+                collect_podman_observation(
+                    linux, runner=_NoCallRunner(),
+                    executable_resolver=None, monotonic=lambda: 0,
+                )
+            assert str(caught.value) == "EXECUTABLE_RESOLVE_FAILED"
+            assert SECRET not in repr(caught.value)
+    finally:
+        podman_audit.shutil.which = original_which
+
+    calls = []
+    runner = FakeRunner()
+    runner.add_container(CID_A)
+    observation = collect_podman_observation(
+        linux,
+        runner=runner,
+        executable_resolver=lambda name: (
+            calls.append(name), Path("/usr/bin/podman")
+        )[1],
+        monotonic=lambda: 0,
+    )
+    assert calls == ["podman"]
+    assert observation["runtime"] == "AVAILABLE"
+    assert runner.calls[0] == ("--version",)
     assert linux == before
 
 
@@ -706,6 +786,120 @@ def test_t2_per_command_and_aggregate_byte_limits_exact_and_one_over(tmp_path):
     assert obs["phases"]["networks"]["status"] == "TRUNCATED"
     assert obs["phases"]["volumes"]["status"] == "SKIPPED"
     assert obs["coverage"] != "COMPLETE"
+
+
+def test_t2_combined_stdout_stderr_command_byte_limit(tmp_path):
+    linux = _make_linux(tmp_path)
+    ps_command = ("ps", "--all", "--no-trunc", "--format", "json")
+    stdout = json.dumps([_ps_entry(CID_A)]).encode() + b" " * 2000
+    stderr = SECRET.encode()
+    exact = len(stdout) + len(stderr)
+
+    def make_runner(result):
+        runner = FakeRunner()
+        runner.add_container(CID_A)
+        runner.networks = [{"id": NID_A, "name": "network-a"}]
+        runner.volumes = [{"Name": "volume-a"}]
+        runner.overrides[ps_command] = result
+        return runner
+
+    exact_obs = _collect(
+        linux, make_runner(PodmanResult(0, stdout, stderr)),
+        limits={"max_command_bytes": exact},
+    )
+    assert exact_obs["coverage"] == "COMPLETE"
+    assert exact_obs["phases"]["containers"]["status"] == "OK"
+    assert _omission_map(exact_obs) == {}
+    assert SECRET not in json.dumps(exact_obs)
+
+    over_limit = exact - 1
+    assert len(stdout) <= over_limit
+    assert len(stderr) <= over_limit
+    over_obs = _collect(
+        linux, make_runner(PodmanResult(0, stdout, stderr)),
+        limits={"max_command_bytes": over_limit},
+    )
+    assert over_obs["phases"]["containers"] == {
+        "status": "TRUNCATED", "reason_code": "COMMAND_BYTE_LIMIT",
+    }
+    assert over_obs["phases"]["version"]["status"] == "OK"
+    assert over_obs["phases"]["info"]["status"] == "OK"
+    assert _omission_map(over_obs)["COMMAND_BYTE_LIMIT"] >= 1
+    assert "COMMAND_NONZERO" not in _omission_map(over_obs)
+    assert "MALFORMED_OUTPUT" not in _omission_map(over_obs)
+    assert SECRET not in json.dumps(over_obs) + repr(over_obs)
+
+    bad_stdout = b"not-json" + b" " * 2000
+    bad_exact = len(bad_stdout) + len(stderr)
+    bad_limit = bad_exact - 1
+    assert len(bad_stdout) <= bad_limit
+    assert len(stderr) <= bad_limit
+    bad_over = _collect(
+        linux, make_runner(PodmanResult(7, bad_stdout, stderr)),
+        limits={"max_command_bytes": bad_limit},
+    )
+    assert bad_over["phases"]["containers"] == {
+        "status": "TRUNCATED", "reason_code": "COMMAND_BYTE_LIMIT",
+    }
+    assert bad_over["phases"]["version"]["status"] == "OK"
+    assert bad_over["phases"]["info"]["status"] == "OK"
+    assert "COMMAND_NONZERO" not in _omission_map(bad_over)
+    assert "MALFORMED_OUTPUT" not in _omission_map(bad_over)
+    assert SECRET not in json.dumps(bad_over) + repr(bad_over)
+
+    class ShortRunner:
+        def __init__(self, output):
+            self.output = output
+
+        def run(self, argv, *, deadline):
+            return self.output
+
+    limits10 = podman_audit._normalize_limits({"max_command_bytes": 10})
+    exact_collector = podman_audit._Collector(
+        linux, limits10, ShortRunner(PodmanResult(0, b"12345", b"67890")),
+        "/usr/bin/podman", lambda: 0, 0,
+    )
+    exact_outcome = exact_collector._command(ps_command)
+    assert exact_outcome.status == "OK"
+    assert exact_outcome.stdout == b"12345"
+    assert exact_collector.total_bytes == 10
+
+    over_collector = podman_audit._Collector(
+        linux, limits10, ShortRunner(PodmanResult(0, b"123456", b"abcdef")),
+        "/usr/bin/podman", lambda: 0, 0,
+    )
+    over_outcome = over_collector._command(ps_command)
+    assert over_outcome.status == "TRUNCATED"
+    assert over_outcome.reason_code == "COMMAND_BYTE_LIMIT"
+    assert over_collector.total_bytes == 0
+    assert over_collector.omissions.as_list() == [
+        {"reason_code": "COMMAND_BYTE_LIMIT", "count": 1}
+    ]
+
+
+def test_production_runner_receives_combined_command_limit(tmp_path, monkeypatch):
+    created = {}
+
+    class CapturingRunner:
+        def __init__(self, **kwargs):
+            created.update(kwargs)
+
+        def run(self, argv, *, deadline):
+            return PodmanResult(1, b"", b"")
+
+    monkeypatch.setattr(podman_audit, "SubprocessPodmanRunner", CapturingRunner)
+    linux = _make_linux(tmp_path)
+    observation = collect_podman_observation(
+        linux,
+        limits={"max_command_bytes": 4096},
+        executable_resolver=lambda name: "/usr/bin/podman",
+        monotonic=lambda: 0,
+    )
+    assert created["executable"] == "/usr/bin/podman"
+    assert created["max_output_bytes"] == 4096
+    assert created["max_total_output_bytes"] == 4096
+    assert callable(created["clock"])
+    assert observation["runtime"] == "FAILED"
 
 
 def test_t2_inspect_failures_retain_base_container_and_continue(tmp_path):
@@ -1012,6 +1206,179 @@ def test_t5_stale_network_id_and_same_name_volume_replacement_are_uncertain(tmp_
     assert volume_key not in result["surviving"]
     assert volume_key not in result["confirmed_removed"]
     assert "WEAK_VOLUME_IDENTITY" in result["uncertain"][volume_key]["reason_codes"]
+
+
+def test_t5_network_identity_contradictions_are_ambiguous_and_partial(tmp_path):
+    linux = _make_linux(tmp_path)
+
+    def collect_with(networks_list, inspect_networks, limits=None):
+        runner = FakeRunner()
+        runner.networks = networks_list
+        runner.volumes = []
+        runner.add_container(CID_A)
+        runner.inspect_override[CID_A] = _inspect_entry(
+            CID_A, networks=inspect_networks, mounts=[],
+        )
+        return _collect(linux, runner, limits=limits)
+
+    matched = collect_with(
+        [{"id": NID_A, "name": "network-a"}],
+        {"network-a": {"NetworkID": NID_A}},
+    )
+    assert matched["coverage"] == "COMPLETE"
+    assert matched["containers"][0]["relationships_complete"] is True
+    matched_links = _links(matched, "NETWORK_MEMBERSHIP")
+    assert len(matched_links) == 1
+    assert matched_links[0]["status"] == "LINKED"
+    assert matched_links[0]["target"] == NID_A
+    assert matched["containers"][0]["networks"] == [{
+        "network_id": NID_A,
+        "name_digest": hashlib.sha256(b"network\0network-a").hexdigest(),
+    }]
+
+    name_form = collect_with(
+        [{"id": NID_A, "name": "network-a"}],
+        {"network-a": {"NetworkID": "network-a"}},
+    )
+    assert name_form["coverage"] == "COMPLETE"
+    assert _links(name_form, "NETWORK_MEMBERSHIP")[0]["status"] == "LINKED"
+
+    mismatch = collect_with(
+        [{"id": NID_A, "name": "network-a"}],
+        {"network-other": {"NetworkID": NID_A}},
+    )
+    assert mismatch["coverage"] == "PARTIAL"
+    assert mismatch["runtime"] == "PARTIAL"
+    assert _omission_map(mismatch) == {"NETWORK_CONTRADICTION": 1}
+    container = mismatch["containers"][0]
+    assert container["relationships_complete"] is False
+    assert container["networks"] == [{
+        "network_id": NID_A,
+        "name_digest": hashlib.sha256(b"network\0network-other").hexdigest(),
+    }]
+    links = _links(mismatch, "NETWORK_MEMBERSHIP")
+    assert len(links) == 1
+    assert links[0]["status"] == "AMBIGUOUS"
+    assert links[0]["reason_code"] == "NETWORK_CONTRADICTION"
+    assert links[0]["target"] == NID_A
+    assert "network-other" not in json.dumps(mismatch)
+
+    cross = collect_with(
+        [
+            {"id": NID_A, "name": "network-a"},
+            {"id": NID_B, "name": "network-b"},
+        ],
+        {"network-b": {"NetworkID": NID_A}},
+    )
+    assert _omission_map(cross) == {"NETWORK_CONTRADICTION": 1}
+    assert all(
+        link["status"] == "AMBIGUOUS"
+        for link in _links(cross, "NETWORK_MEMBERSHIP")
+    )
+    assert cross["containers"][0]["relationships_complete"] is False
+    assert cross["coverage"] == "PARTIAL"
+
+    for inspect_name, network_id in (
+        ("network-a", "network-b"),
+        ("network-other", "network-unknown"),
+    ):
+        differing = collect_with(
+            [
+                {"id": NID_A, "name": "network-a"},
+                {"id": NID_B, "name": "network-b"},
+            ],
+            {inspect_name: {"NetworkID": network_id}},
+        )
+        assert _omission_map(differing) == {"NETWORK_CONTRADICTION": 1}
+        differing_links = _links(differing, "NETWORK_MEMBERSHIP")
+        assert len(differing_links) == 1
+        assert differing_links[0]["status"] == "AMBIGUOUS"
+        assert differing_links[0]["reason_code"] == "NETWORK_CONTRADICTION"
+        assert differing["containers"][0]["relationships_complete"] is False
+        assert differing["coverage"] == "PARTIAL"
+
+    stale = collect_with(
+        [{"id": NID_A, "name": "network-a"}],
+        {"network-a": {"NetworkID": NID_B}},
+    )
+    stale_links = _links(stale, "NETWORK_MEMBERSHIP")
+    assert len(stale_links) == 1
+    assert stale_links[0]["status"] == "UNLINKED"
+    assert stale_links[0]["reason_code"] == "STALE_NETWORK_ID"
+    assert stale["containers"][0]["relationships_complete"] is False
+    assert stale["coverage"] == "PARTIAL"
+
+    duplicate_names = collect_with(
+        [
+            {"id": NID_A, "name": "network-a"},
+            {"id": NID_B, "name": "network-a"},
+        ],
+        {"network-a": {"NetworkID": NID_A}},
+    )
+    assert "DUPLICATE_NETWORK_NAME" in _omission_map(duplicate_names)
+    assert duplicate_names["phases"]["networks"] == {
+        "status": "PARTIAL", "reason_code": "DUPLICATE_NETWORK_NAME",
+    }
+    assert duplicate_names["networks"] == []
+    assert all(
+        link["status"] != "LINKED"
+        for link in _links(duplicate_names, "NETWORK_MEMBERSHIP")
+    )
+    assert duplicate_names["containers"][0]["relationships_complete"] is False
+
+    reordered = collect_with(
+        [
+            {"id": NID_B, "name": "network-b"},
+            {"id": NID_A, "name": "network-a"},
+        ],
+        {"network-a": {"NetworkID": NID_A}},
+    )
+    assert reordered["coverage"] == "COMPLETE"
+    assert _links(reordered, "NETWORK_MEMBERSHIP")[0]["target"] == NID_A
+
+    over_limit = collect_with(
+        [
+            {"id": NID_B, "name": "network-b"},
+            {"id": NID_A, "name": "network-a"},
+        ],
+        {"network-a": {"NetworkID": NID_A}},
+        limits={"max_records": 1},
+    )
+    assert over_limit["phases"]["networks"] == {
+        "status": "PARTIAL", "reason_code": "NETWORK_RECORD_LIMIT",
+    }
+    assert _omission_map(over_limit)["NETWORK_RECORD_LIMIT"] == 1
+    assert [record["id"] for record in over_limit["networks"]] == [NID_A]
+    assert _links(over_limit, "NETWORK_MEMBERSHIP")[0]["status"] == "LINKED"
+    assert _links(over_limit, "NETWORK_MEMBERSHIP")[0]["target"] == NID_A
+
+
+def test_t5_contradictory_network_evidence_never_confirms_removal(tmp_path):
+    linux = _make_linux(tmp_path)
+    before_runner = FakeRunner()
+    before_runner.add_container(CID_A)
+    before = _collect(linux, before_runner)
+    assert before["coverage"] == "COMPLETE"
+
+    after_runner = FakeRunner()
+    after_runner.networks = [{"id": NID_B, "name": "network-b"}]
+    after_runner.volumes = []
+    after_runner.add_container(CID_B)
+    after_runner.inspect_override[CID_B] = _inspect_entry(
+        CID_B, pid=21, conmon_pid=20,
+        networks={"network-other": {"NetworkID": NID_B}}, mounts=[],
+    )
+    after = _collect(linux, after_runner)
+    assert "NETWORK_CONTRADICTION" in _omission_map(after)
+    assert after["coverage"] == "PARTIAL"
+    result = compare_podman_observations(before, after)
+    assert result["confirmed_removed"] == {}
+    assert "container:" + CID_A in result["uncertain"]
+    assert "FINAL_INCOMPLETE" in result["uncertain"][
+        "container:" + CID_A
+    ]["reason_codes"]
+    assert "network:" + NID_A in result["uncertain"]
+    assert result["coverage"] != "COMPLETE"
 
 
 def test_t5_multiple_monitor_candidates_and_incomplete_linux_links(tmp_path):
@@ -1688,6 +2055,83 @@ def test_r14_fake_runner_hiding_service_fails_detection_assertion(tmp_path):
         )
 
 
+def test_r14_rejects_contradictory_target_network_membership_as_inconclusive(
+    tmp_path,
+):
+    processes = [
+        {"pid": 11, "exe": "/usr/bin/rustfs", "ppid": 10, "start": "100"},
+        {"pid": 10, "exe": "/usr/bin/conmon", "ppid": 0, "start": "90"},
+        {"pid": 21, "exe": "/usr/bin/rustfs", "ppid": 20, "start": "120"},
+        {"pid": 20, "exe": "/usr/bin/conmon", "ppid": 0, "start": "110"},
+    ]
+    linux = _make_linux(tmp_path, processes, name="r14-contradiction")
+    before_runner = FakeRunner()
+    before_runner.networks = [
+        {"id": NID_A, "name": "network-a"},
+        {"id": NID_B, "name": "network-b"},
+    ]
+    before_runner.add_container(CID_A)
+    before_runner.inspect_override[CID_A] = _inspect_entry(
+        CID_A, networks={"network-a": {"NetworkID": NID_A}},
+    )
+    before = _collect(linux, before_runner)
+    validate_r14_observation(
+        before, stage="BASELINE",
+        control_container_id=CID_A,
+        control_network_id=NID_A,
+        control_volume_name="volume-a",
+        linux=linux,
+    )
+
+    after_runner = FakeRunner()
+    after_runner.networks = [
+        {"id": NID_A, "name": "network-a"},
+        {"id": NID_B, "name": "network-b"},
+    ]
+    after_runner.add_container(CID_A)
+    after_runner.inspect_override[CID_A] = _inspect_entry(
+        CID_A, networks={"network-a": {"NetworkID": NID_A}},
+    )
+    after_runner.add_container(CID_B)
+    after_runner.inspect_override[CID_B] = _inspect_entry(
+        CID_B, pid=21, conmon_pid=20,
+        networks={"network-other": {"NetworkID": NID_B}},
+    )
+    after = _collect(linux, after_runner)
+    assert _omission_map(after) == {"NETWORK_CONTRADICTION": 1}
+    assert after["coverage"] == "PARTIAL"
+    service_links = [
+        link for link in _links(after, "NETWORK_MEMBERSHIP")
+        if link["container_id"] == CID_B
+    ]
+    assert len(service_links) == 1
+    assert service_links[0]["status"] == "AMBIGUOUS"
+    assert service_links[0]["reason_code"] == "NETWORK_CONTRADICTION"
+
+    with pytest.raises(RuntimeError) as caught:
+        assert_r14_podman_audit_detection(
+            before, after,
+            new_container_id=CID_B,
+            control_container_id=CID_A,
+            control_network_id=NID_A,
+            control_volume_name="volume-a",
+            new_network_id=NID_B,
+            new_volume_name="volume-a",
+            before_linux=linux,
+            after_linux=linux,
+        )
+    assert not isinstance(caught.value, AssertionError)
+    assert not isinstance(caught.value, fixture_lifecycle.FixtureLifecycleError)
+    assert caught.value.args == ("R14_OBSERVATION_INCONCLUSIVE",)
+    context = caught.value.r14_context
+    assert context["stage"] == "FINAL"
+    assert context["target_code"] == "INCONCLUSIVE_OBSERVATION"
+    assert context["reason_code"] == "NETWORK_CONTRADICTION"
+    assert context["omissions"] == [
+        {"reason_code": "NETWORK_CONTRADICTION", "count": 1}
+    ]
+
+
 def test_r14_accepts_relationship_only_partial_and_rejects_bad_queries(tmp_path):
     processes = [
         {"pid": 11, "exe": "/usr/bin/rustfs", "ppid": 10, "start": "100"},
@@ -1965,8 +2409,7 @@ def test_collector_additional_failure_and_projection_branches(tmp_path):
         assert expected in _omission_map(obs)
         assert obs["containers"][0]["relationships_complete"] is False
 
-    # Malformed network memberships, contradictions, duplicate resolution and
-    # malformed mounts.
+    # Malformed network memberships, contradictory resolution and malformed mounts.
     runner = FakeRunner()
     runner.add_container(CID_A)
     runner.networks = [
@@ -2015,7 +2458,16 @@ def test_collector_additional_failure_and_projection_branches(tmp_path):
         },
     )
     obs = _collect(linux, runner)
-    assert "DUPLICATE_ID" in _omission_map(obs)
+    assert "NETWORK_CONTRADICTION" in _omission_map(obs)
+    assert "DUPLICATE_ID" not in _omission_map(obs)
+    assert obs["containers"][0]["relationships_complete"] is False
+    assert obs["coverage"] == "PARTIAL"
+    contradiction_links = [
+        link for link in _links(obs, "NETWORK_MEMBERSHIP")
+        if link["status"] == "AMBIGUOUS"
+        and link["reason_code"] == "NETWORK_CONTRADICTION"
+    ]
+    assert len(contradiction_links) == 1
 
     # Missing NetworkID is malformed but key-name resolution still links.
     runner = FakeRunner()

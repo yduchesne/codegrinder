@@ -1534,7 +1534,8 @@ recovery remain planned for FIXTURE-07-C/D and FIXTURE-08.
 executable_resolver=None, monotonic=None)` validates the Linux observation and
 bounded positive limits (no larger than the defaults: 15,000 elapsed
 milliseconds, 128 records per resource kind, 512 links, 8 MiB aggregate command
-bytes, 1 MiB per command and 1 MiB compact-JSON output) before any Podman call.
+bytes, 1 MiB combined stdout-and-stderr bytes per command and 1 MiB compact-JSON
+output) before any Podman call.
 Only a successful executable lookup that finds no local `podman` executable is
 reported as `runtime=ABSENT`, `coverage=NOT_APPLICABLE`, empty
 Podman/helper/link records and unchanged Linux coverage without spawning a
@@ -1556,9 +1557,10 @@ json`, `network ls --no-trunc --format json`, `volume ls --format json` and
 `container inspect --format json <full-id>` for at most the retained container
 limit through the existing minimal-environment, deadline-based runner (with a
 typed output-bound subclass preserving provider handling). That shared runner
-bounds stdout and stderr while draining them, kills and reaps the process
-group on the first stream overflow or deadline expiry, and never spools raw
-output to temporary files. Raw stdout, stderr,
+bounds stdout and stderr individually while draining them and, when the
+collector selects its command bound, enforces the combined stdout-and-stderr
+total; it kills and reaps the process group on the first overflow or deadline
+expiry, and never spools raw output to temporary files. Raw stdout, stderr,
 inspect objects, names, labels, port numbers, paths, images, configuration,
 environments, creation times, sockets and API access are discarded after
 projection. Whole JSON arrays and full 64-hex container/network IDs are

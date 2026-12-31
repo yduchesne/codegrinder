@@ -3422,6 +3422,85 @@ def test_runner_overflow_terminates_process_group_descendant(tmp_path):
     _assert_process_reaped(child_pid)
 
 
+def test_runner_enforces_combined_total_output_exact_and_overflow(tmp_path):
+    runner = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh", max_output_bytes=16,
+        max_total_output_bytes=12,
+    )
+    exact = runner.run(
+        ["-c", "printf 123456; printf abcdef >&2"],
+        deadline=time.monotonic() + 5,
+    )
+    assert exact.returncode == 0
+    assert exact.stdout == b"123456"
+    assert exact.stderr == b"abcdef"
+
+    pid_path = tmp_path / "child.pid"
+    script = (
+        'echo $$ > "$1"; '
+        'printf secret9c1; printf secret9c2 >&2; sleep 5'
+    )
+    started = time.monotonic()
+    with pytest.raises(fixture_podman._PodmanOutputLimit) as caught:
+        runner.run(
+            ["-c", script, "sh", str(pid_path)],
+            deadline=time.monotonic() + 3.0,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0
+    assert str(caught.value) == "command output exceeded its bound"
+    for sentinel in ("secret9c1", "secret9c2"):
+        assert sentinel not in str(caught.value)
+        assert sentinel not in repr(caught.value)
+    _assert_process_reaped(_read_recorded_pid(pid_path))
+
+
+def test_runner_total_output_bound_preserves_timeout_and_provider_default(
+    tmp_path,
+):
+    pid_path = tmp_path / "child.pid"
+    runner = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh", max_output_bytes=16,
+        max_total_output_bytes=12,
+    )
+    started = time.monotonic()
+    with pytest.raises(fixture_podman._PodmanTimeout):
+        runner.run(
+            ["-c", 'echo $$ > "$1"; printf x; sleep 5', "sh", str(pid_path)],
+            deadline=time.monotonic() + 0.4,
+        )
+    assert time.monotonic() - started < 3.0
+    _assert_process_reaped(_read_recorded_pid(pid_path))
+
+    provider_default = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh", max_output_bytes=4,
+    )
+    result = provider_default.run(
+        ["-c", "printf abcd; printf efgh >&2"],
+        deadline=time.monotonic() + 5,
+    )
+    assert result.returncode == 0
+    assert result.stdout == b"abcd"
+    assert result.stderr == b"efgh"
+
+
+@pytest.mark.parametrize("bad_total", [0, -1, True, "12", 12.0])
+def test_runner_rejects_invalid_total_output_bound_before_launch(
+    tmp_path, bad_total,
+):
+    marker = tmp_path / "launched"
+    runner = fixture_podman.SubprocessPodmanRunner(
+        executable="/bin/sh", max_total_output_bytes=bad_total,
+    )
+    with pytest.raises(fixture_podman._PodmanError) as caught:
+        runner.run(
+            ["-c", 'printf launched > "$1"', "sh", str(marker)],
+            deadline=time.monotonic() + 5,
+        )
+    assert str(caught.value) == "invalid total output bound"
+    assert not marker.exists()
+
+
 def test_runner_never_spools_output_to_temporary_files(monkeypatch):
     import tempfile
 

@@ -157,14 +157,21 @@ class SubprocessPodmanRunner:
         executable: str = "podman",
         clock: Callable[[], float] = time.monotonic,
         max_output_bytes: int = _MAX_COMMAND_OUTPUT,
+        max_total_output_bytes: int | None = None,
     ):
         self._executable = executable
         self._clock = clock
         self._max_output = max_output_bytes
+        self._max_total_output = max_total_output_bytes
 
     def run(self, argv: Sequence[str], *, deadline: float) -> PodmanResult:
         if not argv or any(type(item) is not str or not item for item in argv):
             raise _PodmanError("invalid command vector")
+        max_total = self._max_total_output
+        if max_total is not None and (
+            type(max_total) is not int or max_total <= 0
+        ):
+            raise _PodmanError("invalid total output bound")
         try:
             started = float(self._clock())
             deadline_value = float(deadline)
@@ -230,8 +237,13 @@ class SubprocessPodmanRunner:
                     raise _PodmanError("command output could not be read") from None
                 for key, _ in events:
                     buffer = states[key.fd]
-                    allowance = self._max_output - len(buffer) + 1
-                    request = max(1, min(self._READ_CHUNK, allowance))
+                    other = states[stderr_fd if key.fd == stdout_fd else stdout_fd]
+                    stream_allowance = self._max_output - len(buffer) + 1
+                    request = max(1, min(self._READ_CHUNK, stream_allowance))
+                    if max_total is not None:
+                        combined = len(buffer) + len(other)
+                        combined_allowance = max_total - combined + 1
+                        request = max(1, min(request, combined_allowance))
                     try:
                         chunk = os.read(key.fd, request)
                     except BlockingIOError:
@@ -248,6 +260,13 @@ class SubprocessPodmanRunner:
                         open_streams -= 1
                         continue
                     if len(buffer) + len(chunk) > self._max_output:
+                        raise _PodmanOutputLimit(
+                            "command output exceeded its bound"
+                        )
+                    if (
+                        max_total is not None
+                        and len(buffer) + len(chunk) + len(other) > max_total
+                    ):
                         raise _PodmanOutputLimit(
                             "command output exceeded its bound"
                         )
