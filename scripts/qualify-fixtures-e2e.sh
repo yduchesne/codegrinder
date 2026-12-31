@@ -60,6 +60,10 @@ required_tests=(
   "tests/test_fixture_verify_e2e.py::test_p27_public_standalone_owned_lifecycle_and_noninterference"
   "tests/test_fixture_verify_e2e.py::test_p28_public_cancellation_crash_reconciliation_refusals"
   "tests/test_fixture_verify_e2e.py::test_p29_public_fail_closed_guards_and_secret_free_diagnostics"
+  "tests/test_fixture_verify_e2e.py::test_c30_fixture_free_attempt_capture"
+  "tests/test_fixture_verify_e2e.py::test_c31_fixture_attempt_capture"
+  "tests/test_fixture_verify_e2e.py::test_c32_capture_restart_and_second_interruption"
+  "tests/test_fixture_verify_e2e.py::test_c33_capture_evidence_refusals"
 )
 
 fail() {

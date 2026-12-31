@@ -69,6 +69,10 @@ REQUIRED_CASE_NAMES = (
     "test_p27_public_standalone_owned_lifecycle_and_noninterference",
     "test_p28_public_cancellation_crash_reconciliation_refusals",
     "test_p29_public_fail_closed_guards_and_secret_free_diagnostics",
+    "test_c30_fixture_free_attempt_capture",
+    "test_c31_fixture_attempt_capture",
+    "test_c32_capture_restart_and_second_interruption",
+    "test_c33_capture_evidence_refusals",
 )
 REQUIRED_NODE_IDS = tuple(
     f"tests/test_fixture_verify_e2e.py::{name}" for name in REQUIRED_CASE_NAMES
@@ -337,6 +341,84 @@ def test_reporter_rejects_an_empty_required_set(tmp_path):
     _write_junit(junit, [(NAME_ONE, "pass", 1.0)])
     with pytest.raises(report.ReportError):
         report.read_outcomes(junit, ())
+
+
+def test_33_case_registry_is_required_unique_and_rejects_every_nonpass_state(
+    tmp_path,
+):
+    script = (ROOT / "scripts" / "qualify-fixtures-e2e.sh").read_text()
+    assert len(REQUIRED_NODE_IDS) == 33
+    assert len(set(REQUIRED_NODE_IDS)) == 33
+    for node in REQUIRED_NODE_IDS:
+        assert script.count(f'"{node}"') == 1
+    junit = tmp_path / "junit.xml"
+    _write_real_junit(junit, None)
+    outcomes, duplicates = report.read_outcomes(junit, REQUIRED_NODE_IDS)
+    assert len(outcomes) == 33 and duplicates == set()
+    receipts = report.build_receipts(
+        REQUIRED_NODE_IDS, outcomes, duplicates, 0, {},
+    )
+    assert len(receipts) == 33
+    assert report.gate_passed(receipts, 0)
+    for status in ("skip", "xfail", "error", "fail"):
+        bad = tmp_path / f"junit-{status}.xml"
+        first = REQUIRED_CASE_NAMES[0]
+        cases = [
+            (name, status if name == first else "pass", 0.1)
+            for name in REQUIRED_CASE_NAMES
+        ]
+        _write_junit(bad, cases)
+        bad_outcomes, bad_duplicates = report.read_outcomes(bad, REQUIRED_NODE_IDS)
+        bad_receipts = report.build_receipts(
+            REQUIRED_NODE_IDS, bad_outcomes, bad_duplicates, 1, {},
+        )
+        assert len(bad_receipts) == 33
+        assert bad_receipts[0].status == status
+        assert not report.gate_passed(bad_receipts, 1)
+        assert not report.gate_passed(bad_receipts, 0)
+    duplicate = tmp_path / "junit-duplicate.xml"
+    cases = [
+        (REQUIRED_CASE_NAMES[0], "pass", 0.1),
+        *[(name, "pass", 0.1) for name in REQUIRED_CASE_NAMES],
+    ]
+    _write_junit(duplicate, cases)
+    dup_outcomes, dup_duplicates = report.read_outcomes(duplicate, REQUIRED_NODE_IDS)
+    assert dup_duplicates == {REQUIRED_NODE_IDS[0]}
+    dup_receipts = report.build_receipts(
+        REQUIRED_NODE_IDS, dup_outcomes, dup_duplicates, 0, {},
+    )
+    assert dup_receipts[0].status == "duplicate"
+    assert not report.gate_passed(dup_receipts, 0)
+    missing = tmp_path / "junit-missing.xml"
+    _write_junit(missing, [(REQUIRED_CASE_NAMES[0], "pass", 0.1)])
+    missing_outcomes, missing_duplicates = report.read_outcomes(
+        missing, REQUIRED_NODE_IDS,
+    )
+    missing_receipts = report.build_receipts(
+        REQUIRED_NODE_IDS, missing_outcomes, missing_duplicates, 0, {},
+    )
+    assert sum(item.status == "not-run" for item in missing_receipts) == 32
+    assert not report.gate_passed(missing_receipts, 0)
+
+
+def test_reporter_preserves_earlier_unrelated_receipt_evidence(tmp_path):
+    evidence = _protocol_dir(tmp_path, "evidence")
+    earlier = evidence / "earlier.json"
+    earlier.write_text('{"sentinel":"earlier"}\n', encoding="utf-8")
+    earlier.chmod(0o600)
+    earlier_bytes = earlier.read_bytes()
+    diagnostics_dir = tmp_path / "diagnostics"
+    diagnostics_dir.mkdir(mode=0o700)
+    diagnostics_dir.chmod(0o700)
+    junit = tmp_path / "junit.xml"
+    _write_junit(junit, [(NAME_ONE, "pass", 1.0)])
+    assert report.main([
+        "--diagnostics", str(diagnostics_dir),
+        str(evidence), str(junit), "0", NODE_ONE,
+    ]) == 0
+    assert earlier.read_bytes() == earlier_bytes
+    assert earlier.stat().st_mode & 0o077 == 0
+    assert json.loads((evidence / "case-01.json").read_text())["status"] == "pass"
 
 
 def test_reporter_cli_retains_safe_diagnostics_and_never_copies_junit_text(
@@ -927,7 +1009,7 @@ def test_29_case_report_classifies_agent_receipt_outcomes(
     reason_code,
 ):
     script = (ROOT / "scripts" / "qualify-fixtures-e2e.sh").read_text()
-    assert len(REQUIRED_NODE_IDS) == 29
+    assert len(REQUIRED_NODE_IDS) == 33
     for node in REQUIRED_NODE_IDS:
         assert f'"{node}"' in script
     evidence = _protocol_dir(tmp_path, f"evidence-{label}")
@@ -948,7 +1030,7 @@ def test_29_case_report_classifies_agent_receipt_outcomes(
     receipts = report.build_receipts(
         REQUIRED_NODE_IDS, outcomes, duplicates, aggregate_exit, parsed,
     )
-    assert len(receipts) == 29
+    assert len(receipts) == 33
     assert report.classify_gate(receipts, aggregate_exit) == (
         report.GateClassification(outcome, reason_code)
     )
@@ -969,9 +1051,9 @@ def test_29_case_report_classifies_agent_receipt_outcomes(
         "classification-read", "--file", str(classification),
     ]) == 0
     assert capsys.readouterr().out.strip() == f"{outcome} {reason_code}"
-    assert len(list(evidence.glob("case-*.json"))) == 29
+    assert len(list(evidence.glob("case-*.json"))) == 33
     summary = json.loads((evidence / "summary.json").read_text(encoding="utf-8"))
-    assert len(summary) == 29
+    assert len(summary) == 33
     if failing is not None:
         index = REQUIRED_CASE_NAMES.index(failing) + 1
         receipt = json.loads(
@@ -1888,10 +1970,10 @@ def test_gate_script_success_writes_pass_result_exit_zero(tmp_path):
     assert pytest_marker.exists()
     names = {item.name for item in artifact.iterdir()}
     assert "summary.json" in names
-    expected_cases = {f"case-{index:02d}.json" for index in range(1, 30)}
+    expected_cases = {f"case-{index:02d}.json" for index in range(1, 34)}
     assert expected_cases <= names
     summary = json.loads((artifact / "summary.json").read_text(encoding="utf-8"))
-    assert len(summary) == 29
+    assert len(summary) == 33
     assert all(item["status"] == "pass" for item in summary)
     oracle = check_artifacts.result(artifact, 0)
     assert oracle["status"] == "VALID"
@@ -1938,7 +2020,7 @@ def test_gate_script_zero_exit_report_write_failure_is_nonzero_without_report(tm
         assert "case-01.json" in {item.name for item in artifact.iterdir()}
         assert "summary.json" in {item.name for item in artifact.iterdir()}
         summary = json.loads((artifact / "summary.json").read_text(encoding="utf-8"))
-        assert len(summary) == 29
+        assert len(summary) == 33
         assert all(item["status"] == "pass" for item in summary)
         assert not (artifact / "result.json").exists()
         assert check_artifacts.result(artifact, 0)["status"] == "ABSENT"
@@ -3336,7 +3418,7 @@ def test_29_case_report_classifies_native_evidence_outcomes(
     receipts = report.build_receipts(
         REQUIRED_NODE_IDS, outcomes, duplicates, 1, parsed,
     )
-    assert len(receipts) == 29
+    assert len(receipts) == 33
     assert report.classify_gate(receipts, 1) == (
         report.GateClassification(outcome, reason_code)
     )
@@ -3694,7 +3776,7 @@ def test_29_case_failed_helper_ids_classify_unknown_and_retain_private_report(
     receipts = report.build_receipts(
         REQUIRED_NODE_IDS, outcomes, duplicates, 1, parsed,
     )
-    assert len(receipts) == 29
+    assert len(receipts) == 33
     assert report.classify_gate(receipts, 1) == report.GateClassification(
         "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
     )
@@ -3837,7 +3919,7 @@ def test_29_case_reporter_classifies_helper_failure_vs_independent_evidence(
     receipts = report.build_receipts(
         REQUIRED_NODE_IDS, outcomes, duplicates, 1, parsed,
     )
-    assert len(receipts) == 29
+    assert len(receipts) == 33
     assert report.classify_gate(receipts, 1) == report.GateClassification(*expected)
     work = _protocol_dir(tmp_path, f"classify-work-{label}")
     classification = work / "classification.json"
@@ -4162,7 +4244,7 @@ def test_29_case_incomplete_host_witness_stays_unknown(tmp_path, capsys, failing
     receipts = report.build_receipts(
         REQUIRED_NODE_IDS, outcomes, duplicates, 1, parsed,
     )
-    assert len(receipts) == 29
+    assert len(receipts) == 33
     assert report.classify_gate(receipts, 1) == report.GateClassification(
         "UNKNOWN", "GATE_RESULT_UNCLASSIFIED",
     )
@@ -6533,8 +6615,8 @@ def test_public_invocation_does_not_change_signal_or_environment_classification(
         "ENVIRONMENT_FAILURE", "GATE_PREREQUISITE_FAILED",
     )
     # Existing 29-case registration remains complete and unique.
-    assert len(REQUIRED_CASE_NAMES) == 29
-    assert len(set(REQUIRED_CASE_NAMES)) == 29
+    assert len(REQUIRED_CASE_NAMES) == 33
+    assert len(set(REQUIRED_CASE_NAMES)) == 33
 
 
 def test_reporter_and_plugin_retain_current_plan_stop_privately_non_pass(

@@ -10,11 +10,12 @@ import json
 import re
 import subprocess
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any, NoReturn
 
 from .interfaces import CodingResult
 from . import (
-    base_reconciliation, blocker_handler, coding_recovery, config_history, hosted_ci, merge_execution,
+    attempt_observation, base_reconciliation, blocker_handler, coding_recovery, config_history, hosted_ci, merge_execution,
     parallel_review, protocol_retry, provider_backoff, publication, verification_recovery, roadmap_suspension,
 )
 from .coding_reports import CodingReportError, verified_report
@@ -1409,6 +1410,482 @@ class RecoveryCoordinator:
                          state=entry.get("stage", ""), disposition="SUCCEEDED")
         return True
 
+    def _observation_attempt_targets(self, pid: str) -> list[dict[str, str]]:
+        return [{"kind": "WORKTREE", "path": str(self.c.wt(pid))}]
+
+    def _observation_artifact_dir(self, pid: str) -> Path:
+        work_name = (
+            self.c._work_name(pid)
+            if hasattr(self.c, "_work_name") else pid
+        )
+        return Path(self.c.state_dir) / "artifacts" / work_name
+
+    def _observation_check_locations(
+        self, pid: str, attempt_id: str,
+    ) -> tuple[dict[int, dict], str | None]:
+        """Return per-check observation metadata from marker/manifest sources."""
+        checks: dict[int, dict] = {}
+        record = self.c.state.get("prs", {}).get(pid, {}).get("execution")
+        marker = record.get(attempt_observation.MARKER_KEY) if isinstance(record, dict) else None
+        stage = record.get("stage") if isinstance(record, dict) else None
+        if marker is not None and isinstance(stage, str):
+            try:
+                validated = attempt_observation.validate_marker(
+                    marker, state_dir=self.c.state_dir, pr_id=pid,
+                    stage=stage, attempt_id=attempt_id,
+                )
+            except (ValueError, TypeError):
+                validated = None
+            if validated is not None:
+                for key, value in validated.get("checks", {}).items():
+                    index = int(key)
+                    checks[index] = {
+                        "baseline": value.get("baseline"),
+                        "final": value.get("final"),
+                        "launched": value.get("launched", False),
+                    }
+        manifest_worktree: str | None = None
+        try:
+            from .fixture_verify import MANIFEST_NAME, _read_json
+
+            manifest_path = (
+                self._observation_artifact_dir(pid) / f"verify-{attempt_id}" /
+                MANIFEST_NAME
+            )
+            if manifest_path.exists() and not manifest_path.is_symlink():
+                manifest = _read_json(manifest_path, 1024 * 1024)
+                observation = manifest.get("observation")
+                if observation is not None:
+                    state_dir, checked = attempt_observation.validate_manifest_observation(
+                        manifest_path, observation,
+                    )
+                    if state_dir == Path(self.c.state_dir).resolve():
+                        manifest_worktree = manifest.get("worktree")
+                        manifest_checks = manifest.get("checks")
+                        for key, value in checked.get("checks", {}).items():
+                            index = int(key)
+                            entry = checks.setdefault(index, {
+                                "baseline": None, "final": None, "launched": False,
+                            })
+                            if value.get("baseline") is not None:
+                                if (
+                                    entry.get("baseline") is not None
+                                    and entry["baseline"] != value["baseline"]
+                                ):
+                                    entry["conflict"] = True
+                                entry["baseline"] = value["baseline"]
+                            if value.get("final") is not None:
+                                entry["final"] = value["final"]
+                            if value.get("launched"):
+                                entry["launched"] = True
+                        if isinstance(manifest_checks, list):
+                            for position, item in enumerate(manifest_checks):
+                                if not isinstance(item, dict):
+                                    continue
+                                metadata = item.get("metadata_path")
+                                if not isinstance(metadata, str):
+                                    continue
+                                try:
+                                    from . import check_artifacts
+
+                                    base = Path(metadata).with_suffix("")
+                                    check_dir = check_artifacts.path_for(base)
+                                except Exception:
+                                    continue
+                                checks.setdefault(position, {
+                                    "baseline": None, "final": None, "launched": False,
+                                })["directory"] = str(check_dir)
+        except Exception:
+            pass
+        # Also notice published-but-unpinned check baselines in the directory.
+        try:
+            directory = attempt_observation.evidence_directory(
+                self.c.state_dir, pid, attempt_id, create=False,
+            )
+            if directory.exists() and not directory.is_symlink():
+                for item in directory.iterdir():
+                    match = re.fullmatch(
+                        r"check-([0-9]{1,12})-(?:baseline|final|recovery-final|comparison)\.json",
+                        item.name,
+                    )
+                    if match:
+                        checks.setdefault(int(match.group(1)), {
+                            "baseline": None, "final": None, "launched": False,
+                        })
+        except Exception:
+            pass
+        return checks, manifest_worktree
+
+    def _observation_check_directory(
+        self, pid: str, attempt_id: str, index: int, entry: dict,
+    ) -> Path:
+        directory = entry.get("directory")
+        if isinstance(directory, str):
+            return Path(directory)
+        from . import check_artifacts
+
+        base = (
+            self._observation_artifact_dir(pid) / f"verify-{attempt_id}" /
+            f"check-{index}"
+        )
+        return check_artifacts.path_for(base)
+
+    def _reconcile_one_observation_slot(
+        self,
+        pid: str,
+        attempt_id: str,
+        identity: dict,
+        *,
+        check_index: int | None,
+        baseline_pin: object,
+        final_pin_hint: object,
+        launched: bool,
+        targets: list[dict[str, str]],
+        target_error: bool,
+    ) -> None:
+        baseline_name = attempt_observation.attempt_name("baseline", check_index)
+        final_name = attempt_observation.attempt_name("final", check_index)
+        recovery_name = attempt_observation.attempt_name("recovery-final", check_index)
+        comparison_name = attempt_observation.attempt_name("comparison", check_index)
+        is_attempt = check_index is None
+
+        def incomplete(filename: str, code: str) -> None:
+            try:
+                attempt_observation.write_incomplete(
+                    self.c.state_dir, identity, filename, code,
+                )
+            except Exception:
+                pass
+
+        baseline_result = None
+        baseline_error: str | None = None
+        try:
+            baseline_result = attempt_observation.read_snapshot(
+                self.c.state_dir, identity, baseline_name,
+                expected_phases={attempt_observation.PHASE_BASELINE},
+            )
+        except attempt_observation.ObservationError:
+            baseline_result = None
+            baseline_error = "BASELINE_INVALID"
+        except Exception:
+            baseline_result = None
+            baseline_error = "BASELINE_INVALID"
+        if baseline_result is None:
+            if baseline_error is not None:
+                incomplete(baseline_name, baseline_error)
+            else:
+                try:
+                    raw = attempt_observation._read_private_file(
+                        self.c.state_dir, identity, baseline_name,
+                        limit=attempt_observation.MAX_SNAPSHOT_BYTES,
+                    )
+                except Exception:
+                    raw = None
+                if raw is not None:
+                    incomplete(baseline_name, "BASELINE_PIN_MISSING")
+                else:
+                    incomplete(baseline_name, "BASELINE_MISSING")
+            if is_attempt:
+                return
+            # A check baseline missing/unpinned still has no comparison or final.
+            try:
+                if attempt_observation.read_incomplete(
+                    self.c.state_dir, identity, final_name,
+                ) is None and not launched:
+                    incomplete(final_name, "CHECK_NOT_STARTED")
+            except Exception:
+                pass
+            return
+        baseline_value, actual_baseline_pin = baseline_result
+        assert isinstance(baseline_value, dict)
+        if baseline_pin is None:
+            incomplete(baseline_name, "BASELINE_PIN_MISSING")
+            return
+        try:
+            expected_baseline = attempt_observation._pin(baseline_pin)
+        except attempt_observation.ObservationError:
+            incomplete(baseline_name, "BASELINE_PIN_INVALID")
+            return
+        if expected_baseline != actual_baseline_pin:
+            incomplete(baseline_name, "BASELINE_PIN_INVALID")
+            return
+
+        final_value = None
+        actual_final_pin = None
+        final_phase_name = None
+        final_result = None
+        try:
+            final_result = attempt_observation.read_snapshot(
+                self.c.state_dir, identity, final_name,
+                expected_phases={attempt_observation.PHASE_FINAL},
+            )
+        except attempt_observation.ObservationError:
+            incomplete(final_name, "FINAL_INVALID")
+            return
+        except Exception:
+            incomplete(final_name, "FINAL_INVALID")
+            return
+        if final_result is not None:
+            final_value, actual_final_pin = final_result
+            final_phase_name = final_name
+            if final_pin_hint is not None:
+                try:
+                    expected_final = attempt_observation._pin(final_pin_hint)
+                except attempt_observation.ObservationError:
+                    incomplete(final_name, "FINAL_PIN_INVALID")
+                    return
+                if expected_final != actual_final_pin:
+                    incomplete(final_name, "FINAL_PIN_INVALID")
+                    return
+        else:
+            if final_pin_hint is not None:
+                incomplete(final_name, "FINAL_MISSING")
+                return
+            try:
+                recovery_result = attempt_observation.read_snapshot(
+                    self.c.state_dir, identity, recovery_name,
+                    expected_phases={attempt_observation.PHASE_RECOVERY_FINAL},
+                )
+            except attempt_observation.ObservationError:
+                incomplete(recovery_name, "RECOVERY_FINAL_INVALID")
+                return
+            except Exception:
+                incomplete(recovery_name, "RECOVERY_FINAL_INVALID")
+                return
+            if recovery_result is not None:
+                final_value, actual_final_pin = recovery_result
+                final_phase_name = recovery_name
+            else:
+                if not launched and not is_attempt:
+                    incomplete(final_name, "CHECK_NOT_STARTED")
+                    return
+                if target_error:
+                    incomplete(recovery_name, "TARGET_MISMATCH")
+                    return
+                if not attempt_observation.snapshot_targets_match(
+                    baseline_value, targets,
+                ):
+                    incomplete(recovery_name, "TARGET_MISMATCH")
+                    return
+                try:
+                    actual_final_pin, _envelope = (
+                        attempt_observation.capture_and_write_snapshot(
+                            self.c.state_dir, identity, recovery_name,
+                            attempt_observation.PHASE_RECOVERY_FINAL, targets,
+                        )
+                    )
+                    final_read = attempt_observation.read_snapshot(
+                        self.c.state_dir, identity, recovery_name,
+                        expected_phases={attempt_observation.PHASE_RECOVERY_FINAL},
+                    )
+                    if final_read is None:
+                        raise attempt_observation.ObservationError(
+                            "RECOVERY_FINAL_INVALID",
+                        )
+                    final_value, _pin = final_read
+                    final_phase_name = recovery_name
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except attempt_observation.ObservationError as exc:
+                    incomplete(recovery_name, exc.code)
+                    return
+                except Exception:
+                    incomplete(recovery_name, "RECOVERY_FINAL_INVALID")
+                    return
+        if final_value is None or actual_final_pin is None or final_phase_name is None:
+            return
+
+        comparison_path = None
+        try:
+            directory = attempt_observation.evidence_directory(
+                self.c.state_dir, pid, attempt_id, create=False,
+            )
+            comparison_path = directory / comparison_name
+        except Exception:
+            comparison_path = None
+        if comparison_path is not None and (
+            comparison_path.exists() or comparison_path.is_symlink()
+        ):
+            try:
+                attempt_observation.read_comparison(
+                    self.c.state_dir, identity, comparison_name,
+                    baseline_value, actual_baseline_pin,
+                    final_value, actual_final_pin,
+                )
+            except attempt_observation.ObservationError as exc:
+                code = (
+                    "COMPARISON_PIN_MISMATCH"
+                    if exc.code == "COMPARISON_PIN_MISMATCH"
+                    else "COMPARISON_INVALID"
+                )
+                incomplete(comparison_name, code)
+            except Exception:
+                incomplete(comparison_name, "COMPARISON_INVALID")
+            return
+        if attempt_observation.read_incomplete(
+            self.c.state_dir, identity, comparison_name,
+        ) is not None:
+            return
+        try:
+            attempt_observation.publish_comparison(
+                self.c.state_dir, identity, comparison_name,
+                baseline_name, final_phase_name,
+                baseline_pin=actual_baseline_pin, final_pin=actual_final_pin,
+            )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except attempt_observation.ObservationError as exc:
+            incomplete(comparison_name, exc.code)
+        except Exception:
+            incomplete(comparison_name, "COMPARISON_INVALID")
+
+    def _reconcile_attempt_observations(self) -> None:
+        """Finish bounded observations for current covered attempts only."""
+        pending: list[tuple[str, dict, dict, dict]] = []
+        for pr in self.c.config["prs"]:
+            pid = pr["id"]
+            entry = self.c.state.get("prs", {}).get(pid)
+            record = entry.get("execution") if isinstance(entry, dict) else None
+            if not isinstance(record, dict):
+                continue
+            if record.get("stage") not in attempt_observation.COVERED_STAGES:
+                continue
+            marker = record.get(attempt_observation.MARKER_KEY)
+            if not isinstance(marker, dict):
+                continue
+            attempt_id = record.get("id")
+            stage = record.get("stage")
+            if not isinstance(attempt_id, str) or not isinstance(stage, str):
+                continue
+            try:
+                directory = attempt_observation.evidence_directory(
+                    self.c.state_dir, pid, attempt_id, create=False,
+                )
+                has_evidence = directory.exists() or directory.is_symlink()
+            except (ValueError, TypeError):
+                has_evidence = True
+            baseline = marker.get("baseline") or marker.get("baseline_pin")
+            if baseline is None and not has_evidence:
+                # Admission marker only: no baseline pin or evidence was ever
+                # published, so there is no unfinished capture to reconcile.
+                continue
+            pending.append((pid, record, marker, {"attempt_id": attempt_id}))
+        if not pending:
+            return
+        lock_path = Path(self.c.state_dir) / "runner.lock"
+        if lock_path.exists() or lock_path.is_symlink():
+            try:
+                from . import runner_lock
+
+                runner_lock.require(self.c.state_dir)
+            except Exception as exc:
+                from .engine import StopWorkflow
+
+                raise StopWorkflow(
+                    f"{attempt_observation.LOCK_CODE}: {exc}"
+                ) from None
+        for pid, record, marker, info in pending:
+            attempt_id = info["attempt_id"]
+            stage = record.get("stage")
+            if not isinstance(stage, str):
+                continue
+            try:
+                validated = attempt_observation.validate_marker(
+                    marker, state_dir=self.c.state_dir, pr_id=pid,
+                    stage=stage, attempt_id=attempt_id,
+                )
+            except (ValueError, TypeError):
+                try:
+                    lenient = attempt_observation.validate_marker_lenient(marker)
+                    identity = attempt_observation._identity({
+                        "workflow_digest": lenient["workflow_digest"],
+                        "nonce": lenient["nonce"],
+                        "pr_id": pid,
+                        "stage": stage,
+                        "attempt_id": attempt_id,
+                        "check_index": None,
+                    })
+                except Exception:
+                    continue
+                try:
+                    attempt_observation.write_incomplete(
+                        self.c.state_dir, identity,
+                        attempt_observation.attempt_name("baseline"),
+                        "MARKER_INVALID",
+                    )
+                except Exception:
+                    pass
+                continue
+            attempt_identity = attempt_observation.identity_from_marker(
+                self.c.state_dir, marker, pr_id=pid,
+                stage=stage, attempt_id=attempt_id,
+            )
+            targets = self._observation_attempt_targets(pid)
+            try:
+                self._reconcile_one_observation_slot(
+                    pid, attempt_id, attempt_identity,
+                    check_index=None,
+                    baseline_pin=validated.get("baseline"),
+                    final_pin_hint=validated.get("final"),
+                    launched=True,
+                    targets=targets,
+                    target_error=False,
+                )
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception:
+                pass
+            # Check-level observations, including fixture-aware worker captures.
+            try:
+                checks, manifest_worktree = self._observation_check_locations(
+                    pid, attempt_id,
+                )
+            except Exception:
+                checks, manifest_worktree = {}, None
+            for index in sorted(checks):
+                entry = checks[index]
+                if entry.get("conflict"):
+                    try:
+                        identity = attempt_observation.check_identity(
+                            attempt_identity, index,
+                        )
+                        attempt_observation.write_incomplete(
+                            self.c.state_dir, identity,
+                            attempt_observation.attempt_name("baseline", index),
+                            "BASELINE_PIN_INVALID",
+                        )
+                    except Exception:
+                        pass
+                    continue
+                try:
+                    identity = attempt_observation.check_identity(
+                        attempt_identity, index,
+                    )
+                except (ValueError, TypeError):
+                    continue
+                worktree = manifest_worktree or str(self.c.wt(pid))
+                directory = self._observation_check_directory(
+                    pid, attempt_id, index, entry,
+                )
+                check_targets = [
+                    {"kind": "WORKTREE", "path": worktree},
+                    {"kind": "CHECK_DIR", "path": str(directory)},
+                ]
+                try:
+                    self._reconcile_one_observation_slot(
+                        pid, attempt_id, identity,
+                        check_index=index,
+                        baseline_pin=entry.get("baseline"),
+                        final_pin_hint=entry.get("final"),
+                        launched=bool(entry.get("launched")),
+                        targets=check_targets,
+                        target_error=False,
+                    )
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except Exception:
+                    pass
+
     def reconcile(self) -> None:
         """No agent is invoked until all RUNNING attempts have been resolved."""
         try:
@@ -1419,6 +1896,7 @@ class RecoveryCoordinator:
             raise StopWorkflow(str(exc)) from None
         parked = roadmap_suspension.suspended(self.c)
         self._reconcile_workflow_fixtures()
+        self._reconcile_attempt_observations()
         for pr in self.c.config["prs"]:
             pid = pr["id"]
             ent = self.c.state["prs"].get(pid, {})

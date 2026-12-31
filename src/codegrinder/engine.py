@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from .atomic_store import atomic_json
-from . import runner_lock, fixture_selection, verify_runner
+from . import attempt_observation, runner_lock, fixture_selection, verify_runner
 from .roadmap import (
     parse_roadmap, roadmap_definition_sha256, roadmap_input_status, legacy_roadmap_definitions,
     check_command, is_host_only_check, validate_check_commands,
@@ -1081,6 +1081,10 @@ class DefaultOrchestrator:
             "launch_state": "NOT_STARTED", "process": None, "result": None,
             "recovery": None,
         }
+        if stage in attempt_observation.COVERED_STAGES:
+            record["attempt_observation"] = attempt_observation.new_marker(
+                self.state_dir,
+            )
         if roadmap_suspension.RETURN in ent:
             record["suspension_return"] = ent.pop(roadmap_suspension.RETURN)
         if effective_fixtures:
@@ -1144,6 +1148,368 @@ class DefaultOrchestrator:
             except RecoveryError as exc:
                 raise StopWorkflow(str(exc)) from exc
             self._update_attempt(pid, baseline=baseline, worktree=str(wt))
+
+    def _observation_record(self, pid: str) -> tuple[dict | None, dict | None]:
+        entry = self.state.get("prs", {}).get(pid)
+        record = entry.get("execution") if isinstance(entry, dict) else None
+        if not isinstance(record, dict) or record.get("status") != "RUNNING":
+            return None, None
+        stage = record.get("stage")
+        attempt_id = record.get("id")
+        if not isinstance(stage, str) or stage not in attempt_observation.COVERED_STAGES:
+            return None, None
+        if not isinstance(attempt_id, str) or not attempt_id:
+            return None, None
+        marker = record.get(attempt_observation.MARKER_KEY)
+        if marker is None:
+            return record, None  # legacy running attempt without observation marker
+        try:
+            attempt_observation.validate_marker(
+                marker, state_dir=self.state_dir, pr_id=pid,
+                stage=stage, attempt_id=attempt_id,
+            )
+        except (ValueError, TypeError):
+            return record, None
+        return record, marker
+
+    def _observation_identity(self, pid: str, check_index: int | None = None) -> dict | None:
+        record, marker = self._observation_record(pid)
+        if record is None or marker is None:
+            return None
+        try:
+            return attempt_observation.identity_from_marker(
+                self.state_dir, marker, pr_id=pid, stage=record["stage"],
+                attempt_id=record["id"], check_index=check_index,
+            )
+        except (ValueError, TypeError):
+            return None
+
+    def _replace_attempt_observation(self, pid: str, updated: dict) -> None:
+        record = self.entry(pid).get("execution")
+        if not isinstance(record, dict) or record.get("status") != "RUNNING":
+            raise StopWorkflow("ATTEMPT_NOT_RUNNING")
+        previous = record.get(attempt_observation.MARKER_KEY)
+        record[attempt_observation.MARKER_KEY] = updated
+        try:
+            self._save_attempt(pid)
+        except BaseException:
+            if previous is None:
+                record.pop(attempt_observation.MARKER_KEY, None)
+            else:
+                record[attempt_observation.MARKER_KEY] = previous
+            raise
+
+    def _record_observation_incomplete(
+        self, pid: str, filename: str, code: str, check_index: int | None = None,
+    ) -> None:
+        identity = self._observation_identity(pid, check_index)
+        if identity is None:
+            return
+        try:
+            attempt_observation.write_incomplete(
+                self.state_dir, identity, filename, code,
+            )
+        except Exception:
+            pass
+
+    def _capture_attempt_observation_baseline(self, pid: str, wt: Path) -> None:
+        record, marker = self._observation_record(pid)
+        if record is None or marker is None:
+            return
+        identity = self._observation_identity(pid)
+        if identity is None:
+            self._record_observation_incomplete(
+                pid, attempt_observation.attempt_name("baseline"),
+                "MARKER_INVALID",
+            )
+            raise StepExecutionError(
+                attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
+                "attempt observation identity is unavailable",
+            )
+        name = attempt_observation.attempt_name("baseline")
+        try:
+            pin, _envelope = attempt_observation.capture_and_write_snapshot(
+                self.state_dir, identity, name,
+                attempt_observation.PHASE_BASELINE,
+                [{"kind": "WORKTREE", "path": str(wt)}],
+            )
+            updated = attempt_observation.set_attempt_baseline_pin(marker, pin)
+            self._replace_attempt_observation(pid, updated)
+        except Exception:
+            self._record_observation_incomplete(
+                pid, name, "BASELINE_PERSIST_FAILED",
+            )
+            raise StepExecutionError(
+                attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
+                "attempt observation baseline could not be pinned",
+            ) from None
+
+    def _capture_attempt_observation_final(
+        self, pid: str, wt: Path, *, suppress_base: bool = False,
+    ) -> None:
+        record, marker = self._observation_record(pid)
+        if record is None or marker is None:
+            return
+        identity = self._observation_identity(pid)
+        if identity is None:
+            self._record_observation_incomplete(
+                pid, attempt_observation.attempt_name("final"), "MARKER_INVALID",
+            )
+            return
+        name = attempt_observation.attempt_name("final")
+        comparison_name = attempt_observation.attempt_name("comparison")
+        baseline_name = attempt_observation.attempt_name("baseline")
+        baseline_pin = marker.get("baseline") or marker.get("baseline_pin")
+        final_pin = None
+        try:
+            existing = attempt_observation.read_snapshot(
+                self.state_dir, identity, name,
+                expected_phases={attempt_observation.PHASE_FINAL},
+            )
+            if existing is None:
+                final_pin, _envelope = attempt_observation.capture_and_write_snapshot(
+                    self.state_dir, identity, name,
+                    attempt_observation.PHASE_FINAL,
+                    [{"kind": "WORKTREE", "path": str(wt)}],
+                )
+            else:
+                final_pin = existing[1]
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)) and not suppress_base:
+                raise
+            if isinstance(exc, Exception):
+                self._record_observation_incomplete(
+                    pid, name,
+                    attempt_observation._fixed_code(
+                        getattr(exc, "code", None), "FINAL_INVALID",
+                    ),
+                )
+            return
+        try:
+            updated = attempt_observation.set_attempt_final_pin(marker, final_pin)
+            self._replace_attempt_observation(pid, updated)
+        except Exception:
+            self._record_observation_incomplete(
+                pid, name, "FINAL_PERSIST_FAILED",
+            )
+            return
+        if baseline_pin is None:
+            self._record_observation_incomplete(
+                pid, comparison_name, "BASELINE_PIN_MISSING",
+            )
+            return
+        try:
+            baseline_result = attempt_observation.read_snapshot(
+                self.state_dir, identity, baseline_name,
+                expected_phases={attempt_observation.PHASE_BASELINE},
+            )
+            final_result = attempt_observation.read_snapshot(
+                self.state_dir, identity, name,
+                expected_phases={attempt_observation.PHASE_FINAL},
+            )
+            if baseline_result is None or final_result is None:
+                self._record_observation_incomplete(
+                    pid, comparison_name,
+                    "BASELINE_MISSING" if baseline_result is None else "FINAL_MISSING",
+                )
+                return
+            comparison_dir = attempt_observation.evidence_directory(
+                self.state_dir, pid, record["id"],
+            )
+            comparison_path = comparison_dir / comparison_name
+            if comparison_path.exists() or comparison_path.is_symlink():
+                try:
+                    attempt_observation.read_comparison(
+                        self.state_dir, identity, comparison_name,
+                        baseline_result[0], baseline_pin,
+                        final_result[0], final_pin,
+                    )
+                except ValueError:
+                    self._record_observation_incomplete(
+                        pid, comparison_name, "COMPARISON_INVALID",
+                    )
+                return
+            try:
+                attempt_observation.publish_comparison(
+                    self.state_dir, identity, comparison_name,
+                    baseline_name, name,
+                    baseline_pin=baseline_pin, final_pin=final_pin,
+                )
+            except Exception as exc:
+                self._record_observation_incomplete(
+                    pid, comparison_name,
+                    attempt_observation._fixed_code(
+                        getattr(exc, "code", None), "COMPARISON_INVALID",
+                    ),
+                )
+        except Exception:
+            self._record_observation_incomplete(
+                pid, comparison_name, "COMPARISON_INVALID",
+            )
+
+    def _capture_check_observation_baseline(
+        self, pid: str, wt: Path, index: int, directory: Path,
+    ) -> None:
+        record, marker = self._observation_record(pid)
+        if record is None or marker is None:
+            return
+        identity = self._observation_identity(pid, index)
+        name = attempt_observation.attempt_name("baseline", index)
+        if identity is None:
+            self._record_observation_incomplete(
+                pid, name, "MARKER_INVALID", index,
+            )
+            raise StepExecutionError(
+                attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
+                f"CHECK-{index} observation baseline identity is unavailable",
+            )
+        try:
+            pin, _envelope = attempt_observation.capture_and_write_snapshot(
+                self.state_dir, identity, name,
+                attempt_observation.PHASE_BASELINE,
+                [
+                    {"kind": "WORKTREE", "path": str(wt)},
+                    {"kind": "CHECK_DIR", "path": str(directory)},
+                ],
+            )
+            updated = attempt_observation.set_check_entry(
+                marker, index, baseline_pin=pin, launched=False,
+            )
+            self._replace_attempt_observation(pid, updated)
+        except Exception:
+            self._record_observation_incomplete(
+                pid, name, "BASELINE_PERSIST_FAILED", index,
+            )
+            raise StepExecutionError(
+                attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
+                f"CHECK-{index} observation baseline could not be pinned",
+            ) from None
+
+    def _mark_check_observation_launched(self, pid: str, index: int) -> dict | None:
+        record, marker = self._observation_record(pid)
+        if record is None or marker is None:
+            return None
+        try:
+            return attempt_observation.set_check_entry(marker, index, launched=True)
+        except (ValueError, TypeError):
+            return None
+
+    def _capture_check_observation_final(
+        self, pid: str, wt: Path, index: int, directory: Path,
+        *, suppress_base: bool = False,
+    ) -> None:
+        record, marker = self._observation_record(pid)
+        if record is None or marker is None:
+            return
+        identity = self._observation_identity(pid, index)
+        baseline_name = attempt_observation.attempt_name("baseline", index)
+        final_name = attempt_observation.attempt_name("final", index)
+        comparison_name = attempt_observation.attempt_name("comparison", index)
+        if identity is None:
+            self._record_observation_incomplete(
+                pid, final_name, "MARKER_INVALID", index,
+            )
+            return
+        try:
+            entry = attempt_observation.marker_check_entry(marker, index) or {}
+        except (ValueError, TypeError):
+            entry = {}
+        baseline_pin = entry.get("baseline") or entry.get("baseline_pin")
+        final_pin = None
+        try:
+            existing = attempt_observation.read_snapshot(
+                self.state_dir, identity, final_name,
+                expected_phases={attempt_observation.PHASE_FINAL},
+            )
+            if existing is None:
+                final_pin, _envelope = attempt_observation.capture_and_write_snapshot(
+                    self.state_dir, identity, final_name,
+                    attempt_observation.PHASE_FINAL,
+                    [
+                        {"kind": "WORKTREE", "path": str(wt)},
+                        {"kind": "CHECK_DIR", "path": str(directory)},
+                    ],
+                )
+            else:
+                final_pin = existing[1]
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)) and not suppress_base:
+                raise
+            if isinstance(exc, Exception):
+                self._record_observation_incomplete(
+                    pid, final_name,
+                    attempt_observation._fixed_code(
+                        getattr(exc, "code", None), "FINAL_INVALID",
+                    ),
+                    index,
+                )
+            return
+        try:
+            updated = attempt_observation.set_check_entry(
+                marker, index, final_pin=final_pin,
+            )
+            self._replace_attempt_observation(pid, updated)
+            marker = updated
+        except Exception:
+            self._record_observation_incomplete(
+                pid, final_name, "FINAL_PERSIST_FAILED", index,
+            )
+            return
+        if baseline_pin is None:
+            self._record_observation_incomplete(
+                pid, comparison_name, "BASELINE_PIN_MISSING", index,
+            )
+            return
+        try:
+            baseline_result = attempt_observation.read_snapshot(
+                self.state_dir, identity, baseline_name,
+                expected_phases={attempt_observation.PHASE_BASELINE},
+            )
+            final_result = attempt_observation.read_snapshot(
+                self.state_dir, identity, final_name,
+                expected_phases={attempt_observation.PHASE_FINAL},
+            )
+            if baseline_result is None or final_result is None:
+                self._record_observation_incomplete(
+                    pid, comparison_name,
+                    "BASELINE_MISSING" if baseline_result is None else "FINAL_MISSING",
+                    index,
+                )
+                return
+            comparison_dir = attempt_observation.evidence_directory(
+                self.state_dir, pid, record["id"],
+            )
+            comparison_path = comparison_dir / comparison_name
+            if comparison_path.exists() or comparison_path.is_symlink():
+                try:
+                    attempt_observation.read_comparison(
+                        self.state_dir, identity, comparison_name,
+                        baseline_result[0], baseline_pin,
+                        final_result[0], final_pin,
+                    )
+                except ValueError:
+                    self._record_observation_incomplete(
+                        pid, comparison_name, "COMPARISON_INVALID", index,
+                    )
+                return
+            try:
+                attempt_observation.publish_comparison(
+                    self.state_dir, identity, comparison_name,
+                    baseline_name, final_name,
+                    baseline_pin=baseline_pin, final_pin=final_pin,
+                )
+            except Exception as exc:
+                self._record_observation_incomplete(
+                    pid, comparison_name,
+                    attempt_observation._fixed_code(
+                        getattr(exc, "code", None), "COMPARISON_INVALID",
+                    ),
+                    index,
+                )
+        except Exception:
+            self._record_observation_incomplete(
+                pid, comparison_name, "COMPARISON_INVALID", index,
+            )
 
     def _require_unchanged_fixture_baseline(self, pid: str, wt: Path) -> None:
         """Refuse fixture admission unless the saved worktree baseline is exact."""
@@ -2382,7 +2748,7 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
         checks = self._fixture_check_entries(pid, pr, attempt_id)
         folder = self._check_output_base(pid, 0, attempt_id).parent
         manifest_path = folder / MANIFEST_NAME
-        write_manifest(manifest_path, {
+        manifest: dict = {
             "version": 2,
             "pr_id": pid,
             "attempt_id": attempt_id,
@@ -2391,7 +2757,18 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             "timeout_seconds": self.config["command_timeout_seconds"],
             "redact_names": list(redact_names(requirements, specs)),
             "checks": checks,
-        })
+        }
+        record = self.entry(pid).get("execution")
+        marker = record.get(attempt_observation.MARKER_KEY) if isinstance(record, dict) else None
+        if isinstance(marker, dict):
+            try:
+                manifest["observation"] = attempt_observation.manifest_observation_identity(
+                    self.state_dir, marker, pr_id=pid, stage="VERIFY",
+                    attempt_id=attempt_id,
+                )
+            except (ValueError, TypeError):
+                raise StopWorkflow("ATTEMPT_OBSERVATION_INVALID: check observation identity is invalid") from None
+        write_manifest(manifest_path, manifest)
         return manifest_path, checks
 
     def _verify_with_fixtures(self, pr: dict, wt: Path, attempt_id: str | None,
@@ -2751,18 +3128,39 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
 
             def started(identity: dict) -> None:
                 if attempt_id is not None:
-                    self._update_attempt(pid, launch_state="LAUNCHED", process=identity)
+                    fields: dict = {
+                        "launch_state": "LAUNCHED", "process": identity,
+                    }
+                    marker = self._mark_check_observation_launched(pid, n)
+                    if marker is not None:
+                        fields["attempt_observation"] = marker
+                    self._update_attempt(pid, **fields)
 
             try:
                 env = None
+                directory = None
                 if attempt_id is not None:
                     directory = check_artifacts.create(base)
                     artifact_fields = {"artifact_dir": str(directory)}
                     env = {**os.environ, check_artifacts.ENV: str(directory)}
+                    self._capture_check_observation_baseline(
+                        pid, wt, n, directory,
+                    )
                     self._update_attempt(pid, launch_state="LAUNCHING")
-                res = run(["bash", "-lc", check], wt, timeout=self.config["command_timeout_seconds"],
-                          check=False, output_base=base, env=env, verify_started=started,
-                          **self._health_options(pid))
+                run_primary: BaseException | None = None
+                try:
+                    res = run(["bash", "-lc", check], wt, timeout=self.config["command_timeout_seconds"],
+                              check=False, output_base=base, env=env, verify_started=started,
+                              **self._health_options(pid))
+                except BaseException as exc:
+                    run_primary = exc
+                    raise
+                finally:
+                    if attempt_id is not None and directory is not None:
+                        self._capture_check_observation_final(
+                            pid, wt, n, directory,
+                            suppress_base=run_primary is not None,
+                        )
             except (verify_runner.CheckTimeout, OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 code = "VERIFY_RUNNER_FAILED"
                 if isinstance(exc, verify_runner.CheckTimeout):
@@ -3282,7 +3680,16 @@ Original guide sources in priority order:
         try:
             wt, branch = self.prepare(pid)
             self._capture_baseline(pid, wt)
-            moved = self._advance_stage(pr, wt, branch, stage)
+            self._capture_attempt_observation_baseline(pid, wt)
+            try:
+                moved = self._advance_stage(pr, wt, branch, stage)
+            except BaseException:
+                self._capture_attempt_observation_final(
+                    pid, wt, suppress_base=True,
+                )
+                raise
+            else:
+                self._capture_attempt_observation_final(pid, wt)
             if self.entry(pid)["execution"].get("step_result") is None:
                 if stage == "BLOCKER":
                     raise StopWorkflow("BLOCKER_RESULT_MISSING")

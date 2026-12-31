@@ -265,6 +265,17 @@ def read_check_artifacts(
         or any(not isinstance(name, str) for name in manifest["redact_names"])
     ):
         raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: check manifest is malformed")
+    if "observation" in manifest:
+        from . import attempt_observation
+
+        try:
+            attempt_observation.validate_manifest_observation(
+                manifest_path, manifest.get("observation"),
+            )
+        except (ValueError, TypeError):
+            raise FixtureVerifyError(
+                "FIXTURE_VALIDATION_FAILED: check manifest observation identity is invalid"
+            ) from None
     if expected_pr_id is not None and manifest.get("pr_id") != expected_pr_id:
         raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: check manifest PR identity mismatch")
     if expected_attempt_id is not None and manifest.get("attempt_id") != expected_attempt_id:
