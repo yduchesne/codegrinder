@@ -5702,7 +5702,7 @@ def _p25_no_change():
         step_stage="VERIFY", step_verdict=None, stop_code="NO_CHANGE", attempt_id="P1-00000005",
         no_change={
             "coding_attempt_id": "P1-00000004", "adapter": "codex", "tool_calls": 1,
-            "failed_tools": 1, "tool": "COMMAND", "exit_code": 1, "tool_signal": "PATH_NOT_FOUND",
+            "failed_tools": 1, "failures": [{"tool": "COMMAND", "exit_code": 1, "tool_signal": "PATH_NOT_FOUND"}],
             "report_signal": "MISSING_DIRECTORY", "source_parent": "ABSENT",
         },
     )
@@ -5714,14 +5714,19 @@ def test_no_change_rejects_foreign_malformed_and_unsafe_evidence():
 
     assert NO_CHANGE_SIGNALS == set(no_change.SIGNALS) | {"UNKNOWN"}
     failure = _p25_no_change()
+    row = failure["no_change"]["failures"][0]
     for update in (
         {"correlation_status": "STALE"}, {"stop_code": "OTHER"}, {"step_stage": "CODE"},
         {"step_verdict": "COMPLETED"}, {"attempt_id": "P1-00000007"}, {"workflow_stage": "PUBLISH"},
         *({"no_change": failure["no_change"] | delta} for delta in (
             {"coding_attempt_id": "P2-00000004"}, {"failed_tools": True}, {"tool_calls": 0},
-            {"tool_calls": 20001}, {"failed_tools": 2}, {"exit_code": True}, {"exit_code": 256},
-            {"adapter": "pi", "tool": "MCP"}, {"source_parent": P25_SECRET}, {"tool_signal": P25_SECRET},
-            {"tool": P25_SECRET}, {"report_signal": ["UNKNOWN"]}, {"command": P25_SECRET},
+            {"tool_calls": 20001}, {"failed_tools": 2}, {"failures": []}, {"failures": [row] * 5},
+            {"adapter": "pi", "failures": [row | {"tool": "MCP"}]}, {"source_parent": P25_SECRET},
+            {"report_signal": ["UNKNOWN"]}, {"command": P25_SECRET},
+            *({"failures": [row | field]} for field in (
+                {"tool": P25_SECRET}, {"tool_signal": P25_SECRET}, {"exit_code": True}, {"exit_code": 256},
+                {"command": P25_SECRET},
+            )),
         )),
     ):
         assert validate_public_workflow_failure(failure | update) is None

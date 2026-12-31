@@ -11861,7 +11861,7 @@ def test_nested_no_change_is_bound_to_both_current_attempts(tmp_path):
     output = "STOP: NO_CHANGE: PR branch has no changes"
     failure = _public_workflow_failure_observation(state, "P1", baseline, output)
     assert failure["no_change"]["coding_attempt_id"] == code_id
-    assert failure["no_change"]["tool_signal"] == "PATH_NOT_FOUND"
+    assert failure["no_change"]["failures"][0]["tool_signal"] == "PATH_NOT_FOUND"
     assert failure["no_change"]["source_parent"] == "ABSENT"
     assert "private" not in json.dumps(failure).lower()
     for stale in (_public_workflow_baseline(state), dict(baseline, attempt_counter=4, attempt_id=code_id)):

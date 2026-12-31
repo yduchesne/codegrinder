@@ -286,9 +286,10 @@ For a fixture-free attempt, the controller can route `VERIFY → BLOCKER`
 without an operator prompt. It requires the immediately preceding successful
 coding journal for the same PR, worktree and revision, a verified final
 report, matching event counts and paired tool IDs. The stream reader accepts
-up to 8 MiB and 20,000 events. It records the counts, last failed tool kind,
-available numeric exit status and separate allowlisted signals from tool
-output and the report. A signal describes text that was observed. It cannot
+up to 8 MiB and 20,000 events. It records the counts and up to four
+most recent failures in completion order. These include tool kind, available
+numeric exit status and separate allowlisted signals from tool output and
+the report. A signal describes text that was observed. It cannot
 establish the cause or authorize a repair. No raw command, argument, output
 or report text is interpolated into the investigation prompt.
 

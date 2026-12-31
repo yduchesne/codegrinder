@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,8 @@ from .prompt_artifacts import fingerprint, json_bytes, read_snapshot
 
 CODE = "NO_CHANGE"
 MAX_BYTES = 8 * 1024 * 1024
-MAX_EVENTS = 20000
+MAX_EVENTS = 20_000
+MAX_FAILURES = 4
 CODEX_TOOLS = {"command_execution": "COMMAND", "file_change": "FILE_CHANGE", "mcp_tool_call": "MCP"}
 PI_TOOLS = {"bash": "COMMAND", "write": "FILE_CHANGE", "edit": "FILE_CHANGE", "read": "READ"}
 SIGNALS = {
@@ -67,8 +69,8 @@ def _unique(pairs: list[tuple[str, object]]) -> dict:
     return value
 
 
-def _failed_tool(raw: bytes, result: CodingResult) -> dict:
-    """Match starts to terminals. Retain the last failure and total counts only."""
+def _failed_tools(raw: bytes, result: CodingResult) -> list[dict]:
+    """Match every start to one terminal. Keep the last failures in terminal order."""
     if (any(type(n) is not int for n in (result.tool_calls, result.failed_tools, result.event_count))
             or not 0 < result.failed_tools <= result.tool_calls <= result.event_count <= MAX_EVENTS
             or result.adapter not in ("codex", "pi")):
@@ -76,7 +78,7 @@ def _failed_tool(raw: bytes, result: CodingResult) -> dict:
     pending: dict[str, str] = {}
     seen: set[str] = set()
     events = failures = 0
-    last = None
+    recent: deque[dict] = deque(maxlen=MAX_FAILURES)
     for line in raw.splitlines():
         if not line.strip():
             continue
@@ -118,12 +120,12 @@ def _failed_tool(raw: bytes, result: CodingResult) -> dict:
             raise ValueError("NO_CHANGE_UNMATCHED_TOOL")
         elif failed:
             failures += 1
-            last = {"tool": category, "tool_signal": _signal(output),
-                    "exit_code": exit_code if type(exit_code) is int and -128 <= exit_code <= 255 else None}
+            recent.append({"tool": category, "tool_signal": _signal(output),
+                           "exit_code": exit_code if type(exit_code) is int and -128 <= exit_code <= 255 else None})
     if (pending or events != result.event_count or len(seen) != result.tool_calls
-            or failures != result.failed_tools or last is None):
+            or failures != result.failed_tools):
         raise ValueError("NO_CHANGE_TOOL_COUNTS_INVALID")
-    return last
+    return list(recent)
 
 
 def from_audit(directory: Path, pid: str, verify: dict, revision: int, audit: dict) -> dict:
@@ -151,7 +153,8 @@ def from_audit(directory: Path, pid: str, verify: dict, revision: int, audit: di
         raise ValueError("NO_CHANGE_STREAM_CHANGED")
     report = verified_report(result, directory, pr_id=pid, phase=phase, fixup_number=revision, attempt_id=aid)
     summary = {"coding_attempt_id": aid, "adapter": result.adapter, "tool_calls": result.tool_calls,
-               "failed_tools": result.failed_tools, "report_signal": _signal(report), **_failed_tool(raw, result)}
+               "failed_tools": result.failed_tools, "report_signal": _signal(report),
+               "failures": _failed_tools(raw, result)}
     return {"revision": revision, "coding_pin": fingerprint(json_bytes(audit)), "summary": summary}
 
 

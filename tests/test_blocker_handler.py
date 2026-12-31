@@ -277,8 +277,8 @@ class TestBlockerWorkflow(unittest.TestCase):
                 self.worker.advance(self.pr())
             verify = self.entry["execution"]
             self.assertNotIn("verify_failure", verify)
-            self.assertEqual("FILE_CHANGE", verify["no_change"]["summary"]["tool"])
-            self.assertIsNone(verify["no_change"]["summary"]["exit_code"])
+            self.assertEqual("FILE_CHANGE", verify["no_change"]["summary"]["failures"][0]["tool"])
+            self.assertIsNone(verify["no_change"]["summary"]["failures"][0]["exit_code"])
             worker = self.new_worker()
             worker.recover_interrupted()
             self.assertEqual("BLOCKER", worker.entry(PID)["stage"])
@@ -352,7 +352,7 @@ class TestBlockerWorkflow(unittest.TestCase):
                 self.assertFalse(handler.schedule(self.worker, PID, "NO_CHANGE"))
             with patch.dict(self.entry, latest_coding_attempt=PID + "-00000001"):
                 self.assertFalse(handler.schedule(self.worker, PID, "NO_CHANGE"))
-            with patch.dict(verify["no_change"]["summary"], tool_signal="OTHER"):
+            with patch.dict(verify["no_change"]["summary"]["failures"][0], tool_signal="OTHER"):
                 self.assertFalse(handler.schedule(self.worker, PID, "NO_CHANGE"))
             report = Path(coding["result"]["final_report_path"])
             report.write_text("different report")

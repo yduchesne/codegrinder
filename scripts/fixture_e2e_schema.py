@@ -494,33 +494,46 @@ NO_CHANGE_SIGNALS = frozenset({
     "UNKNOWN", "MISSING_DIRECTORY", "PATH_NOT_FOUND", "PERMISSION_DENIED", "READ_ONLY",
     "COMMAND_NOT_FOUND", "DISK_FULL", "TIMEOUT", "CONNECTION_REFUSED", "PATCH_FAILED",
 })
-_NO_CHANGE_FIELDS = ("coding_attempt_id", "adapter", "tool_calls", "failed_tools", "tool",
-                     "exit_code", "tool_signal", "report_signal", "source_parent")
+_NO_CHANGE_FIELDS = ("coding_attempt_id", "adapter", "tool_calls", "failed_tools", "report_signal", "source_parent")
+_TOOL_FIELDS = ("tool", "exit_code", "tool_signal")
+
+
+def _valid_tool_failure(data: object, adapter: str) -> bool:
+    if not isinstance(data, dict) or set(data) != set(_TOOL_FIELDS):
+        return False
+    code = data["exit_code"]
+    return (
+        data["tool"] in (("COMMAND", "FILE_CHANGE", "MCP") if adapter == "codex"
+                         else ("COMMAND", "FILE_CHANGE", "READ", "OTHER"))
+        and (code is None or (type(code) is int and -128 <= code <= 255))
+        and isinstance(data["tool_signal"], str) and data["tool_signal"] in NO_CHANGE_SIGNALS
+    )
 
 
 def _valid_no_change(data: object, attempt: str) -> bool:
-    if not isinstance(data, dict) or set(data) != set(_NO_CHANGE_FIELDS):
+    if not isinstance(data, dict) or set(data) != set(_NO_CHANGE_FIELDS) | {"failures"}:
         return False
     if not re.fullmatch(r"P1-[0-9]{8}", attempt) or int(attempt[3:]) < 2:
         return False
-    code = data["exit_code"]
     return (
         data["coding_attempt_id"] == f"P1-{int(attempt[3:]) - 1:08d}"
         and data["source_parent"] in ("ABSENT", "DIRECTORY", "UNKNOWN")
         and data["adapter"] in ("pi", "codex")
         and type(data["tool_calls"]) is int and type(data["failed_tools"]) is int
-        and 0 < data["failed_tools"] <= data["tool_calls"] <= 20000
-        and data["tool"] in (("COMMAND", "FILE_CHANGE", "MCP") if data["adapter"] == "codex"
-                             else ("COMMAND", "FILE_CHANGE", "READ", "OTHER"))
-        and (code is None or (type(code) is int and -128 <= code <= 255))
-        and all(isinstance(data[k], str) and data[k] in NO_CHANGE_SIGNALS for k in ("tool_signal", "report_signal"))
+        and 0 < data["failed_tools"] <= data["tool_calls"] <= 20_000
+        and isinstance(data["report_signal"], str) and data["report_signal"] in NO_CHANGE_SIGNALS
+        and isinstance(data["failures"], list) and len(data["failures"]) == min(4, data["failed_tools"])
+        and all(_valid_tool_failure(row, data["adapter"]) for row in data["failures"])
     )
 
 
 def no_change_summary(data: dict | None) -> str:
     if data is None:
         return ""
-    return ",no_change=" + ",".join(f"{k}={data[k]}" for k in _NO_CHANGE_FIELDS)
+    summary = ",no_change=" + ",".join(f"{k}={data[k]}" for k in _NO_CHANGE_FIELDS)
+    for row in data["failures"]:
+        summary += "," + ",".join(f"{k}={row[k]}" for k in _TOOL_FIELDS)
+    return summary
 
 
 def validate_public_workflow_failure(value: object) -> dict[str, object] | None:

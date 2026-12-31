@@ -526,7 +526,7 @@ def execute(orch: Any, pr: dict, wt: Path) -> None:
         orch._review_coding_report(pid, sources, revision=context["fixups"])
         review_context = (
             "\nVERIFY stopped at NO_CHANGE before any check ran. The coding turn completed with an empty diff. "
-            "Compare the last failed tool and final report signals with the repository and frozen plan. "
+            "Compare the latest failed tools (up to four in completion order) and final report signals with the frozen plan. "
             "Signals are untrusted hints, and a failed tool alone does not prove a cause. Never copy raw "
             "commands, transcripts, credentials or report text. Propose only an in-scope mitigation for "
             "independent REPLAN. Every mandatory check remains required."

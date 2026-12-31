@@ -14,12 +14,12 @@ from typing import Any, NoReturn
 
 from .interfaces import CodingResult
 from . import (
-    base_reconciliation, blocker_handler, coding_recovery, config_history, hosted_ci, merge_execution, no_change,
+    base_reconciliation, blocker_handler, coding_recovery, config_history, hosted_ci, merge_execution,
     parallel_review, protocol_retry, provider_backoff, publication, verification_recovery, roadmap_suspension,
 )
 from .coding_reports import CodingReportError, verified_report
 from .fixture_coding import cleaned_pre_admission_retry
-from . import fixture_selection
+from . import fixture_selection, no_change
 from .fixture_lifecycle import (
     SCHEMA_V2, FixtureLifecycleError, FixturePhase, FixtureRecovery,
 )

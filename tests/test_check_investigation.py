@@ -276,3 +276,32 @@ def test_real_worktree_empty_diff_replans_and_requires_fresh_verification(tmp_pa
         assert engine.git(worker.wt(PID), "show", "HEAD:src/file.py") == "verified"
     finally:
         worker.logs.close()
+
+
+def test_failed_tools_match_ids_and_bound_disclosure():
+    from codegrinder import no_change
+    from codegrinder.interfaces import CodingResult
+
+    items = [{"type": "command_execution", "id": str(i)} for i in range(6)]
+    starts = [{"type": "item.started", "item": item} for item in items]
+    ends = [{"type": "item.completed", "item": dict(
+        item, status="failed", exit_code=i + 1, aggregated_output="untrusted command output",
+    )} for i, item in enumerate(items)]
+    result = CodingResult(PID, "code", "codex", "model", "COMPLETED", 0, 0.1, 12, 6, 6, None, "", "", "")
+
+    def stream(events):
+        return "\n".join(map(json.dumps, events)).encode()
+
+    transcript = stream(starts + ends[::-1])
+    rows = no_change._failed_tools(transcript, result)
+    assert [row["exit_code"] for row in rows] == [4, 3, 2, 1]
+    assert all(row["tool_signal"] == "UNKNOWN" for row in rows)
+    assert "untrusted" not in json.dumps(rows)
+    assert no_change._signal("The directory `src/` does not exist.") == "MISSING_DIRECTORY"
+    for data in (stream(starts + ends[:-1]), stream(starts + ends[:-1] + ends[:1]),
+                 stream(starts[:1] + starts), stream(ends + starts), b'{"type":"one","type":"two"}'):
+        with pytest.raises(ValueError):
+            no_change._failed_tools(data, result)
+    for changes in ({"tool_calls": 7}, {"failed_tools": False}, {"event_count": 20001}):
+        with pytest.raises(ValueError):
+            no_change._failed_tools(transcript, replace(result, **changes))

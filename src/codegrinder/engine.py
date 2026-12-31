@@ -22,14 +22,14 @@ from pathlib import Path
 from typing import Callable
 
 from .atomic_store import atomic_json
-from . import runner_lock, fixture_selection, verify_runner, no_change
+from . import runner_lock, fixture_selection, verify_runner
 from .roadmap import (
     parse_roadmap, roadmap_definition_sha256, roadmap_input_status, legacy_roadmap_definitions,
     check_command, is_host_only_check, validate_check_commands,
 )
 from .merge_policy import resolve_merge_policy
 from .config_identity import historical_limits
-from . import config_history
+from . import config_history, no_change
 from .pr_identifiers import pr_identifier_key
 from .pr_history import PRHistoryError, latest_pr
 from .authoring_guides import guide_changed, resolve_authoring_guide, saved_guide, saved_guide_valid
