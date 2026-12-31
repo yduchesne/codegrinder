@@ -1270,6 +1270,7 @@ The CLI offers **path overrides**, not CLI switches for models, provider, reason
 | `grind run --pr BM-15 -f` | Start isolated fresh planning for selected PR | Audited supersession only if all force safety checks pass |
 | `grind resume [--pr BM-15]` | Continue after a compatible additive roadmap amendment | Selects the unique stopped PR when omitted; old definition and live evidence verified |
 | `grind resume --pr BM-15 --decomposition-file decomposition.json` | Explicitly approve a blocked initial PLAN split | Preserves the completed prefix, original attempts and budgets; verifies a pinned clean-base fast-forward |
+| `grind resume --pr BM-15` | Investigate an eligible saved VERIFY environment failure | Read-only BLOCKER inspects saved evidence before any rerun |
 | `grind resume --pr BM-15 --prompt-file correction.md` | Continue a blocked planning stage | Same PR, branch, worktree and budgets; verified operator prompt |
 | `grind resume --pr BM-15 --ci` | Re-enter hosted CI from an eligible review/CI stop | Same PR, HEAD, worktree and budgets; live reconciliation; never marks review PASS |
 | `grind explain` | Recovery recommendation first, then effective inputs and saved workflow progress | Offline/read-only; use it to discover `run` versus `resume` |
@@ -1779,13 +1780,15 @@ Invalid supplied directories fail closed without fallback or writes, and prior
 attempt evidence is never overwritten.
 
 The configured or inherited BLOCKER agent automatically investigates eligible
-completed `UNKNOWN` failures and newly journaled `ENVIRONMENT` failures on
-unmarked checks. This requires an ordinary exit (1–123), an unchanged
-candidate and valid evidence. Host-only environment failures, legacy environment
-stops, runner errors, reserved exits, signals, timeouts and fixture-linked
-failures keep their existing recovery paths. One completed automatic VERIFY
-investigation per candidate fingerprint and stopping check index plus the
-existing per-step budgets bound the loop. No additional setting is required.
+completed `UNKNOWN` failures and journaled `ENVIRONMENT` failures on both
+unmarked and `host-only:` checks. For an unhandled saved environment stop,
+`grind resume --pr PR_ID` requests the same investigation without a prompt.
+This requires an ordinary exit (1–123), an unchanged candidate and valid
+evidence. Environment stops without a failed-check journal, runner errors,
+reserved exits, signals, timeouts and fixture-linked failures keep their
+existing recovery paths. One completed automatic VERIFY investigation
+per candidate fingerprint and stopping check index plus the existing
+per-step budgets bound the loop. No additional setting is required.
 
 The handler can propose investigation even when a failure appears in a file
 outside Allowed Paths. A fresh REPLAN specifies the observations and permitted

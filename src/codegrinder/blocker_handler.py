@@ -1,4 +1,4 @@
-"""Bounded, read-only investigation of completed planning and review blocks.
+"""Bounded, read-only investigation of planning, review and verification blocks.
 
 A handler proposal is not operator authorization or a coding plan. The source
 attempt, handler attempt and decision remain separate immutable evidence.
@@ -196,9 +196,14 @@ def validate_review_source(orch: Any, pid: str, source: dict, *, blocker_suffix:
 
 
 def _source(orch: Any, pid: str, context: object) -> dict:
-    if (not isinstance(context, dict) or set(context) != {
-        "source_attempt_id", "source_stage", "source_pin", "fixups",
-    } | ({"verify_evidence"} if context.get("source_stage") == "VERIFY" else set())
+    if not isinstance(context, dict):
+        raise ResumeError("BLOCKER_SOURCE_INVALID")
+    fields = {"source_attempt_id", "source_stage", "source_pin", "fixups"}
+    if context.get("source_stage") == "VERIFY":
+        fields.add("verify_evidence")
+        if "stop_pin" in context:
+            fields.add("stop_pin")
+    if (set(context) != fields
             or not _attempt_id(pid, context.get("source_attempt_id"))
             or context.get("source_stage") not in ("PLAN", "REPLAN", "REVIEW", "VERIFY")
             or type(context.get("fixups")) is not int or context["fixups"] < 0
@@ -217,6 +222,17 @@ def _source(orch: Any, pid: str, context: object) -> dict:
     elif source["stage"] == "VERIFY":
         if not verification_recovery.blocker_source(source):
             raise ResumeError("VERIFY_BLOCKER_SOURCE_INVALID")
+        if "stop_pin" in context:
+            history = orch.entry(pid).get("history")
+            if (source["reason_code"] != verification_recovery.ENVIRONMENT_CODE
+                    or not isinstance(history, list) or any(not isinstance(item, dict) for item in history)):
+                raise ResumeError("VERIFY_BLOCKER_STOP_INVALID")
+            stops = [stop for stop, admission in zip(history, history[1:])
+                     if admission.get("from") == "STOPPED" and admission.get("to") == "BLOCKER"
+                     and admission.get("source_attempt_id") == source["id"]
+                     and admission.get("reason") == _reason(source)]
+            if len(stops) != 1 or fingerprint(json_bytes(stops[0])) != context["stop_pin"]:
+                raise ResumeError("VERIFY_BLOCKER_STOP_INVALID")
         pr = next(pr for pr in orch.config["prs"] if pr["id"] == pid)
         _, evidence = verification_recovery._evidence(orch, pr, source)
         if context.get("verify_evidence") != evidence:
@@ -235,9 +251,10 @@ def validate_active_source(orch: Any, pid: str, *, prepared: dict | None = None)
     source = _source(orch, pid, context)
     history = entry.get("history")
     revision = context["fixups"] + (1 if source["stage"] == "VERIFY" and entry.get("stage") == "REPLAN" else 0)
+    origin = "STOPPED" if "stop_pin" in context else source["stage"]
     if (revision != entry.get("fixups") or not isinstance(history, list)
             or any(not isinstance(item, dict) for item in history)
-            or len([item for item in history if item.get("from") == source["stage"]
+            or len([item for item in history if item.get("from") == origin
                     and item.get("to") == "BLOCKER"
                     and item.get("source_attempt_id") == source["id"]
                     and item.get("reason") == _reason(source)]) != 1):
@@ -338,8 +355,8 @@ def _history(orch: Any, pid: str) -> list[dict]:
     return events
 
 
-def schedule(orch: Any, pid: str, reason: str) -> bool:
-    """Schedule only a fresh, proven completed planning or review block with budget."""
+def schedule(orch: Any, pid: str, reason: str, *, resume_verify: bool = False) -> bool:
+    """Admit a fresh block or an explicitly selected, previously stopped VERIFY."""
     from .engine import AttemptBudgetBlocked, StopWorkflow, utcnow
 
     if orch.blocker is None:
@@ -348,10 +365,13 @@ def schedule(orch: Any, pid: str, reason: str) -> bool:
     source = entry.get("execution")
     is_review = review_stopped(source)
     is_verify = verification_recovery.blocker_source(source)
+    if resume_verify and not verification_recovery.investigation_candidate(entry):
+        return False
     if ((not is_review and not is_verify and not _blocked_planning(source))
             or not isinstance(source, dict)
             or _reason(source) != reason
-            or entry.get("stage") != source["stage"] or entry.get("active_blocker") is not None):
+            or (not resume_verify and entry.get("stage") != source["stage"])
+            or entry.get("active_blocker") is not None):
         return False
     try:
         orch._check_attempt_budget(pid, "blocker")
@@ -401,17 +421,25 @@ def schedule(orch: Any, pid: str, reason: str) -> bool:
             OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         orch.logs.emit("BLOCKER_NOT_SCHEDULED", pr_id=pid, step="blocker", state=entry["stage"],
                        disposition="BLOCKED", error_code=safe_error_code(exc))
+        if resume_verify:
+            detail = str(exc) if isinstance(exc, AttemptBudgetBlocked) else safe_error_code(exc)
+            raise ResumeError(f"RESUME_VERIFY_BLOCKER_REFUSED: {detail}") from exc
         return False
     context = {"source_attempt_id": source["id"], "source_stage": source["stage"],
                "source_pin": fingerprint(json_bytes(source)), "fixups": entry["fixups"]}
     if is_verify:
         context["verify_evidence"] = verify_evidence
+    origin = entry["stage"]
+    if resume_verify:
+        # One save, with no intermediate authorization to rerun VERIFY.
+        context["stop_pin"] = fingerprint(json_bytes(entry["history"][-1]))
+        entry.pop("stopped_reason")
     entry["active_blocker"] = context
-    entry["history"].append({"at": utcnow(), "from": source["stage"], "to": "BLOCKER",
+    entry["history"].append({"at": utcnow(), "from": origin, "to": "BLOCKER",
                              "source_attempt_id": source["id"], "reason": reason})
     entry["stage"] = "BLOCKER"
     orch.save()
-    orch.logs.emit("STATE_TRANSITION", pr_id=pid, step=source["stage"], state="BLOCKER", disposition="BLOCKED")
+    orch.logs.emit("STATE_TRANSITION", pr_id=pid, step=origin, state="BLOCKER", disposition="BLOCKED")
     return True
 
 

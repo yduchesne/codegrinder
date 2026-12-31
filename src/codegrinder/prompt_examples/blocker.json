@@ -46,6 +46,24 @@
         "summary": "The helper can distinguish a batch error from an unavailable test queue without modifying the helper.",
         "resolution_prompt": "Plan one bounded observation per failed unmarked check on the unchanged candidate. Compare queue phase and batch size with the documented contract. Report separate outcomes. Prescribe a repair only for a proven in-scope batch defect. Stop for an indispensable external change. Require all checks again in independent VERIFY."
       }
+    },
+    {
+      "id": "blocker-host-inspect",
+      "scenario": "A fictional host-only export check reports ENVIRONMENT_FAILURE. The saved case identifies a timestamp parser rejection. The published format permits both UTC spellings. The parser and tests are in scope.",
+      "response": {
+        "status": "MITIGATION_PROPOSED",
+        "summary": "The retained case uses the documented Z suffix. The in-scope parser accepts only +00:00. Supporting both UTC spellings preserves the approved format, host isolation and all gates. Other causes remain untested.",
+        "resolution_prompt": "Independently verify the case and parser against the export contract. If confirmed, correct the parser within the allowed harness and add deterministic tests for both UTC spellings and rejection of invalid offsets. Stop on conflicting requirements. Leave the host-only check for independent VERIFY and require the full roster."
+      }
+    },
+    {
+      "id": "blocker-host-prerequisite",
+      "scenario": "An authorized host-only integration check reports ENVIRONMENT_FAILURE. A sanitized receipt shows the mandatory external device was absent before the workload began. The binding test policy requires the operator to attach it.",
+      "response": {
+        "status": "OPERATOR_REQUIRED",
+        "summary": "The prerequisite receipt confirms the missing device. A substitute would invalidate the test and the current scope grants no device access. No local observation can supply the device. The operator must restore the required device before independent verification.",
+        "resolution_prompt": ""
+      }
     }
   ]
 }

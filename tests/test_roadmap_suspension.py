@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from codegrinder import blocker_handler, diagnostics, engine, publication, roadmap_suspension as suspension
+from codegrinder import blocker_handler, diagnostics, engine, publication, recovery_guidance, roadmap_suspension as suspension
 from codegrinder.config import load_config
 from test_coding_recovery import PID, REPOSITORY, Scenario, completed, good_events
 from test_workflow_simulated import FakePlanner, VALID_PLAN
@@ -136,7 +136,7 @@ def test_deferred_verify_returns_after_corrective_merges(workflow):
     assert [task.pr_id for task in workflow.reviewer.calls] == ["FIX-A", "FIX-B", PID]
 
 
-def blocked_prerequisite(workflow):
+def blocked_prerequisite(workflow, *, extra_checks="- host-only: test -f src/FIX-B"):
     """Retain an open PR, merge one prerequisite and defer the next PLAN to the operator."""
     workflow.fail = False
     workflow.stop(published=True, partial=True)
@@ -163,9 +163,78 @@ def blocked_prerequisite(workflow):
     start = raw.index("## FIX-B:")
     updated = raw[:start] + raw[start:].replace(
         "### Allowed Paths", "- Verify the filesystem limit.\n\n### Allowed Paths", 1
-    ).replace("- test -s src/FIX-B", "- test -s src/FIX-B\n- host-only: test -f src/FIX-B", 1)
+    ).replace("- test -s src/FIX-B", "- test -s src/FIX-B\n" + extra_checks, 1)
     workflow.commit(updated)
     return worker
+
+
+def test_prompt_free_investigation_with_parked_pr(workflow, monkeypatch):
+    """Reproduce a pre-upgrade ninth check failure after a PLAN amendment."""
+    probe = "python3 tests/fixture/qualify_storage.py --runtime podman"
+    extra = "".join(f"- true {i}\n" for i in range(1, 8)) + "- host-only: " + probe
+    before = blocked_prerequisite(workflow, extra_checks=extra)
+    parked = deepcopy(before.entry(PID))
+    parked_audit = workflow.audit.read_bytes()
+    original = engine.run
+    checks = []
+
+    def verify(args, cwd, **kwargs):
+        if args[:2] == ["bash", "-lc"] and kwargs.get("output_base"):
+            checks.append(kwargs["output_base"])
+            if args[-1] == probe:
+                assert checks[-1].name == "check-8"
+                # Simulate both independent gate outcomes without a container runtime.
+                args = ["bash", "-c", """umask 077
+echo '{"version":1,"outcome":"ENVIRONMENT_FAILURE","exit_code":2,"reason_code":"UNSUPPORTED_IMAGE_INSPECT"}' > "$CODEGRINDER_CHECK_ARTIFACT_DIR/result.json"
+echo 'phase=runtime_prerequisite' >&2
+exit 2""" if len(checks) == 9 else "true"]
+        return original(args, cwd, **kwargs)
+
+    monkeypatch.setattr(engine, "run", verify)
+    stopped = workflow.worker(resume="FIX-B")
+    with engine.single_runner(stopped.state_dir), patch.object(blocker_handler, "schedule", return_value=False):
+        assert stopped.resume(pr_id="FIX-B") == 2
+    entry = stopped.entry("FIX-B")
+    assert entry["execution"]["id"] == "FIX-B-00000005"
+    assert entry["execution"]["verify_failed_checks"][-1]["scope"] == "host-only"
+    assert recovery_guidance.infer_resume_pr(stopped.state) == "FIX-B"
+    hint = recovery_guidance.workflow_hint(stopped.state, stopped.config["prs"])
+    assert hint.command(("--conf", "out/grind.toml")) == "grind resume --pr FIX-B --conf out/grind.toml"
+    audit = stopped._attempt_path("FIX-B", entry["execution"]["id"])
+    failed = audit.read_bytes()
+    saved = {p: p.read_bytes() for p in checks[-1].parent.rglob("*") if p.is_file()}
+    counts = dict(entry["step_attempt_counts"])
+    observed = []
+    handler = workflow.handler.execute
+
+    def investigate(task):
+        assert len(checks) == 9
+        assert "UNSUPPORTED_IMAGE_INSPECT" in task.prompt and "check-8.stderr" in task.prompt
+        assert "Do not rerun host-only checks" in task.prompt
+        assert "Separate proven causes from hypotheses" in task.prompt
+        assert "regression test or" in task.prompt and "operator decisions" in task.prompt
+        observed.append(task.attempt_id)
+        handler(task)
+        return {"status": "MITIGATION_PROPOSED", "summary": "Check the parser against the contract.",
+                "resolution_prompt": "Compare the documented format with the parser and add scoped regression tests."}
+
+    monkeypatch.setattr(workflow.handler, "execute", investigate)
+    resumed = workflow.worker(resume="FIX-B")
+    with engine.single_runner(resumed.state_dir):
+        assert resumed.resume(pr_id="FIX-B") == 0
+    final = resumed.entry("FIX-B")
+    assert observed == ["FIX-B-00000006"]
+    assert final["stage"] == "DONE" and final["fixups"] == 1
+    assert final["step_attempt_counts"] == {key: value + 1 for key, value in counts.items()}
+    assert final["blocker_results"][-1]["context"]["source_attempt_id"] == "FIX-B-00000005"
+    assert "Compare the documented format" in workflow.planner.calls[-1].prompt
+    assert "Independently reassess any BLOCKER proposal" in workflow.planner.calls[-1].prompt
+    assert [p.name for p in checks] == [f"check-{i}" for i in range(9)] * 2
+    assert audit.read_bytes() == failed and json.loads(failed)["step_result"]["failure_category"] == "ENVIRONMENT"
+    assert all(path.read_bytes() == content for path, content in saved.items())
+    assert resumed.entry(PID) == parked and workflow.audit.read_bytes() == parked_audit
+    assert workflow.rows["prflow/PR-001"]["state"] == "OPEN"
+    assert "FIX-C" not in resumed.state["prs"]
 
 
 def test_qualify_blocked_prerequisite_and_return_to_published_pr(workflow):

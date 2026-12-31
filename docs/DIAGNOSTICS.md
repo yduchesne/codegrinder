@@ -427,12 +427,16 @@ eligible for locked inspection. It conveys no test verdict and does not
 authorize `resume --prompt-file`. See
 [Retry an incomplete verification check](TROUBLESHOOTING.md#retry-an-incomplete-verification-check).
 
-`VERIFY_RETRY_PENDING` continues to recommend ordinary run after repairing
-the environment or diagnosing a completed command failure. For a
-completed unclassified or environment-classified check with a recorded
-ordinary nonzero exit status (1–123), the hint also identifies explicit correction with `grind resume --prompt-file correction.md`.
-The operator must establish an implementation defect before choosing this
-alternative. `VERIFY_CORRECTION_ADMITTED` indicates a saved corrective
+For an eligible saved environment failure, `VERIFY_RETRY_PENDING` recommends
+`grind resume --pr PR_ID` with the original options. This requests read-only
+BLOCKER investigation without a prompt or an initial rerun. The recommendation
+is provisional until the locked runner checks evidence, budgets and previous
+investigations. An existing `VERIFY_BLOCKER_DEFERRED` decision still stands.
+Use ordinary run after repairing a host prerequisite. For a completed
+unclassified or environment-classified check with a recorded ordinary exit
+(1–123), `grind resume --prompt-file correction.md` remains available for
+an explicit in-scope correction or bounded investigation.
+`VERIFY_CORRECTION_ADMITTED` indicates a saved corrective
 planning transition awaiting a new attempt: use ordinary run with the
 original options. The private attempt-specific verification files, pinned
 correction and feedback are retained. Read-only diagnostics do not admit
