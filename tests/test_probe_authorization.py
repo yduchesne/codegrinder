@@ -261,10 +261,25 @@ def test_verify_only_needs_no_setup_or_skip_flag(checkout, monkeypatch, capsys, 
     monkeypatch.setattr(engine.DefaultOrchestrator, args[0], record)
     assert cli.main(args) == 0
     assert cli.main(["explain"]) == 0
-    assert cli.main(["explain", "-c", "coding-host-checks", "-d"]) == 0
     out, err = capsys.readouterr()
-    assert "No setup required" in out
     assert "CODING_HOST_PREFLIGHT" not in out + err and auth.WARNING not in out + err
+
+
+def test_explicit_inventory_without_selected_probes(checkout, monkeypatch, capsys):
+    roadmap = checkout / "roadmap.md"
+    roadmap.write_text(roadmap.read_text().replace(f"\n\n### Coding Host Checks\n- {COMMAND}", ""))
+    args = ["explain", "-c", "coding-host-checks", "-d"]
+    monkeypatch.setattr(deps, "_device", lambda: False)
+    assert cli.main(args) == 0
+    output = capsys.readouterr().out
+    assert "No setup required" in output and "WARNING" not in output
+    assert "/dev/kvm  MISSING" in output and "Repository authorization  MISSING" in output
+    monkeypatch.setattr(deps, "_device", lambda: True)
+    assert cli.main([*SETUP, "--yes", "--no-install"]) == 0
+    assert cli.main(args) == 0
+    output = capsys.readouterr().out
+    assert "/dev/kvm  READY" in output and "Repository authorization  AUTHORIZED" in output
+    assert "WARNING" not in output and "No setup required" in output
 
 
 def test_selected_pr_ignores_later_opt_in(checkout, monkeypatch, capsys):

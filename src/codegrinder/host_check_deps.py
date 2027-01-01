@@ -122,7 +122,7 @@ def _device() -> bool:
     return True
 
 
-def readiness(*, details: bool) -> list[str]:
+def readiness(*, details: bool, advise_setup: bool = True) -> list[str]:
     """Check the same host capabilities as setup, without installing or executing tools."""
     lines = ["Coding host check diagnostics (coding-host-checks)"]
     try:
@@ -140,7 +140,7 @@ def readiness(*, details: bool) -> list[str]:
             lines.append("    " + (resolved or " or ".join(TOOLS[role])))
     if ready:
         lines.append("  READY for managed guest preparation.")
-    else:
+    elif advise_setup:
         lines.append("  WARNING Missing or inaccessible host prerequisites. Run grind setup --coding-host-checks.")
         if device.startswith("HOST_CHECK_KVM_"):
             lines.append("  Use a non-root account on x86-64 Linux with virtualization exposed by the host.")

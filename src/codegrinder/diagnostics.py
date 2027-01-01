@@ -1214,15 +1214,15 @@ def _coding_host_check_category(snapshot: DiagnosticSnapshot, *, details: bool) 
 
     config = snapshot.roadmap_input.config
     targets = host_check_proposal.pending(config["prs"], snapshot.entries) if config else None
-    if targets == []:
-        return ["Coding host check diagnostics (coding-host-checks)",
-                "  Outstanding PRs with eligible checks: 0",
-                "  No coding host checks selected. No setup required."]
-    lines = host_check_deps.readiness(details=details)
+    # Explicit diagnostics also serve operators preparing a host before opting in.
+    advise_setup = targets is None or bool(targets)
+    lines = host_check_deps.readiness(details=details, advise_setup=advise_setup)
     if details:
         lines.append("  Additional guest sources  " + (", ".join(snapshot.config.coding_host_additional_sources) or "none"))
-    if targets:
+    if targets is not None:
         lines.append(f"  Outstanding PRs with eligible checks: {len(targets)}")
+        if not targets:
+            lines.append("  No coding host checks selected. No setup required.")
         if details:
             for pr in targets[:MAX_PR_ROWS]:
                 indices = ", ".join(f"CHECK-{i}" for i, _, _ in host_check_proposal.eligible(pr))
@@ -1235,12 +1235,15 @@ def _coding_host_check_category(snapshot: DiagnosticSnapshot, *, details: bool) 
         lines.append("  Repository authorization  " + status)
         if details:
             lines.append(f"    {auth.location(snapshot.repo)}")
-        if status != "AUTHORIZED":
+        if advise_setup and status != "AUTHORIZED":
             lines.append("  WARNING Authorize this checkout with " + auth.SETUP + ".")
         managed_guest.check_resources(snapshot.repo)
         lines.append("  Guest cache and memory  READY for runtime")
     except (OSError, ValueError, RuntimeError) as exc:
-        lines.append(f"  WARNING {exc}. Inspect local state and cache permissions, then run {auth.SETUP}.")
+        if advise_setup:
+            lines.append(f"  WARNING {exc}. Inspect local state and cache permissions, then run {auth.SETUP}.")
+        else:
+            lines.append(f"  Optional guest readiness unavailable ({exc}).")
     return lines
 
 
