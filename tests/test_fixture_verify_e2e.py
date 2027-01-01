@@ -180,6 +180,10 @@ REQUIRED_CASES = (
     "test_p27_public_standalone_owned_lifecycle_and_noninterference",
     "test_p28_public_cancellation_crash_reconciliation_refusals",
     "test_p29_public_fail_closed_guards_and_secret_free_diagnostics",
+    "test_c30_fixture_free_attempt_capture",
+    "test_c31_fixture_attempt_capture",
+    "test_c32_capture_restart_and_second_interruption",
+    "test_c33_capture_evidence_refusals",
 )
 
 
@@ -6170,6 +6174,8 @@ def _public_disposable_repo(case: Path, *, with_helper: bool = True):
     if with_helper:
         shutil.copyfile(_NATIVE_AGENT_HELPER, repo.root / "fixture_native_agent_task.py")
         (repo.root / "fixture_native_agent_task.py").chmod(0o644)
+        (repo.root / "src").mkdir()
+        (repo.root / "src" / ".gitkeep").write_bytes(b"")
         repo.commit("add native agent qualification helper")
     remote = Path("/tmp") / f"cg-fixture-e2e-{unique_suffix()}.git"
     subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
@@ -6684,6 +6690,31 @@ def _public_check_script(
         text = text.replace(key, value)
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def _publish_public_check_scripts(
+    repo, scripts: list[Path],
+) -> None:
+    assert scripts and all(path.is_file() for path in scripts)
+    repo.commit("add public check scripts")
+    repo.git("push", "-q", "origin", "main")
+    repo.git("fetch", "-q", "origin", "main")
+
+
+def _assert_public_roadmap_scripts(
+    roadmap: Path, worktree: Path, scripts: list[tuple[str, Path]],
+) -> None:
+    checks_section = roadmap.read_text(encoding="utf-8").split(
+        "### Checks\n", 1,
+    )[1].strip().splitlines()
+    assert checks_section == [
+        f"- {sys.executable} {name}" for name, _source in scripts
+    ]
+    for name, source in scripts:
+        target = worktree / name
+        info = target.lstat()
+        assert not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode)
+        assert target.read_bytes() == source.read_bytes()
 
 
 def _write_public_prompt_templates(
@@ -8342,15 +8373,21 @@ def _run_public_installed_workflow(
         records = case / "public-check-records.jsonl"
         sequence = case / "public-check-sequence"
         checks = []
+        roadmap_scripts: list[tuple[str, Path]] = []
         for index, (fixture_id, prefix) in enumerate(
             (("rustfs", "RUSTFS_"), ("edge", "EDGE_")), start=1,
         ):
+            script_name = f"check-{fixture_id}.py"
             script = _public_check_script(
-                case / f"check-{fixture_id}.py", fixture_id=fixture_id, prefix=prefix,
+                repo.root / script_name, fixture_id=fixture_id, prefix=prefix,
                 nonce=nonce, records=records, sequence=sequence, label=str(index),
                 check_mode=_PUBLIC_CHECK_MODE_TWO,
             )
-            checks.append(f"{sys.executable} {script}")
+            roadmap_scripts.append((script_name, script))
+            checks.append(f"{sys.executable} {script_name}")
+        _publish_public_check_scripts(
+            repo, [script for _name, script in roadmap_scripts],
+        )
         prompts = case / "prompts"
         _write_public_prompt_templates(
             prompts, adapter_kind=identity["adapter"], nonce=nonce,
@@ -8416,6 +8453,7 @@ def _run_public_installed_workflow(
         )
         assert result == 2, "public run must stop at the intercepted publication boundary"
         assert isinstance(observed, dict)
+        _assert_public_roadmap_scripts(roadmap, worktree, roadmap_scripts)
 
         def native_validate(*, coding_id, coding_op, coding_records):
             return _validate_public_native_acceptance(
@@ -8493,15 +8531,21 @@ def test_p25_public_resume_retained_and_crash_continuation(tmp_path, monkeypatch
         records = case / "resume-check-records.jsonl"
         sequence = case / "resume-check-sequence"
         checks = []
+        roadmap_scripts: list[tuple[str, Path]] = []
         for index, (fixture_id, prefix) in enumerate(
             (("rustfs", "RUSTFS_"), ("edge", "EDGE_")), start=1,
         ):
+            script_name = f"check-{fixture_id}.py"
             script = _public_check_script(
-                case / f"resume-check-{fixture_id}.py", fixture_id=fixture_id,
+                repo.root / script_name, fixture_id=fixture_id,
                 prefix=prefix, nonce=nonce, records=records, sequence=sequence,
                 label=str(index), check_mode=_PUBLIC_CHECK_MODE_TWO,
             )
-            checks.append(f"{sys.executable} {script}")
+            roadmap_scripts.append((script_name, script))
+            checks.append(f"{sys.executable} {script_name}")
+        _publish_public_check_scripts(
+            repo, [script for _name, script in roadmap_scripts],
+        )
         prompts = case / "prompts"
         _write_public_prompt_templates(
             prompts, adapter_kind=identity["adapter"], nonce=nonce,
@@ -8584,6 +8628,7 @@ def test_p25_public_resume_retained_and_crash_continuation(tmp_path, monkeypatch
             stderr_truncated=resume_stderr_truncated, pr_id="P1",
         )
         assert resumed == 2
+        _assert_public_roadmap_scripts(roadmap, worktree, roadmap_scripts)
         assert entry["fixture_selection"] == {
             "version": 1, "cli_additions": ["edge"],
             "effective": ["rustfs", "edge"],
@@ -8662,16 +8707,20 @@ def test_p25_public_resume_retained_and_crash_continuation(tmp_path, monkeypatch
         sequence = receipts / "check-sequence"
         checks: list[str] = []
         check_paths: list[Path] = []
+        roadmap_scripts: list[tuple[str, Path]] = []
         for index, (fixture_id, prefix) in enumerate(
             (("rustfs", "RUSTFS_"), ("edge", "EDGE_")), start=1,
         ):
+            script_name = f"check-{fixture_id}.py"
             script = _public_check_script(
-                crash_case / f"check-{fixture_id}.py", fixture_id=fixture_id,
+                crash_repo.root / script_name, fixture_id=fixture_id,
                 prefix=prefix, nonce=nonce, records=records, sequence=sequence,
                 label=str(index), check_mode=_PUBLIC_CHECK_MODE_TWO,
             )
             check_paths.append(script)
-            checks.append(f"{sys.executable} {script}")
+            roadmap_scripts.append((script_name, script))
+            checks.append(f"{sys.executable} {script_name}")
+        _publish_public_check_scripts(crash_repo, check_paths)
         prompts = crash_case / "prompts"
         _write_public_prompt_templates(
             prompts, adapter_kind=identity["adapter"], nonce=nonce,
@@ -8744,6 +8793,9 @@ def test_p25_public_resume_retained_and_crash_continuation(tmp_path, monkeypatch
         )
         changed, _status = _repo_changed_paths(GitRepo(crash_worktree))
         assert changed == {"src/qualified.py"}
+        _assert_public_roadmap_scripts(
+            crash_roadmap, crash_worktree, roadmap_scripts,
+        )
         crash_store = FixtureStore(crash_state)
         old_operation = crash_store.read_operation(old_id)
         assert isinstance(old_operation, dict)
@@ -8949,6 +9001,9 @@ def test_p25_public_resume_retained_and_crash_continuation(tmp_path, monkeypatch
         )
         final_changed, _final_status = _repo_changed_paths(GitRepo(crash_worktree))
         assert final_changed == {"src/qualified.py"}
+        _assert_public_roadmap_scripts(
+            crash_roadmap, crash_worktree, roadmap_scripts,
+        )
     finally:
         original_error = sys.exc_info()[1]
         if (
@@ -9538,11 +9593,12 @@ def _p28_public_workflow_cancellation(
         sequence = receipts / "check-sequence"
         boundary_marker = receipts / "before-verify-admission"
         check = _public_check_script(
-            case / "check.py", fixture_id="rustfs", prefix="RUSTFS_",
+            repo.root / "check.py", fixture_id="rustfs", prefix="RUSTFS_",
             nonce=nonce, records=records, sequence=sequence, label="1",
             check_mode=_PUBLIC_CHECK_MODE_HELD, hold_marker=marker,
         )
-        checks = [f"{sys.executable} {check}"]
+        _publish_public_check_scripts(repo, [check])
+        checks = [f"{sys.executable} check.py"]
         prompts = case / "prompts"
         _write_public_prompt_templates(
             prompts, adapter_kind=identity["adapter"], nonce=nonce,
@@ -9607,6 +9663,7 @@ def _p28_public_workflow_cancellation(
         )
         changed, _status = _repo_changed_paths(GitRepo(worktree))
         assert changed == {"src/qualified.py"}
+        _assert_public_roadmap_scripts(roadmap, worktree, [("check.py", check)])
         store = FixtureStore(state)
         coding_id = initial_entry.get("latest_coding_attempt")
         assert isinstance(coding_id, str) and coding_id != old_id
@@ -10804,3 +10861,1136 @@ def test_s20_standalone_crash_and_foreign_refusal(tmp_path):
             assert _recheck(proof) is not None
     finally:
         cleanup_proved(foreign_proofs)
+
+
+# ---------------------------------------------------------------------------
+# FIXTURE-07-C durable attempt observations (C30-C33)
+# ---------------------------------------------------------------------------
+
+
+def _c_observation_identity(orchestrator, pr_id="P1"):
+    from codegrinder import attempt_observation
+
+    record = orchestrator.entry(pr_id)["execution"]
+    return attempt_observation.identity_from_marker(
+        orchestrator.state_dir, record["attempt_observation"],
+        pr_id=pr_id, stage=record["stage"], attempt_id=record["id"],
+    )
+
+
+def _c_assert_attempt_observations(orchestrator, stage, *, check_indices=()):
+    from codegrinder import attempt_observation
+
+    record = orchestrator.entry("P1")["execution"]
+    attempt_id = record["id"]
+    assert record["stage"] == stage
+    identity = _c_observation_identity(orchestrator)
+    directory = orchestrator.state_dir / "attempt-observations" / "P1" / attempt_id
+    for component in (
+        orchestrator.state_dir / "attempt-observations",
+        orchestrator.state_dir / "attempt-observations" / "P1",
+        directory,
+    ):
+        info = component.lstat()
+        assert stat.S_ISDIR(info.st_mode)
+        assert stat.S_IMODE(info.st_mode) == 0o700
+    for path in directory.iterdir():
+        info = path.lstat()
+        assert stat.S_ISREG(info.st_mode)
+        assert stat.S_IMODE(info.st_mode) == 0o600
+        assert info.st_nlink == 1
+    baseline, baseline_pin = attempt_observation.read_snapshot(
+        orchestrator.state_dir, identity, "attempt-baseline.json",
+    )
+    assert baseline["phase"] == "BASELINE"
+    assert baseline["visibility"] == "PRIVATE"
+    assert record["attempt_observation"]["baseline"] == baseline_pin
+    final, final_pin = attempt_observation.read_snapshot(
+        orchestrator.state_dir, identity, "attempt-final.json",
+    )
+    assert final["phase"] == "FINAL"
+    assert record["attempt_observation"]["final"] == final_pin
+    comparison, _ = attempt_observation.read_comparison(
+        orchestrator.state_dir, identity, "attempt-comparison.json",
+        baseline, baseline_pin, final, final_pin,
+    )
+    assert comparison["phase"] == "COMPARISON"
+    assert comparison["baseline_pin"] == baseline_pin
+    assert comparison["final_pin"] == final_pin
+    for index in check_indices:
+        check_identity = attempt_observation.check_identity(identity, index)
+        check_baseline, check_bpin = attempt_observation.read_snapshot(
+            orchestrator.state_dir, check_identity,
+            attempt_observation.attempt_name("baseline", index),
+        )
+        check_final, check_fpin = attempt_observation.read_snapshot(
+            orchestrator.state_dir, check_identity,
+            attempt_observation.attempt_name("final", index),
+        )
+        attempt_observation.read_comparison(
+            orchestrator.state_dir, check_identity,
+            attempt_observation.attempt_name("comparison", index),
+            check_baseline, check_bpin, check_final, check_fpin,
+        )
+        assert check_baseline["check_index"] == index
+        assert check_final["check_index"] == index
+    return baseline_pin, final_pin
+
+
+_C_OBSERVATION_PLAN = (
+    "## Scope\n" + ("Verified durable observation design. " * 12)
+    + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions\n"
+)
+
+
+def _c_seed_planned_workflow(orchestrator) -> None:
+    pid = "P1"
+    orchestrator._begin_attempt(pid, "PLAN")
+    orchestrator._admit_agent_attempt(pid, "plan")
+    orchestrator._persist_handoff(
+        pid, "plan.md", (_C_OBSERVATION_PLAN + "\n").encode("utf-8"),
+    )
+    orchestrator.entry(pid)["active_plan"] = "plan.md"
+    orchestrator._record_step_result(
+        pid, stage="PLAN", outcome="POSITIVE", verdict="READY",
+    )
+    orchestrator.transition(pid, "CODE", "test")
+    orchestrator._finish_attempt(pid, "SUCCEEDED")
+
+
+def _c_enter_fixup(orchestrator) -> None:
+    orchestrator.entry("P1")["fixups"] = 1
+    orchestrator._persist_handoff(
+        "P1", "plan-fixup-1.md", (_C_OBSERVATION_PLAN + "\n").encode("utf-8"),
+    )
+    orchestrator._persist_handoff("P1", "feedback-1.json", b'{"findings":[]}\n')
+    orchestrator.entry("P1")["active_plan"] = "plan-fixup-1.md"
+    orchestrator.transition("P1", "CODE_FIXUP", "test")
+
+
+def _c_next_attempt_id(orchestrator) -> str:
+    counter = orchestrator.entry("P1").get("attempt_counter", 0)
+    return f"P1-{counter + 1:08d}"
+
+
+def test_c30_fixture_free_attempt_capture(tmp_path, monkeypatch):
+    from codegrinder.adapters.pi import PiAdapter
+    from codegrinder.coding_settings import BackoffSettings, CodingSettings
+
+    assert_runtime()
+    _patch_scope(monkeypatch)
+    case = tmp_path / "c30"
+    case.mkdir()
+    repo = make_repo(case)
+    state_dir = case / "state"
+    cli = write_owned_coding_cli(case / "owned-native-coding-cli", fixture_free=True)
+    coder = PiAdapter(
+        provider="test-provider", model="test-model",
+        executable=str(cli), reasoning_effort="high",
+    )
+    check_witness = case / "check-witness.json"
+    check_script = case / "check-fixture-free.py"
+    check_script.write_text(
+        "import json, os, pathlib\n"
+        f"state = pathlib.Path({str(state_dir)!r})\n"
+        "record = json.loads((state / 'state.json').read_text())['prs']['P1']['execution']\n"
+        "attempt_id = record['id']\n"
+        "directory = state / 'attempt-observations' / 'P1' / attempt_id\n"
+        "baseline = (directory / 'attempt-baseline.json').is_file()\n"
+        "check_baseline = (directory / 'check-0-baseline.json').is_file()\n"
+        "final_absent = not (directory / 'attempt-final.json').exists()\n"
+        f"pathlib.Path({str(check_witness)!r}).write_text(json.dumps({{"
+        "'attempt_id': attempt_id, 'baseline': baseline, "
+        "'check_baseline': check_baseline, 'final_absent': final_absent}))\n"
+        "assert baseline and check_baseline and final_absent\n",
+        encoding="utf-8",
+    )
+    check = f"{sys.executable} {check_script}"
+    settings = CodingSettings(backoff=BackoffSettings(enabled=False))
+    orchestrator = _workflow_orchestrator(
+        case, repo, {}, None, coder, [check], [],
+        coding_settings=settings,
+    )
+    monkeypatch.setattr(orchestrator, "prepare", lambda pid: (repo.root, "prflow/P1"))
+    monkeypatch.setenv("CG_TEST_STATE_DIR", str(state_dir))
+    code_receipt = case / "code-receipt.json"
+    fixup_receipt = case / "fixup-receipt.json"
+    monkeypatch.setenv(CHILD_RECEIPT_ENV, str(code_receipt))
+    monkeypatch.setenv(CODING_PHASE_ENV, "code")
+    monkeypatch.setenv(CODING_ORDINAL_ENV, "0")
+    _c_seed_planned_workflow(orchestrator)
+    pr = orchestrator.config["prs"][0]
+
+    # CODE through the native advance boundary with a real coding child.
+    assert _c_next_attempt_id(orchestrator) == "P1-00000002"
+    monkeypatch.setenv("CG_TEST_EXPECT_ATTEMPT_ID", _c_next_attempt_id(orchestrator))
+    with engine.single_runner(state_dir):
+        orchestrator.advance(pr)
+    code_record = orchestrator.entry("P1")["execution"]
+    code_id = code_record["id"]
+    assert code_id == "P1-00000002"
+    assert code_record["stage"] == "CODE"
+    assert code_record["status"] == "SUCCEEDED"
+    receipt = json.loads(code_receipt.read_text(encoding="utf-8"))
+    assert receipt["phase"] == "code" and receipt["ordinal"] == 0
+    observations = receipt["observations"]
+    assert set(observations) == {
+        "fixture_free", "baseline_present", "artifact_directory_absent",
+    }
+    assert observations["fixture_free"] is True
+    assert observations["baseline_present"] is True
+    assert observations["artifact_directory_absent"] is True
+    assert code_record["process"]["pid"] == receipt["pid"]
+    assert process_status(code_record["process"]) == "EXITED"
+    _c_assert_attempt_observations(orchestrator, "CODE")
+    code_journal = orchestrator._attempt_path("P1", code_id).read_bytes()
+    code_counts = json.loads(json.dumps(orchestrator.entry("P1")["step_attempt_counts"]))
+
+    # CODE_FIXUP through the same native boundary with a fresh owned child.
+    _c_enter_fixup(orchestrator)
+    fixup_receipt_env = fixup_receipt
+    monkeypatch.setenv(CHILD_RECEIPT_ENV, str(fixup_receipt_env))
+    monkeypatch.setenv(CODING_PHASE_ENV, "fixup")
+    monkeypatch.setenv(CODING_ORDINAL_ENV, "1")
+    monkeypatch.setenv("CG_TEST_EXPECT_ATTEMPT_ID", _c_next_attempt_id(orchestrator))
+    with engine.single_runner(state_dir):
+        orchestrator.advance(pr)
+    fixup_record = orchestrator.entry("P1")["execution"]
+    fixup_id = fixup_record["id"]
+    assert fixup_id == "P1-00000003"
+    assert fixup_record["stage"] == "CODE_FIXUP"
+    assert fixup_record["status"] == "SUCCEEDED"
+    fixup_data = json.loads(fixup_receipt.read_text(encoding="utf-8"))
+    assert fixup_data["phase"] == "fixup" and fixup_data["ordinal"] == 1
+    fixup_observations = fixup_data["observations"]
+    assert set(fixup_observations) == {
+        "fixture_free", "baseline_present", "artifact_directory_absent",
+    }
+    assert fixup_observations["fixture_free"] is True
+    assert fixup_observations["baseline_present"] is True
+    assert fixup_observations["artifact_directory_absent"] is True
+    assert fixup_record["process"]["pid"] == fixup_data["pid"]
+    _c_assert_attempt_observations(orchestrator, "CODE_FIXUP")
+    fixup_journal = orchestrator._attempt_path("P1", fixup_id).read_bytes()
+    assert orchestrator._attempt_path("P1", code_id).read_bytes() == code_journal
+
+    # VERIFY with a real check subprocess and check-index association.
+    monkeypatch.setenv("CG_TEST_EXPECT_ATTEMPT_ID", _c_next_attempt_id(orchestrator))
+    with engine.single_runner(state_dir):
+        orchestrator.advance(pr)
+    verify_record = orchestrator.entry("P1")["execution"]
+    verify_id = verify_record["id"]
+    assert verify_id == "P1-00000004"
+    assert verify_record["stage"] == "VERIFY"
+    assert verify_record["status"] == "SUCCEEDED"
+    assert orchestrator.entry("P1")["stage"] == "PUBLISH"
+    assert verify_id != code_id and verify_id != fixup_id
+    witness = json.loads(check_witness.read_text(encoding="utf-8"))
+    assert witness == {
+        "attempt_id": verify_id,
+        "baseline": True,
+        "check_baseline": True,
+        "final_absent": True,
+    }
+    _c_assert_attempt_observations(orchestrator, "VERIFY", check_indices=(0,))
+    assert orchestrator._attempt_path("P1", code_id).read_bytes() == code_journal
+    assert orchestrator._attempt_path("P1", fixup_id).read_bytes() == fixup_journal
+    assert orchestrator.entry("P1")["attempt_counter"] == 4
+    assert orchestrator.entry("P1")["step_attempt_counts"]["code"] >= code_counts["code"]
+    for attempt_id in (code_id, fixup_id, verify_id):
+        journal = json.loads(
+            orchestrator._attempt_path("P1", attempt_id).read_text(encoding="utf-8"),
+        )
+        assert journal["id"] == attempt_id
+        assert "fixture_operation" not in journal
+        assert "fixture_ids" not in journal
+    assert not (state_dir / "fixtures").exists()
+
+
+def test_c31_fixture_attempt_capture(tmp_path, monkeypatch):
+    from codegrinder.adapters.pi import PiAdapter
+    from codegrinder.coding_settings import BackoffSettings, CodingSettings
+
+    assert_runtime()
+    _patch_scope(monkeypatch)
+    case = tmp_path / "c31"
+    case.mkdir()
+    repo = make_repo(case)
+    spec = spec_for("rustfs", export_prefix="RUSTFS_")
+    specs = {"rustfs": spec}
+    provider = PodmanComposeFixtureProvider(runner=SubprocessPodmanRunner())
+    secrets = _capture_generated_secrets(provider)
+    runtime = _owned_runtime(case, repo, provider)
+    receipts = _private_receipt_dir(case / "native-receipts")
+    probe_receipt = receipts / "probe.jsonl"
+    code_receipt = receipts / "code.json"
+    fixup_receipt = receipts / "fixup.json"
+    cli = write_owned_coding_cli(case / "owned-native-coding-cli")
+    coder = PiAdapter(
+        provider="test-provider", model="test-model",
+        executable=str(cli), reasoning_effort="high",
+    )
+    monkeypatch.setenv(PROBE_RECEIPT_ENV, str(probe_receipt))
+    monkeypatch.setenv(CHILD_RECEIPT_ENV, str(code_receipt))
+    monkeypatch.setenv(CODING_PHASE_ENV, "code")
+    monkeypatch.setenv(CODING_ORDINAL_ENV, "0")
+    monkeypatch.setenv(FIXTURE_SPECS_ENV, json.dumps([
+        {"fixture_id": "rustfs", "prefix": "RUSTFS_"},
+    ], sort_keys=True))
+    monkeypatch.setenv(
+        "CODEGRINDER_CHECK_ARTIFACT_DIR", str(case / "stale-check-artifacts"),
+    )
+    check_result = case / "check-result"
+    sequence = case / "check-sequence"
+    check_script = _s3_script(
+        case / "check-rustfs.py", "RUSTFS_", result=check_result,
+        sequence=sequence, label="1",
+    )
+    second_marker = case / "check-2-ran"
+    second_script = case / "check-env.py"
+    second_script.write_text(
+        "import os, pathlib\n"
+        "assert os.environ.get('RUSTFS_BUCKET')\n"
+        "assert os.environ.get('CODEGRINDER_CHECK_ARTIFACT_DIR')\n"
+        f"pathlib.Path({str(second_marker)!r}).write_text('ran')\n"
+        f"with open({str(sequence)!r}, 'a', encoding='utf-8') as handle:\n"
+        "    handle.write('2')\n",
+        encoding="utf-8",
+    )
+    checks = [
+        f"{sys.executable} {check_script}",
+        f"{sys.executable} {second_script}",
+    ]
+    settings = CodingSettings(backoff=BackoffSettings(enabled=False))
+    orchestrator = _workflow_orchestrator(
+        case, repo, specs, runtime, coder, checks, ["rustfs"],
+        coding_settings=settings,
+    )
+    monkeypatch.setattr(orchestrator, "prepare", lambda pid: (repo.root, "prflow/P1"))
+    events: list[tuple[str, str]] = []
+    original_prepare = runtime.manager.prepare_v2
+
+    def prepare_checked(**kwargs):
+        record = orchestrator.entry("P1")["execution"]
+        attempt_id = record["id"]
+        assert record["attempt_observation"]["baseline"] is not None
+        assert (
+            case / "state" / "attempt-observations" / "P1" / attempt_id /
+            "attempt-baseline.json"
+        ).is_file()
+        events.append(("prepare", attempt_id))
+        return original_prepare(**kwargs)
+
+    original_destroy = provider.destroy
+
+    def destroy_checked(specification, context):
+        record = orchestrator.entry("P1")["execution"]
+        attempt_id = record["id"]
+        assert not (
+            case / "state" / "attempt-observations" / "P1" / attempt_id /
+            "attempt-final.json"
+        ).exists()
+        events.append(("destroy", attempt_id))
+        return original_destroy(specification, context)
+
+    monkeypatch.setattr(runtime.manager, "prepare_v2", prepare_checked)
+    monkeypatch.setattr(provider, "destroy", destroy_checked)
+    _c_seed_planned_workflow(orchestrator)
+    pr = orchestrator.config["prs"][0]
+
+    # CODE with real rootless Podman/RustFS setup and teardown through advance().
+    with engine.single_runner(case / "state"):
+        orchestrator.advance(pr)
+    code_record = orchestrator.entry("P1")["execution"]
+    code_id = code_record["id"]
+    assert code_record["stage"] == "CODE"
+    assert code_record["status"] == "SUCCEEDED"
+    assert ("prepare", code_id) in events and ("destroy", code_id) in events
+    assert events.index(("prepare", code_id)) < events.index(("destroy", code_id))
+    _c_assert_attempt_observations(orchestrator, "CODE")
+    store = FixtureStore(case / "state")
+    code_op = store.read_operation(code_id)
+    assert code_op is not None and code_op["phase"] == FixturePhase.CLEANED.value
+    code_records = [store.read_instance(item) for item in code_op["instance_ids"]]
+    assert all(record is not None for record in code_records)
+    code_child = json.loads(code_receipt.read_text(encoding="utf-8"))
+    _assert_owned_child_receipt(
+        code_child, code_records, phase="code", ordinal=0,
+    )
+    _assert_child_process_binding(code_child, code_op, code_record)
+    _assert_owned_resources_absent(code_records[0])
+    code_journal = orchestrator._attempt_path("P1", code_id).read_bytes()
+
+    # CODE_FIXUP with a fresh real fixture operation and owned child.
+    _c_enter_fixup(orchestrator)
+    monkeypatch.setenv(CHILD_RECEIPT_ENV, str(fixup_receipt))
+    monkeypatch.setenv(CODING_PHASE_ENV, "fixup")
+    monkeypatch.setenv(CODING_ORDINAL_ENV, "1")
+    with engine.single_runner(case / "state"):
+        orchestrator.advance(pr)
+    fixup_record = orchestrator.entry("P1")["execution"]
+    fixup_id = fixup_record["id"]
+    assert fixup_id != code_id
+    assert fixup_record["stage"] == "CODE_FIXUP"
+    assert fixup_record["status"] == "SUCCEEDED"
+    assert ("prepare", fixup_id) in events and ("destroy", fixup_id) in events
+    assert events.index(("prepare", fixup_id)) < events.index(("destroy", fixup_id))
+    _c_assert_attempt_observations(orchestrator, "CODE_FIXUP")
+    fixup_op = store.read_operation(fixup_id)
+    assert fixup_op is not None and fixup_op["phase"] == FixturePhase.CLEANED.value
+    fixup_records = [store.read_instance(item) for item in fixup_op["instance_ids"]]
+    assert all(record is not None for record in fixup_records)
+    fixup_child = json.loads(fixup_receipt.read_text(encoding="utf-8"))
+    _assert_owned_child_receipt(
+        fixup_child, fixup_records, phase="fixup", ordinal=1,
+    )
+    _assert_child_process_binding(fixup_child, fixup_op, fixup_record)
+    _assert_owned_resources_absent(fixup_records[0])
+    fixup_journal = orchestrator._attempt_path("P1", fixup_id).read_bytes()
+    assert orchestrator._attempt_path("P1", code_id).read_bytes() == code_journal
+
+    # VERIFY with fresh real fixture operation, production worker and two checks.
+    with engine.single_runner(case / "state"):
+        orchestrator.advance(pr)
+    verify_record = orchestrator.entry("P1")["execution"]
+    verify_id = verify_record["id"]
+    assert verify_id not in (code_id, fixup_id)
+    assert verify_record["stage"] == "VERIFY"
+    assert verify_record["status"] == "SUCCEEDED"
+    assert orchestrator.entry("P1")["stage"] == "PUBLISH"
+    assert second_marker.exists()
+    assert sequence.read_text(encoding="utf-8") == "12"
+    assert ("prepare", verify_id) in events and ("destroy", verify_id) in events
+    assert events.index(("prepare", verify_id)) < events.index(("destroy", verify_id))
+    _c_assert_attempt_observations(orchestrator, "VERIFY", check_indices=(0, 1))
+    verify_op = store.read_operation(verify_id)
+    assert verify_op is not None and verify_op["phase"] == FixturePhase.CLEANED.value
+    verify_records = [store.read_instance(item) for item in verify_op["instance_ids"]]
+    assert all(record is not None for record in verify_records)
+    _assert_owned_resources_absent(verify_records[0])
+    for attempt_id in (code_id, fixup_id, verify_id):
+        operation = store.read_operation(attempt_id)
+        assert operation is not None
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        records = [store.read_instance(item) for item in operation["instance_ids"]]
+        assert all(record is not None for record in records)
+        _assert_owned_resources_absent(records[0])
+    assert orchestrator._attempt_path("P1", code_id).read_bytes() == code_journal
+    assert orchestrator._attempt_path("P1", fixup_id).read_bytes() == fixup_journal
+    assert len({code_id, fixup_id, verify_id}) == 3
+    _assert_secrets_not_persisted(secrets, case / "state", receipts)
+    assert all(path.stat().st_mode & 0o077 == 0 for path in receipts.iterdir())
+
+
+def _c32_child(case: Path, action: str, *, fixture: bool = False,
+               fault: str = "",
+               environment_extra: dict[str, str] | None = None,
+               ) -> subprocess.CompletedProcess[str]:
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = os.pathsep.join([
+        str(ROOT / "tests"), str(ROOT / "src"),
+        environment.get("PYTHONPATH", ""),
+    ])
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    environment.pop("CG_OBSERVATION_SCAN_LOG", None)
+    environment.pop("CG_OBSERVATION_EVENT_LOG", None)
+    if fault:
+        environment["CG_OBSERVATION_RECOVERY_FAULT"] = fault
+    else:
+        environment.pop("CG_OBSERVATION_RECOVERY_FAULT", None)
+    if environment_extra:
+        environment.update(environment_extra)
+    command = [
+        sys.executable, str(ROOT / "tests" / "fixture_observation_child.py"),
+        "--case", str(case), "--action", action,
+    ]
+    if fixture:
+        command.append("--fixture")
+    return subprocess.run(
+        command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=300,
+    )
+
+
+def _c32_state_record(case: Path) -> tuple[dict, dict]:
+    state = json.loads((case / "state" / "state.json").read_text(encoding="utf-8"))
+    attempt = state["prs"]["P1"]["execution"]
+    journal = json.loads(
+        (case / "state" / "attempts" / "P1" / f"{attempt['id']}.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    return attempt, journal
+
+
+def _c32_recovery_directory(case: Path) -> tuple[dict, dict, Path]:
+    attempt, journal = _c32_state_record(case)
+    directory = case / "state" / "attempt-observations" / "P1" / attempt["id"]
+    return attempt, journal, directory
+
+
+def _c32_kill_pid_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def test_c32_capture_restart_and_second_interruption(tmp_path):
+    from codegrinder import attempt_observation
+
+    assert_runtime()
+    # Prelaunch crash: full locked recovery captures one recovery final and
+    # comparison, then reuses it without recapture on a second pass.
+    prelaunch = tmp_path / "prelaunch"
+    make_repo(prelaunch, name="trusted")
+    result = _c32_child(prelaunch, "prelaunch")
+    assert result.returncode == 73, (result.stdout[-1000:], result.stderr[-2000:])
+    before, before_journal, directory = _c32_recovery_directory(prelaunch)
+    assert before["launch_state"] == "NOT_STARTED" and before["process"] is None
+    counts = (
+        before.get("attempt_counter"),
+        before.get("step_attempt_counts"),
+        before.get("step_attempt_admissions"),
+    )
+    baseline_path = directory / "attempt-baseline.json"
+    baseline_bytes = baseline_path.read_bytes()
+    recover = _c32_child(prelaunch, "recover")
+    assert recover.returncode == 0, recover.stderr[-2000:]
+    after, after_journal, _ = _c32_recovery_directory(prelaunch)
+    assert after["id"] == before["id"]
+    assert after_journal["id"] == before_journal["id"]
+    assert (
+        after.get("attempt_counter"),
+        after.get("step_attempt_counts"),
+        after.get("step_attempt_admissions"),
+    ) == counts
+    assert baseline_path.read_bytes() == baseline_bytes
+    final_path = directory / "attempt-recovery-final.json"
+    comparison_path = directory / "attempt-comparison.json"
+    assert final_path.is_file() and comparison_path.is_file()
+    final_bytes = final_path.read_bytes()
+    comparison_bytes = comparison_path.read_bytes()
+    second = _c32_child(prelaunch, "recover")
+    assert second.returncode == 0, second.stderr[-2000:]
+    assert final_path.read_bytes() == final_bytes
+    assert comparison_path.read_bytes() == comparison_bytes
+
+    # Spawn-before-callback crash: real child spawned, but no durable launch
+    # callback. Recovery records launch uncertainty, no final or comparison.
+    launched = tmp_path / "launched"
+    make_repo(launched, name="trusted")
+    result = _c32_child(launched, "launched")
+    assert result.returncode == 73, (result.stdout[-1000:], result.stderr[-2000:])
+    assert (launched / "launched-child-pid").is_file()
+    before, _before_journal, directory = _c32_recovery_directory(launched)
+    assert before["launch_state"] == "LAUNCHING" and before["process"] is None
+    count_before = (
+        before.get("attempt_counter"),
+        before.get("step_attempt_counts"),
+        before.get("step_attempt_admissions"),
+    )
+    recover = _c32_child(launched, "recover")
+    assert recover.returncode != 0
+    assert "RECOVERY_CODING_PROCESS_UNKNOWN" in recover.stderr
+    after, _after_journal, _ = _c32_recovery_directory(launched)
+    assert after["id"] == before["id"]
+    assert (
+        after.get("attempt_counter"),
+        after.get("step_attempt_counts"),
+        after.get("step_attempt_admissions"),
+    ) == count_before
+    assert not (directory / "attempt-recovery-final.json").exists()
+    assert not (directory / "attempt-final.json").exists()
+    assert not (directory / "attempt-comparison.json").exists()
+    identity = attempt_observation.identity_from_marker(
+        launched / "state", before["attempt_observation"],
+        pr_id="P1", stage="CODE", attempt_id=before["id"],
+    )
+    incomplete = attempt_observation.read_incomplete(
+        launched / "state", identity, "attempt-recovery-final.json",
+    )
+    assert incomplete is not None
+    assert incomplete["reason_code"] == "ATTEMPT_LAUNCH_UNCERTAIN"
+
+    # Baseline publication-before-pin: fixed incomplete, no recovery final.
+    persistence = tmp_path / "persistence"
+    make_repo(persistence, name="trusted")
+    result = _c32_child(persistence, "persistence")
+    assert result.returncode == 73, (result.stdout[-1000:], result.stderr[-2000:])
+    before, before_journal, directory = _c32_recovery_directory(persistence)
+    state_before = (persistence / "state" / "state.json").read_bytes()
+    journal_before = (
+        persistence / "state" / "attempts" / "P1" / f"{before['id']}.json"
+    ).read_bytes()
+    recover = _c32_child(persistence, "recover")
+    assert recover.returncode == 0, recover.stderr[-2000:]
+    assert (directory / "attempt-baseline.json").is_file()
+    assert (directory / "attempt-baseline-incomplete.json").is_file()
+    assert not (directory / "attempt-recovery-final.json").exists()
+    assert not (directory / "attempt-comparison.json").exists()
+    assert (persistence / "state" / "state.json").read_bytes() != b""
+    still, still_journal, _ = _c32_recovery_directory(persistence)
+    assert still["id"] == before["id"]
+    assert still_journal["id"] == before_journal["id"]
+    assert (directory / "attempt-baseline-incomplete.json").is_file()
+    assert state_before and journal_before
+
+    # Final publication-before-pin and before-comparison: exact final bytes are
+    # reused and one comparison is published after full locked reconciliation.
+    for action in ("final_publication", "before_comparison"):
+        case = tmp_path / action
+        make_repo(case, name="trusted")
+        result = _c32_child(case, action)
+        assert result.returncode == 73, (action, result.stderr[-2000:])
+        before, before_journal, directory = _c32_recovery_directory(case)
+        final_path = directory / "attempt-final.json"
+        assert final_path.is_file()
+        final_bytes = final_path.read_bytes()
+        count_before = (
+            before.get("attempt_counter"),
+            before.get("step_attempt_counts"),
+            before.get("step_attempt_admissions"),
+        )
+        recover = _c32_child(case, "recover")
+        assert recover.returncode == 0, (action, recover.stderr[-2000:])
+        after, after_journal, _ = _c32_recovery_directory(case)
+        assert after["id"] == before["id"]
+        assert after_journal["id"] == before_journal["id"]
+        assert (
+            after.get("attempt_counter"),
+            after.get("step_attempt_counts"),
+            after.get("step_attempt_admissions"),
+        ) == count_before
+        final_path = directory / "attempt-final.json"
+        comparison_path = directory / "attempt-comparison.json"
+        assert final_path.read_bytes() == final_bytes
+        assert comparison_path.is_file()
+        assert not (directory / "attempt-recovery-final.json").exists()
+        comparison_bytes = comparison_path.read_bytes()
+        second = _c32_child(case, "recover")
+        assert second.returncode == 0, (action, second.stderr[-2000:])
+        assert final_path.read_bytes() == final_bytes
+        assert comparison_path.read_bytes() == comparison_bytes
+
+    # Fixture teardown crash: existing fixture reconciliation runs first and
+    # the recovery final uses the original pinned baseline after cleanup.
+    teardown = tmp_path / "teardown"
+    make_repo(teardown, name="trusted")
+    result = _c32_child(teardown, "teardown", fixture=True)
+    assert result.returncode == 73, (result.stdout[-1000:], result.stderr[-2000:])
+    assert (teardown / "teardown-child").is_file()
+    attempt_before, _, directory = _c32_recovery_directory(teardown)
+    baseline_bytes = (directory / "attempt-baseline.json").read_bytes()
+    operation = FixtureStore(teardown / "state").read_operation(attempt_before["id"])
+    assert operation is not None and operation["phase"] != FixturePhase.CLEANED.value
+    recover = _c32_child(teardown, "recover", fixture=True)
+    assert recover.returncode != 0
+    assert "RECOVERY_CODING_OUTCOME_UNKNOWN" in recover.stderr
+    assert (directory / "attempt-recovery-final.json").is_file()
+    assert (directory / "attempt-comparison.json").is_file()
+    assert (directory / "attempt-baseline.json").read_bytes() == baseline_bytes
+    operation = FixtureStore(teardown / "state").read_operation(attempt_before["id"])
+    assert operation is not None and operation["phase"] == FixturePhase.CLEANED.value
+    records = [FixtureStore(teardown / "state").read_instance(item)
+               for item in operation["instance_ids"]]
+    assert all(record is not None for record in records)
+
+    # Second interruption during recovery final publication: evidence is
+    # retained and the next recovery reuses it without a second scan.
+    for fault, has_final in (("before_final", False), ("after_final", True)):
+        interrupted = tmp_path / f"second-{fault}"
+        make_repo(interrupted, name="trusted")
+        result = _c32_child(interrupted, "prelaunch")
+        assert result.returncode == 73
+        first = _c32_child(interrupted, "recover", fault=fault)
+        assert first.returncode == 73, first.stderr[-2000:]
+        attempt, _, directory = _c32_recovery_directory(interrupted)
+        recovery_final = directory / "attempt-recovery-final.json"
+        comparison = directory / "attempt-comparison.json"
+        assert recovery_final.is_file() is has_final
+        assert not comparison.exists()
+        recovery_bytes = recovery_final.read_bytes() if has_final else None
+        second = _c32_child(interrupted, "recover")
+        assert second.returncode == 0, second.stderr[-2000:]
+        assert recovery_final.is_file()
+        assert comparison.is_file()
+        if recovery_bytes is not None:
+            assert recovery_final.read_bytes() == recovery_bytes
+
+    # Active saved process refuses before any final/comparison; after it exits
+    # (quiescence) full locked recovery produces one recovery final.
+    active = tmp_path / "active"
+    make_repo(active, name="trusted")
+    result = _c32_child(active, "active")
+    assert result.returncode == 0, result.stderr[-2000:]
+    pid_path = active / "active-pid"
+    pid = int(pid_path.read_text(encoding="utf-8"))
+    try:
+        attempt_before, before_journal, directory = _c32_recovery_directory(active)
+        assert process_status(attempt_before["process"]) == "ACTIVE"
+        count_before = (
+            attempt_before.get("attempt_counter"),
+            attempt_before.get("step_attempt_counts"),
+            attempt_before.get("step_attempt_admissions"),
+        )
+        recover = _c32_child(active, "recover")
+        assert recover.returncode != 0
+        assert "RECOVERY_PREVIOUS_PROCESS_ACTIVE" in recover.stderr
+        assert not (directory / "attempt-recovery-final.json").exists()
+        assert not (directory / "attempt-comparison.json").exists()
+        after, _after_journal, _ = _c32_recovery_directory(active)
+        assert after["id"] == attempt_before["id"]
+        assert (
+            after.get("attempt_counter"),
+            after.get("step_attempt_counts"),
+            after.get("step_attempt_admissions"),
+        ) == count_before
+        _c32_kill_pid_group(pid)
+        deadline = time.monotonic() + 10
+        while process_status(attempt_before["process"]) != "EXITED":
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        recover = _c32_child(active, "recover")
+        assert recover.returncode != 0
+        assert "RECOVERY_CODING_OUTCOME_UNKNOWN" in recover.stderr
+        assert (directory / "attempt-recovery-final.json").is_file()
+        assert (directory / "attempt-comparison.json").is_file()
+    finally:
+        _c32_kill_pid_group(pid)
+
+    # Unknown saved process identity refuses before any observation write.
+    unknown = tmp_path / "unknown"
+    make_repo(unknown, name="trusted")
+    result = _c32_child(unknown, "unknown")
+    assert result.returncode == 0, result.stderr[-2000:]
+    before, _, directory = _c32_recovery_directory(unknown)
+    recover = _c32_child(unknown, "recover")
+    assert recover.returncode != 0
+    assert "RECOVERY_PROCESS_IDENTITY_UNKNOWN" in recover.stderr
+    assert not (directory / "attempt-recovery-final.json").exists()
+    assert not (directory / "attempt-comparison.json").exists()
+    after, _, _ = _c32_recovery_directory(unknown)
+    assert after["id"] == before["id"]
+
+    # Native VERIFY check crash/restart in fixture-free and fixture-aware modes.
+    for mode, fixture in (("free", False), ("fixture", True)):
+        case = tmp_path / f"verify-{mode}"
+        make_repo(case, name="trusted")
+        action = "verify_fixture" if fixture else "verify_free"
+        saved_pid: int | None = None
+        saved_process: dict | None = None
+        try:
+            result = _c32_child(case, action, fixture=fixture)
+            assert result.returncode == 73, (
+                mode, result.stdout[-1000:], result.stderr[-2000:],
+            )
+            witness = json.loads(
+                (case / "verify-check-witness.json").read_text(encoding="utf-8"),
+            )
+            attempt, journal, directory = _c32_recovery_directory(case)
+            attempt_id = attempt["id"]
+            assert attempt["stage"] == "VERIFY" and attempt["status"] == "RUNNING"
+            assert journal["id"] == attempt_id and journal["stage"] == "VERIFY"
+            assert witness["attempt_id"] == attempt_id
+            assert witness["check_index"] == 0
+            assert type(witness["pid"]) is int and witness["pid"] > 0
+            saved_process = attempt.get("process")
+            assert isinstance(saved_process, dict)
+            saved_pid = saved_process["pid"]
+            assert saved_pid in witness["ancestors"]
+            if fixture:
+                assert saved_pid != witness["pid"]
+            assert process_status(saved_process) == "ACTIVE"
+            identity = attempt_observation.identity_from_marker(
+                case / "state", attempt["attempt_observation"],
+                pr_id="P1", stage="VERIFY", attempt_id=attempt_id,
+            )
+            check_identity = attempt_observation.check_identity(identity, 0)
+            baseline_path = directory / "check-0-baseline.json"
+            baseline_bytes = baseline_path.read_bytes()
+            baseline, baseline_pin = attempt_observation.read_snapshot(
+                case / "state", check_identity, "check-0-baseline.json",
+                expected_phases={attempt_observation.PHASE_BASELINE},
+            )
+            worktree = case / "state" / "worktrees" / "P1"
+            artifact_folder = (
+                case / "state" / "artifacts" / "P1" / f"verify-{attempt_id}"
+            )
+            check_dir = check_artifacts.path_for(artifact_folder / "check-0")
+            expected_targets = [
+                {"kind": "WORKTREE", "path": str(worktree)},
+                {"kind": "CHECK_DIR", "path": str(check_dir)},
+            ]
+            assert attempt_observation.snapshot_targets_match(
+                baseline, expected_targets,
+            )
+            manifest_path = artifact_folder / "checks.json"
+            manifest_bytes = None
+            if fixture:
+                manifest_bytes = manifest_path.read_bytes()
+                manifest = json.loads(manifest_bytes)
+                assert manifest["worktree"] == str(worktree)
+                entry = manifest["observation"]["checks"]["0"]
+                assert manifest["observation"]["attempt_id"] == attempt_id
+                assert attempt_observation._bind_manifest_observation(
+                    manifest_path, manifest, expected_identity=identity,
+                ) is not None
+                assert entry["baseline"] == baseline_pin
+                assert entry["final"] is None
+                assert entry["launched"] is True
+                assert entry["launch_state"] == "LAUNCHED"
+            else:
+                entry = attempt["attempt_observation"]["checks"]["0"]
+                assert entry["baseline"] == baseline_pin
+                assert entry["final"] is None
+                assert entry["launched"] is True
+                assert entry["launch_state"] == "LAUNCHED"
+            counts = (
+                attempt.get("attempt_counter"),
+                attempt.get("step_attempt_counts"),
+                attempt.get("step_attempt_admissions"),
+            )
+            pending_paths = (
+                artifact_folder / "check-0.json",
+                artifact_folder / "result.json",
+                artifact_folder / "check-0.stdout",
+                artifact_folder / "check-0.stderr",
+            )
+            pending_bytes = {
+                path: path.read_bytes() for path in pending_paths
+                if path.exists()
+            }
+            assert not (artifact_folder / "check-0.json").exists()
+            assert not (artifact_folder / "result.json").exists()
+
+            # Locked restart while the real saved process is active refuses without
+            # publishing any check final or comparison.
+            recover_active = _c32_child(case, "recover", fixture=fixture)
+            assert recover_active.returncode != 0
+            refusal = (
+                "FIXTURE_WORKLOAD_ACTIVE" if fixture
+                else "RECOVERY_PREVIOUS_PROCESS_ACTIVE"
+            )
+            assert refusal in recover_active.stderr, (
+                mode, recover_active.stderr[-2000:],
+            )
+            for name in (
+                "check-0-final.json", "check-0-recovery-final.json",
+                "check-0-comparison.json",
+            ):
+                assert not (directory / name).exists()
+            active_attempt, active_journal, _ = _c32_recovery_directory(case)
+            assert active_attempt["id"] == attempt_id
+            assert active_journal["id"] == attempt_id
+            assert (
+                active_attempt.get("attempt_counter"),
+                active_attempt.get("step_attempt_counts"),
+                active_attempt.get("step_attempt_admissions"),
+            ) == counts
+            assert baseline_path.read_bytes() == baseline_bytes
+            if manifest_bytes is not None:
+                assert manifest_path.read_bytes() == manifest_bytes
+            for path, data in pending_bytes.items():
+                assert path.read_bytes() == data
+
+            # Kill only the disposable saved process group and wait for quiescence.
+            _c32_kill_pid_group(saved_pid)
+            deadline = time.monotonic() + 10
+            while process_status(saved_process) != "EXITED":
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+
+            scan_log = case / f"scan-{mode}.log"
+            event_log = case / f"event-{mode}.log"
+            recovery_environment = {
+                "CG_OBSERVATION_SCAN_LOG": str(scan_log),
+                "CG_OBSERVATION_EVENT_LOG": str(event_log),
+            }
+            recover = _c32_child(
+                case, "recover", fixture=fixture,
+                environment_extra=recovery_environment,
+            )
+            if fixture:
+                assert recover.returncode != 0
+                assert "RECOVERY_VERIFY_RESULT_UNPROVEN" in recover.stderr, (
+                    mode, recover.stderr[-2000:],
+                )
+            else:
+                assert recover.returncode == 0, (mode, recover.stderr[-2000:])
+            after, after_journal, _ = _c32_recovery_directory(case)
+            assert after["id"] == attempt_id
+            assert after_journal["id"] == attempt_id
+            assert (
+                after.get("attempt_counter"),
+                after.get("step_attempt_counts"),
+                after.get("step_attempt_admissions"),
+            ) == counts
+            assert baseline_path.read_bytes() == baseline_bytes
+            if manifest_bytes is not None:
+                assert manifest_path.read_bytes() == manifest_bytes
+            for path, data in pending_bytes.items():
+                assert path.read_bytes() == data
+            assert not (artifact_folder / "check-0.json").exists()
+            assert not (artifact_folder / "result.json").exists()
+            final_path = directory / "check-0-recovery-final.json"
+            comparison_path = directory / "check-0-comparison.json"
+            assert final_path.is_file() and comparison_path.is_file()
+            final_snapshot, final_pin = attempt_observation.read_snapshot(
+                case / "state", check_identity, "check-0-recovery-final.json",
+                expected_phases={attempt_observation.PHASE_RECOVERY_FINAL},
+            )
+            assert final_snapshot["linux"]["targets"] == baseline["linux"]["targets"]
+            attempt_observation.read_comparison(
+                case / "state", check_identity, "check-0-comparison.json",
+                baseline, baseline_pin, final_snapshot, final_pin,
+            )
+            if fixture:
+                events = event_log.read_text(encoding="utf-8").splitlines()
+                assert "CLEANUP" in events
+                cleanup_index = events.index("CLEANUP")
+                capture_indices = [
+                    index for index, line in enumerate(events)
+                    if line.startswith("CAPTURE:") and line.endswith("-recovery-final.json")
+                ]
+                assert capture_indices and cleanup_index < min(capture_indices)
+                operation = FixtureStore(case / "state").read_operation(attempt_id)
+                assert operation is not None
+                assert operation["phase"] == FixturePhase.CLEANED.value
+            final_bytes = final_path.read_bytes()
+            comparison_bytes = comparison_path.read_bytes()
+            scan_before_second = (
+                scan_log.read_text(encoding="utf-8").count("SCAN")
+                if scan_log.exists() else 0
+            )
+            event_before_second = (
+                event_log.read_text(encoding="utf-8")
+                if event_log.exists() else ""
+            )
+
+            second = _c32_child(
+                case, "recover", fixture=fixture,
+                environment_extra=recovery_environment,
+            )
+            if fixture:
+                assert second.returncode != 0
+            else:
+                assert second.returncode == 0, second.stderr[-2000:]
+            assert final_path.read_bytes() == final_bytes
+            assert comparison_path.read_bytes() == comparison_bytes
+            scan_after_second = (
+                scan_log.read_text(encoding="utf-8").count("SCAN")
+                if scan_log.exists() else 0
+            )
+            assert scan_after_second == scan_before_second
+            event_after_second = (
+                event_log.read_text(encoding="utf-8")
+                if event_log.exists() else ""
+            )
+            assert event_after_second == event_before_second
+            assert baseline_path.read_bytes() == baseline_bytes
+            if manifest_bytes is not None:
+                assert manifest_path.read_bytes() == manifest_bytes
+        finally:
+            if saved_pid is None or saved_process is None:
+                try:
+                    state = json.loads(
+                        (case / "state" / "state.json").read_text(encoding="utf-8"),
+                    )
+                    process = state["prs"]["P1"]["execution"].get("process")
+                except (OSError, ValueError, KeyError, TypeError):
+                    process = None
+                if isinstance(process, dict) and type(process.get("pid")) is int:
+                    saved_process = process
+                    saved_pid = process["pid"]
+            if saved_pid is not None and saved_process is not None:
+                try:
+                    status = process_status(saved_process)
+                except Exception:
+                    status = "UNKNOWN"
+                if status != "EXITED":
+                    _c32_kill_pid_group(saved_pid)
+                    deadline = time.monotonic() + 10
+                    while process_status(saved_process) != "EXITED":
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.05)
+
+
+def test_c33_capture_evidence_refusals(tmp_path, monkeypatch):
+    from codegrinder import attempt_observation
+    from codegrinder.recovery import process_identity
+    from test_fixture_coding import RecordingCoder, _spec
+
+    assert_runtime()
+    _patch_scope(monkeypatch)
+    case = tmp_path / "c33"
+    case.mkdir()
+    repo = make_repo(case)
+    orchestrator = _orchestrator(
+        case, repo, _spec(), None, RecordingCoder(), checks=["true"], fixtures=False,
+    )
+    monkeypatch.setattr(orchestrator, "wt", lambda pid: repo.root)
+    orchestrator.transition("P1", "CODE", "test")
+    orchestrator._begin_attempt("P1", "CODE")
+    orchestrator._capture_baseline("P1", repo.root)
+    orchestrator._capture_attempt_observation_baseline("P1", repo.root)
+    orchestrator._capture_attempt_observation_final("P1", repo.root)
+    orchestrator._finish_attempt("P1", "FAILED", "TEST_OBSERVATION_FAILURE")
+    record = orchestrator.entry("P1")["execution"]
+    attempt_id = record["id"]
+    identity = _c_observation_identity(orchestrator)
+    directory = (
+        case / "state" / "attempt-observations" / "P1" / attempt_id
+    )
+    baseline_path = directory / "attempt-baseline.json"
+    final_path = directory / "attempt-final.json"
+    comparison_path = directory / "attempt-comparison.json"
+    baseline_bytes = baseline_path.read_bytes()
+    final_bytes = final_path.read_bytes()
+    comparison_bytes = comparison_path.read_bytes()
+    state_file = case / "state" / "state.json"
+    state_before = state_file.read_bytes()
+    journal_path = orchestrator._attempt_path("P1", attempt_id)
+    journal_before = journal_path.read_bytes()
+
+    def reconcile_full():
+        with engine.single_runner(case / "state"):
+            with pytest.raises(
+                engine.StopWorkflow,
+                match="RECOVERY_FAILED_ATTEMPT_REQUIRES_RECONCILIATION",
+            ):
+                RecoveryCoordinator(orchestrator).reconcile()
+
+    # Missing baseline -> fixed INCOMPLETE and no comparison scan.
+    baseline_path.rename(directory / "baseline.displaced")
+    comparison_path.unlink()
+    reconcile_full()
+    assert (directory / "attempt-baseline-incomplete.json").is_file()
+    assert not comparison_path.exists()
+    assert state_file.read_bytes() == state_before
+    assert journal_path.read_bytes() == journal_before
+    (directory / "baseline.displaced").rename(baseline_path)
+
+    # Foreign identity evidence is refused without replacing prior bytes.
+    comparison_path.write_bytes(comparison_bytes)
+    comparison_path.chmod(0o600)
+    foreign_final = json.loads(final_bytes)
+    foreign_final["attempt_id"] = "P1-99999999"
+    final_path.write_text(
+        json.dumps(foreign_final, sort_keys=True) + "\n", encoding="utf-8",
+    )
+    final_path.chmod(0o600)
+    reconcile_full()
+    assert (directory / "attempt-final-incomplete.json").is_file()
+    assert comparison_path.read_bytes() == comparison_bytes
+    assert state_file.read_bytes() == state_before
+    assert journal_path.read_bytes() == journal_before
+    (directory / "attempt-final-incomplete.json").unlink()
+
+    # Corrupt/stale evidence is refused without replacing prior bytes.
+    final_path.write_bytes(baseline_bytes)
+    final_path.chmod(0o600)
+    reconcile_full()
+    assert (directory / "attempt-final-incomplete.json").is_file()
+    assert comparison_path.read_bytes() == comparison_bytes
+    assert state_file.read_bytes() == state_before
+    assert journal_path.read_bytes() == journal_before
+    # Restore intact control: full reconcile revalidates the published pair.
+    final_path.unlink()
+    final_path.write_bytes(final_bytes)
+    final_path.chmod(0o600)
+    reconcile_full()
+    baseline, bpin = attempt_observation.read_snapshot(
+        case / "state", identity, "attempt-baseline.json",
+    )
+    final, fpin = attempt_observation.read_snapshot(
+        case / "state", identity, "attempt-final.json",
+    )
+    attempt_observation.read_comparison(
+        case / "state", identity, "attempt-comparison.json",
+        baseline, bpin, final, fpin,
+    )
+    assert comparison_path.read_bytes() == comparison_bytes
+    assert state_file.read_bytes() == state_before
+    assert journal_path.read_bytes() == journal_before
+
+    # Unrelated pre-existing control and absent Podman runtime are observations
+    # only: no ownership, no cleanup and no clean runtime assertion.
+    control = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        control_identity = process_identity(control.pid)
+        control_case = tmp_path / "c33-control"
+        control_case.mkdir()
+        control_repo = make_repo(control_case)
+        control_orchestrator = _orchestrator(
+            control_case, control_repo, _spec(), None, RecordingCoder(),
+            checks=["true"], fixtures=False,
+        )
+        monkeypatch.setattr(
+            control_orchestrator, "wt", lambda pid: control_repo.root,
+        )
+        control_orchestrator.transition("P1", "CODE", "test")
+        control_orchestrator._begin_attempt("P1", "CODE")
+        control_orchestrator._capture_baseline("P1", control_repo.root)
+        control_orchestrator._capture_attempt_observation_baseline(
+            "P1", control_repo.root,
+        )
+        control_orchestrator._capture_attempt_observation_final(
+            "P1", control_repo.root,
+        )
+        control_orchestrator._finish_attempt(
+            "P1", "FAILED", "TEST_OBSERVATION_FAILURE",
+        )
+        control_record = control_orchestrator.entry("P1")["execution"]
+        control_dir = (
+            control_case / "state" / "attempt-observations" / "P1" /
+            control_record["id"]
+        )
+        control_state_file = control_case / "state" / "state.json"
+        control_state_before = control_state_file.read_bytes()
+        control_journal = control_orchestrator._attempt_path(
+            "P1", control_record["id"],
+        )
+        control_journal_before = control_journal.read_bytes()
+        with engine.single_runner(control_case / "state"):
+            with pytest.raises(
+                engine.StopWorkflow,
+                match="RECOVERY_FAILED_ATTEMPT_REQUIRES_RECONCILIATION",
+            ):
+                RecoveryCoordinator(control_orchestrator).reconcile()
+        control_identity_obs = _c_observation_identity(control_orchestrator)
+        baseline, bpin = attempt_observation.read_snapshot(
+            control_case / "state", control_identity_obs, "attempt-baseline.json",
+        )
+        final, fpin = attempt_observation.read_snapshot(
+            control_case / "state", control_identity_obs, "attempt-final.json",
+        )
+        comparison, _ = attempt_observation.read_comparison(
+            control_case / "state", control_identity_obs,
+            "attempt-comparison.json", baseline, bpin, final, fpin,
+        )
+        assert comparison["podman_comparison"]["coverage"] in (
+            "NOT_APPLICABLE", "PARTIAL", "COMPLETE", "UNAVAILABLE",
+        )
+        assert process_status(control_identity) == "ACTIVE"
+        assert all(
+            "ownership" not in path.name and "cleanup" not in path.name
+            for path in control_dir.iterdir()
+        )
+        assert control_state_file.read_bytes() == control_state_before
+        assert control_journal.read_bytes() == control_journal_before
+        state_after = json.loads(state_file.read_text(encoding="utf-8"))
+        execution_after = state_after["prs"]["P1"]["execution"]
+        assert "fixture_operation" not in execution_after
+        assert json.loads(journal_before)["id"] == attempt_id
+    finally:
+        try:
+            os.killpg(control.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        control.wait(timeout=10)

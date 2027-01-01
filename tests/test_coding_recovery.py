@@ -40,6 +40,45 @@ BALANCE_ERROR = ('402: {"message":"Insufficient Balance (request_id: test-id)",'
 CODEX_TIMEOUT = "CodexCodingError: CODEX_CODING_TIMEOUT"
 
 
+class _LockedWorker(engine.DefaultOrchestrator):
+    """Test caller that mirrors the CLI's single-runner lease for direct calls."""
+
+    def _with_runner_lock(self, method, *args, **kwargs):
+        from codegrinder import runner_lock
+
+        try:
+            runner_lock.require(self.state_dir)
+        except Exception:
+            with engine.single_runner(self.state_dir):
+                return method(*args, **kwargs)
+        return method(*args, **kwargs)
+
+    def run(self, *args, **kwargs):
+        return self._with_runner_lock(super().run, *args, **kwargs)
+
+    def resume(self, *args, **kwargs):
+        return self._with_runner_lock(super().resume, *args, **kwargs)
+
+    def resume_ci(self, *args, **kwargs):
+        return self._with_runner_lock(super().resume_ci, *args, **kwargs)
+
+    def resume_base(self, *args, **kwargs):
+        return self._with_runner_lock(super().resume_base, *args, **kwargs)
+
+    def process(self, *args, **kwargs):
+        return self._with_runner_lock(super().process, *args, **kwargs)
+
+    def recover_interrupted(self) -> None:
+        from codegrinder import runner_lock
+
+        try:
+            runner_lock.require(self.state_dir)
+        except Exception:
+            with engine.single_runner(self.state_dir):
+                return super().recover_interrupted()
+        return super().recover_interrupted()
+
+
 class Scenario:
     """Use an isolated bare origin and the Pi adapter against a scripted executable."""
 
@@ -97,7 +136,7 @@ class Scenario:
                                          "mergeCommit": {"oid": "f" * 40}}))
 
     def worker(self):
-        worker = engine.DefaultOrchestrator(self.context, planner=self.planner, coder=self.coder, reviewer=self.reviewer)
+        worker = _LockedWorker(self.context, planner=self.planner, coder=self.coder, reviewer=self.reviewer)
         self.workers.append(worker)
         return worker
 

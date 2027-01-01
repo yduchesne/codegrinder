@@ -1145,10 +1145,12 @@ The local end-to-end qualification gate
 `bash scripts/qualify-fixtures-e2e.sh` exercises real rootless Podman/RustFS,
 borrowed namespaces, wrong credentials, occupied namespaces, missing
 prerequisites, cleanup failure and the mandatory-case gate. It is host-only and
-does not add a hosted-CI requirement. The cumulative gate now requires 29
-mandatory cases, adding P23-P29 for public Codex/Pi workflow admission,
+does not add a hosted-CI requirement. The cumulative gate requires 33 mandatory cases, retaining P23-P29 for public Codex/Pi workflow admission and adding C30-C33 for durable attempt observations,
 retained additive resume, borrowed RustFS namespaces, public standalone
-lifecycle, crash/foreign refusal and fail-closed diagnostics.
+lifecycle, crash/foreign refusal and fail-closed diagnostics. Its supplied
+`CODEGRINDER_CHECK_ARTIFACT_DIR` path is retained for validation, reporting and
+finalization but stripped from the nested pytest and coding environment, while
+Codegrinder gives each journaled VERIFY check its own directory.
 
 The host-only `scripts/qualify-native-coding-fixtures.sh` gate retains its six
 registered Codex/Pi native-boundary cases and real prerequisites. It captures
@@ -1745,6 +1747,139 @@ prerequisite classifications preserved. A setup failure or a cleanup-masked
 assertion never becomes `TEST_FAILURE`; only a separately proven unmasked
 assertion does.
 
+## Durable attempt observations (FIXTURE-07-C)
+
+FIXTURE-07-C binds the isolated Linux and rootless Podman collectors to
+covered native `CODE`, `CODE_FIXUP` and `VERIFY` Step Attempts without
+granting them ownership, cleanup, retry, publication or inspection authority.
+The workflow attempt journal remains authoritative for admission and results;
+fixture journals remain authoritative for fixture ownership and cleanup; check
+artifacts remain authoritative for check classification. New observations are
+private, observation-only evidence.
+
+At admission of a new covered attempt the journal stores an
+`attempt_observation` version-1 marker containing the SHA-256 of the canonical
+workflow state-directory path, a non-secret random 128-bit nonce, and the
+pinned baseline size/SHA-256 after it is published. Legacy attempts without the
+marker are never given fabricated observations.
+
+Evidence is stored under
+`<state-dir>/attempt-observations/<PR-ID>/<attempt-id>/` in private `0700`
+directories with write-once regular `0600` one-link files. Every path component,
+owner, mode, size and no-follow read is validated; symlinks, hard links,
+duplicate JSON keys, unexpected fields, oversized files and path escape are
+rejected. Snapshot envelopes contain exactly version, `PRIVATE` visibility,
+workflow digest, nonce, PR ID, stage, attempt ID, nullable zero-based check
+index, phase, Linux observation and Podman observation. Comparison envelopes
+reuse those identity fields with phase `COMPARISON`, the two source file pins
+and the two collector comparisons. Incomplete envelopes retain the identity
+with phase `INCOMPLETE` and a fixed non-secret reason code. Raw paths, commands,
+environments, credentials, child output and exception text never enter these
+files, the journal marker or ordinary logs. Each snapshot is bounded to 2 MiB
+plus 4 KiB of envelope and each comparison to 4 MiB; an over-limit result
+becomes an explicit incomplete record rather than a truncated clean comparison.
+Publication fsyncs private temporary bytes, links without replacement,
+successfully removes the temporary name, validates the published leaf as a
+private regular one-link `0600` file with the exact bytes, and fsyncs the
+containing directory after unlink before returning any pin, including for an
+identical existing file. Each newly created observation directory's parent is
+fsynced as it is created. A partial temporary file, failed unlink, extra link,
+failed validation or failed fsync returns no pin and a fixed persistence error;
+a failed prelaunch baseline or check baseline therefore stops the affected
+launch before any child runs. Earlier attempt evidence is never overwritten, and
+an ambiguous publication is not repaired by deleting or replacing a leaf.
+
+Before a covered stage can launch, the engine captures Linux with the `WORKTREE`
+target and Podman from that exact Linux observation, publishes the baseline and
+durably pins it in the attempt journal. A collector-reported `PARTIAL`,
+`UNAVAILABLE`, `FAILED` or `ABSENT` observation is stored as reported and does
+not alter existing admission policy. Failure to persist or pin the prelaunch
+baseline stops the affected launch with `ATTEMPT_OBSERVATION_BASELINE_FAILED`.
+After the existing adapter or check and fixture teardown handler, the engine
+attempts one final observation before `_finish_attempt` for normal completion,
+failure, timeout and handled interruption, retaining the original result or
+exception and recording an audit failure separately as `INCOMPLETE`.
+
+Fixture-free `VERIFY` creates its existing private check artifact directory
+first, then captures a check baseline with `WORKTREE` and `CHECK_DIR` targets
+before `verify_runner.run_check`, and captures the final in a `finally` after
+the runner's timeout/termination handling. The configured zero-based check
+index, not command text, is the association. Per-check marker and manifest
+entries carry an optional strict `launch_state`: `PREPARED` is durable only
+after the check baseline pin, `LAUNCHING` is durable immediately before invoking
+the runner, and `LAUNCHED` is recorded only by the durable started callback.
+Legacy `launched` booleans remain readable; a legacy `launched=false` with a
+pinned baseline is ambiguous rather than proof that no launch occurred, while a
+new `PREPARED` entry with no launch intent is proven not started. Fixture-aware
+`VERIFY` extends the private `checks.json` manifest with the admitted
+observation identity; the supervised worker derives and validates the evidence
+directory from its state/artifact ancestry, binds the observation's PR and
+attempt to the manifest top-level fields before any artifact-directory
+creation or child launch, captures and fsyncs each check baseline after its
+artifact directory exists and before the check, records the launch
+intent/started transitions durably, and captures the final after the check
+returns or handles failure without marking a check launched merely because a
+final capture ran. Normal and pending artifact validation bind an
+observation-bearing manifest to the current journal marker's workflow digest,
+nonce, PR, stage and attempt; a marked version-2 manifest must carry that
+matching observation, while a production caller explicitly without a marker
+requires observation-free legacy evidence. Generic legacy manifest reads
+remain available without inventing an admitted identity. Failed callback
+persistence terminates and reaps the child through the existing runner handler
+and returns an environment failure classification instead of PASS or a
+fabricated result. The worker does not expose the observation directory to the
+check subprocess and preserves the worker summary, per-check metadata, check
+protocol and classifications unchanged.
+
+Under the live workflow runner lock, `RecoveryCoordinator` runs existing
+fixture reconciliation first and reconciles observations only for the current
+covered attempt after the existing attempt/journal validation, saved-process
+status guard and applicable fixture-cleanup/recovery decision, before any
+workload admission or resolution. Lock authority is required unconditionally
+for pending observation work even when `runner.lock` is absent or displaced. A
+saved `ACTIVE` or `UNKNOWN` process preserves its existing refusal and receives
+no missing-final capture or comparison; a launch without saved process identity
+and without independently established quiescence is recorded as fixed
+incomplete evidence rather than a final. A proven prelaunch attempt may record
+one `RECOVERY_FINAL` from its original pinned baseline; a launched attempt may
+do so only after the existing handler proves its process exited and any
+applicable fixture operation is cleaned. Recovery derives the selected
+worktree from `wt(pid)`, rejects any saved `record.worktree` conflict, and
+accepts a manifest worktree only when it equals that selected worktree and the
+manifest passes the shared PR/attempt/observation binding check; a conflicting
+or invalid manifest marks its configured check slots with a fixed conflict and
+never supplies a scan target or launch proof. Check targets are built from the
+selected worktree plus the deterministic check artifact directory. After
+validating a baseline and its pin, reconciliation compares the baseline's
+complete canonical targets with the independently built targets before reading
+any final branch, and validates saved normal or recovery final targets before
+accepting an existing comparison or publishing one; a mismatch records fixed
+`TARGET_MISMATCH` incomplete evidence without recapturing or publishing. A
+valid already published normal or recovery final is validated and reused
+without rescanning, and a second interruption reuses a valid recovery final
+without overwriting it. Comparisons
+are computed once only from two validated snapshots with matching targets and
+time order; rejected collector comparison, missing or invalid baseline,
+swapped/foreign/stale/corrupt evidence, conflicting check pins/launch state,
+out-of-range check indices, check launch uncertainty (`CHECK_LAUNCH_UNCERTAIN`)
+and over-limit results retain fixed `INCOMPLETE` records and never replace
+earlier snapshots or become cleanup proof. Marker, manifest and directory clues
+are merged conservatively; directory discovery never proves a launch. A check in
+`PREPARED` with no launch signal may be recorded as `CHECK_NOT_STARTED`, while a
+`LAUNCHING` or ambiguous legacy-false check gets no fabricated recovery final or
+comparison. Observation recovery never changes attempt counts, historical
+journals, check verdicts, fixture ownership, recovery branches or admission
+guards, and never scans historical terminal journals to assign new evidence.
+
+The host-only end-to-end gate now retains the 29 existing E1-P29 cases and adds
+C30-C33 for fixture-free family capture, real rootless Podman/RustFS fixture
+capture, child crash/restart including native fixture-free and fixture-aware
+VERIFY check launch, interruption and locked recovery plus a second
+interruption, and evidence refusal/control cases (33 unique mandatory cases).
+The expanded C32 VERIFY subcases require independent orchestrator VERIFY
+execution before any host qualification claim; ordinary focused tests alone
+are not a substitute.
+
 ## Read-only diagnostic collection
 
 The recovery guidance module (`recovery_guidance.py`) classifies saved checkpoint candidates using the existing recovery/admission predicates. Both execution refusals and the prominent `grind explain` recovery section use it. The renderer never edits state, acquires a workflow lock, executes agents, or substitutes for live recovery checks. The state-only view remains independent of the roadmap and guide; the overview also checks pinned input consistency. Only a supported candidate gets a command; manual reconciliation or waiting is explicit otherwise. Explicit CLI input/merge-policy flags are presentation context, not part of the execution identity.
@@ -1858,11 +1993,12 @@ values and traceback locals are never rendered.
 
 The host-only `scripts/qualify-fixtures-e2e.sh` gate retains E1-E7 and H8-H14,
 requires S15-S20 for standalone owned check/cleanup and non-interference, N21/N22
-for installed Codex/Pi owned CODE -> fresh ordered VERIFY workflows, and adds
+for installed Codex/Pi owned CODE -> fresh ordered VERIFY workflows, adds
 P23-P29 for public workflow admission, retained additive resume plus ordinary
 run crash continuation, real borrowed RustFS fresh/occupied/wrong-credential
 controls, public standalone lifecycle, crash/foreign refusal and fail-closed
-secret-free diagnostics (29 mandatory cases). Its prerequisites include
+secret-free diagnostics, and adds C30-C33 for durable attempt observations
+(33 mandatory cases). Its prerequisites include
 installed authenticated default `codex` and `pi` CLIs (checked with `codex
 login status` and `pi auth check --provider deepseek --model deepseek-flash
 --json`), the supported adapter models, approved Codex workspace-write

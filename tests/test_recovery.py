@@ -855,6 +855,7 @@ class TestRecovery(unittest.TestCase):
         with (
             patch.object(engine, "git", return_value=branch or f"prflow/{self.pid}"),
             patch("codegrinder.recovery_runner.worktree_snapshot", return_value=dict(snapshot)),
+            engine.single_runner(worker.state_dir),
         ):
             worker.recover_interrupted()
 

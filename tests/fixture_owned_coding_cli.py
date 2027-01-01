@@ -25,6 +25,7 @@ def write_owned_coding_cli(
     model: str = "test-model",
     python: str = sys.executable,
     tests_dir: Path | None = None,
+    fixture_free: bool = False,
 ) -> Path:
     """Write one executable with controlled probe and real-S3 coding branches."""
     tests = tests_dir if tests_dir is not None else Path(__file__).resolve().parent
@@ -47,6 +48,7 @@ from fixture_runtime_support import IndependentS3
 
 PROVIDER = __PROVIDER__
 MODEL = __MODEL__
+FIXTURE_FREE = __FIXTURE_FREE__
 EXPORT_SUFFIXES = ("ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY", "SECRET_KEY")
 
 
@@ -266,21 +268,67 @@ def _coding(specs):
     raise SystemExit(0)
 
 
+def _coding_free():
+    child_receipt = _control(__CHILD_ENV__)
+    phase = _control(__PHASE_ENV__)
+    try:
+        ordinal = int(_control(__ORDINAL_ENV__))
+    except ValueError:
+        raise SystemExit(24) from None
+    if ordinal < 0:
+        raise SystemExit(24)
+    state_dir = os.environ.get("CG_TEST_STATE_DIR")
+    attempt_id = os.environ.get("CG_TEST_EXPECT_ATTEMPT_ID")
+    baseline_present = False
+    if isinstance(state_dir, str) and state_dir and isinstance(attempt_id, str) and attempt_id:
+        baseline_present = Path(
+            state_dir, "attempt-observations", "P1", attempt_id,
+            "attempt-baseline.json",
+        ).is_file()
+    _write_json_once(child_receipt, {
+        "pid": os.getpid(),
+        "phase": phase,
+        "ordinal": ordinal,
+        "fixtures": [],
+        "observations": {
+            "fixture_free": True,
+            "baseline_present": baseline_present,
+            "artifact_directory_absent": "CODEGRINDER_CHECK_ARTIFACT_DIR" not in os.environ,
+        },
+        "completed": True,
+    })
+    print(json.dumps({"type": "session", "id": "coding-session"}))
+    print(json.dumps({
+        "type": "message_end",
+        "message": {
+            "role": "assistant", "stopReason": "stop",
+            "provider": PROVIDER, "model": MODEL,
+            "content": [{"type": "text", "text": "Fixture-free coding completed."}],
+        },
+    }))
+    print(json.dumps({"type": "agent_settled", "aborted": False}))
+    raise SystemExit(0)
+
+
 sys.stdin.buffer.read()
-SPECS = _fixture_specs()
-if FIXTURE_PROBE_MARKER_ENV in os.environ:
-    _probe(
-        SPECS,
-        os.environ[FIXTURE_PROBE_MARKER_ENV],
-        os.environ[FIXTURE_PROBE_URL_ENV],
-    )
-_coding(SPECS)
+if FIXTURE_FREE:
+    _coding_free()
+else:
+    SPECS = _fixture_specs()
+    if FIXTURE_PROBE_MARKER_ENV in os.environ:
+        _probe(
+            SPECS,
+            os.environ[FIXTURE_PROBE_MARKER_ENV],
+            os.environ[FIXTURE_PROBE_URL_ENV],
+        )
+    _coding(SPECS)
 '''
     script = (
         template.replace("__PYTHON__", python)
         .replace("__TESTS_DIR__", repr(str(tests)))
         .replace("__PROVIDER__", repr(provider))
         .replace("__MODEL__", repr(model))
+        .replace("__FIXTURE_FREE__", repr(bool(fixture_free)))
         .replace("__SPECS_ENV__", repr(FIXTURE_SPECS_ENV))
         .replace("__PROBE_ENV__", repr(PROBE_RECEIPT_ENV))
         .replace("__CHILD_ENV__", repr(CHILD_RECEIPT_ENV))

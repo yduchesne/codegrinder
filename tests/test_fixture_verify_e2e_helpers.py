@@ -79,7 +79,7 @@ from fixture_public_invocation_observer import (
     PublicInvocationObserver,
     public_state_summary,
 )
-from fixture_podman_support import FakePodman, make_repo, spec_for
+from fixture_podman_support import FakePodman, GitRepo, make_repo, spec_for
 import fixture_native_agent_task as native_module
 from test_fixture_verify_e2e import (
     NativeHelperEvidence,
@@ -108,6 +108,7 @@ from test_fixture_verify_e2e import (
     _check_native_agent_receipt,
     _cleanup_workflow_after_case,
     _collect_native_helper_evidence,
+    _NATIVE_AGENT_HELPER,
     _native_agent_prompt,
     _native_command_instruction,
     _native_helper_command,
@@ -116,9 +117,11 @@ from test_fixture_verify_e2e import (
     _quiesce_exact_identity,
     _raise_preserving_primary,
     _read_native_agent_receipt,
+    _repo_changed_paths,
     _public_check_observation,
     _public_check_script,
     _public_child_command,
+    _public_disposable_repo,
     _run_public_child,
     _start_public_child,
     _public_input_digests,
@@ -6969,6 +6972,276 @@ def test_p25_prompt_instructions_match_generated_standalone_check_receipts(tmp_p
         assert "ARTIFACT_DIRECTORY_NOT_EMPTY" in completed.stderr
         assert (nonempty_dir / "result.json").read_bytes() == b'{"prior":true}\n'
         assert source.read_bytes() == expected.encode("utf-8")
+
+
+def test_public_roadmap_relative_check_commands_resolve_in_managed_worktree(
+    tmp_path,
+):
+    case = tmp_path / "relative-check-control"
+    case.mkdir()
+    repo = make_repo(case)
+    nonce = "e7" * 16
+    expected_source = f'QUALIFIED = "{nonce}"\n'
+    receipts = case / "receipts"
+    receipts.mkdir(mode=0o700)
+    receipts.chmod(0o700)
+    records = receipts / "check-records.jsonl"
+    sequence = receipts / "check-sequence"
+    check_paths: list[Path] = []
+    roadmap_scripts: list[tuple[str, Path]] = []
+    for index, (fixture_id, prefix) in enumerate(
+        (("rustfs", "RUSTFS_"), ("edge", "EDGE_")), start=1,
+    ):
+        script_name = f"check-{fixture_id}.py"
+        script = _public_check_script(
+            repo.root / script_name, fixture_id=fixture_id, prefix=prefix,
+            nonce=nonce, records=records, sequence=sequence,
+            label=str(index), check_mode=_PUBLIC_CHECK_MODE_TWO,
+        )
+        check_paths.append(script)
+        roadmap_scripts.append((script_name, script))
+    repo.commit("add public check scripts")
+    base_commit = repo.git("rev-parse", "HEAD").decode("utf-8").strip()
+    roadmap = case / "roadmap.md"
+    commands = [
+        f"{sys.executable} {script_name}"
+        for script_name, _script in roadmap_scripts
+    ]
+    _write_public_roadmap(
+        roadmap, adapter_kind="codex", nonce=nonce,
+        helper_command=_native_helper_command(
+            case / "fixture_native_agent_task.py", nonce,
+        ),
+        fixtures=["rustfs", "edge"], checks=commands,
+        check_mode=_PUBLIC_CHECK_MODE_TWO,
+    )
+    worktree = case / "worktrees" / "P1"
+    worktree.parent.mkdir(parents=True)
+    repo.git(
+        "worktree", "add", "-q", "--detach", str(worktree), base_commit,
+    )
+    try:
+        checks_section = roadmap.read_text(encoding="utf-8").split(
+            "### Checks\n", 1,
+        )[1].strip().splitlines()
+        assert checks_section == [f"- {command}" for command in commands]
+        for script_name, source in roadmap_scripts:
+            target = worktree / script_name
+            info = target.lstat()
+            assert not stat.S_ISLNK(info.st_mode)
+            assert stat.S_ISREG(info.st_mode)
+            assert target.read_bytes() == source.read_bytes()
+        assert {
+            Path(path).name: digest
+            for path, digest in _public_input_digests(
+                [worktree / name for name, _source in roadmap_scripts],
+            ).items()
+        } == {
+            Path(path).name: digest
+            for path, digest in _public_input_digests(check_paths).items()
+        }
+
+        # The observed case-directory typo is absent and fails at launch
+        # before any coding receipt is appended.
+        typo_target = worktree / "reTAINED0" / "check-edge.py"
+        assert not typo_target.exists()
+        child_environment = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PYTHONPATH": str(Path(__file__).resolve().parent),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        typo = subprocess.run(
+            [sys.executable, "reTAINED0/check-edge.py"],
+            cwd=worktree, capture_output=True, text=True, timeout=60,
+            env=child_environment,
+        )
+        assert typo.returncode == 2
+        assert "No such file or directory" in typo.stderr
+        assert not records.exists() and not sequence.exists()
+
+        # Both listed relative commands resolve and record ordered receipts
+        # without dirtying any extra repository path.
+        (worktree / "src").mkdir()
+        (worktree / "src" / "qualified.py").write_text(
+            expected_source, encoding="utf-8",
+        )
+        changed, status = _repo_changed_paths(GitRepo(worktree))
+        assert changed == {"src/qualified.py"}, status
+        buckets = {"rustfs": "cg-" + "a" * 32, "edge": "cg-" + "b" * 32}
+        prefixes = {"rustfs": "RUSTFS_", "edge": "EDGE_"}
+        with _BucketResponder() as responder:
+            for fixture_id in ("rustfs", "edge"):
+                prefix = prefixes[fixture_id]
+                environment = {
+                    **child_environment,
+                    prefix + "ENDPOINT": responder.endpoint,
+                    prefix + "REGION": "us-east-1",
+                    prefix + "BUCKET": buckets[fixture_id],
+                    prefix + "ACCESS_KEY": "access-relative-control",
+                    prefix + "SECRET_KEY": "secret-relative-control",
+                }
+                completed = subprocess.run(
+                    [sys.executable, f"check-{fixture_id}.py"],
+                    cwd=worktree, capture_output=True, text=True,
+                    timeout=60, env=environment,
+                )
+                assert completed.returncode == 0, completed.stderr
+        observations = [
+            json.loads(line)
+            for line in records.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert _assert_public_code_observations(
+            observations, sequence.read_text(encoding="utf-8"),
+            ["rustfs", "edge"],
+        ) == [buckets["rustfs"], buckets["edge"]]
+        assert sequence.read_text(encoding="utf-8") == "12"
+        changed_after, status_after = _repo_changed_paths(GitRepo(worktree))
+        assert changed_after == {"src/qualified.py"}, status_after
+        assert not (worktree / "observation.json").exists()
+        assert not (worktree / "result.json").exists()
+
+        # The existing P25 oracle still rejects missing or duplicate receipts.
+        with pytest.raises(AssertionError):
+            _assert_public_code_observations(
+                observations[:1], "1", ["rustfs", "edge"],
+            )
+        with pytest.raises(AssertionError):
+            _assert_public_code_observations(
+                [observations[0], observations[0]], "11",
+                ["rustfs", "edge"],
+            )
+    finally:
+        repo.git("worktree", "remove", "--force", str(worktree))
+
+
+def test_public_disposable_old_helper_baseline_rejects_direct_source_write(
+    tmp_path,
+):
+    case = tmp_path / "old-helper-baseline"
+    case.mkdir()
+    repo = make_repo(case)
+    shutil.copyfile(
+        _NATIVE_AGENT_HELPER, repo.root / "fixture_native_agent_task.py",
+    )
+    (repo.root / "fixture_native_agent_task.py").chmod(0o644)
+    base_commit = repo.commit("add native agent qualification helper")
+    receipts = case / "receipts"
+    receipts.mkdir(mode=0o700)
+    receipts.chmod(0o700)
+    records = receipts / "check-records.jsonl"
+    sequence = receipts / "check-sequence"
+    worktree = case / "worktrees" / "P1"
+    worktree.parent.mkdir(parents=True)
+    repo.git(
+        "worktree", "add", "-q", "--detach", str(worktree), base_commit,
+    )
+    try:
+        changed, status = _repo_changed_paths(GitRepo(worktree))
+        assert changed == set() and status == ""
+        assert not (worktree / "src").exists()
+        assert not (worktree / "src" / "qualified.py").exists()
+        nonce = "a1" * 16
+        expected_source = f'QUALIFIED = "{nonce}"\n'
+        with pytest.raises(FileNotFoundError) as error:
+            (worktree / "src" / "qualified.py").write_text(
+                expected_source, encoding="utf-8",
+            )
+        assert error.value.filename == str(
+            worktree / "src" / "qualified.py",
+        )
+        assert _repo_changed_paths(GitRepo(worktree))[0] == set()
+        assert not native_agent_receipt_path(worktree).exists()
+        assert not records.exists() and not sequence.exists()
+        assert list(receipts.iterdir()) == []
+    finally:
+        repo.git("worktree", "remove", "--force", str(worktree))
+        shutil.rmtree(case, ignore_errors=True)
+
+
+def test_public_disposable_helper_baseline_allows_direct_source_write(
+    tmp_path,
+):
+    case = tmp_path / "helper-baseline"
+    repo, remote = _public_disposable_repo(case, with_helper=True)
+    base_commit = repo.git("rev-parse", "HEAD").decode("utf-8").strip()
+    worktree = case / "worktrees" / "P1"
+    worktree.parent.mkdir(parents=True)
+    try:
+        repo.git(
+            "worktree", "add", "-q", "--detach", str(worktree),
+            base_commit,
+        )
+        tracked = repo.git(
+            "ls-tree", "-r", "--name-only", base_commit,
+        ).decode("utf-8").splitlines()
+        assert "fixtures/rustfs/compose.yaml" in tracked
+        assert "fixture_native_agent_task.py" in tracked
+        assert "src/.gitkeep" in tracked
+        assert repo.git("rev-parse", "origin/main").decode(
+            "utf-8",
+        ).strip() == base_commit
+        remote_head = subprocess.run(
+            ["git", "--git-dir", str(remote), "rev-parse", "refs/heads/main"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        assert remote_head == base_commit
+        changed, status = _repo_changed_paths(GitRepo(worktree))
+        assert changed == set() and status == ""
+        assert (worktree / "src").is_dir()
+        assert (worktree / "src" / ".gitkeep").is_file()
+        assert (worktree / "src" / ".gitkeep").read_bytes() == b""
+        assert not (worktree / "src" / "qualified.py").exists()
+        nonce = "b2" * 16
+        expected_source = f'QUALIFIED = "{nonce}"\n'
+        (worktree / "src" / "qualified.py").write_text(
+            expected_source, encoding="utf-8",
+        )
+        changed_after, status_after = _repo_changed_paths(GitRepo(worktree))
+        assert changed_after == {"src/qualified.py"}, status_after
+        assert (worktree / "src" / "qualified.py").read_bytes() == (
+            expected_source.encode("utf-8")
+        )
+        assert (worktree / "src" / ".gitkeep").read_bytes() == b""
+    finally:
+        try:
+            if worktree.exists():
+                repo.git("worktree", "remove", "--force", str(worktree))
+        finally:
+            shutil.rmtree(remote, ignore_errors=True)
+            shutil.rmtree(case, ignore_errors=True)
+
+
+def test_public_disposable_helper_free_baseline_has_no_source_placeholder(
+    tmp_path,
+):
+    case = tmp_path / "helper-free-baseline"
+    repo, remote = _public_disposable_repo(case, with_helper=False)
+    base_commit = repo.git("rev-parse", "HEAD").decode("utf-8").strip()
+    worktree = case / "worktrees" / "P1"
+    worktree.parent.mkdir(parents=True)
+    try:
+        tracked = repo.git(
+            "ls-tree", "-r", "--name-only", base_commit,
+        ).decode("utf-8").splitlines()
+        assert tracked == ["fixtures/rustfs/compose.yaml"]
+        assert "src/.gitkeep" not in tracked
+        assert not (repo.root / "src").exists()
+        repo.git(
+            "worktree", "add", "-q", "--detach", str(worktree),
+            base_commit,
+        )
+        assert not (worktree / "src").exists()
+        assert not (worktree / "src" / ".gitkeep").exists()
+        changed, status = _repo_changed_paths(GitRepo(worktree))
+        assert changed == set() and status == ""
+    finally:
+        try:
+            if worktree.exists():
+                repo.git("worktree", "remove", "--force", str(worktree))
+        finally:
+            shutil.rmtree(remote, ignore_errors=True)
+            shutil.rmtree(case, ignore_errors=True)
 
 
 def test_public_phase_oracle_rejects_mixed_code_rows_and_pins_verify_artifacts(

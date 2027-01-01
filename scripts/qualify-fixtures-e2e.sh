@@ -60,6 +60,10 @@ required_tests=(
   "tests/test_fixture_verify_e2e.py::test_p27_public_standalone_owned_lifecycle_and_noninterference"
   "tests/test_fixture_verify_e2e.py::test_p28_public_cancellation_crash_reconciliation_refusals"
   "tests/test_fixture_verify_e2e.py::test_p29_public_fail_closed_guards_and_secret_free_diagnostics"
+  "tests/test_fixture_verify_e2e.py::test_c30_fixture_free_attempt_capture"
+  "tests/test_fixture_verify_e2e.py::test_c31_fixture_attempt_capture"
+  "tests/test_fixture_verify_e2e.py::test_c32_capture_restart_and_second_interruption"
+  "tests/test_fixture_verify_e2e.py::test_c33_capture_evidence_refusals"
 )
 
 fail() {
@@ -231,6 +235,11 @@ if (( artifact_dir_set )); then
   evidence="$artifact_dir"
   protocol_ready=1
 fi
+
+# The supplied artifact directory is retained in shell state for reporting,
+# finalization and cleanup, but must never leak into preflight commands, the
+# pytest run or any nested coding/check child.
+unset CODEGRINDER_CHECK_ARTIFACT_DIR
 
 if (( ${#required_tests[@]} == 0 )); then
   fail "no mandatory cases are registered"

@@ -73,6 +73,13 @@ from codegrinder.recovery import process_status
 from fixture_podman_support import make_repo
 
 
+_F2_ADAPTERS = [
+    (lambda executable: CodexCodingAdapter(executable=executable), "codex"),
+    (lambda executable: PiAdapter(provider="test-provider", model="test-model",
+                                  executable=executable), "pi"),
+]
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -675,7 +682,10 @@ def test_engine_coding_probe_strips_inherited_artifact_directory(tmp_path):
         )
 
 
-def test_fixture_free_coding_has_no_preparation_or_exports(tmp_path):
+def test_fixture_free_coding_has_no_preparation_or_exports(tmp_path, monkeypatch):
+    stale = str(tmp_path / "stale-fixture-free-artifacts")
+    monkeypatch.setenv(check_artifacts.ENV, stale)
+    monkeypatch.setenv("CG_FIXTURE_FREE_AMBIENT", "ordinary-ambient-value")
     provider = FakeExternalProvider()
     gitrepo = make_repo(tmp_path)
     runtime = _runtime(tmp_path, gitrepo, provider, _ambient("http://127.0.0.1:1"))
@@ -686,8 +696,147 @@ def test_fixture_free_coding_has_no_preparation_or_exports(tmp_path):
         result = orchestrator._coding(gitrepo.root, "P1", "code", "implement")
     assert result.status == "COMPLETED"
     assert provider.calls == []
-    assert coder.tasks[0].environment is None
+    environment = coder.tasks[0].environment
+    assert environment is not None
+    assert environment is not os.environ
+    assert check_artifacts.ENV not in environment
+    assert environment["CG_FIXTURE_FREE_AMBIENT"] == "ordinary-ambient-value"
+    expected = dict(os.environ)
+    expected.pop(check_artifacts.ENV, None)
+    assert environment == expected
+    assert os.environ[check_artifacts.ENV] == stale
     assert "fixture_operation" not in orchestrator.entry("P1")["execution"]
+
+
+@pytest.mark.parametrize(("adapter_factory", "adapter_name"), _F2_ADAPTERS)
+def test_fixture_free_advance_filters_inherited_artifact_directory(
+    tmp_path, monkeypatch, adapter_factory, adapter_name,
+):
+    stale = str(tmp_path / "synthetic-inherited-artifacts")
+    monkeypatch.setenv(check_artifacts.ENV, stale)
+    monkeypatch.setenv("CG_FIXTURE_FREE_AMBIENT", "ordinary-ambient-value")
+    monkeypatch.setenv("CG_TEST_STATE_DIR", str(tmp_path / "state"))
+    probe_receipt = tmp_path / "probe-receipt.json"
+    code_receipt = tmp_path / "code-receipt.json"
+    fixup_receipt = tmp_path / "fixup-receipt.json"
+    monkeypatch.setenv(_PROBE_RECEIPT_ENV, str(probe_receipt))
+    monkeypatch.setenv(_CHILD_RECEIPT_ENV, str(code_receipt))
+    repo = make_repo(tmp_path)
+    cli = tmp_path / f"{adapter_name}-fixture-free-native"
+    _fake_native_coding_cli(
+        cli, adapter=adapter_name, endpoint="http://127.0.0.1:1",
+        ambient=_ambient("http://127.0.0.1:1"), fixture_free=True,
+    )
+    orchestrator = _orchestrator(
+        tmp_path, repo, _spec(), None, adapter_factory(str(cli)), fixtures=False,
+    )
+    orchestrator.context = replace(
+        orchestrator.context,
+        coding_settings=CodingSettings(backoff=BackoffSettings(enabled=False)),
+    )
+    monkeypatch.setattr(
+        engine.base_reconciliation, "check_candidate", lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        engine.base_reconciliation, "modified_paths", lambda *a, **k: {"src/file.py"},
+    )
+    monkeypatch.setattr(engine, "validate_paths", lambda *a, **k: None)
+    monkeypatch.setattr(orchestrator, "prepare", lambda pid: (repo.root, "prflow/P1"))
+    plan = (
+        "## Scope\n" + ("Fixture-free environment boundary. " * 12)
+        + "\n## Steps\n## Tests\n## Decision Matrix\n## Stop Conditions\n"
+    )
+    orchestrator._begin_attempt("P1", "PLAN")
+    orchestrator._admit_agent_attempt("P1", "plan")
+    orchestrator._persist_handoff("P1", "plan.md", (plan + "\n").encode("utf-8"))
+    entry = orchestrator.entry("P1")
+    entry["active_plan"] = "plan.md"
+    orchestrator._record_step_result(
+        "P1", stage="PLAN", outcome="POSITIVE", verdict="READY",
+    )
+    orchestrator.transition("P1", "CODE", "test")
+    orchestrator._finish_attempt("P1", "SUCCEEDED")
+    pr = orchestrator.config["prs"][0]
+
+    def assert_child(receipt_path: Path, record: dict) -> dict:
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        assert data["phase"] == "coding"
+        assert type(data["pid"]) is int and data["pid"] > 0
+        assert data["baseline_present"] is True
+        assert data["artifact_directory_absent"] is True
+        assert data["ordinary_ambient_equal"] is True
+        assert record["launch_state"] == "LAUNCHED"
+        assert record["process"]["pid"] == data["pid"]
+        assert process_status(record["process"]) == "EXITED"
+        return data
+
+    expected_code_id = f"P1-{orchestrator.entry('P1')['attempt_counter'] + 1:08d}"
+    monkeypatch.setenv("CG_TEST_EXPECT_ATTEMPT_ID", expected_code_id)
+    with engine.single_runner(tmp_path / "state"):
+        orchestrator.advance(pr)
+    code_record = orchestrator.entry("P1")["execution"]
+    code_id = code_record["id"]
+    assert code_id == expected_code_id
+    assert code_record["stage"] == "CODE"
+    assert code_record["status"] == "SUCCEEDED"
+    assert code_record["result"]["status"] == "COMPLETED"
+    assert code_record["result"]["adapter"] == adapter_name
+    assert code_record["result"]["attempt_id"] == code_id
+    assert_child(code_receipt, code_record)
+    code_journal = orchestrator._attempt_path("P1", code_id).read_bytes()
+    assert json.loads(code_journal)["result"]["attempt_id"] == code_id
+    baseline = (
+        tmp_path / "state" / "attempt-observations" / "P1" / code_id
+        / "attempt-baseline.json"
+    )
+    assert baseline.is_file()
+    entry = orchestrator.entry("P1")
+    code_counts = json.loads(json.dumps(entry["step_attempt_counts"]))
+    assert code_counts["code"] == 1
+    code_admissions = [
+        item for item in entry["step_attempt_admissions"]
+        if item["attempt_id"] == code_id
+    ]
+    assert len(code_admissions) == 1
+    code_results = json.loads(json.dumps(entry["step_results"]))
+
+    entry = orchestrator.entry("P1")
+    entry["fixups"] = 1
+    orchestrator._persist_handoff(
+        "P1", "plan-fixup-1.md", (plan + "\n").encode("utf-8"),
+    )
+    orchestrator._persist_handoff("P1", "feedback-1.json", b'{"findings":[]}\n')
+    entry["active_plan"] = "plan-fixup-1.md"
+    orchestrator.transition("P1", "CODE_FIXUP", "test")
+    monkeypatch.setenv(_CHILD_RECEIPT_ENV, str(fixup_receipt))
+    expected_fixup_id = f"P1-{orchestrator.entry('P1')['attempt_counter'] + 1:08d}"
+    monkeypatch.setenv("CG_TEST_EXPECT_ATTEMPT_ID", expected_fixup_id)
+    with engine.single_runner(tmp_path / "state"):
+        orchestrator.advance(pr)
+    fixup_record = orchestrator.entry("P1")["execution"]
+    fixup_id = fixup_record["id"]
+    assert fixup_id == expected_fixup_id and fixup_id != code_id
+    assert fixup_record["stage"] == "CODE_FIXUP"
+    assert fixup_record["status"] == "SUCCEEDED"
+    assert fixup_record["result"]["status"] == "COMPLETED"
+    assert fixup_record["result"]["adapter"] == adapter_name
+    assert fixup_record["result"]["attempt_id"] == fixup_id
+    assert_child(fixup_receipt, fixup_record)
+    fixup_journal = orchestrator._attempt_path("P1", fixup_id).read_bytes()
+    assert json.loads(fixup_journal)["result"]["attempt_id"] == fixup_id
+    assert orchestrator._attempt_path("P1", code_id).read_bytes() == code_journal
+    entry = orchestrator.entry("P1")
+    assert entry["step_attempt_counts"]["code"] == 2
+    assert entry["step_attempt_counts"]["plan"] == code_counts["plan"]
+    assert [
+        item for item in entry["step_attempt_admissions"]
+        if item["attempt_id"] == code_id
+    ] == code_admissions
+    assert json.loads(json.dumps(entry["step_results"][:len(code_results)])) == code_results
+    assert any(item.get("attempt_id") == fixup_id for item in entry["step_results"])
+    assert not (tmp_path / "state" / "fixtures").exists()
+    assert not probe_receipt.exists()
+    assert os.environ[check_artifacts.ENV] == stale
 
 
 def test_qualification_failure_is_cleaned_before_admission_and_budget(tmp_path):
@@ -1080,7 +1229,7 @@ _CHILD_RECEIPT_ENV = "CG_TEST_CHILD_RECEIPT"
 
 def _fake_native_coding_cli(
     path: Path, *, adapter: str, endpoint: str, ambient: dict[str, str],
-    coding_hold_seconds: int = 0,
+    coding_hold_seconds: int = 0, fixture_free: bool = False,
 ) -> None:
     """One real executable with adapter-specific probe and coding branches."""
     expected = {
@@ -1091,17 +1240,19 @@ def _fake_native_coding_cli(
     }
     template = r'''#!__PYTHON__
 import json, os, sys, time, urllib.parse, urllib.request
+from pathlib import Path
 from codegrinder.interfaces import (
     FIXTURE_PROBE_COMMAND, FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV,
 )
 adapter = __ADAPTER__
+FIXTURE_FREE = __FIXTURE_FREE__
 expected = __EXPECTED__
 all_names = [*expected, "FIXTURE_BUCKET"]
 probe_controls = [FIXTURE_PROBE_MARKER_ENV, FIXTURE_PROBE_URL_ENV]
 sys.stdin.buffer.read()
 probe_receipt_path = os.environ["CG_TEST_PROBE_RECEIPT"]
 child_receipt_path = os.environ["CG_TEST_CHILD_RECEIPT"]
-if FIXTURE_PROBE_MARKER_ENV in os.environ:
+if (not FIXTURE_FREE) and FIXTURE_PROBE_MARKER_ENV in os.environ:
     marker = os.environ[FIXTURE_PROBE_MARKER_ENV]
     url = os.environ[FIXTURE_PROBE_URL_ENV]
     try:
@@ -1150,6 +1301,14 @@ if FIXTURE_PROBE_MARKER_ENV in os.environ:
             "content": [{"type": "text", "text": result}]}}))
         print(json.dumps({"type": "agent_settled", "aborted": False}))
     raise SystemExit(0)
+state_dir = os.environ.get("CG_TEST_STATE_DIR")
+attempt_id = os.environ.get("CG_TEST_EXPECT_ATTEMPT_ID")
+baseline_present = False
+if isinstance(state_dir, str) and state_dir and isinstance(attempt_id, str) and attempt_id:
+    baseline_present = Path(
+        state_dir, "attempt-observations", "P1", attempt_id,
+        "attempt-baseline.json",
+    ).is_file()
 with open(child_receipt_path, "w", encoding="utf-8") as handle:
     json.dump({
         "phase": "coding",
@@ -1160,6 +1319,13 @@ with open(child_receipt_path, "w", encoding="utf-8") as handle:
             for name, value in expected.items()
         },
         "ambient_equal": os.environ.get("UNRELATED_SENTINEL") == "unrelated-sentinel",
+        "artifact_directory_absent": (
+            "CODEGRINDER_CHECK_ARTIFACT_DIR" not in os.environ
+        ),
+        "ordinary_ambient_equal": (
+            os.environ.get("CG_FIXTURE_FREE_AMBIENT") == "ordinary-ambient-value"
+        ),
+        "baseline_present": baseline_present,
         "probe_controls_absent": {
             name: name not in os.environ for name in probe_controls
         },
@@ -1170,6 +1336,21 @@ with open(child_receipt_path, "w", encoding="utf-8") as handle:
         "bucket": os.environ.get("FIXTURE_BUCKET"),
         "probe_receipt_present": os.path.exists(probe_receipt_path),
     }, handle, sort_keys=True)
+if FIXTURE_FREE:
+    if adapter == "codex":
+        print(json.dumps({"type": "thread.started", "thread_id": "fixture-free-thread"}))
+        print(json.dumps({"type": "turn.started"}))
+        print(json.dumps({"type": "item.completed", "item": {
+            "type": "agent_message", "text": "Fixture-free coding completed."}}))
+        print(json.dumps({"type": "turn.completed", "usage": {}}))
+    else:
+        print(json.dumps({"type": "session", "id": "fixture-free-session"}))
+        print(json.dumps({"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "stop",
+            "provider": "test-provider", "model": "test-model",
+            "content": [{"type": "text", "text": "Fixture-free coding completed."}]}}))
+        print(json.dumps({"type": "agent_settled", "aborted": False}))
+    raise SystemExit(0)
 if "FIXTURE_BUCKET" not in os.environ:
     raise SystemExit(23)
 time.sleep(__CODING_HOLD__)
@@ -1190,6 +1371,7 @@ else:
     script = (
         template.replace("__PYTHON__", sys.executable)
         .replace("__ADAPTER__", repr(adapter))
+        .replace("__FIXTURE_FREE__", repr(bool(fixture_free)))
         .replace("__EXPECTED__", repr(expected))
         .replace("__CODING_HOLD__", repr(coding_hold_seconds))
     )
@@ -1592,13 +1774,6 @@ def test_engine_admits_matching_root_update_stream_once(tmp_path, stage, kind):
         assert [call[0] for call in provider.calls] == [
             "validate", "provision", "ready",
         ]
-
-
-_F2_ADAPTERS = [
-    (lambda executable: CodexCodingAdapter(executable=executable), "codex"),
-    (lambda executable: PiAdapter(provider="test-provider", model="test-model",
-                                  executable=executable), "pi"),
-]
 
 
 @pytest.mark.parametrize(("adapter_factory", "error_type", "expected"), [

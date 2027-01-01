@@ -13,9 +13,10 @@ import selectors
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
-from . import check_artifacts
+from . import attempt_observation, check_artifacts
 from .atomic_store import _atomic_bytes
 from .coverage_checks import line_coverage_failure
 from .step_results import classify_check_failure
@@ -109,7 +110,8 @@ def _pump(process: subprocess.Popen[bytes], deadline: float) -> tuple[bytes, byt
 
 
 def _run_check(command: str, cwd: str, timeout_seconds: int, *,
-               artifact_dir: Path | None = None) -> tuple[int | None, bytes, bytes, str | None]:
+               artifact_dir: Path | None = None,
+               started: Callable[[], None] | None = None) -> tuple[int | None, bytes, bytes, str | None]:
     environment = dict(os.environ)
     if artifact_dir is not None:
         environment[check_artifacts.ENV] = str(artifact_dir)
@@ -125,6 +127,29 @@ def _run_check(command: str, cwd: str, timeout_seconds: int, *,
         )
     except (OSError, ValueError):
         return None, b"", b"", "VERIFY_RUNNER_FAILED"
+    if started is not None:
+        try:
+            started()
+        except Exception:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            return None, b"", b"", "VERIFY_ENVIRONMENT_FAILURE"
+        except BaseException:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            raise
     deadline = time.monotonic() + timeout_seconds
     try:
         stdout, stderr, failed = _pump(process, deadline)
@@ -195,10 +220,175 @@ def _classification(command: str, exit_code: int | None, stdout: str, stderr: st
     return classification, reason
 
 
+def _manifest_identity(checked: dict, index: int) -> dict:
+    return {
+        "workflow_digest": checked["workflow_digest"],
+        "nonce": checked["nonce"],
+        "pr_id": checked["pr_id"],
+        "stage": "VERIFY",
+        "attempt_id": checked["attempt_id"],
+        "check_index": index,
+    }
+
+
+def _write_manifest_state(
+    manifest_path: Path, manifest: dict,
+    *, index: int, baseline_pin: object = "__same__",
+    final_pin: object = "__same__", launched: object = "__same__",
+    launch_state: object = "__same__",
+) -> bool:
+    staged = dict(manifest)
+    try:
+        attempt_observation.update_manifest_observation_check(
+            manifest_path, manifest.get("observation"), staged, index=index,
+            baseline_pin=baseline_pin, final_pin=final_pin, launched=launched,
+            launch_state=launch_state,
+        )
+        _write(manifest_path, _json_bytes(staged))
+    except Exception:
+        return False
+    manifest["observation"] = staged["observation"]
+    return True
+
+
+def _observe_check_baseline(
+    state_dir: Path, manifest_path: Path, manifest: dict, observation: dict,
+    index: int, worktree: str, directory: Path,
+) -> dict | None:
+    bound = attempt_observation._bind_manifest_observation(
+        manifest_path, manifest,
+    )
+    if bound is None:
+        raise attempt_observation.ObservationError("IDENTITY_INVALID")
+    identity = _manifest_identity(bound[1], index)
+    targets = [
+        {"kind": "WORKTREE", "path": worktree},
+        {"kind": "CHECK_DIR", "path": str(directory)},
+    ]
+    try:
+        pin, _envelope = attempt_observation.capture_and_write_snapshot(
+            state_dir, identity,
+            attempt_observation.attempt_name("baseline", index),
+            attempt_observation.PHASE_BASELINE, targets,
+        )
+    except BaseException:
+        return None
+    if not _write_manifest_state(
+        manifest_path, manifest, index=index,
+        baseline_pin=pin, launched=False, launch_state="PREPARED",
+    ):
+        try:
+            attempt_observation.write_incomplete(
+                state_dir, identity,
+                attempt_observation.attempt_name("baseline", index),
+                "BASELINE_PERSIST_FAILED",
+            )
+        except Exception:
+            pass
+        return None
+    return {"identity": identity, "pin": pin}
+
+
+def _observe_check_final(
+    state_dir: Path, manifest_path: Path, manifest: dict, observation: dict,
+    index: int, worktree: str, directory: Path, baseline: dict,
+    suppress_base: bool,
+) -> None:
+    identity = baseline["identity"]
+    baseline_pin = baseline["pin"]
+    baseline_name = attempt_observation.attempt_name("baseline", index)
+    final_name = attempt_observation.attempt_name("final", index)
+    comparison_name = attempt_observation.attempt_name("comparison", index)
+    try:
+        existing = attempt_observation.read_snapshot(
+            state_dir, identity, final_name,
+            expected_phases={attempt_observation.PHASE_FINAL},
+        )
+        if existing is None:
+            final_pin, _envelope = attempt_observation.capture_and_write_snapshot(
+                state_dir, identity, final_name,
+                attempt_observation.PHASE_FINAL,
+                [
+                    {"kind": "WORKTREE", "path": worktree},
+                    {"kind": "CHECK_DIR", "path": str(directory)},
+                ],
+            )
+        else:
+            final_pin = existing[1]
+    except BaseException as exc:
+        if not suppress_base and isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        if isinstance(exc, Exception):
+            try:
+                attempt_observation.write_incomplete(
+                    state_dir, identity, final_name,
+                    attempt_observation._fixed_code(
+                        getattr(exc, "code", None), "FINAL_INVALID",
+                    ),
+                )
+            except Exception:
+                pass
+        return
+    if not _write_manifest_state(
+        manifest_path, manifest, index=index, final_pin=final_pin,
+    ):
+        try:
+            attempt_observation.write_incomplete(
+                state_dir, identity, final_name, "FINAL_PERSIST_FAILED",
+            )
+        except Exception:
+            pass
+        return
+    try:
+        baseline_result = attempt_observation.read_snapshot(
+            state_dir, identity, baseline_name,
+            expected_phases={attempt_observation.PHASE_BASELINE},
+        )
+        final_result = attempt_observation.read_snapshot(
+            state_dir, identity, final_name,
+            expected_phases={attempt_observation.PHASE_FINAL},
+        )
+        if baseline_result is None or final_result is None:
+            attempt_observation.write_incomplete(
+                state_dir, identity, comparison_name, "BASELINE_MISSING"
+                if baseline_result is None else "FINAL_MISSING",
+            )
+            return
+        comparison_dir = attempt_observation.evidence_directory(
+            state_dir, identity["pr_id"], identity["attempt_id"],
+        )
+        comparison_path = comparison_dir / comparison_name
+        if comparison_path.exists() or comparison_path.is_symlink():
+            attempt_observation.read_comparison(
+                state_dir, identity, comparison_name,
+                baseline_result[0], baseline_pin,
+                final_result[0], final_pin,
+            )
+            return
+        attempt_observation.publish_comparison(
+            state_dir, identity, comparison_name,
+            baseline_name, final_name,
+            baseline_pin=baseline_pin, final_pin=final_pin,
+        )
+    except BaseException as exc:
+        if not suppress_base and isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        if isinstance(exc, Exception):
+            try:
+                attempt_observation.write_incomplete(
+                    state_dir, identity, comparison_name,
+                    attempt_observation._fixed_code(
+                        getattr(exc, "code", None), "COMPARISON_INVALID",
+                    ),
+                )
+            except Exception:
+                pass
+
 def main() -> int:
     if len(sys.argv) != 2:
         return 2
-    manifest = _read_manifest(Path(sys.argv[1]))
+    manifest_path = Path(sys.argv[1])
+    manifest = _read_manifest(manifest_path)
     version = manifest.get("version")
     if type(version) is not int or version not in (1, 2):
         return 2
@@ -219,6 +409,16 @@ def main() -> int:
         or not all(isinstance(name, str) for name in redact_names)
     ):
         return 2
+    observation = manifest.get("observation")
+    observation_state: Path | None = None
+    try:
+        bound = attempt_observation._bind_manifest_observation(
+            manifest_path, manifest,
+        )
+    except (ValueError, TypeError):
+        return 2
+    if bound is not None:
+        observation_state, _checked_observation = bound
     secrets = tuple(
         sorted(
             {
@@ -251,6 +451,7 @@ def main() -> int:
         runner_failure: str | None
         artifact_fields: dict = {}
         protocol: dict | None = None
+        baseline_observation: dict | None = None
         if version == 2:
             base = Path(item["metadata_path"]).with_suffix("")
             try:
@@ -260,12 +461,60 @@ def main() -> int:
                     None, b"", b"", "VERIFY_RUNNER_FAILED",
                 )
             else:
-                exit_code, stdout_bytes, stderr_bytes, runner_failure = _run_check(
-                    command, worktree, timeout_seconds, artifact_dir=directory,
-                )
-                if runner_failure is None and exit_code is not None:
-                    artifact_fields = check_artifacts.fields(base, exit_code)
-                    protocol = artifact_fields["check_protocol"]
+                if observation_state is not None and observation is not None:
+                    baseline_observation = _observe_check_baseline(
+                        observation_state, manifest_path, manifest, observation,
+                        expected_index, worktree, directory,
+                    )
+                if observation is not None and baseline_observation is None:
+                    exit_code, stdout_bytes, stderr_bytes, runner_failure = (
+                        None, b"", b"", "VERIFY_ENVIRONMENT_FAILURE",
+                    )
+                elif (
+                    observation_state is not None
+                    and observation is not None
+                    and not _write_manifest_state(
+                        manifest_path, manifest,
+                        index=expected_index, launched=False,
+                        launch_state="LAUNCHING",
+                    )
+                ):
+                    exit_code, stdout_bytes, stderr_bytes, runner_failure = (
+                        None, b"", b"", "VERIFY_ENVIRONMENT_FAILURE",
+                    )
+                else:
+                    def mark_launched() -> None:
+                        if observation_state is not None and observation is not None:
+                            if not _write_manifest_state(
+                                manifest_path, manifest,
+                                index=expected_index, launched=True,
+                                launch_state="LAUNCHED",
+                            ):
+                                raise RuntimeError("manifest launch persistence failed")
+
+                    primary_error: BaseException | None = None
+                    try:
+                        exit_code, stdout_bytes, stderr_bytes, runner_failure = _run_check(
+                            command, worktree, timeout_seconds,
+                            artifact_dir=directory, started=mark_launched,
+                        )
+                    except BaseException as exc:
+                        primary_error = exc
+                        raise
+                    finally:
+                        if (
+                            observation_state is not None
+                            and baseline_observation is not None
+                            and observation is not None
+                        ):
+                            _observe_check_final(
+                                observation_state, manifest_path, manifest, observation,
+                                expected_index, worktree, directory,
+                                baseline_observation, primary_error is not None,
+                            )
+                    if runner_failure is None and exit_code is not None:
+                        artifact_fields = check_artifacts.fields(base, exit_code)
+                        protocol = artifact_fields["check_protocol"]
         else:
             exit_code, stdout_bytes, stderr_bytes, runner_failure = _run_check(
                 command, worktree, timeout_seconds,
