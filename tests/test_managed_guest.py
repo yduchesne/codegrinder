@@ -285,7 +285,7 @@ repeatable = true
 
     (tmp_path / "tests/probe").mkdir(parents=True)
     monkeypatch.setattr(vm, "snapshot", lambda *a: snapshot(source))
-    pr = {"id": p.pr_id, "checks": ["true", "host-only: " + p.checks[0][1]]}
+    pr = {"id": p.pr_id, "checks": ["true", "host-only: " + p.checks[0][1]], "coding_host_checks": [p.checks[0][1]]}
     orch = SimpleNamespace(repo=tmp_path, wt=lambda pid: tmp_path, _fixture_requirements=lambda pid: [],
                            context=SimpleNamespace(coding_host_additional_sources=()))
     monkeypatch.setattr(deps, "confirm", lambda msg: pytest.fail("workflow must never prompt"))

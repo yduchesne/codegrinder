@@ -447,7 +447,9 @@ can open `/dev/kvm`, the sandboxed agent must be unable to open it,
 control QEMU, write the guest cache, manage host containers or request
 arbitrary host commands.
 
-1. At startup the trusted controller checks checkout authorization, eligible
+1. Only commands explicitly selected in a PR’s `### Coding Host Checks`
+   may enter this path. Without a selection, skip VM preflight. Otherwise
+   the trusted controller checks checkout authorization, eligible
    declarations, the supported combination and any fixture conflicts.
    Keep the grant and cache outside both workloads. Only the operator's
    `grind setup --coding-host-checks` may install tools or invoke sudo.

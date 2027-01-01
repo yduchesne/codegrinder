@@ -25,7 +25,7 @@ from .atomic_store import atomic_json
 from . import runner_lock, fixture_selection, verify_runner
 from .roadmap import (
     parse_roadmap, roadmap_definition_sha256, roadmap_input_status, legacy_roadmap_definitions,
-    check_command, is_host_only_check, validate_check_commands,
+    check_command, is_host_only_check, validate_check_commands, validate_coding_host_checks,
 )
 from .merge_policy import resolve_merge_policy
 from .config_identity import historical_limits
@@ -192,6 +192,7 @@ def validate_roadmap(config: dict):
             raise StopWorkflow(f"ROADMAP_INVALID: acceptance, allowed_paths, checks required for {pid}")
         try:
             validate_check_commands(pr["checks"])
+            validate_coding_host_checks(pr)
         except ValueError as exc:
             raise StopWorkflow(f"ROADMAP_INVALID: {pid}: {exc}") from exc
         if any(dep not in ids for dep in pr["depends_on"]):

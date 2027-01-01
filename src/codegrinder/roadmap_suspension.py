@@ -246,6 +246,8 @@ def _only_prerequisite(old: dict, new: dict, pid: str, prerequisites: list[str])
     after = {p["id"]: p for p in new["prs"]}
     _require(pid in prerequisites and pid in before and pid in after, "PREREQUISITE_REQUIRED")
     updated = dict(before[pid], checks=after[pid]["checks"], acceptance=after[pid]["acceptance"])
+    if "coding_host_checks" in after[pid]:
+        updated["coding_host_checks"] = after[pid]["coding_host_checks"]
     expected = [updated if pr["id"] == pid else pr for pr in old["prs"]]
     _require(new == dict(old, prs=expected), "QUALIFICATION_SCOPE_CHANGED")
     return before[pid], after[pid]

@@ -391,8 +391,11 @@ actual PR scope, acceptance criteria, or merge gates.
 
 ### Optional early feedback for a repeatable host-only probe
 
-From your original checkout, inspect prerequisites and authorize the
-repository once if it contains qualifying host-only scripts.
+Leave `host-only:` checks exclusive to VERIFY by default. Use ordinary
+`run` and `resume` without any VM setup or skip flag. To request earlier
+feedback, [select repeatable scripts](CODING_HOST_CHECKS.md#select-checks-in-the-roadmap)
+in the PR’s `### Coding Host Checks` section. Then authorize the original
+checkout once.
 
 ```bash
 grind explain -c coding-host-checks -d

@@ -8,7 +8,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 from dataclasses import dataclass
+from pathlib import Path
 
 from .pr_identifiers import pr_identifier_key, validate_pr_identifier
 from .fixture_spec import validate_fixture_id
@@ -24,7 +26,7 @@ _METADATA = {
     "command-timeout-seconds", "merge-mode", "required-checks",
 }
 _REQUIRED_SECTIONS = {"Goal", "Dependencies", "Acceptance", "Allowed Paths", "Checks"}
-_SECTIONS = _REQUIRED_SECTIONS | {"Status", "Fixtures"}
+_SECTIONS = _REQUIRED_SECTIONS | {"Status", "Fixtures", "Coding Host Checks"}
 _PR_HEADER = re.compile(r"(?P<id>[^:\s]+):[ \t]+(?P<title>\S.*)")
 _META_LINE = re.compile(r"^(?P<key>[a-z][a-z-]*):\s*(?P<value>.*?)\s*$")
 _HEADING = re.compile(r"^(#{1,6})(?:[ \t]+(.*)|$)")
@@ -162,6 +164,52 @@ def validate_check_commands(declarations: list[str]) -> None:
     commands = [check_command(declaration) for declaration in declarations]
     if len(commands) != len(set(commands)):
         raise ValueError("Checks contains duplicate effective commands")
+
+
+def _script_root(command: str) -> str | None:
+    # Only literal script invocations. Shell programs, redirections and substitutions
+    # are still mandatory in VERIFY but never become development requests.
+    if not re.fullmatch(r"[a-zA-Z0-9_./:=@+, -]+", command):
+        return None
+    words = shlex.split(command)
+    if not words:
+        return None
+    if words[0] in ("python", "python3", "bash", "sh"):
+        words = words[1:]
+    if (not words or not re.fullmatch(r"(?:[.]/)?[A-Za-z0-9_][a-zA-Z0-9_./+-]*[.](?:py|sh)", words[0])
+            or any(p in ("", "..", ".", ".git") for p in words[0].removeprefix("./").split("/"))):
+        return None
+    path = Path(words[0])
+    return str(path.parent if path.parent != Path(".") else path)
+
+
+def host_script_checks(pr: dict) -> tuple[tuple[int, str, str], ...]:
+    """Literal host scripts in VERIFY order. Script shape alone grants no permission."""
+    if pr.get("fixtures"):
+        return ()
+    result = []
+    for index, declaration in enumerate(pr["checks"]):
+        if is_host_only_check(declaration):
+            command = check_command(declaration)
+            root = _script_root(command)
+            if root:
+                result.append((index, command, root))
+    return tuple(result)
+
+
+def validate_coding_host_checks(pr: dict) -> None:
+    if "coding_host_checks" not in pr:
+        return
+    selected = pr["coding_host_checks"]
+    if (not isinstance(selected, list) or not 1 <= len(selected) <= 8
+            or any(not isinstance(command, str) for command in selected)
+            or len(set(selected)) != len(selected)):
+        raise ValueError("Coding Host Checks requires one to eight distinct commands")
+    if pr.get("fixtures"):
+        raise ValueError("Coding Host Checks cannot be combined with Fixtures")
+    available = {command for _, command, _ in host_script_checks(pr)}
+    if not available.issuperset(selected):
+        raise ValueError("Coding Host Checks must match literal host-only scripts in Checks without the prefix")
 
 
 def _required_int(meta: dict[str, str], key: str, number: int) -> int:
@@ -325,6 +373,13 @@ def parse_roadmap(text: str) -> dict:
                     raise _invalid(raw.number, f"{pid}: invalid fixture identifier: {exc}") from exc
             # Omit the key when the section is absent to preserve legacy semantic pins.
             item["fixtures"] = fixtures
+        if "Coding Host Checks" in fields:
+            at = field_at["Coding Host Checks"]
+            item["coding_host_checks"] = _items(fields["Coding Host Checks"], f"{pid} Coding Host Checks", at=at)
+            try:
+                validate_coding_host_checks(item)
+            except ValueError as exc:
+                raise _invalid(at, f"{pid}: {exc}") from exc
         if status is not None:
             item["status"] = status
         prs.append(item)

@@ -60,7 +60,7 @@ def guest_started(started):
 @pytest.mark.parametrize("managed", [False, True])
 def test_upgrade_parked_pr_during_existing_correction_cycle(workflow, tmp_path, monkeypatch, managed):
     probe = "python3 tests/fixture/qualify_storage.py --runtime podman"
-    extra = "".join(f"- true {i}\n" for i in range(1, 8)) + "- host-only: " + probe
+    extra = "".join(f"- true {i}\n" for i in range(1, 8)) + f"- host-only: {probe}\n\n### Coding Host Checks\n- {probe}"
     before = blocked_prerequisite(workflow, extra_checks=extra)
     parked = deepcopy(before.entry(PID))
     original = engine.run
@@ -175,15 +175,17 @@ def test_strict_external_policy(tmp_path, old, new):
         value.validate({"id": "FIX-B", "checks": ["probe"] * 9})
 
 
-@pytest.mark.parametrize("problem", ["wrong_pr", "scope", "command", "index", "fixtures", "duplicate"])
+@pytest.mark.parametrize("problem", ["wrong_pr", "scope", "command", "index", "fixtures", "duplicate", "unlisted"])
 def test_exact_pr_and_declaration(tmp_path, problem):
-    p = policy(tmp_path, "probe", index=1)
-    pr = {"id": "FIX-B", "checks": ["test", "host-only: probe"]}
+    p = policy(tmp_path, "probe.py", index=1)
+    pr = {"id": "FIX-B", "checks": ["test", "host-only: probe.py"], "coding_host_checks": ["probe.py"]}
     p.validate(pr)
     if problem == "wrong_pr":
         pr["id"] = "FIX-C"
     elif problem == "scope":
-        pr["checks"][1] = "probe"
+        pr["checks"][1] = "probe.py"
+    elif problem == "unlisted":
+        del pr["coding_host_checks"]
     elif problem == "command":
         pr["checks"][1] += " --option"
     elif problem == "index":
@@ -287,7 +289,7 @@ def test_no_command_or_host_environment_crosses_qemu_argv(tmp_path, monkeypatch)
     assert len(children) == 1 and result == reply()
 
 
-@pytest.mark.parametrize("kind", ["pass", "denied", "exhausted", "environment", "unchanged", "unresolved",
+@pytest.mark.parametrize("kind", ["pass", "denied", "verify_only", "exhausted", "environment", "unchanged", "unresolved",
                                   "mutation", "timeout", "scope", "tamper", "setup_error"])
 def test_codex_requests_and_stops(workflow, monkeypatch, tmp_path, kind):
     from codegrinder.adapters.codex_coding import CodexCodingAdapter
@@ -295,9 +297,12 @@ def test_codex_requests_and_stops(workflow, monkeypatch, tmp_path, kind):
     from test_codex_coding import successful_stream
 
     workflow.fail = False
-    workflow.commit(workflow.original.replace("- test -s src/file.py", "- test -s src/file.py\n- host-only: true"))
+    probe = "python3 src/file.py"
+    commands = (f"- test -s src/file.py\n- host-only: {probe}\n- host-only: {probe} --verify"
+                f"\n\n### Coding Host Checks\n- {probe}")
+    workflow.commit(workflow.original.replace("- test -s src/file.py", commands))
     workflow.coder = CodexCodingAdapter(executable=str(workflow.script))
-    p = policy(tmp_path, "true", 1, PID)
+    p = policy(tmp_path, probe, 1, PID)
     if kind == "setup_error":
         def fail(*args, **kwargs):
             raise managed_guest.SetupError("HOST_CHECK_PREREQUISITE_CHANGED")
@@ -328,12 +333,13 @@ def test_codex_requests_and_stops(workflow, monkeypatch, tmp_path, kind):
 
     def turn(self, task):
         turns.append(task)
-        msg = "CODEGRINDER_HOST_CHECK 0" if kind == "denied" else "CODEGRINDER_HOST_CHECK 1"
+        index = {"denied": 0, "verify_only": 2}.get(kind, 1)
+        msg = f"CODEGRINDER_HOST_CHECK {index}"
         if len(turns) > 1 and kind != "unchanged":
             msg = "normal handoff"
         if kind == "tamper" and len(turns) > 1:
             (task.artifacts.parent / "request-01/result.json").write_text("{}")
-        workflow.script_agent(successful_stream(msg), "implementation" if len(turns) == 1 else "")
+        workflow.script_agent(successful_stream(msg), "pass" if len(turns) == 1 else "")
         if kind == "scope":
             (task.worktree / "forbidden").write_text("outside")
         return execute(task)
@@ -342,7 +348,7 @@ def test_codex_requests_and_stops(workflow, monkeypatch, tmp_path, kind):
     with engine.single_runner(worker.state_dir):
         result = worker.run(pr_id=PID)
     entry = worker.entry(PID)
-    assert calls == ([] if kind in ("denied", "scope", "setup_error") else ["true"])
+    assert calls == ([] if kind in ("denied", "verify_only", "scope", "setup_error") else [probe])
     if kind == "pass":
         assert result == 0 and len(turns) == 2 and entry["stage"] == "DONE"
         return
@@ -355,7 +361,7 @@ def test_codex_requests_and_stops(workflow, monkeypatch, tmp_path, kind):
         with engine.single_runner(retry.state_dir):
             coding_recovery.admit(retry, retry.config["prs"][0])
         assert retry.entry(PID)["stage"] == "REPLAN"
-    if kind in ("unresolved", "exhausted", "environment", "unchanged", "denied"):
+    if kind in ("unresolved", "exhausted", "environment", "unchanged", "denied", "verify_only"):
         assert coding_recovery.operator_candidate(entry)
         saved = worker._attempt_path(PID, entry["execution"]["id"]).read_bytes()
         retry = workflow.worker(resume=PID)
@@ -407,7 +413,7 @@ def test_guest_source_and_provisioning(tmp_path, monkeypatch):
         os.close(fd)
 
 
-def test_cli_automatic_by_default_and_skip_is_invocation_only():
+def test_cli_uses_roadmap_by_default_and_skip_is_invocation_only():
     from codegrinder import cli
     for command in ("run", "resume"):
         assert not cli.parser().parse_args([command]).skip_coding_host_checks
@@ -477,12 +483,15 @@ def test_only_bounded_case_facts_reach_a_continuation():
     assert "secret" not in str(data) and "go run" not in str(data)
 
 
-def test_prepare_before_interrupted_verify_recovery(workflow, monkeypatch, capsys):
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_prepare_before_interrupted_verify_recovery(workflow, monkeypatch, opt_in):
     from codegrinder import probe_authorization as auth
     workflow.fail = False
     probe = "python3 src/probe.py"
-    workflow.commit(workflow.original.replace("- test -s src/file.py",
-                    "- test -s src/file.py\n- true\n- true 2\n- host-only: " + probe))
+    commands = f"- test -s src/file.py\n- true\n- true 2\n- host-only: {probe}"
+    if opt_in:
+        commands += f"\n\n### Coding Host Checks\n- {probe}"
+    workflow.commit(workflow.original.replace("- test -s src/file.py", commands))
     ordinary = engine.run
     events = []
 
@@ -515,10 +524,11 @@ def test_prepare_before_interrupted_verify_recovery(workflow, monkeypatch, capsy
 
     monkeypatch.setattr(managed_guest, "startup", unavailable)
     original = before.state_file.read_bytes()
-    with engine.single_runner(before.state_dir), pytest.raises(vm.CheckRefused, match="KVM_ACCESS"):
-        workflow.worker()
-    assert before.state_file.read_bytes() == original
-    monkeypatch.setattr(managed_guest, "startup", lambda *a, **kw: events.append("startup"))
+    if opt_in:
+        with engine.single_runner(before.state_dir), pytest.raises(vm.CheckRefused, match="KVM_ACCESS"):
+            workflow.worker()
+        assert before.state_file.read_bytes() == original
+        monkeypatch.setattr(managed_guest, "startup", lambda *a, **kw: events.append("startup"))
     with engine.single_runner(before.state_dir):
         retry = workflow.worker()
         assert retry.entry(PID) == saved
@@ -530,11 +540,14 @@ def test_prepare_before_interrupted_verify_recovery(workflow, monkeypatch, capsy
 
         monkeypatch.setattr(retry, "recover_interrupted", reconcile)
         assert retry.run() == 0
-    assert events[:5] == ["check-0", "check-1", "check-2", "startup", "recovery"]
+    expected = ["check-0", "check-1", "check-2"] + (["startup"] if opt_in else []) + ["recovery"]
+    assert events[:len(expected)] == expected
+    assert events.count("startup") == int(opt_in)
     assert events[-4:] == ["check-0", "check-1", "check-2", "check-3"]
 
 
-def test_promptless_probe_resume_with_added_sources_and_parked_parent(workflow, tmp_path, monkeypatch):
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_promptless_probe_resume_with_added_sources_and_parked_parent(workflow, tmp_path, monkeypatch, opt_in):
     """Historical CODE_FIXUP receipt, dirty candidate, updated TOML and crash after mitigation."""
     from unittest.mock import patch
     from codegrinder import blocker_handler, probe_authorization, recovery_guidance, config
@@ -550,7 +563,11 @@ def test_promptless_probe_resume_with_added_sources_and_parked_parent(workflow, 
     engine.git(workflow.repo, "commit", "-m", "Add probe with helpers")
     engine.git(workflow.repo, "push", "origin", "main")
     probe = "python3 probe/test.py"
-    before = blocked_prerequisite(workflow, extra_checks="- host-only: " + probe)
+    from codegrinder import host_check_proposal, roadmap
+    commands = "- host-only: " + probe
+    if opt_in:
+        commands += f"\n\n### Coding Host Checks\n- {probe}"
+    before = blocked_prerequisite(workflow, extra_checks=commands)
     parked = deepcopy(before.entry(PID))
     run = engine.run
     gates = []
@@ -597,7 +614,7 @@ exit 1""" if len(gates) == 2 else "true"]
     def turn(self, task):
         turns.append(task)
         events = good_events(workflow.coder.model, workflow.coder.provider)
-        if len(turns) <= 2:
+        if len(turns) <= (2 if opt_in else 1):
             events = events.replace(b"Sensitive final content", b"CODEGRINDER_HOST_CHECK 1")
         workflow.script_agent(events, "interrupted edit\n" if len(turns) == 1 else "")
         workflow.script.write_text(workflow.script.read_text().replace("src/file.py", "src/FIX-B"))
@@ -611,8 +628,10 @@ exit 1""" if len(gates) == 2 else "true"]
             collect(folder, response)
         raise vm.CheckRefused("HOST_CHECK_PROTOCOL_INVALID")
 
+    # Reproduce the old inferred policy only while creating the historical stop.
+    select = host_check_proposal.eligible if opt_in else roadmap.host_script_checks
     with engine.single_runner(previous.state_dir), patch.object(checks, "_collect", legacy), \
-            patch.object(blocker_handler, "schedule", return_value=False):
+            patch.object(host_check_proposal, "eligible", select), patch.object(blocker_handler, "schedule", return_value=False):
         stopped = workflow.worker()
         assert stopped.run(pr_id=pid) == 2
     entry = stopped.entry(pid)
@@ -678,7 +697,7 @@ exit 1""" if len(gates) == 2 else "true"]
     assert resumed.entry(pid)["step_attempt_counts"] == {k: v + 1 for k, v in counts.items()}
     assert audit.read_bytes() == saved and resumed.entry(PID) == parked
     assert "Validate imports" in workflow.planner.calls[-1].prompt and len(gates) == 4
-    assert calls[1:] == [["helpers/common.py", "helpers/nested.py", "probe/test.py"]]
+    assert calls[1:] == ([["helpers/common.py", "helpers/nested.py", "probe/test.py"]] if opt_in else [])
 
 
 @pytest.mark.parametrize("kind", ["environment", "missing", "invalid"])
@@ -687,7 +706,8 @@ def test_automatic_managed_probe_deferral_and_operator_replan(workflow, monkeypa
 
     workflow.fail = False
     command = "python3 src/probe.py"
-    workflow.commit(workflow.original.replace("- test -s src/file.py", "- test -s src/file.py\n- host-only: " + command))
+    commands = f"- test -s src/file.py\n- host-only: {command}\n\n### Coding Host Checks\n- {command}"
+    workflow.commit(workflow.original.replace("- test -s src/file.py", commands))
     workflow.context = replace(workflow.context, coding_host_scope=(PID,))
     monkeypatch.setattr(probe_authorization, "require", lambda *a: None)
     monkeypatch.setattr(managed_guest, "startup", lambda *a, **kw: None)

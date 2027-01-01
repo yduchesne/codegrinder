@@ -196,5 +196,63 @@ class TestMarkdownRoadmap(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(RoadmapFormatError):
                 parse_roadmap(raw.replace("- REPLACE_WITH_REAL_TEST_COMMAND", "- " + invalid, 1))
 
+
+class TestCodingHostChecks(unittest.TestCase):
+    command = "python3 qa/storage.py --mode offline"
+    checks = f"true\n- host-only: bash qa/native.sh\n- host-only: {command}"
+    base = SAMPLE.read_text().replace("REPLACE_WITH_REAL_TEST_COMMAND", checks, 1)
+    selected = base.replace(checks, checks + f"\n\n### Coding Host Checks\n- {command}", 1)
+
+    def test_optional_selection_is_pinned_separately_from_verify_commands(self):
+        from codegrinder.host_check_proposal import eligible
+
+        old, new = parse_roadmap(self.base), parse_roadmap(self.selected)
+        self.assertNotIn("coding_host_checks", old["prs"][0])
+        self.assertEqual((), eligible(old["prs"][0]))
+        validate_roadmap(new)
+        self.assertEqual([self.command], new["prs"][0]["coding_host_checks"])
+        self.assertEqual(old["prs"][0]["checks"], new["prs"][0]["checks"])
+        self.assertEqual(((2, self.command, "qa"),), eligible(new["prs"][0]))
+        self.assertNotEqual(roadmap_definition_sha256(old), roadmap_definition_sha256(new))
+        del new["prs"][0]["coding_host_checks"]
+        self.assertEqual(old, new)
+
+    def test_exact_references_only(self):
+        for item in ("", "- none", "- true", "- bash unknown.sh", "- host-only: " + self.command,
+                     "- " + self.command + " extra", f"- {self.command}\n- {self.command}",
+                     f"- {self.command}\n### Fixtures\n- db", f"- {self.command}\n### Coding Host Checks\n- {self.command}"):
+            text = self.base.replace(self.checks, self.checks + "\n\n### Coding Host Checks\n" + item, 1)
+            with self.subTest(item=item), self.assertRaises(RoadmapFormatError):
+                parse_roadmap(text)
+        for cmd in ("bash ../outside.sh", "sh /tmp/tool.sh", "bash run.sh && true", "python3 -c pass",
+                    "bash run.sh $VARIABLE", "sh qa/run.sh > out", "echo example"):
+            with self.subTest(cmd=cmd), self.assertRaisesRegex(RoadmapFormatError, "Coding Host Checks"):
+                parse_roadmap(self.selected.replace(self.command, cmd))
+
+    def test_programmatic_validation_and_limit(self):
+        config = parse_roadmap(self.selected)
+        pr = config["prs"][0]
+        scripts = [f"bash qa/test{i}.sh" for i in range(9)]
+        pr["checks"] += ["host-only: " + cmd for cmd in scripts]
+        for malformed in (None, [], self.command, [{}], ["true"], [self.command] * 2, scripts):
+            pr["coding_host_checks"] = malformed
+            with self.subTest(value=malformed), self.assertRaisesRegex(StopWorkflow, "Coding Host Checks"):
+                validate_roadmap(config)
+        pr["coding_host_checks"] = scripts[:8]
+        validate_roadmap(config)
+
+    def test_additive_amendment_cannot_change_existing_permissions(self):
+        from codegrinder.roadmap_amendment import _additive_checks, RoadmapAmendmentError
+
+        old = parse_roadmap(self.selected)["prs"][0]
+        new = dict(old, checks=old["checks"] + ["host-only: bash qa/new.sh"])
+        for changed in ([], [self.command, "bash qa/native.sh"]):
+            with self.subTest(changed=changed), self.assertRaisesRegex(RoadmapAmendmentError, "CODING_HOST_CHECKS"):
+                _additive_checks(old, dict(new, coding_host_checks=changed), error="TEST")
+        self.assertNotIn("added_coding_host_checks", _additive_checks(old, new, error="TEST"))
+        new["coding_host_checks"] = [self.command, "bash qa/new.sh"]
+        self.assertEqual(["bash qa/new.sh"], _additive_checks(old, new, error="TEST")["added_coding_host_checks"])
+
+
 if __name__ == "__main__":
     unittest.main()

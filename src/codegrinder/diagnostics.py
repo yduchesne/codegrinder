@@ -1212,15 +1212,21 @@ def _fixtures_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[s
 def _coding_host_check_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
     from . import host_check_deps, host_check_proposal, managed_guest, probe_authorization as auth
 
+    config = snapshot.roadmap_input.config
+    targets = host_check_proposal.pending(config["prs"], snapshot.entries) if config else None
+    if targets == []:
+        return ["Coding host check diagnostics (coding-host-checks)",
+                "  Outstanding PRs with eligible checks: 0",
+                "  No coding host checks selected. No setup required."]
     lines = host_check_deps.readiness(details=details)
     if details:
         lines.append("  Additional guest sources  " + (", ".join(snapshot.config.coding_host_additional_sources) or "none"))
-    config = snapshot.roadmap_input.config
-    if config:
-        targets = host_check_proposal.pending(config["prs"], snapshot.entries)
+    if targets:
         lines.append(f"  Outstanding PRs with eligible checks: {len(targets)}")
         if details:
-            lines.extend(f"    {pr['id']}" for pr in targets[:MAX_PR_ROWS])
+            for pr in targets[:MAX_PR_ROWS]:
+                indices = ", ".join(f"CHECK-{i}" for i, _, _ in host_check_proposal.eligible(pr))
+                lines.append(f"    {pr['id']}  {indices}")
     if snapshot.repo is None:
         lines.append("  Repository authorization  N/A (outside a checkout)")
         return lines

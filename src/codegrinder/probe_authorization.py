@@ -14,7 +14,7 @@ from . import host_check_deps as deps, host_check_vm as vm, managed_guest
 from .atomic_store import atomic_json
 
 SETUP = "grind setup --coding-host-checks"
-WARNING = ("This repository requires the coding agent to run host-level checks securely in a sandboxed VM. "
+WARNING = ("The roadmap enables coding checks in a sandboxed VM. "
            "Probe infrastructure is missing, unauthorized or unhealthy.")
 BYPASS = "For this invocation only, --skip-coding-host-checks disables probes. Mandatory VERIFY still runs."
 VERSION = 1

@@ -104,7 +104,7 @@ def parser() -> argparse.ArgumentParser:
     for command in (run, resume):
         command.add_argument(
             "--skip-coding-host-checks", action="store_true",
-            help="Disable automatic offline coding probes for this invocation only. VERIFY still runs every check.",
+            help="Disable roadmap-selected offline coding probes for this invocation only. VERIFY still runs every check.",
         )
     resume.add_argument("--pr", metavar="PR_ID",
                         help="Exact stopped roadmap PR identifier (default: the unique eligible stopped PR)")

@@ -355,9 +355,12 @@ and [admitting checks after blocked initial PLAN](docs/ROADMAP.md#add-qualificat
 
 ### Optional early feedback on host-only checks
 
-For eligible host-only scripts, run `grind setup --coding-host-checks`
-once in the checkout. Normal `grind run` and `grind resume` then let the
-coding agent request early feedback in an isolated offline VM. Inspect
+By default, `host-only:` checks run exclusively in independent VERIFY.
+Use ordinary `grind run` or `grind resume` without VM setup or a skip flag.
+To offer early feedback, list repeatable scripts in the PR’s optional
+[`### Coding Host Checks` section](docs/ROADMAP.md#host-only-verification-checks)
+and run `grind setup --coding-host-checks` once in the checkout. The coding
+agent can then request those checks in an isolated offline VM. Inspect
 readiness with `grind explain -c coding-host-checks -d`. Only setup can
 invoke sudo. Use `--skip-coding-host-checks` on either workflow command
 to bypass probes for one invocation. Independent VERIFY still runs every
