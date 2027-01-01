@@ -1122,6 +1122,8 @@ per checkout. Use `--yes` to authorize unattended and add `--no-install`
 to require a preconfigured host. Use `grind setup --revoke-coding-host-checks`
 to remove the grant. Inspect it with `grind explain -c coding-host-checks -d`.
 The singular setup option and category remain aliases.
+Setup also maintains the [QEMU resource profile](CODING_HOST_CHECKS.md#qemu-resource-profile)
+in checkout state. Its limits are fixed by Codegrinder and have no TOML overrides.
 
 Remove the previous `--coding-host-checks [POLICY]` argument from workflow
 commands. External policy files and custom guest paths are no longer CLI

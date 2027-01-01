@@ -15,6 +15,7 @@ from typing import Any
 
 from . import check_artifacts, host_check_vm as vm, managed_guest, runner_lock
 from .coding_reports import report_path, verified_report
+from .host_check_monitor import QemuMonitor, TAIL_BYTES, valid_summary
 from .interfaces import CodingResult, CodingStep, CodingTask
 from .pr_identifiers import validate_pr_identifier
 from .prompt_artifacts import fingerprint, json_bytes, persist_prompt, read_pinned, read_snapshot, source_entry, write_once
@@ -24,6 +25,7 @@ from .run_logging import safe_error_code
 
 MARKER = "CODEGRINDER_HOST_CHECK"
 STOP = "CODING_HOST_CHECK_STOPPED"
+GUEST_FAILED = "HOST_CHECK_GUEST_FAILED"
 
 
 @dataclass(frozen=True)
@@ -317,7 +319,14 @@ def validate_recovery(artifacts: Path, record: dict, audited: dict) -> None:
         if (len(report) != 1 or report[0].resolve() != report[0]
                 or fingerprint(read_snapshot(report[0]))["sha256"] != request["request_report"]):
             raise vm.CheckRefused("HOST_CHECK_YIELD_INVALID")
+        failed = receipt.get("error_code") == GUEST_FAILED
+        if "qemu" in receipt and not valid_summary(receipt["qemu"], failed=failed):
+            raise vm.CheckRefused("HOST_CHECK_DIAGNOSTICS_INVALID")
         for name, digest in receipt["files"].items():
+            if name == "qemu.stderr" and failed and "qemu" in receipt:
+                if len(read_pinned(folder / name, digest)) > TAIL_BYTES:
+                    raise vm.CheckRefused("HOST_CHECK_DIAGNOSTICS_INVALID")
+                continue
             if name not in ("stdout", "stderr", "result.json", "cases.json"):
                 raise vm.CheckRefused("HOST_CHECK_EVIDENCE_PATH")
             read_pinned(folder / name, digest)
@@ -377,8 +386,9 @@ def _run_request(orch: Any, task: CodingTask, policy: Policy, events: list[dict]
     def started(child: int) -> None:
         orch._update_attempt(pid, development_vm=process_identity(child))
 
+    monitor = QemuMonitor()
     try:
-        reply = vm.execute(image, digest, source, command, limit, started)
+        reply = vm.execute(image, digest, source, command, limit, started, monitor=monitor)
         process = record.get("development_vm")
         if process_status(process) != "EXITED":
             raise vm.CheckRefused("HOST_CHECK_CLEANUP_UNPROVEN")
@@ -393,6 +403,10 @@ def _run_request(orch: Any, task: CodingTask, policy: Policy, events: list[dict]
                      "elapsed_ms": int((time.monotonic()-start)*1000), "error_code": code,
                      "files": {name: fingerprint(read_snapshot(folder / name, limit=vm.MAX_REPLY))
                                for name in ("stdout", "stderr", "result.json", "cases.json") if (folder / name).exists()}}
+            if monitor.returncode is not None:
+                abort["qemu"] = monitor.summary()
+                if code == GUEST_FAILED and monitor.stderr:
+                    abort["files"]["qemu.stderr"] = write_once(folder / "qemu.stderr", monitor.stderr)
             pin_abort = write_once(folder / "receipt.json", json_bytes(abort))
             orch._update_attempt(pid, development_pending=None,
                                  development_checks=[*record["development_checks"], pin_abort])
@@ -403,6 +417,8 @@ def _run_request(orch: Any, task: CodingTask, policy: Policy, events: list[dict]
     end = time.monotonic()
     receipt = {"request": request_pin, "process": process, "elapsed_ms": int((end-start)*1000),
                "guest_exited": True, **evidence}
+    if monitor.returncode is not None:
+        receipt["qemu"] = monitor.summary()
     receipt_pin = write_once(folder / "receipt.json", json_bytes(receipt))
     orch._update_attempt(pid, development_pending=None,
                          development_checks=[*record["development_checks"], receipt_pin])
@@ -484,4 +500,4 @@ def execute(orch: Any, coder: CodingStep, selected: dict | None, task: CodingTas
             raise
         if isinstance(exc, managed_guest.SetupError) and not record.get("development_checks"):
             raise StepExecutionError("CODING_HOST_SETUP_FAILED", "ENVIRONMENT") from exc
-        raise StepExecutionError(STOP, "PROTOCOL") from exc
+        raise StepExecutionError(STOP, "ENVIRONMENT" if code == GUEST_FAILED else "PROTOCOL") from exc

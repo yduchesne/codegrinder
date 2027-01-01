@@ -35,6 +35,67 @@ def checkout(tmp_path, monkeypatch):
     return repo
 
 
+def test_setup_installs_profile_once_and_refreshes_granted_checkout(checkout, monkeypatch, capsys):
+    import json
+    from codegrinder.host_check_launch import profile
+
+    assert cli.main([*SETUP, "--yes", "--no-install"]) == 0
+    path, grant = auth.profile_path(checkout), auth.location(checkout)
+    saved = grant.read_bytes()
+    original = path.read_bytes()
+    assert json.loads(original) == {"repository_id": grant.parent.name, "profile": profile()}
+    assert path.stat().st_mode & 0o777 == 0o600
+    initial = (path.stat().st_ino, path.stat().st_mtime_ns)
+    assert cli.main(SETUP) == 0
+    assert (path.stat().st_ino, path.stat().st_mtime_ns) == initial
+    assert "resource profile ready" in capsys.readouterr().out
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    state = cli.state_directory(checkout, checkout / "roadmap.md") / "state.json"
+    for failure in ("MISSING", "STALE", "INVALID"):
+        if failure == "MISSING":
+            path.unlink()
+        elif failure == "STALE":
+            path.write_bytes(original.replace(b'"io_workers": 8', b'"io_workers": 999'))
+        else:
+            path.chmod(0o644)
+        assert auth.status(checkout) == "AUTHORIZED" and auth.profile_status(checkout) == failure
+        assert cli.main(["explain", "-c", "coding-host-checks", "-d"]) == 0
+        report = capsys.readouterr().out
+        assert "QEMU resource profile  " + failure in report and auth.SETUP in report
+        for args in (["run"], ["resume", "--pr", "PR-001"]):
+            assert cli.main(args) == 2 and not state.exists()
+            output = capsys.readouterr()
+            assert "HOST_CHECK_PROFILE_" + failure in output.err and auth.SETUP in output.err
+            assert "verification has passed" not in output.out
+            assert auth.profile_status(checkout) == failure
+        assert cli.main(SETUP) == 0
+        assert path.read_bytes() == original and grant.read_bytes() == saved
+        auth.require(checkout)
+    assert cli.main(["setup", "--revoke-coding-host-checks"]) == 0
+    assert not path.exists() and not grant.exists()
+
+
+def test_insufficient_inherited_limits_abort_before_setup_or_admission(checkout, monkeypatch, capsys):
+    import resource
+
+    get = resource.getrlimit
+    path = auth.profile_path(checkout)
+    with monkeypatch.context() as limited:
+        limited.setattr(resource, "getrlimit", lambda k: (1024, 1024) if k == resource.RLIMIT_AS else get(k))
+        assert cli.main([*SETUP, "--yes"]) == 2
+        assert not path.exists() and not auth.location(checkout).exists()
+    assert cli.main([*SETUP, "--yes"]) == 0
+    saved = path.read_bytes()
+    capsys.readouterr()
+    monkeypatch.setattr(resource, "getrlimit", lambda k: (1024, 1024) if k == resource.RLIMIT_AS else get(k))
+    for args in (["run"], ["resume", "--pr", "PR-001"]):
+        assert cli.main(args) == 2
+        output = capsys.readouterr()
+        assert "RLIMIT_AS" in output.err and "hard limit" in output.err
+        assert "verification has passed" not in output.out
+    assert path.read_bytes() == saved
+
+
 def test_authorize_once_across_roadmaps_and_revoke(checkout, monkeypatch, capsys):
     path = auth.location(checkout)
     assert not path.exists()

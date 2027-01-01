@@ -273,6 +273,13 @@ tools and cache integrity before saving operational inputs or recovering a
 journal. Recheck authorization at request admission. An invocation with
 `--skip-coding-host-checks` bypasses this path and retains all VERIFY gates.
 
+Setup independently persists a versioned [QEMU resource profile](CODING_HOST_CHECKS.md#qemu-resource-profile)
+beside the checkout grant. Eligible startup verifies exact agreement with
+the packaged policy, checks inherited limits and queries QEMU capabilities.
+The private launcher derives limits and options exclusively from packaged
+constants. No local state is interpreted as a command. Profile upgrades
+preserve the grant, workflow identity, image and historical receipts.
+
 The first admitted request may prepare a managed guest without privileges.
 An online provisioning boot has no repository input beyond approved public
 image references. An offline smoke test precedes atomic cache publication.

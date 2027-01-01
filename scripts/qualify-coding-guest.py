@@ -10,6 +10,8 @@ import time
 
 from codegrinder import check_artifacts, coding_host_checks, engine, host_check_vm as vm, managed_guest
 from codegrinder.config import load_config
+from codegrinder.host_check_monitor import QemuMonitor, valid_summary
+from codegrinder.probe_authorization import profile_path
 from codegrinder.interfaces import WorkflowContext
 
 # Same public, immutable fixture as the real Podman gate. Exercise a short tagged lookup too.
@@ -51,6 +53,31 @@ container = podman("create", "--pull=never", "--network=none", "--cap-drop=all",
 require(len(container) == 64, "invalid rootless container identity")
 podman("rm", "-v", container)
 require(not podman("ps", "-aq"), "container cleanup")
+
+# Exercise the disk-backed guest home, including flushes, while guest RAM is
+# committed. More simultaneous callers than host AIO workers must make progress.
+import concurrent.futures, tempfile, threading
+print("CHECK_PRESSURE", flush=True)
+pressure = bytearray(384 * 1024**2)
+pressure[::4096] = b"x" * (len(pressure) // 4096)
+workers = 16
+barrier = threading.Barrier(workers, timeout=30)
+def writer(i):
+    data = bytes([i+1]) * (1024**2)
+    with tempfile.TemporaryFile(dir=Path.home()) as stream:
+        for _ in range(8):
+            barrier.wait()
+            stream.seek(0)
+            require(stream.write(data) == len(data), "incomplete write")
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.seek(0)
+            require(stream.read(len(data)) == data, "readback failed")
+    return i
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    require(list(pool.map(writer, range(workers))) == list(range(workers)), "missing writer")
+require(pressure[::4096].count(120) == len(pressure) // 4096, "memory verification failed")
+del pressure
 number = int(Path("probe/number").read_text())
 code = 1 if number == 1 else 0
 result = dict(version=1, outcome="TEST_FAILURE" if code else "PASS", exit_code=code,
@@ -70,7 +97,7 @@ def report_failure(evidence: Path, exit_code: int) -> None:
 
     stages = read("stdout").splitlines()
     stderr = read("stderr")
-    facts = [name for name in ("INFO", "IMAGE", "CREATE", "RM", "PS") if b"CHECK_" + name.encode() in stages]
+    facts = [name for name in ("INFO", "IMAGE", "CREATE", "RM", "PS", "PRESSURE") if b"CHECK_" + name.encode() in stages]
     causes = {
         b"guest must be unprivileged": "guest-user", b"writable source": "source",
         b"unexpected source": "selection", b"host environment present": "environment",
@@ -124,7 +151,11 @@ def qualify(folder: Path) -> None:
     if "HOST_CHECK_AUTHORIZATION_MISSING" not in invoke("run", "--roadmap", "roadmap.md", expected=2):
         raise RuntimeError("Missing setup did not stop workflow preflight")
     invoke("setup", "--coding-host-checks", "--yes", "--no-install")
+    profile = profile_path(repo)
+    saved = profile.stat()
     invoke("setup", "--coding-host-checks", "--no-install")
+    if profile.stat().st_ino != saved.st_ino or profile.stat().st_mtime_ns != saved.st_mtime_ns:
+        raise RuntimeError("Setup replaced a healthy resource profile")
     if "AUTHORIZED" not in invoke("explain", "-c", "coding-host-checks"):
         raise RuntimeError("Authorization missing in a fresh process")
     with engine.single_runner(state):
@@ -148,8 +179,15 @@ def qualify(folder: Path) -> None:
         (source / "number").write_text(str(number))
         snapshot = vm.snapshot(repo, policy.sources, extra)
         launched: list[int] = []
+        monitor = QemuMonitor()
         reply = vm.execute(image, digest, snapshot, policy.checks[0][1],
-                           min(deadline, time.monotonic()+300), launched.append)
+                           min(deadline, time.monotonic()+300), launched.append, monitor=monitor)
+        report = monitor.summary()
+        print(f"QEMU pressure test {number} {report}", flush=True)
+        if (not valid_summary(report, failed=False) or not report["threads_peak"]
+                or not report["rss_peak_kib"] or not report["vm_peak_kib"]
+                or report["vm_peak_kib"] > report["address_space_kib"] - 128 * 1024):
+            raise RuntimeError("Missing QEMU resource measurements or less than 128 MiB of headroom")
         if len(launched) != 1:
             raise RuntimeError("expected a single VM launch")
         evidence = state / f"probe-{number}"

@@ -300,6 +300,8 @@ VERIFY and `grind init` do not require this optional guest infrastructure.
 
 Run setup inside each trusted checkout as the account that runs Codegrinder.
 Setup reuses healthy tools and supports APT, DNF, YUM, Zypper and Pacman.
+Setup also creates or repairs the [QEMU resource profile](CODING_HOST_CHECKS.md#qemu-resource-profile).
+Repeating it preserves a valid checkout grant and current limits.
 The host must expose KVM. Only setup can install packages or invoke sudo.
 No manual image download is required. A previous invocation-scoped approval
 does not grant continuing access. Run setup once after upgrading.

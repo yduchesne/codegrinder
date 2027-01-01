@@ -400,7 +400,9 @@ grind setup --coding-host-checks
 grind run
 ```
 
-Only setup can prompt for approval or sudo. For unattended setup see the
+Repeat setup after an upgrade if the QEMU profile needs refreshing.
+A valid grant is reused. Only setup can prompt for approval or sudo.
+For unattended setup see the
 [operator guide](CODING_HOST_CHECKS.md). For imports outside the script
 directory, [add the required sources](CODING_HOST_CHECKS.md#include-repository-dependencies).
 An eligible stopped probe can be investigated with `grind resume` without
