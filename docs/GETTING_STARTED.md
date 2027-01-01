@@ -391,34 +391,24 @@ actual PR scope, acceptance criteria, or merge gates.
 
 ### Optional early feedback for a repeatable host-only probe
 
-Regular workflows need no KVM setup. When a probe can safely run on a
-copy of the selected files in a disposable offline VM, you can enable
-earlier feedback for the current PR. From the original checkout, use
-the same configuration options that you normally use.
+From your original checkout, inspect prerequisites and authorize the
+repository once if it contains qualifying host-only scripts.
 
 ```bash
-grind explain -c coding-host-check -d
-grind run --coding-host-checks
+grind explain -c coding-host-checks -d
+grind setup --coding-host-checks
+grind run
 ```
 
-Review the proposed checks, source directories, public image pins and
-authorization for missing host prerequisites. Decline if the scope is
-wrong. The flag without a policy requires this review at startup.
-For an unattended invocation, use a reviewed
-[external policy](CODING_HOST_CHECKS.md#authorize-one-pr).
+Only setup can prompt for approval or sudo. For unattended setup see the
+[operator guide](CODING_HOST_CHECKS.md). Repositories without eligible
+checks need no setup. Use `--skip-coding-host-checks` with `run` or
+`resume` to bypass probes for one invocation. Full VERIFY still runs.
 
-If preparation needs administrator authentication, the workflow exits
-before recovery or agent work. Run `grind setup --coding-host-check` in
-a terminal as your usual user. Check the result with
-`grind explain -c coding-host-check` and retry the original command.
-Only the separate setup command can ask for a sudo password.
-
-After interrupting VERIFY, wait for the runner to exit. For
-`RECOVERY_PENDING`, use normal `grind run` with the desired option and
-your original configuration. For a saved stop that specifically requests
-`grind resume`, add `--coding-host-checks` to that command instead.
-No change to the roadmap or saved state is needed. The guest provides
-early feedback. The full VERIFY still runs on the host.
+After an interrupted VERIFY, wait for the previous runner to exit and
+use ordinary `grind run` with the original configuration for
+`RECOVERY_PENDING`. If the saved stop calls for `grind resume`, follow
+that hint. Both commands automatically pick up the authorization.
 
 ### Automatic merging: `merge-mode: auto`
 

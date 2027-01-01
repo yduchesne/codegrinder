@@ -89,7 +89,7 @@ from .prompt_artifacts import (
     MAX_CHECK_LOG_BYTES, PromptInput, fingerprint, json_bytes,
     persist_prompt, read_pinned, read_snapshot, source_entry, utf8, write_once,
 )
-from . import coding_host_checks
+from . import coding_host_checks, host_check_proposal
 from .coding_reports import verified_report
 from .step_results import StepResult, StepExecutionError, execution_error
 from .structured_examples import append_examples
@@ -381,7 +381,7 @@ class DefaultOrchestrator:
             context.repo, context.roadmap, context.state_dir, context.guide
         )
         self.context = context
-        self.coding_policy = context.coding_host_checks
+        self.coding_policy = None if context.skip_coding_host_checks else context.coding_host_checks
         if not convergence.valid_threshold(context.reassessment_after_cycles):
             raise StopWorkflow("CONFIG_INVALID: convergence reassessment threshold must be an integer 0..100")
         self.authentication = authentication
@@ -613,6 +613,9 @@ class DefaultOrchestrator:
                 raise StopWorkflow("WORKFLOW_STATE_INVALID: merge_policy_history")
             policy_history.append({"at": utcnow(), "from": previous_policy, "to": policy})
             self.state["merge_policy"] = policy
+        self.coding_policies = {}
+        if context.coding_host_scope is not None and not context.skip_coding_host_checks:
+            self.coding_policies = host_check_proposal.admit(self, context.coding_host_scope)
         # Freeze the effective guide before saving its configuration revision.
         # The old prompt bytes, source manifests and plan handoffs are immutable.
         # Never reconstruct a legacy snapshot from a newly edited source.
@@ -1820,7 +1823,7 @@ class DefaultOrchestrator:
             raise StopWorkflow("AGENT_NOT_CONFIGURED: code")
         timeout = self.context.coding_settings.timeout_seconds
         requirements = self._fixture_requirements(pid)
-        policy = self.coding_policy
+        policy = self.coding_policies.get(pid, self.coding_policy)
         if policy is not None and policy.pr_id != pid:
             policy = None
         if policy is not None:
@@ -3584,7 +3587,10 @@ Original guide sources in priority order:
         self.logs.emit("WORKFLOW_START", state="PREFLIGHT", disposition="STARTED")
         try:
             try:
-                coding_host_checks.check_selection(self, pr_id, force)
+                if self.context.skip_coding_host_checks:
+                    self.logs.emit("CODING_HOST_CHECKS_SKIPPED", state="PREFLIGHT", disposition="SKIPPED")
+                else:
+                    coding_host_checks.check_selection(self, pr_id, force)
                 if self.pending_suspension is not None:
                     if pr_id is not None or force or planning or resume_hosted_ci or reconcile_base:
                         raise StopWorkflow("ROADMAP_SUSPENSION_USE_ORDINARY_RUN")

@@ -44,6 +44,7 @@ def test_fixed_package_commands(monkeypatch, distro, manager, packages):
 def host(monkeypatch):
     # Never invoke a package manager, a VM or sudo on the test host.
     available = set()
+    monkeypatch.setattr(deps, "_membership", lambda: None)
     monkeypatch.setattr(deps, "_device", lambda: "device" in available)
     monkeypatch.setattr(deps, "tool", lambda role: deps.TOOLS[role][0] if role in available else None)
     monkeypatch.setattr(deps.platform, "freedesktop_os_release", lambda: {"ID": "ubuntu"})
@@ -55,6 +56,8 @@ def host(monkeypatch):
 
 def test_only_missing_roles_and_idempotence(host, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_repo_root", lambda: tmp_path / "repo")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     host.update({"runtime", "verify"})
     calls = []
 
@@ -66,16 +69,16 @@ def test_only_missing_roles_and_idempotence(host, monkeypatch, tmp_path):
             host.add("device")
 
     monkeypatch.setattr(deps, "_admin", admin)
-    with pytest.raises(vm.CheckRefused, match="grind setup --coding-host-check"):
-        deps.startup(deps.HOST_TOOLS, time.monotonic()+60, allow_install=False)
+    with pytest.raises(vm.CheckRefused, match="KVM_ACCESS_UNAVAILABLE"):
+        deps.plan(no_install=True)
     assert calls == []
-    assert cli.main(["setup", "--coding-host-check"]) == 0
-    assert len(calls) == 3 and all(flag for _, flag in calls)
+    assert cli.main(["setup", "--coding-host-check", "--yes"]) == 0
+    assert len(calls) == 3 and all(not flag for _, flag in calls)
     assert calls[1][0][5:] == ["qemu-utils", "cloud-image-utils", "acl"]
     assert calls[2][0] == ["/usr/bin/setfacl", "-n", "-m", f"u:{os.getuid()}:rw", "/dev/kvm"]
     assert cli.main(["setup", "--coding-host-check"]) == 0
-    deps.startup(deps.HOST_TOOLS, time.monotonic()+60, allow_install=True)
-    assert len(calls) == 3 and not list(tmp_path.iterdir())
+    deps.validate(deps.HOST_TOOLS)
+    assert len(calls) == 3
 
 
 @pytest.mark.parametrize("interactive,tty,authorized", [
@@ -154,9 +157,9 @@ def test_workflow_startup_never_prompts_even_when_terminal_available(host, monke
         host.add("convert")
 
     monkeypatch.setattr(deps, "_admin", admin)
-    deps.startup(("runtime", "convert"), time.monotonic()+20, allow_install=True)
-    assert len(calls) == 2
-    assert calls[-1][-1] == "qemu-utils"
+    with pytest.raises(vm.CheckRefused, match="qemu-img"):
+        deps.validate(("runtime", "convert"))
+    assert not calls
 
 
 @pytest.fixture
@@ -194,31 +197,31 @@ def test_cold_host_then_warm_guest(cache, tmp_path, monkeypatch, host):
     monkeypatch.setattr(guest, "_signed_digest", lambda *a: hashlib.sha256(base).hexdigest())
     monkeypatch.setattr(guest, "_download", download)
     monkeypatch.setattr(builder, "build", build)
-    guest.startup((PIN,), True, **cache)
+    guest.startup((PIN,), **cache)
     assert builds == downloads == []
     disk, digest = guest.ensure((PIN,), deadline, **cache)
     assert digest == builder.sha256(disk)
     assert builds == [(PIN,)] and downloads == [("cloud-images.ubuntu.com", guest.RELEASE + guest.BASE_NAME)]
     host.difference_update(("convert", "seed", "verify"))
-    guest.startup((PIN,), True, **cache)
+    guest.startup((PIN,), **cache)
     assert guest.ensure((PIN,), deadline, **cache) == (disk, digest)
     with pytest.raises(guest.SetupError, match="PREREQUISITE_CHANGED"):
         guest.ensure((), deadline, **cache)
     host.update(("convert", "seed"))
-    guest.startup((), True, **cache)
+    guest.startup((), **cache)
     assert guest.ensure((), deadline, **cache)[0] != disk
     assert len(downloads) == 1 and builds == [(PIN,), ()]
     disk.chmod(0o600)
     write_image(disk, b"tamper")
     with pytest.raises(vm.CheckRefused, match="IMAGE_UNTRUSTED"):
-        guest.startup((PIN,), True, **cache)
+        guest.startup((PIN,), **cache)
 
 
 def test_import_authenticated_local_base_and_atomic_build_failure(cache, tmp_path, monkeypatch, host):
     host.remove("verify")
     path = tmp_path / ".cache/codegrinder/noble" / guest.BASE_NAME
     monkeypatch.setattr(guest, "KNOWN_BASE", write_image(path, b"previous download"))
-    guest.startup((), False, **cache)
+    guest.startup((), **cache)
 
     def fail(base, sha, target, images, **kwargs):
         assert sha == guest.KNOWN_BASE
@@ -254,7 +257,7 @@ def test_pinned_signer_and_exact_manifest_entry(tmp_path, host, monkeypatch, cas
             guest._signed_digest(tmp_path, time.monotonic()+60)
 
 
-def test_policy_and_proposal_are_explicit(tmp_path, monkeypatch):
+def test_automatic_policy_respects_literal_pins(tmp_path, monkeypatch):
     path = tmp_path / "policy.toml"
     raw = f'''pr_id = "PR-001"
 guest = "managed"
@@ -280,20 +283,18 @@ repeatable = true
     def snapshot(content):
         return json.dumps([["tests/probe/pins.py", False, base64.b64encode(content).decode()]]).encode()
 
+    (tmp_path / "tests/probe").mkdir(parents=True)
     monkeypatch.setattr(vm, "snapshot", lambda *a: snapshot(source))
     pr = {"id": p.pr_id, "checks": ["true", "host-only: " + p.checks[0][1]]}
     orch = SimpleNamespace(repo=tmp_path, wt=lambda pid: tmp_path, _fixture_requirements=lambda pid: [])
-    monkeypatch.setattr(deps, "confirm", lambda msg: False)
+    monkeypatch.setattr(deps, "confirm", lambda msg: pytest.fail("workflow must never prompt"))
     assert proposal.propose(orch, dict(pr, checks=["true"])) is None
-    with pytest.raises(vm.CheckRefused, match="NOT_APPROVED"):
-        proposal.propose(orch, pr)
-    monkeypatch.setattr(deps, "confirm", lambda msg: PIN in msg and EXPANDED in msg)
-    assert proposal.propose(orch, pr) == replace(p, allow_install=True)
-    with pytest.raises(vm.CheckRefused, match="EXTERNAL_POLICY"):
+    assert proposal.propose(orch, pr) == p
+    with pytest.raises(vm.CheckRefused, match="REGISTRY_UNSUPPORTED"):
         proposal._pins(snapshot(("localhost.example/" + PIN).encode()))
 
 
-@pytest.mark.parametrize("outcome", ["ready", "missing", "wrong_device", "denied", "wrong_api"])
+@pytest.mark.parametrize("outcome", ["ready", "missing", "wrong_device", "denied", "wrong_api", "missing_extension"])
 def test_readiness_queries_kvm_without_creating_a_vm(monkeypatch, outcome):
     import stat
     from pathlib import Path
@@ -310,8 +311,10 @@ def test_readiness_queries_kvm_without_creating_a_vm(monkeypatch, outcome):
 
     calls = []
 
-    def ioctl(fd, request):
-        calls.append((fd, request))
+    def ioctl(fd, request, *args):
+        calls.append((fd, request, *args))
+        if request == 0xAE03:
+            return 0 if outcome == "missing_extension" else 1
         return 11 if outcome == "wrong_api" else 12
 
     with monkeypatch.context() as patch:
@@ -326,7 +329,12 @@ def test_readiness_queries_kvm_without_creating_a_vm(monkeypatch, outcome):
         patch.setattr(deps, "tool", lambda role: deps.TOOLS[role][0])
         output = "\n".join(deps.readiness(details=True))
     assert ("WARNING" in output) == (outcome != "ready")
-    assert calls == ([(1234, 0xAE00), 1234] if outcome in ("ready", "wrong_api") else [])
+    if outcome in ("ready", "missing_extension"):
+        assert calls == [(1234, 0xAE00), (1234, 0xAE03, 3), 1234]
+    elif outcome == "wrong_api":
+        assert calls == [(1234, 0xAE00), 1234]
+    else:
+        assert not calls
 
 
 @pytest.mark.parametrize("tool,stage", [("cloud-localds", "ok"), ("xorriso", "ok"), ("mkisofs", "bootstrap"),
@@ -394,16 +402,12 @@ def test_expired_setup_never_installs_or_builds(cache):
         guest.ensure((), time.monotonic()-1, **cache)
 
 
-def test_documented_policy_loads(tmp_path):
+def test_documented_commands():
     from pathlib import Path
     root = Path(__file__).resolve().parents[1]
     doc = (root / "docs/CODING_HOST_CHECKS.md").read_text()
-    policy = tmp_path / "policy.toml"
-    policy.write_text(doc.split("```toml\n", 1)[1].split("\n```", 1)[0])
-    p = checks.load_policy(policy, tmp_path / "repo", tmp_path / "state")
-    assert p.managed and p.allow_install
-    p.validate({"id": "PR-001", "checks": ["python3 -m unittest discover",
-                                          "host-only: python3 tests/probe.py --runtime podman"]})
+    assert "grind setup --coding-host-checks --yes --no-install" in doc
+    assert "grind run --conf out/grind.toml --skip-coding-host-checks" in doc
     for name in ("INSTALLATION", "GETTING_STARTED", "TROUBLESHOOTING", "DIAGNOSTICS", "CONFIGURATION"):
         text = (root / f"docs/{name}.md").read_text()
         assert "grind setup --coding-host-check" in text and "grind explain -c coding-host-check" in text
@@ -441,3 +445,26 @@ def test_guest_refuses_a_system_socket_before_running_unprivileged_code(tmp_path
         patch.setattr(Path, "lstat", denied)
         with pytest.raises(PermissionError):
             host_check_guest.require_no_system_socket(target)
+
+
+def test_apt_install_uses_sudo_assignments_before_the_command(monkeypatch):
+    def execute(cmd, **kwargs):
+        assert cmd == ["/usr/bin/sudo", "-n", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a",
+                       "/usr/bin/apt-get", "install", "-y", "qemu-utils"]
+        assert kwargs["start_new_session"] and kwargs["stdin"] == subprocess.DEVNULL
+        return subprocess.CompletedProcess(cmd, 0)
+    monkeypatch.setattr(subprocess, "run", execute)
+    deps._admin(["/usr/bin/apt-get", "install", "-y", "qemu-utils"], time.monotonic()+30, interactive=False)
+
+
+def test_only_the_calling_account_can_join_the_device_group(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "lstat", lambda p: SimpleNamespace(st_mode=0o660, st_gid=54))
+    monkeypatch.setattr(deps.grp, "getgrnam", lambda name: SimpleNamespace(gr_gid=54))
+    monkeypatch.setattr(deps.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="operator", pw_gid=21))
+    monkeypatch.setattr(deps, "executable", lambda path: True)
+    monkeypatch.setattr(os, "getgrouplist", lambda name, gid: [21])
+    assert deps._membership() == ["/usr/sbin/usermod", "-aG", "kvm", "--", "operator"]
+    monkeypatch.setattr(os, "getgrouplist", lambda name, gid: [21, 54])
+    assert deps._membership() is None

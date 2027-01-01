@@ -1,7 +1,7 @@
 # Codegrinder sandbox roadmap
 
 version: 2
-roadmap-revision: sandbox-r3
+roadmap-revision: sandbox-r4
 base-branch: main
 command-timeout-seconds: 7200
 merge-mode: auto
@@ -45,7 +45,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Existing adapter, authentication, verification, streaming, cancellation, timeout, result and recovery behavior is preserved; native is the default and no sandbox is implied.
 - Audit the existing test suite for live workflow state, host credentials, shared repositories, installed CLI and live agent/GitHub interference; remediate test isolation gaps and add regression tests before further refactoring.
 - Candidate tests exercise the locked project environment with disposable state and repositories; no sandbox dependency is required for ordinary native execution.
-- Preserve native development checks through the execution abstraction. Exercise both coding adapters, indexed requests and normal handoff without a guest. A host-only declaration alone must never trigger KVM setup.
+- Preserve native development checks through the execution abstraction. Exercise both coding adapters, indexed requests and normal handoff without a guest. Preserve automatic eligibility, checkout authorization, preflight before recovery and the per-invocation skip. A host-only declaration must never trigger installation or authorize a sandbox to change its own permissions.
 
 ### Allowed Paths
 - src/**
@@ -223,7 +223,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Common configuration, provider-specific settings and step profiles validate independently and together; documented examples and packaged default templates agree with the accepted schema.
 - All agent stages, correction stages, BLOCKER and VERIFY resolve policy without weakening it through adapter routing or provider options.
 - Unknown keys, unsatisfied capabilities and incomplete sandbox integration fail closed. Existing native config, checkpoints, override behavior and initialization remain compatible.
-- Resolve probe approval separately from provider capabilities. Reject unsupported combinations and fixture conflicts before execution. Keep host preparation at startup with explicit installation authority and noninteractive sudo only. No agent request or sandbox setting may authorize installation.
+- Resolve probe approval separately from provider capabilities. Reject unsupported combinations and fixture conflicts before execution. Only setup may change host infrastructure. Workflow startup validates the checkout grant and prerequisites without invoking sudo. No agent request or sandbox setting may authorize installation.
 
 ### Allowed Paths
 - src/**
@@ -406,7 +406,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Offline explain sandbox category and detailed view show redacted configuration/provenance and saved evidence without external operations; live sandbox check performs bounded owned probes and confirms cleanup.
 - Safe logs correlate lifecycle, failure categories and cleanup with attempts; no credentials or raw secret-bearing outputs are exposed.
 - README, GETTING_STARTED, configuration, installation, diagnostics, troubleshooting and terminology distinguish implemented capabilities, limitations, native self-hosting and the planned activation gate; command examples are tested.
-- Update docs/CODING_HOST_CHECKS.md. Explain the separate scopes of grind explain -c sandbox, grind explain -c coding-host-check and grind setup --coding-host-check. Distinguish missing prerequisites, denied handoff, uncertain cleanup and independent VERIFY failures. Test the operator commands.
+- Update docs/CODING_HOST_CHECKS.md. Explain the separate scopes of grind explain -c sandbox, grind explain -c coding-host-checks and grind setup --coding-host-checks. Cover unattended --yes, --no-install, revocation and --skip-coding-host-checks for both workflow commands. Distinguish missing prerequisites, denied handoff, uncertain cleanup and independent VERIFY failures. Test the operator commands.
 
 ### Allowed Paths
 - src/**

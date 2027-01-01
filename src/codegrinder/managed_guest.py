@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -33,6 +34,10 @@ class SetupError(vm.CheckRefused):
 
 def _private(folder: Path) -> None:
     folder.mkdir(mode=0o700, exist_ok=True, parents=True)
+    _check_folder(folder)
+
+
+def _check_folder(folder: Path) -> None:
     info = folder.lstat()
     if (folder != folder.resolve() or not stat.S_ISDIR(info.st_mode)
             or info.st_uid != os.getuid() or info.st_mode & 0o077):
@@ -116,7 +121,7 @@ def _regular(path: Path, limit: int) -> bool:
 def _receipt(directory: Path, key: str) -> tuple[Path, str] | None:
     if not directory.exists() and not directory.is_symlink():
         return None
-    _private(directory)
+    _check_folder(directory)
     receipt = directory / "receipt.json"
     disk = directory / "image"
     if not (_regular(receipt, 16384) and _regular(disk, 16 * vm.GIB)):
@@ -154,7 +159,6 @@ def _base(cache: Path, deadline: float) -> tuple[Path, str]:
         dest = stage / "image"
         digest = KNOWN_BASE if known else _signed_digest(Path(temp), deadline)
         if available and (known or builder.sha256(local) == digest):
-            import shutil
             shutil.copyfile(local, dest)
         else:
             print("Downloading authenticated Ubuntu 24.04 base image", file=sys.stderr, flush=True)
@@ -178,20 +182,39 @@ def _cache(repo: Path, state_dir: Path) -> Path:
     return cache
 
 
-def startup(images: tuple[str, ...], allow_install: bool, *, repo: Path, state_dir: Path) -> None:
-    """The only opportunity to install dependencies. No downloads or VM builds here."""
+def check_resources(repo: Path, *, cold: bool = False) -> None:
+    """Inspect without creating the cache. The raw guest disk is sparse."""
+    cache = Path.home() / ".cache/codegrinder/managed-guests"
+    if cache.resolve() != cache or cache.is_relative_to(repo):
+        raise SetupError("HOST_CHECK_CACHE_LOCATION_INVALID: Use a private cache outside the repository.")
+    if cache.exists():
+        _check_folder(cache)
+    existing = next(p for p in (cache, *cache.parents) if p.exists())
+    if not existing.is_dir() or not os.access(existing, os.W_OK | os.X_OK):
+        raise SetupError("HOST_CHECK_CACHE_UNWRITABLE: Check permissions on ~/.cache/codegrinder.")
+    minimum = 4 if cold else 1
+    if shutil.disk_usage(existing).free < minimum * vm.GIB:
+        raise SetupError(f"HOST_CHECK_DISK_LOW: Free at least {minimum} GiB on the guest cache filesystem.")
+    memory = Path("/proc/meminfo").read_text().splitlines()
+    available = next((int(row.split()[1]) * 1024 for row in memory if row.startswith("MemAvailable:")), 0)
+    if available < 4 * vm.GIB:
+        raise SetupError("HOST_CHECK_MEMORY_LOW: Free at least 4 GiB of memory for QEMU.")
+
+
+def startup(images: tuple[str, ...], *, repo: Path, state_dir: Path) -> None:
+    """Validate the actual recipe without creating files, installing tools or launching a guest."""
     cache = _cache(repo, state_dir)
-    deadline = time.monotonic() + 1800
     key = recipe(images)
-    with _locked(cache, deadline):
-        roles: tuple[str, ...] = ("runtime",)
-        if not _receipt(cache / key, key):
-            roles = deps.BUILD_TOOLS
-            local = cache.parent / "noble" / BASE_NAME
-            if (not _receipt(cache / BASE_RECIPE, BASE_RECIPE)
-                    and not (_regular(local, 2 * vm.GIB) and builder.sha256(local) == KNOWN_BASE)):
-                roles += ("verify",)
-        deps.startup(roles, deadline, allow_install=allow_install)
+    check_resources(repo)
+    roles: tuple[str, ...] = ("runtime",)
+    if not _receipt(cache / key, key):
+        check_resources(repo, cold=True)
+        roles = deps.BUILD_TOOLS
+        local = cache.parent / "noble" / BASE_NAME
+        if (not _receipt(cache / BASE_RECIPE, BASE_RECIPE)
+                and not (_regular(local, 2 * vm.GIB) and builder.sha256(local) == KNOWN_BASE)):
+            roles += ("verify",)
+    deps.validate(roles)
 
 
 def ensure(images: tuple[str, ...], deadline: float, *, repo: Path, state_dir: Path) -> tuple[Path, str]:

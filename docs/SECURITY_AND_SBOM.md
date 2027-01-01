@@ -113,7 +113,7 @@ gates remain enabled. The build still smoke-tests both distributions.
 
 The separate [KVM integration job](CODING_HOST_CHECKS.md#how-ci-checks-the-probe-vm)
 uses a disposable runner, an empty guest cache, no persisted checkout
-credentials and no shared guest artifacts. Keep the networked bootstrap
+credentials and no shared guest artifacts. It verifies unattended setup, authorization reuse and revocation. Keep the networked bootstrap
 separate from the two offline test snapshots. Its diagnostics may include
 fixed boot observations. Never emit the raw guest console or candidate
 data into the job log.

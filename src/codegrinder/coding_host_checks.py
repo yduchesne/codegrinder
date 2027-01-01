@@ -125,7 +125,7 @@ def load_policy(path: Path, repo: Path, state_dir: Path) -> Policy:
 def check_selection(orch: Any, selected: str | None, force: bool) -> None:
     policy = orch.context.coding_host_checks
     orch.coding_policy = policy
-    if policy is None and not orch.context.propose_coding_host_checks:
+    if policy is None:
         return
     try:
         runner_lock.require(orch.state_dir)
@@ -133,34 +133,20 @@ def check_selection(orch: Any, selected: str | None, force: bool) -> None:
         raise vm.CheckRefused("HOST_CHECK_LOCK_REQUIRED") from None
     if force or orch.context.fixture_selection:
         raise vm.CheckRefused("HOST_CHECK_SELECTION_INVALID")
-    if policy is None:
-        from .host_check_proposal import propose
-        target = orch.next_pr(selected)
-        if target is None:
-            return
-        policy = propose(orch, target)
-        if policy is None:
-            return
-        orch.coding_policy = policy
     pr = next((pr for pr in orch.config["prs"] if pr["id"] == policy.pr_id), None)
     if pr is None or selected not in (None, policy.pr_id):
         raise vm.CheckRefused("HOST_CHECK_SELECTION_INVALID")
     policy.validate(pr)
     if orch._fixture_requirements(policy.pr_id):
         raise vm.CheckRefused("HOST_CHECK_FIXTURES_UNSUPPORTED")
-    if policy.managed or policy.allow_install:
+    if policy.managed:
         if orch.next_pr(selected) != pr:
             raise vm.CheckRefused("HOST_CHECK_SELECTION_INVALID")
-    if policy.managed:
-        managed_guest.startup(policy.preload, policy.allow_install, repo=orch.repo, state_dir=orch.state_dir)
+        managed_guest.startup(policy.preload, repo=orch.repo, state_dir=orch.state_dir)
         return
     with vm.image_fd(Path(policy.image), policy.image_sha256):
         pass
-    if policy.allow_install:
-        from . import host_check_deps
-        host_check_deps.startup(("runtime",), time.monotonic() + 1800, allow_install=True)
-    else:
-        vm.preflight()
+    vm.preflight()
 
 
 def _candidate(orch: Any, pr: dict, task: CodingTask, policy: Policy) -> tuple[dict, bytes]:
@@ -337,6 +323,9 @@ def _run_request(orch: Any, task: CodingTask, policy: Policy, events: list[dict]
                  report: CodingResult, root: Path, deadline: float, remaining: float) -> dict:
     pid = task.pr_id
     record = orch.entry(pid)["execution"]
+    if orch.context.coding_host_scope is not None:
+        from .probe_authorization import require
+        require(orch.repo)
     command = dict(policy.checks).get(index)
     if command is None:
         raise vm.CheckRefused("HOST_CHECK_INDEX_DENIED")

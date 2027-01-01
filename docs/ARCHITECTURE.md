@@ -264,13 +264,14 @@ records**, not proof of a newly reverified GitHub merge or agent execution.
 
 The [development check protocol](CODING_HOST_CHECKS.md) is a bounded
 loop inside a coding Step Attempt. It introduces no workflow stage.
-Only an explicit operator policy can enable the loop. Startup validates the
-external policy or an operator-approved proposal under the runner lock.
-Before recovery and agent work it checks the host requirements for the
-selected PR and guest cache. Explicitly authorized installation uses only
-fixed noninteractive commands. Missing privilege stops startup without
-advancing the PR. Interactive authentication belongs exclusively to
-`grind setup --coding-host-check`.
+A one-time checkout grant permits bounded probes for current and future
+eligible host-only script declarations. Only `grind setup --coding-host-checks`
+can install prerequisites or invoke sudo. At startup under the runner lock,
+derive a separate policy per eligible PR in scope, including source roots,
+command indices and pinned public pulls. Validate authorization, resources,
+tools and cache integrity before saving operational inputs or recovering a
+journal. Recheck authorization at request admission. An invocation with
+`--skip-coding-host-checks` bypasses this path and retains all VERIFY gates.
 
 The first admitted request may prepare a managed guest without privileges.
 An online provisioning boot has no repository input beyond approved public

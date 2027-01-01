@@ -172,10 +172,14 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --locked --no-dev
-          .venv/bin/grind explain -c coding-host-check -d
-          .venv/bin/grind setup --coding-host-check </dev/null
-          .venv/bin/grind setup --coding-host-check </dev/null
-          .venv/bin/grind explain -c coding-host-check -d
+          .venv/bin/grind explain -c coding-host-checks -d
+          timeout 15m .venv/bin/grind setup --coding-host-checks --yes </dev/null
+          # Reuse must work without another approval, package install or ACL repair.
+          timeout 2m .venv/bin/grind setup --coding-host-checks --no-install </dev/null
+          .venv/bin/grind explain -c coding-host-checks -d | tee "$RUNNER_TEMP/host-readiness"
+          grep -Fq 'Repository authorization  AUTHORIZED' "$RUNNER_TEMP/host-readiness"
+          grep -Fq '/dev/kvm  READY' "$RUNNER_TEMP/host-readiness"
+          if grep -Fq WARNING "$RUNNER_TEMP/host-readiness"; then exit 1; fi
       - name: Qualify offline rootless Podman probes on fresh KVM snapshots
         run: |
           set -euo pipefail
@@ -186,4 +190,4 @@ jobs:
           getfacl -cp /dev/kvm
           trap 'getfacl -cp /dev/kvm' EXIT
           sudo -n -- /usr/bin/setpriv --reuid="$(id -u)" --regid=kvm --init-groups --no-new-privs \
-            "$PWD/.venv/bin/python" -I scripts/qualify-coding-guest.py
+            "$PWD/.venv/bin/python" -I scripts/qualify-coding-guest.py </dev/null
