@@ -156,3 +156,25 @@ jobs:
           path: .artifacts/sbom/codegrinder.cdx.json
           if-no-files-found: error
           retention-days: 30
+
+  coding-guest-kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          python-version: '3.14'
+          enable-cache: false
+      - name: Install Codegrinder and prepare the runner's KVM device
+        run: |
+          set -euo pipefail
+          uv sync --locked --no-dev
+          .venv/bin/grind explain -c coding-host-check -d
+          .venv/bin/grind setup --coding-host-check </dev/null
+          .venv/bin/grind setup --coding-host-check </dev/null
+          .venv/bin/grind explain -c coding-host-check -d
+      - name: Qualify offline rootless Podman probes on fresh KVM snapshots
+        run: .venv/bin/python -I scripts/qualify-coding-guest.py
