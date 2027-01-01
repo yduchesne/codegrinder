@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 
-from codegrinder import coding_host_checks, host_check_vm as vm, managed_guest
+from codegrinder import check_artifacts, coding_host_checks, host_check_vm as vm, managed_guest
 
 # Same public, immutable fixture as the real Podman gate. Exercise a short tagged lookup too.
 IMAGE = "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
@@ -19,6 +19,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 def podman(*args):
+    print("CHECK_" + args[0].upper(), flush=True)
     return subprocess.check_output(["podman", *args], text=True, timeout=45).strip()
 
 require(os.getuid() != 0, "guest must be unprivileged")
@@ -33,7 +34,10 @@ marker = Path.home() / ".previous-probe"
 require(not marker.exists(), "previous writable layer survived")
 marker.write_text("private")
 image = Path("probe/image").read_text()
-container = podman("create", "--pull=never", "--network=none", "--cap-drop=all", "--name", "offline-check", image)
+item, = json.loads(podman("image", "inspect", image))
+identity = (item.get("Id") or item.get("ID") or "").removeprefix("sha256:")
+require(len(identity) == 64 and all(c in "0123456789abcdef" for c in identity), "invalid local image identity")
+container = podman("create", "--pull=never", "--network=none", "--cap-drop=all", "--name", "offline-check", identity)
 require(len(container) == 64, "invalid rootless container identity")
 podman("rm", "-v", container)
 require(not podman("ps", "-aq"), "container cleanup")
@@ -46,6 +50,32 @@ folder = Path(os.environ["CODEGRINDER_CHECK_ARTIFACT_DIR"])
 (folder / "cases.json").write_text(json.dumps({"cases":[{"id":"cleanup","status":"PASS"}]}))
 raise SystemExit(code)
 '''
+
+
+def report_failure(evidence: Path, exit_code: int) -> None:
+    # Treat even the synthetic probe output as untrusted. Report fixed categories only.
+    def read(name: str) -> bytes:
+        path = evidence / name
+        return path.read_bytes()[:32768] if path.is_file() else b""
+
+    stages = read("stdout").splitlines()
+    stderr = read("stderr")
+    facts = [name for name in ("INFO", "IMAGE", "CREATE", "RM", "PS") if b"CHECK_" + name.encode() in stages]
+    causes = {
+        b"guest must be unprivileged": "guest-user", b"writable source": "source",
+        b"unexpected source": "selection", b"host environment present": "environment",
+        b"unexpected network": "network", b"unexpected device": "device", b"unexpected socket": "socket",
+        b"rootful Podman": "rootless", b"previous writable layer survived": "overlay",
+        b"invalid local image identity": "image-id", b"invalid rootless container identity": "container-id",
+        b"container cleanup": "cleanup", b"Permission denied": "access", b"permission denied": "access",
+        b"read-only": "readonly", b"CalledProcessError": "podman-exit", b"TimeoutExpired": "deadline",
+        b"not found": "absent", b"No such file": "missing-file", b"invalid reference": "reference",
+        b"operation not permitted": "denied", b"cannot clone": "user-namespace",
+        b"OCI runtime": "oci", b"cgroup": "cgroup", b"overlay": "overlayfs",
+    }
+    status = check_artifacts.result(evidence, exit_code)["status"]
+    hints = [value for token, value in causes.items() if token in stderr]
+    print(f"Probe exit={exit_code} result={status} stages={facts} observations={hints}", flush=True)
 
 
 def qualify(folder: Path) -> None:
@@ -79,7 +109,11 @@ def qualify(folder: Path) -> None:
             raise RuntimeError("expected a single VM launch")
         evidence = state / f"probe-{number}"
         evidence.mkdir(mode=0o700)
-        checked = coding_host_checks._collect(evidence, reply)
+        try:
+            checked = coding_host_checks._collect(evidence, reply)
+        except vm.CheckRefused:
+            report_failure(evidence, reply["exit_code"])
+            raise
         if checked["result"]["outcome"] != expected or "cases.json" not in checked["files"]:
             raise RuntimeError("probe failed to return the expected evidence")
     with vm.image_fd(image, digest):
