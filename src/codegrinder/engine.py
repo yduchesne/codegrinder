@@ -381,6 +381,7 @@ class DefaultOrchestrator:
             context.repo, context.roadmap, context.state_dir, context.guide
         )
         self.context = context
+        self.coding_policy = context.coding_host_checks
         if not convergence.valid_threshold(context.reassessment_after_cycles):
             raise StopWorkflow("CONFIG_INVALID: convergence reassessment threshold must be an integer 0..100")
         self.authentication = authentication
@@ -1819,7 +1820,7 @@ class DefaultOrchestrator:
             raise StopWorkflow("AGENT_NOT_CONFIGURED: code")
         timeout = self.context.coding_settings.timeout_seconds
         requirements = self._fixture_requirements(pid)
-        policy = self.context.coding_host_checks
+        policy = self.coding_policy
         if policy is not None and policy.pr_id != pid:
             policy = None
         if policy is not None:

@@ -264,7 +264,22 @@ records**, not proof of a newly reverified GitHub merge or agent execution.
 
 The [development check protocol](CODING_HOST_CHECKS.md) is a bounded
 loop inside a coding Step Attempt. It introduces no workflow stage.
-Only an explicit operator policy can enable the loop. An exact indexed
+Only an explicit operator policy can enable the loop. Startup validates the
+external policy or an operator-approved proposal under the runner lock.
+Before recovery and agent work it checks the host requirements for the
+selected PR and guest cache. Explicitly authorized installation uses only
+fixed noninteractive commands. Missing privilege stops startup without
+advancing the PR. Interactive authentication belongs exclusively to
+`grind setup --coding-host-check`.
+
+The first admitted request may prepare a managed guest without privileges.
+An online provisioning boot has no repository input beyond approved public
+image references. An offline smoke test precedes atomic cache publication.
+The runner rechecks the candidate and pins the disk digest before submitting
+a request. A setup failure with no request, VM or receipt may enter ordinary
+coding recovery after audit validation. The coding deadline still applies.
+
+An exact indexed
 request in a verified terminal assistant report ends an adapter turn.
 The runner checks process exit and the candidate before launching an
 offline KVM guest on a sealed copy. It journals request intent and VM

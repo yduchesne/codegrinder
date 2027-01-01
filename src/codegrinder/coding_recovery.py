@@ -17,6 +17,7 @@ from .recovery import worktree_snapshot
 # Old journals record only the leading error code. Match the exact saved
 # exception and history too, rather than allowing every PI_INCOMPLETE cause.
 _STOPS = {
+    "StepExecutionError: CODING_HOST_SETUP_FAILED": ("development", "CODING_HOST_SETUP_FAILED"),
     "PiCompletionError: PI_INCOMPLETE: RETRY_OR_RUN_PENDING": ("pi", "PI_INCOMPLETE"),
     "PiCompletionError: PI_INCOMPLETE: RETRY_FAILED": ("pi", "PI_INCOMPLETE"),
     "PiCompletionError: PI_INCOMPLETE: ASSISTANT_NOT_SUCCESSFUL": ("pi", "PI_INCOMPLETE"),
@@ -235,6 +236,12 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
         from .coding_host_checks import validate_recovery
         validate_recovery(orch.artifact(pid), record, record)
         if adapter == "development":
+            if record["reason_code"] == "CODING_HOST_SETUP_FAILED" and (
+                    record.get("development_checks") != [] or record.get("development_vm") is not None
+                    or record.get("development_image") is not None
+                    or not isinstance(record.get("development_policy"), dict)
+                    or record["development_policy"].get("managed") is not True):
+                raise ValueError("HOST_CHECK_SETUP_RECOVERY_UNPROVEN")
             adapter = manifest["adapter"]["adapter"]
             if (adapter not in ("pi", "codex") or not record.get("development_stop")
                     or not record.get("development_policy")):

@@ -800,6 +800,17 @@ the original checkout and roadmap. A saved negative VERIFY in REPLAN or
 CODE_FIXUP uses ordinary `grind run` with the option. A STOPPED workflow
 still follows its own recovery hint.
 
+Run `grind explain -c coding-host-check -d` to inspect the host.
+For `HOST_CHECK_ADMIN_AUTH_REQUIRED` or `HOST_CHECK_ADMIN_APPROVAL_REQUIRED`,
+run `grind setup --coding-host-check` from a terminal as the normal user,
+then retry the original command. Only setup can ask for a sudo password.
+A permission refusal at startup preserves the saved workflow. If sudo is
+unavailable or denied, ask a host administrator to provide the dependencies.
+For `HOST_CHECK_KVM_DEVICE_MISSING` or `HOST_CHECK_KVM_API_UNAVAILABLE`,
+check virtualization support on the physical host or hypervisor first.
+For `CODING_HOST_SETUP_FAILED`, correct the reported guest preparation
+problem and use ordinary `run` with the same policy and saved worktree.
+
 `HOST_CHECK_KVM_REQUIRED` means the non-root runner needs a supported
 Linux host, QEMU and access to KVM. `HOST_CHECK_DECLARATION_MISMATCH`
 means the policy and pinned PR disagree. Check the zero-based index and

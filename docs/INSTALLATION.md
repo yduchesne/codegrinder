@@ -284,6 +284,34 @@ Codex workspace-write networking. Missing authentication, CLI, model, policy,
 Podman or the pinned image fails the qualification rather than being skipped,
 and hosted CI does not claim those actual-CLI observations.
 
+## Optional KVM support for coding checks
+
+Use the installed `grind` CLI as a non-root user on x86-64 Linux. The
+host or WSL distribution must expose a working `/dev/kvm`. Ordinary
+VERIFY and `grind init` do not require this optional guest infrastructure.
+
+| Operator task | Command |
+| --- | --- |
+| Inspect KVM access, QEMU, disk conversion, seed creation and GnuPG | `grind explain -c coding-host-check -d` |
+| Prepare missing host tools or device access, with sudo if needed | `grind setup --coding-host-check` |
+| Confirm readiness without changing the host | `grind explain -c coding-host-check` |
+| Review a single PR's development checks at startup | `grind run --coding-host-checks` |
+| Use an approved policy unattended | `grind run --coding-host-checks /absolute/path/to/policy.toml` |
+
+The separate setup command is optional. It runs independently of the
+project and skips tools you already have. Codegrinder supports APT,
+DNF, YUM, Zypper and Pacman. A host without virtualization support needs
+attention from its administrator before setup can succeed.
+
+An approved proposal or an external policy with `allow_install = true`
+permits automatic installation of missing requirements at startup.
+`grind run` and `grind resume` use noninteractive privileges only. If
+authentication is needed, use the setup command above, then repeat the
+original invocation. Never start the workflow as root. A clean host needs
+no manually downloaded base image. Guest creation waits for the first
+admitted request. See [managed guest setup](CODING_HOST_CHECKS.md)
+for resource limits, caching, approved inputs and recovery.
+
 ## Host-only qualification prerequisites
 
 A roadmap entry prefixed with `host-only: ` uses the existing local

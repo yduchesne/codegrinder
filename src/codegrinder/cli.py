@@ -57,6 +57,11 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--conf", type=Path, metavar="PATH",
                       help="Optional TOML configuration (default: ./grind.toml when present)")
     commands = root.add_subparsers(dest="command", metavar="COMMAND", required=True)
+    setup = commands.add_parser("setup", help="Prepare optional host tools outside a workflow",
+                                 description="Install missing development VM tools and check KVM access. "
+                                             "Only this command can ask for a sudo password.")
+    setup.add_argument("--coding-host-check", action="store_true", required=True,
+                       help="Prepare the KVM host for managed coding checks. No project or guest build required.")
     init = commands.add_parser(
         "init", help="Seed a project with default configuration, prompts and authoring guide",
         description="Create missing configuration, prompts and authoring guide without replacing existing files.",
@@ -92,9 +97,10 @@ def parser() -> argparse.ArgumentParser:
     )
     for command in (run, resume):
         command.add_argument(
-            "--coding-host-checks", type=Path, metavar="POLICY",
+            "--coding-host-checks", type=Path, nargs="?", const=True, metavar="POLICY",
             help="Allow indexed development requests for one PR's repeatable host-only checks in an "
-                 "offline KVM guest. Requires an external TOML policy. VERIFY still runs every check.",
+                 "offline KVM guest. Supply an external policy or review a proposal at startup. "
+                 "Startup never prompts for sudo. See grind setup --coding-host-check. VERIFY still runs every check.",
         )
     resume.add_argument("--pr", metavar="PR_ID",
                         help="Exact stopped roadmap PR identifier (default: the unique eligible stopped PR)")
@@ -347,6 +353,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command in ("run", "resume"):
             fixture_selection = normalize_cli_selection(getattr(args, "fixtures", None))
+        if args.command == "setup":
+            from . import host_check_deps
+            if args.conf is not None:
+                raise ConfigurationError("SETUP_CONF_UNSUPPORTED: setup is independent of project configuration")
+            host_check_deps.setup(host_check_deps.HOST_TOOLS)
+            print("KVM host prerequisites ready. Retry the original command as your normal user.")
+            return 0
         if args.command == "init":
             if args.conf is not None:
                 raise ConfigurationError("INIT_CONF_UNSUPPORTED: use grind init --dir DIR; init always seeds grind.toml")
@@ -459,7 +472,8 @@ def main(argv: list[str] | None = None) -> int:
                 roadmap_resume_pr=args.pr if args.command == "resume" and not args.ci and not args.reconcile_base else None,
                 roadmap_decomposition=decomposition,
                 coding_host_checks=(coding_host_checks.load_policy(args.coding_host_checks, repo, state_dir)
-                                    if args.coding_host_checks is not None else None),
+                                    if isinstance(args.coding_host_checks, Path) else None),
+                propose_coding_host_checks=args.coding_host_checks is True,
             )
             orchestrator: Orchestrator = DefaultOrchestrator(
                 context=context, planner=planner, coder=coder, reviewer=reviewer,

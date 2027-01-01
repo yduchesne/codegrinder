@@ -21,3 +21,5 @@ d00420cccb8359d21fb11da33094c283059594e9:tests/test_fixture_standalone.py:generi
 # The FIXTURE-07-B squash merge retained the same synthetic assertion and create acknowledgement.
 7f17dba14b63c509237a9b10770dc577a2c10dfd:tests/test_fixture_runtime_gate.py:generic-api-key:1413
 7f17dba14b63c509237a9b10770dc577a2c10dfd:tests/test_fixture_runtime_teardown.py:generic-api-key:2636
+# Reviewed Ubuntu base cache directory name noble-amd64-v1 in the original managed guest commit.
+3c2165d4849a40be680350ca396e7b2cd06f9861:src/codegrinder/managed_guest.py:generic-api-key:140

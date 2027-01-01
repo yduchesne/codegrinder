@@ -22,7 +22,16 @@ ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
 GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
 SIZE_SEALS = 0x01 | 0x02 | 0x04
 WRITE_SEAL = 0x08
-QEMU = "/usr/bin/qemu-system-x86_64"
+# The probe never needs to create nested VMs, even on a host exposing those CPU flags.
+CPU = "host,vmx=off,svm=off"
+QEMU_PATHS = ("/usr/bin/qemu-system-x86_64", "/usr/libexec/qemu-kvm", "/usr/bin/qemu-kvm")
+
+
+def qemu() -> str:
+    # Re-resolve after a successful package installation in this process.
+    return next((path for path in QEMU_PATHS if os.access(path, os.X_OK)), QEMU_PATHS[0])
+
+
 MAX_SOURCE = 128 * 1024 * 1024
 MAX_REPLY = 512 * 1024
 GIB = 1024**3
@@ -33,10 +42,12 @@ class CheckRefused(ValueError):
 
 
 def preflight() -> None:
-    if (sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0
-            or not os.access(QEMU, os.X_OK)
-            or not os.access("/dev/kvm", os.R_OK | os.W_OK)):
+    if sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0:
         raise CheckRefused("HOST_CHECK_KVM_REQUIRED")
+    if not os.access(qemu(), os.X_OK):
+        raise CheckRefused("HOST_CHECK_QEMU_UNAVAILABLE")
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        raise CheckRefused("HOST_CHECK_KVM_ACCESS_UNAVAILABLE")
 
 
 def image_fd(path: Path, digest: str) -> BinaryIO:
@@ -131,15 +142,18 @@ def _disk(name: str, data: bytes | None) -> BinaryIO:
 
 
 def _argv(disks: tuple[int, int, int]) -> list[str]:
-    args = [QEMU, "-no-user-config", "-nodefaults", "-machine", "q35,accel=kvm", "-cpu", "host",
+    args = [qemu(), "-no-user-config", "-nodefaults", "-machine", "q35,accel=kvm", "-cpu", CPU,
             "-smp", "2", "-m", "4096", "-nic", "none", "-display", "none", "-monitor", "none",
             "-serial", "none", "-no-reboot", "-sandbox",
             "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"]
-    for i, (fd, role, mode) in enumerate(zip(disks, ("base", "input", "output"),
-                                           (",snapshot=on", ",readonly=on", ""), strict=True), 1):
+    # QEMU's default auto-read-only opens a disk read-only until it has a writer.
+    # fdset requires an exact mode match. Only the bounded result FD is O_RDWR.
+    modes = (",snapshot=on", ",readonly=on", ",auto-read-only=off")
+    for i, (fd, role, mode) in enumerate(zip(disks, ("base", "input", "output"), modes, strict=True), 1):
+        boot = ",bootindex=1" if role == "base" else ""
         args.extend(["-add-fd", f"fd={fd},set={i}", "-drive",
                      f"file=/dev/fdset/{i},format=raw,if=none,id={role}{mode}",
-                     "-device", f"virtio-blk-pci,drive={role},serial=grind-{role}"])
+                     "-device", f"virtio-blk-pci,drive={role},serial=grind-{role}{boot}"])
     return args
 
 
@@ -149,7 +163,8 @@ def execute(image: Path, digest: str, source: bytes, command: str, deadline: flo
     preflight()
     body = b'{"command":' + json.dumps(command).encode() + b',"files":' + source + b'}'
     with (image_fd(image, digest) as base, _disk("input", body) as request,
-          _disk("output", None) as response, tempfile.TemporaryDirectory(prefix="grind-vm-") as tmp):
+          _disk("output", None) as response, tempfile.TemporaryDirectory(prefix="grind-vm-") as tmp,
+          tempfile.TemporaryFile(dir=tmp) as diagnostic):
         fds = (base.fileno(), request.fileno(), response.fileno())
         if time.monotonic() >= deadline:
             raise CheckRefused("HOST_CHECK_TIMEOUT")
@@ -157,11 +172,20 @@ def execute(image: Path, digest: str, source: bytes, command: str, deadline: flo
                 str(os.getpid()), *_argv(fds)]
         child = subprocess.Popen(
             argv, pass_fds=fds, cwd=tmp, env={"PATH": "/usr/bin:/bin", "HOME": tmp, "TMPDIR": tmp},
-            start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic,
         )
         try:
             started(child.pid)
-            if child.wait(timeout=max(0, deadline - time.monotonic())):
+            status = child.wait(timeout=max(0, deadline - time.monotonic()))
+            if status:
+                message = os.pread(diagnostic.fileno(), 8192, 0)
+                categories = {b"Permission denied": "access", b"Invalid argument": "option",
+                              b"No such file": "path", b"fdset": "fdset", b"Could not open": "open",
+                              b"Cannot allocate memory": "memory", b"seccomp": "seccomp", b"KVM": "kvm",
+                              b"read-only": "readonly", b"Failed to get": "lock", b"not supported": "unsupported",
+                              b"/dev/fdset/1": "base", b"/dev/fdset/2": "source", b"/dev/fdset/3": "result"}
+                facts = ",".join(tag for pattern, tag in categories.items() if pattern in message)
+                print(f"QEMU exit {status}, observations {facts or 'none'}", file=sys.stderr, flush=True)
                 raise CheckRefused("HOST_CHECK_GUEST_FAILED")
         except subprocess.TimeoutExpired:
             raise CheckRefused("HOST_CHECK_TIMEOUT") from None

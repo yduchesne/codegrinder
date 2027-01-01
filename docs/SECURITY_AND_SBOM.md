@@ -111,6 +111,13 @@ untrusted PR code cannot influence a shared dependency cache. Full-history
 Gitleaks, pinned development dependencies, Bandit, Semgrep and the SBOM
 gates remain enabled. The build still smoke-tests both distributions.
 
+The separate [KVM integration job](CODING_HOST_CHECKS.md#how-ci-checks-the-probe-vm)
+uses a disposable runner, an empty guest cache, no persisted checkout
+credentials and no shared guest artifacts. Keep the networked bootstrap
+separate from the two offline test snapshots. Its diagnostics may include
+fixed boot observations. Never emit the raw guest console or candidate
+data into the job log.
+
 Do not replace the pinned action SHAs with floating major tags in an
 unreviewed change. Future dependency updates should validate each
 publisher's release/tag against its exact commit ID and run the complete

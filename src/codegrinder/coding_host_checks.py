@@ -13,7 +13,7 @@ import time
 import tomllib
 from typing import Any
 
-from . import check_artifacts, host_check_vm as vm, runner_lock
+from . import check_artifacts, host_check_vm as vm, managed_guest, runner_lock
 from .coding_reports import report_path, verified_report
 from .interfaces import CodingResult, CodingStep, CodingTask
 from .pr_identifiers import validate_pr_identifier
@@ -36,6 +36,9 @@ class Policy:
     max_requests: int = 4
     timeout_seconds: int = 480
     total_seconds: int = 1200
+    managed: bool = False
+    preload: tuple[str, ...] = ()
+    allow_install: bool = False
 
     def validate(self, pr: dict) -> None:
         if (pr["id"] != self.pr_id or pr.get("fixtures") or not self.checks
@@ -77,14 +80,28 @@ def load_policy(path: Path, repo: Path, state_dir: Path) -> Policy:
     try:
         data = tomllib.loads(read_snapshot(path, limit=65536).decode())
         pid = validate_pr_identifier(data.pop("pr_id"))
-        image = data.pop("image")
-        digest = data.pop("image_sha256")
+        managed = "guest" in data
+        preload = []
+        allow_install = data.pop("allow_install", False)
+        if type(allow_install) is not bool:
+            raise ValueError
+        if managed:
+            from .host_check_builder import preloads
+            preload = data.pop("preload", [])
+            if (data.pop("guest") != "managed" or not isinstance(preload, list)
+                    or len(preloads(preload)) != len(preload)):
+                raise ValueError
+            image = digest = ""
+        else:
+            image = data.pop("image")
+            digest = data.pop("image_sha256")
         paths = data.pop("sources")
         checks = data.pop("checks")
-        if (not isinstance(image, str) or not Path(image).is_absolute()
-                or Path(image).is_relative_to(repo) or Path(image).is_relative_to(state_dir)
-                or not re.fullmatch("[0-9a-f]{64}", digest)
-                or not isinstance(paths, list) or not paths
+        if not managed and (not isinstance(image, str) or not Path(image).is_absolute()
+                            or Path(image).is_relative_to(repo) or Path(image).is_relative_to(state_dir)
+                            or not re.fullmatch("[0-9a-f]{64}", digest)):
+            raise ValueError
+        if (not isinstance(paths, list) or not paths
                 or any(not isinstance(p, str) or not re.fullmatch(r"[A-Za-z0-9_.+/-]+", p)
                        or any(part in ("", ".", "..", ".git") for part in p.split("/")) for p in paths)
                 or not isinstance(checks, list) or not 1 <= len(checks) <= 8
@@ -95,7 +112,8 @@ def load_policy(path: Path, repo: Path, state_dir: Path) -> Policy:
                 or len({c["index"] for c in checks}) != len(checks)
                 or set(data) - {"max_requests", "timeout_seconds", "total_seconds"}):
             raise ValueError
-        policy = Policy(pid, image, digest, tuple(paths), tuple((c["index"], c["command"]) for c in checks), **data)
+        policy = Policy(pid, image, digest, tuple(paths), tuple((c["index"], c["command"]) for c in checks),
+                        managed=managed, preload=tuple(preload), allow_install=allow_install, **data)
         for value, maximum in ((policy.max_requests, 8), (policy.timeout_seconds, 600), (policy.total_seconds, 1800)):
             if type(value) is not int or not 1 <= value <= maximum:
                 raise ValueError
@@ -106,21 +124,43 @@ def load_policy(path: Path, repo: Path, state_dir: Path) -> Policy:
 
 def check_selection(orch: Any, selected: str | None, force: bool) -> None:
     policy = orch.context.coding_host_checks
-    if policy is None:
+    orch.coding_policy = policy
+    if policy is None and not orch.context.propose_coding_host_checks:
         return
     try:
         runner_lock.require(orch.state_dir)
     except runner_lock.RunnerLockError:
         raise vm.CheckRefused("HOST_CHECK_LOCK_REQUIRED") from None
+    if force or orch.context.fixture_selection:
+        raise vm.CheckRefused("HOST_CHECK_SELECTION_INVALID")
+    if policy is None:
+        from .host_check_proposal import propose
+        target = orch.next_pr(selected)
+        if target is None:
+            return
+        policy = propose(orch, target)
+        if policy is None:
+            return
+        orch.coding_policy = policy
     pr = next((pr for pr in orch.config["prs"] if pr["id"] == policy.pr_id), None)
-    if pr is None or selected not in (None, policy.pr_id) or force or orch.context.fixture_selection:
+    if pr is None or selected not in (None, policy.pr_id):
         raise vm.CheckRefused("HOST_CHECK_SELECTION_INVALID")
     policy.validate(pr)
     if orch._fixture_requirements(policy.pr_id):
         raise vm.CheckRefused("HOST_CHECK_FIXTURES_UNSUPPORTED")
-    vm.preflight()
+    if policy.managed or policy.allow_install:
+        if orch.next_pr(selected) != pr:
+            raise vm.CheckRefused("HOST_CHECK_SELECTION_INVALID")
+    if policy.managed:
+        managed_guest.startup(policy.preload, policy.allow_install, repo=orch.repo, state_dir=orch.state_dir)
+        return
     with vm.image_fd(Path(policy.image), policy.image_sha256):
         pass
+    if policy.allow_install:
+        from . import host_check_deps
+        host_check_deps.startup(("runtime",), time.monotonic() + 1800, allow_install=True)
+    else:
+        vm.preflight()
 
 
 def _candidate(orch: Any, pr: dict, task: CodingTask, policy: Policy) -> tuple[dict, bytes]:
@@ -259,7 +299,7 @@ def _turn(orch: Any, task: CodingTask, policy: Policy, events: list[dict],
 def validate_recovery(artifacts: Path, record: dict, audited: dict) -> None:
     """An interrupted request must never be replayed or mistaken for a handoff."""
     for key in ("development_policy", "development_checks", "development_pending",
-                "development_vm", "development_stop", "development_turn"):
+                "development_vm", "development_stop", "development_turn", "development_image"):
         if record.get(key) != audited.get(key):
             raise vm.CheckRefused("HOST_CHECK_JOURNAL_MISMATCH")
     if record.get("development_policy") is None and "development_checks" not in record:
@@ -304,16 +344,37 @@ def _run_request(orch: Any, task: CodingTask, policy: Policy, events: list[dict]
         raise vm.CheckRefused("HOST_CHECK_BUDGET_EXHAUSTED")
     number = len(events) + 1
     start = time.monotonic()
-    limit = min(deadline, start + min(remaining, policy.timeout_seconds, orch.config["command_timeout_seconds"]))
     pr = next(pr for pr in orch.config["prs"] if pr["id"] == pid)
     candidate, source = _candidate(orch, pr, task, policy)
     pin = fingerprint(source)
     if any(event["index"] == index and event["source"] == pin for event in events):
         raise vm.CheckRefused("HOST_CHECK_UNCHANGED_SOURCE")
+    image, digest = Path(policy.image), policy.image_sha256
+    if policy.managed:
+        # Only after a verified yield, an exited adapter, valid scope and a
+        # nonduplicate source snapshot. Only guest creation can happen here.
+        prepared = record.get("development_image")
+        if prepared is None:
+            orch.logs.emit("CODING_GUEST_SETUP", pr_id=pid, step=task.phase, state=record["stage"],
+                           disposition="STARTED")
+            preparing = time.monotonic()
+            image, digest = managed_guest.ensure(policy.preload, deadline, repo=orch.repo, state_dir=orch.state_dir)
+            start += time.monotonic() - preparing
+            after, checked = _candidate(orch, pr, task, policy)
+            if after != candidate or fingerprint(checked) != pin:
+                raise vm.CheckRefused("HOST_CHECK_CANDIDATE_CHANGED")
+            orch._update_attempt(pid, development_image={"path": str(image), "sha256": digest})
+            orch.logs.emit("CODING_GUEST_SETUP", pr_id=pid, step=task.phase, state=record["stage"],
+                           disposition="READY")
+        else:
+            image, digest = Path(prepared["path"]), prepared["sha256"]
+    limit = min(deadline, start + min(remaining, policy.timeout_seconds, orch.config["command_timeout_seconds"]))
+    if time.monotonic() >= limit:
+        raise vm.CheckRefused("HOST_CHECK_BUDGET_EXHAUSTED")
     folder = root / f"request-{number:02}"
     folder.mkdir(mode=0o700)
     request = {"pr_id": pid, "attempt_id": task.attempt_id, "number": number, "index": index,
-               "candidate": candidate, "source": pin, "command": command, "image_sha256": policy.image_sha256,
+               "candidate": candidate, "source": pin, "command": command, "image_sha256": digest,
                "request_report": report.final_report_sha256, "turn": record["development_turn"]}
     request_pin = write_once(folder / "request.json", json_bytes(request))
     orch._update_attempt(pid, development_pending=request_pin, development_vm=None)
@@ -324,7 +385,7 @@ def _run_request(orch: Any, task: CodingTask, policy: Policy, events: list[dict]
         orch._update_attempt(pid, development_vm=process_identity(child))
 
     try:
-        reply = vm.execute(Path(policy.image), policy.image_sha256, source, command, limit, started)
+        reply = vm.execute(image, digest, source, command, limit, started)
         process = record.get("development_vm")
         if process_status(process) != "EXITED":
             raise vm.CheckRefused("HOST_CHECK_CLEANUP_UNPROVEN")
@@ -428,4 +489,6 @@ def execute(orch: Any, coder: CodingStep, selected: dict | None, task: CodingTas
         orch._update_attempt(pid, development_stop=code)
         if record.get("development_pending") is not None:
             raise
+        if isinstance(exc, managed_guest.SetupError) and not record.get("development_checks"):
+            raise StepExecutionError("CODING_HOST_SETUP_FAILED", "ENVIRONMENT") from exc
         raise StepExecutionError(STOP, "PROTOCOL") from exc
