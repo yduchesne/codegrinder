@@ -10,7 +10,7 @@ import re
 import shlex
 
 from .hosted_ci import failed_poll_code, resume_candidate as ci_resume_candidate
-from . import (base_reconciliation, budget_recovery, coding_recovery, merge_execution, probe_recovery, protocol_retry, provider_backoff,
+from . import (base_reconciliation, budget_recovery, coding_recovery, merge_execution, probe_cleanup, probe_recovery, protocol_retry, provider_backoff,
                verification_recovery, blocker_handler)
 from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
@@ -279,6 +279,16 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "Run again to continue the saved provider wait. Preserve state and the worktree.",
                             pid, stage, "PENDING (provider availability and normal recovery checks required)")
     if probe_recovery.candidate(entry):
+        if probe_cleanup.legacy(entry["execution"]):
+            return RecoveryHint("run", "PROBE_CLEANUP_RECONCILIATION",
+                                "Preserve the request and worktree. Ordinary run must prove VM exit and guest "
+                                "failure before admitting prerequisites or a read-only investigation.",
+                                pid, stage, "PENDING (live evidence required)")
+        if entry["execution"]["development_stop"] in ("HOST_CHECK_GUEST_CLEANUP_FAILED",
+                                                      "HOST_CHECK_GUEST_CLEANUP_INVALID"):
+            return RecoveryHint("investigate", "PROBE_INVESTIGATION_PENDING",
+                                "Inspect the guest failure and cleanup evidence. Resume for BLOCKER investigation.",
+                                pid, stage, "PENDING (live probe evidence and budgets required)")
         if entry["execution"]["development_stop"] == "HOST_CHECK_GUEST_FAILED":
             return RecoveryHint("investigate", "PROBE_INVESTIGATION_PENDING",
                                 "The probe VM failed. Check the QEMU profile with grind explain -c coding-host-checks -d. "

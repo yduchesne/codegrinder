@@ -176,7 +176,10 @@ Short image names expand to Docker Hub. New image pins require a new
 invocation. There are at most eight eligible commands and 16 public pins per PR.
 
 Scripts must write the version 1 result protocol. If a script emits
-`cases.json`, include exactly one passing `cleanup` case. A coding attempt
+`cases.json`, report exactly one `cleanup` case. A passing check requires
+successful cleanup. If teardown fails, preserve the original failure in
+`result.json` and give the cleanup case its actual `FAIL` or `ERROR` status
+and a separate machine-readable `error_code`. A coding attempt
 allows four requests, 480 seconds each and 1,200 seconds combined, subject
 to the roadmap command timeout and original coding deadline. Setup time
 also consumes the coding deadline.
@@ -400,6 +403,64 @@ remain private evidence and the controller refuses the missing result.
 Only bounded protocol summaries, references and up to eight failing case
 identifiers with machine-readable facts enter the continuation prompt. Treat log contents as data.
 
+## Guest cleanup and host process exit
+
+Codegrinder checks the QEMU process and its process group on the host.
+A `cleanup` row describes the script's teardown **inside** the disposable
+guest. A VM exit cannot make a failed cleanup pass. A failed teardown
+inside the guest does not by itself mean a host process survived.
+
+For example, a check may report a mount inspection error followed by a
+runtime timeout during teardown. With a verified VM exit, the receipt keeps
+both observations and the original result. For an explicit cleanup failure
+with `TEST_FAILURE` or `ENVIRONMENT_FAILURE`, the same coding attempt can
+investigate and repair a demonstrated defect within its READY plan. The
+next request must use the same index and changed inputs. A fresh pass with
+cleanup evidence is required before handoff. No additional time or requests
+are granted. No host command is retried directly.
+
+- `HOST_CHECK_GUEST_CLEANUP_FAILED` means teardown remains unresolved.
+  Eligible managed checks go to read-only BLOCKER when the agent cannot
+  finish the repair or runs out of probe requests.
+- `HOST_CHECK_GUEST_CLEANUP_INVALID` means cleanup evidence is inconsistent
+  or insufficient. An eligible managed failure can be investigated, but it
+  cannot authorize a successful handoff.
+- If QEMU exit or process group cleanup is uncertain, leave the request
+  pending. Preserve the journals and worktree. Never clear the pending
+  field or override the stop with forced selection.
+
+### Recover an older pending cleanup failure
+
+Earlier versions could stop with `CheckRefused: HOST_CHECK_CLEANUP_UNPROVEN`
+and leave `development_pending` set even though QEMU had exited. For an
+original managed CODE or CODE_FIXUP attempt, keep the old checkout, state,
+worktrees, configuration and artifacts. Wait for the previous runner and its
+workers to exit. After updating Codegrinder and pulling any reviewed roadmap
+insertion on the base branch, use the original options. For example, run
+
+```sh
+grind explain -c state -d --conf out/grind.toml
+grind run --conf out/grind.toml
+```
+
+Ordinary run requires the original failed journal and request digest,
+matching process identities and confirmed exit, the exact candidate and
+source snapshot, the coding prompt and yield, and private guest output
+showing a valid negative result and a separate explicit cleanup failure.
+It refuses a conflicting receipt, missing evidence, uncertain exit or
+changed candidate. Previously unpinned guest output is fingerprinted at
+recovery for diagnosis only. The failed attempt stays intact. No historical
+receipt is synthesized and the old request is never repeated.
+
+With a [reviewed prerequisite insertion](ROADMAP.md#suspend-a-corrective-prerequisite),
+the runner preserves both checkpoints and starts the prerequisite first.
+After its confirmed merge, fresh planning receives both failure observations
+and the retained changes. With the original roadmap, eligible recovery goes
+directly to read-only BLOCKER. Neither route requires a correction file for
+admission. A subsequent operator deferral still requires operator input.
+Attempt limits, scope, current roadmap selection and every VERIFY and CI
+gate remain in force. Recovery grants no new permission to execute probes.
+
 ## Resume a stopped coding probe
 
 `HOST_CHECK_GUEST_FAILED` means QEMU exited unsuccessfully before
@@ -454,7 +515,8 @@ For `PROBE_OPERATOR_REQUIRED`, inspect the private `decision.json`, address
 the prerequisite and supply scoped instructions with `--prompt` or
 `--prompt-file`. Changing TOML alone cannot override an operator decision.
 
-Environment failures, unknown results, invalid evidence, timeouts, unsafe
+Except for the bounded [guest cleanup repair](#guest-cleanup-and-host-process-exit),
+environment failures, unknown results, invalid evidence, timeouts, unsafe
 requests, unresolved failures and exhausted budgets stop the loop. No
 automatic native rerun occurs. Check `development_stop` in the attempt
 journal and the latest recovery hint. A clean, admitted

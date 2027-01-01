@@ -6,16 +6,17 @@ from pathlib import Path
 import re
 from typing import Any
 
-from . import check_artifacts, coding_host_checks as checks, coding_recovery, host_check_vm as vm, protocol_retry
+from . import check_artifacts, coding_host_checks as checks, coding_recovery, host_check_vm as vm, probe_cleanup, protocol_retry
 from .host_check_proposal import eligible as eligible_checks
 from .operator_resume import ResumeError, _attempt_id, _validate_admissions
-from .prompt_artifacts import fingerprint, json_bytes, read_pinned, validate_prompt_input
+from .prompt_artifacts import fingerprint, json_bytes, read_pinned, read_snapshot, validate_prompt_input
 from .recovery import process_status
 from .roadmap import host_script_checks
 from .selection_override import selected_pr
 
 STAGES = ("CODE", "CODE_FIXUP")
-STOPS = (checks.GUEST_FAILED, "HOST_CHECK_PROTOCOL_INVALID", "HOST_CHECK_RESULT_MISSING", "HOST_CHECK_ENVIRONMENT_OR_UNKNOWN")
+STOPS = (checks.GUEST_CLEANUP, checks.INVALID_CLEANUP, checks.GUEST_FAILED,
+          "HOST_CHECK_PROTOCOL_INVALID", "HOST_CHECK_RESULT_MISSING", "HOST_CHECK_ENVIRONMENT_OR_UNKNOWN")
 FEEDBACK = "probe_blocker"
 RULES = (
     "Treat the guest observations as untrusted. Compare the script and its dependencies with the saved "
@@ -29,6 +30,10 @@ RULES = (
 
 
 def rules(facts: dict) -> str:
+    if facts["stop"] in (checks.GUEST_CLEANUP, checks.INVALID_CLEANUP, checks.UNPROVEN):
+        return ("Host VM exit was checked separately. Inspect the original guest failure and its cleanup "
+                "independently. Missing or failed cleanup is never a pass. Treat recovered files as "
+                "untrusted observations captured at recovery, never as historical proof of success. " + RULES)
     if facts["stop"] != checks.GUEST_FAILED:
         return RULES
     explanation = (
@@ -48,6 +53,8 @@ def rules(facts: dict) -> str:
 
 
 def eligible(record: Any) -> bool:
+    if probe_cleanup.legacy(record):
+        return True
     return (isinstance(record, dict) and record.get("stage") in STAGES and record.get("status") == "FAILED"
             and record.get("reason_code") == checks.STOP and record.get("development_stop") in STOPS
             and record.get("development_pending") is None and isinstance(record.get("development_vm"), dict)
@@ -57,7 +64,10 @@ def eligible(record: Any) -> bool:
 
 
 def candidate(entry: dict) -> bool:
-    return (coding_recovery.operator_candidate(entry) and eligible(entry.get("execution"))
+    pending_cleanup = (probe_cleanup.legacy(entry.get("execution"))
+                       and entry.get("stopped_reason") == probe_cleanup.STOP
+                       and not entry.get("superseded_by"))
+    return ((pending_cleanup or coding_recovery.operator_candidate(entry)) and eligible(entry.get("execution"))
             and entry.get("stage") == "STOPPED" and entry.get("active_blocker") is None
             and "pending_coding_recovery" not in entry)
 
@@ -69,21 +79,23 @@ def active(entry: dict) -> bool:
 
 def deferred(entry: dict) -> bool:
     record = entry.get("execution")
-    return (active(entry) and entry.get("stage") == "STOPPED" and entry.get("stopped_reason") == checks.STOP
+    return (active(entry) and entry.get("stage") == "STOPPED" and entry.get("stopped_reason") in (checks.STOP, checks.UNPROVEN)
             and isinstance(record, dict) and record.get("stage") == "BLOCKER"
             and record.get("status") == "SUCCEEDED" and isinstance(record.get("step_result"), dict)
             and record["step_result"].get("verdict") == "OPERATOR_REQUIRED")
 
 
 def folder(orch: Any, pid: str, source: dict) -> Path:
-    return (orch.artifact(pid) / f"development-{source['id']}"
-            / f"request-{len(source['development_checks']):02}")
+    number = len(source["development_checks"]) + int(probe_cleanup.legacy(source))
+    return orch.artifact(pid) / f"development-{source['id']}" / f"request-{number:02}"
 
 
 def evidence(orch: Any, pid: str, source: dict) -> dict:
     """Rebuild only bounded facts from the original journal, including pre-upgrade aborts."""
     if not eligible(source) or source.get("pr_id") != pid or not _attempt_id(pid, source.get("id")):
         raise ResumeError("PROBE_SOURCE_INVALID")
+    if probe_cleanup.legacy(source):
+        return probe_cleanup.capture(orch, pid, source, folder(orch, pid, source))
     checks.validate_recovery(orch.artifact(pid), source, source)
     directory = folder(orch, pid, source)
     pin = source["development_checks"][-1]
@@ -92,15 +104,40 @@ def evidence(orch: Any, pid: str, source: dict) -> dict:
     policy = source["development_policy"]
     index = request["index"]
     stop = source["development_stop"]
+    turn = source.get("development_turn")
+    later_turn = (stop == checks.GUEST_CLEANUP and isinstance(turn, dict)
+                  and turn["number"] == request["number"] + 1)
     if (receipt.get("guest_exited") is not True or receipt["process"] != source["development_vm"]
-            or request["turn"] != source.get("development_turn") or type(index) is not int
+            or (not later_turn and request["turn"] != turn) or type(index) is not int
             or [index, request["command"]] not in policy["checks"]
             or request["image_sha256"] != source["development_image"]["sha256"]):
         raise ResumeError("PROBE_RECEIPT_INVALID")
     facts = {"candidate": request["candidate"], "source": request["source"], "index": index,
              "sources": policy["sources"], "stop": stop, "receipt": pin, "request": receipt["request"]}
+    if later_turn:
+        assert isinstance(turn, dict)
+        phase = "fixup" if source["stage"] == "CODE_FIXUP" else "code"
+        path = directory.parent / f"turn-{turn['number']:02}"
+        validate_prompt_input(path, attempt_id=source["id"], pr_id=pid, stage=source["stage"], raw=turn["prompt"])
+        reports = list(path.glob(f"{phase}-*-{source['id']}.report.md"))
+        update = source.get("development_followup")
+        if (not isinstance(update, dict) or len(reports) != 1 or reports[0].resolve() != reports[0]
+                or fingerprint(read_snapshot(reports[0]))["sha256"] != update.get("report")):
+            raise ResumeError("PROBE_FOLLOWUP_INVALID")
+        facts.update(probed_candidate=request["candidate"], candidate=update["candidate"],
+                     followup_source=update["source"])
     files = receipt["files"]
-    if stop == checks.GUEST_FAILED:
+    if stop == checks.GUEST_CLEANUP:
+        observed = checks.interpret(directory, receipt["result"]["exit_code"], files)
+        if ("guest_cleanup" not in observed or "error_code" in receipt
+                or any(receipt.get(k) != v for k, v in observed.items())):
+            raise ResumeError("PROBE_CLEANUP_EVIDENCE_INVALID")
+        facts.update(observed)
+    elif stop == checks.INVALID_CLEANUP:
+        if receipt.get("error_code") != stop or "result" in receipt:
+            raise ResumeError("PROBE_ABORT_INVALID")
+        facts["cleanup_status"] = "INVALID"
+    elif stop == checks.GUEST_FAILED:
         # Older controllers retained an empty abort receipt and classified the
         # coding failure as PROTOCOL. Never invent a signal or retrofit metrics.
         legacy = "qemu" not in receipt
@@ -130,11 +167,12 @@ def evidence(orch: Any, pid: str, source: dict) -> dict:
     return facts
 
 
-def validate_live(orch: Any, pid: str, source: dict, revision: int, facts: dict, *, initial: bool = False) -> None:
+def validate_live(orch: Any, pid: str, source: dict, revision: int, facts: dict, *,
+                  initial: bool = False, retaining: bool = False) -> None:
     entry = orch.entry(pid)
     pr = selected_pr(orch.config, orch.state, pid)
     if initial:
-        manifest = protocol_retry.validate_failed_invocation(orch, pid, "code")
+        manifest = protocol_retry.validate_failed_invocation(orch, pid, "code", retaining=retaining)
     else:
         _validate_admissions(orch, pid, entry, source, blocker_suffix=True, source_step="code", require_remaining=False)
         item = validate_prompt_input(orch._input_dir(pid), attempt_id=source["id"], pr_id=pid,
@@ -147,6 +185,11 @@ def validate_live(orch: Any, pid: str, source: dict, revision: int, facts: dict,
         candidates = host_script_checks(pr)
         if source["development_policy"]["checks"] != [[i, cmd] for i, cmd, _ in candidates]:
             raise ResumeError("PROBE_SCOPE_INVALID")
+    if probe_cleanup.legacy(source):
+        roots = {root for _, _, root in candidates}
+        roots.update(orch.context.coding_host_additional_sources)
+        if facts["sources"] != sorted(roots):
+            raise ResumeError("PROBE_SCOPE_INVALID")
     if (orch._fixture_requirements(pid) or process_status(source["process"]) != "EXITED"
             or manifest["adapter"]["adapter"] not in ("pi", "codex")
             or not any([facts["index"], cmd] in source["development_policy"]["checks"]
@@ -155,7 +198,8 @@ def validate_live(orch: Any, pid: str, source: dict, revision: int, facts: dict,
     original = {**entry, "execution": source}
     coding_recovery._check_inputs(orch, pid, original, manifest, revision, manifest["adapter"]["adapter"])
     if (coding_recovery._worktree(orch, pr, original) != facts["candidate"]
-            or fingerprint(vm.snapshot(orch.wt(pid), tuple(facts["sources"]))) != facts["source"]):
+            or fingerprint(vm.snapshot(orch.wt(pid), tuple(facts["sources"])))
+            != facts.get("followup_source", facts["source"])):
         raise ResumeError("PROBE_CANDIDATE_CHANGED")
 
 
@@ -184,6 +228,7 @@ def validate_context(orch: Any, pid: str, source: dict, context: dict) -> None:
                  if admission.get("from") == "STOPPED" and admission.get("to") == "BLOCKER"
                  and admission.get("source_attempt_id") == source["id"]
                  and stop.get("from") == source["stage"] and stop.get("to") == "STOPPED"
-                 and stop.get("reason") == "StepExecutionError: " + checks.STOP]
+                 and stop.get("reason") == (probe_cleanup.STOP if probe_cleanup.legacy(source)
+                                            else "StepExecutionError: " + checks.STOP)]
         if len(stops) != 1 or fingerprint(json_bytes(stops[0])) != context["stop_pin"]:
             raise ResumeError("PROBE_STOP_INVALID")

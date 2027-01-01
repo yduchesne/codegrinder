@@ -521,7 +521,7 @@ def execute(orch: Any, pr: dict, wt: Path) -> None:
         folder = probe_recovery.folder(orch, pid, source)
         data = json_bytes({**facts, "configured_additions": orch.context.coding_host_additional_sources})
         sources = [source_entry("blocked_coding_attempt", orch._attempt_path(pid, source["id"]), json_bytes(source))]
-        for name in ("receipt", "request"):
+        for name in (("request",) if "recovered_files" in facts else ("receipt", "request")):
             path = folder / (name + ".json")
             sources.append(source_entry("probe_" + name, path, read_pinned(path, facts[name])))
     elif empty_diff:

@@ -98,7 +98,7 @@ def _phase(entry: dict, stage: str) -> str:
     return STEPS[stage]
 
 
-def validate_failed_invocation(orch: Any, pid: str, step: str) -> dict:
+def validate_failed_invocation(orch: Any, pid: str, step: str, *, retaining: bool = False) -> dict:
     """Check common failed-agent evidence. Only the caller may authorize a retry."""
     entry = orch.entry(pid)
     record = entry["execution"]
@@ -154,7 +154,10 @@ def validate_failed_invocation(orch: Any, pid: str, step: str) -> dict:
     _validate_admissions(orch, pid, entry, record, source_step=step, require_remaining=False)
     # The existing hard agent invocation budget is independent of this retry
     # limit. A protocol error never grants more invocations than configured.
-    orch._check_attempt_budget(pid, step)
+    # Parking a candidate spends no attempt. Return admission checks every
+    # applicable budget before it can reactivate the retained PR.
+    if not retaining:
+        orch._check_attempt_budget(pid, step)
     item = validate_prompt_input(orch._input_dir(pid), attempt_id=aid, pr_id=pid,
                                  stage=stage, raw=record.get("prompt_input"))
     return json.loads(read_pinned(Path(item.manifest_path), item.manifest_pin()))

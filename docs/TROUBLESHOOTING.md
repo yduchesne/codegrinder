@@ -818,6 +818,15 @@ peak virtual memory and private stderr if present. Older receipts may lack
 these measurements. After setup, use the prompt-free investigation below
 when offered. No change to the project or TOML is required for a VM crash.
 
+For a saved `HOST_CHECK_CLEANUP_UNPROVEN`, keep the pending request,
+private output and original worktree. Follow the [older cleanup recovery
+procedure](CODING_HOST_CHECKS.md#recover-an-older-pending-cleanup-failure).
+An eligible stop can be reconciled by ordinary `grind run`. A missing
+process identity, surviving process group or ambiguous output still blocks
+admission. For `HOST_CHECK_GUEST_CLEANUP_FAILED` or
+`HOST_CHECK_GUEST_CLEANUP_INVALID`, inspect the script's primary failure
+and its cleanup row separately. No cleanup failure earns verification credit.
+
 For `CODING_HOST_CHECK_STOPPED`, inspect the development receipts.
 If the script failed before writing `result.json`, check whether it imports
 files outside its script directory. Add only the missing inputs under

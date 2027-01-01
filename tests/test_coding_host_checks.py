@@ -57,10 +57,12 @@ def guest_started(started):
         started(child.pid)
 
 
-def _parked_fixup(workflow, monkeypatch):
+def _parked_fixup(workflow, monkeypatch, *, opt_in=True):
     """Reach REPLAN after the last host gate fails with the original PR suspended."""
     probe = "python3 tests/fixture/qualify_storage.py --runtime podman"
     extra = "".join(f"- true {i}\n" for i in range(1, 8)) + f"- host-only: {probe}\n\n### Coding Host Checks\n- {probe}"
+    if not opt_in:
+        extra = extra.split("### Coding Host Checks")[0].rstrip()
     before = blocked_prerequisite(workflow, extra_checks=extra)
     parked = deepcopy(before.entry(PID))
     original = engine.run
@@ -92,8 +94,8 @@ exit 1""" if len(gates) == 9 else "true"]
     return prior, parked, probe, gates
 
 
-@pytest.mark.parametrize("managed", [False, True])
-def test_upgrade_parked_pr_during_existing_correction_cycle(workflow, tmp_path, monkeypatch, managed):
+@pytest.mark.parametrize("managed,cleanup", [(False, False), (True, False), (True, True)])
+def test_upgrade_parked_pr_during_existing_correction_cycle(workflow, tmp_path, monkeypatch, managed, cleanup):
     prior, parked, probe, gates = _parked_fixup(workflow, monkeypatch)
     entry = prior.entry("FIX-B")
     saved = prior._attempt_path("FIX-B", entry["execution"]["id"])
@@ -108,6 +110,8 @@ def test_upgrade_parked_pr_during_existing_correction_cycle(workflow, tmp_path, 
         assert json.loads(source)[-1][0] == "src/FIX-B"
         guest_calls.append(source)
         guest_started(started)
+        if cleanup and len(guest_calls) == 1:
+            return cleanup_failure()
         return reply("TEST_FAILURE", 1) if len(guest_calls) == 1 else reply()
 
     monkeypatch.setattr(vm, "preflight", lambda: None)
@@ -144,7 +148,12 @@ def test_upgrade_parked_pr_during_existing_correction_cycle(workflow, tmp_path, 
     assert workflow.roadmap.read_bytes() == pinned_roadmap and saved.read_bytes() == original_audit
     assert worker.entry("FIX-B")["step_attempt_counts"]["code"] == prior_counts + 1
     assert len(tasks) == 3 and len({task.attempt_id for task in tasks}) == 1
-    assert "MISSING_MOUNT_SPEC" in tasks[1].prompt and "PASS" in tasks[2].prompt
+    if cleanup:
+        assert "MALFORMED_MOUNTINFO" in tasks[1].prompt and "RUNTIME_TIMEOUT" in tasks[1].prompt
+        assert "private_text" not in tasks[1].prompt
+    else:
+        assert "MISSING_MOUNT_SPEC" in tasks[1].prompt
+    assert "PASS" in tasks[2].prompt
     assert all("do not inject" not in task.prompt for task in tasks)
     assert len(set(guest_calls)) == 2
     assert gates == [f"check-{n}" for n in range(9)] * 2
@@ -707,7 +716,7 @@ exit 1""" if len(gates) == 2 else "true"]
     assert calls[1:] == ([["helpers/common.py", "helpers/nested.py", "probe/test.py"]] if opt_in else [])
 
 
-@pytest.mark.parametrize("kind", ["environment", "missing", "invalid", "qemu"])
+@pytest.mark.parametrize("kind", ["environment", "missing", "invalid", "qemu", "cleanup", "cleanup_invalid"])
 def test_automatic_managed_probe_deferral_and_operator_replan(workflow, monkeypatch, tmp_path, kind):
     from codegrinder import probe_authorization, probe_recovery, recovery_guidance
 
@@ -727,6 +736,10 @@ def test_automatic_managed_probe_deferral_and_operator_replan(workflow, monkeypa
             monitor.peaks.update(vm_peak_kib=8387200, rss_peak_kib=4800000, threads_peak=59)
             monitor.stderr = b"private text qemu_thread_create: Resource temporarily unavailable"
             raise vm.CheckRefused(checks.GUEST_FAILED)
+        if kind == "cleanup":
+            return cleanup_failure()
+        if kind == "cleanup_invalid":
+            return reply("TEST_FAILURE", 1, "NOT_RUN")
         response = reply("ENVIRONMENT_FAILURE", 2)
         if kind == "invalid":
             response["files"]["result.json"] = base64.b64encode(b"bad").decode()
@@ -737,6 +750,15 @@ def test_automatic_managed_probe_deferral_and_operator_replan(workflow, monkeypa
     monkeypatch.setattr(vm, "execute", launch)
     events = good_events(workflow.coder.model, workflow.coder.provider)
     workflow.script_agent(events.replace(b"Sensitive final content", b"CODEGRINDER_HOST_CHECK 1"), "partial\n")
+    if kind == "cleanup":
+        execute = workflow.coder.execute
+
+        def turn(self, task):
+            if "RUNTIME_TIMEOUT" in task.prompt:
+                workflow.script_agent(events, "more edits\n")
+            return execute(task)
+
+        monkeypatch.setattr(type(workflow.coder), "execute", turn)
     with engine.single_runner(workflow.context.state_dir):
         worker = workflow.worker()
         assert worker.run(pr_id=PID) == 2
@@ -759,6 +781,13 @@ def test_automatic_managed_probe_deferral_and_operator_replan(workflow, monkeypa
             with pytest.raises(ValueError):
                 probe_recovery.evidence(worker, PID, record)
             tail.write_bytes(raw)
+        elif kind == "cleanup":
+            assert facts["result"]["reason_code"] == "MALFORMED_MOUNTINFO"
+            assert facts["guest_cleanup"]["error_code"] == "RUNTIME_TIMEOUT"
+            assert facts["probed_candidate"] != facts["candidate"]
+            assert "private_text" not in json.dumps(facts)
+        elif kind == "cleanup_invalid":
+            assert facts["cleanup_status"] == "INVALID"
         elif kind == "environment":
             assert facts["result"]["outcome"] == "ENVIRONMENT_FAILURE"
         else:
@@ -872,3 +901,199 @@ def test_legacy_qemu_exit_resumes_fixup_without_edits_or_correction(workflow, tm
     assert (conf.read_bytes(), workflow.roadmap.read_bytes()) == inputs
     assert "finish under the new profile" in workflow.planner.calls[-1].prompt
     assert gates == [f"check-{n}" for n in range(9)] * 2 and calls == [probe, probe]
+
+
+def cleanup_failure():
+    data = {"result.json": dict(version=1, outcome="ENVIRONMENT_FAILURE", exit_code=2,
+                                reason_code="MALFORMED_MOUNTINFO"),
+            "cases.json": {"version": 1, "cases": [
+                {"id": "wrong_limit", "status": "ERROR", "error_code": "MALFORMED_MOUNTINFO",
+                 "context": "runtime=podman phase=wrong_limit private_text"},
+                {"id": "cleanup", "status": "ERROR", "error_code": "RUNTIME_TIMEOUT"}]}}
+    return {"exit_code": 2, "files": {**{k: base64.b64encode(json.dumps(v).encode()).decode()
+                                         for k, v in data.items()},
+                                     "stderr": base64.b64encode(b"private_text").decode()}}
+
+
+def strand_cleanup(workflow, tmp_path, monkeypatch):
+    """Previous controller, pre-opt-in definition, failed fixup, one pending guest request."""
+    from unittest.mock import patch
+    from codegrinder import host_check_proposal, probe_authorization, roadmap
+    pid = "FIX-B"
+    prior, parked, probe, gates = _parked_fixup(workflow, monkeypatch, opt_in=False)
+    monkeypatch.setattr(probe_authorization, "require", lambda *a: None)
+    monkeypatch.setattr(managed_guest, "startup", lambda *a, **kw: None)
+    monkeypatch.setattr(managed_guest, "ensure", lambda *a, **kw: (tmp_path / "image", "a" * 64))
+    workflow.context = replace(workflow.context, coding_host_scope=(pid,), coding_host_additional_sources=("src/FIX-B",),
+                               attempt_limits={"plan": 8, "code": 6, "review": 3})
+    calls = []
+
+    def guest(image, digest, source, command, deadline, started, *, monitor):
+        calls.append(command)
+        guest_started(started)
+        return cleanup_failure()
+
+    collect = checks._collect
+
+    def old_collect(folder, response):
+        collect(folder, response)
+        raise vm.CheckRefused(checks.UNPROVEN)
+
+    monkeypatch.setattr(vm, "execute", guest)
+    events = good_events(workflow.coder.model, workflow.coder.provider)
+    workflow.script_agent(events.replace(b"Sensitive final content", b"CODEGRINDER_HOST_CHECK 8"), "retained edit\n")
+    workflow.script.write_text(workflow.script.read_text().replace("src/file.py", "src/FIX-B"))
+    with engine.single_runner(prior.state_dir), patch.object(checks, "_collect", old_collect), \
+            patch.object(host_check_proposal, "eligible", roadmap.host_script_checks):
+        stopped = workflow.worker()
+        assert stopped.run(pr_id=pid) == 2
+    entry = stopped.entry(pid)
+    record = entry["execution"]
+    assert entry["stopped_reason"] == "CheckRefused: HOST_CHECK_CLEANUP_UNPROVEN"
+    assert record["reason_code"] == checks.UNPROVEN and record["stage"] == "CODE_FIXUP"
+    assert record["development_pending"] and record["development_checks"] == []
+    assert stopped.entry(PID) == parked and calls == [probe]
+    workflow.corrective_agent()
+    original = workflow.planner.execute
+
+    def replan(task):
+        value = original(task)
+        value["plan_markdown"] += " Preserve teardown and investigate the interrupted probe."
+        return value
+
+    workflow.planner.execute = replan
+    return stopped, calls, gates
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_stranded_cleanup_recovery(workflow, tmp_path, monkeypatch, nested):
+    from codegrinder import roadmap_suspension as suspension, recovery_guidance
+    from test_roadmap_suspension import nested_amendment
+    pid = "FIX-B"
+    old, calls, gates = strand_cleanup(workflow, tmp_path, monkeypatch)
+    parent = deepcopy(old.entry(PID))
+    stopped = deepcopy(old.entry(pid))
+    aid = stopped["execution"]["id"]
+    audit = old._attempt_path(pid, aid)
+    directory = old.artifact(pid) / f"development-{aid}/request-01"
+    saved = {p: p.read_bytes() for p in [audit, *directory.iterdir()]}
+    candidate = (old.wt(pid) / "src/FIX-B").read_bytes()
+    decisions = []
+    handler = workflow.handler.execute
+
+    def investigate(task):
+        decisions.append(task.attempt_id)
+        assert "MALFORMED_MOUNTINFO" in task.prompt and "RUNTIME_TIMEOUT" in task.prompt
+        assert "private_text" not in task.prompt
+        handler(task)
+        return {"status": "MITIGATION_PROPOSED", "summary": "Guest teardown failed.",
+                "resolution_prompt": "Investigate mount reporting and guest cleanup. Retain all checks."}
+
+    workflow.handler.execute = investigate
+    if nested:
+        workflow.commit(nested_amendment(workflow.roadmap.read_text()))
+        workflow.context.guide.write_text("Use progress watchdogs.")
+        from unittest.mock import patch
+        worker = workflow.worker()
+        admit = suspension.admit
+
+        def pause_after_admission(*args):
+            admit(*args)
+            raise KeyboardInterrupt
+
+        with (engine.single_runner(worker.state_dir), patch.object(suspension, "admit", pause_after_admission),
+              pytest.raises(KeyboardInterrupt)):
+            worker.run()
+        assert worker.entry(PID) == parent
+        assert {k: v for k, v in worker.entry(pid).items() if k != suspension.KEY} == stopped
+        assert (worker.wt(pid) / "src/FIX-B").read_bytes() == candidate
+        assert not decisions and len(calls) == 1
+    else:
+        assert recovery_guidance.workflow_hint(old.state, old.config["prs"]).action == "run"
+    again = workflow.worker()
+    with engine.single_runner(again.state_dir):
+        assert again.run() == 0
+    assert all(p.read_bytes() == contents for p, contents in saved.items())
+    assert not (directory / "receipt.json").exists() and len(calls) == 1
+    assert (workflow.repo / "src/FIX-B").read_bytes().startswith(candidate)
+    assert len(decisions) == (0 if nested else 1)
+    expected = ["prflow/PR-001", "prflow/FIX-A"] + (["prflow/SYNC-B"] if nested else [])
+    assert list(workflow.rows) == [*expected, "prflow/FIX-B", "prflow/FIX-C"]
+    assert gates.count("check-8") == 2
+    assert all(e["stage"] == "DONE" for e in again.state["prs"].values())
+    assert again.entry(pid)["step_attempt_counts"]["code"] == stopped["step_attempt_counts"]["code"] + 1
+    if nested:
+        task = next(t for t in reversed(workflow.planner.calls) if t.pr_id == pid)
+        assert "MALFORMED_MOUNTINFO" in task.prompt and "RUNTIME_TIMEOUT" in task.prompt
+        assert "private_text" not in task.prompt
+        assert again.entry(pid)["suspension_history"][-1]["target"] == again.entry("SYNC-B")["merge_commit"]
+
+
+def test_pending_cleanup_rejects_uncertain_host_and_conflicting_evidence(workflow, tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from codegrinder import probe_cleanup, roadmap_suspension as suspension
+    from test_roadmap_suspension import nested_amendment
+
+    old, calls, _ = strand_cleanup(workflow, tmp_path, monkeypatch)
+    pid = "FIX-B"
+    aid = old.entry(pid)["execution"]["id"]
+    folder = old.artifact(pid) / f"development-{aid}/request-01"
+    workflow.commit(nested_amendment(workflow.roadmap.read_text()))
+    worker = workflow.worker()
+    before = deepcopy(worker.state["prs"])
+    change = worker.pending_suspension
+    with engine.single_runner(worker.state_dir):
+        for status in ("ACTIVE", "UNKNOWN"):
+            with (patch.object(probe_cleanup, "process_status", return_value=status),
+                  pytest.raises(ValueError, match=checks.UNPROVEN)):
+                suspension.admit(worker, change)
+        identity = before[pid]["execution"]["development_vm"]
+        with patch.object(probe_cleanup, "process_status", return_value="EXITED"):
+            with (patch.object(probe_cleanup.os, "killpg", return_value=None),
+                  pytest.raises(ValueError, match=checks.UNPROVEN)):
+                probe_cleanup._exited(identity)
+        for path in (folder / "request.json", folder / "cases.json", folder / "result.json",
+                     worker.wt(pid) / "src/FIX-B"):
+            original = path.read_bytes()
+            path.write_bytes(b"{}")
+            with pytest.raises(ValueError):
+                suspension.admit(worker, change)
+            path.write_bytes(original)
+        other = folder / "receipt.json"
+        other.write_bytes(b"{}")
+        with pytest.raises(ValueError):
+            suspension.admit(worker, change)
+        other.unlink()
+        stderr = folder / "stderr"
+        stderr.chmod(0o644)
+        with pytest.raises(ValueError):
+            suspension.admit(worker, change)
+        stderr.chmod(0o600)
+        assert worker.state["prs"] == before
+        suspension.admit(worker, change)
+        stderr.write_bytes(b"changed after capture")
+        with pytest.raises(ValueError, match="PROBE_CHANGED"):
+            suspension.suspended(worker)
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("case", ["duplicate", "missing", "pass", "unknown", "malformed"])
+def test_cleanup_evidence_must_be_explicit_and_consistent(tmp_path, case):
+    tmp_path.chmod(0o700)
+    folder = tmp_path / "request"
+    folder.mkdir(mode=0o700)
+    data = cleanup_failure()
+    rows = json.loads(base64.b64decode(data["files"]["cases.json"]))["cases"]
+    if case == "duplicate":
+        rows.append(rows[-1])
+    if case == "missing":
+        rows.pop()
+    if case == "pass":
+        data = reply()
+    if case == "unknown":
+        rows[-1]["status"] = "NOT_RUN"
+    if case == "malformed":
+        rows[-1]["error_code"] = "untrusted value"
+    data["files"]["cases.json"] = base64.b64encode(json.dumps({"cases": rows}).encode()).decode()
+    with pytest.raises(vm.CheckRefused, match=checks.INVALID_CLEANUP):
+        checks._collect(folder, data)

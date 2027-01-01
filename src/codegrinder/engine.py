@@ -3697,7 +3697,8 @@ Original guide sources in priority order:
                     self.reconcile_completed()
                     if probe_recovery.deferred(self.entry(pr_id)):
                         blocker_handler.resume_probe(self, pr_id, resume_prompt)
-                    elif not blocker_handler.schedule(self, pr_id, coding_host_checks.STOP, resume_probe=True):
+                    elif not blocker_handler.schedule(self, pr_id, self.entry(pr_id)["execution"]["reason_code"],
+                                                      resume_probe=True):
                         raise StopWorkflow("RESUME_PROBE_BLOCKER_UNAVAILABLE: inspect the prior decision and "
                                            "supply scoped instructions with --prompt if necessary")
                 elif planning and coding_recovery.operator_candidate(self.state["prs"].get(pr_id, {})):
