@@ -540,8 +540,10 @@ def infer_resume_pr(state: dict | None, *, ci: bool = False) -> str:
 
 def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryHint:
     """Explain refusals without advertising an action the same live check rejected."""
-    if code.startswith("HOST_CHECK_AUTHORIZATION_") or code in ("HOST_CHECK_PREFLIGHT_FAILED", "HOST_CHECK_ADMIN_AUTH_REQUIRED", "HOST_CHECK_ADMIN_APPROVAL_REQUIRED",
-                "HOST_CHECK_HOST_INSTALL_FAILED", "HOST_CHECK_SUDO_UNAVAILABLE"):
+    if code.startswith("HOST_CHECK_AUTHORIZATION_") or code in (
+        "HOST_CHECK_PREFLIGHT_FAILED", "HOST_CHECK_ADMIN_AUTH_REQUIRED", "HOST_CHECK_ADMIN_APPROVAL_REQUIRED",
+        "HOST_CHECK_HOST_INSTALL_FAILED", "HOST_CHECK_SUDO_UNAVAILABLE",
+    ):
         return RecoveryHint("setup", code, "Prepare the KVM host as the normal user, then retry the original "
                             "command with its options. The workflow has not advanced.")
     if code == "ANOTHER_RUNNER_ACTIVE":

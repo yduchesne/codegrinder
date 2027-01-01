@@ -438,3 +438,26 @@ def test_guest_refuses_a_system_socket_before_running_unprivileged_code(tmp_path
         patch.setattr(Path, "lstat", denied)
         with pytest.raises(PermissionError):
             host_check_guest.require_no_system_socket(target)
+
+
+def test_apt_install_uses_sudo_assignments_before_the_command(monkeypatch):
+    def execute(cmd, **kwargs):
+        assert cmd == ["/usr/bin/sudo", "-n", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a",
+                       "/usr/bin/apt-get", "install", "-y", "qemu-utils"]
+        assert kwargs["start_new_session"] and kwargs["stdin"] == subprocess.DEVNULL
+        return subprocess.CompletedProcess(cmd, 0)
+    monkeypatch.setattr(subprocess, "run", execute)
+    deps._admin(["/usr/bin/apt-get", "install", "-y", "qemu-utils"], time.monotonic()+30, interactive=False)
+
+
+def test_only_the_calling_account_can_join_the_device_group(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "lstat", lambda p: SimpleNamespace(st_mode=0o660, st_gid=54))
+    monkeypatch.setattr(deps.grp, "getgrnam", lambda name: SimpleNamespace(gr_gid=54))
+    monkeypatch.setattr(deps.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="operator", pw_gid=21))
+    monkeypatch.setattr(deps, "executable", lambda path: True)
+    monkeypatch.setattr(os, "getgrouplist", lambda name, gid: [21])
+    assert deps._membership() == ["/usr/sbin/usermod", "-aG", "kvm", "--", "operator"]
+    monkeypatch.setattr(os, "getgrouplist", lambda name, gid: [21, 54])
+    assert deps._membership() is None

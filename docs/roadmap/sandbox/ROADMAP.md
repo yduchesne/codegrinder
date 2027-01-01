@@ -223,7 +223,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Common configuration, provider-specific settings and step profiles validate independently and together; documented examples and packaged default templates agree with the accepted schema.
 - All agent stages, correction stages, BLOCKER and VERIFY resolve policy without weakening it through adapter routing or provider options.
 - Unknown keys, unsatisfied capabilities and incomplete sandbox integration fail closed. Existing native config, checkpoints, override behavior and initialization remain compatible.
-- Resolve probe approval separately from provider capabilities. Reject unsupported combinations and fixture conflicts before execution. Keep host preparation at startup with explicit installation authority and noninteractive sudo only. No agent request or sandbox setting may authorize installation.
+- Resolve probe approval separately from provider capabilities. Reject unsupported combinations and fixture conflicts before execution. Only setup may change host infrastructure. Workflow startup validates the checkout grant and prerequisites without invoking sudo. No agent request or sandbox setting may authorize installation.
 
 ### Allowed Paths
 - src/**

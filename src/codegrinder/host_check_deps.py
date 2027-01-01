@@ -161,9 +161,10 @@ def _admin(argv: list[str], deadline: float, *, interactive: bool) -> None:
               + ". sudo may request authentication now.", file=sys.stderr, flush=True)
     try:
         # Disable debconf and interactive restart questions inside sudo's sanitized environment.
-        environment = (["DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"]
-                       if argv[0] == "/usr/bin/apt-get" and "install" in argv else [])
-        result = subprocess.run(["/usr/bin/sudo", *flags, "--", *environment, *argv], cwd="/", env=ALLOWED_HOST,
+        # sudo stops parsing assignments after "--". Only fixed absolute commands are admitted.
+        prefix = (["DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"]
+                  if argv[0] == "/usr/bin/apt-get" and "install" in argv else ["--"])
+        result = subprocess.run(["/usr/bin/sudo", *flags, *prefix, *argv], cwd="/", env=ALLOWED_HOST,
                                 start_new_session=not terminal,
                                 timeout=seconds_left(deadline, 900), stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
