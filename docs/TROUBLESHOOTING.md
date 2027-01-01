@@ -807,8 +807,14 @@ VERIFY gates and prior evidence. It cannot clear a recorded stop.
 For `CODING_HOST_SETUP_FAILED`, correct the guest preparation problem and
 use ordinary `run` with the same checkout and saved worktree.
 
-For `CODING_HOST_CHECK_STOPPED`, inspect the development receipts before
-requesting corrected planning. `RECOVERY_DEVELOPMENT_CHECK_UNPROVEN`
+For `CODING_HOST_CHECK_STOPPED`, inspect the development receipts.
+If the script failed before writing `result.json`, check whether it imports
+files outside its script directory. Add only the missing inputs under
+`[coding.host_checks]` using `additional_sources`. For a saved
+`PROBE_INVESTIGATION_PENDING` use `grind resume --pr PR-001 --conf out/grind.toml`
+without a correction file. New eligible failures go to read-only BLOCKER.
+See [probe recovery](CODING_HOST_CHECKS.md#resume-a-stopped-coding-probe)
+for limits and operator deferrals. `RECOVERY_DEVELOPMENT_CHECK_UNPROVEN`
 requires reconciliation of interrupted execution or evidence. The
 controller never silently retries the request on the host.
 

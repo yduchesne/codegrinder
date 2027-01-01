@@ -401,7 +401,10 @@ grind run
 ```
 
 Only setup can prompt for approval or sudo. For unattended setup see the
-[operator guide](CODING_HOST_CHECKS.md). Repositories without eligible
+[operator guide](CODING_HOST_CHECKS.md). For imports outside the script
+directory, [add the required sources](CODING_HOST_CHECKS.md#include-repository-dependencies).
+An eligible stopped probe can be investigated with `grind resume` without
+a correction file. Repositories without eligible
 checks need no setup. Use `--skip-coding-host-checks` with `run` or
 `resume` to bypass probes for one invocation. Full VERIFY still runs.
 

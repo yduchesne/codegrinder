@@ -97,7 +97,7 @@ def parser() -> argparse.ArgumentParser:
         description="Resume the same PR after a blocked PLAN, REPLAN, eligible terminal coding or completed unclassified/environment-classified VERIFY failure, or review/CI stop. "
                     "Accepts compatible roadmap amendments on explicit planning resume. "
                     "Use resume without a prompt for read-only BLOCKER investigation of an eligible saved VERIFY "
-                    "environment failure, including host-only checks. A correction prompt requests fresh REPLAN "
+                    "environment failure or stopped coding probe. A correction prompt requests fresh REPLAN "
                     "for eligible coding/VERIFY failures. "
                     "Preserves the branch, worktree, attempts and all review gates.",
     )
@@ -478,6 +478,7 @@ def main(argv: list[str] | None = None) -> int:
                 roadmap_resume_pr=args.pr if args.command == "resume" and not args.ci and not args.reconcile_base else None,
                 roadmap_decomposition=decomposition,
                 coding_host_scope=(() if args.pr is None or getattr(args, "reconcile_base", False) else (args.pr,)),
+                coding_host_additional_sources=configuration.coding_host_additional_sources,
                 skip_coding_host_checks=args.skip_coding_host_checks,
             )
             orchestrator: Orchestrator = DefaultOrchestrator(

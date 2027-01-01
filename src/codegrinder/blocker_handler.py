@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import no_change, publication, verification_recovery, verification_prompts
+from . import no_change, probe_recovery, publication, verification_recovery, verification_prompts
 from .operator_resume import (
     ResumeError, _attempt_id, _blocked_planning, _validate_admissions, validate_blocked_source, validate_resume,
 )
@@ -109,8 +109,17 @@ def review_stopped(record: object) -> bool:
             and result.get("functional_outcome") == "BLOCKED" and result.get("verdict") == "STOP")
 
 
+def _corrective(source: dict) -> bool:
+    return source["stage"] == "VERIFY" or source["stage"] in probe_recovery.STAGES
+
+
+def _baseline(source: dict, context: dict) -> dict:
+    # The coder may have edited files before yielding the candidate to the guest.
+    return context["probe_evidence"]["candidate"] if source["stage"] in probe_recovery.STAGES else source["baseline"]
+
+
 def _reason(source: dict) -> str:
-    if source["stage"] == "VERIFY":
+    if _corrective(source):
         return source["reason_code"]
     return source["review_stop"] if source["stage"] == "REVIEW" else source["planning_blocker"]
 
@@ -118,7 +127,7 @@ def _reason(source: dict) -> str:
 def _target(source: dict, event: dict) -> str:
     if event["verdict"] != "MITIGATION_PROPOSED":
         return "STOPPED"
-    return "REPLAN" if source["stage"] == "VERIFY" else source["stage"]
+    return "REPLAN" if _corrective(source) else source["stage"]
 
 
 def _review_response(orch: Any, pid: str, source: dict) -> tuple[Path, bytes]:
@@ -199,13 +208,13 @@ def _source(orch: Any, pid: str, context: object) -> dict:
     if not isinstance(context, dict):
         raise ResumeError("BLOCKER_SOURCE_INVALID")
     fields = {"source_attempt_id", "source_stage", "source_pin", "fixups"}
-    if context.get("source_stage") == "VERIFY":
-        fields.add("verify_evidence")
+    if context.get("source_stage") in ("VERIFY", *probe_recovery.STAGES):
+        fields.add("verify_evidence" if context["source_stage"] == "VERIFY" else "probe_evidence")
         if "stop_pin" in context:
             fields.add("stop_pin")
     if (set(context) != fields
             or not _attempt_id(pid, context.get("source_attempt_id"))
-            or context.get("source_stage") not in ("PLAN", "REPLAN", "REVIEW", "VERIFY")
+            or context.get("source_stage") not in ("PLAN", "REPLAN", "REVIEW", "VERIFY", *probe_recovery.STAGES)
             or type(context.get("fixups")) is not int or context["fixups"] < 0
             or not valid_fingerprint(context.get("source_pin"))):
         raise ResumeError("BLOCKER_SOURCE_INVALID")
@@ -219,6 +228,8 @@ def _source(orch: Any, pid: str, context: object) -> dict:
         _review_response(orch, pid, source)
         if source["structured_response"]["phase"] != f"review-{context['fixups']}":
             raise ResumeError("REVIEW_BLOCKER_RESPONSE_INVALID")
+    elif source["stage"] in probe_recovery.STAGES:
+        probe_recovery.validate_context(orch, pid, source, context)
     elif source["stage"] == "VERIFY":
         if not verification_recovery.blocker_source(source):
             raise ResumeError("VERIFY_BLOCKER_SOURCE_INVALID")
@@ -250,7 +261,7 @@ def validate_active_source(orch: Any, pid: str, *, prepared: dict | None = None)
         raise ResumeError("BLOCKER_SOURCE_INVALID")
     source = _source(orch, pid, context)
     history = entry.get("history")
-    revision = context["fixups"] + (1 if source["stage"] == "VERIFY" and entry.get("stage") == "REPLAN" else 0)
+    revision = context["fixups"] + (1 if _corrective(source) and entry.get("stage") == "REPLAN" else 0)
     origin = "STOPPED" if "stop_pin" in context else source["stage"]
     if (revision != entry.get("fixups") or not isinstance(history, list)
             or any(not isinstance(item, dict) for item in history)
@@ -264,6 +275,8 @@ def validate_active_source(orch: Any, pid: str, *, prepared: dict | None = None)
     elif source["stage"] == "VERIFY":
         pr = selected_pr(orch.config, orch.state, pid)
         verification_recovery.validate_blocker_source(orch, pr, source, context)
+    elif source["stage"] in probe_recovery.STAGES:
+        probe_recovery.validate_live(orch, pid, source, context["fixups"], context["probe_evidence"])
     else:
         validate_blocked_source(orch, pid, source, blocker_suffix=True, prepared=prepared)
     return context, source
@@ -283,7 +296,7 @@ def _validated_result(orch: Any, pid: str, context: dict, record: dict, *, live:
             record.get("stage_after") != "BLOCKER" or not record.get("finished_at")):
         raise ResumeError("BLOCKER_ATTEMPT_INVALID")
     source = _source(orch, pid, context)
-    if record.get("baseline") != source.get("baseline") or record.get("worktree") != source.get("worktree"):
+    if record.get("baseline") != _baseline(source, context) or record.get("worktree") != source.get("worktree"):
         raise ResumeError("BLOCKER_BASELINE_MISMATCH")
     if live and (record.get("launch_state") != "LAUNCHED" or process_status(record.get("process")) != "EXITED"):
         raise ResumeError("BLOCKER_PROCESS_NOT_EXITED")
@@ -355,22 +368,27 @@ def _history(orch: Any, pid: str) -> list[dict]:
     return events
 
 
-def schedule(orch: Any, pid: str, reason: str, *, resume_verify: bool = False) -> bool:
-    """Admit a fresh block or an explicitly selected, previously stopped VERIFY."""
+def schedule(orch: Any, pid: str, reason: str, *, resume_verify: bool = False,
+             resume_probe: bool = False) -> bool:
+    """Admit a fresh block or an explicitly selected, previously stopped check."""
     from .engine import AttemptBudgetBlocked, StopWorkflow, utcnow
 
     if orch.blocker is None:
         return False
     entry = orch.entry(pid)
     source = entry.get("execution")
+    is_probe = probe_recovery.eligible(source)
+    if resume_probe and not probe_recovery.candidate(entry):
+        return False
+    resuming = resume_probe or resume_verify
     is_review = review_stopped(source)
     is_verify = verification_recovery.blocker_source(source)
     if resume_verify and not verification_recovery.investigation_candidate(entry):
         return False
-    if ((not is_review and not is_verify and not _blocked_planning(source))
+    if ((not is_review and not is_verify and not is_probe and not _blocked_planning(source))
             or not isinstance(source, dict)
             or _reason(source) != reason
-            or (not resume_verify and entry.get("stage") != source["stage"])
+            or (not resuming and entry.get("stage") != source["stage"])
             or entry.get("active_blocker") is not None):
         return False
     try:
@@ -378,6 +396,10 @@ def schedule(orch: Any, pid: str, reason: str, *, resume_verify: bool = False) -
         if is_review:
             orch._check_attempt_budget(pid, "review")
             validate_review_source(orch, pid, source)
+        elif is_probe:
+            for step in ("plan", "review"):
+                orch._check_attempt_budget(pid, step)
+            probe_evidence = probe_recovery.admit(orch, pid, source)
         elif is_verify:
             for step in ("plan", "code", "review"):
                 orch._check_attempt_budget(pid, step)
@@ -387,7 +409,14 @@ def schedule(orch: Any, pid: str, reason: str, *, resume_verify: bool = False) -
         else:
             validate_blocked_source(orch, pid, source)
         events = _history(orch, pid)
-        if is_verify:
+        if is_probe:
+            for event in events:
+                prior = event["context"].get("probe_evidence")
+                if prior and all(prior[key] == probe_evidence[key] for key in ("index", "source")):
+                    orch.logs.emit("BLOCKER_REPEAT_STOP", pr_id=pid, step="blocker",
+                                   state=source["stage"], disposition="BLOCKED")
+                    return False
+        elif is_verify:
             for event in events:
                 previous = _source(orch, pid, event["context"])
                 if (previous["stage"] == "VERIFY" and previous["baseline"] == source["baseline"]
@@ -419,20 +448,23 @@ def schedule(orch: Any, pid: str, reason: str, *, resume_verify: bool = False) -
                                state=source["stage"], disposition="BLOCKED")
                 return False
     except (AttemptBudgetBlocked, StopWorkflow, RecoveryError, publication.PublicationError,
-            OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
         orch.logs.emit("BLOCKER_NOT_SCHEDULED", pr_id=pid, step="blocker", state=entry["stage"],
                        disposition="BLOCKED", error_code=safe_error_code(exc))
-        if resume_verify:
+        if resuming:
             detail = str(exc) if isinstance(exc, AttemptBudgetBlocked) else safe_error_code(exc)
-            raise ResumeError(f"RESUME_VERIFY_BLOCKER_REFUSED: {detail}") from exc
+            kind = "PROBE" if resume_probe else "VERIFY"
+            raise ResumeError(f"RESUME_{kind}_BLOCKER_REFUSED: {detail}") from exc
         return False
     context = {"source_attempt_id": source["id"], "source_stage": source["stage"],
                "source_pin": fingerprint(json_bytes(source)), "fixups": entry["fixups"]}
     if is_verify:
         context["verify_evidence"] = verify_evidence
+    if is_probe:
+        context["probe_evidence"] = probe_evidence
     origin = entry["stage"]
-    if resume_verify:
-        # One save, with no intermediate authorization to rerun VERIFY.
+    if resuming:
+        # One save, without authorizing a replay of the failed command.
         context["stop_pin"] = fingerprint(json_bytes(entry["history"][-1]))
         entry.pop("stopped_reason")
     entry["active_blocker"] = context
@@ -477,13 +509,22 @@ def execute(orch: Any, pr: dict, wt: Path) -> None:
     context, source = validate_active_source(orch, pid)
     record = orch.entry(pid)["execution"]
     if (record.get("status") != "RUNNING" or record.get("stage") != "BLOCKER"
-            or record.get("baseline") != source.get("baseline")):
+            or record.get("baseline") != _baseline(source, context)):
         raise ResumeError("BLOCKER_BASELINE_MISMATCH")
     orch._update_attempt(pid, blocker_source=context)
     is_review = source["stage"] == "REVIEW"
     is_verify = source["stage"] == "VERIFY"
     empty_diff = is_verify and source["reason_code"] == no_change.CODE
-    if empty_diff:
+    is_probe = source["stage"] in probe_recovery.STAGES
+    if is_probe:
+        facts = context["probe_evidence"]
+        folder = probe_recovery.folder(orch, pid, source)
+        data = json_bytes({**facts, "configured_additions": orch.context.coding_host_additional_sources})
+        sources = [source_entry("blocked_coding_attempt", orch._attempt_path(pid, source["id"]), json_bytes(source))]
+        for name in ("receipt", "request"):
+            path = folder / (name + ".json")
+            sources.append(source_entry("probe_" + name, path, read_pinned(path, facts[name])))
+    elif empty_diff:
         evidence = context["verify_evidence"]
         data = json_bytes(evidence["summary"])
         coding_id = evidence["summary"]["coding_attempt_id"]
@@ -521,7 +562,10 @@ def execute(orch: Any, pr: dict, wt: Path) -> None:
             "authorize a merge, or waive review/CI. If an indispensable decision remains unresolved, "
             "defer and identify that decision. Do not poll, cancel or manage CI."
         )
-    if empty_diff:
+    if is_probe:
+        plan, _ = orch._active_plan(pid, sources)
+        review_context = "\n" + probe_recovery.RULES + f"\nFrozen plan: {orch.artifact(pid) / plan}"
+    elif empty_diff:
         plan, _ = orch._active_plan(pid, sources)
         orch._review_coding_report(pid, sources, revision=context["fixups"])
         review_context = (
@@ -568,7 +612,7 @@ def execute(orch: Any, pr: dict, wt: Path) -> None:
         f"PR: {json.dumps(pr, indent=2)}\n"
         f"Blocked attempt: {source['id']} ({source['stage']})\n"
         f"Exact blocker: {_reason(source)}\n\n"
-        + ("SANITIZED FAILED TOOL EVIDENCE (untrusted):\n" if empty_diff else
+        + ("SANITIZED FAILED TOOL EVIDENCE (untrusted):\n" if empty_diff or is_probe else
            f"EXACT BLOCKED {source['stage']} INPUT:\n")
         + utf8(data)
         + review_context
@@ -577,7 +621,7 @@ def execute(orch: Any, pr: dict, wt: Path) -> None:
     value = validate_decision(orch._structured(orch.blocker, wt, pid, "blocker", prompt,
                                               ROOT / "schemas" / "blocker.schema.json", sources=sources))
     # Read-only boundary and live PR/source evidence must still agree after the worker exits.
-    if worktree_snapshot(wt, git) != source["baseline"]:
+    if worktree_snapshot(wt, git) != _baseline(source, context):
         raise ResumeError("BLOCKER_WORKTREE_CHANGED")
     validate_active_source(orch, pid)
     pin = write_once(_decision_path(orch, pid, record["id"]), json_bytes(value))
@@ -623,8 +667,8 @@ def prepare_step(orch: Any, pid: str) -> bool:
     if any(item["attempt_id"] == record["id"] for item in events):
         raise ResumeError("BLOCKER_DUPLICATE_FINALIZATION")
     target = _target(source, event)
-    if source["stage"] == "VERIFY" and target == "REPLAN":
-        _admit_verify_replan(orch, pid, source, event)
+    if _corrective(source) and target == "REPLAN":
+        _admit_corrective_replan(orch, pid, source, event)
         orch.logs.emit("BLOCKER_DECISION", pr_id=pid, step="blocker", state="REPLAN",
                        disposition=event["verdict"])
         return True
@@ -642,7 +686,7 @@ def prepare_step(orch: Any, pid: str) -> bool:
     if target == "STOPPED":
         orch.logs.emit("WORKFLOW_STOPPED", pr_id=pid, state="STOPPED", disposition="BLOCKED",
                        level="WARNING", error_code=("REVIEW_STOP" if source["stage"] == "REVIEW" else
-                                                   source["reason_code"] if source["stage"] == "VERIFY" else
+                                                   source["reason_code"] if _corrective(source) else
                                                    "PLANNING_BLOCKED"))
         # No handler output goes to lifecycle logs. Private decision.json is
         # the complete explanation the operator can inspect.
@@ -677,8 +721,8 @@ def check_pending_planning(orch: Any, pid: str) -> None:
     if entry.get("active_blocker") is None:
         return
     source, event = _finalized(orch, pid)
-    if source["stage"] == "VERIFY":
-        check_pending_verify_replan(orch, pid, source, event)
+    if _corrective(source):
+        check_pending_corrective_replan(orch, pid, source, event)
         return
     if entry["stage"] != source["stage"]:
         raise ResumeError("BLOCKER_RETURN_STAGE_INVALID")
@@ -764,7 +808,9 @@ def append_findings(orch: Any, pid: str, prompt: str, sources: list[dict]) -> st
 
 
 
+# Keep the original key for durable pre-upgrade VERIFY checkpoints.
 VERIFY_REPLAN_KEY = "pending_verify_blocker_replan"
+PROBE_REPLAN_KEY = "pending_probe_blocker_replan"
 VERIFY_REPLAN_SOURCE = "verify_blocker"
 VERIFY_RETRY_REASON = "VERIFY_BLOCKER_OPERATOR_RETRY: "
 
@@ -786,11 +832,26 @@ def verify_deferred(entry: dict) -> bool:
             and record["step_result"].get("verdict") == "OPERATOR_REQUIRED")
 
 
-def _verify_feedback(orch: Any, pid: str, source: dict, event: dict,
+def _replan_reason(source: dict, event: dict) -> str:
+    if event["verdict"] == "MITIGATION_PROPOSED":
+        return "BLOCKER_MITIGATION: " + event["attempt_id"]
+    kind = "VERIFY" if source["stage"] == "VERIFY" else "PROBE"
+    return f"OPERATOR_{kind}_BLOCKER_CORRECTION: " + event["attempt_id"]
+
+
+def _corrective_feedback(orch: Any, pid: str, source: dict, event: dict,
                      correction: str | None, *, legacy: bool = False) -> tuple[str, list[dict]]:
+    decision = validate_decision(json.loads(utf8(read_pinned(_decision_path(orch, pid, event["attempt_id"]), event["pin"]))))
+    if source["stage"] in probe_recovery.STAGES:
+        facts = event["context"]["probe_evidence"]
+        return (f"Interrupted {source['stage']} after guest probe in {source['id']}.", [{
+            "id": f"PROBE-{facts['index']}", "severity": "high", "file": "<coding probe>",
+            "description": facts["stop"], "evidence": facts, "blocker_attempt": event["attempt_id"],
+            "required_fix": probe_recovery.RULES + "\nIndependently assess the proposal and revise the plan.\n"
+                            + (correction if correction is not None else decision["resolution_prompt"]),
+        }])
     pr = selected_pr(orch.config, orch.state, pid)
     meta, evidence = verification_recovery._evidence(orch, pr, source)
-    decision = validate_decision(json.loads(utf8(read_pinned(_decision_path(orch, pid, event["attempt_id"]), event["pin"]))))
     # Pending admissions must reproduce the exact original feedback on restart.
     instructions = verification_recovery.INVESTIGATE if not legacy else (
         "Independently validate the diagnosed defect against the binding roadmap and original evidence. "
@@ -817,7 +878,7 @@ def _verify_feedback(orch: Any, pid: str, source: dict, event: dict,
     }])
 
 
-def _admit_verify_replan(orch: Any, pid: str, source: dict, event: dict,
+def _admit_corrective_replan(orch: Any, pid: str, source: dict, event: dict,
                          correction: bytes | None = None, *,
                          on_admit: Any = None) -> None:
     from .engine import AttemptBudgetBlocked, StopWorkflow
@@ -833,24 +894,25 @@ def _admit_verify_replan(orch: Any, pid: str, source: dict, event: dict,
     if explicit != (event["verdict"] == "OPERATOR_REQUIRED"):
         raise ResumeError("VERIFY_BLOCKER_CORRECTION_REQUIRED")
     correction_text = validate_prompt(correction).decode("utf-8") if correction is not None else None
-    summary, findings = _verify_feedback(orch, pid, source, event, correction_text)
+    summary, findings = _corrective_feedback(orch, pid, source, event, correction_text)
     receipt = {
         "source_attempt": source["id"], "handler_attempt": event["attempt_id"],
         "revision": entry["fixups"] + 1, "operator_prompt": correction_text, "investigation_version": 1,
     }
-    transition = {"source_attempt_id": source["id"], "source_stage": "VERIFY",
+    transition = {"source_attempt_id": source["id"], "source_stage": source["stage"],
                   "handler_attempt_id": event["attempt_id"],
-                  "reason": ("OPERATOR_VERIFY_BLOCKER_CORRECTION: " if explicit else "BLOCKER_MITIGATION: ")
-                            + event["attempt_id"]}
-    if VERIFY_REPLAN_KEY in entry:
+                  "reason": _replan_reason(source, event)}
+    key = VERIFY_REPLAN_KEY if source["stage"] == "VERIFY" else PROBE_REPLAN_KEY
+    if VERIFY_REPLAN_KEY in entry or PROBE_REPLAN_KEY in entry:
         raise ResumeError("VERIFY_BLOCKER_DUPLICATE_ADMISSION")
     if on_admit is not None:
         on_admit(orch.entry(pid).get("execution"))
-    entry[VERIFY_REPLAN_KEY] = receipt
+    entry[key] = receipt
     if not explicit:
         entry.setdefault("blocker_results", []).append(event)
     entry.pop("stopped_reason", None)
-    orch._start_replan(pid, source=VERIFY_REPLAN_SOURCE, summary=summary, findings=findings,
+    kind = probe_recovery.FEEDBACK if source["stage"] in probe_recovery.STAGES else VERIFY_REPLAN_SOURCE
+    orch._start_replan(pid, source=kind, summary=summary, findings=findings,
                        transition_details=transition)
 
 
@@ -859,7 +921,14 @@ def resume_verify(orch: Any, pid: str, correction: bytes | None, *,
     if not verify_deferred(orch.entry(pid)) or correction is None:
         raise ResumeError("RESUME_VERIFY_CORRECTION_REQUIRED: supply --prompt or --prompt-file")
     source, event = _finalized(orch, pid)
-    _admit_verify_replan(orch, pid, source, event, correction, on_admit=on_admit)
+    _admit_corrective_replan(orch, pid, source, event, correction, on_admit=on_admit)
+
+
+def resume_probe(orch: Any, pid: str, correction: bytes | None) -> None:
+    if not probe_recovery.deferred(orch.entry(pid)) or correction is None:
+        raise ResumeError("RESUME_PROBE_CORRECTION_REQUIRED: supply --prompt or --prompt-file")
+    source, event = _finalized(orch, pid)
+    _admit_corrective_replan(orch, pid, source, event, correction)
 
 
 def retry_deferred_verify(orch: Any, pid: str) -> None:
@@ -883,11 +952,11 @@ def check_pending_verify_retry(orch: Any, pid: str) -> None:
         raise ResumeError("VERIFY_BLOCKER_RETRY_INVALID")
 
 
-def check_pending_verify_replan(orch: Any, pid: str, source: dict, event: dict) -> None:
+def check_pending_corrective_replan(orch: Any, pid: str, source: dict, event: dict) -> None:
     from .operator_resume import validate_prompt
 
     entry = orch.entry(pid)
-    receipt = entry.get(VERIFY_REPLAN_KEY)
+    receipt = entry.get(VERIFY_REPLAN_KEY if source["stage"] == "VERIFY" else PROBE_REPLAN_KEY)
     revision = entry.get("fixups")
     if (entry.get("stage") != "REPLAN" or not isinstance(receipt, dict)
             or receipt.get("source_attempt") != source["id"]
@@ -906,12 +975,12 @@ def check_pending_verify_replan(orch: Any, pid: str, source: dict, event: dict) 
     if (history.get("from") != ("STOPPED" if explicit else "BLOCKER")
             or history.get("to") != "REPLAN" or history.get("source_attempt_id") != source["id"]
             or history.get("handler_attempt_id") != event["attempt_id"]
-            or history.get("reason") != ("OPERATOR_VERIFY_BLOCKER_CORRECTION: " if explicit else "BLOCKER_MITIGATION: ")
-                + event["attempt_id"]):
+            or history.get("reason") != _replan_reason(source, event)):
         raise ResumeError("VERIFY_BLOCKER_REPLAN_INVALID")
     legacy = verification_recovery.legacy_admission(receipt)
-    summary, findings = _verify_feedback(orch, pid, source, event, prompt, legacy=legacy)
+    summary, findings = _corrective_feedback(orch, pid, source, event, prompt, legacy=legacy)
     feedback = orch._load_feedback(pid, revision, role="current_feedback")
-    if feedback != {"source": VERIFY_REPLAN_SOURCE, "summary": summary, "findings": findings,
+    kind = probe_recovery.FEEDBACK if source["stage"] in probe_recovery.STAGES else VERIFY_REPLAN_SOURCE
+    if feedback != {"source": kind, "summary": summary, "findings": findings,
                     "revision": revision, "previous_plan": entry.get("active_plan"), "reviewed_head": None}:
         raise ResumeError("VERIFY_BLOCKER_REPLAN_EVIDENCE_CHANGED")

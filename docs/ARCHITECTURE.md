@@ -293,9 +293,16 @@ allowed paths and the overall deadline remain in force.
 Intermediate reports stay below the development directory. The ordinary
 coding result appears only after a final validated handoff. Recovery
 checks the attempt journal, guest identity and pinned evidence and
-refuses uncertain in-flight requests. Development results have no
-authority in VERIFY, BLOCKER, hosted CI or publication. The independently
-executed host acceptance roster below remains mandatory.
+refuses uncertain in-flight requests. For managed guest protocol or environment stops, a reaped guest and
+complete pinned request allow read-only BLOCKER investigation. An eligible
+older STOPPED record requires explicit prompt-free resume. The baseline for
+the handler is the candidate captured at yield, including partial coding
+edits. Recheck its original snapshot separately from the startup policy,
+which can include TOML `additional_sources`. Only script roots select image
+pulls. Reject duplicate investigations of a check on identical inputs.
+A proposal goes to independent REPLAN with pinned feedback. An operator
+deferral requires explicit instructions. Guest results cannot establish
+acceptance in VERIFY, hosted CI or publication.
 
 ### Deterministic verification: no automatic blaming of the code
 

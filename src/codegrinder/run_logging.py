@@ -183,6 +183,12 @@ class WorkflowEventLogger:
             fields += f" merge_mode={_token(merge_mode)}"
         if merge_mode_source:
             fields += f" merge_mode_source={_token(merge_mode_source)}"
+        if event == "CODING_HOST_PREFLIGHT":
+            if disposition == "STARTED":
+                fields += (" The roadmap requires host-level checks during coding. "
+                           "Verifying the coding agent’s VM environment now (this may take a few seconds)...")
+            elif disposition == "SUCCEEDED":
+                fields += " Environment verification has passed."
         logger = self._get(pr_id)
         logger.log(getattr(logging, level), fields)
 

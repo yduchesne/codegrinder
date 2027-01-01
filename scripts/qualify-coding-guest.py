@@ -9,6 +9,7 @@ import tempfile
 import time
 
 from codegrinder import check_artifacts, coding_host_checks, engine, host_check_vm as vm, managed_guest
+from codegrinder.config import load_config
 from codegrinder.interfaces import WorkflowContext
 
 # Same public, immutable fixture as the real Podman gate. Exercise a short tagged lookup too.
@@ -27,6 +28,11 @@ def podman(*args):
 require(os.getuid() != 0, "guest must be unprivileged")
 require(not os.access(__file__, os.W_OK), "writable source")
 require(not Path("unselected").exists(), "unexpected source")
+import sys
+sys.path.insert(0, "helpers")
+import support
+require(support.VALUE == 42 and not os.access(support.__file__, os.W_OK), "missing or writable dependency")
+require(not Path("helpers/unselected").exists(), "unexpected sibling")
 require("GRIND_HOST_CANARY" not in os.environ, "host environment present")
 require(set(os.listdir("/sys/class/net")) == {"lo"}, "unexpected network")
 require(not Path("/dev/kvm").exists(), "unexpected device")
@@ -92,6 +98,12 @@ def qualify(folder: Path) -> None:
     source = repo / "probe"
     source.mkdir()
     (repo / "unselected").write_text("excluded")
+    (repo / "helpers").mkdir()
+    (repo / "helpers/support.py").write_text("VALUE = 42")
+    (repo / "helpers/unselected").write_text("excluded")
+    config = repo / "grind.toml"
+    config.write_text('[coding.host_checks]\nadditional_sources = ["helpers/support.py"]\n')
+    extra = load_config(config).coding_host_additional_sources
     (source / "main.py").write_text(PROBE)
     (source / "image").write_text(IMAGE)
     (source / "pin.toml").write_text(f'image = "{IMAGE}"')
@@ -116,11 +128,12 @@ def qualify(folder: Path) -> None:
     if "AUTHORIZED" not in invoke("explain", "-c", "coding-host-checks"):
         raise RuntimeError("Authorization missing in a fresh process")
     with engine.single_runner(state):
-        workflow = engine.DefaultOrchestrator(WorkflowContext(repo, roadmap, state, coding_host_scope=()),
+        workflow = engine.DefaultOrchestrator(WorkflowContext(repo, roadmap, state, coding_host_scope=(),
+                                                              coding_host_additional_sources=extra),
                                               planner=None, coder=None, reviewer=None)
         workflow.logs.close()
         policy = workflow.coding_policies["PR-001"]
-        if policy.preload != (IMAGE,) or policy.checks != ((0, command),) or policy.sources != ("probe",):
+        if policy.preload != (IMAGE,) or policy.checks != ((0, command),) or policy.sources != ("helpers/support.py", "probe"):
             raise RuntimeError("Automatic policy selection changed the probe scope")
     print("Unattended setup, reuse and automatic probe selection passed", flush=True)
     deadline = time.monotonic() + 900
@@ -133,7 +146,7 @@ def qualify(folder: Path) -> None:
             if warm != (image, digest) or image.stat().st_ino != cold.st_ino:
                 raise RuntimeError("guest cache was not reused")
         (source / "number").write_text(str(number))
-        snapshot = vm.snapshot(repo, policy.sources)
+        snapshot = vm.snapshot(repo, policy.sources, extra)
         launched: list[int] = []
         reply = vm.execute(image, digest, snapshot, policy.checks[0][1],
                            min(deadline, time.monotonic()+300), launched.append)

@@ -174,7 +174,7 @@ def _candidate(orch: Any, pr: dict, task: CodingTask, policy: Policy) -> tuple[d
     current = worktree_snapshot(wt, git)
     if current["head"] != record["baseline"]["head"]:
         raise vm.CheckRefused("HOST_CHECK_HEAD_CHANGED")
-    return current, vm.snapshot(wt, policy.sources)
+    return current, vm.snapshot(wt, policy.sources, orch.context.coding_host_additional_sources)
 
 
 def _observations(rows: list[dict]) -> list[dict]:
@@ -220,7 +220,11 @@ def _collect(folder: Path, reply: dict) -> dict:
             raise vm.CheckRefused("HOST_CHECK_CLEANUP_UNPROVEN")
         rows = cases["cases"]
     protocol = check_artifacts.result(folder, reply["exit_code"])
-    if protocol["status"] != "VALID" or not 0 <= reply["exit_code"] <= 123:
+    if not 0 <= reply["exit_code"] <= 123:
+        raise vm.CheckRefused("HOST_CHECK_EXIT_INVALID")
+    if protocol["status"] == "ABSENT":
+        raise vm.CheckRefused("HOST_CHECK_RESULT_MISSING")
+    if protocol["status"] != "VALID":
         raise vm.CheckRefused("HOST_CHECK_PROTOCOL_INVALID")
     report = protocol["report"]
     if report["outcome"] == "PASS" and any(case.get("status") != "PASS" for case in rows):
@@ -380,7 +384,7 @@ def _run_request(orch: Any, task: CodingTask, policy: Policy, events: list[dict]
             raise vm.CheckRefused("HOST_CHECK_CLEANUP_UNPROVEN")
         evidence = _collect(folder, reply)
     except (ValueError, OSError, RecursionError) as exc:
-        # A reaped guest can be investigated via explicit operator REPLAN. An ambiguous
+        # Preserve reaped guest evidence for read-only investigation. An ambiguous
         # launch, surviving group or failed cleanup is deliberately left pending.
         process = record.get("development_vm")
         code = safe_error_code(exc) if isinstance(exc, vm.CheckRefused) else "HOST_CHECK_REPLY_INVALID"

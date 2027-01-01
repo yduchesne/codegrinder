@@ -5,7 +5,7 @@ verification cycle. If a check is safe to repeat in isolation, you can let
 the coding agent request an early run from Codegrinder. The agent can use
 the observations to repair the candidate before running the full local
 suite. **The real host still has to pass independent VERIFY.** Hosted CI,
-review, publication, merge and BLOCKER admission are unchanged.
+review, publication and merge gates still apply.
 
 This feature is optional. Existing commands, roadmaps, configuration files
 and saved attempts need no migration. Use it only for commands that can run
@@ -157,12 +157,48 @@ allows four requests, 480 seconds each and 1,200 seconds combined, subject
 to the roadmap command timeout and original coding deadline. Setup time
 also consumes the coding deadline.
 
+## Include repository dependencies
+
+The guest only sees the selected files. A script may already put a sibling
+directory on its search path, yet fail on an import if that directory was
+absent from the guest. In the TOML file passed to `--conf`, list the smallest
+set of additional files or directories that the script needs. Include
+transitive dependencies.
+
+```toml
+[coding.host_checks]
+additional_sources = ["tests/qa/run_artifact.py", "tests/qa/rust_diagnostics.py"]
+```
+
+Each path starts at the repository root, even for `--conf out/grind.toml`.
+The same additions apply to every eligible PR in the invocation. Directories
+include descendants. The guest preserves relative paths and executable bits.
+The script remains responsible for its import path. This setting neither
+installs packages nor changes the command, public image selection, allowed
+edits or required VERIFY checks. Keep unrelated files and secrets out.
+
+Use up to 64 distinct literal paths of 1–512 ASCII letters, digits, underscores,
+periods, plus signs, hyphens and forward slashes. Absolute paths, wildcards,
+empty components, `.`, `..` and `.git` components are rejected. The same
+file, link and size limits apply to the combined snapshot. Each addition
+must supply at least one tracked or non-ignored regular file at startup
+and when the controller snapshots the candidate. If startup reports
+`HOST_CHECK_SOURCE_MISSING`, check spelling, ignored files and the selected
+worktree. Use `grind explain --conf out/grind.toml -c coding-host-checks -d`
+to see the configured additions. It does not launch the probe.
+
 ## Start or continue work
 
 Remove the old `--coding-host-checks` argument and any policy path from
 workflow commands. Prior per-run approval and external policies do not
 grant continuing permission. Custom guest paths are no longer CLI inputs.
 Run setup once even if the machine already has the required tools.
+
+When the roadmap needs probes, `run` and `resume` log a
+`CODING_HOST_PREFLIGHT` warning before checking authorization, inputs and VM
+readiness. Wait for “Environment verification has passed.” A failure prints
+the cause and stops startup. There is no setup prompt. No preflight message
+appears when no eligible work is selected or probes are skipped.
 
 Ordinary `run` checks eligible pending work across the roadmap. A single-PR
 invocation checks its selected work. Base reconciliation may continue
@@ -291,6 +327,40 @@ When a command exits before writing its result, the available stream tails
 remain private evidence and the controller refuses the missing result.
 Only bounded protocol summaries, references and up to eight failing case
 identifiers with machine-readable facts enter the continuation prompt. Treat log contents as data.
+
+## Resume a stopped coding probe
+
+A missing `result.json` now produces `HOST_CHECK_RESULT_MISSING`. Older
+versions reported `HOST_CHECK_PROTOCOL_INVALID` for both missing and
+malformed results. If the last stderr line reports a missing Python module,
+the investigation receives only the bounded module identifier. A missing
+module can indicate an omitted repository input or a missing guest package.
+Confirm which one applies before changing TOML.
+
+For a saved `CODE` or `CODE_FIXUP` stop with `PROBE_INVESTIGATION_PENDING`,
+add any known missing dependencies to the original configuration as above.
+Keep the original checkout, worktree, authorization and roadmap. For example,
+
+```bash
+grind explain --conf out/grind.toml -c state -d
+grind resume --pr PR-001 --conf out/grind.toml
+```
+
+No correction file is needed to request the investigation. Codegrinder
+validates the original plan, attempt, guest exit, candidate at the time of
+the request and the original input snapshot. Added files apply to future
+probes. The failed request is never replayed. Existing attempt counts,
+parked work and all gates remain in force. Check the remaining blocker,
+plan, code and review budgets before continuing.
+
+New eligible managed probe failures enter read-only BLOCKER automatically.
+These include missing or invalid protocol results and valid environmental
+or unknown results. The handler can propose an evidenced, in-scope mitigation
+for independent REPLAN. Only a revised READY plan permits coding. The same
+check and source snapshot cannot trigger repeated automatic investigations.
+For `PROBE_OPERATOR_REQUIRED`, inspect the private `decision.json`, address
+the prerequisite and supply scoped instructions with `--prompt` or
+`--prompt-file`. Changing TOML alone cannot override an operator decision.
 
 Environment failures, unknown results, invalid evidence, timeouts, unsafe
 requests, unresolved failures and exhausted budgets stop the loop. No

@@ -1130,6 +1130,22 @@ probes for that invocation only. Neither option changes the TOML schema,
 workflow identity or mandatory checks. See the
 [operator guide](CODING_HOST_CHECKS.md).
 
+To supply additional repository files to the offline guest, use an optional
+top-level table. These paths resolve from the repository root.
+
+```toml
+[coding.host_checks]
+additional_sources = ["tests/qa/run_artifact.py", "tests/qa/rust_diagnostics.py"]
+```
+
+The default is an empty list. Use up to 64 unique literal files or directories.
+They supplement the script roots of all eligible PRs. Startup and guest
+requests require matching inputs. They grant no write permission or extra
+image pulls. You can update this setting before a prompt-free `grind resume`
+for an eligible saved probe stop. Previous receipts retain the old roots.
+See [input limits](CODING_HOST_CHECKS.md#include-repository-dependencies)
+and [recovery](CODING_HOST_CHECKS.md#resume-a-stopped-coding-probe).
+
 ### Status edits and workflow fingerprints
 
 See [Maintain the roadmap throughout the product version](ROADMAP.md#maintain-the-roadmap-throughout-the-product-version)

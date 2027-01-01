@@ -10,7 +10,7 @@ import re
 import shlex
 
 from .hosted_ci import failed_poll_code, resume_candidate as ci_resume_candidate
-from . import (base_reconciliation, budget_recovery, coding_recovery, merge_execution, protocol_retry, provider_backoff,
+from . import (base_reconciliation, budget_recovery, coding_recovery, merge_execution, probe_recovery, protocol_retry, provider_backoff,
                verification_recovery, blocker_handler)
 from .operator_resume import planning_resume_candidate
 from .pr_identifiers import validate_pr_identifier
@@ -278,6 +278,19 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "Run again to start a fresh bounded recovery window." if exhausted else
                             "Run again to continue the saved provider wait. Preserve state and the worktree.",
                             pid, stage, "PENDING (provider availability and normal recovery checks required)")
+    if probe_recovery.candidate(entry):
+        return RecoveryHint("investigate", "PROBE_INVESTIGATION_PENDING",
+                            "Check coding.host_checks.additional_sources for omitted repository dependencies. "
+                            "Resume for read-only BLOCKER investigation of the saved guest failure.",
+                            pid, stage, "PENDING (live probe evidence and budgets required)")
+    if probe_recovery.deferred(entry):
+        return RecoveryHint("coding", "PROBE_OPERATOR_REQUIRED",
+                            "Inspect the BLOCKER decision, resolve the prerequisite and supply scoped instructions.",
+                            pid, stage, "PENDING (explicit correction required)")
+    if probe_recovery.active(entry) and stage in ("BLOCKER", "REPLAN"):
+        return RecoveryHint("run", "PROBE_INVESTIGATION_ACTIVE",
+                            "Continue the admitted coding probe investigation and independent planning.",
+                            pid, stage, "PENDING (live admission required)")
     if coding_recovery.operator_candidate(entry):
         if entry["execution"].get("development_stop"):
             return RecoveryHint("coding", "CODING_OPERATOR_CORRECTION_REQUIRED",
@@ -472,7 +485,7 @@ def workflow_hint(state: dict | None, prs: list[dict] | None = None, *,
                 hints[pid] = manual("MERGE_UNVERIFIED", "Reconcile the declared completion with GitHub.", pid)
     # A live or unreconciled worker anywhere in the workflow takes precedence.
     attention = [h for h in hints.values() if h.action in ("manual", "wait", "plan", "ci", "budget", "coding", "base")
-                 or h.code in ("RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING", "VERIFY_CORRECTION_ADMITTED", "VERIFY_BLOCKER_PENDING", "VERIFY_BLOCKER_DEFERRED",
+                 or h.code in ("PROBE_INVESTIGATION_PENDING", "PROBE_INVESTIGATION_ACTIVE", "RECOVERY_PENDING", "PREFLIGHT_RETRY_PENDING", "VERIFY_RETRY_PENDING", "VERIFY_CORRECTION_ADMITTED", "VERIFY_BLOCKER_PENDING", "VERIFY_BLOCKER_DEFERRED",
                                "PUBLISH_RECONCILIATION_PENDING", "MERGE_RECONCILIATION_PENDING",
                                "PROTOCOL_RETRY_PENDING", "CODING_RECOVERY_PENDING",
                                "PROVIDER_BACKOFF_PENDING", "PROVIDER_BACKOFF_EXHAUSTED", "RECOVERY_ADMITTED", "CHECKPOINT_PENDING",
@@ -524,7 +537,8 @@ def infer_resume_pr(state: dict | None, *, ci: bool = False) -> str:
         hint = entry_hint(pid, entry)
         if hint.action in ("plan", "ci", "coding"):
             candidates.append(hint)
-        elif verification_recovery.operator_candidate(entry) or blocker_handler.verify_deferred(entry):
+        elif (probe_recovery.candidate(entry) or verification_recovery.operator_candidate(entry)
+              or blocker_handler.verify_deferred(entry)):
             candidates.append(replace(hint, action="coding"))
     if not candidates:
         raise ValueError("RESUME_SELECTION_NONE: no eligible stopped PR; inspect grind explain")

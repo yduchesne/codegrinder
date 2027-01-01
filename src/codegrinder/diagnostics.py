@@ -1213,6 +1213,8 @@ def _coding_host_check_category(snapshot: DiagnosticSnapshot, *, details: bool) 
     from . import host_check_deps, host_check_proposal, managed_guest, probe_authorization as auth
 
     lines = host_check_deps.readiness(details=details)
+    if details:
+        lines.append("  Additional guest sources  " + (", ".join(snapshot.config.coding_host_additional_sources) or "none"))
     config = snapshot.roadmap_input.config
     if config:
         targets = host_check_proposal.pending(config["prs"], snapshot.entries)

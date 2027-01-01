@@ -361,7 +361,10 @@ coding agent request early feedback in an isolated offline VM. Inspect
 readiness with `grind explain -c coding-host-checks -d`. Only setup can
 invoke sudo. Use `--skip-coding-host-checks` on either workflow command
 to bypass probes for one invocation. Independent VERIFY still runs every
-check. See the [operator guide](docs/CODING_HOST_CHECKS.md).
+check. Use `coding.host_checks.additional_sources` for repository helpers
+outside the script directory. Eligible saved probe failures support
+prompt-free `grind resume` for read-only investigation. See the
+[operator guide](docs/CODING_HOST_CHECKS.md).
 
 ### Run corrective PRs before returning to stopped work
 

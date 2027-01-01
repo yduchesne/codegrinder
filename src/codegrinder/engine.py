@@ -89,7 +89,7 @@ from .prompt_artifacts import (
     MAX_CHECK_LOG_BYTES, PromptInput, fingerprint, json_bytes,
     persist_prompt, read_pinned, read_snapshot, source_entry, utf8, write_once,
 )
-from . import coding_host_checks, host_check_proposal
+from . import coding_host_checks, host_check_proposal, probe_recovery
 from .coding_reports import verified_report
 from .step_results import StepResult, StepExecutionError, execution_error
 from .structured_examples import append_examples
@@ -614,8 +614,13 @@ class DefaultOrchestrator:
             policy_history.append({"at": utcnow(), "from": previous_policy, "to": policy})
             self.state["merge_policy"] = policy
         self.coding_policies = {}
+        self.logs = WorkflowEventLogger(self.state_dir, context.logging)
         if context.coding_host_scope is not None and not context.skip_coding_host_checks:
-            self.coding_policies = host_check_proposal.admit(self, context.coding_host_scope)
+            try:
+                self.coding_policies = host_check_proposal.admit(self, context.coding_host_scope)
+            except BaseException:
+                self.logs.close()
+                raise
         # Freeze the effective guide before saving its configuration revision.
         # The old prompt bytes, source manifests and plan handoffs are immutable.
         # Never reconstruct a legacy snapshot from a newly edited source.
@@ -629,7 +634,6 @@ class DefaultOrchestrator:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         if self.pending_roadmap_amendment is None and self.pending_cycle_amendment is None and self.pending_suspension is None:
             roadmap_amendment.preserve_snapshot(self.state_dir, roadmap_bytes)
-        self.logs = WorkflowEventLogger(self.state_dir, context.logging)
         self.logs.emit("WORKFLOW_INITIALIZED", state="INITIALIZED", disposition="SUCCEEDED")
         self.logs.emit("MERGE_POLICY_SELECTED", step="merge", state="INITIALIZED",
                        disposition="SUCCEEDED", merge_mode=self.merge_policy.mode,
@@ -1046,7 +1050,7 @@ class DefaultOrchestrator:
                 raise StopWorkflow("RESUME_VERIFY_CORRECTION_STAGE_INVALID")
             pr = selected_pr(self.config, self.state, pid)
             verification_recovery.admit(self, pr)
-        if blocker_handler.verify_context(ent):
+        if blocker_handler.verify_context(ent) or probe_recovery.active(ent):
             if stage == "REPLAN":
                 blocker_handler.check_pending_planning(self, pid)
             elif stage == "VERIFY":
@@ -1058,6 +1062,9 @@ class DefaultOrchestrator:
         if isinstance(old, dict):
             if old.get("status") == "RUNNING":
                 raise StopWorkflow(f"UNRECONCILED_ATTEMPT: {pid}")
+            if old.get("status") == "FAILED" and old.get("stage") in probe_recovery.STAGES and stage == "BLOCKER":
+                if not probe_recovery.active(ent) or ent["active_blocker"]["source_attempt_id"] != old["id"]:
+                    raise StopWorkflow("PROBE_BLOCKER_ADMISSION_REQUIRED")
             if old.get("status") == "FAILED" and old.get("stage") == "VERIFY" and stage == "BLOCKER":
                 if not blocker_handler.verify_context(ent):
                     raise StopWorkflow("VERIFY_BLOCKER_ADMISSION_REQUIRED")
@@ -1100,6 +1107,8 @@ class DefaultOrchestrator:
             record["coding_recovery_from"] = ent.pop("pending_coding_recovery")
         if verification_recovery.KEY in ent:
             record["verification_correction_from"] = ent.pop(verification_recovery.KEY)
+        if blocker_handler.PROBE_REPLAN_KEY in ent:
+            record["probe_blocker_replan"] = ent.pop(blocker_handler.PROBE_REPLAN_KEY)
         if blocker_handler.VERIFY_REPLAN_KEY in ent:
             record["verify_blocker_replan"] = ent.pop(blocker_handler.VERIFY_REPLAN_KEY)
         if stage == "VERIFY" and blocker_handler.verify_context(ent):
@@ -2274,6 +2283,8 @@ Original guide sources in priority order:
                 raise PlanningBlocked("PLANNING_BLOCKED: operator VERIFY recovery requires a revised plan")
             if feedback.get("source") == roadmap_suspension.SOURCE and markdown.strip() == previous_plan.strip():
                 raise PlanningBlocked("PLANNING_BLOCKED: roadmap suspension requires a revised plan")
+            if feedback.get("source") == probe_recovery.FEEDBACK and markdown.strip() == previous_plan.strip():
+                raise PlanningBlocked("PLANNING_BLOCKED: coding probe recovery requires a revised plan")
             if (feedback.get("source") in ("operator_coding_recovery", "base_reconciliation")
                     and markdown.strip() == previous_plan.strip()):
                 raise PlanningBlocked("PLANNING_BLOCKED: operator coding recovery requires a revised plan"
@@ -3673,6 +3684,21 @@ Original guide sources in priority order:
                         verification_recovery.admit(
                             self, pr, correction=resume_prompt, on_admit=selection_cb,
                         )
+                elif planning and (probe_recovery.deferred(self.state["prs"].get(pr_id, {}))
+                                   or resume_prompt is None and probe_recovery.candidate(self.state["prs"].get(pr_id, {}))):
+                    assert pr_id is not None
+                    if amendment is not None or self.context.roadmap_decomposition is not None or self.context.fixture_selection:
+                        raise StopWorkflow("RESUME_PROBE_SCOPE_CHANGE_UNSUPPORTED")
+                    selected_pr(self.config, self.state, pr_id)
+                    self._check_authentication((GITHUB,), refresh=False, force=True)
+                    self._check_authentication(self._auth_targets(), refresh=True, force=True)
+                    self.preflight()
+                    self.reconcile_completed()
+                    if probe_recovery.deferred(self.entry(pr_id)):
+                        blocker_handler.resume_probe(self, pr_id, resume_prompt)
+                    elif not blocker_handler.schedule(self, pr_id, coding_host_checks.STOP, resume_probe=True):
+                        raise StopWorkflow("RESUME_PROBE_BLOCKER_UNAVAILABLE: inspect the prior decision and "
+                                           "supply scoped instructions with --prompt if necessary")
                 elif planning and coding_recovery.operator_candidate(self.state["prs"].get(pr_id, {})):
                     assert pr_id is not None
                     if amendment is not None or self.context.roadmap_decomposition is not None:
@@ -3753,7 +3779,7 @@ Original guide sources in priority order:
                     self.recover_interrupted()
                     self._check_initial_roadmap_hold()
                     hint = recovery_guidance.workflow_hint(self.state, self.config["prs"])
-                    if hint.action in ("plan", "ci", "coding", "base"):
+                    if hint.action in ("plan", "ci", "coding", "base") or hint.code == "PROBE_INVESTIGATION_PENDING":
                         raise StopWorkflow("OPERATOR_RESUME_REQUIRED: saved workflow needs explicit continuation")
                     self._check_authentication(self._auth_targets(), refresh=True, force=True)
                     self.preflight()
@@ -3914,6 +3940,9 @@ Original guide sources in priority order:
                         and e.code in verification_recovery.OPERATOR_FAILURES
                         and blocker_handler.schedule(self, pid, e.code)):
                     continue
+                if (stage_before in probe_recovery.STAGES and isinstance(e, StepExecutionError)
+                        and e.code == coding_host_checks.STOP and blocker_handler.schedule(self, pid, e.code)):
+                    continue
                 if stage_before in provider_backoff.AGENT_STEPS:
                     try:
                         if provider_backoff.ensure_pending(self, pr):
@@ -3925,6 +3954,7 @@ Original guide sources in priority order:
                         or self.entry(pid).get("decomposition_refresh") is not None
                         or verification_recovery.KEY in self.entry(pid)
                         or blocker_handler.VERIFY_REPLAN_KEY in self.entry(pid)
+                        or blocker_handler.PROBE_REPLAN_KEY in self.entry(pid)
                         or (blocker_handler.verify_context(self.entry(pid))
                             and str(e).startswith("VERIFY_BLOCKER_BUDGET_EXHAUSTED"))):
                     # Keep admitted initial PLAN refresh or VERIFY correction
