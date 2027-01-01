@@ -146,9 +146,10 @@ def _argv(disks: tuple[int, int, int]) -> list[str]:
             "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"]
     for i, (fd, role, mode) in enumerate(zip(disks, ("base", "input", "output"),
                                            (",snapshot=on", ",readonly=on", ""), strict=True), 1):
+        boot = ",bootindex=1" if role == "base" else ""
         args.extend(["-add-fd", f"fd={fd},set={i}", "-drive",
                      f"file=/dev/fdset/{i},format=raw,if=none,id={role}{mode}",
-                     "-device", f"virtio-blk-pci,drive={role},serial=grind-{role}"])
+                     "-device", f"virtio-blk-pci,drive={role},serial=grind-{role}{boot}"])
     return args
 
 

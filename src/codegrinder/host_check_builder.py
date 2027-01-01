@@ -133,7 +133,18 @@ def _seed_disk(folder: Path, deadline: float) -> None:
 
 
 def _boot_status(folder: Path) -> None:
-    # Report only fixed observations. Never forward raw serial data to the workflow.
+    # Report only fixed observations. Never forward raw firmware or serial data.
+    try:
+        with (folder / "firmware.log").open("rb") as stream:
+            bios = stream.read(65536)
+    except OSError:
+        bios = b""
+    firmware = {b"SeaBIOS": "firmware", b"Booting from Hard Disk": "disk",
+                b"Booting from 0000:7c00": "loader", b"Boot failed": "failed",
+                b"No bootable device": "no-boot-device"}
+    detected = ",".join(step for signature, step in firmware.items() if signature in bios)
+    print(f"Firmware observations {detected or 'none'} ({len(bios)} bytes examined)",
+          file=sys.stderr, flush=True)
     try:
         with (folder / "provision.log").open("rb") as log:
             log.seek(max(0, os.fstat(log.fileno()).st_size - 262144))
@@ -173,14 +184,18 @@ def build(base, expected, output, images, *, deadline=None, managed=False):
         # Only this provisioning boot uses networking. No candidate or check command is supplied.
         # Use a private serial log in managed mode, never the workflow terminal.
         serial = "file:provision.log" if managed else "stdio"
+        # Give the OS disk priority explicitly. Mixing an implicit virtio disk with
+        # an explicit receipt device can present the blank receipt disk first.
+        firmware = ["-debugcon", "file:firmware.log", "-global", "isa-debugcon.iobase=0x402"] if managed else []
         try:
             subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("host_check_launch.py")),
                             str(os.getpid()), vm.qemu(), "-no-user-config", "-machine", "q35,accel=kvm", "-cpu", vm.CPU, "-smp", "2", "-m", "4096",
                             "-no-reboot", "-display", "none", "-serial", serial, "-monitor", "none",
-                            "-nic", "user,model=virtio-net-pci", "-boot", "order=c,strict=on",
+                            "-nic", "user,model=virtio-net-pci", *firmware,
                             "-smbios", "type=1,serial=ds=nocloud",
                             "-device", "virtio-rng-pci",
-                            "-drive", "file=guest.raw,format=raw,if=virtio",
+                            "-drive", "file=guest.raw,format=raw,if=none,id=base",
+                            "-device", "virtio-blk-pci,drive=base,serial=grind-base,bootindex=1",
                             "-drive", "file=seed.img,format=raw,media=cdrom,readonly=on",
                             "-drive", "file=ready.raw,format=raw,if=none,id=ready",
                             "-device", "virtio-blk-pci,drive=ready,serial=grind-ready"],

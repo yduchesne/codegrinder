@@ -353,7 +353,12 @@ def test_offline_smoke_is_required_before_publish(monkeypatch, tmp_path, tool, s
             (cwd / "guest.raw").write_bytes(b"private guest")
         if "-nic" in args:
             assert "user,model=virtio-net-pci" in args
-            assert "type=1,serial=ds=nocloud" in args and "order=c,strict=on" in args
+            assert "type=1,serial=ds=nocloud" in args
+            assert [item for item in args if "bootindex=" in item] == [
+                "virtio-blk-pci,drive=base,serial=grind-base,bootindex=1"]
+            assert args.index("file=guest.raw,format=raw,if=none,id=base") < args.index(
+                "file=ready.raw,format=raw,if=none,id=ready")
+            assert "-boot" not in args
             assert "file=seed.img,format=raw,media=cdrom,readonly=on" in args
             assert "vmx=off" in vm.CPU and "svm=off" in vm.CPU
             assert args[args.index("-cpu")+1] == vm.CPU
@@ -405,9 +410,11 @@ def test_documented_policy_loads(tmp_path):
 
 
 def test_boot_diagnostics_are_bounded_and_do_not_echo_serial_data(tmp_path, capsys):
+    (tmp_path / "firmware.log").write_bytes(b"SeaBIOS\nBooting from Hard Disk\nprivate-firmware")
     log = tmp_path / "provision.log"
     log.write_bytes(b"Kernel panic" + b"x" * 300000 + b"GRIND_BOOT_PULL\nprivate-content\n")
     builder._boot_status(tmp_path)
     message = capsys.readouterr().err
+    assert "firmware,disk" in message and "private-firmware" not in message
     assert "pull" in message and "262144" in message
     assert "private-content" not in message and "panic" not in message

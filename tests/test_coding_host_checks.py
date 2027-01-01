@@ -260,6 +260,8 @@ def test_no_command_or_host_environment_crosses_qemu_argv(tmp_path, monkeypatch)
     real = subprocess.Popen
 
     def boot(args, **kwargs):
+        assert [item for item in args if "bootindex=" in item] == [
+            "virtio-blk-pci,drive=base,serial=grind-base,bootindex=1"]
         assert args[args.index("-nic")+1] == "none" and "q35,accel=kvm" in args
         assert not any("probe" in arg or "virtfs" in arg or "socket" in arg for arg in args)
         assert set(kwargs["env"]) == {"PATH", "HOME", "TMPDIR"}

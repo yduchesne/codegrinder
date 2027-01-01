@@ -18,7 +18,7 @@ def main() -> None:
         sys.exit(1)
     # Provisioning writes an operator-owned raw disk. Development still uses
     # the smaller disposable overlay limit and receives only sealed inputs.
-    provisioning = "file=guest.raw,format=raw,if=virtio" in sys.argv[3:]
+    provisioning = "file=guest.raw,format=raw,if=none,id=base" in sys.argv[3:]
     for kind, limit in ((resource.RLIMIT_CORE, 0), (resource.RLIMIT_FSIZE, (10 if provisioning else 2) * 1024**3),
                         (resource.RLIMIT_AS, 8 * 1024**3), (resource.RLIMIT_CPU, 1200)):
         resource.setrlimit(kind, (limit, limit))
