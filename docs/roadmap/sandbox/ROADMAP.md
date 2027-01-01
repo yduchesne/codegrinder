@@ -1,12 +1,13 @@
 # Codegrinder sandbox roadmap
 
 version: 2
-roadmap-revision: sandbox-r2
+roadmap-revision: sandbox-r3
 base-branch: main
 command-timeout-seconds: 7200
 merge-mode: auto
 required-checks:
 - quality
+- coding-guest-kvm
 
 <!--
 Normative design: docs/SANDBOX_ARCHITECTURE.md (../../SANDBOX_ARCHITECTURE.md).
@@ -16,6 +17,10 @@ operator-owned documents. All implementation PRs refer to the architecture;
 no agent may change either document to satisfy an acceptance criterion.
 This roadmap is independent of product releases; version: 2 is the roadmap
 file format.
+The coding-guest-kvm CI job qualifies the native development probe independently
+of the sandbox provider. Preserve it. Section 11 of the architecture defines
+the additional evidence for combined execution at S10. KVM stays optional
+for operators who run the coding sandbox without development probes.
 The pinned existing CLI orchestrates natively; the candidate is tested in
 its locked development environment. Implementation and qualification are
 self-contained within Codegrinder. Release scheduling, version selection and
@@ -40,6 +45,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Existing adapter, authentication, verification, streaming, cancellation, timeout, result and recovery behavior is preserved; native is the default and no sandbox is implied.
 - Audit the existing test suite for live workflow state, host credentials, shared repositories, installed CLI and live agent/GitHub interference; remediate test isolation gaps and add regression tests before further refactoring.
 - Candidate tests exercise the locked project environment with disposable state and repositories; no sandbox dependency is required for ordinary native execution.
+- Preserve native development checks through the execution abstraction. Exercise both coding adapters, indexed requests and normal handoff without a guest. A host-only declaration alone must never trigger KVM setup.
 
 ### Allowed Paths
 - src/**
@@ -82,6 +88,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Provider, factory, specification, identity, handle, capabilities, execution and recovery models are typed and technology-neutral; provider settings are owned by factories.
 - All lifecycle operations, valid/invalid transitions, provisioning intent, ownership, idempotence, uncertainty, policy mismatch, stream bounds and cancellation have executable conformance tests using a deterministic test provider.
 - Native execution remains separate; no production sandbox admission or Podman-specific requirements leak into common interfaces.
+- Model a development probe as an optional orchestrator operation with distinct request, ownership and receipt identities. A coding provider cannot choose commands, authorize host changes or attest its own results.
 
 ### Allowed Paths
 - src/**
@@ -125,6 +132,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Factory accepts only supported typed settings and runtime options; unsupported or unsafe combinations are rejected before workload execution.
 - Add scripts/test-sandbox.sh and real-runtime tests; integrate the same mandatory entry point into the existing quality CI job. Required unavailable runtime, unqualified image/runtime or mandatory skips fail nonzero.
 - Tests establish actual isolation of the initial provider resources, including denied host namespaces/socket access and owned cleanup; public sandbox workflow admission remains disabled.
+- Prove that the sandboxed workload cannot open /dev/kvm, use host runtime sockets or access the guest cache and control files. Test device exclusion on a KVM-capable runner even when the runner account can open the device.
 
 ### Allowed Paths
 - src/**
@@ -171,6 +179,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Source snapshots and private Git metadata permit normal repository inspection without exposing authoritative Git metadata or host workflow state.
 - Real and unit tests cover read-only access, private scratch, exact baseline, allowed changes, deletion/mode handling, rejected out-of-scope writes, path/type/link abuse and bounded artifact collection.
 - Import is host-owned, validates the full change set after quiescence and preserves recoverable intent; interrupted, invalid or partial collection cannot silently mutate authoritative state.
+- At a coding yield, validate the entire quiescent candidate before selecting the approved probe sources. Bind a sealed snapshot to the attempt and content digest. Tests distinguish unimported sandbox edits from stale host files, reject invalid edits outside the selected roots and preserve the exact candidate for continuation.
 
 ### Allowed Paths
 - src/**
@@ -214,6 +223,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Common configuration, provider-specific settings and step profiles validate independently and together; documented examples and packaged default templates agree with the accepted schema.
 - All agent stages, correction stages, BLOCKER and VERIFY resolve policy without weakening it through adapter routing or provider options.
 - Unknown keys, unsatisfied capabilities and incomplete sandbox integration fail closed. Existing native config, checkpoints, override behavior and initialization remain compatible.
+- Resolve probe approval separately from provider capabilities. Reject unsupported combinations and fixture conflicts before execution. Keep host preparation at startup with explicit installation authority and noninteractive sudo only. No agent request or sandbox setting may authorize installation.
 
 ### Allowed Paths
 - src/**
@@ -258,6 +268,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Only explicit dedicated credentials/environment are admitted; real tests with synthetic secrets demonstrate host credential/home/state/socket exclusion and secret-free diagnostics.
 - Codex/Pi approved auth integration and contained preflight/health behavior are validated with non-secret fixture harnesses, including unavailable/expired authentication and unsupported methods. Actual credentialed harness compatibility requires separate controlled qualification; do not claim it from fixture tests.
 - An unsupported policy or failed enforcement never launches a native agent or relaxes the boundary.
+- Use canaries to prove probe inputs and replies exclude model credentials, the agent environment, sockets and host state. Separate online guest construction from candidate execution, deny agent writes to the guest cache and prove probes run offline.
 
 ### Allowed Paths
 - src/**
@@ -304,6 +315,8 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Independent verification uses the exact accepted candidate and its own environment, actual ordered check results and existing coverage/timeout semantics; candidate-writable cache state cannot poison the verifier.
 - Real disposable service tests prove readiness, isolation, ephemeral credentials, bounded cleanup and propagation of fixture/check failures, with no host runtime socket.
 - Native regression tests remain green and no public sandbox workflow admission precedes complete recovery and qualification.
+- Integrate indexed probes in CODE and CODE_FIXUP through the orchestrator and WorkspaceManager. Validate turn exit, freeze the exact candidate and check the declaration before launch. After proven guest exit, resume from the same edits with bounded observations, the original adapter, Step Attempt and remaining deadline. Refuse unapproved indices and repeat requests with unchanged sources.
+- Independent VERIFY starts on a fresh copy of the final candidate. If a real host requirement cannot be met under the selected isolation policy, reject it explicitly. Never substitute probe evidence or silently execute on the host.
 
 ### Allowed Paths
 - src/**
@@ -349,6 +362,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Journal identity, provisioning intent, immutable effective configuration, runtime facts, result/import evidence and cleanup disposition before/after relevant side effects.
 - Simulated and real crash-window tests cover partial creation, surviving processes, uncertain ownership, interrupted collection/import, unavailable provider, configuration changes and incomplete cleanup; no duplicate agent execution or deletion of unrelated resources.
 - Existing partial-edit replan-first behavior, attempt budgets, native checkpoint compatibility and immutable prompt/plan evidence are preserved.
+- Reconcile sandbox, probe VM and pending candidate separately under one Step Attempt. Test interruptions before launch, during provisioning and execution, and after receipt but before continuation. Never replay an uncertain probe, lose validated edits or apply a changed policy to authorize recovery.
 
 ### Allowed Paths
 - src/**
@@ -392,6 +406,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Offline explain sandbox category and detailed view show redacted configuration/provenance and saved evidence without external operations; live sandbox check performs bounded owned probes and confirms cleanup.
 - Safe logs correlate lifecycle, failure categories and cleanup with attempts; no credentials or raw secret-bearing outputs are exposed.
 - README, GETTING_STARTED, configuration, installation, diagnostics, troubleshooting and terminology distinguish implemented capabilities, limitations, native self-hosting and the planned activation gate; command examples are tested.
+- Update docs/CODING_HOST_CHECKS.md. Explain the separate scopes of grind explain -c sandbox, grind explain -c coding-host-check and grind setup --coding-host-check. Distinguish missing prerequisites, denied handoff, uncertain cleanup and independent VERIFY failures. Test the operator commands.
 
 ### Allowed Paths
 - src/**
@@ -401,6 +416,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - uv.lock
 - README.md
 - docs/ARCHITECTURE.md
+- docs/CODING_HOST_CHECKS.md
 - docs/CONFIGURATION.md
 - docs/DIAGNOSTICS.md
 - docs/GETTING_STARTED.md
@@ -438,6 +454,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Real adversarial tests exercise filesystem/credential/state isolation, denied egress, scope/import abuse, resource bounds, surviving subprocesses, failure cleanup and runtime identity reconciliation; mandatory cases cannot skip or claim success on unavailable enforcement.
 - Native and sandbox mode regressions, conformance and hosted quality gates pass without weakened coverage/security checks; sandbox failure never falls back to native.
 - Public configuration admission is enabled only after the complete candidate integration is qualified. Documentation distinguishes demonstrated runtime isolation and fixture-harness coverage from separately required live authenticated harness qualification.
+- Extend the existing coding-guest-kvm CI job while preserving its native real-VM coverage. Before admitting combined execution, exercise real rootless coding sandboxes and KVM guests with both adapter harnesses, unimported edits, an offline refusal, a corrected pass, independent VERIFY failure and interrupted cleanup. Neither isolation boundary can be simulated or skipped. Prove ordinary sandbox operation without KVM separately.
 
 ### Allowed Paths
 - src/**
@@ -484,6 +501,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - Verify matching package metadata and runtime version, document the sandbox changes and refresh the lockfile if necessary; preserve the native and real sandbox qualification gates. Roadmap completion does not require a package version bump or a release candidate.
 - Document supported sandbox prerequisites and configuration, installation and explicit upgrade independently of the pinned native orchestrator, recovery/rollback, remaining live-authentication qualification limits and maintainer release actions.
 - Build the wheel and source distribution and qualify independent installation of each, including CLI entry points, packaged resources and version consistency, through the existing quality job and release procedure; do not create or move a Git release tag.
+- Check installed setup help, read-only probe diagnostics and packaged guest resources in both distributions. Document which combinations passed real qualification, how to run without KVM and why a probe pass cannot satisfy independent VERIFY.
 
 ### Allowed Paths
 - src/**
@@ -493,6 +511,7 @@ Implement within [Sandbox architecture](../../SANDBOX_ARCHITECTURE.md), especial
 - uv.lock
 - README.md
 - docs/ARCHITECTURE.md
+- docs/CODING_HOST_CHECKS.md
 - docs/CONFIGURATION.md
 - docs/DIAGNOSTICS.md
 - docs/GETTING_STARTED.md

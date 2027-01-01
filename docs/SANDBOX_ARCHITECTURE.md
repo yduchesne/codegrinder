@@ -431,7 +431,58 @@ fixtures, without dependencies on any external product's source tree,
 test suite or environment-variable conventions. Preserve pinned service
 behavior, actual test execution, coverage and fixture failure semantics.
 Never use production services.
-Arbitrary nested Podman and VM-local container engines are deferred.
+Arbitrary nested Podman and general VM-based sandbox providers remain
+deferred. The development probe below has its own guest-local Podman,
+separate from the coding sandbox.
+
+### Development checks from a sandboxed coding attempt
+
+The [native development check protocol](CODING_HOST_CHECKS.md) lets the
+orchestrator run an approved command in an offline disposable VM. This
+section specifies the **planned sandbox integration**. Ordinary sandbox
+operation needs no KVM. The probe VM has its own kernel and container
+store. Keeping the VM outside the coding sandbox preserves the sandbox's
+device, mount, credential and network restrictions. Even if the host user
+can open `/dev/kvm`, the sandboxed agent must be unable to open it,
+control QEMU, write the guest cache, manage host containers or request
+arbitrary host commands.
+
+1. At startup the trusted controller checks the selected policy, supported
+   combination, exact repeatable declarations and any fixture conflicts.
+   Host preparation requires explicit installation authority. Only the
+   separate `grind setup --coding-host-check` command can ask for sudo
+   authentication. No agent request grants permission to install tools.
+2. In CODE or CODE_FIXUP, accept only a verified terminal request for an
+   approved index. The SandboxManager establishes workload quiescence
+   before collection. The WorkspaceManager validates the entire candidate
+   against the admitted baseline and Allowed Paths, including files outside
+   the requested roots. Pin the candidate and the approved source subset
+   separately. The authoritative worktree may still lack the latest edits.
+   Never use it as a substitute or mount a live sandbox into the guest.
+3. The orchestrator binds the request to the PR, Step Attempt, turn,
+   policy, command, guest image and source digest. The online provisioning
+   boot receives no candidate files or credentials. Run the fixed command
+   in a fresh offline snapshot as an unprivileged user. Apply independent
+   time, resource and output bounds. Never forward the coding environment
+   or give the guest a way to import changes.
+4. Prove guest termination and cleanup, validate the result protocol and
+   store the receipt outside both workloads. Treat all guest observations
+   as untrusted. Resume from the same validated edits with bounded
+   feedback, using the admitted adapter, attempt and remaining deadline.
+   A repeated index requires changed probe inputs. No intermediate yield
+   can finalize a coding result or replenish the request budget.
+5. Independent VERIFY still requires its own fresh environment and the
+   complete ordered roster. A command needing a property of the physical
+   host cannot be satisfied by a development probe. Reject incompatible
+   requirements before execution. Sandbox mode never authorizes a native
+   escape for a host-only check.
+
+Journal the sandbox, guest and candidate with separate ownership evidence.
+Record provisioning and launch intent before side effects. Recovery must
+reconcile both workloads and the exact candidate before continuation.
+Uncertain activity, ambiguous import or missing cleanup evidence blocks
+replay. Preserve the native distinction between a proven preparation failure
+before any request ran and an unresolved probe.
 
 ## 12. Persistence, recovery and diagnostics
 
@@ -470,7 +521,7 @@ grind run --roadmap docs/roadmap/sandbox/ROADMAP.md --merge-mode auto
 
 Use the same operator-selected configuration for both commands if needed.
 Enable repository auto-merge and squash availability and satisfy protection
-rules and the required quality check before unattended execution. Never
+rules and both required CI checks before unattended execution. Never
 bypass those gates. The roadmap and this document are operator-owned,
 outside implementation PR Allowed Paths. Use a deliberately selected
 authoring guide or the executing version's normal guide lookup.
@@ -520,6 +571,25 @@ and isolated CI resources. Verify real boundary denials, process-tree
 termination, resource enforcement, egress, safe import, state and
 credential isolation, and crash-window recovery. Mock tests alone are
 insufficient; a broken fixture is a failure, not a pass.
+
+### Qualifying the optional probe handoff
+
+The separate `coding-guest-kvm` CI job exercises the installed native
+probe implementation on real KVM. Preserve its cold provisioning, reuse,
+fresh overlay, offline Podman, result and cleanup checks. This job alone
+cannot demonstrate the future sandbox handoff.
+
+S10 must also prove the combined mode on a KVM-capable runner before
+enabling it. Use a self-contained repository and real Podman coding
+sandboxes with deterministic Pi and Codex harnesses. Establish that an
+edit present only in a sandbox reaches the guest and survives a
+continuation, that unselected files and synthetic credentials stay out,
+and that the next probe starts clean. Require a refusal, a corrected pass
+and an independent verification failure that still blocks publication.
+Exercise interruption and reconcile both runtimes. Fail incomplete,
+skipped or simulated runtime cases. Preserve the mandatory Podman-only
+suite and demonstrate that a sandbox without development probes never
+requires KVM. Refuse unsupported combinations explicitly.
 
 ### Activation, packaging and operator handoff
 

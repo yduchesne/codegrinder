@@ -353,6 +353,10 @@ def test_offline_smoke_is_required_before_publish(monkeypatch, tmp_path, tool, s
             (cwd / "guest.raw").write_bytes(b"private guest")
         if "-nic" in args:
             assert "user,model=virtio-net-pci" in args
+            assert "type=1,serial=ds=nocloud" in args and "order=c,strict=on" in args
+            assert "file=seed.img,format=raw,media=cdrom,readonly=on" in args
+            assert "vmx=off" in vm.CPU and "svm=off" in vm.CPU
+            assert args[args.index("-cpu")+1] == vm.CPU
             assert set(kw["env"]) == {"PATH", "HOME", "TMPDIR"}
             assert kw["start_new_session"] and kw["stdin"] == subprocess.DEVNULL
             if stage != "bootstrap":

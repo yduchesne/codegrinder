@@ -120,6 +120,26 @@ and image lookups before atomic publication. Preparation is bounded by
 45 minutes and the remaining coding deadline. If a tool disappears later,
 the workflow stops without trying to install anything mid-run.
 
+## How CI checks the probe VM
+
+The `coding-guest-kvm` job runs on its own disposable Ubuntu runner.
+It prepares the host twice to exercise idempotence, then runs
+`scripts/qualify-coding-guest.py` with a private, empty cache. It requires
+real hardware acceleration, a verified Ubuntu image, rootless Podman
+and the pinned public fixture image. Missing prerequisites fail the job.
+
+The controller boots two fresh offline snapshots from one verified image.
+A controlled refusal must return a valid failure report. After the test
+changes the selected input, a second request must pass. Each request
+checks the read-only source, excluded files, missing host environment,
+absence of external interfaces and container cleanup. A marker written
+in the guest home on the first run must be absent on the second.
+
+This test covers the VM and result collection used for coding probes.
+It does not require a model account or the planned coding sandbox.
+A successful CI run cannot qualify the operator's own host. Use
+`grind explain -c coding-host-check -d` to inspect local prerequisites.
+
 ## Optional custom guest
 
 Use a trusted Codegrinder checkout on a patched x86-64 Linux host. The
@@ -306,7 +326,7 @@ event or the saved `development_stop` field before retrying.
 | `HOST_CHECK_SIGNATURE_INVALID` or `HOST_CHECK_SIGNER_MISMATCH` | Verify access to the Ubuntu release manifest and signing key. Keep signature verification enabled. |
 | `HOST_CHECK_GUEST_BOOTSTRAP_FAILED` | The provisioning boot did not finish installing tools and pulling approved images. Check network access, available space and public digest pins. |
 | `HOST_CHECK_GUEST_SMOKE_INCOMPLETE` or `HOST_CHECK_GUEST_SMOKE_FAILED` | Check the approved image names, offline lookup, guest user and rootless Podman requirements. The guest was never published. |
-| `HOST_CHECK_SETUP_TIMEOUT` | Check the remaining coding deadline, download access and available host resources. |
+| `HOST_CHECK_SETUP_TIMEOUT` | Check the remaining coding deadline and the last reported boot observations. A stop at `packages` or `pull` calls for checking guest access to package servers or the registry. |
 
 If preparation failed before any check ran, use ordinary `grind run`
 after fixing the reported problem. Keep the
