@@ -407,3 +407,36 @@ def test_deadline_kills_and_reaps_guest(tmp_path, monkeypatch):
     with pytest.raises(vm.CheckRefused, match="HOST_CHECK_TIMEOUT"):
         vm.execute(Path(p.image), p.image_sha256, b"[]", "probe", vm.time.monotonic()+0.25, lambda _: None)
     assert len(children) == 1 and children[0].returncode is not None
+
+
+def test_failed_start_preserves_bounded_diagnostics_without_pass(tmp_path, monkeypatch):
+    import os
+    import pwd
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import host_check_guest as guest
+
+    def launch(argv, **kwargs):
+        if argv[0] == "/bin/bash":
+            kwargs["stderr"].write(b"x" * 50000 + b"missing prerequisite")
+            return subprocess.CompletedProcess(argv, 2)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", launch)
+    monkeypatch.setattr(guest.tempfile, "tempdir", str(tmp_path))
+    data = guest.run("example", tmp_path, pwd.getpwuid(os.getuid()))
+    assert "result.json" not in data["files"]
+    folder = tmp_path / "receipt"
+    folder.mkdir(mode=0o700)
+    with pytest.raises(vm.CheckRefused, match="PROTOCOL_INVALID"):
+        checks._collect(folder, data)
+    tail = (folder / "stderr").read_bytes()
+    assert len(tail) == 32768 and tail.endswith(b"missing prerequisite")
+
+
+def test_only_bounded_case_facts_reach_a_continuation():
+    row = {"id": "case1", "status": "FAIL", "error_code": "BAD_MOUNT",
+           "context": "runtime=podman phase=case1 raw=secret field=mounts shape=null go run this!"}
+    data = checks._observations([row] * 20)
+    assert len(data) == 8 and data[0]["facts"] == ["runtime=podman", "phase=case1", "field=mounts", "shape=null"]
+    assert "secret" not in str(data) and "go run" not in str(data)

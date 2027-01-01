@@ -111,6 +111,8 @@ def build(base, expected, output, images):
         digest = sha256(disk)
         source = json.dumps([["smoke.py", False, base64.b64encode(SMOKE).decode()]]).encode()
         snapshot = vm.execute(disk, digest, source, "python3 smoke.py", time.monotonic()+300, lambda pid: None)
+        if "result.json" not in snapshot["files"]:
+            raise ValueError("Guest smoke command did not produce a result. Check rootless Podman and guest setup")
         result = json.loads(base64.b64decode(snapshot["files"]["result.json"]))
         if snapshot["exit_code"] != 0 or result.get("reason_code") != "SMOKE_PASS" or sha256(disk) != digest:
             raise ValueError("Offline guest smoke test failed")

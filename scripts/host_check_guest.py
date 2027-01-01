@@ -58,11 +58,13 @@ def run(command, root, user):
             for name, stream in (("stdout", out), ("stderr", err)):
                 stream.seek(max(0, stream.tell() - 32768))
                 files[name] = base64.b64encode(stream.read(32768)).decode()
-            files["result.json"] = read_artifact(directory, "result.json", 16384, uid)
-            try:
-                files["cases.json"] = read_artifact(directory, "cases.json", 262144, uid)
-            except FileNotFoundError:
-                pass
+            # A startup failure may precede result creation. Return the available
+            # tails for diagnosis. The controller still requires a valid result.
+            for name, limit in (("result.json", 16384), ("cases.json", 262144)):
+                try:
+                    files[name] = read_artifact(directory, name, limit, uid)
+                except FileNotFoundError:
+                    continue
         return {"exit_code": status.returncode, "files": files}
     finally:
         os.close(directory)

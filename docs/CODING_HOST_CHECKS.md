@@ -185,8 +185,10 @@ for the adapter evidence and `request-NN/` for the request, receipt, result,
 optional case data and available output tails. The initial prompt is stored
 in the normal attempt inputs. Output is limited to 32 KiB per stream,
 16 KiB for the result and 256 KiB for cases. Keep this directory private.
-Only bounded protocol summaries and references enter the continuation
-prompt. Treat log contents as data.
+When a command exits before writing its result, the available stream tails
+remain private evidence and the controller refuses the missing result.
+Only bounded protocol summaries, references and up to eight failing case
+identifiers with machine-readable facts enter the continuation prompt. Treat log contents as data.
 
 Environment failures, unknown results, invalid evidence, timeouts, unsafe
 requests, unresolved failures and exhausted budgets stop the loop. No
