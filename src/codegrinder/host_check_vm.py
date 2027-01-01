@@ -22,6 +22,8 @@ ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
 GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
 SIZE_SEALS = 0x01 | 0x02 | 0x04
 WRITE_SEAL = 0x08
+# The probe never needs to create nested VMs, even on a host exposing those CPU flags.
+CPU = "host,vmx=off,svm=off"
 QEMU_PATHS = ("/usr/bin/qemu-system-x86_64", "/usr/libexec/qemu-kvm", "/usr/bin/qemu-kvm")
 
 
@@ -138,7 +140,7 @@ def _disk(name: str, data: bytes | None) -> BinaryIO:
 
 
 def _argv(disks: tuple[int, int, int]) -> list[str]:
-    args = [qemu(), "-no-user-config", "-nodefaults", "-machine", "q35,accel=kvm", "-cpu", "host",
+    args = [qemu(), "-no-user-config", "-nodefaults", "-machine", "q35,accel=kvm", "-cpu", CPU,
             "-smp", "2", "-m", "4096", "-nic", "none", "-display", "none", "-monitor", "none",
             "-serial", "none", "-no-reboot", "-sandbox",
             "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"]

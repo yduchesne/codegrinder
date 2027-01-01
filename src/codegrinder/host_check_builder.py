@@ -32,22 +32,30 @@ WantedBy=multi-user.target
 """
 BOOTSTRAP = """#!/bin/bash
 set -euo pipefail
+trap 'sync; systemctl --no-block poweroff' EXIT
+phase() { echo "GRIND_BOOT_$1" > /dev/ttyS0; }
+phase PACKAGES
 export DEBIAN_FRONTEND=noninteractive
-apt-get -o Acquire::Retries=3 update
+export NEEDRESTART_MODE=a
+apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
 apt-get -y install podman uidmap crun fuse-overlayfs slirp4netns dbus-user-session
+phase USER
 grep -q '^grind:' /etc/subuid
 grep -q '^grind:' /etc/subgid
 loginctl enable-linger grind
 uid=$(id -u grind)
 systemctl start "user@$uid.service"
+phase PULL
 for ref in "$@"; do
     runuser -u grind -- env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" podman pull "$ref"
 done
+phase SERVICES
 systemctl enable grind-check.service
 systemctl mask systemd-networkd-wait-online.service
 touch /etc/cloud/cloud-init.disabled
 printf 'READY' | dd of=/dev/disk/by-id/virtio-grind-ready conv=fsync
 sync
+phase READY
 """
 SMOKE = b'''import json, os, pathlib, subprocess
 assert os.getuid() != 0
@@ -115,13 +123,35 @@ def _seed_disk(folder: Path, deadline: float) -> None:
     exe = deps.tool("seed")
     if not exe:
         raise vm.CheckRefused("HOST_CHECK_SEED_TOOL_MISSING")
+    (folder / "meta-data").write_text("instance-id: codegrinder-guest\nlocal-hostname: coding-guest\n")
     if exe == "/usr/bin/cloud-localds":
-        command = [exe, "seed.img", "user-data"]
+        command = [exe, "seed.img", "user-data", "meta-data"]
     else:
-        (folder / "meta-data").write_text("instance-id: codegrinder-guest\n")
         command = [exe, *(["-as", "mkisofs"] if exe.endswith("/xorriso") else []),
                    "-o", "seed.img", "-V", "cidata", "-J", "-R", "user-data", "meta-data"]
     subprocess.run(command, cwd=folder, check=True, timeout=deps.seconds_left(deadline, 60))
+
+
+def _boot_status(folder: Path) -> None:
+    # Report only fixed observations. Never forward raw serial data to the workflow.
+    try:
+        with (folder / "provision.log").open("rb") as log:
+            log.seek(max(0, os.fstat(log.fileno()).st_size - 262144))
+            tail = log.read(262144)
+    except OSError:
+        tail = b""
+    markers = {
+        b"Linux version": "kernel", b"cloud-init": "cloud-init", b"DataSourceNoCloud": "seed",
+        b"Kernel panic": "panic", b"emergency mode": "emergency", b"login:": "login",
+        b"Failed to": "service-failure", b"Temporary failure resolving": "dns-failure",
+        b"Unable to locate package": "package-missing", b"Failed to fetch": "fetch-failure",
+        b"Connection timed out": "network-timeout", b"Could not connect": "connection-failed",
+        b"GRIND_BOOT_PACKAGES": "packages", b"GRIND_BOOT_USER": "user",
+        b"GRIND_BOOT_PULL": "pull", b"GRIND_BOOT_SERVICES": "services", b"GRIND_BOOT_READY": "ready",
+    }
+    observations = ",".join(value for marker, value in markers.items() if marker in tail)
+    print(f"Guest boot observations {observations or 'none'} (serial bytes examined {len(tail)})",
+          file=sys.stderr, flush=True)
 
 
 def build(base, expected, output, images, *, deadline=None, managed=False):
@@ -143,17 +173,23 @@ def build(base, expected, output, images, *, deadline=None, managed=False):
         # Only this provisioning boot uses networking. No candidate or check command is supplied.
         # Use a private serial log in managed mode, never the workflow terminal.
         serial = "file:provision.log" if managed else "stdio"
-        subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("host_check_launch.py")),
-                        str(os.getpid()), vm.qemu(), "-no-user-config", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "2", "-m", "4096",
-                        "-no-reboot", "-display", "none", "-serial", serial, "-monitor", "none",
-                        "-nic", "user,model=virtio-net-pci",
-                        "-drive", "file=guest.raw,format=raw,if=virtio",
-                        "-drive", "file=seed.img,format=raw,if=virtio,readonly=on",
-                        "-drive", "file=ready.raw,format=raw,if=none,id=ready",
-                        "-device", "virtio-blk-pci,drive=ready,serial=grind-ready"],
-                       cwd=folder, timeout=deps.seconds_left(deadline, 1800), check=True,
-                       env={"PATH": "/usr/bin:/bin", "HOME": str(folder), "TMPDIR": str(folder)},
-                       stdin=subprocess.DEVNULL, start_new_session=managed)
+        try:
+            subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("host_check_launch.py")),
+                            str(os.getpid()), vm.qemu(), "-no-user-config", "-machine", "q35,accel=kvm", "-cpu", vm.CPU, "-smp", "2", "-m", "4096",
+                            "-no-reboot", "-display", "none", "-serial", serial, "-monitor", "none",
+                            "-nic", "user,model=virtio-net-pci", "-boot", "order=c,strict=on",
+                            "-smbios", "type=1,serial=ds=nocloud",
+                            "-device", "virtio-rng-pci",
+                            "-drive", "file=guest.raw,format=raw,if=virtio",
+                            "-drive", "file=seed.img,format=raw,media=cdrom,readonly=on",
+                            "-drive", "file=ready.raw,format=raw,if=none,id=ready",
+                            "-device", "virtio-blk-pci,drive=ready,serial=grind-ready"],
+                           cwd=folder, timeout=deps.seconds_left(deadline, 1800), check=True,
+                           env={"PATH": "/usr/bin:/bin", "HOME": str(folder), "TMPDIR": str(folder)},
+                           stdin=subprocess.DEVNULL, start_new_session=managed)
+        finally:
+            if managed:
+                _boot_status(folder)
         if (folder / "ready.raw").read_bytes()[:5] != b"READY":
             raise vm.CheckRefused("HOST_CHECK_GUEST_BOOTSTRAP_FAILED")
         disk.chmod(0o400)
@@ -161,6 +197,7 @@ def build(base, expected, output, images, *, deadline=None, managed=False):
         refs = json.dumps(preloads(images)).encode()
         source = json.dumps([["smoke.py", False, base64.b64encode(SMOKE).decode()],
                              ["images.json", False, base64.b64encode(refs).decode()]]).encode()
+        print("Starting offline Podman smoke test", file=sys.stderr, flush=True)
         snapshot = vm.execute(disk, digest, source, "python3 smoke.py", min(deadline, time.monotonic()+300), lambda pid: None)
         if "result.json" not in snapshot["files"]:
             raise vm.CheckRefused("HOST_CHECK_GUEST_SMOKE_INCOMPLETE")

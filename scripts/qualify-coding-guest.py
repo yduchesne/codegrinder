@@ -60,9 +60,9 @@ def qualify(folder: Path) -> None:
     (repo / "unselected").write_text("excluded")
     (source / "main.py").write_text(PROBE)
     (source / "image").write_text(IMAGE)
-    deadline = time.monotonic() + 2100
+    deadline = time.monotonic() + 900
     managed_guest.startup((IMAGE,), False, repo=repo, state_dir=state)
-    image, digest = managed_guest.ensure((IMAGE,), deadline, repo=repo, state_dir=state)
+    image, digest = managed_guest.ensure((IMAGE,), time.monotonic() + 600, repo=repo, state_dir=state)
     cold = image.stat()
     for number, expected in enumerate(("TEST_FAILURE", "PASS"), 1):
         print(f"KVM probe {number} expects {expected}", flush=True)

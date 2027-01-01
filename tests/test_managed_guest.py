@@ -398,3 +398,12 @@ def test_documented_policy_loads(tmp_path):
     for name in ("INSTALLATION", "GETTING_STARTED", "TROUBLESHOOTING", "DIAGNOSTICS", "CONFIGURATION"):
         text = (root / f"docs/{name}.md").read_text()
         assert "grind setup --coding-host-check" in text and "grind explain -c coding-host-check" in text
+
+
+def test_boot_diagnostics_are_bounded_and_do_not_echo_serial_data(tmp_path, capsys):
+    log = tmp_path / "provision.log"
+    log.write_bytes(b"Kernel panic" + b"x" * 300000 + b"GRIND_BOOT_PULL\nprivate-content\n")
+    builder._boot_status(tmp_path)
+    message = capsys.readouterr().err
+    assert "pull" in message and "262144" in message
+    assert "private-content" not in message and "panic" not in message
