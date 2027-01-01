@@ -304,6 +304,8 @@ The host must expose KVM. Only setup can install packages or invoke sudo.
 No manual image download is required. A previous invocation-scoped approval
 does not grant continuing access. Run setup once after upgrading.
 
+Setup also creates or repairs the [QEMU resource profile](CODING_HOST_CHECKS.md#qemu-resource-profile).
+Repeating it preserves a valid checkout grant and current limits.
 Normal `run` and `resume` check prerequisites before recovery or agent work.
 Use `--skip-coding-host-checks` for one invocation if needed. See
 [managed guest setup](CODING_HOST_CHECKS.md) for eligibility, deployment

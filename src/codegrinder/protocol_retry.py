@@ -140,6 +140,9 @@ def validate_failed_invocation(orch: Any, pid: str, step: str) -> dict:
     if step == "code" and stage in ("CODE", "CODE_FIXUP"):
         if code in ("PI_TIMEOUT", "PROVIDER_CREDIT_EXHAUSTED", "CODING_HOST_SETUP_FAILED"):
             categories = {"ENVIRONMENT"}
+        elif code == "CODING_HOST_CHECK_STOPPED" and record.get("development_stop") == "HOST_CHECK_GUEST_FAILED":
+            # Existing failure journals used PROTOCOL. Admission still checks the pinned guest receipt.
+            categories.add("ENVIRONMENT")
         elif code == "CODEX_CODING_TIMEOUT":
             categories.add("ENVIRONMENT")
     if (result.attempt_id != aid or result.stage != stage or result.step != step

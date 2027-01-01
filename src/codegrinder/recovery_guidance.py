@@ -279,6 +279,11 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "Run again to continue the saved provider wait. Preserve state and the worktree.",
                             pid, stage, "PENDING (provider availability and normal recovery checks required)")
     if probe_recovery.candidate(entry):
+        if entry["execution"]["development_stop"] == "HOST_CHECK_GUEST_FAILED":
+            return RecoveryHint("investigate", "PROBE_INVESTIGATION_PENDING",
+                                "The probe VM failed. Check the QEMU profile with grind explain -c coding-host-checks -d. "
+                                "Resume for read-only BLOCKER investigation without a correction file.",
+                                pid, stage, "PENDING (live probe evidence and budgets required)")
         return RecoveryHint("investigate", "PROBE_INVESTIGATION_PENDING",
                             "Check coding.host_checks.additional_sources for omitted repository dependencies. "
                             "Resume for read-only BLOCKER investigation of the saved guest failure.",
@@ -554,7 +559,7 @@ def infer_resume_pr(state: dict | None, *, ci: bool = False) -> str:
 
 def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryHint:
     """Explain refusals without advertising an action the same live check rejected."""
-    if code.startswith("HOST_CHECK_AUTHORIZATION_") or code in (
+    if code.startswith(("HOST_CHECK_AUTHORIZATION_", "HOST_CHECK_PROFILE_")) or code in (
         "HOST_CHECK_PREFLIGHT_FAILED", "HOST_CHECK_ADMIN_AUTH_REQUIRED", "HOST_CHECK_ADMIN_APPROVAL_REQUIRED",
         "HOST_CHECK_HOST_INSTALL_FAILED", "HOST_CHECK_SUDO_UNAVAILABLE",
     ):

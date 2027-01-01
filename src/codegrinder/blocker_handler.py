@@ -564,7 +564,7 @@ def execute(orch: Any, pr: dict, wt: Path) -> None:
         )
     if is_probe:
         plan, _ = orch._active_plan(pid, sources)
-        review_context = "\n" + probe_recovery.RULES + f"\nFrozen plan: {orch.artifact(pid) / plan}"
+        review_context = "\n" + probe_recovery.rules(facts) + f"\nFrozen plan: {orch.artifact(pid) / plan}"
     elif empty_diff:
         plan, _ = orch._active_plan(pid, sources)
         orch._review_coding_report(pid, sources, revision=context["fixups"])
@@ -847,7 +847,7 @@ def _corrective_feedback(orch: Any, pid: str, source: dict, event: dict,
         return (f"Interrupted {source['stage']} after guest probe in {source['id']}.", [{
             "id": f"PROBE-{facts['index']}", "severity": "high", "file": "<coding probe>",
             "description": facts["stop"], "evidence": facts, "blocker_attempt": event["attempt_id"],
-            "required_fix": probe_recovery.RULES + "\nIndependently assess the proposal and revise the plan.\n"
+            "required_fix": probe_recovery.rules(facts) + "\nIndependently assess the proposal and revise the plan.\n"
                             + (correction if correction is not None else decision["resolution_prompt"]),
         }])
     pr = selected_pr(orch.config, orch.state, pid)

@@ -188,6 +188,7 @@ def validate(roles: tuple[str, ...]) -> None:
     missing = [_LABELS[role] for role in roles if tool(role) is None]
     if missing:
         raise vm.CheckRefused("HOST_CHECK_PREREQUISITE_UNAVAILABLE: Missing " + ", ".join(missing) + ". " + RETRY)
+    vm.check_limits(provisioning="convert" in roles)
     vm.preflight()
 
 

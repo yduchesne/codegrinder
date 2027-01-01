@@ -62,9 +62,9 @@ def parser() -> argparse.ArgumentParser:
                                              "Only this command can ask for a sudo password.")
     operation = setup.add_mutually_exclusive_group(required=True)
     operation.add_argument("--coding-host-checks", "--coding-host-check", action="store_true",
-                           help="Authorize this checkout and prepare missing host tools. No guest build.")
+                           help="Authorize this checkout, prepare tools and set or repair the QEMU resource profile. No guest build.")
     operation.add_argument("--revoke-coding-host-checks", action="store_true",
-                           help="Remove this checkout's authorization, keeping tools and workflow state.")
+                           help="Remove the checkout grant and QEMU profile, keeping tools and workflow state.")
     setup.add_argument("--yes", action="store_true", help="Authorize without prompts. Only use noninteractive sudo.")
     setup.add_argument("--no-install", action="store_true",
                        help="Validate preinstalled prerequisites. Never install, change device access or use sudo.")

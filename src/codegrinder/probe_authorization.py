@@ -11,7 +11,8 @@ import stat
 import sys
 
 from . import host_check_deps as deps, host_check_vm as vm, managed_guest
-from .atomic_store import atomic_json
+from .atomic_store import atomic_json, _json_bytes
+from .host_check_launch import profile
 
 SETUP = "grind setup --coding-host-checks"
 WARNING = ("This repository requires the coding agent to run host-level checks securely in a sandboxed VM. "
@@ -62,10 +63,35 @@ def status(repo: Path) -> str:
     return "AUTHORIZED"
 
 
+def profile_path(repo: Path) -> Path:
+    return location(repo).with_name("coding-host-profile.json")
+
+
+def profile_status(repo: Path) -> str:
+    path = profile_path(repo)
+    try:
+        _private(path.parent)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or info.st_mode & 0o077 or info.st_size > 4096):
+                return "INVALID"
+            expected = _json_bytes({"repository_id": path.parent.name, "profile": profile()})
+            return "READY" if stream.read(4097) == expected else "STALE"
+    except FileNotFoundError:
+        return "MISSING"
+    except (OSError, ValueError):
+        return "INVALID"
+
+
 def require(repo: Path) -> None:
     state = status(repo)
     if state != "AUTHORIZED":
         raise vm.CheckRefused(f"HOST_CHECK_AUTHORIZATION_{state}: {WARNING} Run {SETUP}. {BYPASS}")
+    readiness = profile_status(repo)
+    if readiness != "READY":
+        raise vm.CheckRefused(f"HOST_CHECK_PROFILE_{readiness}: The saved QEMU resource profile is "
+                              f"{readiness.lower()}. Run {SETUP} to refresh it. {BYPASS}")
 
 
 def setup(repo: Path, *, yes: bool, no_install: bool, revoke: bool) -> None:
@@ -82,6 +108,7 @@ def setup(repo: Path, *, yes: bool, no_install: bool, revoke: bool) -> None:
             raise vm.CheckRefused("HOST_CHECK_SETUP_BUSY: Wait for the other setup to finish and retry.") from exc
         if revoke:
             path.unlink(missing_ok=True)
+            profile_path(repo).unlink(missing_ok=True)
             os.fsync(fd)
             print("Repository coding host check authorization revoked. Installed tools and workflow state retained.")
             return
@@ -104,8 +131,12 @@ def setup(repo: Path, *, yes: bool, no_install: bool, revoke: bool) -> None:
         if not no_install:
             deps.setup(actions, interactive=terminal)
         managed_guest.check_resources(repo)
+        if profile_status(repo) != "READY":
+            atomic_json(profile_path(repo), {"repository_id": path.parent.name, "profile": profile()})
         if not granted:
             atomic_json(path, {**_grant(path), "authorized_at": datetime.now(timezone.utc).isoformat()})
+        require(repo)
         print("KVM prerequisites ready. Coding host checks authorized for this repository.")
+        print("QEMU resource profile ready for this checkout.")
     finally:
         os.close(fd)

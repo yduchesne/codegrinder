@@ -124,6 +124,49 @@ runner checks the exact recipe, file ownership and integrity and checks KVM
 user memory support without creating a VM. A missing guest is normal. For a damaged cache, inspect the
 reported files and move the affected entry aside while no runner is using it.
 
+## QEMU resource profile
+
+Run `grind setup --coding-host-checks` once after upgrading an existing
+checkout. It checks the host and saves the versioned limits for the probe
+VM in a private `coding-host-profile.json` next to the checkout grant.
+A valid authorization carries over. Setup is idempotent. It repairs a
+missing, outdated or invalid profile and leaves a healthy profile and grant
+untouched. This also works with `--no-install` on a prepared host.
+Revocation removes both records. Never edit them by hand.
+
+Codegrinder applies the profile to each QEMU child at launch, including
+provisioning, offline smoke tests and requests using cached images. There
+is no change to your shell, service configuration or system limits.
+No roadmap, TOML or guest rebuild is needed to pick up the profile.
+
+| Version 1 setting | Purpose |
+| --- | --- |
+| 2 vCPUs and 4 GiB guest RAM | Fixed size for the probe workload |
+| 8 GiB virtual address space | Bounds the QEMU process, including guest mappings, allocator reservations and thread stacks |
+| 4 glibc allocation arenas | Limits virtual memory reserved by parallel allocations on many-core hosts |
+| 8 main-loop I/O workers | Bounds concurrent disk workers, separate from vCPU and other QEMU threads |
+| 8 MiB stack limit | Sets the default stack budget for new threads |
+
+A host can have free RAM and still run out of virtual address space for
+another worker. The profile bounds those reservations while preserving
+the existing VM ceiling. Codegrinder uses fixed, tested settings across
+hosts. It never increases the ceiling in response to a crash.
+
+Setup and eligible `run` and `resume` invocations query QEMU for
+`main-loop` support with `thread-pool-max` without starting a VM.
+They check inherited hard limits for address space, stack, CPU time
+(1,200 seconds) and file size (10 GiB for setup or provisioning, 2 GiB
+for a cached guest). They also check the process limit and visible
+cgroup v2 task headroom against a minimum of 11 tasks for the main thread,
+vCPUs and disk workers. Other threads need additional room. These are
+early warnings of an incompatible environment, never reservations.
+
+| If startup stops with | Operator action |
+| --- | --- |
+| `HOST_CHECK_PROFILE_MISSING`, `HOST_CHECK_PROFILE_STALE` or `HOST_CHECK_PROFILE_INVALID` | Rerun `grind setup --coding-host-checks` as the checkout owner. Inspect the profile status and path with `grind explain -c coding-host-checks -d`. |
+| `HOST_CHECK_LIMIT_LOW` or `HOST_CHECK_TASK_LIMIT_LOW` | Check the named limit in the session or service running Codegrinder. Free task slots or ask the administrator for sufficient capacity and retry from that environment. |
+| `HOST_CHECK_QEMU_POOL_UNSUPPORTED` or `HOST_CHECK_QEMU_QUERY_FAILED` | Check the system QEMU package for the reported capability, update it if necessary and repeat setup. |
+
 ## What qualifies automatically
 
 For example, this fixture-free PR check can provide earlier feedback.
@@ -263,6 +306,11 @@ checks the read-only source, excluded files, missing host environment,
 absence of external interfaces and container cleanup. A marker written
 in the guest home on the first run must be absent on the second.
 
+Each boot exercises concurrent disk writes, flushes and readback under
+memory pressure. CI checks the recorded profile and sampled high-water
+marks and requires at least 128 MiB of virtual address space to spare
+in this workload.
+
 This test covers the VM and result collection used for coding probes.
 It does not require a model account or the planned coding sandbox.
 A successful CI run cannot qualify the operator's own host. Use
@@ -329,6 +377,24 @@ Only bounded protocol summaries, references and up to eight failing case
 identifiers with machine-readable facts enter the continuation prompt. Treat log contents as data.
 
 ## Resume a stopped coding probe
+
+`HOST_CHECK_GUEST_FAILED` means QEMU exited unsuccessfully before
+Codegrinder obtained a guest verdict. A negative return code indicates
+a signal. For example, `-6` means SIGABRT. It cannot establish the cause
+on its own. New `receipt.json` records include the profile, exit status,
+bounded observations, sampled thread count and virtual and resident
+high-water marks in KiB. Missing samples appear as `null`. On a failed
+exit, up to 8 KiB of QEMU stderr may be pinned separately in
+`qemu.stderr`. Keep this file private. The controller sends only
+structured facts to the investigation.
+
+For a stop saved before the profile upgrade, run setup and follow the
+`PROBE_INVESTIGATION_PENDING` instructions below. Earlier receipts can
+have an empty file list, no QEMU measurements and a `PROTOCOL` category.
+New guest exits use `ENVIRONMENT`. Both require verifiable termination
+and intact evidence. A launcher upgrade can justify completing interrupted
+work under the new profile. It never justifies weakening a project check.
+No configuration edit is needed for this recovery.
 
 A missing `result.json` now produces `HOST_CHECK_RESULT_MISSING`. Older
 versions reported `HOST_CHECK_PROTOCOL_INVALID` for both missing and

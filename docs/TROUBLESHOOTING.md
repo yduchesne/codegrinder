@@ -807,6 +807,14 @@ VERIFY gates and prior evidence. It cannot clear a recorded stop.
 For `CODING_HOST_SETUP_FAILED`, correct the guest preparation problem and
 use ordinary `run` with the same checkout and saved worktree.
 
+For a missing or outdated [QEMU resource profile](CODING_HOST_CHECKS.md#qemu-resource-profile),
+repeat `grind setup --coding-host-checks`. Setup preserves a valid grant.
+If a hard limit is too low, correct the account or service limit first.
+For `HOST_CHECK_GUEST_FAILED`, check the receipt's QEMU exit status,
+peak virtual memory and private stderr if present. Older receipts may lack
+these measurements. After setup, use the prompt-free investigation below
+when offered. No change to the project or TOML is required for a VM crash.
+
 For `CODING_HOST_CHECK_STOPPED`, inspect the development receipts.
 If the script failed before writing `result.json`, check whether it imports
 files outside its script directory. Add only the missing inputs under

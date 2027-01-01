@@ -96,7 +96,7 @@ exit 1""" if len(gates) == 9 else "true"]
     guest_calls = []
     tasks = []
 
-    def launch(image, digest, source, command, deadline, started):
+    def launch(image, digest, source, command, deadline, started, *, monitor):
         assert command == probe
         assert json.loads(source)[-1][0] == "src/FIX-B"
         guest_calls.append(source)
@@ -311,7 +311,7 @@ def test_codex_requests_and_stops(workflow, monkeypatch, tmp_path, kind):
     calls = []
     turns = []
 
-    def launch(image, digest, source, command, deadline, started):
+    def launch(image, digest, source, command, deadline, started, *, monitor):
         calls.append(command)
         guest_started(started)
         if kind == "timeout":
@@ -534,7 +534,8 @@ def test_prepare_before_interrupted_verify_recovery(workflow, monkeypatch, capsy
     assert events[-4:] == ["check-0", "check-1", "check-2", "check-3"]
 
 
-def test_promptless_probe_resume_with_added_sources_and_parked_parent(workflow, tmp_path, monkeypatch):
+@pytest.mark.parametrize("guest_abort", [False, True], ids=["legacy-import", "legacy-qemu"])
+def test_promptless_probe_resume_with_added_sources_and_parked_parent(workflow, tmp_path, monkeypatch, guest_abort):
     """Historical CODE_FIXUP receipt, dirty candidate, updated TOML and crash after mitigation."""
     from unittest.mock import patch
     from codegrinder import blocker_handler, probe_authorization, recovery_guidance, config
@@ -581,12 +582,23 @@ exit 1""" if len(gates) == 2 else "true"]
     monkeypatch.setattr(managed_guest, "startup", lambda *a, **kw: None)
     monkeypatch.setattr(managed_guest, "ensure", lambda *a, **kw: (tmp_path / "image", "a" * 64))
     workflow.context = replace(workflow.context, coding_host_scope=(pid,))
+    conf = tmp_path / "grind.toml"
+    conf.write_text('[steps.plan]\nmax_attempts=5\n[coding.host_checks]\nadditional_sources=["helpers/common.py", "helpers/nested.py"]\n')
+    settings = config.load_config(conf)
+    updated = replace(workflow.context, attempt_limits=settings.attempt_limits,
+                      coding_host_additional_sources=settings.coding_host_additional_sources,
+                      configuration_sha256=settings.sha256, configuration_definition_data=settings.definition_data,
+                      configuration_definition_sha256=settings.definition_sha256)
+    if guest_abort:
+        workflow.context = updated  # QEMU recovery requires no TOML or roadmap amendment.
     calls, turns = [], []
 
-    def guest(image, digest, source, command, deadline, started):
+    def guest(image, digest, source, command, deadline, started, *, monitor):
         calls.append([row[0] for row in json.loads(source)])
         guest_started(started)
         if len(calls) == 1:
+            if guest_abort:
+                raise vm.CheckRefused("HOST_CHECK_GUEST_FAILED")
             stream = b"secret raw traceback\nModuleNotFoundError: No module named 'common'\n"
             return {"exit_code": 1, "files": {"stderr": base64.b64encode(stream).decode()}}
         return reply()
@@ -611,35 +623,50 @@ exit 1""" if len(gates) == 2 else "true"]
             collect(folder, response)
         raise vm.CheckRefused("HOST_CHECK_PROTOCOL_INVALID")
 
+    original_execute = checks.execute
+
+    def old_controller(*args, **kwargs):
+        from codegrinder.step_results import StepExecutionError
+        try:
+            return original_execute(*args, **kwargs)
+        except StepExecutionError as exc:
+            if guest_abort:
+                assert exc.failure_category == "ENVIRONMENT"
+                raise StepExecutionError(checks.STOP, "PROTOCOL") from exc
+            raise
+
     with engine.single_runner(previous.state_dir), patch.object(checks, "_collect", legacy), \
-            patch.object(blocker_handler, "schedule", return_value=False):
+            patch.object(checks, "execute", old_controller), patch.object(blocker_handler, "schedule", return_value=False):
         stopped = workflow.worker()
         assert stopped.run(pr_id=pid) == 2
     entry = stopped.entry(pid)
     assert entry["stage"] == "STOPPED" and entry["execution"]["stage"] == "CODE_FIXUP"
-    assert entry["execution"]["development_stop"] == "HOST_CHECK_PROTOCOL_INVALID"
+    assert entry["execution"]["development_stop"] == (checks.GUEST_FAILED if guest_abort else "HOST_CHECK_PROTOCOL_INVALID")
+    assert entry["execution"]["step_result"]["failure_category"] == "PROTOCOL"
     assert recovery_guidance.infer_resume_pr(stopped.state) == pid
     assert recovery_guidance.workflow_hint(stopped.state, stopped.config["prs"]).command(
         ("--conf", "out/grind.toml")) == "grind resume --pr FIX-B --conf out/grind.toml"
     audit = stopped._attempt_path(pid, entry["execution"]["id"])
     saved = audit.read_bytes()
     counts = entry["step_attempt_counts"].copy()
-    conf = tmp_path / "grind.toml"
-    conf.write_text('[steps.plan]\nmax_attempts=5\n[coding.host_checks]\nadditional_sources=["helpers/common.py", "helpers/nested.py"]\n')
-    settings = config.load_config(conf)
-    workflow.context = replace(workflow.context, attempt_limits=settings.attempt_limits,
-                               coding_host_additional_sources=settings.coding_host_additional_sources,
-                               configuration_sha256=settings.sha256, configuration_definition_data=settings.definition_data,
-                               configuration_definition_sha256=settings.definition_sha256)
+    workflow.context = updated
     proposed = workflow.handler.execute
     decisions = []
 
     def investigate(task):
-        assert calls == [["probe/test.py"]]
-        assert "common" in task.prompt and "missing_module" in task.prompt and "helpers/nested.py" in task.prompt
+        if guest_abort:
+            assert calls == [["helpers/common.py", "helpers/nested.py", "probe/test.py"]]
+            assert "historical receipt" in task.prompt and "no guest verdict" in task.prompt
+            assert "missing_module" not in task.prompt and "HOST_CHECK_GUEST_FAILED" in task.prompt
+        else:
+            assert calls == [["probe/test.py"]]
+            assert "common" in task.prompt and "missing_module" in task.prompt and "helpers/nested.py" in task.prompt
         assert "secret raw" not in task.prompt and "Do not execute a probe" in task.prompt
         decisions.append(task.attempt_id)
         proposed(task)
+        if guest_abort:
+            return {"status": "MITIGATION_PROPOSED", "summary": "The controller now bounds QEMU workers.",
+                    "resolution_prompt": "Preserve the edits and finish under the new profile. Retain all VERIFY gates."}
         return {"status": "MITIGATION_PROPOSED", "summary": "Operator supplied missing helpers.",
                 "resolution_prompt": "Validate imports with the newly configured helpers and preserve edits."}
 
@@ -647,12 +674,16 @@ exit 1""" if len(gates) == 2 else "true"]
     with engine.single_runner(previous.state_dir):
         worker = workflow.worker(resume=pid)
         attempt = entry["execution"]["id"]
-        stderr = worker.artifact(pid) / f"development-{attempt}/request-01/stderr"
-        old = stderr.read_bytes()
-        stderr.write_bytes(b"tamper")
+        directory = worker.artifact(pid) / f"development-{attempt}/request-01"
+        if guest_abort:
+            receipt = json.loads((directory / "receipt.json").read_bytes())
+            assert receipt["files"] == {} and "qemu" not in receipt and receipt["guest_exited"] is True
+        artifact = directory / ("receipt.json" if guest_abort else "stderr")
+        old = artifact.read_bytes()
+        artifact.write_bytes(b"tamper")
         with pytest.raises(ValueError, match="REFUSED"):
             blocker_handler.schedule(worker, pid, checks.STOP, resume_probe=True)
-        stderr.write_bytes(old)
+        artifact.write_bytes(old)
         edited = worker.wt(pid) / "src/FIX-B"
         original = edited.read_bytes()
         edited.write_bytes(b"other edits")
@@ -677,11 +708,12 @@ exit 1""" if len(gates) == 2 else "true"]
     assert resumed.entry(pid)["stage"] == "DONE" and len(decisions) == 1
     assert resumed.entry(pid)["step_attempt_counts"] == {k: v + 1 for k, v in counts.items()}
     assert audit.read_bytes() == saved and resumed.entry(PID) == parked
-    assert "Validate imports" in workflow.planner.calls[-1].prompt and len(gates) == 4
+    assert ("finish under the new profile" if guest_abort else "Validate imports") in workflow.planner.calls[-1].prompt
+    assert len(gates) == 4
     assert calls[1:] == [["helpers/common.py", "helpers/nested.py", "probe/test.py"]]
 
 
-@pytest.mark.parametrize("kind", ["environment", "missing", "invalid"])
+@pytest.mark.parametrize("kind", ["environment", "missing", "invalid", "qemu"])
 def test_automatic_managed_probe_deferral_and_operator_replan(workflow, monkeypatch, tmp_path, kind):
     from codegrinder import probe_authorization, probe_recovery, recovery_guidance
 
@@ -693,8 +725,13 @@ def test_automatic_managed_probe_deferral_and_operator_replan(workflow, monkeypa
     monkeypatch.setattr(managed_guest, "startup", lambda *a, **kw: None)
     monkeypatch.setattr(managed_guest, "ensure", lambda *a, **kw: (tmp_path / "image", "a"*64))
 
-    def launch(image, digest, source, command, deadline, started):
+    def launch(image, digest, source, command, deadline, started, *, monitor):
         guest_started(started)
+        if kind == "qemu":
+            monitor.returncode = -6
+            monitor.peaks.update(vm_peak_kib=8387200, rss_peak_kib=4800000, threads_peak=59)
+            monitor.stderr = b"private text qemu_thread_create: Resource temporarily unavailable"
+            raise vm.CheckRefused(checks.GUEST_FAILED)
         response = reply("ENVIRONMENT_FAILURE", 2)
         if kind == "invalid":
             response["files"]["result.json"] = base64.b64encode(b"bad").decode()
@@ -712,7 +749,22 @@ def test_automatic_managed_probe_deferral_and_operator_replan(workflow, monkeypa
         assert probe_recovery.deferred(entry)
         facts = entry["active_blocker"]["probe_evidence"]
         assert "missing_module" not in facts
-        if kind == "environment":
+        if kind == "qemu":
+            aid = entry["active_blocker"]["source_attempt_id"]
+            record = json.loads(worker._attempt_path(PID, aid).read_bytes())
+            assert record["step_result"]["failure_category"] == "ENVIRONMENT"
+            assert facts["qemu"]["returncode"] == -6 and facts["qemu"]["threads_peak"] == 59
+            assert facts["qemu"]["observations"] == ["thread_create", "resource_unavailable"]
+            assert "private text" not in json.dumps(facts)
+            tail = probe_recovery.folder(worker, PID, record) / "qemu.stderr"
+            assert tail.stat().st_mode & 0o777 == 0o600
+            raw = tail.read_bytes()
+            assert b"private text" in raw
+            tail.write_bytes(b"tampered")
+            with pytest.raises(ValueError):
+                probe_recovery.evidence(worker, PID, record)
+            tail.write_bytes(raw)
+        elif kind == "environment":
             assert facts["result"]["outcome"] == "ENVIRONMENT_FAILURE"
         else:
             assert facts["result_status"] == kind.upper()

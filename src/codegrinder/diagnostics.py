@@ -1225,6 +1225,18 @@ def _coding_host_check_category(snapshot: DiagnosticSnapshot, *, details: bool) 
         lines.append("  Repository authorization  N/A (outside a checkout)")
         return lines
     try:
+        profile_state = auth.profile_status(snapshot.repo)
+        lines.append("  QEMU resource profile  " + profile_state)
+        if details:
+            from .host_check_launch import profile
+            lines.append("    Required " + " ".join(f"{k}={v}" for k, v in profile().items()))
+            lines.append(f"    {auth.profile_path(snapshot.repo)}")
+        if profile_state != "READY" and (not config or targets):
+            lines.append("  WARNING Refresh the QEMU profile with " + auth.SETUP + ".")
+        try:
+            host_check_deps.vm.check_limits(provisioning=False)
+        except host_check_deps.vm.CheckRefused as exc:
+            lines.append(f"  WARNING {exc}")
         status = auth.status(snapshot.repo)
         lines.append("  Repository authorization  " + status)
         if details:
