@@ -294,7 +294,7 @@ repeatable = true
         proposal._pins(snapshot(("localhost.example/" + PIN).encode()))
 
 
-@pytest.mark.parametrize("outcome", ["ready", "missing", "wrong_device", "denied", "wrong_api"])
+@pytest.mark.parametrize("outcome", ["ready", "missing", "wrong_device", "denied", "wrong_api", "missing_extension"])
 def test_readiness_queries_kvm_without_creating_a_vm(monkeypatch, outcome):
     import stat
     from pathlib import Path
@@ -311,8 +311,10 @@ def test_readiness_queries_kvm_without_creating_a_vm(monkeypatch, outcome):
 
     calls = []
 
-    def ioctl(fd, request):
-        calls.append((fd, request))
+    def ioctl(fd, request, *args):
+        calls.append((fd, request, *args))
+        if request == 0xAE03:
+            return 0 if outcome == "missing_extension" else 1
         return 11 if outcome == "wrong_api" else 12
 
     with monkeypatch.context() as patch:
@@ -327,7 +329,12 @@ def test_readiness_queries_kvm_without_creating_a_vm(monkeypatch, outcome):
         patch.setattr(deps, "tool", lambda role: deps.TOOLS[role][0])
         output = "\n".join(deps.readiness(details=True))
     assert ("WARNING" in output) == (outcome != "ready")
-    assert calls == ([(1234, 0xAE00), 1234] if outcome in ("ready", "wrong_api") else [])
+    if outcome in ("ready", "missing_extension"):
+        assert calls == [(1234, 0xAE00), (1234, 0xAE03, 3), 1234]
+    elif outcome == "wrong_api":
+        assert calls == [(1234, 0xAE00), 1234]
+    else:
+        assert not calls
 
 
 @pytest.mark.parametrize("tool,stage", [("cloud-localds", "ok"), ("xorriso", "ok"), ("mkisofs", "bootstrap"),

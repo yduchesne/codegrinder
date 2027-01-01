@@ -110,9 +110,11 @@ def _device() -> bool:
     try:
         fd = os.open("/dev/kvm", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            # Linux KVM_GET_API_VERSION is a read-only query. No VM is created.
-            if os.fstat(fd).st_rdev != info.st_rdev or fcntl.ioctl(fd, 0xAE00) != 12:
-                raise vm.CheckRefused("HOST_CHECK_KVM_API_UNAVAILABLE")
+            # Query KVM_GET_API_VERSION and KVM_CHECK_EXTENSION(KVM_CAP_USER_MEMORY).
+            # Creating even an empty VM here can trigger a udev change that resets device ACLs.
+            if (os.fstat(fd).st_rdev != info.st_rdev or fcntl.ioctl(fd, 0xAE00) != 12
+                    or fcntl.ioctl(fd, 0xAE03, 3) <= 0):
+                raise vm.CheckRefused("HOST_CHECK_KVM_API_UNAVAILABLE: Check host or nested virtualization support.")
         finally:
             os.close(fd)
     except OSError as exc:

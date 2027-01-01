@@ -120,8 +120,8 @@ These checks cannot reserve resources or predict network availability.
 Plain `grind explain` warns when remaining eligible work needs setup.
 Detailed diagnostics inspect the full build tools and query KVM without
 creating a VM. A cached guest may require fewer tools. During startup the
-runner checks the exact recipe, file ownership and integrity and tests KVM
-VM creation. A missing guest is normal. For a damaged cache, inspect the
+runner checks the exact recipe, file ownership and integrity and checks KVM
+user memory support without creating a VM. A missing guest is normal. For a damaged cache, inspect the
 reported files and move the affected entry aside while no runner is using it.
 
 ## What qualifies automatically

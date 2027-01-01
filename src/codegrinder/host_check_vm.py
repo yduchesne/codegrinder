@@ -49,13 +49,6 @@ def preflight() -> None:
     if not os.access("/dev/kvm", os.R_OK | os.W_OK):
         raise CheckRefused("HOST_CHECK_KVM_ACCESS_UNAVAILABLE")
 
-    try:
-        # Exercise KVM_CREATE_VM, then close the empty VM before any guest or vCPU exists.
-        with open("/dev/kvm", "r+b", buffering=0) as device:
-            os.close(fcntl.ioctl(device, 0xAE01, 0))
-    except OSError as exc:
-        raise CheckRefused("HOST_CHECK_KVM_API_UNAVAILABLE: Check virtualization or nested KVM support.") from exc
-
 
 def image_fd(path: Path, digest: str) -> BinaryIO:
     """Verify the actual descriptor passed to the VM, including after a coding turn."""
