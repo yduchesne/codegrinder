@@ -1644,6 +1644,26 @@ class DefaultOrchestrator:
             })
         return checks
 
+    def _admitted_verify_observation_identity(
+        self, pid: str, record: object, attempt_id: str,
+    ) -> dict | None:
+        if not isinstance(record, dict) or attempt_observation.MARKER_KEY not in record:
+            return None
+        marker = record.get(attempt_observation.MARKER_KEY)
+        if not isinstance(marker, dict):
+            raise FixtureVerifyError(
+                "FIXTURE_VALIDATION_FAILED: admitted VERIFY observation identity is invalid"
+            )
+        try:
+            return attempt_observation.identity_from_marker(
+                self.state_dir, marker, pr_id=pid, stage="VERIFY",
+                attempt_id=attempt_id,
+            )
+        except (ValueError, TypeError):
+            raise FixtureVerifyError(
+                "FIXTURE_VALIDATION_FAILED: admitted VERIFY observation identity is invalid"
+            ) from None
+
     def _validate_pending_verify_result(
         self, pr: dict, wt: Path, record: dict, pending: object,
     ) -> tuple[list, dict]:
@@ -1676,6 +1696,9 @@ class DefaultOrchestrator:
             expected_baseline=record.get("baseline"),
             expected_checks=entries,
             expected_process=record.get("process"),
+            expected_identity=self._admitted_verify_observation_identity(
+                pid, record, attempt_id,
+            ),
         )
 
     def _finalize_verify_artifacts(
@@ -2770,8 +2793,8 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             "checks": checks,
         }
         record = self.entry(pid).get("execution")
-        marker = record.get(attempt_observation.MARKER_KEY) if isinstance(record, dict) else None
-        if isinstance(marker, dict):
+        if isinstance(record, dict) and attempt_observation.MARKER_KEY in record:
+            marker = record.get(attempt_observation.MARKER_KEY)
             try:
                 manifest["observation"] = attempt_observation.manifest_observation_identity(
                     self.state_dir, marker, pr_id=pid, stage="VERIFY",
@@ -2945,6 +2968,9 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                         expected_attempt_id=attempt_id,
                         expected_worktree=str(wt),
                         expected_checks=manifest_checks,
+                        expected_identity=self._admitted_verify_observation_identity(
+                            pid, self.entry(pid).get("execution"), attempt_id,
+                        ),
                     )
                     pending = build_pending_result(
                         pr_id=pid,

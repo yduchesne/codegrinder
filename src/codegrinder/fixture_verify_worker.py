@@ -255,12 +255,12 @@ def _observe_check_baseline(
     state_dir: Path, manifest_path: Path, manifest: dict, observation: dict,
     index: int, worktree: str, directory: Path,
 ) -> dict | None:
-    identity = _manifest_identity(
-        attempt_observation.validate_manifest_observation(
-            manifest_path, observation,
-        )[1],
-        index,
+    bound = attempt_observation._bind_manifest_observation(
+        manifest_path, manifest,
     )
+    if bound is None:
+        raise attempt_observation.ObservationError("IDENTITY_INVALID")
+    identity = _manifest_identity(bound[1], index)
     targets = [
         {"kind": "WORKTREE", "path": worktree},
         {"kind": "CHECK_DIR", "path": str(directory)},
@@ -411,15 +411,14 @@ def main() -> int:
         return 2
     observation = manifest.get("observation")
     observation_state: Path | None = None
-    if observation is not None:
-        try:
-            observation_state, _checked_observation = (
-                attempt_observation.validate_manifest_observation(
-                    manifest_path, observation,
-                )
-            )
-        except (ValueError, TypeError):
-            return 2
+    try:
+        bound = attempt_observation._bind_manifest_observation(
+            manifest_path, manifest,
+        )
+    except (ValueError, TypeError):
+        return 2
+    if bound is not None:
+        observation_state, _checked_observation = bound
     secrets = tuple(
         sorted(
             {

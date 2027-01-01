@@ -52,6 +52,7 @@ _REASONS = frozenset({
     "VERIFY_RUNNER_FAILED", "VERIFY_CHECK_TIMEOUT",
 })
 _SECRET_PLACEHOLDER = "[REDACTED]"
+_UNSET = object()
 
 
 class FixtureVerifyError(FixtureLifecycleError):
@@ -243,6 +244,7 @@ def read_check_artifacts(
     expected_attempt_id: str | None = None,
     expected_worktree: str | None = None,
     expected_checks: Sequence[Mapping[str, Any]] | None = None,
+    expected_identity: object = _UNSET,
 ) -> tuple[list[CheckArtifact], dict]:
     """Validate the complete child result and return only redacted artifacts.
 
@@ -265,17 +267,28 @@ def read_check_artifacts(
         or any(not isinstance(name, str) for name in manifest["redact_names"])
     ):
         raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: check manifest is malformed")
-    if "observation" in manifest:
-        from . import attempt_observation
+    from . import attempt_observation
 
-        try:
-            attempt_observation.validate_manifest_observation(
-                manifest_path, manifest.get("observation"),
+    try:
+        if expected_identity is _UNSET:
+            attempt_observation._bind_manifest_observation(
+                manifest_path, manifest,
             )
-        except (ValueError, TypeError):
-            raise FixtureVerifyError(
-                "FIXTURE_VALIDATION_FAILED: check manifest observation identity is invalid"
-            ) from None
+        elif expected_identity is None:
+            if "observation" in manifest:
+                raise attempt_observation.ObservationError("IDENTITY_INVALID")
+        else:
+            if version != MANIFEST_VERSION or "observation" not in manifest:
+                raise attempt_observation.ObservationError("IDENTITY_INVALID")
+            if attempt_observation._bind_manifest_observation(
+                manifest_path, manifest,
+                expected_identity=expected_identity,
+            ) is None:
+                raise attempt_observation.ObservationError("IDENTITY_INVALID")
+    except (ValueError, TypeError):
+        raise FixtureVerifyError(
+            "FIXTURE_VALIDATION_FAILED: check manifest observation identity is invalid"
+        ) from None
     if expected_pr_id is not None and manifest.get("pr_id") != expected_pr_id:
         raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: check manifest PR identity mismatch")
     if expected_attempt_id is not None and manifest.get("attempt_id") != expected_attempt_id:
@@ -625,6 +638,7 @@ def validate_pending_result(
     expected_baseline: object,
     expected_checks: Sequence[Mapping[str, Any]],
     expected_process: object,
+    expected_identity: object = _UNSET,
 ) -> tuple[list[CheckArtifact], dict]:
     """Revalidate a durable pending VERIFY result without replaying checks."""
     if not isinstance(pending, dict) or set(pending) != {
@@ -758,6 +772,7 @@ def validate_pending_result(
         expected_attempt_id=expected_attempt_id,
         expected_worktree=expected_worktree,
         expected_checks=pending["configured_checks"],
+        expected_identity=expected_identity,
     )
     if child_exit_code_mismatch(summary, pending["child_exit_code"]):
         raise FixtureVerifyError(

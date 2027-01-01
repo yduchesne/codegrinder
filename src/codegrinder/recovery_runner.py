@@ -1478,14 +1478,14 @@ class RecoveryCoordinator:
         entry[f"{field}_conflict"] = True
 
     def _observation_check_locations(
-        self, pid: str, attempt_id: str,
-    ) -> tuple[dict[int, dict], str | None]:
+        self, pid: str, attempt_id: str, selected_worktree: str,
+    ) -> dict[int, dict]:
         """Return per-check observation metadata from marker/manifest sources."""
         checks: dict[int, dict] = {}
         record = self.c.state.get("prs", {}).get(pid, {}).get("execution")
         marker = record.get(attempt_observation.MARKER_KEY) if isinstance(record, dict) else None
         stage = record.get("stage") if isinstance(record, dict) else None
-        marker_identity: tuple | None = None
+        marker_identity: dict | None = None
         expected_count: int | None = None
         for pr in self.c.config.get("prs", []):
             if isinstance(pr, dict) and pr.get("id") == pid:
@@ -1502,28 +1502,33 @@ class RecoveryCoordinator:
             except (ValueError, TypeError):
                 validated = None
             if validated is not None:
-                marker_identity = (
-                    validated["workflow_digest"], validated["nonce"], pid,
-                    stage, attempt_id,
+                marker_identity = attempt_observation.identity_from_marker(
+                    self.c.state_dir, marker, pr_id=pid, stage=stage,
+                    attempt_id=attempt_id,
                 )
                 for key, value in validated.get("checks", {}).items():
                     index = int(key)
                     self._merge_observation_check(checks, index, value)
-        manifest_worktree: str | None = None
         manifest_conflict: str | None = None
         manifest_indices: set[int] = set()
         try:
-            from .fixture_verify import MANIFEST_NAME, _read_json
+            from .fixture_verify import MANIFEST_NAME, MANIFEST_VERSION, _read_json
 
             manifest_path = (
                 self._observation_artifact_dir(pid) / f"verify-{attempt_id}" /
                 MANIFEST_NAME
             )
-            if manifest_path.exists() and not manifest_path.is_symlink():
-                manifest = _read_json(manifest_path, 1024 * 1024)
-                if not isinstance(manifest, dict):
+            manifest_present = manifest_path.exists() or manifest_path.is_symlink()
+            if manifest_present:
+                manifest: dict | None = None
+                if manifest_path.is_symlink():
                     manifest_conflict = "EVIDENCE_INVALID"
                 else:
+                    try:
+                        manifest = _read_json(manifest_path, 1024 * 1024)
+                    except Exception:
+                        manifest_conflict = "EVIDENCE_INVALID"
+                if isinstance(manifest, dict):
                     raw_checks = manifest.get("checks")
                     if isinstance(raw_checks, list):
                         for position, item in enumerate(raw_checks):
@@ -1534,34 +1539,29 @@ class RecoveryCoordinator:
                                 manifest_indices.add(position)
                                 if isinstance(item.get("index"), int):
                                     manifest_indices.add(item["index"])
-                    observation = manifest.get("observation")
-                    if observation is not None:
+                    if (
+                        marker_identity is None
+                        or manifest.get("version") != MANIFEST_VERSION
+                        or "observation" not in manifest
+                    ):
+                        manifest_conflict = manifest_conflict or "IDENTITY_INVALID"
+                    else:
                         try:
-                            state_dir, checked = (
-                                attempt_observation.validate_manifest_observation(
-                                    manifest_path, observation,
-                                )
+                            bound = attempt_observation._bind_manifest_observation(
+                                manifest_path, manifest,
+                                expected_identity=marker_identity,
                             )
+                            if bound is None:
+                                raise ValueError("IDENTITY_INVALID")
+                            state_dir, checked = bound
                         except (ValueError, TypeError):
                             manifest_conflict = manifest_conflict or "IDENTITY_INVALID"
                         else:
-                            checked_identity = (
-                                checked["workflow_digest"], checked["nonce"],
-                                checked["pr_id"], checked["stage"],
-                                checked["attempt_id"],
-                            )
-                            if (
-                                state_dir != Path(self.c.state_dir).resolve()
-                                or (
-                                    marker_identity is not None
-                                    and checked_identity != marker_identity
-                                )
-                            ):
+                            if state_dir != Path(self.c.state_dir).resolve():
                                 manifest_conflict = manifest_conflict or "IDENTITY_INVALID"
-                                for key in checked.get("checks", {}):
-                                    manifest_indices.add(int(key))
+                            elif manifest.get("worktree") != selected_worktree:
+                                manifest_conflict = "TARGET_MISMATCH"
                             else:
-                                manifest_worktree = manifest.get("worktree")
                                 for key, value in checked.get("checks", {}).items():
                                     index = int(key)
                                     manifest_indices.add(index)
@@ -1604,13 +1604,23 @@ class RecoveryCoordinator:
                             )
                             entry["directory"] = str(check_dir)
                     if manifest_conflict is not None:
-                        for index in sorted(manifest_indices):
+                        affected = set(manifest_indices)
+                        affected.update(
+                            index for index in checks if isinstance(index, int)
+                        )
+                        if expected_count is not None:
+                            affected.update(range(expected_count))
+                        for index in sorted(affected):
                             self._mark_observation_conflict(
                                 checks, index, manifest_conflict,
                                 field="launch",
                             )
         except Exception:
-            pass
+            if expected_count is not None:
+                for index in range(expected_count):
+                    self._mark_observation_conflict(
+                        checks, index, "EVIDENCE_INVALID", field="launch",
+                    )
         # Directory discovery is only a clue for which slots may exist; it is
         # never launch proof or a baseline/final pin source.
         try:
@@ -1640,7 +1650,7 @@ class RecoveryCoordinator:
                     entry["conflict"] = True
                     entry.setdefault("conflict_code", "IDENTITY_INVALID")
                     entry["baseline_conflict"] = True
-        return checks, manifest_worktree
+        return checks
 
     def _observation_check_directory(
         self, pid: str, attempt_id: str, index: int, entry: dict,
@@ -1803,6 +1813,11 @@ class RecoveryCoordinator:
         if expected_baseline != actual_baseline_pin:
             incomplete(baseline_name, "BASELINE_PIN_INVALID")
             return
+        if target_error or not attempt_observation.snapshot_targets_match(
+            baseline_value, targets,
+        ):
+            incomplete(baseline_name, "TARGET_MISMATCH")
+            return
 
         final_value = None
         actual_final_pin = None
@@ -1837,6 +1852,9 @@ class RecoveryCoordinator:
                 if expected_final != actual_final_pin:
                     incomplete(final_name, "FINAL_PIN_INVALID")
                     return
+            if not attempt_observation.snapshot_targets_match(final_value, targets):
+                incomplete(final_name, "TARGET_MISMATCH")
+                return
         else:
             if final_pin_hint is not None:
                 incomplete(final_name, "FINAL_MISSING")
@@ -1862,6 +1880,11 @@ class RecoveryCoordinator:
             if recovery_result is not None:
                 final_value, actual_final_pin = recovery_result
                 final_phase_name = recovery_name
+                if not attempt_observation.snapshot_targets_match(
+                    final_value, targets,
+                ):
+                    incomplete(recovery_name, "TARGET_MISMATCH")
+                    return
             else:
                 if not capture_allowed:
                     code = capture_block_code
@@ -1870,14 +1893,6 @@ class RecoveryCoordinator:
                             return
                         code = "CHECK_LAUNCH_UNCERTAIN"
                     incomplete(recovery_name if is_attempt else final_name, code)
-                    return
-                if target_error:
-                    incomplete(recovery_name, "TARGET_MISMATCH")
-                    return
-                if not attempt_observation.snapshot_targets_match(
-                    baseline_value, targets,
-                ):
-                    incomplete(recovery_name, "TARGET_MISMATCH")
                     return
                 try:
                     actual_final_pin, _envelope = (
@@ -2022,7 +2037,14 @@ class RecoveryCoordinator:
             # Actively running or unknown saved process: existing recovery
             # guards own the refusal and no observation is published.
             return
-        targets = self._observation_attempt_targets(pid)
+        selected_worktree = str(self.c.wt(pid))
+        saved_worktree = record.get("worktree")
+        target_error = (
+            "worktree" in record
+            and saved_worktree is not None
+            and saved_worktree != selected_worktree
+        )
+        targets = [{"kind": "WORKTREE", "path": selected_worktree}]
         try:
             self._reconcile_one_observation_slot(
                 pid, attempt_id, attempt_identity,
@@ -2030,7 +2052,7 @@ class RecoveryCoordinator:
                 baseline_pin=validated.get("baseline"),
                 final_pin_hint=validated.get("final"),
                 targets=targets,
-                target_error=False,
+                target_error=target_error,
                 capture_allowed=capture_allowed,
                 capture_block_code=capture_block,
             )
@@ -2040,11 +2062,11 @@ class RecoveryCoordinator:
             pass
         # Check-level observations, including fixture-aware worker captures.
         try:
-            checks, manifest_worktree = self._observation_check_locations(
-                pid, attempt_id,
+            checks = self._observation_check_locations(
+                pid, attempt_id, selected_worktree,
             )
         except Exception:
-            checks, manifest_worktree = {}, None
+            checks = {}
         for index in sorted(checks):
             entry = checks[index]
             if entry.get("conflict"):
@@ -2069,7 +2091,7 @@ class RecoveryCoordinator:
                 )
             except (ValueError, TypeError):
                 continue
-            worktree = manifest_worktree or str(self.c.wt(pid))
+            worktree = selected_worktree
             directory = self._observation_check_directory(
                 pid, attempt_id, index, entry,
             )
@@ -2094,7 +2116,7 @@ class RecoveryCoordinator:
                     baseline_pin=entry.get("baseline"),
                     final_pin_hint=entry.get("final"),
                     targets=check_targets,
-                    target_error=False,
+                    target_error=target_error,
                     capture_allowed=check_capture_allowed,
                     capture_block_code=check_block,
                     launch_mode=launch_mode,

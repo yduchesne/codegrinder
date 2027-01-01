@@ -1595,6 +1595,56 @@ def validate_manifest_observation(
     return derive_state_dir_from_manifest(manifest_path, observation)
 
 
+def _bind_manifest_observation(
+    manifest_path: Path | str,
+    manifest: Mapping[str, Any],
+    *,
+    expected_identity: object | None = None,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Validate a manifest observation and bind it to manifest identity.
+
+    Returns ``None`` when the manifest carries no observation and no admitted
+    identity was supplied.  An observation-bearing manifest must match its
+    top-level PR/attempt and, when supplied, the five immutable fields of the
+    admitted identity.  Mutable per-check entries are never compared here.
+    """
+    if not isinstance(manifest, Mapping):
+        raise ObservationError("IDENTITY_INVALID")
+    if expected_identity is not None:
+        try:
+            expected = _identity(expected_identity)
+        except ObservationError:
+            raise
+    else:
+        expected = None
+    if "observation" not in manifest:
+        if expected is not None:
+            raise ObservationError("IDENTITY_INVALID")
+        return None
+    observation = manifest.get("observation")
+    if observation is None:
+        raise ObservationError("IDENTITY_INVALID")
+    state_dir, checked = validate_manifest_observation(
+        Path(manifest_path), observation,
+    )
+    top_pr = manifest.get("pr_id")
+    top_attempt = manifest.get("attempt_id")
+    if (
+        not isinstance(top_pr, str)
+        or not isinstance(top_attempt, str)
+        or checked["pr_id"] != top_pr
+        or checked["attempt_id"] != top_attempt
+    ):
+        raise ObservationError("IDENTITY_INVALID")
+    if expected is not None:
+        for field in (
+            "workflow_digest", "nonce", "pr_id", "stage", "attempt_id",
+        ):
+            if checked[field] != expected[field]:
+                raise ObservationError("IDENTITY_INVALID")
+    return state_dir, checked
+
+
 def update_manifest_observation_check(
     manifest_path: Path,
     observation: object,

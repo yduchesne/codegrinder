@@ -1762,16 +1762,23 @@ pinned baseline is ambiguous rather than proof that no launch occurred, while a
 new `PREPARED` entry with no launch intent is proven not started. Fixture-aware
 `VERIFY` extends the private `checks.json` manifest with the admitted
 observation identity; the supervised worker derives and validates the evidence
-directory from its state/artifact ancestry, captures and fsyncs each check
-baseline after its artifact directory exists and before the check, records the
-launch intent/started transitions durably, and captures the final after the
-check returns or handles failure without marking a check launched merely
-because a final capture ran. Failed callback persistence terminates and reaps
-the child through the existing runner handler and returns an environment
-failure classification instead of PASS or a fabricated result. The worker does
-not expose the observation directory to the check subprocess and preserves the
-worker summary, per-check metadata, check protocol and classifications
-unchanged.
+directory from its state/artifact ancestry, binds the observation's PR and
+attempt to the manifest top-level fields before any artifact-directory
+creation or child launch, captures and fsyncs each check baseline after its
+artifact directory exists and before the check, records the launch
+intent/started transitions durably, and captures the final after the check
+returns or handles failure without marking a check launched merely because a
+final capture ran. Normal and pending artifact validation bind an
+observation-bearing manifest to the current journal marker's workflow digest,
+nonce, PR, stage and attempt; a marked version-2 manifest must carry that
+matching observation, while a production caller explicitly without a marker
+requires observation-free legacy evidence. Generic legacy manifest reads
+remain available without inventing an admitted identity. Failed callback
+persistence terminates and reaps the child through the existing runner handler
+and returns an environment failure classification instead of PASS or a
+fabricated result. The worker does not expose the observation directory to the
+check subprocess and preserves the worker summary, per-check metadata, check
+protocol and classifications unchanged.
 
 Under the live workflow runner lock, `RecoveryCoordinator` runs existing
 fixture reconciliation first and reconciles observations only for the current
@@ -1785,9 +1792,21 @@ and without independently established quiescence is recorded as fixed
 incomplete evidence rather than a final. A proven prelaunch attempt may record
 one `RECOVERY_FINAL` from its original pinned baseline; a launched attempt may
 do so only after the existing handler proves its process exited and any
-applicable fixture operation is cleaned. A valid already published normal or
-recovery final is validated and reused without rescanning, and a second
-interruption reuses a valid recovery final without overwriting it. Comparisons
+applicable fixture operation is cleaned. Recovery derives the selected
+worktree from `wt(pid)`, rejects any saved `record.worktree` conflict, and
+accepts a manifest worktree only when it equals that selected worktree and the
+manifest passes the shared PR/attempt/observation binding check; a conflicting
+or invalid manifest marks its configured check slots with a fixed conflict and
+never supplies a scan target or launch proof. Check targets are built from the
+selected worktree plus the deterministic check artifact directory. After
+validating a baseline and its pin, reconciliation compares the baseline's
+complete canonical targets with the independently built targets before reading
+any final branch, and validates saved normal or recovery final targets before
+accepting an existing comparison or publishing one; a mismatch records fixed
+`TARGET_MISMATCH` incomplete evidence without recapturing or publishing. A
+valid already published normal or recovery final is validated and reused
+without rescanning, and a second interruption reuses a valid recovery final
+without overwriting it. Comparisons
 are computed once only from two validated snapshots with matching targets and
 time order; rejected collector comparison, missing or invalid baseline,
 swapped/foreign/stale/corrupt evidence, conflicting check pins/launch state,
@@ -1803,8 +1822,12 @@ guards, and never scans historical terminal journals to assign new evidence.
 
 The host-only end-to-end gate now retains the 29 existing E1-P29 cases and adds
 C30-C33 for fixture-free family capture, real rootless Podman/RustFS fixture
-capture, child crash/restart including a second interruption, and evidence
-refusal/control cases (33 unique mandatory cases).
+capture, child crash/restart including native fixture-free and fixture-aware
+VERIFY check launch, interruption and locked recovery plus a second
+interruption, and evidence refusal/control cases (33 unique mandatory cases).
+The expanded C32 VERIFY subcases require independent orchestrator VERIFY
+execution before any host qualification claim; ordinary focused tests alone
+are not a substitute.
 
 ## Read-only diagnostic collection
 

@@ -2719,6 +2719,13 @@ def test_f3_check_consumer_out_of_range_foreign_and_conflicting_state(
             manifest_observation["nonce"] = "0" * 32
             manifest_path = artifact_folder / "checks.json"
             manifest_path.write_text(json.dumps({
+                "version": 2,
+                "pr_id": "P1",
+                "attempt_id": attempt_id,
+                "worktree": str(repo.root),
+                "result_path": str(artifact_folder / "result.json"),
+                "timeout_seconds": 10,
+                "redact_names": [],
                 "checks": [{
                     "index": 0,
                     "metadata_path": str(artifact_folder / "check-0.json"),
@@ -2747,6 +2754,13 @@ def test_f3_check_consumer_out_of_range_foreign_and_conflicting_state(
         }}
         manifest_path = artifact_folder / "checks.json"
         manifest_path.write_text(json.dumps({
+            "version": 2,
+            "pr_id": "P1",
+            "attempt_id": attempt_id,
+            "worktree": str(repo.root),
+            "result_path": str(artifact_folder / "result.json"),
+            "timeout_seconds": 10,
+            "redact_names": [],
             "checks": [{
                 "index": 0,
                 "metadata_path": str(artifact_folder / "check-0.json"),
@@ -2811,3 +2825,496 @@ def test_f5_observation_entry_requires_live_lock_even_when_path_absent(
                 RecoveryCoordinator(orchestrator2)._reconcile_attempt_observations()
         assert not (directory2 / "attempt-recovery-final.json").exists()
         assert not (directory2 / "attempt-comparison.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# FIXTURE-07-C fixup 6: manifest identity binding and recovery target checks
+# ---------------------------------------------------------------------------
+
+
+def _f2_completed_attempt(orchestrator, repo):
+    orchestrator._capture_attempt_observation_final("P1", repo.root)
+
+
+def _f2_check_setup(tmp_path, monkeypatch, *, checks=("true",)):
+    orchestrator, repo, record, identity, directory = _full_reconcile_case(
+        tmp_path, monkeypatch, stage="VERIFY", checks=checks,
+    )
+    attempt_id = record["id"]
+    artifact_folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    artifact_folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    artifact_folder.chmod(0o700)
+    metadata_path = artifact_folder / "check-0.json"
+    metadata_bytes = b'{"preserved": "metadata"}\n'
+    metadata_path.write_bytes(metadata_bytes)
+    metadata_path.chmod(0o600)
+    result_path = artifact_folder / "result.json"
+    result_bytes = b'{"preserved": "result"}\n'
+    result_path.write_bytes(result_bytes)
+    result_path.chmod(0o600)
+    check_identity = attempt_observation.check_identity(identity, 0)
+    check_dir = check_artifacts.path_for(artifact_folder / "check-0")
+    check_dir.mkdir(mode=0o700)
+    check_dir.chmod(0o700)
+    matching_targets = [
+        {"kind": "WORKTREE", "path": str(repo.root)},
+        {"kind": "CHECK_DIR", "path": str(check_dir)},
+    ]
+    return {
+        "orchestrator": orchestrator,
+        "repo": repo,
+        "record": record,
+        "identity": identity,
+        "directory": directory,
+        "attempt_id": attempt_id,
+        "artifact_folder": artifact_folder,
+        "metadata_path": metadata_path,
+        "metadata_bytes": metadata_bytes,
+        "result_path": result_path,
+        "result_bytes": result_bytes,
+        "check_identity": check_identity,
+        "check_dir": check_dir,
+        "matching_targets": matching_targets,
+        "manifest_path": artifact_folder / "checks.json",
+        "state_path": orchestrator.state_dir / "state.json",
+        "journal_path": orchestrator.state_dir / "attempts" / "P1" / f"{attempt_id}.json",
+    }
+
+
+def _f2_manifest(case, *, worktree: str | None = None, observation=None):
+    return {
+        "version": 2,
+        "pr_id": "P1",
+        "attempt_id": case["attempt_id"],
+        "worktree": str(case["repo"].root) if worktree is None else worktree,
+        "result_path": str(case["artifact_folder"] / "result.json"),
+        "timeout_seconds": 20,
+        "redact_names": [],
+        "observation": observation,
+        "checks": [{
+            "index": 0,
+            "command": "true",
+            "host_only": False,
+            "metadata_path": str(case["artifact_folder"] / "check-0.json"),
+            "stdout_path": str(case["artifact_folder"] / "check-0.stdout"),
+            "stderr_path": str(case["artifact_folder"] / "check-0.stderr"),
+        }],
+    }
+
+
+def _f2_pin_check(case, baseline_pin, *, launched=True, launch_state="LAUNCHED"):
+    updated = attempt_observation.set_check_entry(
+        case["record"]["attempt_observation"], 0,
+        baseline_pin=baseline_pin, launched=launched,
+        launch_state=launch_state,
+    )
+    case["orchestrator"]._update_attempt("P1", attempt_observation=updated)
+    case["record"] = case["orchestrator"].entry("P1")["execution"]
+    return updated
+
+
+def _f2_track_raw_targets(monkeypatch):
+    seen: list[list[dict]] = []
+    original = attempt_observation.collect_linux_processes
+
+    def spy(targets):
+        seen.append(json.loads(json.dumps(list(targets))))
+        return original(targets)
+
+    monkeypatch.setattr(attempt_observation, "collect_linux_processes", spy)
+    return seen
+
+
+def _f2_reconcile(case):
+    with engine.single_runner(case["orchestrator"].state_dir):
+        RecoveryCoordinator(case["orchestrator"])._reconcile_attempt_observations()
+
+
+def _f2_assert_preserved(case, *, state_before, journal_before, baseline_before,
+                         extra_bytes=()):
+    assert case["state_path"].read_bytes() == state_before
+    assert case["journal_path"].read_bytes() == journal_before
+    assert (case["directory"] / "check-0-baseline.json").read_bytes() == baseline_before
+    assert case["metadata_path"].read_bytes() == case["metadata_bytes"]
+    assert case["result_path"].read_bytes() == case["result_bytes"]
+    for path, data in extra_bytes:
+        assert path.read_bytes() == data
+
+
+def test_f2_stale_manifest_worktree_and_record_worktree_mismatch_refused(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    # Stale manifest worktree: pinned check baseline matches selected target,
+    # but the manifest's worktree differs. No new capture or comparison runs.
+    stale_case = tmp_path / "stale-manifest"
+    stale_case.mkdir()
+    case = _f2_check_setup(stale_case, monkeypatch)
+    _f2_completed_attempt(case["orchestrator"], case["repo"])
+    baseline_pin, _ = attempt_observation.capture_and_write_snapshot(
+        case["orchestrator"].state_dir, case["check_identity"],
+        "check-0-baseline.json", "BASELINE", case["matching_targets"],
+    )
+    updated = _f2_pin_check(case, baseline_pin)
+    stale = tmp_path / "stale-worktree"
+    stale.mkdir(mode=0o700)
+    stale.chmod(0o700)
+    observation = attempt_observation.manifest_observation_identity(
+        case["orchestrator"].state_dir, updated, pr_id="P1",
+        stage="VERIFY", attempt_id=case["attempt_id"],
+    )
+    manifest = _f2_manifest(case, worktree=str(stale), observation=observation)
+    attempt_observation.update_manifest_observation_check(
+        case["manifest_path"], observation, manifest, index=0,
+        baseline_pin=baseline_pin, launched=True, launch_state="LAUNCHED",
+    )
+    manifest_bytes = json.dumps(manifest, sort_keys=True).encode("utf-8") + b"\n"
+    case["manifest_path"].write_bytes(manifest_bytes)
+    case["manifest_path"].chmod(0o600)
+    baseline_before = (case["directory"] / "check-0-baseline.json").read_bytes()
+    state_before = case["state_path"].read_bytes()
+    journal_before = case["journal_path"].read_bytes()
+    seen = _f2_track_raw_targets(monkeypatch)
+    calls_before = len(fast_collectors)
+    _f2_reconcile(case)
+    assert len(fast_collectors) == calls_before
+    assert not any(
+        stale in [target.get("path") for target in batch] for batch in seen
+    )
+    assert not (case["directory"] / "check-0-recovery-final.json").exists()
+    assert not (case["directory"] / "check-0-comparison.json").exists()
+    incomplete = attempt_observation.read_incomplete(
+        case["orchestrator"].state_dir, case["check_identity"],
+        "check-0-final.json",
+    )
+    assert incomplete is not None
+    assert incomplete["reason_code"] == "TARGET_MISMATCH"
+    _f2_assert_preserved(
+        case, state_before=state_before, journal_before=journal_before,
+        baseline_before=baseline_before,
+        extra_bytes=((case["manifest_path"], manifest_bytes),),
+    )
+
+    # Saved record.worktree conflict is rejected before accepting an
+    # attempt-level saved final or publishing its comparison.
+    record_case = tmp_path / "record-mismatch"
+    record_case.mkdir()
+    case = _f2_check_setup(record_case, monkeypatch)
+    _f2_completed_attempt(case["orchestrator"], case["repo"])
+    case["orchestrator"]._update_attempt("P1", worktree=str(stale))
+    case["record"] = case["orchestrator"].entry("P1")["execution"]
+    baseline_pin = case["record"]["attempt_observation"]["baseline"]
+    assert baseline_pin is not None
+    attempt_final_path = case["directory"] / "attempt-final.json"
+    attempt_comparison_path = case["directory"] / "attempt-comparison.json"
+    final_before = attempt_final_path.read_bytes()
+    comparison_before = attempt_comparison_path.read_bytes()
+    base_before = (case["directory"] / "attempt-baseline.json").read_bytes()
+    state_before = case["state_path"].read_bytes()
+    journal_before = case["journal_path"].read_bytes()
+    calls_before = len(fast_collectors)
+    _f2_reconcile(case)
+    assert len(fast_collectors) == calls_before
+    assert attempt_final_path.read_bytes() == final_before
+    assert attempt_comparison_path.read_bytes() == comparison_before
+    assert (case["directory"] / "attempt-baseline.json").read_bytes() == base_before
+    assert attempt_observation.read_incomplete(
+        case["orchestrator"].state_dir, case["identity"],
+        "attempt-baseline.json",
+    )["reason_code"] == "TARGET_MISMATCH"
+    assert case["state_path"].read_bytes() == state_before
+    assert case["journal_path"].read_bytes() == journal_before
+
+
+def test_f2_pinned_baseline_target_mismatch_refused_missing_final(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    stale = tmp_path / "stale-target"
+    stale.mkdir(mode=0o700)
+    stale.chmod(0o700)
+    for name in ("worktree", "check-dir"):
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        case = _f2_check_setup(case_dir, monkeypatch)
+        _f2_completed_attempt(case["orchestrator"], case["repo"])
+        wrong = (
+            [{"kind": "WORKTREE", "path": str(stale)},
+             {"kind": "CHECK_DIR", "path": str(case["check_dir"])}]
+            if name == "worktree" else
+            [{"kind": "WORKTREE", "path": str(case["repo"].root)},
+             {"kind": "CHECK_DIR", "path": str(stale)}]
+        )
+        baseline_pin, _ = attempt_observation.capture_and_write_snapshot(
+            case["orchestrator"].state_dir, case["check_identity"],
+            "check-0-baseline.json", "BASELINE", wrong,
+        )
+        _f2_pin_check(case, baseline_pin)
+        baseline_before = (case["directory"] / "check-0-baseline.json").read_bytes()
+        state_before = case["state_path"].read_bytes()
+        journal_before = case["journal_path"].read_bytes()
+        seen = _f2_track_raw_targets(monkeypatch)
+        calls_before = len(fast_collectors)
+        _f2_reconcile(case)
+        assert len(fast_collectors) == calls_before
+        assert not any(
+            stale in [target.get("path") for target in batch] for batch in seen
+        )
+        assert not (case["directory"] / "check-0-recovery-final.json").exists()
+        assert not (case["directory"] / "check-0-comparison.json").exists()
+        incomplete = attempt_observation.read_incomplete(
+            case["orchestrator"].state_dir, case["check_identity"],
+            "check-0-baseline.json",
+        )
+        assert incomplete is not None
+        assert incomplete["reason_code"] == "TARGET_MISMATCH"
+        _f2_assert_preserved(
+            case, state_before=state_before, journal_before=journal_before,
+            baseline_before=baseline_before,
+        )
+
+
+def test_f2_saved_normal_and_recovery_final_target_mismatch_refused(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    stale = tmp_path / "stale-final-target"
+    stale.mkdir(mode=0o700)
+    stale.chmod(0o700)
+    for name, final_name, phase, wrong_targets in (
+        (
+            "normal-final",
+            "check-0-final.json",
+            "FINAL",
+            [{"kind": "WORKTREE", "path": str(stale)},
+             {"kind": "CHECK_DIR", "path": str(stale)}],
+        ),
+        (
+            "recovery-final",
+            "check-0-recovery-final.json",
+            "RECOVERY_FINAL",
+            [{"kind": "WORKTREE", "path": str(stale)}],
+        ),
+    ):
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        case = _f2_check_setup(case_dir, monkeypatch)
+        _f2_completed_attempt(case["orchestrator"], case["repo"])
+        baseline_pin, _ = attempt_observation.capture_and_write_snapshot(
+            case["orchestrator"].state_dir, case["check_identity"],
+            "check-0-baseline.json", "BASELINE", case["matching_targets"],
+        )
+        _f2_pin_check(case, baseline_pin)
+        attempt_observation.capture_and_write_snapshot(
+            case["orchestrator"].state_dir, case["check_identity"],
+            final_name, phase, wrong_targets,
+        )
+        baseline_before = (case["directory"] / "check-0-baseline.json").read_bytes()
+        final_before = (case["directory"] / final_name).read_bytes()
+        state_before = case["state_path"].read_bytes()
+        journal_before = case["journal_path"].read_bytes()
+        seen = _f2_track_raw_targets(monkeypatch)
+        calls_before = len(fast_collectors)
+        _f2_reconcile(case)
+        assert len(fast_collectors) == calls_before
+        assert not any(
+            stale in [target.get("path") for target in batch] for batch in seen
+        )
+        assert not (case["directory"] / "check-0-comparison.json").exists()
+        incomplete = attempt_observation.read_incomplete(
+            case["orchestrator"].state_dir, case["check_identity"],
+            final_name,
+        )
+        assert incomplete is not None
+        assert incomplete["reason_code"] == "TARGET_MISMATCH"
+        _f2_assert_preserved(
+            case, state_before=state_before, journal_before=journal_before,
+            baseline_before=baseline_before,
+            extra_bytes=((case["directory"] / final_name, final_before),),
+        )
+
+
+def test_f2_attempt_level_saved_final_target_mismatch_refused(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    stale = tmp_path / "stale-attempt-final"
+    stale.mkdir(mode=0o700)
+    stale.chmod(0o700)
+    orchestrator, repo, record, identity, directory = _full_reconcile_case(
+        tmp_path, monkeypatch, stage="VERIFY", checks=("true",),
+    )
+    baseline_pin = record["attempt_observation"]["baseline"]
+    assert baseline_pin is not None
+    stale_pin, _ = attempt_observation.capture_and_write_snapshot(
+        orchestrator.state_dir, identity, "attempt-final.json", "FINAL",
+        [{"kind": "WORKTREE", "path": str(stale)}],
+    )
+    updated = attempt_observation.set_attempt_final_pin(
+        record["attempt_observation"], stale_pin,
+    )
+    orchestrator._update_attempt("P1", attempt_observation=updated)
+    baseline_before = (directory / "attempt-baseline.json").read_bytes()
+    final_before = (directory / "attempt-final.json").read_bytes()
+    state_path = orchestrator.state_dir / "state.json"
+    journal_path = orchestrator.state_dir / "attempts" / "P1" / f"{record['id']}.json"
+    state_before = state_path.read_bytes()
+    journal_before = journal_path.read_bytes()
+    seen = _f2_track_raw_targets(monkeypatch)
+    calls_before = len(fast_collectors)
+    with engine.single_runner(orchestrator.state_dir):
+        RecoveryCoordinator(orchestrator)._reconcile_attempt_observations()
+    assert len(fast_collectors) == calls_before
+    assert not any(
+        stale in [target.get("path") for target in batch] for batch in seen
+    )
+    assert (directory / "attempt-baseline.json").read_bytes() == baseline_before
+    assert (directory / "attempt-final.json").read_bytes() == final_before
+    assert not (directory / "attempt-comparison.json").exists()
+    incomplete = attempt_observation.read_incomplete(
+        orchestrator.state_dir, identity, "attempt-final.json",
+    )
+    assert incomplete is not None
+    assert incomplete["reason_code"] == "TARGET_MISMATCH"
+    assert state_path.read_bytes() == state_before
+    assert journal_path.read_bytes() == journal_before
+
+
+def test_f2_matching_check_targets_capture_once_and_reuse(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    case = _f2_check_setup(tmp_path, monkeypatch)
+    _f2_completed_attempt(case["orchestrator"], case["repo"])
+    baseline_pin, _ = attempt_observation.capture_and_write_snapshot(
+        case["orchestrator"].state_dir, case["check_identity"],
+        "check-0-baseline.json", "BASELINE", case["matching_targets"],
+    )
+    _f2_pin_check(case, baseline_pin)
+    baseline_before = (case["directory"] / "check-0-baseline.json").read_bytes()
+    state_before = case["state_path"].read_bytes()
+    journal_before = case["journal_path"].read_bytes()
+    calls_before = len(fast_collectors)
+    _f2_reconcile(case)
+    assert len(fast_collectors) == calls_before + 2
+    final_path = case["directory"] / "check-0-recovery-final.json"
+    comparison_path = case["directory"] / "check-0-comparison.json"
+    assert final_path.is_file() and comparison_path.is_file()
+    baseline, baseline_read_pin = attempt_observation.read_snapshot(
+        case["orchestrator"].state_dir, case["check_identity"],
+        "check-0-baseline.json",
+    )
+    final, final_pin = attempt_observation.read_snapshot(
+        case["orchestrator"].state_dir, case["check_identity"],
+        "check-0-recovery-final.json",
+    )
+    attempt_observation.read_comparison(
+        case["orchestrator"].state_dir, case["check_identity"],
+        "check-0-comparison.json", baseline, baseline_read_pin, final, final_pin,
+    )
+    final_bytes = final_path.read_bytes()
+    comparison_bytes = comparison_path.read_bytes()
+    calls_after_first = len(fast_collectors)
+    _f2_reconcile(case)
+    assert len(fast_collectors) == calls_after_first
+    assert final_path.read_bytes() == final_bytes
+    assert comparison_path.read_bytes() == comparison_bytes
+    _f2_assert_preserved(
+        case, state_before=state_before, journal_before=journal_before,
+        baseline_before=baseline_before,
+    )
+
+
+def test_f1_engine_pending_validation_binds_marker_identity(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    import sys as _sys
+    from codegrinder import fixture_verify, fixture_verify_worker as worker
+
+    _patch_scope(monkeypatch)
+    case_dir = tmp_path / "pending-identity"
+    case_dir.mkdir()
+    orchestrator, repo, record, identity, _directory = _full_reconcile_case(
+        case_dir, monkeypatch, stage="VERIFY", checks=("true",),
+    )
+    attempt_id = record["id"]
+    pr = orchestrator.config["prs"][0]
+    artifact_folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    artifact_folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    artifact_folder.chmod(0o700)
+    observation = attempt_observation.manifest_observation_identity(
+        orchestrator.state_dir, record["attempt_observation"],
+        pr_id="P1", stage="VERIFY", attempt_id=attempt_id,
+    )
+    check = {
+        "index": 0,
+        "command": "true",
+        "host_only": False,
+        "metadata_path": str(artifact_folder / "check-0.json"),
+        "stdout_path": str(artifact_folder / "check-0.stdout"),
+        "stderr_path": str(artifact_folder / "check-0.stderr"),
+    }
+    manifest_path = artifact_folder / "checks.json"
+    manifest = {
+        "version": 2,
+        "pr_id": "P1",
+        "attempt_id": attempt_id,
+        "worktree": str(repo.root),
+        "result_path": str(artifact_folder / "result.json"),
+        "timeout_seconds": 30,
+        "redact_names": [],
+        "observation": observation,
+        "checks": [check],
+    }
+    fixture_verify.write_manifest(manifest_path, manifest)
+    saved_argv = _sys.argv
+    _sys.argv = ["fixture_verify_worker", str(manifest_path)]
+    try:
+        assert worker.main() == 0
+    finally:
+        _sys.argv = saved_argv
+    artifacts, summary = fixture_verify.read_check_artifacts(
+        manifest_path,
+        ambient={},
+        expected_pr_id="P1",
+        expected_attempt_id=attempt_id,
+        expected_worktree=str(repo.root),
+        expected_checks=[check],
+        expected_identity=identity,
+    )
+    pending = fixture_verify.build_pending_result(
+        pr_id="P1",
+        attempt_id=attempt_id,
+        baseline=record.get("baseline"),
+        worktree=str(repo.root),
+        manifest_path=manifest_path,
+        manifest_checks=[check],
+        artifacts=artifacts,
+        summary=summary,
+        child_exit_code=0,
+        process=None,
+        configured_checks=[check],
+    )
+    validated, validated_summary = orchestrator._validate_pending_verify_result(
+        pr, repo.root, record, pending,
+    )
+    assert validated_summary["status"] == "COMPLETE"
+    assert validated[0].classification == "PASS"
+
+    # Missing or invalid current marker on observation-bearing evidence is a
+    # validation failure, never a fabricated identity or reclassified check.
+    no_marker = dict(record)
+    no_marker.pop(attempt_observation.MARKER_KEY)
+    with pytest.raises(fixture_verify.FixtureVerifyError, match="observation identity is invalid"):
+        orchestrator._validate_pending_verify_result(pr, repo.root, no_marker, pending)
+    bad_marker = dict(record)
+    bad_marker[attempt_observation.MARKER_KEY] = {
+        **record["attempt_observation"], "nonce": "not-a-nonce",
+    }
+    with pytest.raises(fixture_verify.FixtureVerifyError, match="observation identity is invalid"):
+        orchestrator._validate_pending_verify_result(pr, repo.root, bad_marker, pending)
+    with pytest.raises(fixture_verify.FixtureVerifyError, match="observation identity is invalid"):
+        orchestrator._admitted_verify_observation_identity("P1", bad_marker, attempt_id)
+    assert orchestrator._admitted_verify_observation_identity(
+        "P1", no_marker, attempt_id,
+    ) is None
