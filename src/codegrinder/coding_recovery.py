@@ -33,6 +33,7 @@ _STOPS = {
 # rejection. They must NEVER enter ordinary retry/backoff or trigger failover.
 # Only a new, operator-directed corrective planning handoff is supported.
 _OPERATOR_STOPS = {
+    "StepExecutionError: CODING_HOST_CHECK_STOPPED": ("development", "CODING_HOST_CHECK_STOPPED"),
     "CodexCodingError: CODEX_CODING_TURN_FAILED": ("codex", "CODEX_CODING_TURN_FAILED"),
 }
 
@@ -229,7 +230,16 @@ def admit(orch: Any, pr: dict, *, correction: bytes | None = None,
         if correction is None:
             raise ValueError("CODING_RECOVERY_CORRECTION_INVALID")
         correction_text = validate_prompt(correction).decode("utf-8")
-    _check_inputs(orch, pid, entry, manifest, revision, stops[reason][0])
+    adapter = stops[reason][0]
+    if record.get("development_policy") is not None or adapter == "development":
+        from .coding_host_checks import validate_recovery
+        validate_recovery(orch.artifact(pid), record, record)
+        if adapter == "development":
+            adapter = manifest["adapter"]["adapter"]
+            if (adapter not in ("pi", "codex") or not record.get("development_stop")
+                    or not record.get("development_policy")):
+                raise ValueError("HOST_CHECK_RECOVERY_UNPROVEN")
+    _check_inputs(orch, pid, entry, manifest, revision, adapter)
     credit = None
     if credit_failure(entry) or legacy_credit_candidate(entry):
         credit = _credit_proof(orch, pid, entry, revision, reason)

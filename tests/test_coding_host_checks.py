@@ -1,0 +1,409 @@
+"""Development feedback is bounded, isolated and cannot satisfy independent VERIFY."""
+from __future__ import annotations
+
+import base64
+from copy import deepcopy
+from dataclasses import replace
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from codegrinder import coding_host_checks as checks, engine, host_check_vm as vm
+from test_roadmap_suspension import PID, blocked_prerequisite, good_events, Workflow
+
+
+@pytest.fixture
+def workflow(tmp_path, monkeypatch):
+    case = Workflow(tmp_path, monkeypatch)
+    yield case
+    for worker in case.workers:
+        worker.logs.close()
+
+
+def reply(outcome="PASS", code=0, cleanup="PASS"):
+    result = dict(version=1, outcome=outcome, exit_code=code, reason_code="SUCCESS" if not code else "MISSING_MOUNT_SPEC")
+    cases = {"cases": [{"id": "cleanup", "status": cleanup}]}
+    return {"exit_code": code, "files": {
+        "result.json": base64.b64encode(json.dumps(result).encode()).decode(),
+        "cases.json": base64.b64encode(json.dumps(cases).encode()).decode(),
+        "stderr": base64.b64encode(b"do not inject this string into prompts").decode(),
+    }}
+
+
+def policy(tmp_path, command, index=8, pid="FIX-B"):
+    disk = tmp_path / "base.raw"
+    disk.write_bytes(b"trusted")
+    disk.chmod(0o400)
+    path = tmp_path / "policy.toml"
+    path.write_text(f"""
+pr_id = "{pid}"
+image = "{disk}"
+image_sha256 = "{hashlib.sha256(disk.read_bytes()).hexdigest()}"
+sources = ["src"]
+[[checks]]
+index = {index}
+command = "{command}"
+repeatable = true
+""")
+    return checks.load_policy(path, tmp_path / "repo", tmp_path / "state")
+
+
+def guest_started(started):
+    with subprocess.Popen([sys.executable, "-c", "import time;time.sleep(.1)"], start_new_session=True) as child:
+        started(child.pid)
+
+
+def test_upgrade_parked_pr_during_existing_correction_cycle(workflow, tmp_path, monkeypatch):
+    probe = "python3 tests/fixture/qualify_storage.py --runtime podman"
+    extra = "".join(f"- true {i}\n" for i in range(1, 8)) + "- host-only: " + probe
+    before = blocked_prerequisite(workflow, extra_checks=extra)
+    parked = deepcopy(before.entry(PID))
+    original = engine.run
+    gates = []
+
+    def verify(args, cwd, **kwargs):
+        if args[:2] == ["bash", "-lc"] and kwargs.get("output_base"):
+            gates.append(kwargs["output_base"].name)
+            if args[-1] == probe:
+                args = ["bash", "-c", """umask 077
+echo '{"version":1,"outcome":"TEST_FAILURE","exit_code":1,"reason_code":"MISSING_MOUNT_SPEC"}' > "$CODEGRINDER_CHECK_ARTIFACT_DIR/result.json"
+exit 1""" if len(gates) == 9 else "true"]
+        return original(args, cwd, **kwargs)
+
+    monkeypatch.setattr(engine, "run", verify)
+    prior = workflow.worker(resume="FIX-B")
+    advance = prior.advance
+
+    def pause(pr):
+        if prior.entry("FIX-B")["stage"] == "REPLAN":
+            raise KeyboardInterrupt
+        return advance(pr)
+
+    monkeypatch.setattr(prior, "advance", pause)
+    with engine.single_runner(prior.state_dir), pytest.raises(KeyboardInterrupt):
+        prior.resume(pr_id="FIX-B")
+    entry = prior.entry("FIX-B")
+    assert entry["stage"] == "REPLAN"
+    saved = prior._attempt_path("FIX-B", entry["execution"]["id"])
+    original_audit = saved.read_bytes()
+    prior_counts = entry["step_attempt_counts"]["code"]
+    pinned_roadmap = workflow.roadmap.read_bytes()
+    guest_calls = []
+    tasks = []
+
+    def launch(image, digest, source, command, deadline, started):
+        assert command == probe
+        assert json.loads(source)[-1][0] == "src/FIX-B"
+        guest_calls.append(source)
+        guest_started(started)
+        return reply("TEST_FAILURE", 1) if len(guest_calls) == 1 else reply()
+
+    monkeypatch.setattr(vm, "preflight", lambda: None)
+    monkeypatch.setattr(vm, "execute", launch)
+    workflow.context = replace(workflow.context, coding_host_checks=policy(tmp_path, probe))
+    worker = workflow.worker()
+    execute = workflow.coder.execute
+
+    def turn(task):
+        assert task.pr_id == "FIX-B" and task.phase == "fixup"
+        tasks.append(task)
+        events = good_events(workflow.coder.model, workflow.coder.provider)
+        if len(tasks) <= 2:
+            events = events.replace(b"Sensitive final content", b"CODEGRINDER_HOST_CHECK 8")
+        workflow.script_agent(events, f"change {len(tasks)}\n" if len(tasks) <= 2 else "")
+        workflow.script.write_text(workflow.script.read_text().replace("src/file.py", "src/FIX-B"))
+        return execute(task)
+
+    monkeypatch.setattr(type(workflow.coder), "execute", lambda self, task: turn(task))
+    with engine.single_runner(worker.state_dir):
+        assert worker.run(pr_id="FIX-B") == 0
+    assert worker.entry(PID) == parked
+    assert workflow.roadmap.read_bytes() == pinned_roadmap and saved.read_bytes() == original_audit
+    assert worker.entry("FIX-B")["step_attempt_counts"]["code"] == prior_counts + 1
+    assert len(tasks) == 3 and len({task.attempt_id for task in tasks}) == 1
+    assert "MISSING_MOUNT_SPEC" in tasks[1].prompt and "PASS" in tasks[2].prompt
+    assert all("do not inject" not in task.prompt for task in tasks)
+    assert len(set(guest_calls)) == 2
+    assert gates == [f"check-{n}" for n in range(9)] * 2
+    audit = json.loads(worker._attempt_path("FIX-B", tasks[0].attempt_id).read_bytes())
+    assert audit["status"] == "SUCCEEDED" and len(audit["development_checks"]) == 2
+    checks.validate_recovery(worker.artifact("FIX-B"), audit, audit)
+    assert Path(audit["result"]["final_report_path"]).read_text().strip() == "Sensitive final content"
+
+
+@pytest.mark.parametrize("value", ["CODEGRINDER_HOST_CHECK 8 --verbose", "CODEGRINDER_HOST_CHECK 08",
+                                  "CODEGRINDER_HOST_CHECK -1", "CODEGRINDER_HOST_CHECK 1\nmore",
+                                  "CODEGRINDER_HOST_CHECK 0\nCODEGRINDER_HOST_CHECK 1"])
+def test_only_one_unadorned_index(value):
+    assert checks._request("final report") is None
+    assert checks._request("CODEGRINDER_HOST_CHECK 0\n") == 0
+    with pytest.raises(vm.CheckRefused, match="REQUEST_INVALID"):
+        checks._request(value)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("true", "false"), ("index = 8", "index = true"), ("index = 8", "index = -1"),
+    ('"src"', '"../src"'), ('"src"', '".git/config"'), ("repeatable", "override"),
+    ("[[checks]]", "max_requests = 9\n[[checks]]"), ("[[checks]]", "timeout_seconds = 0\n[[checks]]"),
+    ("[[checks]]", "total_seconds = 3600\n[[checks]]"),
+])
+def test_strict_external_policy(tmp_path, old, new):
+    value = policy(tmp_path, "probe")
+    path = tmp_path / "policy.toml"
+    path.write_text(path.read_text().replace(old, new))
+    with pytest.raises(vm.CheckRefused):
+        checks.load_policy(path, tmp_path / "repo", tmp_path / "state")
+    with pytest.raises(vm.CheckRefused, match="POLICY_UNSAFE"):
+        checks.load_policy(path, tmp_path, tmp_path / "state")
+    with pytest.raises(vm.CheckRefused):
+        value.validate({"id": "FIX-B", "checks": ["probe"] * 9})
+
+
+@pytest.mark.parametrize("problem", ["wrong_pr", "scope", "command", "index", "fixtures", "duplicate"])
+def test_exact_pr_and_declaration(tmp_path, problem):
+    p = policy(tmp_path, "probe", index=1)
+    pr = {"id": "FIX-B", "checks": ["test", "host-only: probe"]}
+    p.validate(pr)
+    if problem == "wrong_pr":
+        pr["id"] = "FIX-C"
+    elif problem == "scope":
+        pr["checks"][1] = "probe"
+    elif problem == "command":
+        pr["checks"][1] += " --option"
+    elif problem == "index":
+        pr["checks"].reverse()
+    elif problem == "fixtures":
+        pr["fixtures"] = ["example"]
+    else:
+        p = replace(p, checks=p.checks * 2)
+    with pytest.raises(vm.CheckRefused):
+        p.validate(pr)
+
+
+@pytest.mark.parametrize("problem", ["cleanup", "missing", "unknown_file", "duplicate", "exit", "bool", "signal"])
+def test_reject_bad_guest_evidence(tmp_path, problem):
+    tmp_path.chmod(0o700)
+    folder = tmp_path / "request"
+    folder.mkdir(mode=0o700)
+    data = reply()
+    if problem == "cleanup":
+        data = reply("TEST_FAILURE", 1, "FAIL")
+    elif problem == "missing":
+        del data["files"]["result.json"]
+    elif problem == "duplicate":
+        data["files"]["result.json"] = base64.b64encode(b'{"version":1,"version":1}').decode()
+    elif problem == "unknown_file":
+        data["files"]["../../escape"] = ""
+    else:
+        data["exit_code"] = {"exit": 1, "bool": False, "signal": -9}[problem]
+    with pytest.raises(vm.CheckRefused):
+        checks._collect(folder, data)
+
+
+def test_snapshot_includes_only_selected_regular_files(tmp_path):
+    engine.git(tmp_path, "init")
+    src = tmp_path / "src"
+    src.mkdir()
+    (tmp_path / ".gitignore").write_text("*.private\n")
+    (tmp_path / "other").write_text("outside")
+    (src / "ignored.private").write_text("ignored")
+    (src / "tracked").write_text("before")
+    engine.git(tmp_path, "add", "src")
+    (src / "tracked").write_text("edited")
+    (src / "new").write_text("new")
+    rows = json.loads(vm.snapshot(tmp_path, ("src",)))
+    assert {k: base64.b64decode(v) for k, _, v in rows} == {"src/tracked": b"edited", "src/new": b"new"}
+    (src / "link").symlink_to(tmp_path / "other")
+    with pytest.raises(OSError):
+        vm.snapshot(tmp_path, ("src",))
+    (src / "link").unlink()
+    (src / "link").hardlink_to(tmp_path / "other")
+    with pytest.raises(vm.CheckRefused):
+        vm.snapshot(tmp_path, ("src",))
+
+
+def test_image_bound_before_launch(tmp_path):
+    p = policy(tmp_path, "probe")
+    path = Path(p.image)
+    with vm.image_fd(path, p.image_sha256) as image:
+        assert image.read() == b"trusted"
+    with pytest.raises(vm.CheckRefused):
+        vm.image_fd(path, "0" * 64)
+    path.chmod(0o600)
+    with pytest.raises(vm.CheckRefused):
+        vm.image_fd(path, p.image_sha256)
+
+
+def test_no_command_or_host_environment_crosses_qemu_argv(tmp_path, monkeypatch):
+    import os
+    import fcntl
+
+    p = policy(tmp_path, "probe")
+    monkeypatch.setenv("HOST_SECRET", "inaccessible")
+    monkeypatch.setattr(vm, "preflight", lambda: None)
+    real = subprocess.Popen
+
+    def boot(args, **kwargs):
+        assert args[args.index("-nic")+1] == "none" and "q35,accel=kvm" in args
+        assert not any("probe" in arg or "virtfs" in arg or "socket" in arg for arg in args)
+        assert set(kwargs["env"]) == {"PATH", "HOME", "TMPDIR"}
+        base, request, output = kwargs["pass_fds"]
+        assert fcntl.fcntl(request, vm.GET_SEALS) & vm.WRITE_SEAL
+        assert os.pread(base, 7, 0) == b"trusted"
+        size = int.from_bytes(os.pread(request, 8, 0))
+        assert json.loads(os.pread(request, size, 8)) == {"command": "probe", "files": []}
+        data = json.dumps(reply()).encode()
+        os.pwrite(output, len(data).to_bytes(8) + data, 0)
+        return real([sys.executable, "-c", "pass"], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", boot)
+    children = []
+    result = vm.execute(Path(p.image), p.image_sha256, b"[]", "probe", vm.time.monotonic()+10, children.append)
+    assert len(children) == 1 and result == reply()
+
+
+@pytest.mark.parametrize("kind", ["pass", "denied", "exhausted", "environment", "unchanged", "unresolved",
+                                  "mutation", "timeout", "scope", "tamper"])
+def test_codex_requests_and_stops(workflow, monkeypatch, tmp_path, kind):
+    from codegrinder.adapters.codex_coding import CodexCodingAdapter
+    from codegrinder import coding_recovery
+    from test_codex_coding import successful_stream
+
+    workflow.fail = False
+    workflow.commit(workflow.original.replace("- test -s src/file.py", "- test -s src/file.py\n- host-only: true"))
+    workflow.coder = CodexCodingAdapter(executable=str(workflow.script))
+    p = policy(tmp_path, "true", 1, PID)
+    if kind == "exhausted":
+        p = replace(p, max_requests=1)
+    workflow.context = replace(workflow.context, coding_host_checks=p)
+    worker = workflow.worker()
+    calls = []
+    turns = []
+
+    def launch(image, digest, source, command, deadline, started):
+        calls.append(command)
+        guest_started(started)
+        if kind == "timeout":
+            raise vm.CheckRefused("HOST_CHECK_TIMEOUT")
+        if kind == "mutation":
+            (worker.wt(PID) / "src/file.py").write_text("concurrent")
+        if kind == "environment":
+            return reply("ENVIRONMENT_FAILURE", 2)
+        return reply() if kind in ("pass", "tamper") else reply("TEST_FAILURE", 1)
+
+    monkeypatch.setattr(vm, "preflight", lambda: None)
+    monkeypatch.setattr(vm, "execute", launch)
+    execute = workflow.coder.execute
+
+    def turn(self, task):
+        turns.append(task)
+        msg = "CODEGRINDER_HOST_CHECK 0" if kind == "denied" else "CODEGRINDER_HOST_CHECK 1"
+        if len(turns) > 1 and kind != "unchanged":
+            msg = "normal handoff"
+        if kind == "tamper" and len(turns) > 1:
+            (task.artifacts.parent / "request-01/result.json").write_text("{}")
+        workflow.script_agent(successful_stream(msg), "implementation" if len(turns) == 1 else "")
+        if kind == "scope":
+            (task.worktree / "forbidden").write_text("outside")
+        return execute(task)
+
+    monkeypatch.setattr(CodexCodingAdapter, "execute", turn)
+    with engine.single_runner(worker.state_dir):
+        result = worker.run(pr_id=PID)
+    entry = worker.entry(PID)
+    assert calls == ([] if kind in ("denied", "scope") else ["true"])
+    if kind == "pass":
+        assert result == 0 and len(turns) == 2 and entry["stage"] == "DONE"
+        return
+    assert result == 2 and entry["stage"] == "STOPPED"
+    assert not entry.get("coding_results") and not workflow.rows
+    if kind in ("unresolved", "exhausted", "environment", "unchanged", "denied"):
+        assert coding_recovery.operator_candidate(entry)
+        saved = worker._attempt_path(PID, entry["execution"]["id"]).read_bytes()
+        retry = workflow.worker(resume=PID)
+        with engine.single_runner(retry.state_dir):
+            with pytest.raises(ValueError, match="CORRECTION_REQUIRED"):
+                coding_recovery.admit(retry, retry.config["prs"][0])
+            coding_recovery.admit(retry, retry.config["prs"][0], correction=b"Review the saved evidence.")
+        assert retry.entry(PID)["stage"] == "REPLAN"
+        assert worker._attempt_path(PID, entry["execution"]["id"]).read_bytes() == saved
+    assert len(turns) <= 2
+
+
+def test_guest_source_and_provisioning(tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import build_host_check_vm as builder
+    import host_check_guest as guest
+
+    image = "docker.io/example/runtime@sha256:" + "a" * 64
+    cloud = json.loads(builder.seed([image]).split("\n", 1)[1])
+    assert cloud["runcmd"] == [["/usr/local/lib/grind-setup", image]]
+    assert "grind-check.service" in builder.BOOTSTRAP
+    assert "grind-input" not in builder.BOOTSTRAP
+    with pytest.raises(ValueError):
+        builder.seed(["example:latest"])
+    root = tmp_path / "candidate"
+    guest.materialize(root, [["tests/test.py", False, "eA=="], ["tools/run", True, "eQ=="]])
+    assert (root / "tests/test.py").read_bytes() == b"x"
+    assert (root / "tests/test.py").stat().st_mode & 0o777 == 0o444
+    assert (root / "tools/run").stat().st_mode & 0o777 == 0o555
+    with pytest.raises(ValueError):
+        guest.materialize(tmp_path / "bad", [["../outside", False, "eA=="]])
+    fd = os.open(tmp_path, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        result = tmp_path / "result.json"
+        result.write_bytes(b"{}")
+        result.chmod(0o600)
+        assert guest.read_artifact(fd, result.name, 3, os.getuid()) == "e30="
+        with pytest.raises(ValueError):
+            guest.read_artifact(fd, result.name, 1, os.getuid())
+        result.chmod(0o644)
+        with pytest.raises(ValueError):
+            guest.read_artifact(fd, result.name, 3, os.getuid())
+        (tmp_path / "cases.json").symlink_to(result)
+        with pytest.raises(OSError):
+            guest.read_artifact(fd, "cases.json", 3, os.getuid())
+    finally:
+        os.close(fd)
+
+
+def test_cli_policy_is_invocation_only_and_default_off():
+    from codegrinder import cli
+    for command in ("run", "resume"):
+        assert cli.parser().parse_args([command]).coding_host_checks is None
+        options = cli.parser().parse_args([command, "--conf", "out/grind.toml", "--coding-host-checks", "policy.toml"])
+        assert options.coding_host_checks == Path("policy.toml")
+
+
+def test_never_replay_pending_or_unproven_guest(tmp_path):
+    record = {"id": "PR-001-00000004", "development_checks": [], "development_pending": {"number": 1}}
+    with pytest.raises(vm.CheckRefused, match="CLEANUP"):
+        checks.validate_recovery(tmp_path, record, record)
+    with pytest.raises(vm.CheckRefused, match="JOURNAL"):
+        checks.validate_recovery(tmp_path, record, {})
+    record.update(development_pending=None, development_vm={"pid": -1})
+    with pytest.raises(vm.CheckRefused, match="CLEANUP"):
+        checks.validate_recovery(tmp_path, record, record)
+
+
+def test_deadline_kills_and_reaps_guest(tmp_path, monkeypatch):
+    p = policy(tmp_path, "probe")
+    monkeypatch.setattr(vm, "preflight", lambda: None)
+    real = subprocess.Popen
+    children = []
+
+    def boot(args, **kwargs):
+        process = real([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+        children.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", boot)
+    with pytest.raises(vm.CheckRefused, match="HOST_CHECK_TIMEOUT"):
+        vm.execute(Path(p.image), p.image_sha256, b"[]", "probe", vm.time.monotonic()+0.25, lambda _: None)
+    assert len(children) == 1 and children[0].returncode is not None

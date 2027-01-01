@@ -271,6 +271,12 @@ the original list order and with the existing command timeout. All checks
 must pass before publication. A new candidate must earn new verification
 evidence; earlier passing results do not authorize publishing it.
 
+An operator can separately authorize [offline development checks](CODING_HOST_CHECKS.md)
+for a repeatable subset of these declarations. An agent may request an
+index from Codegrinder during coding. Only the orchestrator runs the
+disposable guest. The real host and hosted CI gates remain pending.
+No new roadmap field or change to the pinned command list is needed.
+
 Write one bullet per command. The marker is case-sensitive and requires
 a space and a nonempty command. Do not repeat the marker or declare the
 same effective command both marked and unmarked. The ownership marker

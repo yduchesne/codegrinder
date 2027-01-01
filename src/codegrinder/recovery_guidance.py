@@ -275,6 +275,11 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "Run again to continue the saved provider wait. Preserve state and the worktree.",
                             pid, stage, "PENDING (provider availability and normal recovery checks required)")
     if coding_recovery.operator_candidate(entry):
+        if entry["execution"].get("development_stop"):
+            return RecoveryHint("coding", "CODING_OPERATOR_CORRECTION_REQUIRED",
+                                "Inspect the development request and guest receipts. Resolve the stop and supply "
+                                "scoped planning instructions. Reauthorize the policy only if still appropriate.",
+                                pid, stage, "PENDING (explicit correction and live evidence required)")
         return RecoveryHint("coding", "CODING_OPERATOR_CORRECTION_REQUIRED",
                             "Inspect the terminal failure. Resolve provider restrictions through the authorized "
                             "process; supply revised legitimate planning instructions in correction.md. "

@@ -791,6 +791,24 @@ instances is not safely supported just because their lock files differ.
 See [Architecture: Concurrency](ARCHITECTURE.md#concurrency-running-several-grind-instances)
 and [Restart and crash recovery](ARCHITECTURE.md#restart-and-crash-recovery).
 
+## Get earlier feedback on a repeated host-only failure
+
+If a repeatable offline probe keeps failing late in VERIFY, follow the
+[development check setup](CODING_HOST_CHECKS.md). You can enable the
+policy at the next eligible coding attempt on an existing branch. Keep
+the original checkout and roadmap. A saved negative VERIFY in REPLAN or
+CODE_FIXUP uses ordinary `grind run` with the option. A STOPPED workflow
+still follows its own recovery hint.
+
+`HOST_CHECK_KVM_REQUIRED` means the non-root runner needs a supported
+Linux host, QEMU and access to KVM. `HOST_CHECK_DECLARATION_MISMATCH`
+means the policy and pinned PR disagree. Check the zero-based index and
+decoded command. Never change the roadmap to match an unreviewed policy.
+For `CODING_HOST_CHECK_STOPPED`, inspect the development receipts before
+requesting corrected planning. `RECOVERY_DEVELOPMENT_CHECK_UNPROVEN`
+requires reconciliation of interrupted execution or evidence. The
+controller never silently retries the request on the host.
+
 ## Host-only verification failures
 
 A `host-only: <command>` check runs under the orchestrator's account on

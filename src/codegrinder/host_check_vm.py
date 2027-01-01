@@ -1,0 +1,186 @@
+"""Disposable offline development VM. No shared mounts, sockets or host command shell."""
+from __future__ import annotations
+
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import platform
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from typing import BinaryIO, Callable
+
+# Some standalone CPython builds omit the Linux UAPI seal names. The numerical
+# constants below are those of linux/fcntl.h on the supported Linux x86-64 ABI.
+ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
+SIZE_SEALS = 0x01 | 0x02 | 0x04
+WRITE_SEAL = 0x08
+QEMU = "/usr/bin/qemu-system-x86_64"
+MAX_SOURCE = 128 * 1024 * 1024
+MAX_REPLY = 512 * 1024
+GIB = 1024**3
+
+
+class CheckRefused(ValueError):
+    """A request that cannot be safely completed."""
+
+
+def preflight() -> None:
+    if (sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0
+            or not os.access(QEMU, os.X_OK)
+            or not os.access("/dev/kvm", os.R_OK | os.W_OK)):
+        raise CheckRefused("HOST_CHECK_KVM_REQUIRED")
+
+
+def image_fd(path: Path, digest: str) -> BinaryIO:
+    """Verify the actual descriptor passed to the VM, including after a coding turn."""
+    if not path.is_absolute() or path.resolve() != path:
+        raise CheckRefused("HOST_CHECK_IMAGE_PATH")
+    handle = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    try:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid())
+                or info.st_mode & 0o222 or not 0 < info.st_size <= 16 * GIB
+                or hashlib.file_digest(handle, "sha256").hexdigest() != digest):
+            raise CheckRefused("HOST_CHECK_IMAGE_UNTRUSTED")
+        handle.seek(0)
+        return handle
+    except BaseException:
+        handle.close()
+        raise
+
+
+def _source(root: int, name: str, remaining: int) -> tuple[int, bytes]:
+    """Walk each component relative to already-open directories. No links, devices or FIFOs."""
+    parts = name.split("/")
+    if any(p in ("", ".", "..", ".git") for p in parts):
+        raise CheckRefused("HOST_CHECK_UNSAFE_PATH")
+    current = os.dup(root)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=current)
+            os.close(current)
+            current = child
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current)
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > remaining:
+                raise CheckRefused("HOST_CHECK_UNSAFE_FILE")
+            data = f.read(st.st_size + 1)
+            if len(data) != st.st_size:
+                raise CheckRefused("HOST_CHECK_SOURCE_CHANGED")
+            return st.st_mode & 0o111, data
+    finally:
+        os.close(current)
+
+
+def snapshot(wt: Path, roots: tuple[str, ...]) -> bytes:
+    """Copy only approved tracked or non-ignored files, never the index, history or build caches."""
+    names = subprocess.run(
+        ["/usr/bin/git", "--literal-pathspecs", "ls-files", "--cached", "--others",
+         "--exclude-standard", "-z", "--", *roots], cwd=wt, capture_output=True, timeout=30,
+        env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
+    )
+    if names.returncode or len(names.stdout) > 4 * 1024**2:
+        raise CheckRefused("HOST_CHECK_FILE_LIST")
+    keys = sorted(set(filter(None, names.stdout.decode("utf-8").split("\0"))))
+    if not 1 <= len(keys) <= 20000:
+        raise CheckRefused("HOST_CHECK_FILE_COUNT")
+    root = os.open(wt, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    files = []
+    remaining = MAX_SOURCE
+    try:
+        for name in keys:
+            if not any(name == p or name.startswith(p + "/") for p in roots):
+                raise CheckRefused("HOST_CHECK_PATH_ESCAPE")
+            try:
+                mode, data = _source(root, name, remaining)
+            except FileNotFoundError:  # unstaged deletion
+                continue
+            remaining -= len(data)
+            files.append([name, bool(mode), base64.b64encode(data).decode("ascii")])
+    finally:
+        os.close(root)
+    if not files:
+        raise CheckRefused("HOST_CHECK_EMPTY_SOURCE")
+    return json.dumps(files, separators=(",", ":")).encode()
+
+
+def _disk(name: str, data: bytes | None) -> BinaryIO:
+    fd = os.memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    with os.fdopen(fd, "w+b") as f:
+        if data is not None:
+            f.write(len(data).to_bytes(8))
+            f.write(data)
+            f.flush()
+            f.truncate((len(data) + 8 + 511) // 512 * 512)
+        else:
+            f.truncate(MAX_REPLY)
+        seals = SIZE_SEALS | (WRITE_SEAL if data is not None else 0)
+        fcntl.fcntl(fd, ADD_SEALS, seals)
+        if fcntl.fcntl(fd, GET_SEALS) & seals != seals:
+            raise CheckRefused("HOST_CHECK_DISK_UNSEALED")
+        return open(f"/proc/self/fd/{fd}", "rb" if data is not None else "r+b")
+
+
+def _argv(disks: tuple[int, int, int]) -> list[str]:
+    args = [QEMU, "-no-user-config", "-nodefaults", "-machine", "q35,accel=kvm", "-cpu", "host",
+            "-smp", "2", "-m", "4096", "-nic", "none", "-display", "none", "-monitor", "none",
+            "-serial", "none", "-no-reboot", "-sandbox",
+            "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"]
+    for i, (fd, role, mode) in enumerate(zip(disks, ("base", "input", "output"),
+                                           (",snapshot=on", ",readonly=on", ""), strict=True), 1):
+        args.extend(["-add-fd", f"fd={fd},set={i}", "-drive",
+                     f"file=/dev/fdset/{i},format=raw,if=none,id={role}{mode}",
+                     "-device", f"virtio-blk-pci,drive={role},serial=grind-{role}"])
+    return args
+
+
+def execute(image: Path, digest: str, source: bytes, command: str, deadline: float,
+            started: Callable[[int], None]) -> dict:
+    """The reply is untrusted even after a clean VM shutdown."""
+    preflight()
+    body = b'{"command":' + json.dumps(command).encode() + b',"files":' + source + b'}'
+    with (image_fd(image, digest) as base, _disk("input", body) as request,
+          _disk("output", None) as response, tempfile.TemporaryDirectory(prefix="grind-vm-") as tmp):
+        fds = (base.fileno(), request.fileno(), response.fileno())
+        if time.monotonic() >= deadline:
+            raise CheckRefused("HOST_CHECK_TIMEOUT")
+        argv = [sys.executable, "-I", str(Path(__file__).with_name("host_check_launch.py")),
+                str(os.getpid()), *_argv(fds)]
+        child = subprocess.Popen(
+            argv, pass_fds=fds, cwd=tmp, env={"PATH": "/usr/bin:/bin", "HOME": tmp, "TMPDIR": tmp},
+            start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            started(child.pid)
+            if child.wait(timeout=max(0, deadline - time.monotonic())):
+                raise CheckRefused("HOST_CHECK_GUEST_FAILED")
+        except subprocess.TimeoutExpired:
+            raise CheckRefused("HOST_CHECK_TIMEOUT") from None
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+            try:
+                os.killpg(child.pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                os.killpg(child.pid, signal.SIGKILL)
+                raise CheckRefused("HOST_CHECK_CLEANUP_UNCERTAIN")
+        length = int.from_bytes(os.pread(response.fileno(), 8, 0))
+        if not 0 < length <= MAX_REPLY - 8:
+            raise CheckRefused("HOST_CHECK_REPLY_INVALID")
+        from .check_artifacts import _unique_object
+        try:
+            return json.loads(os.pread(response.fileno(), length, 8), object_pairs_hook=_unique_object)
+        except (ValueError, RecursionError):
+            raise CheckRefused("HOST_CHECK_REPLY_INVALID") from None

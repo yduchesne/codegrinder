@@ -1114,6 +1114,18 @@ See [Host-only verification checks](ROADMAP.md#host-only-verification-checks),
 [Host-only qualification prerequisites](INSTALLATION.md#host-only-qualification-prerequisites),
 and [Host-only verification failures](TROUBLESHOOTING.md#host-only-verification-failures).
 
+### Optional development checks during coding
+
+Both `grind run` and `grind resume` accept `--coding-host-checks POLICY`.
+The path resolves from the current directory. The external TOML policy
+selects one PR and explicitly repeatable host-only commands by exact
+zero-based index and command. It also pins the guest image, source roots
+and execution limits. This is an invocation option, disabled by default.
+It leaves the workflow configuration and roadmap pins unchanged.
+
+See [Getting host-only feedback during coding](CODING_HOST_CHECKS.md)
+for setup, an example policy, restrictions and recovery commands.
+
 ### Status edits and workflow fingerprints
 
 See [Maintain the roadmap throughout the product version](ROADMAP.md#maintain-the-roadmap-throughout-the-product-version)
