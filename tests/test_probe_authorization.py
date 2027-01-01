@@ -176,3 +176,63 @@ raise SystemExit(cli.main())
                                 env={**os.environ, "XDG_STATE_HOME": str(tmp_path / "state")}, timeout=15)
         assert result.returncode == code, result.stderr
         assert b"Approve?" not in result.stderr
+
+
+@pytest.mark.parametrize("value", ['"file"', '[1]', '[""]', '["/tmp/file"]', '["."]', '["../lib"]',
+                                   '["x//y"]', '["x/.git/config"]', '["a/*"]', '["file", "file"]'])
+def test_additional_source_configuration_is_literal(checkout, value, capsys):
+    (checkout / "grind.toml").write_text("[coding.host_checks]\nadditional_sources = " + value)
+    assert cli.main(["run"]) == 2
+    assert "CONFIG_INVALID" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["run", "resume"])
+def test_additional_dependencies_and_preflight_messages(checkout, command, monkeypatch, capsys):
+    from codegrinder import host_check_vm as vm
+    import json
+
+    helper = checkout / "lib"
+    helper.mkdir()
+    (helper / "support.py").write_text('EXTRA = "docker.io/library/private@sha256:' + "1"*64 + '"')
+    (helper / "skip").write_text("ignored")
+    (checkout / ".gitignore").write_text("lib/skip\n")
+    (checkout / "unrelated").write_text("excluded")
+    script = checkout / "tests/fixture"
+    script.mkdir(parents=True)
+    (script / "qualify_storage.py").write_text("pass")
+    with (checkout / "grind.toml").open("a") as conf:
+        conf.write('[coding.host_checks]\nadditional_sources=["lib"]\n')
+    assert cli.main([*SETUP, "--yes", "--no-install"]) == 0
+    assert cli.main(["explain", "-c", "coding-host-checks", "-d"]) == 0
+    assert "Additional guest sources  lib" in capsys.readouterr().out
+    args = [command, "--pr", "PR-001"]
+    calls = []
+
+    def startup(pins, **kwargs):
+        assert pins == ()
+        calls.append("preflight")
+        print("SLOW CHECK")
+
+    def record(self, **kwargs):
+        if not self.context.skip_coding_host_checks:
+            policy = self.coding_policies["PR-001"]
+            assert policy.sources == ("lib", "tests/fixture")
+            files = json.loads(vm.snapshot(checkout, policy.sources))
+            assert [row[0] for row in files] == ["lib/support.py", "tests/fixture/qualify_storage.py"]
+        self.logs.close()
+        return 0
+
+    monkeypatch.setattr(managed_guest, "startup", startup)
+    monkeypatch.setattr(engine.DefaultOrchestrator, command, record)
+    assert cli.main(args) == 0
+    logs = capsys.readouterr().out
+    assert logs.index("WARNING event=CODING_HOST_PREFLIGHT") < logs.index("SLOW CHECK") < logs.index(
+        "Environment verification has passed.")
+    assert "may take a few seconds" in logs
+    (helper / "support.py").unlink()
+    assert cli.main(args) == 2
+    failed = capsys.readouterr()
+    assert "HOST_CHECK_SOURCE_MISSING" in failed.err and "additional_sources" in failed.err
+    assert "disposition=FAILED" in failed.out and "verification has passed" not in failed.out
+    assert cli.main([*args, "--skip-coding-host-checks"]) == 0
+    assert "CODING_HOST_PREFLIGHT" not in capsys.readouterr().out and calls == ["preflight"]

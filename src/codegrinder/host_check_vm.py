@@ -92,7 +92,7 @@ def _source(root: int, name: str, remaining: int) -> tuple[int, bytes]:
         os.close(current)
 
 
-def snapshot(wt: Path, roots: tuple[str, ...]) -> bytes:
+def snapshot(wt: Path, roots: tuple[str, ...], required: tuple[str, ...] = ()) -> bytes:
     """Copy only approved tracked or non-ignored files, never the index, history or build caches."""
     names = subprocess.run(
         ["/usr/bin/git", "--literal-pathspecs", "ls-files", "--cached", "--others",
@@ -102,10 +102,10 @@ def snapshot(wt: Path, roots: tuple[str, ...]) -> bytes:
     if names.returncode or len(names.stdout) > 4 * 1024**2:
         raise CheckRefused("HOST_CHECK_FILE_LIST")
     keys = sorted(set(filter(None, names.stdout.decode("utf-8").split("\0"))))
-    if not 1 <= len(keys) <= 20000:
+    if len(keys) > 20000 or not keys and not required:
         raise CheckRefused("HOST_CHECK_FILE_COUNT")
     root = os.open(wt, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-    files = []
+    files: list[tuple[str, bool, str]] = []
     remaining = MAX_SOURCE
     try:
         for name in keys:
@@ -116,9 +116,13 @@ def snapshot(wt: Path, roots: tuple[str, ...]) -> bytes:
             except FileNotFoundError:  # unstaged deletion
                 continue
             remaining -= len(data)
-            files.append([name, bool(mode), base64.b64encode(data).decode("ascii")])
+            files.append((name, bool(mode), base64.b64encode(data).decode("ascii")))
     finally:
         os.close(root)
+    for path in required:
+        if not any(name == path or name.startswith(path + "/") for name, _, _ in files):
+            raise CheckRefused(f"HOST_CHECK_SOURCE_MISSING: Check coding.host_checks.additional_sources. "
+                               f"No tracked or non-ignored files found for {path}.")
     if not files:
         raise CheckRefused("HOST_CHECK_EMPTY_SOURCE")
     return json.dumps(files, separators=(",", ":")).encode()

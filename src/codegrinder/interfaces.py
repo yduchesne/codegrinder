@@ -51,6 +51,7 @@ class WorkflowContext:
     # Embedded callers can still supply their own fixed policy.
     coding_host_scope: tuple[str, ...] | None = None
     skip_coding_host_checks: bool = False
+    coding_host_additional_sources: tuple[str, ...] = ()
 
 
 @runtime_checkable

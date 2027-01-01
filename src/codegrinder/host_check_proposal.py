@@ -31,11 +31,13 @@ def _root(command: str) -> str | None:
     return str(path.parent if path.parent != Path(".") else path)
 
 
-def _pins(source: bytes) -> tuple[str, ...]:
+def _pins(source: bytes, scripts: tuple[str, ...] = ()) -> tuple[str, ...]:
     # Inspect only literal declarations, including split quoted strings. Do
     # not evaluate imports, shell syntax, variables or configuration values.
     found: set[str] = set()
     for name, _, encoded in json.loads(source):
+        if scripts and not any(name == root or name.startswith(root + "/") for root in scripts):
+            continue
         if not name.endswith((".py", ".sh", ".toml", ".yaml", ".yml", ".json")) or len(encoded) > 2 * 1024**2:
             continue
         content = base64.b64decode(encoded).decode(errors="replace")
@@ -78,12 +80,16 @@ def propose(orch: Any, pr: dict):
         return None
     if len(items) > 8:
         raise vm.CheckRefused("HOST_CHECK_LIMIT: At most eight development commands per PR.")
-    roots = tuple(sorted({root for _, _, root in items}))
+    scripts = tuple(sorted({root for _, _, root in items}))
+    extra = orch.context.coding_host_additional_sources
+    roots = tuple(sorted(set(scripts).union(extra)))
     wt = orch.wt(pr["id"])
     source = wt if wt.exists() else orch.repo
     # A later PR may create the script itself. Never broaden the source roots
     # or let the coding turn add public network pulls to the startup policy.
-    pins = _pins(vm.snapshot(source, roots)) if any((source / root).exists() for root in roots) else ()
+    pins: tuple[str, ...] = ()
+    if extra or any((source / root).exists() for root in scripts):
+        pins = _pins(vm.snapshot(source, roots, extra), scripts)
     checks = tuple((i, cmd) for i, cmd, _ in items)
     return Policy(pr["id"], "", "", roots, checks, managed=True, preload=pins)
 
@@ -97,6 +103,20 @@ def admit(orch: Any, scope: tuple[str, ...]) -> dict:
     if not targets:
         return {}
     runner_lock.require(orch.state_dir)
+    from .run_logging import safe_error_code
+
+    orch.logs.emit("CODING_HOST_PREFLIGHT", state="PREFLIGHT", disposition="STARTED", level="WARNING")
+    try:
+        policies = _admit(orch, targets)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        orch.logs.emit("CODING_HOST_PREFLIGHT", state="PREFLIGHT", disposition="FAILED",
+                       level="ERROR", error_code=safe_error_code(exc))
+        raise
+    orch.logs.emit("CODING_HOST_PREFLIGHT", state="PREFLIGHT", disposition="SUCCEEDED")
+    return policies
+
+
+def _admit(orch: Any, targets: list[dict]) -> dict:
     probe_authorization.require(orch.repo)
     policies = {}
     validated = set()

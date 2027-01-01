@@ -77,7 +77,7 @@ inspection cannot establish whether it will retry coding or replan edits.
 | `prompts` | Ordered roots, effective layout, lookup mode, selected authoring guide paths and ordered selected templates for each step/state, with order values and errors | Complete supported-directory inventory, selected and shadowed candidates, override winners, source sizes and SHA-256 fingerprints |
 | `state` | Resolved state directory and state file, existence/status, last checkpoint, saved suspension, expected and actual top-level layout | Saved input fingerprints, per-PR checkpoint and attempt counters, last step results, recovery decisions and process observations, saved prompt/manifest references, latest selection override, saved authentication checks, bounded managed directory contents and attempt-journal summaries |
 | `fixtures` | Validated fixture declaration count, current roadmap requirement availability, saved workflow fixture journal status, recorded operation/instance counts and anomaly/truncation state | Validated declaration details (`id`, provider, timeout, readiness type, isolation mode, export/environment names or counts), distinct current and saved PR fixture facts, and recorded workflow operation/instance evidence with saved phases, ownership, cleanup disposition, error code and validated provenance fingerprints |
-| `coding-host-checks` | KVM device and API access, QEMU, disk conversion, seed generation and GnuPG availability | Resolved executable paths or the alternatives checked for missing tools |
+| `coding-host-checks` | KVM device and API access, QEMU, disk conversion, seed generation and GnuPG availability | Configured additional guest sources, executable paths and alternatives checked for missing tools |
 
 ## Check the development host
 

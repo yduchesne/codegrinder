@@ -6,6 +6,7 @@ Configuration is loaded from ./grind.toml by default, or from an explicit
 from __future__ import annotations
 
 import hashlib
+import re
 from copy import deepcopy
 import tomllib
 from dataclasses import dataclass, field
@@ -63,6 +64,7 @@ class GrindConfig:
     reassessment_after_cycles: int = DEFAULT_THRESHOLD
     coding_settings: CodingSettings = field(default_factory=CodingSettings)
     preflight_settings: PreflightSettings = field(default_factory=PreflightSettings)
+    coding_host_additional_sources: tuple[str, ...] = ()
 
     def adapters(self) -> tuple[PlanningStep, CodingStep, ReviewStep]:
         """Construct phase adapters; the orchestration engine remains vendor-neutral."""
@@ -108,9 +110,23 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
             raise ConfigurationError(f"CONFIG_INVALID: cannot parse TOML {source}: {exc}") from exc
         source_path = source
-    allowed_top_level = {"steps", "plan", "logging", "authentication", "prompts", "workflow", "fixtures"}
+    allowed_top_level = {"steps", "plan", "logging", "authentication", "prompts", "workflow", "fixtures", "coding"}
     if set(data) - allowed_top_level:
         raise ConfigurationError(f"CONFIG_INVALID: unknown top-level keys: {sorted(set(data) - allowed_top_level)}")
+    coding = data.get("coding", {})
+    if not isinstance(coding, dict) or set(coding) - {"host_checks"}:
+        raise ConfigurationError("CONFIG_INVALID: coding accepts only host_checks")
+    host = coding.get("host_checks", {})
+    if not isinstance(host, dict) or set(host) - {"additional_sources"}:
+        raise ConfigurationError("CONFIG_INVALID: coding.host_checks accepts only additional_sources")
+    extra = host.get("additional_sources", [])
+    if (not isinstance(extra, list) or len(extra) > 64
+            or any(not isinstance(path, str) or not re.fullmatch(r"[A-Za-z0-9_.+/-]{1,512}", path)
+                   or any(part in ("", ".", "..", ".git") for part in path.split("/"))
+                   for path in extra)
+            or len(set(extra)) != len(extra)):
+        raise ConfigurationError("CONFIG_INVALID: coding.host_checks.additional_sources requires "
+                                 "up to 64 unique literal repository-relative paths")
     try:
         fixtures = parse_fixture_specs(data.get("fixtures", {}))
     except FixtureSpecError as exc:
@@ -284,7 +300,7 @@ def load_config(path: Path | None = None, *, cwd: Path | None = None) -> GrindCo
         attempt_routes["blocker"] = {"default": identity, "overrides": rules}
     definition = definition_sha256(data)
     return GrindConfig(
-        source=source_path,
+        source=source_path, coding_host_additional_sources=tuple(extra),
         sha256=hashlib.sha256(raw).hexdigest() if raw is not None else None,
         plan=resolved["plan"], code=resolved["code"], review=resolved["review"],
         blocker=resolved["blocker"], blocker_inherited=inherited,

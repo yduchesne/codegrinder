@@ -463,7 +463,7 @@ def test_failed_start_preserves_bounded_diagnostics_without_pass(tmp_path, monke
     assert "result.json" not in data["files"]
     folder = tmp_path / "receipt"
     folder.mkdir(mode=0o700)
-    with pytest.raises(vm.CheckRefused, match="PROTOCOL_INVALID"):
+    with pytest.raises(vm.CheckRefused, match="HOST_CHECK_RESULT_MISSING"):
         checks._collect(folder, data)
     tail = (folder / "stderr").read_bytes()
     assert len(tail) == 32768 and tail.endswith(b"missing prerequisite")
@@ -532,3 +532,203 @@ def test_prepare_before_interrupted_verify_recovery(workflow, monkeypatch, capsy
         assert retry.run() == 0
     assert events[:5] == ["check-0", "check-1", "check-2", "startup", "recovery"]
     assert events[-4:] == ["check-0", "check-1", "check-2", "check-3"]
+
+
+def test_promptless_probe_resume_with_added_sources_and_parked_parent(workflow, tmp_path, monkeypatch):
+    """Historical CODE_FIXUP receipt, dirty candidate, updated TOML and crash after mitigation."""
+    from unittest.mock import patch
+    from codegrinder import blocker_handler, probe_authorization, recovery_guidance, config
+
+    pid = "FIX-B"
+    (workflow.repo / "helpers").mkdir()
+    (workflow.repo / "helpers/common.py").write_text("from nested import constant\n")
+    (workflow.repo / "helpers/nested.py").write_text("constant = 4\n")
+    (workflow.repo / "helpers/private").write_text("excluded")
+    (workflow.repo / "probe").mkdir()
+    (workflow.repo / "probe/test.py").write_text("import common\n")
+    engine.git(workflow.repo, "add", "helpers", "probe")
+    engine.git(workflow.repo, "commit", "-m", "Add probe with helpers")
+    engine.git(workflow.repo, "push", "origin", "main")
+    probe = "python3 probe/test.py"
+    before = blocked_prerequisite(workflow, extra_checks="- host-only: " + probe)
+    parked = deepcopy(before.entry(PID))
+    run = engine.run
+    gates = []
+
+    def verify(args, cwd, **kwargs):
+        if args[:2] == ["bash", "-lc"] and kwargs.get("output_base"):
+            gates.append(args[-1])
+            if args[-1] == probe:
+                args = ["bash", "-c", """umask 077
+echo '{"version":1,"outcome":"TEST_FAILURE","exit_code":1,"reason_code":"MISSING_MOUNT_SPEC"}' > "$CODEGRINDER_CHECK_ARTIFACT_DIR/result.json"
+exit 1""" if len(gates) == 2 else "true"]
+        return run(args, cwd, **kwargs)
+
+    monkeypatch.setattr(engine, "run", verify)
+    previous = workflow.worker(resume=pid)
+    advance = previous.advance
+
+    def pause(pr):
+        if previous.entry(pid)["stage"] == "REPLAN":
+            raise KeyboardInterrupt
+        return advance(pr)
+
+    monkeypatch.setattr(previous, "advance", pause)
+    with engine.single_runner(previous.state_dir), pytest.raises(KeyboardInterrupt):
+        previous.resume(pr_id=pid)
+    assert previous.entry(pid)["stage"] == "REPLAN"
+    monkeypatch.setattr(probe_authorization, "require", lambda *a: None)
+    monkeypatch.setattr(managed_guest, "startup", lambda *a, **kw: None)
+    monkeypatch.setattr(managed_guest, "ensure", lambda *a, **kw: (tmp_path / "image", "a" * 64))
+    workflow.context = replace(workflow.context, coding_host_scope=(pid,))
+    calls, turns = [], []
+
+    def guest(image, digest, source, command, deadline, started):
+        calls.append([row[0] for row in json.loads(source)])
+        guest_started(started)
+        if len(calls) == 1:
+            stream = b"secret raw traceback\nModuleNotFoundError: No module named 'common'\n"
+            return {"exit_code": 1, "files": {"stderr": base64.b64encode(stream).decode()}}
+        return reply()
+
+    monkeypatch.setattr(vm, "execute", guest)
+    execute = workflow.coder.execute
+
+    def turn(self, task):
+        turns.append(task)
+        events = good_events(workflow.coder.model, workflow.coder.provider)
+        if len(turns) <= 2:
+            events = events.replace(b"Sensitive final content", b"CODEGRINDER_HOST_CHECK 1")
+        workflow.script_agent(events, "interrupted edit\n" if len(turns) == 1 else "")
+        workflow.script.write_text(workflow.script.read_text().replace("src/file.py", "src/FIX-B"))
+        return execute(task)
+
+    monkeypatch.setattr(type(workflow.coder), "execute", turn)
+    collect = checks._collect
+
+    def legacy(folder, response):
+        with pytest.raises(vm.CheckRefused, match="HOST_CHECK_RESULT_MISSING"):
+            collect(folder, response)
+        raise vm.CheckRefused("HOST_CHECK_PROTOCOL_INVALID")
+
+    with engine.single_runner(previous.state_dir), patch.object(checks, "_collect", legacy), \
+            patch.object(blocker_handler, "schedule", return_value=False):
+        stopped = workflow.worker()
+        assert stopped.run(pr_id=pid) == 2
+    entry = stopped.entry(pid)
+    assert entry["stage"] == "STOPPED" and entry["execution"]["stage"] == "CODE_FIXUP"
+    assert entry["execution"]["development_stop"] == "HOST_CHECK_PROTOCOL_INVALID"
+    assert recovery_guidance.infer_resume_pr(stopped.state) == pid
+    assert recovery_guidance.workflow_hint(stopped.state, stopped.config["prs"]).command(
+        ("--conf", "out/grind.toml")) == "grind resume --pr FIX-B --conf out/grind.toml"
+    audit = stopped._attempt_path(pid, entry["execution"]["id"])
+    saved = audit.read_bytes()
+    counts = entry["step_attempt_counts"].copy()
+    conf = tmp_path / "grind.toml"
+    conf.write_text('[steps.plan]\nmax_attempts=5\n[coding.host_checks]\nadditional_sources=["helpers/common.py", "helpers/nested.py"]\n')
+    settings = config.load_config(conf)
+    workflow.context = replace(workflow.context, attempt_limits=settings.attempt_limits,
+                               coding_host_additional_sources=settings.coding_host_additional_sources,
+                               configuration_sha256=settings.sha256, configuration_definition_data=settings.definition_data,
+                               configuration_definition_sha256=settings.definition_sha256)
+    proposed = workflow.handler.execute
+    decisions = []
+
+    def investigate(task):
+        assert calls == [["probe/test.py"]]
+        assert "common" in task.prompt and "missing_module" in task.prompt and "helpers/nested.py" in task.prompt
+        assert "secret raw" not in task.prompt and "Do not execute a probe" in task.prompt
+        decisions.append(task.attempt_id)
+        proposed(task)
+        return {"status": "MITIGATION_PROPOSED", "summary": "Operator supplied missing helpers.",
+                "resolution_prompt": "Validate imports with the newly configured helpers and preserve edits."}
+
+    monkeypatch.setattr(workflow.handler, "execute", investigate)
+    with engine.single_runner(previous.state_dir):
+        worker = workflow.worker(resume=pid)
+        attempt = entry["execution"]["id"]
+        stderr = worker.artifact(pid) / f"development-{attempt}/request-01/stderr"
+        old = stderr.read_bytes()
+        stderr.write_bytes(b"tamper")
+        with pytest.raises(ValueError, match="REFUSED"):
+            blocker_handler.schedule(worker, pid, checks.STOP, resume_probe=True)
+        stderr.write_bytes(old)
+        edited = worker.wt(pid) / "src/FIX-B"
+        original = edited.read_bytes()
+        edited.write_bytes(b"other edits")
+        with pytest.raises(ValueError, match="CANDIDATE_CHANGED"):
+            blocker_handler.schedule(worker, pid, checks.STOP, resume_probe=True)
+        edited.write_bytes(original)
+        assert not decisions and worker.entry(pid)["step_attempt_counts"] == counts
+        advance_worker = worker.advance
+
+        def interrupt(pr):
+            if worker.entry(pid)["stage"] == "REPLAN":
+                raise KeyboardInterrupt
+            return advance_worker(pr)
+
+        monkeypatch.setattr(worker, "advance", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            worker.resume(pr_id=pid)
+        assert worker.entry(pid)["stage"] == "REPLAN"
+    with engine.single_runner(previous.state_dir):
+        resumed = workflow.worker()
+        assert resumed.run(pr_id=pid) == 0
+    assert resumed.entry(pid)["stage"] == "DONE" and len(decisions) == 1
+    assert resumed.entry(pid)["step_attempt_counts"] == {k: v + 1 for k, v in counts.items()}
+    assert audit.read_bytes() == saved and resumed.entry(PID) == parked
+    assert "Validate imports" in workflow.planner.calls[-1].prompt and len(gates) == 4
+    assert calls[1:] == [["helpers/common.py", "helpers/nested.py", "probe/test.py"]]
+
+
+@pytest.mark.parametrize("kind", ["environment", "missing", "invalid"])
+def test_automatic_managed_probe_deferral_and_operator_replan(workflow, monkeypatch, tmp_path, kind):
+    from codegrinder import probe_authorization, probe_recovery, recovery_guidance
+
+    workflow.fail = False
+    command = "python3 src/probe.py"
+    workflow.commit(workflow.original.replace("- test -s src/file.py", "- test -s src/file.py\n- host-only: " + command))
+    workflow.context = replace(workflow.context, coding_host_scope=(PID,))
+    monkeypatch.setattr(probe_authorization, "require", lambda *a: None)
+    monkeypatch.setattr(managed_guest, "startup", lambda *a, **kw: None)
+    monkeypatch.setattr(managed_guest, "ensure", lambda *a, **kw: (tmp_path / "image", "a"*64))
+
+    def launch(image, digest, source, command, deadline, started):
+        guest_started(started)
+        response = reply("ENVIRONMENT_FAILURE", 2)
+        if kind == "invalid":
+            response["files"]["result.json"] = base64.b64encode(b"bad").decode()
+        if kind == "missing":
+            response["files"].pop("result.json")
+        return response
+
+    monkeypatch.setattr(vm, "execute", launch)
+    events = good_events(workflow.coder.model, workflow.coder.provider)
+    workflow.script_agent(events.replace(b"Sensitive final content", b"CODEGRINDER_HOST_CHECK 1"), "partial\n")
+    with engine.single_runner(workflow.context.state_dir):
+        worker = workflow.worker()
+        assert worker.run(pr_id=PID) == 2
+        entry = worker.entry(PID)
+        assert probe_recovery.deferred(entry)
+        facts = entry["active_blocker"]["probe_evidence"]
+        assert "missing_module" not in facts
+        if kind == "environment":
+            assert facts["result"]["outcome"] == "ENVIRONMENT_FAILURE"
+        else:
+            assert facts["result_status"] == kind.upper()
+        assert recovery_guidance.entry_hint(PID, entry).code == "PROBE_OPERATOR_REQUIRED"
+        resumed = workflow.worker(resume=PID)
+        assert resumed.resume(pr_id=PID) == 2
+        assert resumed.entry(PID)["step_attempt_counts"] == entry["step_attempt_counts"]
+        retry = workflow.worker(resume=PID)
+        advance = retry.advance
+
+        def pause(pr):
+            if retry.entry(PID)["stage"] == "REPLAN":
+                raise KeyboardInterrupt
+            return advance(pr)
+        monkeypatch.setattr(retry, "advance", pause)
+        with pytest.raises(KeyboardInterrupt):
+            retry.resume(pr_id=PID, prompt=b"Review the corrected dependency under the original scope.")
+        assert retry.entry(PID)["stage"] == "REPLAN"
+        engine.blocker_handler.check_pending_planning(retry, PID)
