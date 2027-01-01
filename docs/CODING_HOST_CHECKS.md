@@ -88,7 +88,9 @@ systems, Zypper or Pacman. It requests only missing tools and their
 dependencies. On Debian-based hosts it refreshes package indexes before
 installation. If a real KVM device lacks user access, setup can install
 the ACL tool and grant the invoking UID read/write access for this device's
-lifetime. Access may need refreshing after a reboot. It never edits sudoers
+lifetime. Device managers may reset a temporary ACL on a KVM change event
+or reboot. A host with this behavior needs stable device access for the
+runner account across boots, such as membership in the device's group. It never edits sudoers
 or group membership. Only package and device-access commands run via sudo.
 
 A missing device requires host or hypervisor support, including nested
@@ -127,6 +129,10 @@ It prepares the host twice to exercise idempotence, then runs
 `scripts/qualify-coding-guest.py` with a private, empty cache. It requires
 real hardware acceleration, a verified Ubuntu image, rootless Podman
 and the pinned public fixture image. Missing prerequisites fail the job.
+On the disposable CI host the qualification process runs under the original
+non-root UID with the KVM device group and no new privileges. This avoids
+relying on a temporary ACL across multiple launches. The workflow leaves
+the account's group memberships and global device permissions unchanged.
 
 The controller boots two fresh offline snapshots from one verified image.
 A controlled refusal must return a valid failure report. After the test
@@ -326,6 +332,7 @@ event or the saved `development_stop` field before retrying.
 | `HOST_CHECK_SIGNATURE_INVALID` or `HOST_CHECK_SIGNER_MISMATCH` | Verify access to the Ubuntu release manifest and signing key. Keep signature verification enabled. |
 | `HOST_CHECK_GUEST_BOOTSTRAP_FAILED` | The provisioning boot did not finish installing tools and pulling approved images. Check network access, available space and public digest pins. |
 | `HOST_CHECK_GUEST_SMOKE_INCOMPLETE` or `HOST_CHECK_GUEST_SMOKE_FAILED` | Check the approved image names, offline lookup, guest user and rootless Podman requirements. The guest was never published. |
+| `HOST_CHECK_KVM_ACCESS_UNAVAILABLE` | Check `grind explain -c coding-host-check -d` as the runner user. If a temporary device permission disappears between launches, arrange stable KVM group access for that account. |
 | `HOST_CHECK_SETUP_TIMEOUT` | Check the remaining coding deadline and the last reported boot observations. A stop at `packages` or `pull` calls for checking guest access to package servers or the registry. |
 
 If preparation failed before any check ran, use ordinary `grind run`

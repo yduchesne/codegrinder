@@ -42,10 +42,12 @@ class CheckRefused(ValueError):
 
 
 def preflight() -> None:
-    if (sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0
-            or not os.access(qemu(), os.X_OK)
-            or not os.access("/dev/kvm", os.R_OK | os.W_OK)):
+    if sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0:
         raise CheckRefused("HOST_CHECK_KVM_REQUIRED")
+    if not os.access(qemu(), os.X_OK):
+        raise CheckRefused("HOST_CHECK_QEMU_UNAVAILABLE")
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        raise CheckRefused("HOST_CHECK_KVM_ACCESS_UNAVAILABLE")
 
 
 def image_fd(path: Path, digest: str) -> BinaryIO:
@@ -159,7 +161,8 @@ def execute(image: Path, digest: str, source: bytes, command: str, deadline: flo
     preflight()
     body = b'{"command":' + json.dumps(command).encode() + b',"files":' + source + b'}'
     with (image_fd(image, digest) as base, _disk("input", body) as request,
-          _disk("output", None) as response, tempfile.TemporaryDirectory(prefix="grind-vm-") as tmp):
+          _disk("output", None) as response, tempfile.TemporaryDirectory(prefix="grind-vm-") as tmp,
+          tempfile.TemporaryFile(dir=tmp) as diagnostic):
         fds = (base.fileno(), request.fileno(), response.fileno())
         if time.monotonic() >= deadline:
             raise CheckRefused("HOST_CHECK_TIMEOUT")
@@ -167,11 +170,19 @@ def execute(image: Path, digest: str, source: bytes, command: str, deadline: flo
                 str(os.getpid()), *_argv(fds)]
         child = subprocess.Popen(
             argv, pass_fds=fds, cwd=tmp, env={"PATH": "/usr/bin:/bin", "HOME": tmp, "TMPDIR": tmp},
-            start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic,
         )
         try:
             started(child.pid)
-            if child.wait(timeout=max(0, deadline - time.monotonic())):
+            status = child.wait(timeout=max(0, deadline - time.monotonic()))
+            if status:
+                message = os.pread(diagnostic.fileno(), 8192, 0)
+                categories = {b"Permission denied": "access", b"Invalid argument": "option",
+                              b"No such file": "path", b"fdset": "fdset", b"Could not open": "open",
+                              b"Cannot allocate memory": "memory", b"seccomp": "seccomp", b"KVM": "kvm",
+                              b"read-only": "readonly", b"Failed to get": "lock", b"not supported": "unsupported"}
+                facts = ",".join(tag for pattern, tag in categories.items() if pattern in message)
+                print(f"QEMU exit {status}, observations {facts or 'none'}", file=sys.stderr, flush=True)
                 raise CheckRefused("HOST_CHECK_GUEST_FAILED")
         except subprocess.TimeoutExpired:
             raise CheckRefused("HOST_CHECK_TIMEOUT") from None

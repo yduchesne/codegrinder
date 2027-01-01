@@ -177,4 +177,13 @@ jobs:
           .venv/bin/grind setup --coding-host-check </dev/null
           .venv/bin/grind explain -c coding-host-check -d
       - name: Qualify offline rootless Podman probes on fresh KVM snapshots
-        run: .venv/bin/python -I scripts/qualify-coding-guest.py
+        run: |
+          set -euo pipefail
+          # KVM change events can cause udev to reapply the runner's device ACL.
+          # Give only this process the device group. Keep the original non-root UID.
+          test "$(stat -c %G /dev/kvm)" = kvm
+          test "$(id -u)" != 0
+          getfacl -cp /dev/kvm
+          trap 'getfacl -cp /dev/kvm' EXIT
+          sudo -n -- /usr/bin/setpriv --reuid="$(id -u)" --regid=kvm --init-groups --no-new-privs \
+            "$PWD/.venv/bin/python" -I scripts/qualify-coding-guest.py
