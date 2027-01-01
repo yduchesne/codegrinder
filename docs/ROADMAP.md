@@ -540,10 +540,10 @@ initial PLAN or REPLAN, a completed eligible VERIFY failure (including
 an operator-deferred VERIFY blocker), a recoverable interrupted coding
 turn, and stable published checkpoints eligible for base reconciliation.
 An unresolved worker, pending merge, active base reconciliation, or linked
-fixture lifecycle prevents admission. Only one suspension can be active
-at a time. Keep the admitted roadmap unchanged except for a reviewed
-[qualification amendment](#add-qualification-checks-after-a-blocked-initial-plan)
-to the first unfinished corrective PR.
+fixture lifecycle prevents admission. Keep the admitted roadmap unchanged
+except for a reviewed [qualification amendment](#add-qualification-checks-after-a-blocked-initial-plan)
+or [nested suspension](#suspend-a-corrective-prerequisite) for the first
+unfinished corrective PR.
 
 Each corrective PR uses its own budgets and normal merge policy. Failure
 of a prerequisite leaves the original PR suspended. Use its ordinary
@@ -558,6 +558,44 @@ The saved return consumes the annotation. No second roadmap edit is needed
 to continue. Update the original status to `DONE` when recording the
 confirmed merge. A new workflow without the saved checkpoint cannot infer
 a suspension from Markdown.
+
+### Suspend a corrective prerequisite
+
+If a corrective PR needs a prerequisite of its own, you can retain both
+checkpoints. For example, suppose ROOT is suspended for FIX-A, FIX-B and
+FIX-C. FIX-A has merged and FIX-B needs SYNC before it can pass VERIFY.
+
+1. Let the runner exit. If interrupting a read-only VERIFY, wait for its
+   check processes to exit as well. Preserve the original checkout,
+   managed worktrees, branches, state and attempt journals.
+2. Insert SYNC immediately before FIX-B. Give SYNC the previous dependencies
+   of FIX-B. Mark FIX-B `SUSPENDED` and make it depend on SYNC. Preserve
+   FIX-B's scope, checks and acceptance criteria, including earlier
+   qualification amendments. Leave ROOT, all other entries and the shared
+   policy unchanged. Submit the roadmap change for review.
+3. After merge, use the original base checkout and configuration. For example,
+   with a base branch of `main` and a configuration in `out`, run
+
+   ```sh
+   git pull --ff-only origin main
+   grind explain -c state -d --conf out/grind.toml
+   grind run --conf out/grind.toml
+   ```
+
+Ordinary run validates both checkpoints under the runner lock. In addition
+to the eligible stops above, an unpublished corrective PR may be interrupted
+in VERIFY or in REPLAN following negative deterministic checks. The completed
+negative VERIFY awaiting that REPLAN is also eligible. The candidate must
+match its saved baseline and previous coding evidence. Interrupted checks
+earn no credit. If the runner exits during handoff, repeat the ordinary run
+with the same inputs.
+
+After SYNC merges, FIX-B resumes with its retained changes and fresh planning
+on the updated base. After FIX-B and FIX-C merge, ROOT resumes. Existing
+attempts still count for each PR. This handoff needs no correction prompt,
+forced selection or manual edits to state. One nested insertion is allowed
+per original suspension, before return preparation. A third level or an
+unrelated suspension is refused.
 
 ### Append PRs between completed cycles
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,7 @@ from .prompt_artifacts import fingerprint, json_bytes, read_pinned, read_snapsho
 from .recovery import process_status, worktree_snapshot
 from .roadmap import roadmap_definition_sha256
 from .selection import HOLD_STATUSES, is_completed
+from .step_results import StepResult
 
 KEY = "roadmap_suspension"
 RETURN = "suspension_return"
@@ -40,6 +41,7 @@ class Insertion:
     prerequisites: tuple[str, ...]
     old: bytes
     new: bytes
+    parent: str | None = None
 
 
 def requested(config: dict, state: dict) -> list[str]:
@@ -59,7 +61,7 @@ def requested(config: dict, state: dict) -> list[str]:
     return result
 
 
-def _shape(old: dict, new: dict, pid: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _shape(old: dict, new: dict, pid: str, parent: str | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Only insert a connected, ordered chain directly before the retained ID."""
     shared = ("version", "base_branch", "required_checks", "command_timeout_seconds", "merge_mode")
     _require(all(old[k] == new[k] for k in shared), "SHARED_CONTRACT_CHANGED")
@@ -74,6 +76,8 @@ def _shape(old: dict, new: dict, pid: str) -> tuple[tuple[str, ...], tuple[str, 
     original = before[start]
     _require(original.get("status") in (None, "PENDING", "IN_PROGRESS", "SUSPENDED")
              and kept[start].get("status") == "SUSPENDED", "STATUS_INVALID")
+    if parent is not None:
+        _require(parent in ids[start + 1:] and original.get("status") != "SUSPENDED", "PARENT_INVALID")
     deps = original["depends_on"]
     previous = None
     for pr in [*added, kept[start]]:
@@ -86,6 +90,9 @@ def _shape(old: dict, new: dict, pid: str) -> tuple[tuple[str, ...], tuple[str, 
     for index, (prior, current) in enumerate(zip(before, kept, strict=True)):
         if index == start:
             current = dict(current, depends_on=deps)
+        elif parent is not None:
+            _require(prior == current and (current["id"] == parent) == (current.get("status") == "SUSPENDED"),
+                     "NESTED_SCOPE_CHANGED")
         elif index < start:
             _require(current.get("status") not in HOLD_STATUSES
                      and current.get("status") in (prior.get("status"), "DONE"), "PREFIX_CHANGED")
@@ -101,19 +108,114 @@ def prepare(orch: Any, raw: bytes) -> Insertion:
     _require(len(pending) == 1, "ONE_TARGET_REQUIRED")
     pid = pending[0]
     entries = orch.state["prs"]
-    _require(pid in entries and not any(KEY in e or RETURN in e for e in entries.values()),
+    active = [key for key, entry in entries.items() if KEY in entry]
+    _require(pid in entries and len(active) <= 1 and not any(RETURN in e for e in entries.values()),
              "CHECKPOINT_REQUIRED")
+    parent = active[0] if active else None
+    if parent is not None:
+        outer = entries[parent][KEY]
+        _require(isinstance(outer, dict) and "prepared" not in outer and "parent" not in outer
+                 and isinstance(outer.get("prerequisites"), list)
+                 and next((k for k in outer["prerequisites"] if not is_completed(
+                     entries.get(k, {}).get("stage"))), None) == pid, "PREREQUISITE_REQUIRED")
     prior, old, proof = amend._prior_snapshot(orch, pid)
     _require(proof == "snapshot", "PRIOR_SNAPSHOT_REQUIRED")
-    prefix, added = _shape(old, orch.config, pid)
-    _require(set(entries) == {*prefix, pid} and all(is_completed(entries[k].get("stage"))
+    prefix, added = _shape(old, orch.config, pid, parent)
+    expected = {*prefix, pid}
+    if parent is not None:
+        expected.add(parent)
+    _require(set(entries) == expected and all(is_completed(entries[k].get("stage"))
              and entries[k].get("merge_commit") and entries[k].get("pr_number")
              and entries[k].get("pr_url") and entries[k].get("merged_at") for k in prefix),
              "COMPLETED_PREFIX_REQUIRED")
     _require(all(e.get("execution") is None or (isinstance(e["execution"], dict)
-                 and e["execution"].get("status") != "RUNNING") for e in entries.values()),
-             "WORKER_UNRESOLVED")
-    return Insertion(pid, prefix, added, prior, raw)
+                 and (e["execution"].get("status") != "RUNNING"
+                      or (parent and key == pid and _read_only_checkpoint(e))))
+                 for key, e in entries.items()), "WORKER_UNRESOLVED")
+    return Insertion(pid, prefix, added, prior, raw, parent)
+
+
+def _read_only_checkpoint(entry: dict) -> bool:
+    record = entry.get("execution")
+    if not isinstance(record, dict) or entry.get("published_head") or entry.get("active_blocker"):
+        return False
+    stage = entry.get("stage")
+    return (stage in ("VERIFY", "REPLAN") and stage == record.get("stage")
+            and record.get("status") in ("RUNNING", "INTERRUPTED")
+            or stage == "REPLAN" and record.get("stage") == "VERIFY" and record.get("status") == "SUCCEEDED")
+
+
+def _validate_read_only(orch: Any, pid: str, entry: dict, record: dict) -> None:
+    """Retain an unchanged pre-publication candidate. No partial verification earns credit."""
+    from . import coding_host_checks, config_history
+    from .engine import git, validate_plan
+    from .prompt_artifacts import validate_prompt_input
+
+    revision = entry["fixups"]
+    plan_revision = revision - int(entry["stage"] == "REPLAN")
+    wt = orch.wt(pid)
+    _require(plan_revision >= 0 and record.get("worktree") == str(wt)
+             and worktree_snapshot(wt, git) == record.get("baseline")
+             and record.get("launch_state") == ("LAUNCHED" if record.get("process") else "NOT_STARTED")
+             and record.get("result") is None and "verify_failure" not in record
+             and config_history.verify_live_admission(orch, pid, record), "READ_ONLY_CHECKPOINT_INVALID")
+    result = record.get("step_result")
+    history = entry.get("step_results")
+    _require(isinstance(history, list) and all(isinstance(item, dict) for item in history),
+             "READ_ONLY_RESULT_INVALID")
+    assert isinstance(history, list)
+    matches = [item for item in history if item.get("attempt_id") == record["id"]]
+    _require(matches == ([] if result is None else [result])
+             and (result is None or history[-1] == entry.get("last_step_result") == result),
+             "READ_ONLY_RESULT_INVALID")
+    interrupted = asdict(StepResult(record["stage"], "verify" if record["stage"] == "VERIFY" else "plan",
+                                    record["id"], "INTERRUPTED", failure_category="RECOVERY",
+                                    error_code="SAFE_STEP_RETRY"))
+    if record["status"] == "RUNNING":
+        # A crash can separate the durable interruption result from attempt closure.
+        _require(result in (None, interrupted) and record.get("recovery") is None
+                 and "pending_replan" not in record, "READ_ONLY_RESULT_INVALID")
+    else:
+        _require(record.get("stage_after") == entry["stage"], "READ_ONLY_RESULT_INVALID")
+        if record["status"] == "INTERRUPTED":
+            _require(record.get("recovery") == {"decision": "SAFE_STEP_RETRY"}
+                     and record.get("reason_code") == "SAFE_STEP_RETRY"
+                     and result == interrupted, "READ_ONLY_RESULT_INVALID")
+        else:
+            _require(result == asdict(StepResult("VERIFY", "verify", record["id"], "SUCCEEDED",
+                                                 "NEGATIVE", "CHECKS_FAILED")), "READ_ONLY_RESULT_INVALID")
+    if entry["stage"] == "REPLAN":
+        feedback = orch._load_feedback(pid, revision, role="current_feedback")
+        _require(entry.get("active_feedback") == f"feedback-{revision}.json"
+                 and feedback.get("source") == "deterministic_checks"
+                 and feedback.get("previous_plan") == entry.get("active_plan"), "FEEDBACK_INVALID")
+    name, plan = orch._active_plan(pid)
+    _require(name == (f"plan-fixup-{plan_revision}.md" if plan_revision else "plan.md"), "PLAN_INVALID")
+    validate_plan({"status": "READY", "plan_markdown": plan})
+    admitted_plan = record["stage"] == "REPLAN" and "attempt_budget" in record
+    if admitted_plan:
+        operator_resume._validate_admissions(orch, pid, entry, record, require_remaining=False)
+        if record.get("process") or "prompt_input" in record:
+            validate_prompt_input(orch._input_dir(pid), attempt_id=record["id"], pr_id=pid,
+                                  stage="REPLAN", raw=record.get("prompt_input"))
+    coding_id = entry.get("latest_coding_attempt")
+    _require(operator_resume._attempt_id(pid, coding_id) and coding_id < record["id"], "CODING_UNPROVEN")
+    assert isinstance(coding_id, str)
+    code = publication.read_audit(orch, pid, coding_id)
+    _require(code.get("stage") == ("CODE_FIXUP" if plan_revision else "CODE")
+             and code.get("status") in ("SUCCEEDED", "RECOVERED") and code.get("stage_after") == "VERIFY"
+             and code.get("step_result") == asdict(StepResult(code["stage"], "code", coding_id, "SUCCEEDED",
+                                                             "POSITIVE", "COMPLETED"))
+             and [item for item in history if item.get("attempt_id") == coding_id] == [code["step_result"]]
+             and config_history.verify_live_admission(orch, pid, code)
+             and entry.get("coding_results") and code.get("result") == entry["coding_results"][-1],
+             "CODING_UNPROVEN")
+    if not admitted_plan:
+        _require(record["stage"] == "VERIFY" or (record["launch_state"] == "NOT_STARTED"
+                 and "prompt_input" not in record), "ADMISSION_UNPROVEN")
+        operator_resume._validate_admissions(orch, pid, entry, code, source_step="code", require_remaining=False)
+    coding_host_checks.validate_recovery(orch.artifact(pid), code, code)
+    orch._review_coding_report(pid, revision=plan_revision)
 
 
 def _validate_source(orch: Any, change: Insertion) -> dict:
@@ -129,8 +231,10 @@ def _validate_source(orch: Any, change: Insertion) -> dict:
     view.state = dict(orch.state, prs={**{k: orch.state["prs"][k] for k in change.prefix}, pid: entry})
     record = entry.get("execution")
     pr = view.config["prs"][len(change.prefix)]
-    _require(isinstance(record, dict) and record.get("status") != "RUNNING"
-             and record.get("finished_at") and record.get("merge_intent") is None
+    read_only = change.parent is not None and _read_only_checkpoint(entry)
+    _require(isinstance(record, dict) and ((record.get("status") != "RUNNING" and record.get("finished_at"))
+             or (read_only and record.get("status") == "RUNNING" and not record.get("finished_at")))
+             and record.get("merge_intent") is None
              and not entry.get("merge_requested") and not entry.get("superseded_by")
              and not entry.get("merge_commit") and not fixture_selection.is_fixture_linked(pr, record)
              and not any(k in entry for k in (base.KEY, "pending_coding_recovery", "decomposition_refresh",
@@ -144,7 +248,9 @@ def _validate_source(orch: Any, change: Insertion) -> dict:
                   or process_status(record.get("process")) == "EXITED"), "ATTEMPT_UNPROVEN")
     wt = view.wt(pid)
     base._require_worktree(view, pid, wt)
-    if blocker_handler.verify_deferred(entry):
+    if read_only:
+        _validate_read_only(view, pid, entry, record)
+    elif blocker_handler.verify_deferred(entry):
         _, event = blocker_handler._finalized(view, pid)
         _require(event["verdict"] == "OPERATOR_REQUIRED", "DECISION_CHANGED")
     elif verification_recovery.operator_candidate(entry):
@@ -206,6 +312,11 @@ def admit(orch: Any, change: Insertion) -> None:
     head = git(orch.repo, "rev-parse", "refs/remotes/origin/" + orch.config["base_branch"])
     _current(orch, change.new, head)
     amend.verify_completed(orch, change.prefix, head, "ROADMAP_SUSPENSION")
+    if change.parent is not None:
+        outer = suspended(orch, before=change)
+        _require(outer is not None and outer[0].pid == change.parent, "PARENT_INVALID")
+        assert outer is not None
+        _check_parent(orch, outer, head)
     snapshot = _validate_source(orch, change)
     entry = orch.entry(pid)
     if not entry.get("published_head"):
@@ -220,6 +331,12 @@ def admit(orch: Any, change: Insertion) -> None:
                  and publication.lookup_pr(orch.repo, branch, repository, run) is None, "PREREQUISITE_EXISTS")
     _current(orch, change.new, head)
     _require(worktree_snapshot(orch.wt(pid), git) == snapshot, "WORKTREE_CHANGED")
+    if entry["execution"]["status"] == "RUNNING":
+        # The original read-only attempt has been proved idle. Use normal
+        # interruption accounting. A crash here leaves a resumable old snapshot.
+        from .recovery_runner import RecoveryCoordinator
+        RecoveryCoordinator(orch).resolved(pid, "SAFE_STEP_RETRY", retry=True)
+        _require(_validate_source(orch, change) == snapshot, "WORKTREE_CHANGED")
     old_pin, new_pin = (amend.preserve_snapshot(orch.state_dir, raw) for raw in (change.old, change.new))
     event = {
         "kind": SOURCE, "pr_id": pid, "at": utcnow(), "base": head, "repository": repository,
@@ -229,6 +346,8 @@ def admit(orch: Any, change: Insertion) -> None:
         "source": _store(orch, pid, {"pr_id": pid, "checkpoint": entry, "snapshot": snapshot,
                                      "index": git(orch.wt(pid), "write-tree")}),
     }
+    if change.parent is not None:
+        event.update(parent=change.parent, parent_pin=fingerprint(json_bytes(orch.entry(change.parent)[KEY])))
     orch.state.setdefault("roadmap_amendment_history", []).append(event)
     orch.state.setdefault("roadmap_input_history", []).append({
         "at": event["at"], "from_sha256": old_pin, "to_sha256": new_pin,
@@ -278,9 +397,10 @@ def _snapshot(orch: Any, digest: object) -> bytes:
     return amend._read_prior(amend._snapshot_path(orch.state_dir, digest), digest)
 
 
-def _follow_qualifications(orch: Any, event: dict, links: list, raw: bytes, prior: dict) -> tuple[bytes, dict]:
+def _follow_qualifications(orch: Any, event: dict, links: list, raw: bytes, prior: dict, *,
+                           definition: str | None = None) -> tuple[bytes, dict]:
     """Replay the exact chain without replacing the original suspension evidence."""
-    _require(event.get("to_definition_sha256") == roadmap_definition_sha256(prior), "ADMISSION_CHANGED")
+    _require((definition or event.get("to_definition_sha256")) == roadmap_definition_sha256(prior), "ADMISSION_CHANGED")
     for link in links:
         _require(isinstance(link, dict) and link.get("kind") == "initial_plan_checks"
                  and link.get("suspension") == fingerprint(json_bytes(event))
@@ -302,32 +422,100 @@ def _follow_qualifications(orch: Any, event: dict, links: list, raw: bytes, prio
     return raw, prior
 
 
-def suspended(orch: Any, *, proposal: amend.Amendment | None = None) -> tuple[Insertion, dict] | None:
-    """Validate the parked entry before excluding it from ordinary recovery."""
-    active = [pid for pid, e in orch.state["prs"].items() if KEY in e]
-    if not active:
-        return None
-    _require(len(active) == 1, "ONE_TARGET_REQUIRED")
-    pid = active[0]
+def _checkpoint(orch: Any, pid: str, history: list) -> tuple[dict, dict]:
     entry = dict(orch.entry(pid))
-    _require(isinstance(entry[KEY], dict), "ADMISSION_CHANGED")
+    _require(isinstance(entry.get(KEY), dict), "ADMISSION_CHANGED")
     event = dict(entry.pop(KEY))
     event.pop("prepared", None)
-    history = orch.state.get("roadmap_amendment_history")
     _require(event.get("kind") == SOURCE and event.get("pr_id") == pid
-             and isinstance(history, list) and history.count(event) == 1, "ADMISSION_CHANGED")
+             and history.count(event) == 1, "ADMISSION_CHANGED")
     source = _load(orch, pid, event.get("source", {}))
     _require(entry == source.get("checkpoint")
              and (entry.get("execution") or {}).get("id") == event.get("source_attempt_id"),
              "CHECKPOINT_CHANGED")
+    return event, source
+
+
+def _check_parent(orch: Any, outer: tuple[Insertion, dict], head: str) -> None:
+    change, source = outer
+    event = orch.entry(change.pid)[KEY]
+    _require("prepared" not in event and base._ancestor(orch.repo, event["base"], head), "PARENT_INVALID")
+    baseline = _retained_baseline(orch, change, source)
+    _check_branch(orch, change.pid, event, baseline["head"])
+
+
+def _returned(orch: Any, pid: str, link: dict) -> None:
+    """A missing second checkpoint must have a provable, completed handoff."""
+    archived = orch.entry(pid).get("suspension_history")
+    _require(isinstance(archived, list) and archived and isinstance(archived[-1], dict), "RETURN_HISTORY_INVALID")
+    event = archived[-1]
+    _require({k: v for k, v in event.items() if k not in ("prepared", "returned_at", "target")} == link
+             and event.get("returned_at"), "RETURN_HISTORY_INVALID")
+    receipt = _load(orch, pid, event.get("prepared"))
+    _require(receipt.get("source") == link.get("source") and receipt.get("target") == event.get("target")
+             and receipt.get("roadmap") == link.get("to_definition_sha256")
+             and receipt.get("source_attempt_id") == link.get("source_attempt_id")
+             and receipt.get("source_audit") == fingerprint(json_bytes(
+                 publication.read_audit(orch, pid, link["source_attempt_id"]))), "RETURN_HISTORY_INVALID")
+
+
+def suspended(orch: Any, *, proposal: amend.Amendment | None = None,
+              before: Insertion | None = None) -> tuple[Insertion, dict] | None:
+    """Validate both retained entries and return only the innermost scheduling scope."""
+    active = [pid for pid, e in orch.state["prs"].items() if KEY in e]
+    if not active:
+        return None
+    roots = [k for k in active if isinstance(orch.entry(k)[KEY], dict) and "parent" not in orch.entry(k)[KEY]]
+    _require(len(active) <= 2 and len(roots) == 1, "ONE_TARGET_REQUIRED")
+    pid = roots[0]
+    history = orch.state.get("roadmap_amendment_history")
+    _require(isinstance(history, list), "ADMISSION_CHANGED")
+    event, source = _checkpoint(orch, pid, history)
     old, new = (_snapshot(orch, event.get(k)) for k in ("from_sha256", "to_sha256"))
     config = amend._parse(new)
     prefix, added = _shape(amend._parse(old), config, pid)
     _require(list(added) == event.get("prerequisites"), "CHAIN_CHANGED")
-    new, config = _follow_qualifications(orch, event, history[history.index(event) + 1:], new, config)
+    links = history[history.index(event) + 1:]
+    nested = [i for i, item in enumerate(links) if isinstance(item, dict) and item.get("kind") == SOURCE]
+    _require(len(nested) <= 1 and (len(active) == 1 or nested), "CHAIN_CHANGED")
+    _require(before is None or not nested, "NESTING_LIMIT")
+    split = nested[0] if nested else len(links)
+    new, config = _follow_qualifications(orch, event, links[:split], new, config)
+    parent = None
+    if nested:
+        link = links[split]
+        child = link.get("pr_id")
+        _require(child in added and link.get("parent") == pid
+                 and link.get("parent_pin") == fingerprint(json_bytes(event))
+                 and link.get("repository") == event.get("repository")
+                 and link.get("from_sha256") == amend._sha(new)
+                 and link.get("from_definition_sha256") == roadmap_definition_sha256(config),
+                 "PARENT_INVALID")
+        previous = new
+        new = _snapshot(orch, link.get("to_sha256"))
+        current = amend._parse(new)
+        child_prefix, fixes = _shape(config, current, child, pid)
+        _require(list(fixes) == link.get("prerequisites")
+                 and link.get("to_definition_sha256") == roadmap_definition_sha256(current), "CHAIN_CHANGED")
+        config = current
+        if len(active) == 2:
+            _require(child in active and "prepared" not in orch.entry(pid)[KEY] and len(links) == split + 1,
+                     "PARENT_INVALID")
+            nested_event, source = _checkpoint(orch, child, history)
+            _require(nested_event == link, "ADMISSION_CHANGED")
+            parent, pid, old, prefix, added = pid, child, previous, child_prefix, fixes
+        else:
+            _returned(orch, child, link)
+            offset = added.index(child)
+            added = (*added[:offset], *fixes, *added[offset:])
+            new, config = _follow_qualifications(orch, event, links[split + 1:], new, config,
+                                                definition=link["to_definition_sha256"])
     _require(amend._sha(new) == orch.state.get("roadmap_sha256")
              and roadmap_definition_sha256(config) == orch.state.get("roadmap_definition_sha256"),
              "ADMISSION_CHANGED")
+    if before is not None:
+        _require(before.old == new and before.parent == pid, "PARENT_INVALID")
+        return Insertion(pid, prefix, added, old, new), source
     if proposal is not None:
         _require(proposal.qualification is not None and proposal.prior_raw == new
                  and qualification_target(config, orch.config, orch.state, proposal.pr_id) == pid,
@@ -337,7 +525,7 @@ def suspended(orch: Any, *, proposal: amend.Amendment | None = None) -> tuple[In
     _require(amend._sha(new) == orch.hash and config == orch.config
              and roadmap_definition_sha256(orch.config) == orch.definition_hash
              and read_snapshot(orch.roadmap) == new, "SNAPSHOT_CHANGED")
-    return Insertion(pid, prefix, added, old, new), source
+    return Insertion(pid, prefix, added, old, new, parent), source
 
 
 def _retained_baseline(orch: Any, change: Insertion, source: dict) -> dict:
@@ -366,7 +554,15 @@ def guard(orch: Any, selected: str | None, force: bool, *, proposal: amend.Amend
     returning = [pid for pid, e in orch.state["prs"].items() if RETURN in e]
     if returning or parked:
         runner_lock.require(orch.state_dir)
-        _require(not force and (not returning or (not parked and len(returning) == 1 and selected is None)),
+        child_return = False
+        if parked and len(returning) == 1 and returning[0] in parked[0].prerequisites:
+            entry = orch.entry(returning[0])
+            history = entry.get("suspension_history")
+            child_return = bool(isinstance(history, list) and history and isinstance(history[-1], dict)
+                                and history[-1].get("parent") == parked[0].pid
+                                and history[-1].get("prepared") == entry[RETURN])
+        _require(not force and (not returning or (len(returning) == 1 and selected is None
+                                                 and (not parked or child_return))),
                  "USE_ORDINARY_RUN")
     if parked:
         change, _ = parked
@@ -469,6 +665,13 @@ def reactivate(orch: Any, pr: dict) -> None:
     _current(orch, change.new, target)
     _require(base._ancestor(orch.repo, event["base"], target), "BASE_REWRITTEN")
     amend.verify_completed(orch, required, target, "ROADMAP_SUSPENSION")
+    if change.parent is not None:
+        parent = change.parent
+        parent_event, parent_source = _checkpoint(orch, parent, orch.state["roadmap_amendment_history"])
+        prior = _snapshot(orch, parent_event["from_sha256"])
+        parent_prefix, parent_fixes = _shape(amend._parse(prior), amend._parse(
+            _snapshot(orch, parent_event["to_sha256"])), parent)
+        _check_parent(orch, (Insertion(parent, parent_prefix, parent_fixes, prior, change.old), parent_source), target)
     if "prepared" not in event:
         _prepare_return(orch, change, source, pr, target)
     value = _load(orch, pid, event["prepared"])

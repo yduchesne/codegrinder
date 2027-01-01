@@ -481,8 +481,8 @@ class DefaultOrchestrator:
             parked = any(roadmap_suspension.KEY in e or roadmap_suspension.RETURN in e
                          for e in self.state["prs"].values())
             if parked and input_status != "MATCH" and not (
-                input_status == "DEFINITION_CHANGED" and context.roadmap_resume_pr is not None
-                and context.roadmap_decomposition is None
+                input_status == "DEFINITION_CHANGED" and context.roadmap_decomposition is None
+                and (context.roadmap_resume_pr is not None or roadmap_suspension.requested(self.config, self.state))
             ):
                 raise StopWorkflow("ROADMAP_CHANGED: restore the admitted suspension roadmap before continuing")
             if roadmap_suspension.requested(self.config, self.state):

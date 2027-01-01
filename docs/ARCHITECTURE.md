@@ -507,7 +507,7 @@ source checkpoint, worktree fingerprint and index tree. The saved stage
 stays intact. Recovery excludes the suspended entry only after validating
 the receipt. Explicit selection cannot advance it or skip a prerequisite.
 
-While the suspension is active, explicit planning resume can admit
+While only the original suspension is active, explicit planning resume can admit
 [additive qualification checks](#additive-qualification-amendment-during-blocked-initial-plan)
 for the first unfinished corrective PR alone. The completed prefix still
 requires live merge proof. The single suspended entry remains outside
@@ -521,6 +521,17 @@ alongside the planning refresh receipt. Recovery follows the contiguous
 history from the admitted insertion to the current roadmap. It verifies
 the snapshots, the exact verification changes and their pinned manifests.
 A missing link or changed contract stops recovery before scheduling.
+
+A [nested suspension](ROADMAP.md#suspend-a-corrective-prerequisite)
+can retain the first unfinished corrective PR once. Its event pins the
+parent event after replaying any qualification amendments. Before admitting
+a read-only interruption, the runner checks the previous coding result,
+attempt journal, process exit, plan, feedback and unchanged Git snapshot.
+It records an ordinary safe retry before pinning the second checkpoint.
+Recovery validates both receipts and schedules only the inner prerequisites.
+The inner return archives a prepared receipt. Recovery then verifies that
+handoff and includes the inserted merges in the outer return proof. Neither
+return overwrites the other PR's saved checkpoint.
 
 At the return boundary the runner checks budgets, revalidates merge
 identities and ancestry, and checks the retained worktree and publication.

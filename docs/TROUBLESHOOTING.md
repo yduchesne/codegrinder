@@ -921,6 +921,16 @@ from the original checkout. Use `grind explain -c state -d` and
   prerequisite's additive checks and appended acceptance items.
   For `ROADMAP_SUSPENSION_QUALIFICATION_HISTORY_INVALID`, preserve the
   snapshots, refresh receipts and attempt journals for investigation.
+- For a [nested suspension](ROADMAP.md#suspend-a-corrective-prerequisite),
+  `ROADMAP_SUSPENSION_PREREQUISITE_REQUIRED` means only the first unfinished
+  prerequisite can be retained. A second insertion into the same chain or
+  a third level is unsupported. Inspect both entries with
+  `grind explain -c state -d` and the original configuration.
+- For `ROADMAP_SUSPENSION_ATTEMPT_UNPROVEN` or
+  `ROADMAP_SUSPENSION_WORKER_UNRESOLVED`, confirm the old runner and its
+  children have exited. Retry ordinary run when idle. If the evidence
+  still fails validation, preserve both worktrees, state and attempt
+  journals for investigation. Do not force selection or clear the lock.
 - For a changed checkpoint, worktree, publication or merge, inspect the
   saved evidence and Git state before retrying. Preserve all edits and
   the original worktree. Never change saved hashes to force admission.
