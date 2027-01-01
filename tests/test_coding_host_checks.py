@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-from codegrinder import coding_host_checks as checks, engine, host_check_vm as vm
+from codegrinder import coding_host_checks as checks, engine, host_check_vm as vm, managed_guest
 from test_roadmap_suspension import PID, blocked_prerequisite, good_events, Workflow
 
 
@@ -57,7 +57,8 @@ def guest_started(started):
         started(child.pid)
 
 
-def test_upgrade_parked_pr_during_existing_correction_cycle(workflow, tmp_path, monkeypatch):
+@pytest.mark.parametrize("managed", [False, True])
+def test_upgrade_parked_pr_during_existing_correction_cycle(workflow, tmp_path, monkeypatch, managed):
     probe = "python3 tests/fixture/qualify_storage.py --runtime podman"
     extra = "".join(f"- true {i}\n" for i in range(1, 8)) + "- host-only: " + probe
     before = blocked_prerequisite(workflow, extra_checks=extra)
@@ -104,7 +105,17 @@ exit 1""" if len(gates) == 9 else "true"]
 
     monkeypatch.setattr(vm, "preflight", lambda: None)
     monkeypatch.setattr(vm, "execute", launch)
-    workflow.context = replace(workflow.context, coding_host_checks=policy(tmp_path, probe))
+    configured = policy(tmp_path, probe)
+    preparation = []
+    if managed:
+        def prepare(*args, **kwargs):
+            preparation.append(("guest", len(tasks)))
+            return Path(tmp_path / "base.raw"), hashlib.sha256(b"trusted").hexdigest()
+
+        monkeypatch.setattr(managed_guest, "startup", lambda *a, **kw: preparation.append(("host", len(tasks))))
+        monkeypatch.setattr(managed_guest, "ensure", prepare)
+        configured = replace(configured, image="", image_sha256="", managed=True, allow_install=True)
+    workflow.context = replace(workflow.context, coding_host_checks=configured)
     worker = workflow.worker()
     execute = workflow.coder.execute
 
@@ -121,6 +132,7 @@ exit 1""" if len(gates) == 9 else "true"]
     monkeypatch.setattr(type(workflow.coder), "execute", lambda self, task: turn(task))
     with engine.single_runner(worker.state_dir):
         assert worker.run(pr_id="FIX-B") == 0
+    assert preparation == ([("host", 0), ("guest", 1)] if managed else [])
     assert worker.entry(PID) == parked
     assert workflow.roadmap.read_bytes() == pinned_roadmap and saved.read_bytes() == original_audit
     assert worker.entry("FIX-B")["step_attempt_counts"]["code"] == prior_counts + 1
@@ -267,7 +279,7 @@ def test_no_command_or_host_environment_crosses_qemu_argv(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("kind", ["pass", "denied", "exhausted", "environment", "unchanged", "unresolved",
-                                  "mutation", "timeout", "scope", "tamper"])
+                                  "mutation", "timeout", "scope", "tamper", "setup_error"])
 def test_codex_requests_and_stops(workflow, monkeypatch, tmp_path, kind):
     from codegrinder.adapters.codex_coding import CodexCodingAdapter
     from codegrinder import coding_recovery
@@ -277,6 +289,12 @@ def test_codex_requests_and_stops(workflow, monkeypatch, tmp_path, kind):
     workflow.commit(workflow.original.replace("- test -s src/file.py", "- test -s src/file.py\n- host-only: true"))
     workflow.coder = CodexCodingAdapter(executable=str(workflow.script))
     p = policy(tmp_path, "true", 1, PID)
+    if kind == "setup_error":
+        def fail(*args, **kwargs):
+            raise managed_guest.SetupError("HOST_CHECK_PREREQUISITE_CHANGED")
+        p = replace(p, managed=True, image="", image_sha256="")
+        monkeypatch.setattr(managed_guest, "startup", lambda *args, **kw: None)
+        monkeypatch.setattr(managed_guest, "ensure", fail)
     if kind == "exhausted":
         p = replace(p, max_requests=1)
     workflow.context = replace(workflow.context, coding_host_checks=p)
@@ -315,12 +333,19 @@ def test_codex_requests_and_stops(workflow, monkeypatch, tmp_path, kind):
     with engine.single_runner(worker.state_dir):
         result = worker.run(pr_id=PID)
     entry = worker.entry(PID)
-    assert calls == ([] if kind in ("denied", "scope") else ["true"])
+    assert calls == ([] if kind in ("denied", "scope", "setup_error") else ["true"])
     if kind == "pass":
         assert result == 0 and len(turns) == 2 and entry["stage"] == "DONE"
         return
     assert result == 2 and entry["stage"] == "STOPPED"
     assert not entry.get("coding_results") and not workflow.rows
+    if kind == "setup_error":
+        assert coding_recovery.candidate(entry)
+        assert entry["execution"]["reason_code"] == "CODING_HOST_SETUP_FAILED"
+        retry = workflow.worker()
+        with engine.single_runner(retry.state_dir):
+            coding_recovery.admit(retry, retry.config["prs"][0])
+        assert retry.entry(PID)["stage"] == "REPLAN"
     if kind in ("unresolved", "exhausted", "environment", "unchanged", "denied"):
         assert coding_recovery.operator_candidate(entry)
         saved = worker._attempt_path(PID, entry["execution"]["id"]).read_bytes()
@@ -377,6 +402,7 @@ def test_cli_policy_is_invocation_only_and_default_off():
     from codegrinder import cli
     for command in ("run", "resume"):
         assert cli.parser().parse_args([command]).coding_host_checks is None
+        assert cli.parser().parse_args([command, "--coding-host-checks"]).coding_host_checks is True
         options = cli.parser().parse_args([command, "--conf", "out/grind.toml", "--coding-host-checks", "policy.toml"])
         assert options.coding_host_checks == Path("policy.toml")
 
@@ -440,3 +466,63 @@ def test_only_bounded_case_facts_reach_a_continuation():
     data = checks._observations([row] * 20)
     assert len(data) == 8 and data[0]["facts"] == ["runtime=podman", "phase=case1", "field=mounts", "shape=null"]
     assert "secret" not in str(data) and "go run" not in str(data)
+
+
+def test_prepare_before_interrupted_verify_recovery(workflow, monkeypatch, capsys):
+    from codegrinder import host_check_deps as deps
+    workflow.fail = False
+    probe = "python3 src/probe.py"
+    workflow.commit(workflow.original.replace("- test -s src/file.py",
+                    "- test -s src/file.py\n- true\n- true 2\n- host-only: " + probe))
+    ordinary = engine.run
+    events = []
+
+    def verify(args, cwd, **kwargs):
+        if kwargs.get("verify_started"):
+            events.append(kwargs["output_base"].name)
+            if events == ["check-0", "check-1", "check-2"]:
+                callback = kwargs["verify_started"]
+
+                def interrupt(info):
+                    callback(info)
+                    raise KeyboardInterrupt
+                kwargs["verify_started"] = interrupt
+            if args[-1] == probe:
+                args = ["bash", "-c", "true"]
+        return ordinary(args, cwd, **kwargs)
+
+    monkeypatch.setattr(engine, "run", verify)
+    before = workflow.worker()
+    with engine.single_runner(before.state_dir), pytest.raises(KeyboardInterrupt):
+        before.run()
+    assert before.entry(PID)["stage"] == "VERIFY"
+    saved = deepcopy(before.entry(PID))
+    workflow.context = replace(workflow.context, propose_coding_host_checks=True)
+    monkeypatch.setattr(deps, "confirm", lambda msg: probe in msg)
+    monkeypatch.setattr(managed_guest, "ensure", lambda *a, **kw: pytest.fail("No coding request"))
+
+    def unavailable(*args, **kwargs):
+        raise vm.CheckRefused("HOST_CHECK_ADMIN_AUTH_REQUIRED: " + deps.RETRY)
+
+    monkeypatch.setattr(managed_guest, "startup", unavailable)
+    refused = workflow.worker()
+    with engine.single_runner(refused.state_dir):
+        assert refused.run() == 2
+    output = capsys.readouterr().err
+    assert "Recommended command: grind setup --coding-host-check" in output
+    assert "Inspect: grind explain -c coding-host-check -d" in output
+    assert "Recommended command: grind run" not in output
+    retry = workflow.worker()
+    assert retry.entry(PID) == saved
+    recover = retry.recover_interrupted
+
+    def reconcile():
+        events.append("recovery")
+        return recover()
+
+    monkeypatch.setattr(retry, "recover_interrupted", reconcile)
+    monkeypatch.setattr(managed_guest, "startup", lambda *a, **kw: events.append("startup"))
+    with engine.single_runner(retry.state_dir):
+        assert retry.run() == 0
+    assert events[:5] == ["check-0", "check-1", "check-2", "startup", "recovery"]
+    assert events[-4:] == ["check-0", "check-1", "check-2", "check-3"]

@@ -16,6 +16,7 @@ grind explain --category prompts --details
 grind explain -c state -d
 grind explain -c fixtures
 grind explain -c fixtures -d
+grind explain -c coding-host-check -d
 grind explain -c config -c roadmap
 grind explain -a
 grind explain --all --details
@@ -27,7 +28,7 @@ grind explain --help
 | --- | --- |
 | `-c CATEGORY`, `--category CATEGORY` | Display only the named category. Repeat to request multiple categories. |
 | `-d`, `--details` | Expand the overview or every selected category. |
-| `-a`, `--all` | Display the overview and every category, in the order config, roadmap, prompts, state, fixtures. |
+| `-a`, `--all` | Display the overview and every category, in the order config, roadmap, prompts, state, fixtures, coding-host-check. |
 | `-h`, `--help` | Show usage and admissible categories, with descriptions. |
 
 Without category options the command prints only the workflow overview.
@@ -76,6 +77,17 @@ inspection cannot establish whether it will retry coding or replan edits.
 | `prompts` | Ordered roots, effective layout, lookup mode, selected authoring guide paths and ordered selected templates for each step/state, with order values and errors | Complete supported-directory inventory, selected and shadowed candidates, override winners, source sizes and SHA-256 fingerprints |
 | `state` | Resolved state directory and state file, existence/status, last checkpoint, saved suspension, expected and actual top-level layout | Saved input fingerprints, per-PR checkpoint and attempt counters, last step results, recovery decisions and process observations, saved prompt/manifest references, latest selection override, saved authentication checks, bounded managed directory contents and attempt-journal summaries |
 | `fixtures` | Validated fixture declaration count, current roadmap requirement availability, saved workflow fixture journal status, recorded operation/instance counts and anomaly/truncation state | Validated declaration details (`id`, provider, timeout, readiness type, isolation mode, export/environment names or counts), distinct current and saved PR fixture facts, and recorded workflow operation/instance evidence with saved phases, ownership, cleanup disposition, error code and validated provenance fingerprints |
+| `coding-host-check` | KVM device and API access, QEMU, disk conversion, seed generation and GnuPG availability | Resolved executable paths or the alternatives checked for missing tools |
+
+## Check the development host
+
+`grind explain -c coding-host-check` reports local readiness for building
+managed guests. A warning lists missing prerequisites and recommends
+`grind setup --coding-host-check`. The report is advisory and returns the
+usual successful diagnostic exit code. It never runs sudo, a package manager,
+QEMU or a network probe. It queries the KVM API without creating a VM.
+Host support for virtualization is still required. See
+[development checks](CODING_HOST_CHECKS.md#check-or-prepare-the-host).
 
 The categories have different purposes. Roadmap diagnostics concern planned
 work and selection; state diagnostics concern saved execution. Authentication

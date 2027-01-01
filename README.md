@@ -353,6 +353,17 @@ See [roadmap syntax](docs/ROADMAP.md#host-only-verification-checks),
 [adding future checks to an existing workflow](docs/ROADMAP.md#add-future-qualification-checks-between-pr-cycles),
 and [admitting checks after blocked initial PLAN](docs/ROADMAP.md#add-qualification-checks-after-a-blocked-initial-plan).
 
+### Optional early feedback on host-only checks
+
+For repeatable offline probes, `grind run --coding-host-checks` lets you
+review a proposed policy at startup. An external policy also works for
+unattended runs. Use `grind explain -c coding-host-check -d` to inspect
+KVM readiness. If administrator authentication is required, run
+`grind setup --coding-host-check` and retry the original command.
+Neither `run` nor `resume` asks for a sudo password. The first approved
+request prepares a disposable guest. Independent VERIFY still runs on
+the real host. See the [operator guide](docs/CODING_HOST_CHECKS.md).
+
 ### Run corrective PRs before returning to stopped work
 
 If a stopped PR needs a separate fix on the base branch, merge a

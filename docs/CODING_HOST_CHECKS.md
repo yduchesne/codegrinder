@@ -15,7 +15,97 @@ For example, a probe that creates and removes its own rootless containers
 can qualify. A deployment, persistent migration, test against a shared
 service or a command that fetches dependencies at runtime cannot.
 
-## Prepare a guest once
+## Start with managed setup
+
+For a repeatable Python or shell probe, run from the original checkout.
+
+```bash
+grind run --conf out/grind.toml --coding-host-checks
+```
+
+The bare flag asks you to review the selected PR, commands, source roots
+and public image pulls **at startup**. This is a repeatability and host
+setup authorization, separate from authentication. Approve only if every
+listed check is safe to repeat offline and the proposed inputs are correct.
+The proposal uses the script directory (or the script itself at the project
+root) and literal image digest references in those files. It never imports
+the project. A short image name expands to Docker Hub. The proposal allows
+Docker Hub, GHCR and Quay. Check the list for example pins and unrelated
+files. For other commands, missing sources, different roots or unattended
+runs, use an [external policy](#authorize-one-pr).
+
+No flag means no managed host setup. A proposal with no host-only checks
+requires no KVM. With the option enabled, the runner checks the selected PR
+under the runner lock before recovery, agents or VERIFY. A saved VERIFY can
+still lead to CODE_FIXUP, so the host check happens up front. A verified
+cached guest needs only the runtime. A new guest also needs conversion
+and seed tools, plus GnuPG when no trusted base is available.
+
+**Neither `grind run` nor `grind resume` asks for a sudo password.** Both
+can install missing prerequisites with explicit authorization and existing
+noninteractive privileges. If permissions are insufficient, the runner
+exits before advancing the workflow or spending an attempt. Prepare the
+host once, then retry the **same command**, including the original options.
+
+## Check or prepare the host
+
+```bash
+grind explain -c coding-host-check -d
+grind setup --coding-host-check
+grind explain -c coding-host-check
+```
+
+Use the first command to inspect readiness. The setup command is needed
+only if the host needs preparation. Run it as the same **non-root** user
+that runs Codegrinder, from any directory. It needs no checkout, policy,
+roadmap or configuration. It prints the planned changes, tries existing
+permissions first and lets sudo ask for authentication only in a terminal
+when required. Passwords go directly to sudo. With no terminal and no
+authorization it stops. It checks the result afterward. Repeating setup on
+a ready machine makes no changes and never invokes sudo. `grind init`
+does no host preparation.
+
+The full setup checks QEMU, `qemu-img`, a cloud-init seed tool
+(`cloud-localds`, `genisoimage`, `mkisofs` or `xorriso`), GnuPG and
+access to the KVM device. Codegrinder uses the host's configured package
+repositories with fixed package names through APT, DNF or YUM on RPM
+systems, Zypper or Pacman. It requests only missing tools and their
+dependencies. On Debian-based hosts it refreshes package indexes before
+installation. If a real KVM device lacks user access, setup can install
+the ACL tool and grant the invoking UID read/write access for this device's
+lifetime. Access may need refreshing after a reboot. It never edits sudoers
+or group membership. Only package and device-access commands run via sudo.
+
+A missing device requires host or hypervisor support, including nested
+virtualization where applicable. No package install can expose a device
+that the host has withheld. A warning from `explain` describes the full
+build prerequisites even if a cached guest needs fewer tools. A READY
+report covers local tool presence and KVM API access. It cannot establish
+network availability, image validity or qualification of a host check.
+
+## How the managed guest is built
+
+On the first authorized coding request Codegrinder prepares a guest as
+the normal user. No request means no guest download or build. Cached guests
+live under `~/.cache/codegrinder/managed-guests` outside the repository
+and workflow state. A per-user lock serializes preparation. The cache key
+includes the base recipe, builder and guest code and approved image pins.
+The runner verifies disk digests on reuse and before execution. A changed
+recipe makes a separate guest. Incomplete or corrupt cache entries stop
+preparation.
+
+On a clean host Codegrinder retrieves Ubuntu Noble's release manifest
+and signature and verifies the pinned Ubuntu cloud image signer before
+using the named amd64 image. A previously downloaded file in
+`~/.cache/codegrinder/noble` can be reused only with a matching trusted
+digest. The online provisioning boot receives packaged setup code and
+approved public image digests. It receives no candidate files, project
+commands or host credentials. An offline smoke test checks rootless Podman
+and image lookups before atomic publication. Preparation is bounded by
+45 minutes and the remaining coding deadline. If a tool disappears later,
+the workflow stops without trying to install anything mid-run.
+
+## Optional custom guest
 
 Use a trusted Codegrinder checkout on a patched x86-64 Linux host. The
 non-root runner needs read/write access to `/dev/kvm` and QEMU with seccomp
@@ -23,7 +113,7 @@ support. On WSL, check that KVM is available to this distribution before
 preparing a guest. Without it, leave the option off. There is no fallback
 to native execution, a container socket or software emulation.
 
-The example builder uses Ubuntu 24.04, QEMU system emulation with KVM,
+For a manually prepared image the example builder uses Ubuntu 24.04, QEMU system emulation with KVM,
 `qemu-img` and `cloud-localds`. On Ubuntu the host packages are
 `qemu-system-x86`, `qemu-utils` and `cloud-image-utils`. Supply a trusted
 Ubuntu Noble amd64 QCOW2 cloud image and the checksum from its independently
@@ -59,7 +149,7 @@ Rebuild into a new file and review the new digest when dependencies change.
 
 Create a separate, operator-controlled policy outside the managed checkout
 and state directory. Use a private directory and mode 0600 for the policy.
-The image must be a read-only regular raw file owned by the user or root,
+For a custom guest the image must be a read-only regular raw file owned by the user or root,
 at most 16 GiB, with a matching SHA-256. Symlink paths are refused.
 Keep policy files, the runner installation and guest images outside agent
 write access. Like other native adapters, this feature assumes a trusted
@@ -74,13 +164,17 @@ For this example the roadmap contains the following ordered checks.
 ```
 
 Save the following TOML as `$HOME/.config/codegrinder/probe.toml`.
-Replace the image lines with the builder output and the remaining example
-values with the selected PR's exact values.
+Use the selected PR's exact values. Set `preload` to the public digest-pinned
+images needed offline or leave it empty. Set `allow_install = true` only
+to authorize the fixed host setup actions described above. It defaults to
+false for an external policy. When false the runner checks prerequisites
+and directs you to setup if anything is missing.
 
 ```toml
 pr_id = "PR-001"
-image = "/absolute/path/to/probe.raw"
-image_sha256 = "replace-with-64-lowercase-hex-digits"
+guest = "managed"
+allow_install = true
+preload = []
 sources = ["tests/probe.py", "tests/helpers"]
 max_requests = 4
 timeout_seconds = 480
@@ -91,6 +185,10 @@ index = 1
 command = "python3 tests/probe.py --runtime podman"
 repeatable = true
 ```
+
+For a custom guest replace `guest` and `preload` with the builder's
+`image` and `image_sha256` lines. Existing external policies remain valid.
+Enabling installation for a custom guest covers only QEMU and KVM access.
 
 Indices start at zero and count **every** roadmap check. Copy the exact
 decoded command without the `host-only: ` marker. Add a distinct
@@ -131,6 +229,11 @@ policy="$HOME/.config/codegrinder/probe.toml"
 grind explain -c state -d --conf out/grind.toml
 grind run --conf out/grind.toml --coding-host-checks "$policy"
 ```
+
+After an interrupted VERIFY with `RECOVERY_PENDING`, let the previous
+runner exit and use ordinary `grind run` with the desired option. Omit
+`--pr` and `--force`. Recovery reconciles the saved attempt before a new
+VERIFY starts at check zero. The guest is only used if coding requests it.
 
 An ordinary `REPLAN` or pending `CODE_FIXUP` after a negative VERIFY
 continues through `run`. The next eligible coding attempt receives the
@@ -179,6 +282,12 @@ roadmap fingerprint changes are needed.
    collects fresh evidence before publication.
 
 ## Inspect a stop
+
+A `CODING_HOST_SETUP_FAILED` stop before the first guest request ran
+allows ordinary `grind run` after fixing the reported problem. Keep the
+worktree, saved evidence and policy. Normal recovery checks still apply,
+including replanning partial edits. This path cannot retry a check with
+unresolved cleanup or discard an actual development result.
 
 Under the PR artifact directory, inspect `development-ATTEMPT_ID/turn-NN/`
 for the adapter evidence and `request-NN/` for the request, receipt, result,

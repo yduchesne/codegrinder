@@ -389,6 +389,37 @@ or defer to an operator. These fictional examples are included even
 when you customize the supplemental prompts; they do not change the
 actual PR scope, acceptance criteria, or merge gates.
 
+### Optional early feedback for a repeatable host-only probe
+
+Regular workflows need no KVM setup. When a probe can safely run on a
+copy of the selected files in a disposable offline VM, you can enable
+earlier feedback for the current PR. From the original checkout, use
+the same configuration options that you normally use.
+
+```bash
+grind explain -c coding-host-check -d
+grind run --coding-host-checks
+```
+
+Review the proposed checks, source directories, public image pins and
+authorization for missing host prerequisites. Decline if the scope is
+wrong. The flag without a policy requires this review at startup.
+For an unattended invocation, use a reviewed
+[external policy](CODING_HOST_CHECKS.md#authorize-one-pr).
+
+If preparation needs administrator authentication, the workflow exits
+before recovery or agent work. Run `grind setup --coding-host-check` in
+a terminal as your usual user. Check the result with
+`grind explain -c coding-host-check` and retry the original command.
+Only the separate setup command can ask for a sudo password.
+
+After interrupting VERIFY, wait for the runner to exit. For
+`RECOVERY_PENDING`, use normal `grind run` with the desired option and
+your original configuration. For a saved stop that specifically requests
+`grind resume`, add `--coding-host-checks` to that command instead.
+No change to the roadmap or saved state is needed. The guest provides
+early feedback. The full VERIFY still runs on the host.
+
 ### Automatic merging: `merge-mode: auto`
 
 To enable unattended **merge requests**, select effective mode `auto`. The roadmap default can be:

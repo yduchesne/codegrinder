@@ -22,7 +22,14 @@ ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
 GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
 SIZE_SEALS = 0x01 | 0x02 | 0x04
 WRITE_SEAL = 0x08
-QEMU = "/usr/bin/qemu-system-x86_64"
+QEMU_PATHS = ("/usr/bin/qemu-system-x86_64", "/usr/libexec/qemu-kvm", "/usr/bin/qemu-kvm")
+
+
+def qemu() -> str:
+    # Re-resolve after a successful package installation in this process.
+    return next((path for path in QEMU_PATHS if os.access(path, os.X_OK)), QEMU_PATHS[0])
+
+
 MAX_SOURCE = 128 * 1024 * 1024
 MAX_REPLY = 512 * 1024
 GIB = 1024**3
@@ -34,7 +41,7 @@ class CheckRefused(ValueError):
 
 def preflight() -> None:
     if (sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() == 0
-            or not os.access(QEMU, os.X_OK)
+            or not os.access(qemu(), os.X_OK)
             or not os.access("/dev/kvm", os.R_OK | os.W_OK)):
         raise CheckRefused("HOST_CHECK_KVM_REQUIRED")
 
@@ -131,7 +138,7 @@ def _disk(name: str, data: bytes | None) -> BinaryIO:
 
 
 def _argv(disks: tuple[int, int, int]) -> list[str]:
-    args = [QEMU, "-no-user-config", "-nodefaults", "-machine", "q35,accel=kvm", "-cpu", "host",
+    args = [qemu(), "-no-user-config", "-nodefaults", "-machine", "q35,accel=kvm", "-cpu", "host",
             "-smp", "2", "-m", "4096", "-nic", "none", "-display", "none", "-monitor", "none",
             "-serial", "none", "-no-reboot", "-sandbox",
             "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"]

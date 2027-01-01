@@ -47,6 +47,7 @@ class WorkflowContext:
     coding_settings: CodingSettings = field(default_factory=CodingSettings)
     preflight_settings: PreflightSettings = field(default_factory=PreflightSettings)
     coding_host_checks: Policy | None = None
+    propose_coding_host_checks: bool = False
 
 
 @runtime_checkable

@@ -56,6 +56,7 @@ CATEGORY_DESCRIPTIONS = {
     "prompts": "Prompt layout, resolution and aggregation order.",
     "state": "Local state directory, checkpoints and execution artifacts.",
     "fixtures": "Fixture declarations, selections, recorded lifecycle evidence and advisory recovery.",
+    "coding-host-check": "Local KVM access and managed development guest prerequisites.",
 }
 MAX_ROADMAP_BYTES = 16 * 1024 * 1024
 MAX_PR_ROWS = 1000
@@ -1208,12 +1209,18 @@ def _fixtures_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[s
     return lines
 
 
+def _coding_host_check_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
+    from .host_check_deps import readiness
+    return readiness(details=details)
+
+
 _RENDERERS = {
     "config": _config_category,
     "roadmap": _roadmap_category,
     "prompts": _prompts_category,
     "state": _state_category,
     "fixtures": _fixtures_category,
+    "coding-host-check": _coding_host_check_category,
 }
 
 
