@@ -12,6 +12,7 @@ import pytest
 
 from codegrinder import blocker_handler, diagnostics, engine, publication, recovery_guidance, roadmap_suspension as suspension
 from codegrinder.config import load_config
+from codegrinder.selection_override import selection_conflicts
 from test_coding_recovery import PID, REPOSITORY, Scenario, completed, good_events
 from test_workflow_simulated import FakePlanner, VALID_PLAN
 
@@ -588,3 +589,191 @@ def test_explain_distinguishes_proposed_and_admitted_suspension(workflow):
         assert "SUSPENDED pending verified merges: FIX-A, FIX-B" in "\n".join(
             diagnostics._state_category(snapshot(), details=True))
     assert state_path.read_bytes() == saved
+
+
+def nested_amendment(raw):
+    before, child = raw.split("## FIX-B:", 1)
+    fix = before[before.index("## FIX-A:"):].replace("FIX-A", "SYNC-B").replace("- none", "- FIX-A")
+    child = child.replace("pending", "SUSPENDED", 1).replace("- FIX-A", "- SYNC-B", 1)
+    return (before + fix + "## FIX-B:" + child).replace("roadmap-revision: v2", "roadmap-revision: v3")
+
+
+def pause_corrective(workflow, checkpoint="verify"):
+    workflow.context = replace(workflow.context, attempt_limits={"plan": 6, "code": 5, "review": 3})
+    before = blocked_prerequisite(workflow)
+    worker = workflow.worker(resume="FIX-B")
+    parent = deepcopy(before.entry(PID))
+    original = engine.run
+    advance = worker.advance
+    update = worker._update_attempt
+    planner = workflow.planner.execute
+
+    def plan(task):
+        if checkpoint == "live-replan" and worker.entry("FIX-B")["stage"] == "REPLAN":
+            with subprocess.Popen([sys.executable, "-c", "import time;time.sleep(.1)"]) as child:
+                task.on_process_started(child.pid)
+                raise KeyboardInterrupt
+        return planner(task)
+
+    def verify(args, cwd, **kwargs):
+        if kwargs.get("output_base") and args[-1] == "test -f src/FIX-B":
+            args = ["bash", "-c", """umask 077
+echo '{"version":1,"outcome":"TEST_FAILURE","exit_code":1,"reason_code":"TEST_CASE_FAILED"}' > "$CODEGRINDER_CHECK_ARTIFACT_DIR/result.json"
+exit 1"""]
+        return original(args, cwd, **kwargs)
+
+    def pause(pr):
+        if checkpoint == "negative" and worker.entry("FIX-B")["stage"] == "REPLAN":
+            raise KeyboardInterrupt
+        return advance(pr)
+
+    def after_save(pid, **kwargs):
+        update(pid, **kwargs)
+        stage = worker.entry(pid)["stage"]
+        if checkpoint == "verify" and stage == "VERIFY" and kwargs.get("launch_state") == "NOT_STARTED":
+            raise KeyboardInterrupt
+        if (checkpoint == "fixup" and worker.entry(pid)["fixups"] > 0
+                and stage == "VERIFY" and kwargs.get("launch_state") == "LAUNCHED"):
+            raise KeyboardInterrupt
+        if checkpoint == "replan" and stage == "REPLAN" and "baseline" in kwargs:
+            raise KeyboardInterrupt
+
+    with (engine.single_runner(worker.state_dir), patch.object(engine, "run", verify),
+          patch.object(workflow.planner, "execute", plan), patch.object(worker, "advance", pause),
+          patch.object(worker, "_update_attempt", after_save),
+          pytest.raises(KeyboardInterrupt)):
+        worker.resume(pr_id="FIX-B")
+    assert worker.entry(PID) == parent
+    assert worker.entry("FIX-B")["stage"] == ("VERIFY" if checkpoint in ("verify", "fixup") else "REPLAN")
+    workflow.commit(nested_amendment(workflow.roadmap.read_text()))
+    workflow.context.guide.write_text("Require observable progress and a bounded watchdog.")
+    return worker
+
+
+@pytest.mark.parametrize("checkpoint", ["verify", "negative", "replan", "live-replan", "fixup"])
+def test_nested_return_keeps_both_worktrees_and_prior_qualification(workflow, checkpoint):
+    prior = pause_corrective(workflow, checkpoint)
+    pid = "FIX-B"
+    old = deepcopy(prior.entry(pid))
+    outer = deepcopy(prior.entry(PID))
+    audit = workflow.audit.read_bytes()
+    root = prior.wt(pid) / "src/FIX-B"
+    content = root.read_bytes()
+    worker = workflow.worker()
+    with engine.single_runner(worker.state_dir):
+        suspension.admit(worker, worker.pending_suspension)
+    assert worker.entry(PID) == outer and workflow.audit.read_bytes() == audit
+    assert root.read_bytes() == content
+    assert worker.entry(pid)["step_attempt_counts"] == old["step_attempt_counts"]
+    if checkpoint == "fixup":
+        assert old["fixups"] == 1 and old["execution"]["process"]
+        previous_planner = workflow.planner.execute
+
+        def revise(task):
+            result = previous_planner(task)
+            result["plan_markdown"] += " Incorporate the verified changes."
+            return result
+
+        workflow.planner.execute = revise
+    record = worker.entry(pid)["execution"]
+    assert record["id"] == old["execution"]["id"]
+    assert record["status"] == ("SUCCEEDED" if checkpoint == "negative" else "INTERRUPTED")
+    original = worker._attempt_path(pid, record["id"]).read_bytes()
+    restart = workflow.worker()
+    with engine.single_runner(restart.state_dir):
+        assert restart.run() == 0
+    assert list(workflow.rows) == ["prflow/PR-001", "prflow/FIX-A", "prflow/SYNC-B", "prflow/FIX-B", "prflow/FIX-C"]
+    assert all(e["stage"] == "DONE" for e in restart.state["prs"].values())
+    assert restart.entry(PID)["pr_number"] == 1 and workflow.audit.read_bytes() == audit
+    assert restart._attempt_path(pid, record["id"]).read_bytes() == original
+    assert restart.entry(pid)["step_attempt_counts"]["code"] == old["step_attempt_counts"]["code"] + 1
+    assert (workflow.repo / "src/FIX-B").read_bytes().startswith(content)
+    assert restart.entry(pid)["suspension_history"][0]["target"] == restart.entry("SYNC-B")["merge_commit"]
+    assert restart.entry(PID)["suspension_history"][0]["target"] == restart.entry("FIX-C")["merge_commit"]
+    assert "Require observable progress" in next(t.prompt for t in workflow.planner.calls if t.pr_id == "SYNC-B")
+
+
+def test_nested_admission_requires_exact_checkpoints_and_an_idle_worker(workflow):
+    before = pause_corrective(workflow)
+    pid = "FIX-B"
+    worker = workflow.worker()
+    change = worker.pending_suspension
+    pins = (worker.state["roadmap_sha256"], worker.state["roadmap_definition_sha256"])
+    origin = deepcopy(worker.state["prs"])
+    record = worker.entry(pid)["execution"]
+    assert change.parent == PID and change.prerequisites == ("SYNC-B",)
+    with engine.single_runner(before.state_dir):
+        assert workflow.worker().run(pr_id=pid, force=True) == 2
+        for key in (PID, pid):
+            path = worker.wt(key) / ("src/file.py" if key == PID else "src/FIX-B")
+            original = path.read_bytes()
+            path.write_bytes(b"outside edit")
+            with pytest.raises((engine.StopWorkflow, ValueError)):
+                suspension.admit(worker, change)
+            assert path.read_bytes() == b"outside edit"
+            path.write_bytes(original)
+        journal = worker._attempt_path(pid, record["id"])
+        original = journal.read_bytes()
+        journal.write_bytes(b"{}")
+        with pytest.raises(publication.PublicationError, match="PUBLISH_AUDIT_INVALID"):
+            suspension.admit(worker, change)
+        journal.write_bytes(original)
+        real_status = suspension.process_status
+        for status in ("ACTIVE", "UNKNOWN"):
+            def observed(process):
+                return status if process == {"pid": 12} else real_status(process)
+
+            with (patch.dict(record, launch_state="LAUNCHED", process={"pid": 12}),
+                  patch.object(suspension, "process_status", observed)):
+                journal.write_text(json.dumps(record))
+                with pytest.raises(ValueError, match="ATTEMPT_UNPROVEN"):
+                    suspension.admit(worker, change)
+            journal.write_bytes(original)
+        assert pins == (worker.state["roadmap_sha256"], worker.state["roadmap_definition_sha256"])
+        assert worker.state["prs"] == origin
+        suspension.admit(worker, change)
+        again = workflow.worker()
+        assert "  Suspended parent: PR-001" in diagnostics._entry_details(
+            pid, again.entry(pid), load_config(cwd=workflow.repo))
+        assert not selection_conflicts(again.config, again.state, "SYNC-B")
+        for target in (PID, pid, "FIX-C"):
+            with pytest.raises(ValueError, match="USE_ORDINARY_RUN"):
+                suspension.guard(again, target, False)
+        with patch.dict(again.entry(pid)[suspension.KEY], parent_pin={}):
+            assert selection_conflicts(again.config, again.state, "SYNC-B")
+            with pytest.raises(ValueError, match="ADMISSION_CHANGED"):
+                suspension.suspended(again)
+        with patch.dict(again.entry(PID), fixups=200):
+            with pytest.raises(ValueError, match="CHECKPOINT_CHANGED"):
+                suspension.suspended(again)
+        assert suspension.suspended(again)[0].pid == pid
+
+
+@pytest.mark.parametrize("window", ["result", "admission", "applied", "planning"])
+def test_nested_crash_restarts_in_order(workflow, window):
+    pause_corrective(workflow)
+    worker = workflow.worker()
+    apply = suspension._apply
+    original = worker._finish_attempt
+
+    def interrupt_apply(*args):
+        apply(*args)
+        raise KeyboardInterrupt
+
+    def interrupt_admission(*args, **kwargs):
+        original(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    hooks = {"result": patch.object(worker, "_finish_attempt", side_effect=KeyboardInterrupt),
+             "admission": patch.object(worker, "_finish_attempt", interrupt_admission),
+             "applied": patch.object(suspension, "_apply", interrupt_apply),
+             "planning": patch.object(suspension, "check_return", side_effect=KeyboardInterrupt)}
+    with engine.single_runner(worker.state_dir), hooks[window], pytest.raises(KeyboardInterrupt):
+        worker.run()
+    assert suspension.KEY in worker.entry(PID)
+    again = workflow.worker()
+    with engine.single_runner(again.state_dir):
+        assert again.run() == 0
+    assert all(e["stage"] == "DONE" for e in again.state["prs"].values())
+    assert len(again.entry("FIX-B")["suspension_history"]) == len(again.entry(PID)["suspension_history"]) == 1
+    assert [t.pr_id for t in workflow.reviewer.calls].count("SYNC-B") == 1

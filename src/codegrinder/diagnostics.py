@@ -501,6 +501,8 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig, state_dir: Path |
     if isinstance(parked, dict) and isinstance(parked.get("prerequisites"), list):
         lines.append("  SUSPENDED pending verified merges: " + ", ".join(
             _safe_pr_identifier(k) or "INVALID" for k in parked["prerequisites"][:MAX_PR_ROWS]))
+        if "parent" in parked:
+            lines.append("  Suspended parent: " + (_safe_pr_identifier(parked["parent"]) or "INVALID"))
         if "prepared" in parked:
             lines.append("  Reactivation prepared; use ordinary grind run to verify the worktree.")
     if isinstance(entry.get("suspension_history"), list) and entry["suspension_history"]:

@@ -10,6 +10,7 @@ import copy
 import hashlib
 import re
 
+from .prompt_artifacts import fingerprint, json_bytes
 from .recovery import process_status
 from .selection import is_completed, roadmap_hold_reason
 from .pr_identifiers import validate_pr_identifier
@@ -54,6 +55,23 @@ def selected_pr(config: dict, state: dict, pr_id: str, *, check_dependencies: bo
     return pr
 
 
+def _corrective_dependency(entries: dict, pid: str, event: dict, selected: str) -> bool:
+    """Selection can follow a pinned child link. Live admission still validates the full chain."""
+    chain = event.get("prerequisites")
+    if not isinstance(chain, list):
+        return False
+    if selected in chain:
+        return True
+    for key in chain:
+        entry = entries.get(key) if isinstance(key, str) else None
+        child = entry.get("roadmap_suspension") if isinstance(entry, dict) else None
+        if (isinstance(child, dict) and child.get("parent") == pid and child.get("pr_id") == key
+                and child.get("parent_pin") == fingerprint(json_bytes(event))
+                and isinstance(child.get("prerequisites"), list) and selected in child["prerequisites"]):
+            return True
+    return False
+
+
 def selection_conflicts(config: dict, state: dict, selected_id: str) -> list[dict]:
     """Find evidence requiring recovery or explicit supersession before selection."""
     from .budget_recovery import unlaunched_admitted
@@ -72,7 +90,7 @@ def selection_conflicts(config: dict, state: dict, selected_id: str) -> list[dic
         stage = ent.get("stage", "PLAN")
         suspension = ent.get("roadmap_suspension")
         if (isinstance(suspension, dict) and status != "RUNNING"
-                and selected_id in suspension.get("prerequisites", [])):
+                and _corrective_dependency(state["prs"], pid, suspension, selected_id)):
             continue
         if ent.get("superseded_by") and stage == "STOPPED" and status != "RUNNING":
             continue

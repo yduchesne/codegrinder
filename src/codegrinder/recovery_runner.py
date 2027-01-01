@@ -1421,13 +1421,13 @@ class RecoveryCoordinator:
             from .engine import StopWorkflow
 
             raise StopWorkflow(str(exc)) from None
-        parked = roadmap_suspension.suspended(self.c)
+        roadmap_suspension.suspended(self.c)  # Validate the entire chain before excluding retained entries.
         self._reconcile_workflow_fixtures()
         for pr in self.c.config["prs"]:
             pid = pr["id"]
             ent = self.c.state["prs"].get(pid, {})
             record = ent.get("execution")
-            if parked and pid == parked[0].pid:
+            if roadmap_suspension.KEY in ent:
                 continue
             if roadmap_suspension.RETURN in ent:
                 roadmap_suspension.check_return(self.c, pid)
