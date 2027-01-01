@@ -95,8 +95,8 @@ def test_only_setup_can_authenticate(monkeypatch, capsys, interactive, tty, auth
         assert set(kw["env"]) == {"PATH", "LANG", "HOME"}
         if "-n" in command:
             return subprocess.CompletedProcess(command, 0 if authorized else 1, stderr=b"sudo: a password is required\n")
-        assert interactive and tty and not authorized
-        assert "administrator authentication" in capsys.readouterr().err
+        assert interactive and tty
+        assert "sudo may request authentication now" in capsys.readouterr().err
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(subprocess, "run", execute)
@@ -105,8 +105,8 @@ def test_only_setup_can_authenticate(monkeypatch, capsys, interactive, tty, auth
     else:
         with pytest.raises(vm.CheckRefused, match="grind setup --coding-host-check"):
             deps._admin(argv, time.monotonic()+20, interactive=interactive)
-    assert commands[0] == ["/usr/bin/sudo", "-n", "--", *argv]
-    assert len(commands) == 1 + int(interactive and tty and not authorized)
+    flags = [] if interactive and tty else ["-n"]
+    assert commands == [["/usr/bin/sudo", *flags, "--", *argv]]
 
 
 def test_package_failure_is_never_retried(monkeypatch):
@@ -291,3 +291,110 @@ repeatable = true
     assert proposal.propose(orch, pr) == replace(p, allow_install=True)
     with pytest.raises(vm.CheckRefused, match="EXTERNAL_POLICY"):
         proposal._pins(snapshot(("localhost.example/" + PIN).encode()))
+
+
+@pytest.mark.parametrize("outcome", ["ready", "missing", "wrong_device", "denied", "wrong_api"])
+def test_readiness_queries_kvm_without_creating_a_vm(monkeypatch, outcome):
+    import stat
+    from pathlib import Path
+
+    device = SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(10, 232))
+    if outcome == "wrong_device":
+        device.st_mode = stat.S_IFREG
+
+    def inspect(path):
+        assert path == Path("/dev/kvm")
+        if outcome == "missing":
+            raise FileNotFoundError
+        return device
+
+    calls = []
+
+    def ioctl(fd, request):
+        calls.append((fd, request))
+        return 11 if outcome == "wrong_api" else 12
+
+    with monkeypatch.context() as patch:
+        patch.setattr(deps.platform, "machine", lambda: "x86_64")
+        patch.setattr(os, "geteuid", lambda: 1000)
+        patch.setattr(Path, "lstat", inspect)
+        patch.setattr(os, "access", lambda *a: outcome != "denied")
+        patch.setattr(os, "open", lambda *a: 1234)
+        patch.setattr(os, "fstat", lambda fd: device)
+        patch.setattr(os, "close", lambda fd: calls.append(fd))
+        patch.setattr(deps.fcntl, "ioctl", ioctl)
+        patch.setattr(deps, "tool", lambda role: deps.TOOLS[role][0])
+        output = "\n".join(deps.readiness(details=True))
+    assert ("WARNING" in output) == (outcome != "ready")
+    assert calls == ([(1234, 0xAE00), 1234] if outcome in ("ready", "wrong_api") else [])
+
+
+@pytest.mark.parametrize("tool,stage", [("cloud-localds", "ok"), ("xorriso", "ok"), ("mkisofs", "bootstrap"),
+                                       ("genisoimage", "no_result"), ("xorriso", "bad_result")])
+def test_offline_smoke_is_required_before_publish(monkeypatch, tmp_path, tool, stage):
+    base = tmp_path / "base"
+    expected = write_image(base, b"trusted")
+    output = tmp_path / "guest"
+    monkeypatch.setattr(vm, "preflight", lambda: None)
+    monkeypatch.setattr(vm, "qemu", lambda: vm.QEMU_PATHS[0])
+    monkeypatch.setattr(deps, "tool", lambda role: "/usr/bin/" + tool)
+    commands = []
+
+    def run(args, cwd, **kw):
+        commands.append(args)
+        assert kw["timeout"] > 0 and kw["check"]
+        if len(commands) == 1:
+            assert args[0] == "/usr/bin/" + tool
+            if tool != "cloud-localds":
+                assert "cidata" in args and (cwd / "meta-data").is_file()
+            seed = json.loads((cwd / "user-data").read_text().split("\n", 1)[1])
+            assert seed["runcmd"] == [["/usr/local/lib/grind-setup", EXPANDED]]
+        if "convert" in args:
+            (cwd / "guest.raw").write_bytes(b"private guest")
+        if "-nic" in args:
+            assert "user,model=virtio-net-pci" in args
+            assert set(kw["env"]) == {"PATH", "HOME", "TMPDIR"}
+            assert kw["start_new_session"] and kw["stdin"] == subprocess.DEVNULL
+            if stage != "bootstrap":
+                (cwd / "ready.raw").write_bytes(b"READY")
+
+    def smoke(image, digest, source, cmd, deadline, started):
+        assert not output.exists() and digest == builder.sha256(image)
+        assert cmd == "python3 smoke.py" and deadline > time.monotonic()
+        script, pins = json.loads(source)
+        assert base64.b64decode(script[2]) == builder.SMOKE
+        assert json.loads(base64.b64decode(pins[2])) == [[PIN, EXPANDED]]
+        result = dict(version=1, outcome="FAIL" if stage == "bad_result" else "PASS", exit_code=0, reason_code="SMOKE_PASS")
+        files = {} if stage == "no_result" else {"result.json": base64.b64encode(json.dumps(result).encode())}
+        return {"files": files, "exit_code": 0}
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(vm, "execute", smoke)
+    if stage == "ok":
+        assert builder.build(base, expected, output, [PIN], managed=True) == builder.sha256(output)
+        assert output.stat().st_mode & 0o222 == 0
+    else:
+        with pytest.raises(vm.CheckRefused, match="GUEST_BOOTSTRAP|GUEST_SMOKE"):
+            builder.build(base, expected, output, [PIN], managed=True)
+        assert not output.exists()
+    assert len(commands) == 4
+
+
+def test_expired_setup_never_installs_or_builds(cache):
+    with pytest.raises(guest.SetupError, match="SETUP_TIMEOUT"):
+        guest.ensure((), time.monotonic()-1, **cache)
+
+
+def test_documented_policy_loads(tmp_path):
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    doc = (root / "docs/CODING_HOST_CHECKS.md").read_text()
+    policy = tmp_path / "policy.toml"
+    policy.write_text(doc.split("```toml\n", 1)[1].split("\n```", 1)[0])
+    p = checks.load_policy(policy, tmp_path / "repo", tmp_path / "state")
+    assert p.managed and p.allow_install
+    p.validate({"id": "PR-001", "checks": ["python3 -m unittest discover",
+                                          "host-only: python3 tests/probe.py --runtime podman"]})
+    for name in ("INSTALLATION", "GETTING_STARTED", "TROUBLESHOOTING", "DIAGNOSTICS", "CONFIGURATION"):
+        text = (root / f"docs/{name}.md").read_text()
+        assert "grind setup --coding-host-check" in text and "grind explain -c coding-host-check" in text

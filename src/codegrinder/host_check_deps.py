@@ -150,26 +150,26 @@ RETRY = ("Run grind setup --coding-host-check in a terminal with administrator a
 
 
 def _admin(argv: list[str], deadline: float, *, interactive: bool) -> None:
-    # Use existing authorizations first. Only sudo itself may read a password,
-    # on a real terminal. Never retry a failed package operation interactively.
+    # Let sudo apply its own credential cache and per-command policy. Do
+    # not parse localized error text to decide whether to rerun an installer.
+    terminal = interactive and sys.stdin.isatty() and sys.stderr.isatty()
+    flags = [] if terminal else ["-n"]
+    if terminal:
+        print("KVM setup needs administrator privileges for " + " ".join(argv)
+              + ". sudo may request authentication now.", file=sys.stderr, flush=True)
     try:
-        result = subprocess.run(["/usr/bin/sudo", "-n", "--", *argv], cwd="/", env=ALLOWED_HOST,
-                                timeout=seconds_left(deadline, 900), stdin=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE)
-        if result.returncode == 0:
-            return
-        if result.stderr.strip() not in (b"sudo: a password is required", b"sudo-rs: a password is required"):
-            raise vm.CheckRefused("HOST_CHECK_HOST_INSTALL_FAILED: Administrator command denied or failed for "
-                                  + " ".join(argv) + ". Check sudo policy and package availability. " + RETRY)
-        if not interactive or not (sys.stdin.isatty() and sys.stderr.isatty()):
-            raise vm.CheckRefused("HOST_CHECK_ADMIN_AUTH_REQUIRED: Missing KVM prerequisites require "
-                                  "administrator authentication. " + RETRY)
-        print("Codegrinder needs administrator authentication now for KVM setup before work begins.\n"
-              "sudo will ask for your password to run " + " ".join(argv), file=sys.stderr, flush=True)
-        subprocess.run(["/usr/bin/sudo", "--", *argv], cwd="/", env=ALLOWED_HOST,
-                       stdin=subprocess.DEVNULL, timeout=seconds_left(deadline, 900), check=True)
+        result = subprocess.run(["/usr/bin/sudo", *flags, "--", *argv], cwd="/", env=ALLOWED_HOST,
+                                timeout=seconds_left(deadline, 900), stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
         raise vm.CheckRefused("HOST_CHECK_HOST_INSTALL_FAILED: Could not prepare KVM. " + RETRY) from exc
+    if result.returncode == 0:
+        return
+    if not terminal and result.returncode == 1:
+        raise vm.CheckRefused("HOST_CHECK_ADMIN_AUTH_REQUIRED: Cannot prepare missing KVM prerequisites "
+                              "with current noninteractive permissions. Check sudo authorization and "
+                              "the command output above. " + RETRY)
+    raise vm.CheckRefused("HOST_CHECK_HOST_INSTALL_FAILED: Administrator command denied or failed for "
+                          + " ".join(argv) + ". Check sudo policy and package availability. " + RETRY)
 
 
 def startup(roles: tuple[str, ...], deadline: float, *, allow_install: bool) -> None:
@@ -198,8 +198,8 @@ def _prepare(roles: tuple[str, ...], deadline: float, *, allow_install: bool, in
             raise vm.CheckRefused("HOST_CHECK_SUDO_UNAVAILABLE: Missing KVM prerequisites require sudo. "
                                   "Ask an administrator to provide sudo or the required tools. " + RETRY)
         display = "\n".join("  sudo -- " + " ".join(a) for a in actions)
-        print("The selected development checks need KVM. Codegrinder will prepare missing host "
-              "requirements now, before recovery or agent work.\n" + display, file=sys.stderr, flush=True)
+        print("Codegrinder needs the following host changes for KVM development checks.\n" + display,
+              file=sys.stderr, flush=True)
         for argv in actions:
             if argv[0] == "/usr/bin/setfacl" and _device():
                 continue

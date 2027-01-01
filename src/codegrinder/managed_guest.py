@@ -18,6 +18,7 @@ from typing import Iterator
 
 from . import host_check_builder as builder, host_check_deps as deps, host_check_vm as vm
 
+BASE_RECIPE = "noble-amd64-v1"
 BASE_NAME = "ubuntu-24.04-server-cloudimg-amd64.img"
 RELEASE = "/releases/noble/release/"
 SIGNER = "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
@@ -84,10 +85,13 @@ def _signed_digest(folder: Path, deadline: float) -> str:
     gpg_home = folder / "gnupg"
     gpg_home.mkdir(mode=0o700)
     args = [gpg, "--no-options", "--homedir", str(gpg_home), "--batch", "--no-auto-key-retrieve"]
-    subprocess.run([*args, "--import", "key.asc"], cwd=folder, check=True, capture_output=True,
-                   timeout=deps.seconds_left(deadline, 60))
-    signed = subprocess.run([*args, "--status-fd=1", "--verify", "SHA256SUMS.gpg", "SHA256SUMS"],
-                            check=True, capture_output=True, cwd=folder, timeout=deps.seconds_left(deadline, 60))
+    try:
+        subprocess.run([*args, "--import", "key.asc"], cwd=folder, check=True, capture_output=True,
+                       timeout=deps.seconds_left(deadline, 60))
+        signed = subprocess.run([*args, "--status-fd=1", "--verify", "SHA256SUMS.gpg", "SHA256SUMS"],
+                                check=True, capture_output=True, cwd=folder, timeout=deps.seconds_left(deadline, 60))
+    except subprocess.CalledProcessError as exc:
+        raise vm.CheckRefused("HOST_CHECK_SIGNATURE_INVALID") from exc
     if not any(line.startswith(b"[GNUPG:] VALIDSIG " + SIGNER.encode() + b" ")
                for line in signed.stdout.splitlines()):
         raise vm.CheckRefused("HOST_CHECK_SIGNER_MISMATCH")
@@ -137,9 +141,8 @@ def _publish(stage: Path, target: Path, key: str, digest: str, **facts) -> tuple
 
 
 def _base(cache: Path, deadline: float) -> tuple[Path, str]:
-    key = "noble-amd64-v1"
-    target = cache / key
-    found = _receipt(target, key)
+    target = cache / BASE_RECIPE
+    found = _receipt(target, BASE_RECIPE)
     if found:
         return found
     local = cache.parent / "noble" / BASE_NAME
@@ -157,12 +160,12 @@ def _base(cache: Path, deadline: float) -> tuple[Path, str]:
             print("Downloading authenticated Ubuntu 24.04 base image", file=sys.stderr, flush=True)
             _download("cloud-images.ubuntu.com", RELEASE + BASE_NAME, dest, 2 * vm.GIB, deadline)
         dest.chmod(0o400)
-        return _publish(stage, target, key, digest, release=BASE_NAME)
+        return _publish(stage, target, BASE_RECIPE, digest, release=BASE_NAME)
 
 
 def recipe(images: tuple[str, ...]) -> str:
     # A tool or guest contract change invalidates the cache across installed versions.
-    inputs = {"schema": 1, "base": "noble-amd64-v1", "images": builder.preloads(images),
+    inputs = {"schema": 1, "base": BASE_RECIPE, "images": builder.preloads(images),
               "builder": builder.sha256(Path(builder.__file__)),
               "guest": builder.sha256(Path(builder.__file__).with_name("host_check_guest.py"))}
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
@@ -185,7 +188,7 @@ def startup(images: tuple[str, ...], allow_install: bool, *, repo: Path, state_d
         if not _receipt(cache / key, key):
             roles = deps.BUILD_TOOLS
             local = cache.parent / "noble" / BASE_NAME
-            if (not _receipt(cache / "noble-amd64-v1", "noble-amd64-v1")
+            if (not _receipt(cache / BASE_RECIPE, BASE_RECIPE)
                     and not (_regular(local, 2 * vm.GIB) and builder.sha256(local) == KNOWN_BASE)):
                 roles += ("verify",)
         deps.startup(roles, deadline, allow_install=allow_install)
@@ -196,6 +199,7 @@ def ensure(images: tuple[str, ...], deadline: float, *, repo: Path, state_dir: P
     cache = _cache(repo, state_dir)
     deadline = min(deadline, time.monotonic() + SETUP_TIMEOUT)
     try:
+        deps.seconds_left(deadline, 1)
         key = recipe(images)
         target = cache / key
         with _locked(cache, deadline):
@@ -215,5 +219,7 @@ def ensure(images: tuple[str, ...], deadline: float, *, repo: Path, state_dir: P
                 return _publish(stage, target, key, digest, base_sha256=expected, preloads=images)
     except vm.CheckRefused as exc:
         raise SetupError(str(exc)) from exc
+    except (subprocess.TimeoutExpired, TimeoutError) as exc:
+        raise SetupError("HOST_CHECK_SETUP_TIMEOUT") from exc
     except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
         raise SetupError("HOST_CHECK_PROVISIONING_FAILED") from exc

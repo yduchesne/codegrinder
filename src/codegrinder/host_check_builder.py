@@ -155,7 +155,7 @@ def build(base, expected, output, images, *, deadline=None, managed=False):
                        env={"PATH": "/usr/bin:/bin", "HOME": str(folder), "TMPDIR": str(folder)},
                        stdin=subprocess.DEVNULL, start_new_session=managed)
         if (folder / "ready.raw").read_bytes()[:5] != b"READY":
-            raise ValueError("Guest provisioning failed. Inspect the cloud-init console")
+            raise vm.CheckRefused("HOST_CHECK_GUEST_BOOTSTRAP_FAILED")
         disk.chmod(0o400)
         digest = sha256(disk)
         refs = json.dumps(preloads(images)).encode()
@@ -163,10 +163,11 @@ def build(base, expected, output, images, *, deadline=None, managed=False):
                              ["images.json", False, base64.b64encode(refs).decode()]]).encode()
         snapshot = vm.execute(disk, digest, source, "python3 smoke.py", min(deadline, time.monotonic()+300), lambda pid: None)
         if "result.json" not in snapshot["files"]:
-            raise ValueError("Guest smoke command did not produce a result. Check rootless Podman and guest setup")
+            raise vm.CheckRefused("HOST_CHECK_GUEST_SMOKE_INCOMPLETE")
         result = json.loads(base64.b64decode(snapshot["files"]["result.json"]))
-        if snapshot["exit_code"] != 0 or result.get("reason_code") != "SMOKE_PASS" or sha256(disk) != digest:
-            raise ValueError("Offline guest smoke test failed")
+        expected_result = {"version": 1, "outcome": "PASS", "exit_code": 0, "reason_code": "SMOKE_PASS"}
+        if snapshot["exit_code"] != 0 or result != expected_result or sha256(disk) != digest:
+            raise vm.CheckRefused("HOST_CHECK_GUEST_SMOKE_FAILED")
         if not managed:
             print("Guest runtime", base64.b64decode(snapshot["files"]["stdout"]).decode().strip())
         os.link(disk, output)

@@ -15,6 +15,21 @@ For example, a probe that creates and removes its own rootless containers
 can qualify. A deployment, persistent migration, test against a shared
 service or a command that fetches dependencies at runtime cannot.
 
+## Why KVM is used
+
+KVM lets QEMU run a guest operating system with hardware acceleration.
+The disposable VM has its own kernel, mount table, Podman storage and
+processes. A probe can create containers and test storage limits there
+without access to the host container socket or a writable checkout. Each
+check runs offline on a fresh snapshot. Only bounded results return to
+the controller.
+
+For example, a mount-inspection defect may surface during CODE_FIXUP
+before a long build and verification cycle. Kernel and Podman behavior
+can differ between the guest and the operator's host. A guest pass
+cannot prove that the real host satisfies the same storage contract.
+Ordinary verification and BLOCKER investigation work without KVM.
+
 ## Start with managed setup
 
 For a repeatable Python or shell probe, run from the original checkout.
@@ -283,8 +298,18 @@ roadmap fingerprint changes are needed.
 
 ## Inspect a stop
 
-A `CODING_HOST_SETUP_FAILED` stop before the first guest request ran
-allows ordinary `grind run` after fixing the reported problem. Keep the
+For `CODING_HOST_SETUP_FAILED`, inspect the `CODING_HOST_CHECK_STOP`
+event or the saved `development_stop` field before retrying.
+
+| Reported code | What to check |
+| --- | --- |
+| `HOST_CHECK_SIGNATURE_INVALID` or `HOST_CHECK_SIGNER_MISMATCH` | Verify access to the Ubuntu release manifest and signing key. Keep signature verification enabled. |
+| `HOST_CHECK_GUEST_BOOTSTRAP_FAILED` | The provisioning boot did not finish installing tools and pulling approved images. Check network access, available space and public digest pins. |
+| `HOST_CHECK_GUEST_SMOKE_INCOMPLETE` or `HOST_CHECK_GUEST_SMOKE_FAILED` | Check the approved image names, offline lookup, guest user and rootless Podman requirements. The guest was never published. |
+| `HOST_CHECK_SETUP_TIMEOUT` | Check the remaining coding deadline, download access and available host resources. |
+
+If preparation failed before any check ran, use ordinary `grind run`
+after fixing the reported problem. Keep the
 worktree, saved evidence and policy. Normal recovery checks still apply,
 including replanning partial edits. This path cannot retry a check with
 unresolved cleanup or discard an actual development result.
