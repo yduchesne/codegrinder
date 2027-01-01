@@ -260,6 +260,27 @@ error code. It also distinguishes `BLOCKED / STOPPED` from an execution
 failure when a valid blocking verdict is preserved. These are **offline saved
 records**, not proof of a newly reverified GitHub merge or agent execution.
 
+### Optional development checks within CODE and CODE_FIXUP
+
+The [development check protocol](CODING_HOST_CHECKS.md) is a bounded
+loop inside a coding Step Attempt. It introduces no workflow stage.
+Only an explicit operator policy can enable the loop. An exact indexed
+request in a verified terminal assistant report ends an adapter turn.
+The runner checks process exit and the candidate before launching an
+offline KVM guest on a sealed copy. It journals request intent and VM
+identity, verifies teardown and unchanged sources, then pins the receipt
+before the next adapter turn. A continuation receives the original
+instructions, bounded result summaries and evidence references.
+Provider selection, attempt counters, worktree ownership, frozen plan,
+allowed paths and the overall deadline remain in force.
+
+Intermediate reports stay below the development directory. The ordinary
+coding result appears only after a final validated handoff. Recovery
+checks the attempt journal, guest identity and pinned evidence and
+refuses uncertain in-flight requests. Development results have no
+authority in VERIFY, BLOCKER, hosted CI or publication. The independently
+executed host acceptance roster below remains mandatory.
+
 ### Deterministic verification: no automatic blaming of the code
 
 The core PLAN and REPLAN prompts require a test strategy for every mandatory local roadmap check, with exact commands, topology and a decision matrix authorizing ordinary repairs and additional meaningful coverage tests. CODE and CODE_FIXUP receive separate ordered lists from the pinned roadmap, independent of the frozen plan or supplemental prompts. Unmarked checks must pass before normal coding handoff; a coverage shortfall is a reason to keep working, not to stop. Explicit `host-only: <command>` checks remain mandatory but are reserved for orchestrator VERIFY. Agents implement them and report them pending, not passed; no policy or sandbox expansion is authorized. This is an agent instruction, not proof of compliance.

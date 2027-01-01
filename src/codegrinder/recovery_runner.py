@@ -1558,6 +1558,12 @@ class RecoveryCoordinator:
             if record["stage"] == "WAIT_MERGE" and any(
                     record.get(key) != audited.get(key) for key in ("baseline", "worktree", "merge_intent", "merge_returncode")):
                 self.block(pid, "RECOVERY_MERGE_AUDIT_MISMATCH")
+            if record["stage"] in ("CODE", "CODE_FIXUP"):
+                from .coding_host_checks import validate_recovery
+                try:
+                    validate_recovery(self.c.artifact(pid), record, audited)
+                except (ValueError, OSError, KeyError, TypeError):
+                    self.block(pid, "RECOVERY_DEVELOPMENT_CHECK_UNPROVEN")
             process = record.get("process")
             if process is not None:
                 status = process_status(process)

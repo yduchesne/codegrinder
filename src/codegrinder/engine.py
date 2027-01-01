@@ -89,6 +89,7 @@ from .prompt_artifacts import (
     MAX_CHECK_LOG_BYTES, PromptInput, fingerprint, json_bytes,
     persist_prompt, read_pinned, read_snapshot, source_entry, utf8, write_once,
 )
+from . import coding_host_checks
 from .coding_reports import verified_report
 from .step_results import StepResult, StepExecutionError, execution_error
 from .structured_examples import append_examples
@@ -1818,6 +1819,13 @@ class DefaultOrchestrator:
             raise StopWorkflow("AGENT_NOT_CONFIGURED: code")
         timeout = self.context.coding_settings.timeout_seconds
         requirements = self._fixture_requirements(pid)
+        policy = self.context.coding_host_checks
+        if policy is not None and policy.pr_id != pid:
+            policy = None
+        if policy is not None:
+            if requirements:
+                raise StopWorkflow("HOST_CHECK_FIXTURES_UNSUPPORTED")
+            prompt += policy.instructions()
         if requirements:
             return self._coding_with_fixtures(
                 wt, pid, kind, prompt, requirements=requirements, timeout=timeout, sources=sources,
@@ -1859,14 +1867,16 @@ class DefaultOrchestrator:
                        state=self.entry(pid)["stage"], disposition="STARTED")
         started = time.monotonic()
         try:
-            result = coder.execute(CodingTask(
+            task = CodingTask(
                 worktree=wt, pr_id=pid, phase=kind, prompt=prompt,
                 artifacts=self.artifact(pid), state_dir=self.state_dir,
                 fixup_number=self.entry(pid)["fixups"],
                 timeout_seconds=timeout,
                 on_progress=progress, attempt_id=attempt_id,
                 on_process_started=callback, prompt_input=item, **self._health_options(pid, coder),
-            ))
+            )
+            result = (coder.execute(task) if policy is None else
+                      coding_host_checks.execute(self, coder, selected, task, policy))
             if not isinstance(result, CodingResult):
                 raise StopWorkflow("CODING_RESULT_INVALID: adapter did not return CodingResult")
             if (result.status != "COMPLETED" or result.exit_code != 0
@@ -3573,6 +3583,7 @@ Original guide sources in priority order:
         self.logs.emit("WORKFLOW_START", state="PREFLIGHT", disposition="STARTED")
         try:
             try:
+                coding_host_checks.check_selection(self, pr_id, force)
                 if self.pending_suspension is not None:
                     if pr_id is not None or force or planning or resume_hosted_ci or reconcile_base:
                         raise StopWorkflow("ROADMAP_SUSPENSION_USE_ORDINARY_RUN")

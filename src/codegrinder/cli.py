@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from .engine import DefaultOrchestrator, StopWorkflow, single_runner
+from . import coding_host_checks
 from .interfaces import Orchestrator, WorkflowContext
 from .config import load_config, ConfigurationError
 from .merge_policy import MERGE_MODES
@@ -89,6 +90,12 @@ def parser() -> argparse.ArgumentParser:
                     "for eligible coding/VERIFY failures. "
                     "Preserves the branch, worktree, attempts and all review gates.",
     )
+    for command in (run, resume):
+        command.add_argument(
+            "--coding-host-checks", type=Path, metavar="POLICY",
+            help="Allow indexed development requests for one PR's repeatable host-only checks in an "
+                 "offline KVM guest. Requires an external TOML policy. VERIFY still runs every check.",
+        )
     resume.add_argument("--pr", metavar="PR_ID",
                         help="Exact stopped roadmap PR identifier (default: the unique eligible stopped PR)")
     resume.add_argument("--fixtures", metavar="IDS", action=_FixtureSelectionAction,
@@ -451,6 +458,8 @@ def main(argv: list[str] | None = None) -> int:
                 recovery_cli_options=recovery_options,
                 roadmap_resume_pr=args.pr if args.command == "resume" and not args.ci and not args.reconcile_base else None,
                 roadmap_decomposition=decomposition,
+                coding_host_checks=(coding_host_checks.load_policy(args.coding_host_checks, repo, state_dir)
+                                    if args.coding_host_checks is not None else None),
             )
             orchestrator: Orchestrator = DefaultOrchestrator(
                 context=context, planner=planner, coder=coder, reviewer=reviewer,

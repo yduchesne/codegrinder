@@ -6,7 +6,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Mapping, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Callable, Mapping, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from .coding_host_checks import Policy
 
 from .run_logging import LoggingSettings
 from .prompt_artifacts import PromptInput
@@ -43,6 +46,7 @@ class WorkflowContext:
     roadmap_decomposition: bytes | None = None  # explicit, immutable operator approval input
     coding_settings: CodingSettings = field(default_factory=CodingSettings)
     preflight_settings: PreflightSettings = field(default_factory=PreflightSettings)
+    coding_host_checks: Policy | None = None
 
 
 @runtime_checkable
