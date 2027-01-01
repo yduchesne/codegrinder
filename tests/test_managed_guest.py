@@ -44,6 +44,7 @@ def test_fixed_package_commands(monkeypatch, distro, manager, packages):
 def host(monkeypatch):
     # Never invoke a package manager, a VM or sudo on the test host.
     available = set()
+    monkeypatch.setattr(deps, "_membership", lambda: None)
     monkeypatch.setattr(deps, "_device", lambda: "device" in available)
     monkeypatch.setattr(deps, "tool", lambda role: deps.TOOLS[role][0] if role in available else None)
     monkeypatch.setattr(deps.platform, "freedesktop_os_release", lambda: {"ID": "ubuntu"})
@@ -55,6 +56,8 @@ def host(monkeypatch):
 
 def test_only_missing_roles_and_idempotence(host, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_repo_root", lambda: tmp_path / "repo")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     host.update({"runtime", "verify"})
     calls = []
 
@@ -66,16 +69,16 @@ def test_only_missing_roles_and_idempotence(host, monkeypatch, tmp_path):
             host.add("device")
 
     monkeypatch.setattr(deps, "_admin", admin)
-    with pytest.raises(vm.CheckRefused, match="grind setup --coding-host-check"):
-        deps.startup(deps.HOST_TOOLS, time.monotonic()+60, allow_install=False)
+    with pytest.raises(vm.CheckRefused, match="KVM_ACCESS_UNAVAILABLE"):
+        deps.plan(no_install=True)
     assert calls == []
-    assert cli.main(["setup", "--coding-host-check"]) == 0
-    assert len(calls) == 3 and all(flag for _, flag in calls)
+    assert cli.main(["setup", "--coding-host-check", "--yes"]) == 0
+    assert len(calls) == 3 and all(not flag for _, flag in calls)
     assert calls[1][0][5:] == ["qemu-utils", "cloud-image-utils", "acl"]
     assert calls[2][0] == ["/usr/bin/setfacl", "-n", "-m", f"u:{os.getuid()}:rw", "/dev/kvm"]
     assert cli.main(["setup", "--coding-host-check"]) == 0
-    deps.startup(deps.HOST_TOOLS, time.monotonic()+60, allow_install=True)
-    assert len(calls) == 3 and not list(tmp_path.iterdir())
+    deps.validate(deps.HOST_TOOLS)
+    assert len(calls) == 3
 
 
 @pytest.mark.parametrize("interactive,tty,authorized", [
@@ -154,9 +157,9 @@ def test_workflow_startup_never_prompts_even_when_terminal_available(host, monke
         host.add("convert")
 
     monkeypatch.setattr(deps, "_admin", admin)
-    deps.startup(("runtime", "convert"), time.monotonic()+20, allow_install=True)
-    assert len(calls) == 2
-    assert calls[-1][-1] == "qemu-utils"
+    with pytest.raises(vm.CheckRefused, match="qemu-img"):
+        deps.validate(("runtime", "convert"))
+    assert not calls
 
 
 @pytest.fixture
@@ -194,31 +197,31 @@ def test_cold_host_then_warm_guest(cache, tmp_path, monkeypatch, host):
     monkeypatch.setattr(guest, "_signed_digest", lambda *a: hashlib.sha256(base).hexdigest())
     monkeypatch.setattr(guest, "_download", download)
     monkeypatch.setattr(builder, "build", build)
-    guest.startup((PIN,), True, **cache)
+    guest.startup((PIN,), **cache)
     assert builds == downloads == []
     disk, digest = guest.ensure((PIN,), deadline, **cache)
     assert digest == builder.sha256(disk)
     assert builds == [(PIN,)] and downloads == [("cloud-images.ubuntu.com", guest.RELEASE + guest.BASE_NAME)]
     host.difference_update(("convert", "seed", "verify"))
-    guest.startup((PIN,), True, **cache)
+    guest.startup((PIN,), **cache)
     assert guest.ensure((PIN,), deadline, **cache) == (disk, digest)
     with pytest.raises(guest.SetupError, match="PREREQUISITE_CHANGED"):
         guest.ensure((), deadline, **cache)
     host.update(("convert", "seed"))
-    guest.startup((), True, **cache)
+    guest.startup((), **cache)
     assert guest.ensure((), deadline, **cache)[0] != disk
     assert len(downloads) == 1 and builds == [(PIN,), ()]
     disk.chmod(0o600)
     write_image(disk, b"tamper")
     with pytest.raises(vm.CheckRefused, match="IMAGE_UNTRUSTED"):
-        guest.startup((PIN,), True, **cache)
+        guest.startup((PIN,), **cache)
 
 
 def test_import_authenticated_local_base_and_atomic_build_failure(cache, tmp_path, monkeypatch, host):
     host.remove("verify")
     path = tmp_path / ".cache/codegrinder/noble" / guest.BASE_NAME
     monkeypatch.setattr(guest, "KNOWN_BASE", write_image(path, b"previous download"))
-    guest.startup((), False, **cache)
+    guest.startup((), **cache)
 
     def fail(base, sha, target, images, **kwargs):
         assert sha == guest.KNOWN_BASE
@@ -254,7 +257,7 @@ def test_pinned_signer_and_exact_manifest_entry(tmp_path, host, monkeypatch, cas
             guest._signed_digest(tmp_path, time.monotonic()+60)
 
 
-def test_policy_and_proposal_are_explicit(tmp_path, monkeypatch):
+def test_automatic_policy_respects_literal_pins(tmp_path, monkeypatch):
     path = tmp_path / "policy.toml"
     raw = f'''pr_id = "PR-001"
 guest = "managed"
@@ -280,16 +283,14 @@ repeatable = true
     def snapshot(content):
         return json.dumps([["tests/probe/pins.py", False, base64.b64encode(content).decode()]]).encode()
 
+    (tmp_path / "tests/probe").mkdir(parents=True)
     monkeypatch.setattr(vm, "snapshot", lambda *a: snapshot(source))
     pr = {"id": p.pr_id, "checks": ["true", "host-only: " + p.checks[0][1]]}
     orch = SimpleNamespace(repo=tmp_path, wt=lambda pid: tmp_path, _fixture_requirements=lambda pid: [])
-    monkeypatch.setattr(deps, "confirm", lambda msg: False)
+    monkeypatch.setattr(deps, "confirm", lambda msg: pytest.fail("workflow must never prompt"))
     assert proposal.propose(orch, dict(pr, checks=["true"])) is None
-    with pytest.raises(vm.CheckRefused, match="NOT_APPROVED"):
-        proposal.propose(orch, pr)
-    monkeypatch.setattr(deps, "confirm", lambda msg: PIN in msg and EXPANDED in msg)
-    assert proposal.propose(orch, pr) == replace(p, allow_install=True)
-    with pytest.raises(vm.CheckRefused, match="EXTERNAL_POLICY"):
+    assert proposal.propose(orch, pr) == p
+    with pytest.raises(vm.CheckRefused, match="REGISTRY_UNSUPPORTED"):
         proposal._pins(snapshot(("localhost.example/" + PIN).encode()))
 
 
@@ -394,16 +395,12 @@ def test_expired_setup_never_installs_or_builds(cache):
         guest.ensure((), time.monotonic()-1, **cache)
 
 
-def test_documented_policy_loads(tmp_path):
+def test_documented_commands():
     from pathlib import Path
     root = Path(__file__).resolve().parents[1]
     doc = (root / "docs/CODING_HOST_CHECKS.md").read_text()
-    policy = tmp_path / "policy.toml"
-    policy.write_text(doc.split("```toml\n", 1)[1].split("\n```", 1)[0])
-    p = checks.load_policy(policy, tmp_path / "repo", tmp_path / "state")
-    assert p.managed and p.allow_install
-    p.validate({"id": "PR-001", "checks": ["python3 -m unittest discover",
-                                          "host-only: python3 tests/probe.py --runtime podman"]})
+    assert "grind setup --coding-host-checks --yes --no-install" in doc
+    assert "grind run --conf out/grind.toml --skip-coding-host-checks" in doc
     for name in ("INSTALLATION", "GETTING_STARTED", "TROUBLESHOOTING", "DIAGNOSTICS", "CONFIGURATION"):
         text = (root / f"docs/{name}.md").read_text()
         assert "grind setup --coding-host-check" in text and "grind explain -c coding-host-check" in text

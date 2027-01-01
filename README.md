@@ -355,14 +355,13 @@ and [admitting checks after blocked initial PLAN](docs/ROADMAP.md#add-qualificat
 
 ### Optional early feedback on host-only checks
 
-For repeatable offline probes, `grind run --coding-host-checks` lets you
-review a proposed policy at startup. An external policy also works for
-unattended runs. Use `grind explain -c coding-host-check -d` to inspect
-KVM readiness. If administrator authentication is required, run
-`grind setup --coding-host-check` and retry the original command.
-Neither `run` nor `resume` asks for a sudo password. The first approved
-request prepares a disposable guest. Independent VERIFY still runs on
-the real host. See the [operator guide](docs/CODING_HOST_CHECKS.md).
+For eligible host-only scripts, run `grind setup --coding-host-checks`
+once in the checkout. Normal `grind run` and `grind resume` then let the
+coding agent request early feedback in an isolated offline VM. Inspect
+readiness with `grind explain -c coding-host-checks -d`. Only setup can
+invoke sudo. Use `--skip-coding-host-checks` on either workflow command
+to bypass probes for one invocation. Independent VERIFY still runs every
+check. See the [operator guide](docs/CODING_HOST_CHECKS.md).
 
 ### Run corrective PRs before returning to stopped work
 

@@ -292,25 +292,22 @@ VERIFY and `grind init` do not require this optional guest infrastructure.
 
 | Operator task | Command |
 | --- | --- |
-| Inspect KVM access, QEMU, disk conversion, seed creation and GnuPG | `grind explain -c coding-host-check -d` |
-| Prepare missing host tools or device access, with sudo if needed | `grind setup --coding-host-check` |
-| Confirm readiness without changing the host | `grind explain -c coding-host-check` |
-| Review a single PR's development checks at startup | `grind run --coding-host-checks` |
-| Use an approved policy unattended | `grind run --coding-host-checks /absolute/path/to/policy.toml` |
+| Inspect KVM access, QEMU, disk conversion, seed creation and GnuPG | `grind explain -c coding-host-checks -d` |
+| Authorize this checkout and prepare missing tools | `grind setup --coding-host-checks` |
+| Authorize unattended with noninteractive privileges | `grind setup --coding-host-checks --yes` |
+| Authorize a preinstalled host without sudo | `grind setup --coding-host-checks --yes --no-install` |
+| Revoke this checkout's grant | `grind setup --revoke-coding-host-checks` |
 
-The separate setup command is optional. It runs independently of the
-project and skips tools you already have. Codegrinder supports APT,
-DNF, YUM, Zypper and Pacman. A host without virtualization support needs
-attention from its administrator before setup can succeed.
+Run setup inside each trusted checkout as the account that runs Codegrinder.
+Setup reuses healthy tools and supports APT, DNF, YUM, Zypper and Pacman.
+The host must expose KVM. Only setup can install packages or invoke sudo.
+No manual image download is required. A previous invocation-scoped approval
+does not grant continuing access. Run setup once after upgrading.
 
-An approved proposal or an external policy with `allow_install = true`
-permits automatic installation of missing requirements at startup.
-`grind run` and `grind resume` use noninteractive privileges only. If
-authentication is needed, use the setup command above, then repeat the
-original invocation. Never start the workflow as root. A clean host needs
-no manually downloaded base image. Guest creation waits for the first
-admitted request. See [managed guest setup](CODING_HOST_CHECKS.md)
-for resource limits, caching, approved inputs and recovery.
+Normal `run` and `resume` check prerequisites before recovery or agent work.
+Use `--skip-coding-host-checks` for one invocation if needed. See
+[managed guest setup](CODING_HOST_CHECKS.md) for eligibility, deployment
+examples, limits and recovery.
 
 ## Host-only qualification prerequisites
 

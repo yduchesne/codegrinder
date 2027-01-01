@@ -271,10 +271,15 @@ the original list order and with the existing command timeout. All checks
 must pass before publication. A new candidate must earn new verification
 evidence; earlier passing results do not authorize publishing it.
 
-An operator can separately authorize [offline development checks](CODING_HOST_CHECKS.md)
-for a repeatable subset of these declarations. An agent may request an
-index from Codegrinder during coding. Only the orchestrator runs the
-disposable guest. The real host and hosted CI gates remain pending.
+After [repository setup](CODING_HOST_CHECKS.md), literal Python and shell
+script declarations under `host-only:` are automatically eligible for
+offline development probes on fixture-free PRs. Review them for safe
+repetition and non-secret inputs. Shell pipelines and unsupported command
+forms remain verification-only. For unsuitable workloads use
+`--skip-coding-host-checks` on the workflow command. The agent can request
+an index and only the orchestrator runs the disposable guest. The real
+host and hosted CI gates remain pending.
+
 No new roadmap field or change to the pinned command list is needed.
 
 Write one bullet per command. The marker is case-sensitive and requires

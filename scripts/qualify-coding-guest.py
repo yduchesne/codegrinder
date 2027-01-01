@@ -4,10 +4,12 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
-from codegrinder import check_artifacts, coding_host_checks, host_check_vm as vm, managed_guest
+from codegrinder import check_artifacts, coding_host_checks, engine, host_check_vm as vm, managed_guest
+from codegrinder.interfaces import WorkflowContext
 
 # Same public, immutable fixture as the real Podman gate. Exercise a short tagged lookup too.
 IMAGE = "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
@@ -92,20 +94,48 @@ def qualify(folder: Path) -> None:
     (repo / "unselected").write_text("excluded")
     (source / "main.py").write_text(PROBE)
     (source / "image").write_text(IMAGE)
+    (source / "pin.toml").write_text(f'image = "{IMAGE}"')
+    roadmap = repo / "roadmap.md"
+    sample = Path(__file__).resolve().parents[1] / "examples/roadmap.v2.md"
+    command = "python3 probe/main.py"
+    roadmap.write_text(sample.read_text().replace("REPLACE_WITH_REAL_TEST_COMMAND", "host-only: " + command))
+    os.environ["XDG_STATE_HOME"] = str(folder / "operator")
+    grind = str(Path(sys.executable).with_name("grind"))
+
+    def invoke(*args: str, expected: int = 0) -> str:
+        result = subprocess.run([grind, *args], cwd=repo, stdin=subprocess.DEVNULL,
+                                timeout=45, capture_output=True, text=True)
+        if result.returncode != expected or "Approve?" in result.stderr:
+            raise RuntimeError(f"Unexpected CLI result for {args}: {result.returncode}")
+        return result.stdout + result.stderr
+
+    if "HOST_CHECK_AUTHORIZATION_MISSING" not in invoke("run", "--roadmap", "roadmap.md", expected=2):
+        raise RuntimeError("Missing setup did not stop workflow preflight")
+    invoke("setup", "--coding-host-checks", "--yes", "--no-install")
+    invoke("setup", "--coding-host-checks", "--no-install")
+    if "AUTHORIZED" not in invoke("explain", "-c", "coding-host-checks"):
+        raise RuntimeError("Authorization missing in a fresh process")
+    with engine.single_runner(state):
+        workflow = engine.DefaultOrchestrator(WorkflowContext(repo, roadmap, state, coding_host_scope=()),
+                                              planner=None, coder=None, reviewer=None)
+        workflow.logs.close()
+        policy = workflow.coding_policies["PR-001"]
+        if policy.preload != (IMAGE,) or policy.checks != ((0, command),) or policy.sources != ("probe",):
+            raise RuntimeError("Automatic policy selection changed the probe scope")
+    print("Unattended setup, reuse and automatic probe selection passed", flush=True)
     deadline = time.monotonic() + 900
-    managed_guest.startup((IMAGE,), False, repo=repo, state_dir=state)
-    image, digest = managed_guest.ensure((IMAGE,), time.monotonic() + 600, repo=repo, state_dir=state)
+    image, digest = managed_guest.ensure(policy.preload, time.monotonic() + 600, repo=repo, state_dir=state)
     cold = image.stat()
     for number, expected in enumerate(("TEST_FAILURE", "PASS"), 1):
         print(f"KVM probe {number} expects {expected}", flush=True)
         if number == 2:
-            warm = managed_guest.ensure((IMAGE,), deadline, repo=repo, state_dir=state)
+            warm = managed_guest.ensure(policy.preload, deadline, repo=repo, state_dir=state)
             if warm != (image, digest) or image.stat().st_ino != cold.st_ino:
                 raise RuntimeError("guest cache was not reused")
         (source / "number").write_text(str(number))
-        snapshot = vm.snapshot(repo, ("probe",))
+        snapshot = vm.snapshot(repo, policy.sources)
         launched: list[int] = []
-        reply = vm.execute(image, digest, snapshot, "python3 probe/main.py",
+        reply = vm.execute(image, digest, snapshot, policy.checks[0][1],
                            min(deadline, time.monotonic()+300), launched.append)
         if len(launched) != 1:
             raise RuntimeError("expected a single VM launch")
@@ -120,6 +150,9 @@ def qualify(folder: Path) -> None:
             raise RuntimeError("probe failed to return the expected evidence")
     with vm.image_fd(image, digest):
         pass
+    invoke("setup", "--revoke-coding-host-checks")
+    if "HOST_CHECK_AUTHORIZATION_MISSING" not in invoke("run", "--roadmap", "roadmap.md", expected=2):
+        raise RuntimeError("Revocation failed")
     print("KVM guest qualification passed with a reusable image and fresh offline overlays", flush=True)
 
 

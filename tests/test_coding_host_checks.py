@@ -407,13 +407,13 @@ def test_guest_source_and_provisioning(tmp_path, monkeypatch):
         os.close(fd)
 
 
-def test_cli_policy_is_invocation_only_and_default_off():
+def test_cli_automatic_by_default_and_skip_is_invocation_only():
     from codegrinder import cli
     for command in ("run", "resume"):
-        assert cli.parser().parse_args([command]).coding_host_checks is None
-        assert cli.parser().parse_args([command, "--coding-host-checks"]).coding_host_checks is True
-        options = cli.parser().parse_args([command, "--conf", "out/grind.toml", "--coding-host-checks", "policy.toml"])
-        assert options.coding_host_checks == Path("policy.toml")
+        assert not cli.parser().parse_args([command]).skip_coding_host_checks
+        assert cli.parser().parse_args([command, "--skip-coding-host-checks"]).skip_coding_host_checks
+        with pytest.raises(SystemExit):
+            cli.parser().parse_args([command, "--coding-host-checks"])
 
 
 def test_never_replay_pending_or_unproven_guest(tmp_path):
@@ -478,7 +478,7 @@ def test_only_bounded_case_facts_reach_a_continuation():
 
 
 def test_prepare_before_interrupted_verify_recovery(workflow, monkeypatch, capsys):
-    from codegrinder import host_check_deps as deps
+    from codegrinder import probe_authorization as auth
     workflow.fail = False
     probe = "python3 src/probe.py"
     workflow.commit(workflow.original.replace("- test -s src/file.py",
@@ -506,32 +506,29 @@ def test_prepare_before_interrupted_verify_recovery(workflow, monkeypatch, capsy
         before.run()
     assert before.entry(PID)["stage"] == "VERIFY"
     saved = deepcopy(before.entry(PID))
-    workflow.context = replace(workflow.context, propose_coding_host_checks=True)
-    monkeypatch.setattr(deps, "confirm", lambda msg: probe in msg)
+    workflow.context = replace(workflow.context, coding_host_scope=())
+    monkeypatch.setattr(auth, "require", lambda repo: None)
     monkeypatch.setattr(managed_guest, "ensure", lambda *a, **kw: pytest.fail("No coding request"))
 
     def unavailable(*args, **kwargs):
-        raise vm.CheckRefused("HOST_CHECK_ADMIN_AUTH_REQUIRED: " + deps.RETRY)
+        raise vm.CheckRefused("HOST_CHECK_KVM_ACCESS_UNAVAILABLE")
 
     monkeypatch.setattr(managed_guest, "startup", unavailable)
-    refused = workflow.worker()
-    with engine.single_runner(refused.state_dir):
-        assert refused.run() == 2
-    output = capsys.readouterr().err
-    assert "Recommended command: grind setup --coding-host-check" in output
-    assert "Inspect: grind explain -c coding-host-check -d" in output
-    assert "Recommended command: grind run" not in output
-    retry = workflow.worker()
-    assert retry.entry(PID) == saved
-    recover = retry.recover_interrupted
-
-    def reconcile():
-        events.append("recovery")
-        return recover()
-
-    monkeypatch.setattr(retry, "recover_interrupted", reconcile)
+    original = before.state_file.read_bytes()
+    with engine.single_runner(before.state_dir), pytest.raises(vm.CheckRefused, match="KVM_ACCESS"):
+        workflow.worker()
+    assert before.state_file.read_bytes() == original
     monkeypatch.setattr(managed_guest, "startup", lambda *a, **kw: events.append("startup"))
-    with engine.single_runner(retry.state_dir):
+    with engine.single_runner(before.state_dir):
+        retry = workflow.worker()
+        assert retry.entry(PID) == saved
+        recover = retry.recover_interrupted
+
+        def reconcile():
+            events.append("recovery")
+            return recover()
+
+        monkeypatch.setattr(retry, "recover_interrupted", reconcile)
         assert retry.run() == 0
     assert events[:5] == ["check-0", "check-1", "check-2", "startup", "recovery"]
     assert events[-4:] == ["check-0", "check-1", "check-2", "check-3"]

@@ -1116,22 +1116,19 @@ and [Host-only verification failures](TROUBLESHOOTING.md#host-only-verification-
 
 ### Optional development checks during coding
 
-Both `grind run` and `grind resume` accept `--coding-host-checks [POLICY]`.
-This option is off by default and leaves workflow and roadmap pins unchanged.
-With no path, a terminal review at startup authorizes the proposed checks
-and any required host setup. For unattended use supply an external TOML
-path relative to the current directory or an absolute path. Select one PR,
-exact zero-based indices, commands, source roots and limits. Use
-`guest = "managed"` and optional `preload` digest references, or pin a
-custom `image` and `image_sha256`. An external policy must explicitly set
-`allow_install = true` to permit noninteractive startup installation.
+Eligible host-only scripts automatically enable development checks for
+`grind run` and `grind resume`. Run `grind setup --coding-host-checks` once
+per checkout. Use `--yes` to authorize unattended and add `--no-install`
+to require a preconfigured host. Use `grind setup --revoke-coding-host-checks`
+to remove the grant. Inspect it with `grind explain -c coding-host-checks -d`.
+The singular setup option and category remain aliases.
 
-Inspect the full host requirements with `grind explain -c coding-host-check`.
-Only `grind setup --coding-host-check` can prompt for sudo. Neither
-`run` nor `resume` prompts for an administrator password.
-
-See [Getting host-only feedback during coding](CODING_HOST_CHECKS.md)
-for setup, an example policy, restrictions and recovery commands.
+Remove the previous `--coding-host-checks [POLICY]` argument from workflow
+commands. External policy files and custom guest paths are no longer CLI
+inputs. `--skip-coding-host-checks` on either command disables development
+probes for that invocation only. Neither option changes the TOML schema,
+workflow identity or mandatory checks. See the
+[operator guide](CODING_HOST_CHECKS.md).
 
 ### Status edits and workflow fingerprints
 

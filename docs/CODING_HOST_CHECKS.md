@@ -30,75 +30,162 @@ can differ between the guest and the operator's host. A guest pass
 cannot prove that the real host satisfies the same storage contract.
 Ordinary verification and BLOCKER investigation work without KVM.
 
-## Start with managed setup
-
-For a repeatable Python or shell probe, run from the original checkout.
-
-```bash
-grind run --conf out/grind.toml --coding-host-checks
-```
-
-The bare flag asks you to review the selected PR, commands, source roots
-and public image pulls **at startup**. This is a repeatability and host
-setup authorization, separate from authentication. Approve only if every
-listed check is safe to repeat offline and the proposed inputs are correct.
-The proposal uses the script directory (or the script itself at the project
-root) and literal image digest references in those files. It never imports
-the project. A short image name expands to Docker Hub. The proposal allows
-Docker Hub, GHCR and Quay. Check the list for example pins and unrelated
-files. For other commands, missing sources, different roots or unattended
-runs, use an [external policy](#authorize-one-pr).
-
-No flag means no managed host setup. A proposal with no host-only checks
-requires no KVM. With the option enabled, the runner checks the selected PR
-under the runner lock before recovery, agents or VERIFY. A saved VERIFY can
-still lead to CODE_FIXUP, so the host check happens up front. A verified
-cached guest needs only the runtime. A new guest also needs conversion
-and seed tools, plus GnuPG when no trusted base is available.
-
-**Neither `grind run` nor `grind resume` asks for a sudo password.** Both
-can install missing prerequisites with explicit authorization and existing
-noninteractive privileges. If permissions are insufficient, the runner
-exits before advancing the workflow or spending an attempt. Prepare the
-host once, then retry the **same command**, including the original options.
-
 ## Check or prepare the host
 
+Run these commands as the usual non-root operator in the original Git checkout.
+Use the same configuration options you normally use with `explain` and `run`.
+Setup needs no roadmap path.
+
 ```bash
-grind explain -c coding-host-check -d
-grind setup --coding-host-check
-grind explain -c coding-host-check
+grind explain --conf out/grind.toml
+grind setup --coding-host-checks
+grind explain -c coding-host-checks -d
+grind run --conf out/grind.toml
 ```
 
-Use the first command to inspect readiness. The setup command is needed
-only if the host needs preparation. Run it as the same **non-root** user
-that runs Codegrinder, from any directory. It needs no checkout, policy,
-roadmap or configuration. It prints the planned changes, tries existing
-permissions first and lets sudo ask for authentication only in a terminal
-when required. Passwords go directly to sudo. With no terminal and no
-authorization it stops. It checks the result afterward. Repeating setup on
-a ready machine makes no changes and never invokes sudo. `grind init`
-does no host preparation.
+Setup lists missing tools and permission changes, then asks once for
+permission to prepare the host and run eligible probes for **current and
+future roadmap work in this checkout**. Review the repository and the
+rules below before granting access. Only setup can invoke sudo. Run it
+without a sudo prefix. The system may request your password separately
+for privileged actions. Codegrinder never reads or stores that password.
 
-The full setup checks QEMU, `qemu-img`, a cloud-init seed tool
-(`cloud-localds`, `genisoimage`, `mkisofs` or `xorriso`), GnuPG and
-access to the KVM device. Codegrinder uses the host's configured package
-repositories with fixed package names through APT, DNF or YUM on RPM
-systems, Zypper or Pacman. It requests only missing tools and their
-dependencies. On Debian-based hosts it refreshes package indexes before
-installation. If a real KVM device lacks user access, setup can install
-the ACL tool and grant the invoking UID read/write access for this device's
-lifetime. Device managers may reset a temporary ACL on a KVM change event
-or reboot. A host with this behavior needs stable device access for the
-runner account across boots, such as membership in the device's group. It never edits sudoers
-or group membership. Only package and device-access commands run via sudo.
+Setup validates the host before saving the grant. Repeating setup reuses
+it, installs only missing prerequisites and leaves a healthy host unchanged.
+It does not build a guest. The singular `--coding-host-check` setup option
+and `coding-host-check` diagnostic category are aliases.
 
-A missing device requires host or hypervisor support, including nested
-virtualization where applicable. No package install can expose a device
-that the host has withheld. A warning from `explain` describes the full
-build prerequisites even if a cached guest needs fewer tools. A READY
-report covers local tool presence and KVM API access. It cannot establish
-network availability, image validity or qualification of a host check.
+### Automated runners
+
+On an ephemeral runner with noninteractive installation privileges, use
+
+```bash
+grind setup --coding-host-checks --yes </dev/null
+```
+
+On a preconfigured server, prevent package installation, device changes
+and sudo entirely with
+
+```bash
+grind setup --coding-host-checks --yes --no-install </dev/null
+```
+
+Both forms explicitly authorize the repository. Use them only for trusted
+checkouts. Without a terminal, first-time setup requires `--yes`. An existing
+grant works without it. Unattended installation uses `sudo -n`, closed
+stdin and fixed package-manager commands. If privileges are unavailable,
+have an administrator provision the prerequisites or run setup interactively.
+Failed validation never creates a grant. For a persistent automation account,
+prefer a preconfigured host with stable KVM group access.
+
+### Authorization lifetime
+
+The private record lives under
+`$XDG_STATE_HOME/codegrinder/authorizations/<checkout-hash>/coding-host-checks.json`
+(default state root `~/.local/state`). The hash identifies the canonical
+checkout path. Roadmap revisions, PR changes, cache replacement and normal
+upgrades leave the grant intact. A different checkout, changed security
+policy version or invalid record requires fresh approval. Keep this state,
+the runner and guest cache outside agent write access. Native execution
+assumes a trusted operator account. The VM isolates the probe itself.
+
+Revoke authorization with
+
+```bash
+grind setup --revoke-coding-host-checks
+```
+
+Revocation leaves the workflow journal, installed tools and cached guests
+intact. Future requests recheck authorization. Revocation does not kill
+a request already admitted. To retire a checkout, revoke before reusing
+its path.
+
+### Local prerequisites
+
+Use x86-64 Linux with KVM exposed, including nested virtualization if needed.
+Setup checks QEMU, qemu-img, a seed tool (cloud-localds, genisoimage, mkisofs
+or xorriso), GnuPG and access to /dev/kvm. It supports APT, DNF, YUM, Zypper
+and Pacman. If device access is missing and the standard kvm group has device access,
+setup can add the operator to that group using usermod. Start a new login
+session to activate membership. A user-specific ACL provides immediate
+access where supported. A reboot or device event may reset it. If the
+host does not support these mechanisms, ask the administrator for access.
+Revocation does not undo host group membership or ACLs.
+
+The guest uses 4 GiB RAM. Preflight checks available memory and a minimum
+of 1 GiB free cache storage, or 4 GiB for a cold build. Allow extra room
+for the sparse 10 GiB guest disk, image downloads and temporary overlays.
+These checks cannot reserve resources or predict network availability.
+
+Plain `grind explain` warns when remaining eligible work needs setup.
+Detailed diagnostics inspect the full build tools and query KVM without
+creating a VM. A cached guest may require fewer tools. During startup the
+runner checks the exact recipe, file ownership and integrity and tests KVM
+VM creation. A missing guest is normal. For a damaged cache, inspect the
+reported files and move the affected entry aside while no runner is using it.
+
+## What qualifies automatically
+
+For example, this fixture-free PR check can provide earlier feedback.
+
+```markdown
+### Checks
+- python3 -m unittest discover
+- host-only: python3 tests/fixture/qualify_storage.py --runtime podman
+```
+
+Codegrinder preserves the index (1 here) and exact command. Eligible forms
+are literal repository-relative Python or shell scripts ending in `.py` or
+`.sh`, optionally prefixed by python, python3, bash or sh, with simple
+literal arguments. Compound commands, substitutions, quoted arguments,
+paths outside the checkout and PRs using workflow fixtures are excluded.
+All host-only declarations still run in independent VERIFY.
+
+Use only repeatable, self-cleaning scripts suitable for a disposable offline
+VM. The script directory, or the file itself for a root-level script, is
+the source root. All eligible roots for the PR are included. Review them
+for secrets and unrelated data. The controller copies tracked and non-ignored
+files including edits, up to 20,000 files and 128 MiB. No links, history or
+checkout mounts are allowed. Before coding starts, it discovers literal
+public image pins under these roots. Docker Hub, GHCR and Quay are supported.
+Short image names expand to Docker Hub. New image pins require a new
+invocation. There are at most eight eligible commands and 16 public pins per PR.
+
+Scripts must write the version 1 result protocol. If a script emits
+`cases.json`, include exactly one passing `cleanup` case. A coding attempt
+allows four requests, 480 seconds each and 1,200 seconds combined, subject
+to the roadmap command timeout and original coding deadline. Setup time
+also consumes the coding deadline.
+
+## Start or continue work
+
+Remove the old `--coding-host-checks` argument and any policy path from
+workflow commands. Prior per-run approval and external policies do not
+grant continuing permission. Custom guest paths are no longer CLI inputs.
+Run setup once even if the machine already has the required tools.
+
+Ordinary `run` checks eligible pending work across the roadmap. A single-PR
+invocation checks its selected work. Base reconciliation may continue
+through later PRs. If setup is missing or unhealthy, startup stops before
+workflow state updates, attempt consumption or interruption recovery.
+Fix the reported issue and repeat the original command. Neither workflow
+command prompts for approval, invokes sudo or installs host packages.
+
+After an interrupted VERIFY with `RECOVERY_PENDING`, wait for the old
+runner to exit and use `grind run --conf out/grind.toml`. Recovery reconciles
+the interrupted attempt before starting fresh verification from check zero.
+For stopped work follow the recovery hint, keeping any prompt or selection
+arguments it requires. The next eligible coding attempt can request a probe.
+
+To bypass development checks temporarily, use the suitable form below.
+
+```bash
+grind run --conf out/grind.toml --skip-coding-host-checks
+grind resume --pr PR-001 --conf out/grind.toml --skip-coding-host-checks
+```
+
+The bypass covers only the current invocation. It skips probe setup checks
+and requests while preserving prior evidence and every mandatory VERIFY gate.
 
 ## How the managed guest is built
 
@@ -125,14 +212,13 @@ the workflow stops without trying to install anything mid-run.
 ## How CI checks the probe VM
 
 The `coding-guest-kvm` job runs on its own disposable Ubuntu runner.
-It prepares the host twice to exercise idempotence, then runs
+It tests unattended setup, reuse, automatic selection and revocation with closed stdin using
 `scripts/qualify-coding-guest.py` with a private, empty cache. It requires
 real hardware acceleration, a verified Ubuntu image, rootless Podman
 and the pinned public fixture image. Missing prerequisites fail the job.
 On the disposable CI host the qualification process runs under the original
 non-root UID with the KVM device group and no new privileges. This avoids
-relying on a temporary ACL across multiple launches. The workflow leaves
-the account's group memberships and global device permissions unchanged.
+relying on a temporary ACL across multiple launches. The runner is discarded after qualification.
 
 The controller boots two fresh offline snapshots from one verified image.
 A controlled refusal must return a valid failure report. After the test
@@ -144,154 +230,9 @@ in the guest home on the first run must be absent on the second.
 This test covers the VM and result collection used for coding probes.
 It does not require a model account or the planned coding sandbox.
 A successful CI run cannot qualify the operator's own host. Use
-`grind explain -c coding-host-check -d` to inspect local prerequisites.
+`grind explain -c coding-host-checks -d` to inspect local prerequisites.
 
-## Optional custom guest
 
-Use a trusted Codegrinder checkout on a patched x86-64 Linux host. The
-non-root runner needs read/write access to `/dev/kvm` and QEMU with seccomp
-support. On WSL, check that KVM is available to this distribution before
-preparing a guest. Without it, leave the option off. There is no fallback
-to native execution, a container socket or software emulation.
-
-For a manually prepared image the example builder uses Ubuntu 24.04, QEMU system emulation with KVM,
-`qemu-img` and `cloud-localds`. On Ubuntu the host packages are
-`qemu-system-x86`, `qemu-utils` and `cloud-image-utils`. Supply a trusted
-Ubuntu Noble amd64 QCOW2 cloud image and the checksum from its independently
-verified signed release manifest. Keep the files outside the project and
-workflow state. Allow for a sparse 10 GiB guest disk, up to 2 GiB of
-temporary disk growth per run, 4 GiB of guest RAM and host overhead.
-Only one development VM runs at a time.
-
-From the Codegrinder checkout, set `BASE` and `SHA256` to the verified image
-path and digest. Set `PROBE_IMAGE` to the fully qualified public image
-reference including its `@sha256` digest from the project. Repeat
-`--preload` for each required container image, or omit it for a check that
-needs none.
-
-```bash
-test -r /dev/kvm && test -w /dev/kvm
-store="$HOME/.config/codegrinder/guests"
-install -d -m 700 "$store"
-uv run --locked python scripts/build_host_check_vm.py \
-  "$BASE" "$SHA256" "$store/probe.raw" --preload "$PROBE_IMAGE"
-```
-
-The provisioning boot has network access to install packages and cache
-public images for the guest user. It receives no project files. The
-builder then boots a disposable offline snapshot, checks the unprivileged
-account, read-only source, absence of external interfaces and rootless
-Podman, and checks the base image digest again. It publishes a new file
-only after success. Review the reported Podman version. A custom trusted
-guest can supply other pinned prerequisites using the same guest protocol.
-Rebuild into a new file and review the new digest when dependencies change.
-
-## Authorize one PR
-
-Create a separate, operator-controlled policy outside the managed checkout
-and state directory. Use a private directory and mode 0600 for the policy.
-For a custom guest the image must be a read-only regular raw file owned by the user or root,
-at most 16 GiB, with a matching SHA-256. Symlink paths are refused.
-Keep policy files, the runner installation and guest images outside agent
-write access. Like other native adapters, this feature assumes a trusted
-operator account and runner. It adds no OS sandbox to the coding agent itself.
-
-For this example the roadmap contains the following ordered checks.
-
-```markdown
-### Checks
-- python3 -m unittest discover
-- host-only: python3 tests/probe.py --runtime podman
-```
-
-Save the following TOML as `$HOME/.config/codegrinder/probe.toml`.
-Use the selected PR's exact values. Set `preload` to the public digest-pinned
-images needed offline or leave it empty. Set `allow_install = true` only
-to authorize the fixed host setup actions described above. It defaults to
-false for an external policy. When false the runner checks prerequisites
-and directs you to setup if anything is missing.
-
-```toml
-pr_id = "PR-001"
-guest = "managed"
-allow_install = true
-preload = []
-sources = ["tests/probe.py", "tests/helpers"]
-max_requests = 4
-timeout_seconds = 480
-total_seconds = 1200
-
-[[checks]]
-index = 1
-command = "python3 tests/probe.py --runtime podman"
-repeatable = true
-```
-
-For a custom guest replace `guest` and `preload` with the builder's
-`image` and `image_sha256` lines. Existing external policies remain valid.
-Enabling installation for a custom guest covers only QEMU and KVM access.
-
-Indices start at zero and count **every** roadmap check. Copy the exact
-decoded command without the `host-only: ` marker. Add a distinct
-`[[checks]]` entry for each approved command, up to eight. Approval is
-specific to the PR, index, command and repeatability. Review the check's
-side effects and resource bounds first. A roadmap declaration alone
-grants no development access. Never put secrets in a command, source
-selection or report.
-
-`sources` lists literal repository-relative files or directories. Include
-all required imports and non-secret data. Only tracked and non-ignored new
-files under those roots are copied, including current edits. No globbing,
-links, Git history, devices or checkout mount. Review the selected roots
-for sensitive data, including tracked files. The copy is limited to 20,000
-files and 128 MiB of contents. The script must use guest scratch space for
-writes and return the [version 1 result protocol](ARCHITECTURE.md#deterministic-verification-no-automatic-blaming-of-the-code).
-Legacy exit-only commands are unsuitable. If it emits `cases.json`, the
-array at `cases` must contain exactly one `cleanup` case with status
-`PASS`. A passing summary requires passing cases.
-
-| Optional positive integer | Default | Maximum | Scope |
-| --- | ---: | ---: | --- |
-| `max_requests` | 4 | 8 | All approved indices combined per coding attempt |
-| `timeout_seconds` | 480 | 600 | Each request, capped by the roadmap command timeout |
-| `total_seconds` | 1200 | 1800 | Combined development runs for the attempt |
-
-All turns and checks share the original coding timeout. A new request
-cannot extend the deadline or replenish the step attempt budget.
-
-## Start or continue work
-
-Use the original project checkout, configuration and required CLI overrides.
-Check the saved stage first. Never start a second runner or copy or modify
-the journal. An active runner cannot reload the option.
-
-```bash
-policy="$HOME/.config/codegrinder/probe.toml"
-grind explain -c state -d --conf out/grind.toml
-grind run --conf out/grind.toml --coding-host-checks "$policy"
-```
-
-After an interrupted VERIFY with `RECOVERY_PENDING`, let the previous
-runner exit and use ordinary `grind run` with the desired option. Omit
-`--pr` and `--force`. Recovery reconciles the saved attempt before a new
-VERIFY starts at check zero. The guest is only used if coding requests it.
-
-An ordinary `REPLAN` or pending `CODE_FIXUP` after a negative VERIFY
-continues through `run`. The next eligible coding attempt receives the
-policy. If the saved stage is VERIFY, the required checks still run first.
-If the recovery hint specifically calls for `resume`, append the same
-option to the indicated command, retaining any required correction or other
-options. An eligible unhandled environment stop can use prompt-free
-`grind resume --pr PR-001 --conf out/grind.toml --coding-host-checks "$policy"`.
-This still runs read-only BLOCKER first. An operator-required decision
-retains its existing restrictions. An exhausted attempt budget, changed
-roadmap, missing evidence or suspended parent remains subject to normal
-admission. Do not use `--force`.
-
-The flag applies only to the named PR during this invocation. It is never
-inherited by later invocations or other PRs. The audit keeps the policy
-used for that attempt. Re-supply the flag to opt in again. No TOML or
-roadmap fingerprint changes are needed.
 
 ## What happens during a coding attempt
 
@@ -332,12 +273,12 @@ event or the saved `development_stop` field before retrying.
 | `HOST_CHECK_SIGNATURE_INVALID` or `HOST_CHECK_SIGNER_MISMATCH` | Verify access to the Ubuntu release manifest and signing key. Keep signature verification enabled. |
 | `HOST_CHECK_GUEST_BOOTSTRAP_FAILED` | The provisioning boot did not finish installing tools and pulling approved images. Check network access, available space and public digest pins. |
 | `HOST_CHECK_GUEST_SMOKE_INCOMPLETE` or `HOST_CHECK_GUEST_SMOKE_FAILED` | Check the approved image names, offline lookup, guest user and rootless Podman requirements. The guest was never published. |
-| `HOST_CHECK_KVM_ACCESS_UNAVAILABLE` | Check `grind explain -c coding-host-check -d` as the runner user. If a temporary device permission disappears between launches, arrange stable KVM group access for that account. |
+| `HOST_CHECK_KVM_ACCESS_UNAVAILABLE` | Check `grind explain -c coding-host-checks -d` as the runner user. If a temporary device permission disappears between launches, arrange stable KVM group access for that account. |
 | `HOST_CHECK_SETUP_TIMEOUT` | Check the remaining coding deadline and the last reported boot observations. A stop at `packages` or `pull` calls for checking guest access to package servers or the registry. |
 
 If preparation failed before any check ran, use ordinary `grind run`
 after fixing the reported problem. Keep the
-worktree, saved evidence and policy. Normal recovery checks still apply,
+worktree and saved evidence. Normal recovery checks still apply,
 including replanning partial edits. This path cannot retry a check with
 unresolved cleanup or discard an actual development result.
 
@@ -357,7 +298,6 @@ automatic native rerun occurs. Check `development_stop` in the attempt
 journal and the latest recovery hint. A clean, admitted
 `CODING_HOST_CHECK_STOPPED` permits explicit corrected planning with
 `grind resume --pr PR-001 --conf out/grind.toml --prompt-file correction.md`.
-Reauthorize the policy only after resolving the issue. Disabling the flag
-cannot erase the stop. An incomplete request, uncertain process or cleanup,
+Skipping probes cannot erase the stop. An incomplete request, uncertain process or cleanup,
 changed candidate or mismatched evidence requires manual reconciliation.
 Never delete receipts or edit state to force a retry.

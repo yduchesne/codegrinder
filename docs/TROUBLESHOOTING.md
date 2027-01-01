@@ -793,28 +793,20 @@ and [Restart and crash recovery](ARCHITECTURE.md#restart-and-crash-recovery).
 
 ## Get earlier feedback on a repeated host-only failure
 
-If a repeatable offline probe keeps failing late in VERIFY, follow the
-[development check setup](CODING_HOST_CHECKS.md). You can enable the
-policy at the next eligible coding attempt on an existing branch. Keep
-the original checkout and roadmap. A saved negative VERIFY in REPLAN or
-CODE_FIXUP uses ordinary `grind run` with the option. A STOPPED workflow
-still follows its own recovery hint.
-
-Run `grind explain -c coding-host-check -d` to inspect the host.
-For `HOST_CHECK_ADMIN_AUTH_REQUIRED` or `HOST_CHECK_ADMIN_APPROVAL_REQUIRED`,
-run `grind setup --coding-host-check` from a terminal as the normal user,
-then retry the original command. Only setup can ask for a sudo password.
-A permission refusal at startup preserves the saved workflow. If sudo is
-unavailable or denied, ask a host administrator to provide the dependencies.
+Use `grind explain -c coding-host-checks -d` to inspect authorization and
+local readiness. Run `grind setup --coding-host-checks` in the original
+checkout to grant authorization or repair missing tools. For
+`HOST_CHECK_ADMIN_AUTH_REQUIRED`, run setup from a terminal as the normal
+user or have an administrator prepare the host. Only setup can ask for sudo.
 For `HOST_CHECK_KVM_DEVICE_MISSING` or `HOST_CHECK_KVM_API_UNAVAILABLE`,
-check virtualization support on the physical host or hypervisor first.
-For `CODING_HOST_SETUP_FAILED`, correct the reported guest preparation
-problem and use ordinary `run` with the same policy and saved worktree.
+check host virtualization support. For a preflight refusal follow the
+[development check guide](CODING_HOST_CHECKS.md) and retry the original
+command. `--skip-coding-host-checks` bypasses probes once while keeping all
+VERIFY gates and prior evidence. It cannot clear a recorded stop.
 
-`HOST_CHECK_KVM_REQUIRED` means the non-root runner needs a supported
-Linux host, QEMU and access to KVM. `HOST_CHECK_DECLARATION_MISMATCH`
-means the policy and pinned PR disagree. Check the zero-based index and
-decoded command. Never change the roadmap to match an unreviewed policy.
+For `CODING_HOST_SETUP_FAILED`, correct the guest preparation problem and
+use ordinary `run` with the same checkout and saved worktree.
+
 For `CODING_HOST_CHECK_STOPPED`, inspect the development receipts before
 requesting corrected planning. `RECOVERY_DEVELOPMENT_CHECK_UNPROVEN`
 requires reconciliation of interrupted execution or evidence. The

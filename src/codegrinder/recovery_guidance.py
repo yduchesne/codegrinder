@@ -51,7 +51,7 @@ class RecoveryHint:
 
     def command(self, options: tuple[str, ...] = ()) -> str | None:
         if self.action == "setup":
-            return "grind setup --coding-host-check"
+            return "grind setup --coding-host-checks"
         if self.action == "run":
             args = ["grind", "run"]
         elif self.action == "budget" and self.pid is not None:
@@ -79,7 +79,7 @@ class RecoveryHint:
             lines.append("  Saved effective fixture requirements: " + ", ".join(self.fixture_effective))
         command = self.command(options)
         if self.action == "setup":
-            return [*lines, f"  Recommended command: {command}", "  Inspect: grind explain -c coding-host-check -d"]
+            return [*lines, f"  Recommended command: {command}", "  Inspect: grind explain -c coding-host-checks -d"]
         if command is not None:
             lines.extend([f"  Recommended command: {command}",
                           "  Advisory guidance only: live admission, the runner lock and saved evidence checks remain authoritative.",
@@ -282,7 +282,7 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
         if entry["execution"].get("development_stop"):
             return RecoveryHint("coding", "CODING_OPERATOR_CORRECTION_REQUIRED",
                                 "Inspect the development request and guest receipts. Resolve the stop and supply "
-                                "scoped planning instructions. Reauthorize the policy only if still appropriate.",
+                                "scoped planning instructions. Inspect grind explain -c coding-host-checks -d.",
                                 pid, stage, "PENDING (explicit correction and live evidence required)")
         return RecoveryHint("coding", "CODING_OPERATOR_CORRECTION_REQUIRED",
                             "Inspect the terminal failure. Resolve provider restrictions through the authorized "
@@ -293,7 +293,7 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
         if entry["execution"].get("reason_code") == "CODING_HOST_SETUP_FAILED":
             return RecoveryHint("run", "CODING_RECOVERY_PENDING",
                                 "Guest preparation failed before the check ran. Resolve the reported prerequisite and "
-                                "run again with the original host check option. For host setup use grind setup --coding-host-check.",
+                                "retry the original command. For host setup use grind setup --coding-host-checks.",
                                 pid, stage, "PENDING (live admission required)")
         message = ("After resolving the coding failure, run again. Preserve the worktree and state. "
                    "Codegrinder retries coding against the same plan or replans partial edits.")
@@ -540,7 +540,7 @@ def infer_resume_pr(state: dict | None, *, ci: bool = False) -> str:
 
 def rejected_command(hint: RecoveryHint, code: str, requested: str) -> RecoveryHint:
     """Explain refusals without advertising an action the same live check rejected."""
-    if code in ("HOST_CHECK_ADMIN_AUTH_REQUIRED", "HOST_CHECK_ADMIN_APPROVAL_REQUIRED",
+    if code.startswith("HOST_CHECK_AUTHORIZATION_") or code in ("HOST_CHECK_PREFLIGHT_FAILED", "HOST_CHECK_ADMIN_AUTH_REQUIRED", "HOST_CHECK_ADMIN_APPROVAL_REQUIRED",
                 "HOST_CHECK_HOST_INSTALL_FAILED", "HOST_CHECK_SUDO_UNAVAILABLE"):
         return RecoveryHint("setup", code, "Prepare the KVM host as the normal user, then retry the original "
                             "command with its options. The workflow has not advanced.")

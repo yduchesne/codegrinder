@@ -56,7 +56,7 @@ CATEGORY_DESCRIPTIONS = {
     "prompts": "Prompt layout, resolution and aggregation order.",
     "state": "Local state directory, checkpoints and execution artifacts.",
     "fixtures": "Fixture declarations, selections, recorded lifecycle evidence and advisory recovery.",
-    "coding-host-check": "Local KVM access and managed development guest prerequisites.",
+    "coding-host-checks": "Repository authorization, local KVM access and managed guest prerequisites.",
 }
 MAX_ROADMAP_BYTES = 16 * 1024 * 1024
 MAX_PR_ROWS = 1000
@@ -1210,8 +1210,30 @@ def _fixtures_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[s
 
 
 def _coding_host_check_category(snapshot: DiagnosticSnapshot, *, details: bool) -> list[str]:
-    from .host_check_deps import readiness
-    return readiness(details=details)
+    from . import host_check_deps, host_check_proposal, managed_guest, probe_authorization as auth
+
+    lines = host_check_deps.readiness(details=details)
+    config = snapshot.roadmap_input.config
+    if config:
+        targets = host_check_proposal.pending(config["prs"], snapshot.entries)
+        lines.append(f"  Outstanding PRs with eligible checks: {len(targets)}")
+        if details:
+            lines.extend(f"    {pr['id']}" for pr in targets[:MAX_PR_ROWS])
+    if snapshot.repo is None:
+        lines.append("  Repository authorization  N/A (outside a checkout)")
+        return lines
+    try:
+        status = auth.status(snapshot.repo)
+        lines.append("  Repository authorization  " + status)
+        if details:
+            lines.append(f"    {auth.location(snapshot.repo)}")
+        if status != "AUTHORIZED":
+            lines.append("  WARNING Authorize this checkout with " + auth.SETUP + ".")
+        managed_guest.check_resources(snapshot.repo)
+        lines.append("  Guest cache and memory  READY for runtime")
+    except (OSError, ValueError, RuntimeError) as exc:
+        lines.append(f"  WARNING {exc}. Inspect local state and cache permissions, then run {auth.SETUP}.")
+    return lines
 
 
 _RENDERERS = {
@@ -1220,7 +1242,7 @@ _RENDERERS = {
     "prompts": _prompts_category,
     "state": _state_category,
     "fixtures": _fixtures_category,
-    "coding-host-check": _coding_host_check_category,
+    "coding-host-checks": _coding_host_check_category,
 }
 
 
@@ -1235,6 +1257,7 @@ def explain(
     if all_categories and categories:
         raise ValueError("EXPLAIN_SELECTION_CONFLICT: --all and --category are mutually exclusive")
     selected = tuple(CATEGORY_DESCRIPTIONS) if all_categories else tuple(dict.fromkeys(categories or ()))
+    selected = tuple(dict.fromkeys("coding-host-checks" if c == "coding-host-check" else c for c in selected))
     if any(category not in CATEGORY_DESCRIPTIONS for category in selected):
         raise ValueError("EXPLAIN_CATEGORY_INVALID: expected " + ", ".join(CATEGORY_DESCRIPTIONS))
     snapshot = DiagnosticSnapshot(
@@ -1247,6 +1270,13 @@ def explain(
     if not selected or all_categories:
         overview = _overview(snapshot, details=details)
         overview[1:1] = _recovery_summary(snapshot, full=True)
+        if not all_categories and snapshot.roadmap_input.config:
+            from . import host_check_proposal, probe_authorization as auth
+            if host_check_proposal.pending(snapshot.roadmap_input.config["prs"], snapshot.entries):
+                checks = _coding_host_check_category(snapshot, details=details)
+                if any("WARNING" in line for line in checks):
+                    overview.append(f"  WARNING {auth.WARNING} Run {auth.SETUP}. "
+                                    "Inspect with grind explain -c coding-host-checks -d.")
         sections.append(overview)
         shown_recovery = True
     for category in selected:

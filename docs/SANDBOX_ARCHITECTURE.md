@@ -447,11 +447,13 @@ can open `/dev/kvm`, the sandboxed agent must be unable to open it,
 control QEMU, write the guest cache, manage host containers or request
 arbitrary host commands.
 
-1. At startup the trusted controller checks the selected policy, supported
-   combination, exact repeatable declarations and any fixture conflicts.
-   Host preparation requires explicit installation authority. Only the
-   separate `grind setup --coding-host-check` command can ask for sudo
-   authentication. No agent request grants permission to install tools.
+1. At startup the trusted controller checks checkout authorization, eligible
+   declarations, the supported combination and any fixture conflicts.
+   Keep the grant and cache outside both workloads. Only the operator's
+   `grind setup --coding-host-checks` may install tools or invoke sudo.
+   The sandbox must be unable to authorize itself. Preserve one-invocation
+   bypass and revocation without weakening independent VERIFY.
+
 2. In CODE or CODE_FIXUP, accept only a verified terminal request for an
    approved index. The SandboxManager establishes workload quiescence
    before collection. The WorkspaceManager validates the entire candidate

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import fcntl
+import grp
 import os
 import platform
+import pwd
 from pathlib import Path
 import stat
 import subprocess
@@ -79,7 +81,7 @@ def install_plan(missing: list[str]) -> list[list[str]]:
 
 
 def confirm(message: str) -> bool:
-    """Require a terminal for review of a proposed development policy."""
+    """Request repository authorization only from a terminal."""
     if not (sys.stdin.isatty() and sys.stderr.isatty()):
         return False
     print(message, file=sys.stderr)
@@ -120,7 +122,7 @@ def _device() -> bool:
 
 def readiness(*, details: bool) -> list[str]:
     """Check the same host capabilities as setup, without installing or executing tools."""
-    lines = ["Coding host check diagnostics (coding-host-check)"]
+    lines = ["Coding host check diagnostics (coding-host-checks)"]
     try:
         device = "READY" if _device() else "MISSING read/write access"
     except vm.CheckRefused as exc:
@@ -137,7 +139,7 @@ def readiness(*, details: bool) -> list[str]:
     if ready:
         lines.append("  READY for managed guest preparation.")
     else:
-        lines.append("  WARNING Missing or inaccessible host prerequisites. Run grind setup --coding-host-check.")
+        lines.append("  WARNING Missing or inaccessible host prerequisites. Run grind setup --coding-host-checks.")
         if device.startswith("HOST_CHECK_KVM_"):
             lines.append("  Use a non-root account on x86-64 Linux with virtualization exposed by the host.")
     if details:
@@ -145,7 +147,7 @@ def readiness(*, details: bool) -> list[str]:
     return lines
 
 
-RETRY = ("Run grind setup --coding-host-check in a terminal with administrator authorization, "
+RETRY = ("Run grind setup --coding-host-checks in a terminal with administrator authorization, "
          "then retry the original command with the same options.")
 
 
@@ -158,7 +160,11 @@ def _admin(argv: list[str], deadline: float, *, interactive: bool) -> None:
         print("KVM setup needs administrator privileges for " + " ".join(argv)
               + ". sudo may request authentication now.", file=sys.stderr, flush=True)
     try:
-        result = subprocess.run(["/usr/bin/sudo", *flags, "--", *argv], cwd="/", env=ALLOWED_HOST,
+        # Disable debconf and interactive restart questions inside sudo's sanitized environment.
+        environment = (["DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"]
+                       if argv[0] == "/usr/bin/apt-get" and "install" in argv else [])
+        result = subprocess.run(["/usr/bin/sudo", *flags, "--", *environment, *argv], cwd="/", env=ALLOWED_HOST,
+                                start_new_session=not terminal,
                                 timeout=seconds_left(deadline, 900), stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
         raise vm.CheckRefused("HOST_CHECK_HOST_INSTALL_FAILED: Could not prepare KVM. " + RETRY) from exc
@@ -172,27 +178,50 @@ def _admin(argv: list[str], deadline: float, *, interactive: bool) -> None:
                           + " ".join(argv) + ". Check sudo policy and package availability. " + RETRY)
 
 
-def startup(roles: tuple[str, ...], deadline: float, *, allow_install: bool) -> None:
-    """Workflow startup must never ask for administrator credentials."""
-    _prepare(roles, deadline, allow_install=allow_install, interactive=False)
+def validate(roles: tuple[str, ...]) -> None:
+    if not _device():
+        raise vm.CheckRefused("HOST_CHECK_KVM_ACCESS_UNAVAILABLE: Grant the runner read/write access to /dev/kvm. "
+                              "If device ACLs reset, arrange stable KVM group access and start a new login session.")
+    missing = [_LABELS[role] for role in roles if tool(role) is None]
+    if missing:
+        raise vm.CheckRefused("HOST_CHECK_PREREQUISITE_UNAVAILABLE: Missing " + ", ".join(missing) + ". " + RETRY)
+    vm.preflight()
 
 
-def setup(roles: tuple[str, ...]) -> None:
-    """The dedicated setup command is the only entry point for interactive sudo."""
-    _prepare(roles, time.monotonic() + 1800, allow_install=True, interactive=True)
+def _membership() -> list[str] | None:
+    """Only the calling account and the standard device-owning group are eligible."""
+    try:
+        device = Path("/dev/kvm").lstat()
+        group = grp.getgrnam("kvm")
+        user = pwd.getpwuid(os.getuid())
+        if (device.st_gid == group.gr_gid and device.st_mode & 0o060 == 0o060
+                and group.gr_gid not in os.getgrouplist(user.pw_name, user.pw_gid)
+                and executable("/usr/sbin/usermod")):
+            return ["/usr/sbin/usermod", "-aG", "kvm", "--", user.pw_name]
+    except (OSError, KeyError):
+        pass
+    return None
 
 
-def _prepare(roles: tuple[str, ...], deadline: float, *, allow_install: bool, interactive: bool) -> None:
+def plan(*, no_install: bool) -> list[list[str]]:
+    if no_install:
+        validate(HOST_TOOLS)
+        return []
     grant = not _device()
-    needed = (*roles, "acl") if grant else roles
-    missing = [role for role in needed if tool(role) is None]
-    if (missing or grant) and not allow_install:
-        raise vm.CheckRefused("HOST_CHECK_ADMIN_APPROVAL_REQUIRED: Missing KVM prerequisites. "
-                              "The policy does not authorize automatic host changes. " + RETRY)
-    actions = install_plan(missing)
+    needed = (*HOST_TOOLS, "acl") if grant else HOST_TOOLS
+    actions = install_plan([role for role in needed if tool(role) is None])
     if grant:
-        # Grant only the calling UID access for this device's lifetime. Preserve the ACL mask.
+        membership = _membership()
+        if membership:
+            actions.append(membership)
+        # A fresh login is required for group changes. Bridge this session with a UID-only ACL.
         actions.append(["/usr/bin/setfacl", "-n", "-m", f"u:{os.getuid()}:rw", "/dev/kvm"])
+    return actions
+
+
+def setup(actions: list[list[str]], *, interactive: bool) -> None:
+    """Only repository setup may run the fixed administration plan."""
+    deadline = time.monotonic() + 1800
     if actions:
         if not executable("/usr/bin/sudo"):
             raise vm.CheckRefused("HOST_CHECK_SUDO_UNAVAILABLE: Missing KVM prerequisites require sudo. "
@@ -203,7 +232,9 @@ def _prepare(roles: tuple[str, ...], deadline: float, *, allow_install: bool, in
         for argv in actions:
             if argv[0] == "/usr/bin/setfacl" and _device():
                 continue
+            if argv[0] == "/usr/sbin/usermod" and (_device() or _membership() != argv):
+                continue
             _admin(argv, deadline, interactive=interactive)
-    if not _device() or any(tool(role) is None for role in roles):
-        raise vm.CheckRefused("HOST_CHECK_PREREQUISITE_UNAVAILABLE")
-    vm.preflight()
+            if argv[0] == "/usr/sbin/usermod":
+                print("Start a new login session to activate persistent kvm group access.", file=sys.stderr)
+    validate(HOST_TOOLS)

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from .engine import DefaultOrchestrator, StopWorkflow, single_runner
-from . import coding_host_checks
+from . import probe_authorization
 from .interfaces import Orchestrator, WorkflowContext
 from .config import load_config, ConfigurationError
 from .merge_policy import MERGE_MODES
@@ -60,8 +60,14 @@ def parser() -> argparse.ArgumentParser:
     setup = commands.add_parser("setup", help="Prepare optional host tools outside a workflow",
                                  description="Install missing development VM tools and check KVM access. "
                                              "Only this command can ask for a sudo password.")
-    setup.add_argument("--coding-host-check", action="store_true", required=True,
-                       help="Prepare the KVM host for managed coding checks. No project or guest build required.")
+    operation = setup.add_mutually_exclusive_group(required=True)
+    operation.add_argument("--coding-host-checks", "--coding-host-check", action="store_true",
+                           help="Authorize this checkout and prepare missing host tools. No guest build.")
+    operation.add_argument("--revoke-coding-host-checks", action="store_true",
+                           help="Remove this checkout's authorization, keeping tools and workflow state.")
+    setup.add_argument("--yes", action="store_true", help="Authorize without prompts. Only use noninteractive sudo.")
+    setup.add_argument("--no-install", action="store_true",
+                       help="Validate preinstalled prerequisites. Never install, change device access or use sudo.")
     init = commands.add_parser(
         "init", help="Seed a project with default configuration, prompts and authoring guide",
         description="Create missing configuration, prompts and authoring guide without replacing existing files.",
@@ -97,10 +103,8 @@ def parser() -> argparse.ArgumentParser:
     )
     for command in (run, resume):
         command.add_argument(
-            "--coding-host-checks", type=Path, nargs="?", const=True, metavar="POLICY",
-            help="Allow indexed development requests for one PR's repeatable host-only checks in an "
-                 "offline KVM guest. Supply an external policy or review a proposal at startup. "
-                 "Startup never prompts for sudo. See grind setup --coding-host-check. VERIFY still runs every check.",
+            "--skip-coding-host-checks", action="store_true",
+            help="Disable automatic offline coding probes for this invocation only. VERIFY still runs every check.",
         )
     resume.add_argument("--pr", metavar="PR_ID",
                         help="Exact stopped roadmap PR identifier (default: the unique eligible stopped PR)")
@@ -132,7 +136,7 @@ def parser() -> argparse.ArgumentParser:
     detail.add_argument("--merge-mode", choices=MERGE_MODES,
                         help="Inspect the effective policy for a run with this override")
     selection = detail.add_mutually_exclusive_group()
-    selection.add_argument("-c", "--category", action="append", choices=tuple(CATEGORY_DESCRIPTIONS),
+    selection.add_argument("-c", "--category", action="append", choices=(*CATEGORY_DESCRIPTIONS, "coding-host-check"),
                            metavar="CATEGORY", help="Select a diagnostic category (repeatable)")
     selection.add_argument("-a", "--all", action="store_true",
                            help="Display the overview and all diagnostic categories")
@@ -354,11 +358,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in ("run", "resume"):
             fixture_selection = normalize_cli_selection(getattr(args, "fixtures", None))
         if args.command == "setup":
-            from . import host_check_deps
             if args.conf is not None:
                 raise ConfigurationError("SETUP_CONF_UNSUPPORTED: setup is independent of project configuration")
-            host_check_deps.setup(host_check_deps.HOST_TOOLS)
-            print("KVM host prerequisites ready. Retry the original command as your normal user.")
+            if args.revoke_coding_host_checks and (args.yes or args.no_install):
+                raise ConfigurationError("SETUP_OPTIONS_INVALID: --yes and --no-install apply only to setup.")
+            os.umask(0o077)
+            probe_authorization.setup(_repo_root(), yes=args.yes, no_install=args.no_install,
+                                      revoke=args.revoke_coding_host_checks)
             return 0
         if args.command == "init":
             if args.conf is not None:
@@ -471,9 +477,8 @@ def main(argv: list[str] | None = None) -> int:
                 recovery_cli_options=recovery_options,
                 roadmap_resume_pr=args.pr if args.command == "resume" and not args.ci and not args.reconcile_base else None,
                 roadmap_decomposition=decomposition,
-                coding_host_checks=(coding_host_checks.load_policy(args.coding_host_checks, repo, state_dir)
-                                    if isinstance(args.coding_host_checks, Path) else None),
-                propose_coding_host_checks=args.coding_host_checks is True,
+                coding_host_scope=(() if args.pr is None or getattr(args, "reconcile_base", False) else (args.pr,)),
+                skip_coding_host_checks=args.skip_coding_host_checks,
             )
             orchestrator: Orchestrator = DefaultOrchestrator(
                 context=context, planner=planner, coder=coder, reviewer=reviewer,
