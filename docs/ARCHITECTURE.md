@@ -1768,17 +1768,28 @@ creation or child launch, captures and fsyncs each check baseline after its
 artifact directory exists and before the check, records the launch
 intent/started transitions durably, and captures the final after the check
 returns or handles failure without marking a check launched merely because a
-final capture ran. Normal and pending artifact validation bind an
-observation-bearing manifest to the current journal marker's workflow digest,
-nonce, PR, stage and attempt; a marked version-2 manifest must carry that
-matching observation, while a production caller explicitly without a marker
-requires observation-free legacy evidence. Generic legacy manifest reads
-remain available without inventing an admitted identity. Failed callback
-persistence terminates and reaps the child through the existing runner handler
-and returns an environment failure classification instead of PASS or a
-fabricated result. The worker does not expose the observation directory to the
-check subprocess and preserves the worker summary, per-check metadata, check
-protocol and classifications unchanged.
+final capture ran. The parent independently derives the admitted attempt
+identity from the journal marker before manifest publication and again
+immediately before worker launch, refuses any immutable identity change, and
+for marked attempts passes one bounded canonical internal launch-context
+argument containing version 1, that six-field identity and the SHA-256 digest of
+the initially published manifest bytes; marker-free attempts retain the
+observation-free one-path invocation only. The worker reads the bounded manifest
+bytes once, requires that initial digest before any artifact directory or check
+effect, requires a version-2 observation matching the admitted identity and
+top-level PR/attempt, refuses observation-bearing manifests in the legacy form
+and never downgrades a failed marked invocation, and may update observation
+check entries only after that admission check. Normal and pending artifact
+validation bind an observation-bearing manifest to the current journal
+marker's workflow digest, nonce, PR, stage and attempt; a marked version-2
+manifest must carry that matching observation, while a production caller
+explicitly without a marker requires observation-free legacy evidence. Generic
+legacy manifest reads remain available without inventing an admitted identity.
+Failed callback persistence terminates and reaps the child through the existing
+runner handler and returns an environment failure classification instead of
+PASS or a fabricated result. The worker does not expose the observation
+directory to the check subprocess and preserves the worker summary, per-check
+metadata, check protocol and classifications unchanged.
 
 Under the live workflow runner lock, `RecoveryCoordinator` runs existing
 fixture reconciliation first and reconciles observations only for the current
@@ -1795,10 +1806,19 @@ do so only after the existing handler proves its process exited and any
 applicable fixture operation is cleaned. Recovery derives the selected
 worktree from `wt(pid)`, rejects any saved `record.worktree` conflict, and
 accepts a manifest worktree only when it equals that selected worktree and the
-manifest passes the shared PR/attempt/observation binding check; a conflicting
-or invalid manifest marks its configured check slots with a fixed conflict and
-never supplies a scan target or launch proof. Check targets are built from the
-selected worktree plus the deterministic check artifact directory. After
+manifest passes the shared PR/attempt/observation binding check. A present
+manifest is validated before any observation merge or directory assignment:
+symlinks, unreadable, oversized, malformed or non-object content, a non-v2
+layout, invalid timeout or redaction types, a non-deterministic result path, or
+a roster that is not exactly the ordered configured `_fixture_check_entries`
+shape is `EVIDENCE_INVALID`; well-formed foreign identity is
+`IDENTITY_INVALID`; a well-formed selected-worktree conflict is
+`TARGET_MISMATCH`. A conflicting or invalid present manifest marks every
+configured check slot plus valid bounded marker and directory-discovered slots
+with the fixed conflict after slot discovery and never supplies a launch proof,
+pin, directory, worktree, final or comparison; a genuinely absent manifest
+retains the fixture-free marker-owned behavior. Check targets are built from
+the selected worktree plus the deterministic check artifact directory. After
 validating a baseline and its pin, reconciliation compares the baseline's
 complete canonical targets with the independently built targets before reading
 any final branch, and validates saved normal or recovery final targets before

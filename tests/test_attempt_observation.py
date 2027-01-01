@@ -2170,10 +2170,15 @@ def _worker_manifest_case(tmp_path, monkeypatch, *, commands):
     folder = state / "artifacts" / "P1" / f"verify-{attempt_id}"
     folder.mkdir(parents=True, mode=0o700)
     folder.chmod(0o700)
+    from codegrinder import fixture_verify
+
     manifest_path = folder / "checks.json"
+    marker = attempt_observation.new_marker(state)
     observation = attempt_observation.manifest_observation_identity(
-        state, attempt_observation.new_marker(state), pr_id="P1",
-        stage="VERIFY", attempt_id=attempt_id,
+        state, marker, pr_id="P1", stage="VERIFY", attempt_id=attempt_id,
+    )
+    identity = attempt_observation.identity_from_marker(
+        state, marker, pr_id="P1", stage="VERIFY", attempt_id=attempt_id,
     )
     checks = []
     for index, command in enumerate(commands):
@@ -2196,8 +2201,12 @@ def _worker_manifest_case(tmp_path, monkeypatch, *, commands):
         "observation": observation,
         "checks": checks,
     }
-    manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
-    monkeypatch.setattr(_sys, "argv", ["fixture_verify_worker", str(manifest_path)])
+    digest = fixture_verify.write_manifest(manifest_path, manifest)
+    context = fixture_verify.encode_worker_launch_context(identity, digest)
+    monkeypatch.setattr(
+        _sys, "argv",
+        ["fixture_verify_worker", str(manifest_path), context],
+    )
     evidence_dir = state / "attempt-observations" / "P1" / attempt_id
     return {
         "worker": worker,
@@ -2206,6 +2215,7 @@ def _worker_manifest_case(tmp_path, monkeypatch, *, commands):
         "folder": folder,
         "manifest_path": manifest_path,
         "observation": observation,
+        "identity": identity,
         "attempt_id": attempt_id,
         "evidence_dir": evidence_dir,
     }
@@ -2711,6 +2721,9 @@ def test_f3_check_consumer_out_of_range_foreign_and_conflicting_state(
                 {"kind": "CHECK_DIR", "path": str(check_dir)},
             ],
         )
+        configured_checks = orchestrator._fixture_check_entries(
+            "P1", orchestrator.config["prs"][0], attempt_id,
+        )
         if name == "foreign-manifest":
             manifest_observation = attempt_observation.manifest_observation_identity(
                 orchestrator.state_dir, record["attempt_observation"],
@@ -2726,10 +2739,7 @@ def test_f3_check_consumer_out_of_range_foreign_and_conflicting_state(
                 "result_path": str(artifact_folder / "result.json"),
                 "timeout_seconds": 10,
                 "redact_names": [],
-                "checks": [{
-                    "index": 0,
-                    "metadata_path": str(artifact_folder / "check-0.json"),
-                }],
+                "checks": configured_checks,
                 "observation": manifest_observation,
             }) + "\n", encoding="utf-8")
             with engine.single_runner(orchestrator.state_dir):
@@ -2761,10 +2771,7 @@ def test_f3_check_consumer_out_of_range_foreign_and_conflicting_state(
             "result_path": str(artifact_folder / "result.json"),
             "timeout_seconds": 10,
             "redact_names": [],
-            "checks": [{
-                "index": 0,
-                "metadata_path": str(artifact_folder / "check-0.json"),
-            }],
+            "checks": configured_checks,
             "observation": manifest_observation,
         }) + "\n", encoding="utf-8")
         updated = attempt_observation.set_check_entry(
@@ -3266,9 +3273,10 @@ def test_f1_engine_pending_validation_binds_marker_identity(
         "observation": observation,
         "checks": [check],
     }
-    fixture_verify.write_manifest(manifest_path, manifest)
+    manifest_digest = fixture_verify.write_manifest(manifest_path, manifest)
+    context = fixture_verify.encode_worker_launch_context(identity, manifest_digest)
     saved_argv = _sys.argv
-    _sys.argv = ["fixture_verify_worker", str(manifest_path)]
+    _sys.argv = ["fixture_verify_worker", str(manifest_path), context]
     try:
         assert worker.main() == 0
     finally:
@@ -3318,3 +3326,357 @@ def test_f1_engine_pending_validation_binds_marker_identity(
     assert orchestrator._admitted_verify_observation_identity(
         "P1", no_marker, attempt_id,
     ) is None
+
+
+# ---------------------------------------------------------------------------
+# FIXTURE-07-C fixup 7: present invalid recovery manifests fail closed.
+# ---------------------------------------------------------------------------
+
+
+def _f2_manifest_case(tmp_path, monkeypatch, *, marker_check=True,
+                      complete_attempt=True):
+    from codegrinder import fixture_verify
+    from codegrinder.recovery import process_identity
+
+    case = _f2_check_setup(tmp_path, monkeypatch)
+    if complete_attempt:
+        _f2_completed_attempt(case["orchestrator"], case["repo"])
+    exited = __import__("subprocess").Popen(["true"], start_new_session=True)
+    identity = process_identity(exited.pid)
+    exited.wait(timeout=10)
+    case["orchestrator"]._update_attempt(
+        "P1", launch_state="LAUNCHED", process=identity,
+    )
+    case["record"] = case["orchestrator"].entry("P1")["execution"]
+    baseline_pin, _ = attempt_observation.capture_and_write_snapshot(
+        case["orchestrator"].state_dir, case["check_identity"],
+        "check-0-baseline.json", "BASELINE", case["matching_targets"],
+    )
+    updated = _f2_pin_check(case, baseline_pin) if marker_check else case["record"]["attempt_observation"]
+    observation = attempt_observation.manifest_observation_identity(
+        case["orchestrator"].state_dir, updated, pr_id="P1",
+        stage="VERIFY", attempt_id=case["attempt_id"],
+    )
+    manifest = _f2_manifest(case, observation=observation)
+    if marker_check:
+        attempt_observation.update_manifest_observation_check(
+            case["manifest_path"], observation, manifest, index=0,
+            baseline_pin=baseline_pin, launched=True, launch_state="LAUNCHED",
+        )
+    fixture_verify.write_manifest(case["manifest_path"], manifest)
+    return case, manifest, baseline_pin, observation
+
+
+def _f2_tree_bytes(root: Path):
+    if not root.exists() and not root.is_symlink():
+        return None
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() or path.is_symlink()
+    }
+
+
+def _f2_admission_counts(case) -> tuple:
+    entry = case["orchestrator"].entry("P1")
+    return (
+        entry.get("attempt_counter"),
+        json.loads(json.dumps(entry.get("step_attempt_counts"))),
+        json.loads(json.dumps(entry.get("step_attempt_admissions"))),
+    )
+
+
+def test_f2_valid_manifest_recovers_once_and_reuses_on_second_restart(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    case_dir = tmp_path / "valid"
+    case_dir.mkdir()
+    case, _manifest, _baseline_pin, _observation = _f2_manifest_case(
+        case_dir, monkeypatch,
+    )
+    manifest_bytes = case["manifest_path"].read_bytes()
+    baseline_path = case["directory"] / "check-0-baseline.json"
+    baseline_bytes = baseline_path.read_bytes()
+    state_before = case["state_path"].read_bytes()
+    journal_before = case["journal_path"].read_bytes()
+    calls_before = len(fast_collectors)
+    _f2_reconcile(case)
+    final_path = case["directory"] / "check-0-recovery-final.json"
+    comparison_path = case["directory"] / "check-0-comparison.json"
+    assert final_path.is_file() and comparison_path.is_file()
+    assert len(fast_collectors) == calls_before + 2
+    assert case["manifest_path"].read_bytes() == manifest_bytes
+    assert baseline_path.read_bytes() == baseline_bytes
+    assert case["metadata_path"].read_bytes() == case["metadata_bytes"]
+    assert case["result_path"].read_bytes() == case["result_bytes"]
+    assert case["state_path"].read_bytes() == state_before
+    assert case["journal_path"].read_bytes() == journal_before
+    final_bytes = final_path.read_bytes()
+    comparison_bytes = comparison_path.read_bytes()
+    calls_after_first = len(fast_collectors)
+    _f2_reconcile(case)
+    assert len(fast_collectors) == calls_after_first
+    assert final_path.read_bytes() == final_bytes
+    assert comparison_path.read_bytes() == comparison_bytes
+    assert case["manifest_path"].read_bytes() == manifest_bytes
+
+
+def test_c32_scan_log_records_only_allowlisted_target_kinds():
+    import fixture_observation_child as child
+
+    secret = "/tmp/private-secret-token"
+    assert child._scan_log_line(None) == "SCAN:\n"
+    assert child._scan_log_line([{"kind": "WORKTREE", "path": secret}]) == (
+        "SCAN:WORKTREE\n"
+    )
+    line = child._scan_log_line([
+        {"kind": "CHECK_DIR", "path": secret},
+        {"kind": "WORKTREE", "path": secret},
+        {"kind": "SECRET_KIND", "path": secret},
+        {"kind": secret, "path": secret},
+        "not-a-target",
+    ])
+    assert line == "SCAN:WORKTREE,CHECK_DIR\n"
+    assert secret not in line
+
+
+def test_f2_invalid_manifest_preserves_attempt_recovery_without_check_scan(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    case_dir = tmp_path / "attempt-recovery-corrupt-check-manifest"
+    case_dir.mkdir()
+    case, _manifest, _baseline_pin, _observation = _f2_manifest_case(
+        case_dir, monkeypatch, complete_attempt=False,
+    )
+    manifest_path = case["manifest_path"]
+    corrupt_bytes = b"{corrupt-manifest\n"
+    manifest_path.write_bytes(corrupt_bytes)
+    manifest_path.chmod(0o600)
+    attempt_baseline_path = case["directory"] / "attempt-baseline.json"
+    attempt_baseline_bytes = attempt_baseline_path.read_bytes()
+    attempt_final_path = case["directory"] / "attempt-recovery-final.json"
+    attempt_comparison_path = case["directory"] / "attempt-comparison.json"
+    assert not (case["directory"] / "attempt-final.json").exists()
+    assert not attempt_final_path.exists()
+    assert not attempt_comparison_path.exists()
+    baseline_path = case["directory"] / "check-0-baseline.json"
+    baseline_bytes = baseline_path.read_bytes()
+    state_before = case["state_path"].read_bytes()
+    journal_before = case["journal_path"].read_bytes()
+    counts_before = _f2_admission_counts(case)
+    attempt_baseline, attempt_baseline_pin = attempt_observation.read_snapshot(
+        case["orchestrator"].state_dir, case["identity"],
+        "attempt-baseline.json",
+        expected_phases={attempt_observation.PHASE_BASELINE},
+    )
+    seen = _f2_track_raw_targets(monkeypatch)
+    calls_before = len(fast_collectors)
+    _f2_reconcile(case)
+    assert len(fast_collectors) == calls_before + 2
+    expected_targets = [{"kind": "WORKTREE", "path": str(case["repo"].root)}]
+    assert seen == [expected_targets]
+    assert attempt_final_path.is_file() and attempt_comparison_path.is_file()
+    attempt_final, attempt_final_pin = attempt_observation.read_snapshot(
+        case["orchestrator"].state_dir, case["identity"],
+        "attempt-recovery-final.json",
+        expected_phases={attempt_observation.PHASE_RECOVERY_FINAL},
+    )
+    assert attempt_observation.snapshot_targets_match(
+        attempt_final, expected_targets,
+    )
+    assert attempt_final["linux"]["targets"] == attempt_baseline["linux"]["targets"]
+    attempt_observation.read_comparison(
+        case["orchestrator"].state_dir, case["identity"],
+        "attempt-comparison.json", attempt_baseline, attempt_baseline_pin,
+        attempt_final, attempt_final_pin,
+    )
+    assert not (case["directory"] / "check-0-final.json").exists()
+    assert not (case["directory"] / "check-0-recovery-final.json").exists()
+    assert not (case["directory"] / "check-0-comparison.json").exists()
+    incomplete = attempt_observation.read_incomplete(
+        case["orchestrator"].state_dir, case["check_identity"],
+        "check-0-final.json",
+    )
+    assert incomplete is not None
+    assert incomplete["reason_code"] == "EVIDENCE_INVALID"
+    incomplete_path = case["directory"] / "check-0-final-incomplete.json"
+    incomplete_bytes = incomplete_path.read_bytes()
+    extra = (
+        (attempt_baseline_path, attempt_baseline_bytes),
+        (manifest_path, corrupt_bytes),
+    )
+    _f2_assert_preserved(
+        case, state_before=state_before, journal_before=journal_before,
+        baseline_before=baseline_bytes, extra_bytes=extra,
+    )
+    assert _f2_admission_counts(case) == counts_before
+    final_bytes = attempt_final_path.read_bytes()
+    comparison_bytes = attempt_comparison_path.read_bytes()
+    calls_after_first = len(fast_collectors)
+    seen_after_first = len(seen)
+    _f2_reconcile(case)
+    assert len(fast_collectors) == calls_after_first
+    assert len(seen) == seen_after_first
+    assert attempt_final_path.read_bytes() == final_bytes
+    assert attempt_comparison_path.read_bytes() == comparison_bytes
+    assert incomplete_path.read_bytes() == incomplete_bytes
+    assert manifest_path.read_bytes() == corrupt_bytes
+    assert not (case["directory"] / "check-0-final.json").exists()
+    assert not (case["directory"] / "check-0-recovery-final.json").exists()
+    assert not (case["directory"] / "check-0-comparison.json").exists()
+    _f2_assert_preserved(
+        case, state_before=state_before, journal_before=journal_before,
+        baseline_before=baseline_bytes, extra_bytes=extra,
+    )
+    assert _f2_admission_counts(case) == counts_before
+
+
+def test_f2_present_invalid_manifest_marks_configured_slots_incomplete(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    cases = (
+        "malformed-json",
+        "non-object",
+        "oversized",
+        "unreadable",
+        "symlink",
+        "missing-roster",
+        "short-roster",
+        "altered-command",
+        "altered-path",
+        "invalid-row",
+        "no-marker-entry",
+    )
+    for name in cases:
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        marker_check = name != "no-marker-entry"
+        case, manifest, _baseline_pin, _observation = _f2_manifest_case(
+            case_dir, monkeypatch, marker_check=marker_check,
+        )
+        manifest_path = case["manifest_path"]
+        valid_manifest = json.loads(json.dumps(manifest))
+        manifest_bytes = manifest_path.read_bytes()
+        manifest_kind = "bytes"
+        manifest_link = None
+        manifest_target = None
+        manifest_target_bytes = None
+
+        def rewrite(value: object) -> None:
+            manifest_path.write_text(
+                json.dumps(value) + "\n", encoding="utf-8",
+            )
+            manifest_path.chmod(0o600)
+
+        if name in ("malformed-json", "no-marker-entry"):
+            manifest_path.write_bytes(b"{not-json\n")
+            manifest_path.chmod(0o600)
+        elif name == "non-object":
+            manifest_path.write_bytes(b"[]\n")
+            manifest_path.chmod(0o600)
+        elif name == "oversized":
+            manifest_path.write_bytes(b"{" + b" " * (1024 * 1024 + 1))
+            manifest_path.chmod(0o600)
+        elif name == "unreadable":
+            manifest_kind = "unreadable"
+            manifest_path.chmod(0o000)
+        elif name == "symlink":
+            manifest_kind = "symlink"
+            manifest_target = case_dir / "foreign-manifest.json"
+            manifest_target.write_bytes(manifest_bytes)
+            manifest_target.chmod(0o600)
+            manifest_target_bytes = manifest_target.read_bytes()
+            manifest_path.unlink()
+            manifest_path.symlink_to(manifest_target)
+            manifest_link = os.readlink(manifest_path)
+        elif name == "missing-roster":
+            changed = json.loads(json.dumps(valid_manifest))
+            changed.pop("checks")
+            rewrite(changed)
+        elif name == "short-roster":
+            changed = json.loads(json.dumps(valid_manifest))
+            changed["checks"] = []
+            rewrite(changed)
+        elif name == "altered-command":
+            changed = json.loads(json.dumps(valid_manifest))
+            changed["checks"][0]["command"] = "false"
+            rewrite(changed)
+        elif name == "altered-path":
+            changed = json.loads(json.dumps(valid_manifest))
+            changed["checks"][0]["stderr_path"] = str(
+                case["artifact_folder"] / "other.stderr",
+            )
+            rewrite(changed)
+        else:
+            changed = json.loads(json.dumps(valid_manifest))
+            changed["checks"][0]["command"] = None
+            rewrite(changed)
+        if manifest_kind == "bytes":
+            manifest_expected = manifest_path.read_bytes()
+        elif manifest_kind == "unreadable":
+            manifest_expected = manifest_bytes
+
+        baseline_path = case["directory"] / "check-0-baseline.json"
+        baseline_bytes = baseline_path.read_bytes()
+        fixture_before = _f2_tree_bytes(case["orchestrator"].state_dir / "fixtures")
+        counts_before = _f2_admission_counts(case)
+        state_before = case["state_path"].read_bytes()
+        journal_before = case["journal_path"].read_bytes()
+        seen = _f2_track_raw_targets(monkeypatch)
+        calls_before = len(fast_collectors)
+        _f2_reconcile(case)
+        assert len(fast_collectors) == calls_before, name
+        assert not any(
+            str(case["check_dir"]) in [target.get("path") for target in batch]
+            for batch in seen
+        ), name
+        assert not (case["directory"] / "check-0-recovery-final.json").exists(), name
+        assert not (case["directory"] / "check-0-comparison.json").exists(), name
+        incomplete = attempt_observation.read_incomplete(
+            case["orchestrator"].state_dir, case["check_identity"],
+            "check-0-final.json",
+        )
+        assert incomplete is not None and incomplete["reason_code"] == "EVIDENCE_INVALID", name
+        incomplete_bytes = (
+            case["directory"] / "check-0-final-incomplete.json"
+        ).read_bytes()
+        assert baseline_path.read_bytes() == baseline_bytes, name
+        assert case["metadata_path"].read_bytes() == case["metadata_bytes"], name
+        assert case["result_path"].read_bytes() == case["result_bytes"], name
+        assert case["state_path"].read_bytes() == state_before, name
+        assert case["journal_path"].read_bytes() == journal_before, name
+        assert _f2_admission_counts(case) == counts_before, name
+        assert _f2_tree_bytes(
+            case["orchestrator"].state_dir / "fixtures",
+        ) == fixture_before, name
+
+        calls_after_first = len(fast_collectors)
+        _f2_reconcile(case)
+        assert len(fast_collectors) == calls_after_first, name
+        assert not (case["directory"] / "check-0-recovery-final.json").exists(), name
+        assert not (case["directory"] / "check-0-comparison.json").exists(), name
+        assert (
+            case["directory"] / "check-0-final-incomplete.json"
+        ).read_bytes() == incomplete_bytes, name
+        assert case["state_path"].read_bytes() == state_before, name
+        assert case["journal_path"].read_bytes() == journal_before, name
+        assert _f2_admission_counts(case) == counts_before, name
+
+        if manifest_kind == "bytes":
+            assert not manifest_path.is_symlink(), name
+            assert manifest_path.read_bytes() == manifest_expected, name
+        elif manifest_kind == "symlink":
+            assert manifest_path.is_symlink(), name
+            assert os.readlink(manifest_path) == manifest_link, name
+            assert manifest_target.read_bytes() == manifest_target_bytes, name
+        else:
+            assert not manifest_path.is_symlink(), name
+            assert manifest_path.stat().st_mode & 0o777 == 0, name
+            manifest_path.chmod(0o600)
+            try:
+                assert manifest_path.read_bytes() == manifest_expected, name
+            finally:
+                manifest_path.chmod(0o000)

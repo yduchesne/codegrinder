@@ -102,6 +102,7 @@ from test_fixture_verify_e2e import (
     _assert_public_phase_observations,
     _assert_public_publication_boundary,
     _assert_verified_coding_report,
+    _c32_pr_entry_snapshot,
     _extract_exact_cli_code,
     _helper_command_matches,
     _assert_owned_bucket_binding,
@@ -216,6 +217,102 @@ def _run(
         [sys.executable, str(path)], capture_output=True, text=True,
         env=child_environment, timeout=60, cwd=cwd,
     )
+
+
+def test_c32_pr_entry_projection_reads_parent_and_detects_isolated_changes(
+    tmp_path,
+):
+    case = tmp_path / "c32-projection"
+    state_dir = case / "state"
+    attempts_dir = state_dir / "attempts" / "P1"
+    attempts_dir.mkdir(parents=True)
+    attempt_id = "P1-00000003"
+    parent_counts = {"plan": 1, "code": 1, "verify": 0}
+    parent_admissions = [
+        {
+            "attempt_id": "P1-00000001", "stage": "PLAN",
+            "step": "plan", "number": 1,
+        },
+        {
+            "attempt_id": "P1-00000002", "stage": "CODE",
+            "step": "code", "number": 1,
+        },
+    ]
+    execution = {
+        "id": attempt_id,
+        "pr_id": "P1",
+        "stage": "VERIFY",
+        "status": "RUNNING",
+        "attempt_counter": 999,
+        "step_attempt_counts": {"plan": 42, "code": 42},
+        "step_attempt_admissions": [
+            {
+                "attempt_id": attempt_id, "stage": "VERIFY",
+                "step": "verify", "number": 999,
+            },
+        ],
+    }
+    state_path = state_dir / "state.json"
+    journal_path = attempts_dir / f"{attempt_id}.json"
+    state = {
+        "prs": {
+            "P1": {
+                "attempt_counter": 3,
+                "step_attempt_counts": parent_counts,
+                "step_attempt_admissions": parent_admissions,
+                "execution": execution,
+            },
+        },
+    }
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    journal_path.write_text(json.dumps({
+        "id": attempt_id,
+        "pr_id": "P1",
+        "stage": "VERIFY",
+        "status": "RUNNING",
+    }), encoding="utf-8")
+    execution_before = json.loads(json.dumps(execution))
+
+    def persisted_state() -> dict:
+        return json.loads(state_path.read_text(encoding="utf-8"))
+
+    original = _c32_pr_entry_snapshot(case, attempt_id)
+    assert original == (3, parent_counts, parent_admissions)
+    assert original != (
+        execution_before["attempt_counter"],
+        execution_before["step_attempt_counts"],
+        execution_before["step_attempt_admissions"],
+    )
+    # Returned values are deep copies; caller mutation does not leak back.
+    original[1]["plan"] = 123
+    original[2][0]["number"] = 123
+    assert _c32_pr_entry_snapshot(case, attempt_id) == (
+        3, parent_counts, parent_admissions,
+    )
+
+    persisted = persisted_state()
+    persisted["prs"]["P1"]["step_attempt_counts"]["verify"] = 1
+    state_path.write_text(json.dumps(persisted), encoding="utf-8")
+    changed_count = _c32_pr_entry_snapshot(case, attempt_id)
+    assert changed_count != (3, parent_counts, parent_admissions)
+    assert changed_count[0] == 3
+    assert changed_count[1] != parent_counts
+    assert changed_count[2] == parent_admissions
+    assert persisted_state()["prs"]["P1"]["execution"] == execution_before
+
+    persisted = persisted_state()
+    persisted["prs"]["P1"]["step_attempt_counts"] = dict(parent_counts)
+    persisted["prs"]["P1"]["step_attempt_admissions"][1]["number"] = 2
+    state_path.write_text(json.dumps(persisted), encoding="utf-8")
+    changed_admission = _c32_pr_entry_snapshot(case, attempt_id)
+    assert changed_admission != (3, parent_counts, parent_admissions)
+    assert changed_admission[0] == 3
+    assert changed_admission[1] == parent_counts
+    assert changed_admission[2] != parent_admissions
+    assert persisted_state()["prs"]["P1"]["execution"] == execution_before
+
+    with pytest.raises(AssertionError):
+        _c32_pr_entry_snapshot(case, "P1-00000004")
 
 
 class _BucketResponder:

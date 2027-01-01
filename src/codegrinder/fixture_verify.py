@@ -45,6 +45,8 @@ MAX_MANIFEST_BYTES = 1024 * 1024
 PENDING_KEY = "fixture_verify_pending_result"
 PENDING_VERSION = 1
 MAX_PENDING_RESULT_BYTES = 512 * 1024
+LAUNCH_CONTEXT_VERSION = 1
+MAX_LAUNCH_CONTEXT_BYTES = 2048
 CLASSIFICATIONS = frozenset({"PASS", "NEGATIVE", "ENVIRONMENT", "UNKNOWN"})
 _REASONS = frozenset({
     "CHECK_PASSED", "CHECK_FAILED", "COVERAGE_BELOW_THRESHOLD",
@@ -177,9 +179,111 @@ def _private_path(value: object, *, base: Path) -> Path:
     return path
 
 
-def write_manifest(path: Path, value: Mapping[str, Any]) -> None:
-    """Persist the secret-free child manifest with private permissions."""
-    _atomic_bytes(path, _json_bytes(dict(value)))
+def write_manifest(path: Path, value: Mapping[str, Any]) -> str:
+    """Persist one serialization of the manifest and return its SHA-256 digest."""
+    payload = _json_bytes(dict(value))
+    _atomic_bytes(path, payload)
+    return hashlib.sha256(payload).hexdigest()
+
+
+_LAUNCH_CONTEXT_KEYS = frozenset({"version", "identity", "manifest_digest"})
+_LAUNCH_IDENTITY_KEYS = frozenset({
+    "workflow_digest", "nonce", "pr_id", "stage", "attempt_id", "check_index",
+})
+
+
+def _valid_sha256(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def encode_worker_launch_context(
+    identity: Mapping[str, Any], manifest_digest: str,
+) -> str:
+    """Serialize the bounded parent-selected worker admission context."""
+    from . import attempt_observation
+
+    if not isinstance(identity, Mapping) or set(identity) != _LAUNCH_IDENTITY_KEYS:
+        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: launch identity is invalid")
+    try:
+        checked = attempt_observation._identity(dict(identity))
+    except (ValueError, TypeError):
+        raise FixtureVerifyError(
+            "FIXTURE_VALIDATION_FAILED: launch identity is invalid"
+        ) from None
+    if checked["stage"] != "VERIFY" or checked["check_index"] is not None:
+        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: launch identity is invalid")
+    if not _valid_sha256(manifest_digest):
+        raise FixtureVerifyError(
+            "FIXTURE_VALIDATION_FAILED: launch manifest digest is invalid"
+        )
+    payload = json.dumps(
+        {
+            "version": LAUNCH_CONTEXT_VERSION,
+            "identity": checked,
+            "manifest_digest": manifest_digest,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    if len(payload) > MAX_LAUNCH_CONTEXT_BYTES:
+        raise FixtureVerifyError(
+            "FIXTURE_VALIDATION_FAILED: launch context exceeds its byte bound"
+        )
+    return payload.decode("ascii")
+
+
+def parse_worker_launch_context(raw: object) -> tuple[dict, str]:
+    """Strictly validate one internal worker launch-context argument."""
+    from . import attempt_observation
+
+    if not isinstance(raw, str):
+        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: launch context is invalid")
+    try:
+        encoded = raw.encode("utf-8")
+    except UnicodeError:
+        raise FixtureVerifyError(
+            "FIXTURE_VALIDATION_FAILED: launch context is invalid"
+        ) from None
+    if len(encoded) > MAX_LAUNCH_CONTEXT_BYTES:
+        raise FixtureVerifyError(
+            "FIXTURE_VALIDATION_FAILED: launch context exceeds its byte bound"
+        )
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise FixtureVerifyError(
+            "FIXTURE_VALIDATION_FAILED: launch context is malformed"
+        ) from None
+    if not isinstance(value, dict) or set(value) != _LAUNCH_CONTEXT_KEYS:
+        raise FixtureVerifyError(
+            "FIXTURE_VALIDATION_FAILED: launch context is malformed"
+        )
+    if type(value.get("version")) is not int or value["version"] != LAUNCH_CONTEXT_VERSION:
+        raise FixtureVerifyError(
+            "FIXTURE_VALIDATION_FAILED: launch context version is invalid"
+        )
+    identity = value.get("identity")
+    if not isinstance(identity, dict) or set(identity) != _LAUNCH_IDENTITY_KEYS:
+        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: launch identity is invalid")
+    try:
+        checked = attempt_observation._identity(identity)
+    except (ValueError, TypeError):
+        raise FixtureVerifyError(
+            "FIXTURE_VALIDATION_FAILED: launch identity is invalid"
+        ) from None
+    if checked["stage"] != "VERIFY" or checked["check_index"] is not None:
+        raise FixtureVerifyError("FIXTURE_VALIDATION_FAILED: launch identity is invalid")
+    digest = value.get("manifest_digest")
+    if not isinstance(digest, str) or not _valid_sha256(digest):
+        raise FixtureVerifyError(
+            "FIXTURE_VALIDATION_FAILED: launch manifest digest is invalid"
+        )
+    return checked, digest
 
 
 def _read_json(path: Path, limit: int) -> dict:

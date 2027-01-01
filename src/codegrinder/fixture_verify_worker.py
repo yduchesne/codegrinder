@@ -7,6 +7,7 @@ It never writes a raw fixture value or an unbounded subprocess stream.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import selectors
@@ -45,13 +46,17 @@ def _redact(text: str, secrets: tuple[str, ...]) -> str:
     return text
 
 
-def _read_manifest(path: Path) -> dict:
+def _read_manifest_bytes(path: Path) -> bytes:
     try:
         data = path.read_bytes()
     except OSError:
         raise SystemExit(2) from None
     if len(data) > _MAX_MANIFEST_BYTES:
         raise SystemExit(2)
+    return data
+
+
+def _parse_manifest(data: bytes) -> dict:
     try:
         value = json.loads(data.decode("utf-8"))
     except (UnicodeError, ValueError, RecursionError):
@@ -59,6 +64,10 @@ def _read_manifest(path: Path) -> dict:
     if not isinstance(value, dict):
         raise SystemExit(2)
     return value
+
+
+def _read_manifest(path: Path) -> dict:
+    return _parse_manifest(_read_manifest_bytes(path))
 
 
 def _pump(process: subprocess.Popen[bytes], deadline: float) -> tuple[bytes, bytes, str | None]:
@@ -385,10 +394,22 @@ def _observe_check_final(
                 pass
 
 def main() -> int:
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3):
         return 2
     manifest_path = Path(sys.argv[1])
-    manifest = _read_manifest(manifest_path)
+    launch_context: tuple[dict, str] | None = None
+    if len(sys.argv) == 3:
+        from .fixture_verify import parse_worker_launch_context
+
+        try:
+            launch_context = parse_worker_launch_context(sys.argv[2])
+        except Exception:
+            return 2
+    manifest_bytes = _read_manifest_bytes(manifest_path)
+    if launch_context is not None:
+        if hashlib.sha256(manifest_bytes).hexdigest() != launch_context[1]:
+            return 2
+    manifest = _parse_manifest(manifest_bytes)
     version = manifest.get("version")
     if type(version) is not int or version not in (1, 2):
         return 2
@@ -409,16 +430,32 @@ def main() -> int:
         or not all(isinstance(name, str) for name in redact_names)
     ):
         return 2
-    observation = manifest.get("observation")
     observation_state: Path | None = None
-    try:
-        bound = attempt_observation._bind_manifest_observation(
-            manifest_path, manifest,
-        )
-    except (ValueError, TypeError):
-        return 2
-    if bound is not None:
-        observation_state, _checked_observation = bound
+    if launch_context is None:
+        if "observation" in manifest:
+            return 2
+        observation = None
+    else:
+        expected_identity, _digest = launch_context
+        if version != 2 or "observation" not in manifest:
+            return 2
+        try:
+            bound = attempt_observation._bind_manifest_observation(
+                manifest_path, manifest, expected_identity=expected_identity,
+            )
+        except (ValueError, TypeError):
+            return 2
+        if bound is None:
+            return 2
+        observation_state, checked_observation = bound
+        if (
+            manifest.get("pr_id") != checked_observation["pr_id"]
+            or manifest.get("attempt_id") != checked_observation["attempt_id"]
+            or checked_observation["pr_id"] != expected_identity["pr_id"]
+            or checked_observation["attempt_id"] != expected_identity["attempt_id"]
+        ):
+            return 2
+        observation = manifest.get("observation")
     secrets = tuple(
         sorted(
             {

@@ -1477,6 +1477,45 @@ class RecoveryCoordinator:
         entry.setdefault("conflict_code", code)
         entry[f"{field}_conflict"] = True
 
+    @staticmethod
+    def _valid_recovery_manifest_shape(
+        manifest: object, *, folder: Path, configured_entries: object,
+    ) -> bool:
+        from .fixture_verify import MANIFEST_VERSION, RESULT_NAME
+
+        if not isinstance(manifest, dict):
+            return False
+        required = {
+            "version", "pr_id", "attempt_id", "worktree", "result_path",
+            "timeout_seconds", "redact_names", "checks",
+        }
+        allowed = required | {"observation"}
+        if not required <= set(manifest) or not set(manifest) <= allowed:
+            return False
+        if (
+            type(manifest.get("version")) is not int
+            or manifest["version"] != MANIFEST_VERSION
+        ):
+            return False
+        if (
+            not isinstance(manifest.get("pr_id"), str)
+            or not isinstance(manifest.get("attempt_id"), str)
+            or not isinstance(manifest.get("worktree"), str)
+        ):
+            return False
+        result_path = manifest.get("result_path")
+        if not isinstance(result_path, str) or result_path != str(folder / RESULT_NAME):
+            return False
+        timeout = manifest.get("timeout_seconds")
+        if type(timeout) is not int or not 1 <= timeout <= 3600:
+            return False
+        redact = manifest.get("redact_names")
+        if not isinstance(redact, list) or not all(isinstance(name, str) for name in redact):
+            return False
+        if not isinstance(configured_entries, list) or manifest.get("checks") != configured_entries:
+            return False
+        return True
+
     def _observation_check_locations(
         self, pid: str, attempt_id: str, selected_worktree: str,
     ) -> dict[int, dict]:
@@ -1486,13 +1525,13 @@ class RecoveryCoordinator:
         marker = record.get(attempt_observation.MARKER_KEY) if isinstance(record, dict) else None
         stage = record.get("stage") if isinstance(record, dict) else None
         marker_identity: dict | None = None
-        expected_count: int | None = None
+        configured_pr: dict | None = None
         for pr in self.c.config.get("prs", []):
             if isinstance(pr, dict) and pr.get("id") == pid:
-                checks_config = pr.get("checks")
-                if isinstance(checks_config, list):
-                    expected_count = len(checks_config)
+                configured_pr = pr
                 break
+        checks_config = configured_pr.get("checks") if isinstance(configured_pr, dict) else None
+        expected_count = len(checks_config) if isinstance(checks_config, list) else None
         if marker is not None and isinstance(stage, str):
             try:
                 validated = attempt_observation.validate_marker(
@@ -1510,9 +1549,9 @@ class RecoveryCoordinator:
                     index = int(key)
                     self._merge_observation_check(checks, index, value)
         manifest_conflict: str | None = None
-        manifest_indices: set[int] = set()
+        configured_entries: list[dict] | None = None
         try:
-            from .fixture_verify import MANIFEST_NAME, MANIFEST_VERSION, _read_json
+            from .fixture_verify import MANIFEST_NAME, MAX_MANIFEST_BYTES, _read_json
 
             manifest_path = (
                 self._observation_artifact_dir(pid) / f"verify-{attempt_id}" /
@@ -1520,31 +1559,31 @@ class RecoveryCoordinator:
             )
             manifest_present = manifest_path.exists() or manifest_path.is_symlink()
             if manifest_present:
-                manifest: dict | None = None
-                if manifest_path.is_symlink():
+                folder = manifest_path.parent
+                if isinstance(configured_pr, dict):
+                    try:
+                        configured_entries = self.c._fixture_check_entries(
+                            pid, configured_pr, attempt_id,
+                        )
+                    except Exception:
+                        configured_entries = None
+                manifest: object = None
+                if manifest_path.is_symlink() or not manifest_path.is_file():
                     manifest_conflict = "EVIDENCE_INVALID"
                 else:
                     try:
-                        manifest = _read_json(manifest_path, 1024 * 1024)
+                        manifest = _read_json(manifest_path, MAX_MANIFEST_BYTES)
                     except Exception:
                         manifest_conflict = "EVIDENCE_INVALID"
-                if isinstance(manifest, dict):
-                    raw_checks = manifest.get("checks")
-                    if isinstance(raw_checks, list):
-                        for position, item in enumerate(raw_checks):
-                            if isinstance(item, dict):
-                                manifest_indices.add(position)
-                            if isinstance(item, dict) and item.get("index") != position:
-                                manifest_conflict = manifest_conflict or "IDENTITY_INVALID"
-                                manifest_indices.add(position)
-                                if isinstance(item.get("index"), int):
-                                    manifest_indices.add(item["index"])
-                    if (
-                        marker_identity is None
-                        or manifest.get("version") != MANIFEST_VERSION
-                        or "observation" not in manifest
-                    ):
-                        manifest_conflict = manifest_conflict or "IDENTITY_INVALID"
+                if manifest_conflict is None and not self._valid_recovery_manifest_shape(
+                    manifest, folder=folder,
+                    configured_entries=configured_entries,
+                ):
+                    manifest_conflict = "EVIDENCE_INVALID"
+                if manifest_conflict is None:
+                    assert isinstance(manifest, dict)
+                    if marker_identity is None:
+                        manifest_conflict = "IDENTITY_INVALID"
                     else:
                         try:
                             bound = attempt_observation._bind_manifest_observation(
@@ -1555,72 +1594,34 @@ class RecoveryCoordinator:
                                 raise ValueError("IDENTITY_INVALID")
                             state_dir, checked = bound
                         except (ValueError, TypeError):
-                            manifest_conflict = manifest_conflict or "IDENTITY_INVALID"
+                            manifest_conflict = "IDENTITY_INVALID"
                         else:
                             if state_dir != Path(self.c.state_dir).resolve():
-                                manifest_conflict = manifest_conflict or "IDENTITY_INVALID"
+                                manifest_conflict = "IDENTITY_INVALID"
                             elif manifest.get("worktree") != selected_worktree:
                                 manifest_conflict = "TARGET_MISMATCH"
                             else:
-                                for key, value in checked.get("checks", {}).items():
-                                    index = int(key)
-                                    manifest_indices.add(index)
-                                    self._merge_observation_check(checks, index, value)
-                    if manifest_conflict is None and isinstance(raw_checks, list):
-                        folder = (
-                            self._observation_artifact_dir(pid) /
-                            f"verify-{attempt_id}"
-                        )
-                        for position, item in enumerate(raw_checks):
-                            if not isinstance(item, dict):
-                                self._mark_observation_conflict(
-                                    checks, position, "EVIDENCE_INVALID",
-                                )
-                                continue
-                            metadata = item.get("metadata_path")
-                            expected_meta = folder / f"check-{position}.json"
-                            if (
-                                item.get("index") != position
-                                or not isinstance(metadata, str)
-                                or metadata != str(expected_meta)
-                            ):
-                                self._mark_observation_conflict(
-                                    checks, position, "IDENTITY_INVALID",
-                                )
-                                continue
-                            try:
-                                from . import check_artifacts
+                                directories: list[Path] = []
+                                try:
+                                    from . import check_artifacts
 
-                                check_dir = check_artifacts.path_for(
-                                    expected_meta.with_suffix(""),
-                                )
-                            except Exception:
-                                self._mark_observation_conflict(
-                                    checks, position, "IDENTITY_INVALID",
-                                )
-                                continue
-                            entry = checks.setdefault(
-                                position, self._empty_observation_check(),
-                            )
-                            entry["directory"] = str(check_dir)
-                    if manifest_conflict is not None:
-                        affected = set(manifest_indices)
-                        affected.update(
-                            index for index in checks if isinstance(index, int)
-                        )
-                        if expected_count is not None:
-                            affected.update(range(expected_count))
-                        for index in sorted(affected):
-                            self._mark_observation_conflict(
-                                checks, index, manifest_conflict,
-                                field="launch",
-                            )
+                                    for item in manifest["checks"]:
+                                        base = Path(item["metadata_path"]).with_suffix("")
+                                        directories.append(check_artifacts.path_for(base))
+                                except Exception:
+                                    manifest_conflict = "EVIDENCE_INVALID"
+                                else:
+                                    for key, value in checked.get("checks", {}).items():
+                                        index = int(key)
+                                        self._merge_observation_check(checks, index, value)
+                                    for position, check_dir in enumerate(directories):
+                                        entry = checks.setdefault(
+                                            position, self._empty_observation_check(),
+                                        )
+                                        entry["directory"] = str(check_dir)
         except Exception:
             if expected_count is not None:
-                for index in range(expected_count):
-                    self._mark_observation_conflict(
-                        checks, index, "EVIDENCE_INVALID", field="launch",
-                    )
+                manifest_conflict = manifest_conflict or "EVIDENCE_INVALID"
         # Directory discovery is only a clue for which slots may exist; it is
         # never launch proof or a baseline/final pin source.
         try:
@@ -1650,6 +1651,25 @@ class RecoveryCoordinator:
                     entry["conflict"] = True
                     entry.setdefault("conflict_code", "IDENTITY_INVALID")
                     entry["baseline_conflict"] = True
+        if manifest_conflict is not None:
+            affected: set[int] = set()
+            if configured_entries is not None:
+                affected.update(
+                    item["index"] for item in configured_entries
+                    if isinstance(item, dict) and type(item.get("index")) is int
+                )
+            elif expected_count is not None:
+                affected.update(range(expected_count))
+            affected.update(
+                index for index in checks
+                if isinstance(index, int)
+                and index >= 0
+                and (expected_count is None or index < expected_count)
+            )
+            for index in sorted(affected):
+                self._mark_observation_conflict(
+                    checks, index, manifest_conflict, field="launch",
+                )
         return checks
 
     def _observation_check_directory(

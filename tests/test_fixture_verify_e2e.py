@@ -11283,6 +11283,34 @@ def _c32_recovery_directory(case: Path) -> tuple[dict, dict, Path]:
     return attempt, journal, directory
 
 
+def _c32_pr_entry_snapshot(case: Path, attempt_id: str) -> tuple[int, dict, list]:
+    state = json.loads((case / "state" / "state.json").read_text(encoding="utf-8"))
+    entry = state["prs"]["P1"]
+    execution = entry.get("execution")
+    assert isinstance(execution, dict)
+    assert execution.get("id") == attempt_id
+    journal = json.loads(
+        (case / "state" / "attempts" / "P1" / f"{attempt_id}.json").read_text(
+            encoding="utf-8",
+        )
+    )
+    assert journal.get("id") == attempt_id
+    stage = execution.get("stage")
+    assert isinstance(stage, str) and stage
+    assert journal.get("stage") == stage
+    counter = entry.get("attempt_counter")
+    assert type(counter) is int and counter > 0
+    counts = entry.get("step_attempt_counts")
+    assert isinstance(counts, dict)
+    admissions = entry.get("step_attempt_admissions")
+    assert isinstance(admissions, list)
+    return (
+        counter,
+        json.loads(json.dumps(counts)),
+        json.loads(json.dumps(admissions)),
+    )
+
+
 def _c32_kill_pid_group(pid: int) -> None:
     try:
         os.killpg(pid, signal.SIGKILL)
@@ -11307,11 +11335,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
     assert result.returncode == 73, (result.stdout[-1000:], result.stderr[-2000:])
     before, before_journal, directory = _c32_recovery_directory(prelaunch)
     assert before["launch_state"] == "NOT_STARTED" and before["process"] is None
-    counts = (
-        before.get("attempt_counter"),
-        before.get("step_attempt_counts"),
-        before.get("step_attempt_admissions"),
-    )
+    count_before = _c32_pr_entry_snapshot(prelaunch, before["id"])
     baseline_path = directory / "attempt-baseline.json"
     baseline_bytes = baseline_path.read_bytes()
     recover = _c32_child(prelaunch, "recover")
@@ -11319,11 +11343,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
     after, after_journal, _ = _c32_recovery_directory(prelaunch)
     assert after["id"] == before["id"]
     assert after_journal["id"] == before_journal["id"]
-    assert (
-        after.get("attempt_counter"),
-        after.get("step_attempt_counts"),
-        after.get("step_attempt_admissions"),
-    ) == counts
+    assert _c32_pr_entry_snapshot(prelaunch, before["id"]) == count_before
     assert baseline_path.read_bytes() == baseline_bytes
     final_path = directory / "attempt-recovery-final.json"
     comparison_path = directory / "attempt-comparison.json"
@@ -11332,6 +11352,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
     comparison_bytes = comparison_path.read_bytes()
     second = _c32_child(prelaunch, "recover")
     assert second.returncode == 0, second.stderr[-2000:]
+    assert _c32_pr_entry_snapshot(prelaunch, before["id"]) == count_before
     assert final_path.read_bytes() == final_bytes
     assert comparison_path.read_bytes() == comparison_bytes
 
@@ -11344,21 +11365,13 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
     assert (launched / "launched-child-pid").is_file()
     before, _before_journal, directory = _c32_recovery_directory(launched)
     assert before["launch_state"] == "LAUNCHING" and before["process"] is None
-    count_before = (
-        before.get("attempt_counter"),
-        before.get("step_attempt_counts"),
-        before.get("step_attempt_admissions"),
-    )
+    count_before = _c32_pr_entry_snapshot(launched, before["id"])
     recover = _c32_child(launched, "recover")
     assert recover.returncode != 0
     assert "RECOVERY_CODING_PROCESS_UNKNOWN" in recover.stderr
     after, _after_journal, _ = _c32_recovery_directory(launched)
     assert after["id"] == before["id"]
-    assert (
-        after.get("attempt_counter"),
-        after.get("step_attempt_counts"),
-        after.get("step_attempt_admissions"),
-    ) == count_before
+    assert _c32_pr_entry_snapshot(launched, before["id"]) == count_before
     assert not (directory / "attempt-recovery-final.json").exists()
     assert not (directory / "attempt-final.json").exists()
     assert not (directory / "attempt-comparison.json").exists()
@@ -11378,6 +11391,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
     result = _c32_child(persistence, "persistence")
     assert result.returncode == 73, (result.stdout[-1000:], result.stderr[-2000:])
     before, before_journal, directory = _c32_recovery_directory(persistence)
+    counts = _c32_pr_entry_snapshot(persistence, before["id"])
     state_before = (persistence / "state" / "state.json").read_bytes()
     journal_before = (
         persistence / "state" / "attempts" / "P1" / f"{before['id']}.json"
@@ -11392,6 +11406,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
     still, still_journal, _ = _c32_recovery_directory(persistence)
     assert still["id"] == before["id"]
     assert still_journal["id"] == before_journal["id"]
+    assert _c32_pr_entry_snapshot(persistence, before["id"]) == counts
     assert (directory / "attempt-baseline-incomplete.json").is_file()
     assert state_before and journal_before
 
@@ -11406,21 +11421,13 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
         final_path = directory / "attempt-final.json"
         assert final_path.is_file()
         final_bytes = final_path.read_bytes()
-        count_before = (
-            before.get("attempt_counter"),
-            before.get("step_attempt_counts"),
-            before.get("step_attempt_admissions"),
-        )
+        count_before = _c32_pr_entry_snapshot(case, before["id"])
         recover = _c32_child(case, "recover")
         assert recover.returncode == 0, (action, recover.stderr[-2000:])
         after, after_journal, _ = _c32_recovery_directory(case)
         assert after["id"] == before["id"]
         assert after_journal["id"] == before_journal["id"]
-        assert (
-            after.get("attempt_counter"),
-            after.get("step_attempt_counts"),
-            after.get("step_attempt_admissions"),
-        ) == count_before
+        assert _c32_pr_entry_snapshot(case, before["id"]) == count_before
         final_path = directory / "attempt-final.json"
         comparison_path = directory / "attempt-comparison.json"
         assert final_path.read_bytes() == final_bytes
@@ -11429,6 +11436,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
         comparison_bytes = comparison_path.read_bytes()
         second = _c32_child(case, "recover")
         assert second.returncode == 0, (action, second.stderr[-2000:])
+        assert _c32_pr_entry_snapshot(case, before["id"]) == count_before
         assert final_path.read_bytes() == final_bytes
         assert comparison_path.read_bytes() == comparison_bytes
 
@@ -11440,6 +11448,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
     assert result.returncode == 73, (result.stdout[-1000:], result.stderr[-2000:])
     assert (teardown / "teardown-child").is_file()
     attempt_before, _, directory = _c32_recovery_directory(teardown)
+    counts = _c32_pr_entry_snapshot(teardown, attempt_before["id"])
     baseline_bytes = (directory / "attempt-baseline.json").read_bytes()
     operation = FixtureStore(teardown / "state").read_operation(attempt_before["id"])
     assert operation is not None and operation["phase"] != FixturePhase.CLEANED.value
@@ -11449,6 +11458,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
     assert (directory / "attempt-recovery-final.json").is_file()
     assert (directory / "attempt-comparison.json").is_file()
     assert (directory / "attempt-baseline.json").read_bytes() == baseline_bytes
+    assert _c32_pr_entry_snapshot(teardown, attempt_before["id"]) == counts
     operation = FixtureStore(teardown / "state").read_operation(attempt_before["id"])
     assert operation is not None and operation["phase"] == FixturePhase.CLEANED.value
     records = [FixtureStore(teardown / "state").read_instance(item)
@@ -11462,9 +11472,14 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
         make_repo(interrupted, name="trusted")
         result = _c32_child(interrupted, "prelaunch")
         assert result.returncode == 73
+        before_interruption, _, _ = _c32_recovery_directory(interrupted)
+        attempt_id = before_interruption["id"]
+        counts = _c32_pr_entry_snapshot(interrupted, attempt_id)
         first = _c32_child(interrupted, "recover", fault=fault)
         assert first.returncode == 73, first.stderr[-2000:]
         attempt, _, directory = _c32_recovery_directory(interrupted)
+        assert attempt["id"] == attempt_id
+        assert _c32_pr_entry_snapshot(interrupted, attempt_id) == counts
         recovery_final = directory / "attempt-recovery-final.json"
         comparison = directory / "attempt-comparison.json"
         assert recovery_final.is_file() is has_final
@@ -11472,6 +11487,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
         recovery_bytes = recovery_final.read_bytes() if has_final else None
         second = _c32_child(interrupted, "recover")
         assert second.returncode == 0, second.stderr[-2000:]
+        assert _c32_pr_entry_snapshot(interrupted, attempt_id) == counts
         assert recovery_final.is_file()
         assert comparison.is_file()
         if recovery_bytes is not None:
@@ -11488,11 +11504,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
     try:
         attempt_before, before_journal, directory = _c32_recovery_directory(active)
         assert process_status(attempt_before["process"]) == "ACTIVE"
-        count_before = (
-            attempt_before.get("attempt_counter"),
-            attempt_before.get("step_attempt_counts"),
-            attempt_before.get("step_attempt_admissions"),
-        )
+        count_before = _c32_pr_entry_snapshot(active, attempt_before["id"])
         recover = _c32_child(active, "recover")
         assert recover.returncode != 0
         assert "RECOVERY_PREVIOUS_PROCESS_ACTIVE" in recover.stderr
@@ -11500,11 +11512,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
         assert not (directory / "attempt-comparison.json").exists()
         after, _after_journal, _ = _c32_recovery_directory(active)
         assert after["id"] == attempt_before["id"]
-        assert (
-            after.get("attempt_counter"),
-            after.get("step_attempt_counts"),
-            after.get("step_attempt_admissions"),
-        ) == count_before
+        assert _c32_pr_entry_snapshot(active, attempt_before["id"]) == count_before
         _c32_kill_pid_group(pid)
         deadline = time.monotonic() + 10
         while process_status(attempt_before["process"]) != "EXITED":
@@ -11515,6 +11523,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
         assert "RECOVERY_CODING_OUTCOME_UNKNOWN" in recover.stderr
         assert (directory / "attempt-recovery-final.json").is_file()
         assert (directory / "attempt-comparison.json").is_file()
+        assert _c32_pr_entry_snapshot(active, attempt_before["id"]) == count_before
     finally:
         _c32_kill_pid_group(pid)
 
@@ -11524,6 +11533,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
     result = _c32_child(unknown, "unknown")
     assert result.returncode == 0, result.stderr[-2000:]
     before, _, directory = _c32_recovery_directory(unknown)
+    counts = _c32_pr_entry_snapshot(unknown, before["id"])
     recover = _c32_child(unknown, "recover")
     assert recover.returncode != 0
     assert "RECOVERY_PROCESS_IDENTITY_UNKNOWN" in recover.stderr
@@ -11531,6 +11541,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
     assert not (directory / "attempt-comparison.json").exists()
     after, _, _ = _c32_recovery_directory(unknown)
     assert after["id"] == before["id"]
+    assert _c32_pr_entry_snapshot(unknown, before["id"]) == counts
 
     # Native VERIFY check crash/restart in fixture-free and fixture-aware modes.
     for mode, fixture in (("free", False), ("fixture", True)):
@@ -11551,6 +11562,28 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
             attempt_id = attempt["id"]
             assert attempt["stage"] == "VERIFY" and attempt["status"] == "RUNNING"
             assert journal["id"] == attempt_id and journal["stage"] == "VERIFY"
+            counts = _c32_pr_entry_snapshot(case, attempt_id)
+            _counter, entry_counts, admissions = counts
+            plan_admissions = [
+                item for item in admissions
+                if isinstance(item, dict) and item.get("stage") == "PLAN"
+                and item.get("step") == "plan"
+            ]
+            code_admissions = [
+                item for item in admissions
+                if isinstance(item, dict) and item.get("stage") == "CODE"
+                and item.get("step") == "code"
+            ]
+            assert plan_admissions and entry_counts.get("plan", 0) >= 1
+            assert code_admissions and entry_counts.get("code", 0) >= 1
+            assert all(
+                item.get("attempt_id") != attempt_id
+                for item in admissions if isinstance(item, dict)
+            )
+            assert not any(
+                item.get("stage") == "VERIFY"
+                for item in admissions if isinstance(item, dict)
+            )
             assert witness["attempt_id"] == attempt_id
             assert witness["check_index"] == 0
             assert type(witness["pid"]) is int and witness["pid"] > 0
@@ -11605,11 +11638,6 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
                 assert entry["final"] is None
                 assert entry["launched"] is True
                 assert entry["launch_state"] == "LAUNCHED"
-            counts = (
-                attempt.get("attempt_counter"),
-                attempt.get("step_attempt_counts"),
-                attempt.get("step_attempt_admissions"),
-            )
             pending_paths = (
                 artifact_folder / "check-0.json",
                 artifact_folder / "result.json",
@@ -11642,11 +11670,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
             active_attempt, active_journal, _ = _c32_recovery_directory(case)
             assert active_attempt["id"] == attempt_id
             assert active_journal["id"] == attempt_id
-            assert (
-                active_attempt.get("attempt_counter"),
-                active_attempt.get("step_attempt_counts"),
-                active_attempt.get("step_attempt_admissions"),
-            ) == counts
+            assert _c32_pr_entry_snapshot(case, attempt_id) == counts
             assert baseline_path.read_bytes() == baseline_bytes
             if manifest_bytes is not None:
                 assert manifest_path.read_bytes() == manifest_bytes
@@ -11680,11 +11704,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
             after, after_journal, _ = _c32_recovery_directory(case)
             assert after["id"] == attempt_id
             assert after_journal["id"] == attempt_id
-            assert (
-                after.get("attempt_counter"),
-                after.get("step_attempt_counts"),
-                after.get("step_attempt_admissions"),
-            ) == counts
+            assert _c32_pr_entry_snapshot(case, attempt_id) == counts
             assert baseline_path.read_bytes() == baseline_bytes
             if manifest_bytes is not None:
                 assert manifest_path.read_bytes() == manifest_bytes
@@ -11700,19 +11720,28 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
                 expected_phases={attempt_observation.PHASE_RECOVERY_FINAL},
             )
             assert final_snapshot["linux"]["targets"] == baseline["linux"]["targets"]
+            assert attempt_observation.snapshot_targets_match(
+                final_snapshot, expected_targets,
+            )
             attempt_observation.read_comparison(
                 case / "state", check_identity, "check-0-comparison.json",
                 baseline, baseline_pin, final_snapshot, final_pin,
             )
+            scan_lines = (
+                scan_log.read_text(encoding="utf-8").splitlines()
+                if scan_log.exists() else []
+            )
+            assert all(line.startswith("SCAN:") for line in scan_lines), (
+                mode, scan_lines,
+            )
+            assert "SCAN:WORKTREE,CHECK_DIR" in scan_lines, (mode, scan_lines)
             if fixture:
                 events = event_log.read_text(encoding="utf-8").splitlines()
                 assert "CLEANUP" in events
                 cleanup_index = events.index("CLEANUP")
-                capture_indices = [
-                    index for index, line in enumerate(events)
-                    if line.startswith("CAPTURE:") and line.endswith("-recovery-final.json")
-                ]
-                assert capture_indices and cleanup_index < min(capture_indices)
+                check_capture = "CAPTURE:check-0-recovery-final.json"
+                assert events.count(check_capture) == 1, (mode, events)
+                assert cleanup_index < events.index(check_capture), (mode, events)
                 operation = FixtureStore(case / "state").read_operation(attempt_id)
                 assert operation is not None
                 assert operation["phase"] == FixturePhase.CLEANED.value
@@ -11735,6 +11764,7 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
                 assert second.returncode != 0
             else:
                 assert second.returncode == 0, second.stderr[-2000:]
+            assert _c32_pr_entry_snapshot(case, attempt_id) == counts
             assert final_path.read_bytes() == final_bytes
             assert comparison_path.read_bytes() == comparison_bytes
             scan_after_second = (
@@ -11774,6 +11804,263 @@ def test_c32_capture_restart_and_second_interruption(tmp_path):
                         if time.monotonic() >= deadline:
                             break
                         time.sleep(0.05)
+
+    # Fixture-aware corrupt manifest after a real check witness and durable
+    # LAUNCHED/baseline evidence: after bounded quiescence and fixture cleanup,
+    # full locked restart records check INCOMPLETE without a check final or
+    # comparison and preserves the disposable manifest and baseline bytes.
+    corrupt_case = tmp_path / "verify-fixture-corrupt-manifest"
+    make_repo(corrupt_case, name="trusted")
+    saved_pid = None
+    saved_process = None
+    try:
+        result = _c32_child(corrupt_case, "verify_fixture", fixture=True)
+        assert result.returncode == 73, (
+            result.stdout[-1000:], result.stderr[-2000:],
+        )
+        witness = json.loads(
+            (corrupt_case / "verify-check-witness.json").read_text(encoding="utf-8"),
+        )
+        attempt, journal, directory = _c32_recovery_directory(corrupt_case)
+        attempt_id = attempt["id"]
+        assert attempt["stage"] == "VERIFY" and attempt["status"] == "RUNNING"
+        assert journal["id"] == attempt_id and journal["stage"] == "VERIFY"
+        counts = _c32_pr_entry_snapshot(corrupt_case, attempt_id)
+        _counter, entry_counts, admissions = counts
+        plan_admissions = [
+            item for item in admissions
+            if isinstance(item, dict) and item.get("stage") == "PLAN"
+            and item.get("step") == "plan"
+        ]
+        code_admissions = [
+            item for item in admissions
+            if isinstance(item, dict) and item.get("stage") == "CODE"
+            and item.get("step") == "code"
+        ]
+        assert plan_admissions and entry_counts.get("plan", 0) >= 1
+        assert code_admissions and entry_counts.get("code", 0) >= 1
+        assert admissions
+        assert all(
+            item.get("attempt_id") != attempt_id
+            for item in admissions if isinstance(item, dict)
+        )
+        assert not any(
+            item.get("stage") == "VERIFY"
+            for item in admissions if isinstance(item, dict)
+        )
+        assert witness["attempt_id"] == attempt_id
+        assert witness["check_index"] == 0
+        saved_process = attempt.get("process")
+        assert isinstance(saved_process, dict)
+        saved_pid = saved_process["pid"]
+        assert saved_pid in witness["ancestors"]
+        assert saved_pid != witness["pid"]
+        assert process_status(saved_process) == "ACTIVE"
+        identity = attempt_observation.identity_from_marker(
+            corrupt_case / "state", attempt["attempt_observation"],
+            pr_id="P1", stage="VERIFY", attempt_id=attempt_id,
+        )
+        check_identity = attempt_observation.check_identity(identity, 0)
+        baseline_path = directory / "check-0-baseline.json"
+        baseline_bytes = baseline_path.read_bytes()
+        _baseline, baseline_pin = attempt_observation.read_snapshot(
+            corrupt_case / "state", check_identity, "check-0-baseline.json",
+            expected_phases={attempt_observation.PHASE_BASELINE},
+        )
+        artifact_folder = (
+            corrupt_case / "state" / "artifacts" / "P1" / f"verify-{attempt_id}"
+        )
+        manifest_path = artifact_folder / "checks.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        entry = manifest["observation"]["checks"]["0"]
+        assert entry["baseline"] == baseline_pin
+        assert entry["launched"] is True
+        assert entry["launch_state"] == "LAUNCHED"
+        _c32_kill_pid_group(saved_pid)
+        deadline = time.monotonic() + 10
+        while process_status(saved_process) != "EXITED":
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        corrupt_bytes = b"{corrupt-manifest\n"
+        manifest_path.write_bytes(corrupt_bytes)
+        manifest_path.chmod(0o600)
+        worktree = corrupt_case / "state" / "worktrees" / "P1"
+        assert manifest["worktree"] == str(worktree)
+        metadata_path = artifact_folder / "check-0.json"
+        result_path = artifact_folder / "result.json"
+        metadata_before = (
+            metadata_path.read_bytes() if metadata_path.exists() else None
+        )
+        result_before = (
+            result_path.read_bytes() if result_path.exists() else None
+        )
+        attempt_baseline_path = directory / "attempt-baseline.json"
+        attempt_baseline_bytes = attempt_baseline_path.read_bytes()
+        attempt_baseline, attempt_baseline_pin = attempt_observation.read_snapshot(
+            corrupt_case / "state", identity, "attempt-baseline.json",
+            expected_phases={attempt_observation.PHASE_BASELINE},
+        )
+        expected_attempt_targets = [{"kind": "WORKTREE", "path": str(worktree)}]
+        assert attempt_observation.snapshot_targets_match(
+            attempt_baseline, expected_attempt_targets,
+        )
+        state_path = corrupt_case / "state" / "state.json"
+        journal_path = (
+            corrupt_case / "state" / "attempts" / "P1" / f"{attempt_id}.json"
+        )
+        scan_log = corrupt_case / "scan-corrupt.log"
+        event_log = corrupt_case / "event-corrupt.log"
+        recovery_environment = {
+            "CG_OBSERVATION_SCAN_LOG": str(scan_log),
+            "CG_OBSERVATION_EVENT_LOG": str(event_log),
+        }
+        recover = _c32_child(
+            corrupt_case, "recover", fixture=True,
+            environment_extra=recovery_environment,
+        )
+        assert recover.returncode != 0, recover.stderr[-2000:]
+        events = event_log.read_text(encoding="utf-8").splitlines()
+        assert "CLEANUP" in events
+        cleanup_index = events.index("CLEANUP")
+        attempt_capture = "CAPTURE:attempt-recovery-final.json"
+        check_capture = "CAPTURE:check-0-recovery-final.json"
+        assert events.count(attempt_capture) == 1, events
+        assert cleanup_index < events.index(attempt_capture), events
+        assert check_capture not in events, events
+        assert not any(
+            line.startswith("CAPTURE:check-") and line.endswith("-recovery-final.json")
+            for line in events
+        ), events
+        scan_lines = (
+            scan_log.read_text(encoding="utf-8").splitlines()
+            if scan_log.exists() else []
+        )
+        assert scan_lines == ["SCAN:WORKTREE"], scan_lines
+        after, after_journal, _ = _c32_recovery_directory(corrupt_case)
+        assert after["id"] == attempt_id
+        assert after_journal["id"] == attempt_id
+        assert after["attempt_observation"] == attempt["attempt_observation"]
+        assert after_journal["attempt_observation"] == (
+            attempt["attempt_observation"]
+        )
+        after_counts = _c32_pr_entry_snapshot(corrupt_case, attempt_id)
+        assert after_counts == counts
+        assert after_counts[2] == admissions
+        state_after_first = state_path.read_bytes()
+        journal_after_first = journal_path.read_bytes()
+        assert attempt_baseline_path.read_bytes() == attempt_baseline_bytes
+        attempt_final_path = directory / "attempt-recovery-final.json"
+        attempt_comparison_path = directory / "attempt-comparison.json"
+        assert attempt_final_path.is_file()
+        assert attempt_comparison_path.is_file()
+        attempt_final, attempt_final_pin = attempt_observation.read_snapshot(
+            corrupt_case / "state", identity, "attempt-recovery-final.json",
+            expected_phases={attempt_observation.PHASE_RECOVERY_FINAL},
+        )
+        assert attempt_observation.snapshot_targets_match(
+            attempt_final, expected_attempt_targets,
+        )
+        assert attempt_final["linux"]["targets"] == (
+            attempt_baseline["linux"]["targets"]
+        )
+        attempt_observation.read_comparison(
+            corrupt_case / "state", identity, "attempt-comparison.json",
+            attempt_baseline, attempt_baseline_pin,
+            attempt_final, attempt_final_pin,
+        )
+        assert baseline_path.read_bytes() == baseline_bytes
+        assert manifest_path.read_bytes() == corrupt_bytes
+        if metadata_before is None:
+            assert not metadata_path.exists()
+        else:
+            assert metadata_path.read_bytes() == metadata_before
+        if result_before is None:
+            assert not result_path.exists()
+        else:
+            assert result_path.read_bytes() == result_before
+        assert not (directory / "check-0-final.json").exists()
+        assert not (directory / "check-0-recovery-final.json").exists()
+        assert not (directory / "check-0-comparison.json").exists()
+        incomplete = attempt_observation.read_incomplete(
+            corrupt_case / "state", check_identity, "check-0-final.json",
+        )
+        assert incomplete is not None
+        assert incomplete["reason_code"] == "EVIDENCE_INVALID"
+        incomplete_path = directory / "check-0-final-incomplete.json"
+        incomplete_bytes = incomplete_path.read_bytes()
+        operation = FixtureStore(corrupt_case / "state").read_operation(attempt_id)
+        assert operation is not None
+        assert operation["phase"] == FixturePhase.CLEANED.value
+        attempt_final_bytes = attempt_final_path.read_bytes()
+        attempt_comparison_bytes = attempt_comparison_path.read_bytes()
+        scan_before_second = (
+            scan_log.read_text(encoding="utf-8") if scan_log.exists() else ""
+        )
+        event_before_second = (
+            event_log.read_text(encoding="utf-8") if event_log.exists() else ""
+        )
+        second = _c32_child(
+            corrupt_case, "recover", fixture=True,
+            environment_extra=recovery_environment,
+        )
+        assert second.returncode != 0, second.stderr[-2000:]
+        assert incomplete_path.read_bytes() == incomplete_bytes
+        assert attempt_final_path.read_bytes() == attempt_final_bytes
+        assert attempt_comparison_path.read_bytes() == attempt_comparison_bytes
+        assert manifest_path.read_bytes() == corrupt_bytes
+        assert baseline_path.read_bytes() == baseline_bytes
+        assert attempt_baseline_path.read_bytes() == attempt_baseline_bytes
+        assert state_path.read_bytes() == state_after_first
+        assert journal_path.read_bytes() == journal_after_first
+        assert (
+            scan_log.read_text(encoding="utf-8") if scan_log.exists() else ""
+        ) == scan_before_second
+        assert (
+            event_log.read_text(encoding="utf-8") if event_log.exists() else ""
+        ) == event_before_second
+        if metadata_before is None:
+            assert not metadata_path.exists()
+        else:
+            assert metadata_path.read_bytes() == metadata_before
+        if result_before is None:
+            assert not result_path.exists()
+        else:
+            assert result_path.read_bytes() == result_before
+        after_second, after_second_journal, _ = _c32_recovery_directory(
+            corrupt_case,
+        )
+        assert after_second["id"] == attempt_id
+        assert after_second_journal["id"] == attempt_id
+        after_second_counts = _c32_pr_entry_snapshot(corrupt_case, attempt_id)
+        assert after_second_counts == counts
+        assert after_second_counts[2] == admissions
+        assert not (directory / "check-0-final.json").exists()
+        assert not (directory / "check-0-recovery-final.json").exists()
+        assert not (directory / "check-0-comparison.json").exists()
+    finally:
+        if saved_pid is None or saved_process is None:
+            try:
+                state = json.loads(
+                    (corrupt_case / "state" / "state.json").read_text(encoding="utf-8"),
+                )
+                process = state["prs"]["P1"]["execution"].get("process")
+            except (OSError, ValueError, KeyError, TypeError):
+                process = None
+            if isinstance(process, dict) and type(process.get("pid")) is int:
+                saved_process = process
+                saved_pid = process["pid"]
+        if saved_pid is not None and saved_process is not None:
+            try:
+                status = process_status(saved_process)
+            except Exception:
+                status = "UNKNOWN"
+            if status != "EXITED":
+                _c32_kill_pid_group(saved_pid)
+                deadline = time.monotonic() + 10
+                while process_status(saved_process) != "EXITED":
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
 
 
 def test_c33_capture_evidence_refusals(tmp_path, monkeypatch):

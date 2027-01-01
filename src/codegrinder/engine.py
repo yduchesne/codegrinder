@@ -42,8 +42,9 @@ from .fixture_coding import (
 from .fixture_lifecycle import FixtureLifecycleError, SCHEMA_V2
 from .fixture_verify import (
     MANIFEST_NAME, PENDING_KEY, FixtureVerifyError, build_pending_result,
-    classify_check_artifact, probe_environment_base, read_check_artifacts,
-    redact_names, secret_values, validate_pending_result, write_manifest,
+    classify_check_artifact, encode_worker_launch_context,
+    probe_environment_base, read_check_artifacts, redact_names, secret_values,
+    validate_pending_result, write_manifest,
 )
 from .fixture_workflow import (
     CLAIM_KEY, correlate_v2_operation, validate_cleaned_operation,
@@ -2778,7 +2779,7 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
         return StepExecutionError(code, category, str(exc))
 
     def _fixture_check_manifest(self, pid: str, pr: dict, wt: Path, attempt_id: str,
-                                requirements: list[str], specs: dict) -> tuple[Path, list[dict]]:
+                                requirements: list[str], specs: dict) -> tuple[Path, list[dict], str]:
         checks = self._fixture_check_entries(pid, pr, attempt_id)
         folder = self._check_output_base(pid, 0, attempt_id).parent
         manifest_path = folder / MANIFEST_NAME
@@ -2802,8 +2803,8 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                 )
             except (ValueError, TypeError):
                 raise StopWorkflow("ATTEMPT_OBSERVATION_INVALID: check observation identity is invalid") from None
-        write_manifest(manifest_path, manifest)
-        return manifest_path, checks
+        manifest_digest = write_manifest(manifest_path, manifest)
+        return manifest_path, checks, manifest_digest
 
     def _verify_with_fixtures(self, pr: dict, wt: Path, attempt_id: str | None,
                               requirements: list[str]) -> list[dict]:
@@ -2833,7 +2834,15 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             plan_fixture_exports(requirements, specs, ambient)
         except FixtureCodingError as exc:
             raise StepExecutionError(exc.code, "CONFIGURATION", str(exc)) from None
-        manifest_path, manifest_checks = self._fixture_check_manifest(
+        try:
+            initial_identity = self._admitted_verify_observation_identity(
+                pid, self.entry(pid).get("execution"), attempt_id,
+            )
+        except FixtureVerifyError:
+            raise StopWorkflow(
+                "ATTEMPT_OBSERVATION_INVALID: check observation identity is invalid"
+            ) from None
+        manifest_path, manifest_checks, manifest_digest = self._fixture_check_manifest(
             pid, pr, wt, attempt_id, requirements, specs,
         )
         captured: dict[str, object] = {}
@@ -2901,9 +2910,28 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                         "FIXTURE_QUALIFICATION_FAILED: check environment is not qualified"
                     )
                 try:
+                    current_identity = self._admitted_verify_observation_identity(
+                        pid, self.entry(pid).get("execution"), attempt_id,
+                    )
+                except FixtureVerifyError:
+                    raise FixtureVerifyError(
+                        "FIXTURE_VALIDATION_FAILED: admitted VERIFY observation identity is invalid"
+                    ) from None
+                if current_identity != initial_identity:
+                    raise FixtureVerifyError(
+                        "FIXTURE_VALIDATION_FAILED: admitted VERIFY observation identity changed before launch"
+                    )
+                command = [
+                    sys.executable, "-I", "-m", "codegrinder.fixture_verify_worker",
+                    str(manifest_path),
+                ]
+                if initial_identity is not None:
+                    command.append(
+                        encode_worker_launch_context(initial_identity, manifest_digest)
+                    )
+                try:
                     process = subprocess.Popen(
-                        [sys.executable, "-I", "-m", "codegrinder.fixture_verify_worker",
-                         str(manifest_path)],
+                        command,
                         cwd=str(wt),
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,

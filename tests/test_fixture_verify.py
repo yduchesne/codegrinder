@@ -7,6 +7,7 @@ the separate host-only end-to-end gate.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -1930,7 +1931,8 @@ def test_fixture_check_timeout_keeps_partial_output_redacted_and_stops(
 
 
 # ---------------------------------------------------------------------------
-# FIXTURE-07-C fixup 6: manifest observation identity binding
+# FIXTURE-07-C fixup 6/7: manifest observation identity binding and launch
+# context binding.
 # ---------------------------------------------------------------------------
 
 
@@ -1939,11 +1941,15 @@ def _observed_manifest_case(
     top_attempt_id: str = "P1-00000001", obs_pr_id: str = "P1",
     obs_attempt_id: str = "P1-00000001", remove_observation: bool = False,
     path_attempt_id: str = "P1-00000001", marker: dict | None = None,
-    command: str | None = None,
+    command: str | None = None, admitted_attempt_id: str = "P1-00000001",
+    include_context: bool = True, encoded_context: str | None = None,
+    manifest_mutator=None,
 ):
     from codegrinder import attempt_observation
     from codegrinder import fixture_verify_worker as worker
-    from codegrinder.fixture_verify import MANIFEST_NAME, write_manifest
+    from codegrinder.fixture_verify import (
+        MANIFEST_NAME, encode_worker_launch_context, write_manifest,
+    )
 
     root.mkdir(mode=0o700)
     state = root / "state"
@@ -1955,11 +1961,11 @@ def _observed_manifest_case(
     )
     identity = attempt_observation.identity_from_marker(
         state, observed_marker, pr_id="P1", stage="VERIFY",
-        attempt_id="P1-00000001",
+        attempt_id=admitted_attempt_id,
     )
     observation = attempt_observation.manifest_observation_identity(
         state, observed_marker, pr_id="P1", stage="VERIFY",
-        attempt_id="P1-00000001",
+        attempt_id=admitted_attempt_id,
     )
     observation["pr_id"] = obs_pr_id
     observation["attempt_id"] = obs_attempt_id
@@ -1995,9 +2001,20 @@ def _observed_manifest_case(
     if not remove_observation:
         manifest["observation"] = observation
     manifest_path = folder / MANIFEST_NAME
-    write_manifest(manifest_path, manifest)
+    manifest_digest = write_manifest(manifest_path, manifest)
+    if manifest_mutator is not None:
+        manifest_mutator(manifest_path, manifest)
+    if include_context:
+        context = (
+            encoded_context
+            if encoded_context is not None
+            else encode_worker_launch_context(identity, manifest_digest)
+        )
+        argv = ["fixture_verify_worker", str(manifest_path), context]
+    else:
+        argv = ["fixture_verify_worker", str(manifest_path)]
     saved_argv = sys.argv
-    sys.argv = ["fixture_verify_worker", str(manifest_path)]
+    sys.argv = argv
     try:
         worker_code = worker.main()
     finally:
@@ -2010,6 +2027,7 @@ def _observed_manifest_case(
         "identity": identity,
         "folder": folder,
         "manifest_path": manifest_path,
+        "manifest_digest": manifest_digest,
         "manifest": manifest,
         "check": check,
         "baseline": {"head": "abc"},
@@ -2018,21 +2036,34 @@ def _observed_manifest_case(
     }
 
 
-def _pending_from_case(case, *, expected_identity):
+def _assert_no_marked_check_effects(case, *, label: str = "") -> None:
+    folder = case["folder"]
+    assert case["worker_code"] == 2, label
+    assert not case["check_marker"].exists(), label
+    assert not (folder / "check-0-artifacts").exists(), label
+    assert not (folder / "check-0-artifacts").is_symlink(), label
+    assert not (folder / "check-0.json").exists(), label
+    assert not (folder / "check-0.stdout").exists(), label
+    assert not (folder / "check-0.stderr").exists(), label
+    assert not (folder / "result.json").exists(), label
+    assert not (case["state"] / "attempt-observations").exists(), label
+
+
+def _pending_from_case(case, *, expected_identity, expected_attempt_id="P1-00000001"):
     from codegrinder import fixture_verify
 
     artifacts, summary = fixture_verify.read_check_artifacts(
         case["manifest_path"],
         ambient={},
         expected_pr_id="P1",
-        expected_attempt_id="P1-00000001",
+        expected_attempt_id=expected_attempt_id,
         expected_worktree=str(case["worktree"]),
         expected_checks=[case["check"]],
         expected_identity=expected_identity,
     )
     pending = fixture_verify.build_pending_result(
         pr_id="P1",
-        attempt_id="P1-00000001",
+        attempt_id=expected_attempt_id,
         baseline=case["baseline"],
         worktree=str(case["worktree"]),
         manifest_path=case["manifest_path"],
@@ -2049,15 +2080,16 @@ def _pending_from_case(case, *, expected_identity):
 def test_manifest_observation_binding_normal_pending_worker_and_legacy(
     tmp_path,
 ):
-    from codegrinder import fixture_verify
-    from codegrinder.fixture_verify import FixtureVerifyError
+    from codegrinder import attempt_observation, fixture_verify
+    from codegrinder.fixture_verify import FixtureVerifyError, write_manifest
 
-    # Positive marked v2 manifest: matching observation accepted by normal and
-    # pending readers and by the worker launch path.
+    # Positive marked v2 manifest: matching context identity and digest launch
+    # the worker and produce valid PASS artifacts for normal and pending reads.
     root = tmp_path / "positive"
     case = _observed_manifest_case(root)
     assert case["worker_code"] == 0
     assert case["check_marker"].exists()
+    assert (case["folder"] / "check-0-artifacts").is_dir()
     artifacts, summary = fixture_verify.read_check_artifacts(
         case["manifest_path"],
         ambient={},
@@ -2088,95 +2120,87 @@ def test_manifest_observation_binding_normal_pending_worker_and_legacy(
     assert pending_summary["status"] == "COMPLETE"
     assert pending_artifacts[0].classification == "PASS"
 
-    # A well-formed substituted nonce produces otherwise valid PASS artifacts
-    # and a consistent pending result; the normal and pending readers reject
-    # it only at the identity boundary, not via a digest mismatch.
-    foreign = _observed_manifest_case(
-        tmp_path / "foreign-nonce", nonce="f" * 32,
+    # A well-formed substituted nonce produces otherwise valid PASS artifacts,
+    # a consistent manifest digest and a rebuilt consistent pending result. The
+    # normal and pending readers reject it only at the identity boundary.
+    foreign_reader = _observed_manifest_case(tmp_path / "foreign-reader")
+    assert foreign_reader["worker_code"] == 0
+    assert foreign_reader["check_marker"].exists()
+    foreign_manifest = json.loads(
+        foreign_reader["manifest_path"].read_text(encoding="utf-8"),
     )
-    assert foreign["worker_code"] == 0
-    assert foreign["check_marker"].exists()
-    assert (foreign["folder"] / "check-0.json").is_file()
+    foreign_manifest["observation"]["nonce"] = "f" * 32
+    foreign_digest = write_manifest(
+        foreign_reader["manifest_path"], foreign_manifest,
+    )
+    assert foreign_digest == hashlib.sha256(
+        foreign_reader["manifest_path"].read_bytes(),
+    ).hexdigest()
     generic_artifacts, generic_summary = fixture_verify.read_check_artifacts(
-        foreign["manifest_path"],
+        foreign_reader["manifest_path"],
         expected_pr_id="P1",
         expected_attempt_id="P1-00000001",
-        expected_worktree=str(foreign["worktree"]),
-        expected_checks=[foreign["check"]],
+        expected_worktree=str(foreign_reader["worktree"]),
+        expected_checks=[foreign_reader["check"]],
     )
     assert generic_summary["status"] == "COMPLETE"
+    assert generic_artifacts[0].classification == "PASS"
     pending_foreign = fixture_verify.build_pending_result(
         pr_id="P1",
         attempt_id="P1-00000001",
-        baseline=foreign["baseline"],
-        worktree=str(foreign["worktree"]),
-        manifest_path=foreign["manifest_path"],
-        manifest_checks=[foreign["check"]],
+        baseline=foreign_reader["baseline"],
+        worktree=str(foreign_reader["worktree"]),
+        manifest_path=foreign_reader["manifest_path"],
+        manifest_checks=[foreign_reader["check"]],
         artifacts=generic_artifacts,
         summary=generic_summary,
         child_exit_code=0,
         process=None,
-        configured_checks=[foreign["check"]],
+        configured_checks=[foreign_reader["check"]],
     )
     with pytest.raises(FixtureVerifyError, match="observation identity is invalid"):
         fixture_verify.read_check_artifacts(
-            foreign["manifest_path"],
+            foreign_reader["manifest_path"],
             ambient={},
             expected_pr_id="P1",
             expected_attempt_id="P1-00000001",
-            expected_worktree=str(foreign["worktree"]),
-            expected_checks=[foreign["check"]],
-            expected_identity=foreign["identity"],
+            expected_worktree=str(foreign_reader["worktree"]),
+            expected_checks=[foreign_reader["check"]],
+            expected_identity=foreign_reader["identity"],
         )
     with pytest.raises(FixtureVerifyError, match="observation identity is invalid"):
         fixture_verify.validate_pending_result(
             pending_foreign,
             expected_pr_id="P1",
             expected_attempt_id="P1-00000001",
-            expected_worktree=str(foreign["worktree"]),
-            expected_baseline=foreign["baseline"],
-            expected_checks=[foreign["check"]],
+            expected_worktree=str(foreign_reader["worktree"]),
+            expected_baseline=foreign_reader["baseline"],
+            expected_checks=[foreign_reader["check"]],
             expected_process=None,
-            expected_identity=foreign["identity"],
+            expected_identity=foreign_reader["identity"],
         )
     # Production caller explicitly without a marker rejects observation-bearing
     # evidence instead of fabricating an identity.
     with pytest.raises(FixtureVerifyError, match="observation identity is invalid"):
         fixture_verify.read_check_artifacts(
-            foreign["manifest_path"],
+            foreign_reader["manifest_path"],
             expected_pr_id="P1",
             expected_attempt_id="P1-00000001",
-            expected_worktree=str(foreign["worktree"]),
-            expected_checks=[foreign["check"]],
+            expected_worktree=str(foreign_reader["worktree"]),
+            expected_checks=[foreign_reader["check"]],
             expected_identity=None,
         )
 
     # Observation PR/attempt substitution and top-level conflicts refuse before
     # any artifact directory, check metadata or child marker exists.
     for name, kwargs in (
-        (
-            "observation-pr-mismatch",
-            {"obs_pr_id": "P2"},
-        ),
-        (
-            "observation-attempt-mismatch",
-            {"obs_attempt_id": "P1-00000099"},
-        ),
-        (
-            "top-level-pr-mismatch",
-            {"top_pr_id": "P2"},
-        ),
-        (
-            "top-level-attempt-mismatch",
-            {"top_attempt_id": "P1-00000099"},
-        ),
+        ("observation-pr-mismatch", {"obs_pr_id": "P2"}),
+        ("observation-attempt-mismatch", {"obs_attempt_id": "P1-00000099"}),
+        ("top-level-pr-mismatch", {"top_pr_id": "P2"}),
+        ("top-level-attempt-mismatch", {"top_attempt_id": "P1-00000099"}),
     ):
         rejected = _observed_manifest_case(tmp_path / name, **kwargs)
-        assert rejected["worker_code"] == 2, name
-        assert not rejected["check_marker"].exists(), name
-        assert not (rejected["folder"] / "check-0.json").exists(), name
-        assert not (rejected["folder"] / "result.json").exists(), name
-        assert not (rejected["state"] / "attempt-observations").exists(), name
+        _assert_no_marked_check_effects(rejected, label=name)
         with pytest.raises(FixtureVerifyError, match="observation identity is invalid"):
             fixture_verify.read_check_artifacts(
                 rejected["manifest_path"],
@@ -2185,15 +2209,44 @@ def test_manifest_observation_binding_normal_pending_worker_and_legacy(
                 expected_identity=None,
             )
 
-    # A substituted observation attempt with a consistent manifest ancestry and
-    # top-level fields is still rejected by the admitted marker identity.
+    # A consistently shifted observation attempt produces otherwise valid PASS
+    # artifacts, but the independently admitted marker identity rejects normal
+    # and pending reads at identity validation, not digest validation.
     shifted = _observed_manifest_case(
         tmp_path / "shifted-attempt",
+        admitted_attempt_id="P1-00000099",
         path_attempt_id="P1-00000099",
         top_attempt_id="P1-00000099",
         obs_attempt_id="P1-00000099",
     )
     assert shifted["worker_code"] == 0
+    assert shifted["check_marker"].exists()
+    shifted_expected = attempt_observation.identity_from_marker(
+        shifted["state"], shifted["marker"], pr_id="P1", stage="VERIFY",
+        attempt_id="P1-00000001",
+    )
+    shifted_artifacts, shifted_summary = fixture_verify.read_check_artifacts(
+        shifted["manifest_path"],
+        ambient={},
+        expected_pr_id="P1",
+        expected_attempt_id="P1-00000099",
+        expected_worktree=str(shifted["worktree"]),
+        expected_checks=[shifted["check"]],
+    )
+    assert shifted_summary["status"] == "COMPLETE"
+    shifted_pending = fixture_verify.build_pending_result(
+        pr_id="P1",
+        attempt_id="P1-00000001",
+        baseline=shifted["baseline"],
+        worktree=str(shifted["worktree"]),
+        manifest_path=shifted["manifest_path"],
+        manifest_checks=[shifted["check"]],
+        artifacts=shifted_artifacts,
+        summary=shifted_summary,
+        child_exit_code=0,
+        process=None,
+        configured_checks=[shifted["check"]],
+    )
     with pytest.raises(FixtureVerifyError, match="observation identity is invalid"):
         fixture_verify.read_check_artifacts(
             shifted["manifest_path"],
@@ -2202,16 +2255,33 @@ def test_manifest_observation_binding_normal_pending_worker_and_legacy(
             expected_attempt_id="P1-00000001",
             expected_worktree=str(shifted["worktree"]),
             expected_checks=[shifted["check"]],
-            expected_identity=shifted["identity"],
+            expected_identity=shifted_expected,
+        )
+    with pytest.raises(FixtureVerifyError, match="observation identity is invalid"):
+        fixture_verify.validate_pending_result(
+            shifted_pending,
+            expected_pr_id="P1",
+            expected_attempt_id="P1-00000001",
+            expected_worktree=str(shifted["worktree"]),
+            expected_baseline=shifted["baseline"],
+            expected_checks=[shifted["check"]],
+            expected_process=None,
+            expected_identity=shifted_expected,
         )
 
-    # Missing observation on a marked version-2 attempt is refused with the
-    # admitted identity but remains readable as observation-free legacy
-    # evidence when the production caller has no marker.
+    # Missing observation on a marked version-2 attempt refuses the marked
+    # worker launch and normal/pending marked reads, while genuine
+    # observation-free legacy evidence remains valid with the one-path form.
+    missing_observation = _observed_manifest_case(
+        tmp_path / "missing-observation-marked", remove_observation=True,
+    )
+    _assert_no_marked_check_effects(missing_observation, label="missing observation")
     legacy = _observed_manifest_case(
         tmp_path / "missing-observation", remove_observation=True,
+        include_context=False,
     )
     assert legacy["worker_code"] == 0
+    assert legacy["check_marker"].exists()
     with pytest.raises(FixtureVerifyError, match="observation identity is invalid"):
         fixture_verify.read_check_artifacts(
             legacy["manifest_path"],
@@ -2247,3 +2317,195 @@ def test_manifest_observation_binding_normal_pending_worker_and_legacy(
         expected_identity=None,
     )
     assert legacy_summary["status"] == "COMPLETE"
+
+
+def test_worker_marked_launch_rejects_foreign_identity_context_and_edits(
+    tmp_path,
+):
+    from codegrinder.fixture_verify import encode_worker_launch_context, write_manifest
+
+    # Valid-digest foreign nonce: the manifest digest matches the published
+    # bytes, so rejection must come from the worker's admitted-identity check
+    # before any check effect.
+    foreign = _observed_manifest_case(tmp_path / "foreign-worker", nonce="f" * 32)
+    _assert_no_marked_check_effects(foreign, label="foreign nonce")
+
+    # Marked manifest launched with the legacy one-path form is refused rather
+    # than silently downgraded.
+    missing_context = _observed_manifest_case(
+        tmp_path / "missing-context", include_context=False,
+    )
+    _assert_no_marked_check_effects(missing_context, label="missing context")
+
+    base = _observed_manifest_case(tmp_path / "context-template")
+    assert base["worker_code"] == 0
+    manifest_digest = base["manifest_digest"]
+    from codegrinder.fixture_verify import FixtureVerifyError
+
+    with pytest.raises(FixtureVerifyError, match="digest is invalid"):
+        encode_worker_launch_context(base["identity"], "A" * 64)
+    with pytest.raises(FixtureVerifyError, match="identity is invalid"):
+        encode_worker_launch_context(
+            {**base["identity"], "stage": "CODE"}, manifest_digest,
+        )
+    with pytest.raises(FixtureVerifyError, match="identity is invalid"):
+        encode_worker_launch_context(
+            {**base["identity"], "check_index": 0}, manifest_digest,
+        )
+    valid_context = encode_worker_launch_context(
+        base["identity"], manifest_digest,
+    )
+    encoded = json.loads(valid_context)
+    malformed_contexts = {
+        "not-json": "{not-json",
+        "oversized": "x" * 4096,
+        "wrong-keys": json.dumps({"version": 1}),
+        "extra-key": json.dumps({**encoded, "extra": True}),
+        "wrong-version": json.dumps({**encoded, "version": 2}),
+        "bad-digest": json.dumps({**encoded, "manifest_digest": "A" * 64}),
+        "wrong-stage": json.dumps({
+            **encoded,
+            "identity": {**encoded["identity"], "stage": "CODE"},
+        }),
+        "wrong-check-index": json.dumps({
+            **encoded,
+            "identity": {**encoded["identity"], "check_index": 0},
+        }),
+        "extra-identity-key": json.dumps({
+            **encoded,
+            "identity": {**encoded["identity"], "extra": True},
+        }),
+    }
+    for name, context in malformed_contexts.items():
+        case = _observed_manifest_case(
+            tmp_path / f"context-{name}", encoded_context=context,
+        )
+        _assert_no_marked_check_effects(case, label=name)
+
+    # Post-publication manifest edits keep the original digest in the launch
+    # context and are refused before any check artifact or command effect.
+    def mutator(change):
+        def apply(path, manifest):
+            changed = json.loads(json.dumps(manifest))
+            change(changed, path)
+            write_manifest(path, changed)
+        return apply
+
+    def change_worktree(manifest, _path):
+        manifest["worktree"] = str(tmp_path / "foreign-worktree")
+
+    def change_command(manifest, _path):
+        manifest["checks"][0]["command"] = _py("print('changed')")
+
+    def change_roster(manifest, _path):
+        extra = json.loads(json.dumps(manifest["checks"][0]))
+        extra["index"] = 1
+        extra["metadata_path"] = str(
+            manifest["checks"][0]["metadata_path"].replace("check-0", "check-1"),
+        )
+        extra["stdout_path"] = str(
+            manifest["checks"][0]["stdout_path"].replace("check-0", "check-1"),
+        )
+        extra["stderr_path"] = str(
+            manifest["checks"][0]["stderr_path"].replace("check-0", "check-1"),
+        )
+        manifest["checks"].append(extra)
+
+    def change_result(manifest, path):
+        manifest["result_path"] = str(path.parent / "other.json")
+
+    for name, change in (
+        ("worktree", change_worktree),
+        ("command", change_command),
+        ("roster", change_roster),
+        ("result", change_result),
+    ):
+        case = _observed_manifest_case(
+            tmp_path / f"edit-{name}", manifest_mutator=mutator(change),
+        )
+        _assert_no_marked_check_effects(case, label=name)
+
+
+def test_production_fixture_verify_launch_context_rejects_changed_manifest(
+    tmp_path, monkeypatch,
+):
+    marker = tmp_path / "check-ran"
+    original_write = engine.write_manifest
+    tampered: dict[str, object] = {}
+
+    def write_then_change(path, value):
+        digest = original_write(path, value)
+        if "path" not in tampered:
+            changed = json.loads(json.dumps(dict(value)))
+            changed["worktree"] = str(tmp_path / "foreign-worktree")
+            original_write(path, changed)
+            tampered["path"] = path
+            tampered["bytes"] = path.read_bytes()
+        return digest
+
+    monkeypatch.setattr(engine, "write_manifest", write_then_change)
+    orchestrator, attempt_id, error, _case, _provider = _run_fixture_verify_case(
+        tmp_path, monkeypatch, "changed-manifest",
+        [_check_marker(marker)],
+    )
+    assert isinstance(error, engine.StepExecutionError)
+    assert not marker.exists()
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    assert not (folder / "check-0-artifacts").exists()
+    assert not (folder / "check-0.json").exists()
+    assert not (folder / "check-0.stdout").exists()
+    assert not (folder / "check-0.stderr").exists()
+    assert not (folder / "result.json").exists()
+    assert tampered["path"] == folder / "checks.json"
+    assert tampered["path"].read_bytes() == tampered["bytes"]
+    assert not any(
+        item.get("verdict") == "CHECKS_PASSED"
+        for item in orchestrator.entry("P1").get("step_results", [])
+    )
+    assert orchestrator.entry("P1")["stage"] == "VERIFY"
+
+
+def test_production_fixture_verify_rejects_identity_change_before_launch(
+    tmp_path, monkeypatch,
+):
+    _patch_scope(monkeypatch)
+    marker = tmp_path / "check-ran"
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        gitrepo = make_repo(tmp_path)
+        runtime = _runtime(tmp_path, gitrepo, provider, _ambient(health.endpoint))
+        orchestrator = _orchestrator(
+            tmp_path, gitrepo, _spec(), runtime, RecordingCoder(),
+            checks=[_check_marker(marker)],
+        )
+        attempt_id = _begin(orchestrator, gitrepo.root)
+        original = orchestrator._admitted_verify_observation_identity
+        calls = {"count": 0}
+
+        def changed(pid, record, attempt):
+            identity = original(pid, record, attempt)
+            calls["count"] += 1
+            if calls["count"] >= 2 and identity is not None:
+                return {**identity, "nonce": "0" * 32}
+            return identity
+
+        monkeypatch.setattr(
+            orchestrator, "_admitted_verify_observation_identity", changed,
+        )
+        with pytest.raises(engine.StepExecutionError) as caught:
+            _verify(orchestrator, gitrepo.root)
+        _finish(orchestrator, "FAILED")
+    assert calls["count"] >= 2
+    assert caught.value.code == "FIXTURE_WORKLOAD_LAUNCH_FAILED"
+    assert not marker.exists()
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    assert not (folder / "check-0-artifacts").exists()
+    assert not (folder / "check-0.json").exists()
+    assert not (folder / "check-0.stdout").exists()
+    assert not (folder / "check-0.stderr").exists()
+    assert not (folder / "result.json").exists()
+    assert not any(
+        item.get("verdict") == "CHECKS_PASSED"
+        for item in orchestrator.entry("P1").get("step_results", [])
+    )
+    assert orchestrator.entry("P1")["stage"] == "VERIFY"

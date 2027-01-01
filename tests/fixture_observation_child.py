@@ -77,6 +77,20 @@ def _build(case: Path, *, fixture: bool, checks: list[str] | None = None):
 
 _VERIFY_SCRIPT = "verify-check.py"
 _VERIFY_WITNESS = "verify-check-witness.json"
+_SCAN_TARGET_KINDS = ("WORKTREE", "CHECK_DIR")
+
+
+def _scan_log_line(targets: object) -> str:
+    """Render only bounded allowlisted target kinds for disposable scan logs."""
+    present: set[str] = set()
+    if isinstance(targets, (list, tuple)):
+        for target in targets:
+            if isinstance(target, dict):
+                kind = target.get("kind")
+                if isinstance(kind, str) and kind in _SCAN_TARGET_KINDS:
+                    present.add(kind)
+    kinds = ",".join(kind for kind in _SCAN_TARGET_KINDS if kind in present)
+    return f"SCAN:{kinds}\n"
 
 
 def _verify_check_command(case: Path) -> str:
@@ -271,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
 
             def scanning_linux(targets):
                 with open(scan_log, "a", encoding="utf-8") as handle:
-                    handle.write("SCAN\n")
+                    handle.write(_scan_log_line(targets))
                 return original_linux(targets)
 
             attempt_observation.collect_linux_processes = scanning_linux
