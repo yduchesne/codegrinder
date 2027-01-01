@@ -84,12 +84,13 @@ inspection cannot establish whether it will retry coding or replan edits.
 The overview warns when outstanding eligible work needs setup.
 `grind explain -c coding-host-checks -d` (also `-c coding-host-check`)
 reports checkout authorization, eligible PRs, KVM API access, tools and
-local resources. Details include the QEMU profile path and required limits.
-A missing or stale profile needs a setup refresh. A low inherited limit
-requires a compatible session or service. Use `grind setup --coding-host-checks` to authorize or
+local resources. Use `grind setup --coding-host-checks` to authorize or
 repair the host. A warning is advisory. Diagnostics never run sudo, QEMU,
 a package manager or a network probe. They do not build a VM. Workflow
 startup checks the exact guest recipe and validates available images.
+Details include the QEMU profile path and required limits.
+A missing or stale profile needs a setup refresh. A low inherited limit
+requires a compatible session or service.
 See [development checks](CODING_HOST_CHECKS.md#check-or-prepare-the-host).
 
 The categories have different purposes. Roadmap diagnostics concern planned
