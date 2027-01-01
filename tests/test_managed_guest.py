@@ -418,3 +418,26 @@ def test_boot_diagnostics_are_bounded_and_do_not_echo_serial_data(tmp_path, caps
     assert "firmware,disk" in message and "private-firmware" not in message
     assert "pull" in message and "262144" in message
     assert "private-content" not in message and "panic" not in message
+
+
+def test_guest_refuses_a_system_socket_before_running_unprivileged_code(tmp_path, monkeypatch):
+    from pathlib import Path
+    from codegrinder import host_check_guest
+
+    assert "systemctl mask podman.socket podman.service" in builder.BOOTSTRAP
+    target = tmp_path / "podman.sock"
+    host_check_guest.require_no_system_socket(target)
+    target.touch()  # Any existing entry at the system socket path is forbidden.
+    with pytest.raises(ValueError, match="unexpected system Podman socket"):
+        host_check_guest.require_no_system_socket(target)
+    target.unlink()
+    target.symlink_to(tmp_path / "missing")
+    with pytest.raises(ValueError, match="unexpected system Podman socket"):
+        host_check_guest.require_no_system_socket(target)
+
+    def denied(path):
+        raise PermissionError
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", denied)
+        with pytest.raises(PermissionError):
+            host_check_guest.require_no_system_socket(target)

@@ -50,6 +50,8 @@ for ref in "$@"; do
     runuser -u grind -- env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" podman pull "$ref"
 done
 phase SERVICES
+# The probe uses the local rootless CLI. Never activate a rootful API on guest boot.
+systemctl mask podman.socket podman.service
 systemctl enable grind-check.service
 systemctl mask systemd-networkd-wait-online.service
 touch /etc/cloud/cloud-init.disabled

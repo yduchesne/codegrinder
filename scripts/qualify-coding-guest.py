@@ -11,7 +11,7 @@ from codegrinder import check_artifacts, coding_host_checks, host_check_vm as vm
 
 # Same public, immutable fixture as the real Podman gate. Exercise a short tagged lookup too.
 IMAGE = "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
-PROBE = r'''import json, os, subprocess
+PROBE = r'''import errno, json, os, socket, subprocess
 from pathlib import Path
 
 def require(condition, message):
@@ -28,7 +28,9 @@ require(not Path("unselected").exists(), "unexpected source")
 require("GRIND_HOST_CANARY" not in os.environ, "host environment present")
 require(set(os.listdir("/sys/class/net")) == {"lo"}, "unexpected network")
 require(not Path("/dev/kvm").exists(), "unexpected device")
-require(not Path("/run/podman/podman.sock").exists(), "unexpected socket")
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    status = client.connect_ex("/run/podman/podman.sock")
+    require(status in (errno.ENOENT, errno.EACCES), "unexpected socket")
 require(podman("info", "--format", "{{.Host.Security.Rootless}}") == "true", "rootful Podman")
 marker = Path.home() / ".previous-probe"
 require(not marker.exists(), "previous writable layer survived")

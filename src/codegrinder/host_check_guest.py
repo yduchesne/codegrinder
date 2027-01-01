@@ -70,8 +70,19 @@ def run(command, root, user):
         os.close(directory)
 
 
+def require_no_system_socket(path: Path) -> None:
+    # Check before dropping guest privileges. The non-root user may be unable
+    # to traverse /run/podman even when no socket exists. Reject links too.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError("unexpected system Podman socket")
+
+
 def main():
     os.umask(0o022)
+    require_no_system_socket(Path("/run/podman/podman.sock"))
     with (DEVICES / "virtio-grind-input").open("rb") as stream:
         length = int.from_bytes(stream.read(8), "big")
         if not 0 < length < 256 * 1024**2:
