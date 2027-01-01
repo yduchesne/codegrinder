@@ -83,8 +83,13 @@ inspection cannot establish whether it will retry coding or replan edits.
 
 The overview warns when outstanding eligible work needs setup.
 `grind explain -c coding-host-checks -d` (also `-c coding-host-check`)
-reports checkout authorization, eligible PRs, KVM API access, tools and
-local resources. Use `grind setup --coding-host-checks` to authorize or
+lists the selected PRs and their original CHECK indices, checkout authorization,
+KVM API access, tools and local resources. With a loaded roadmap and no
+outstanding `### Coding Host Checks` selections, it reports that no setup
+is required. The explicit category still shows the optional hardware and
+authorization inventory so you can verify setup in advance. Plain
+`grind explain` skips these checks when there is no eligible work.
+Use `grind setup --coding-host-checks` to authorize or
 repair the host. A warning is advisory. Diagnostics never run sudo, QEMU,
 a package manager or a network probe. They do not build a VM. Workflow
 startup checks the exact guest recipe and validates available images.

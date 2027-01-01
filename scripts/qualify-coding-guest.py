@@ -137,7 +137,8 @@ def qualify(folder: Path) -> None:
     roadmap = repo / "roadmap.md"
     sample = Path(__file__).resolve().parents[1] / "examples/roadmap.v2.md"
     command = "python3 probe/main.py"
-    roadmap.write_text(sample.read_text().replace("REPLACE_WITH_REAL_TEST_COMMAND", "host-only: " + command))
+    checks = f"host-only: {command}\n- host-only: bash native/verify.sh\n\n### Coding Host Checks\n- {command}"
+    roadmap.write_text(sample.read_text().replace("REPLACE_WITH_REAL_TEST_COMMAND", checks))
     os.environ["XDG_STATE_HOME"] = str(folder / "operator")
     grind = str(Path(sys.executable).with_name("grind"))
 

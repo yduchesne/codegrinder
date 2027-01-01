@@ -793,8 +793,11 @@ and [Restart and crash recovery](ARCHITECTURE.md#restart-and-crash-recovery).
 
 ## Get earlier feedback on a repeated host-only failure
 
-Use `grind explain -c coding-host-checks -d` to inspect authorization and
-local readiness. Run `grind setup --coding-host-checks` in the original
+Use `grind explain -c coding-host-checks -d` to inspect eligible PRs and
+check indices. If no setup is required, `host-only:` checks remain pending
+for VERIFY. To enable a repeatable offline probe on a new PR, add it to
+[`### Coding Host Checks`](CODING_HOST_CHECKS.md#select-checks-in-the-roadmap).
+For selected probes, inspect authorization and local readiness. Run `grind setup --coding-host-checks` in the original
 checkout to grant authorization or repair missing tools. For
 `HOST_CHECK_ADMIN_AUTH_REQUIRED`, run setup from a terminal as the normal
 user or have an administrator prepare the host. Only setup can ask for sudo.

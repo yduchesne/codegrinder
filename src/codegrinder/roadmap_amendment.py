@@ -115,6 +115,11 @@ def _semantic_pr(pr: dict) -> dict:
     return {key: value for key, value in pr.items() if key != "status"}
 
 
+def _changed_fields(before: dict, after: dict) -> list[str]:
+    # A new optional section has no key in the previous definition.
+    return sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+
+
 def _fixture_sequence(value: object) -> list[str]:
     if not isinstance(value, list):
         raise RoadmapAmendmentError("ROADMAP_AMENDMENT_INVALID_FIXTURE_REQUIREMENTS")
@@ -174,7 +179,7 @@ def compatible_changes(old: dict, new: dict, state: dict, pid: str
             if (not seen_target or key in entries or is_completed(old_pr.get("status"))
                     or is_completed(new_pr.get("status"))):
                 raise RoadmapAmendmentError(f"ROADMAP_AMENDMENT_STARTED_OR_EARLIER_PR_CHANGED: {key}")
-            future[key] = sorted(k for k in a if a[k] != b[k])
+            future[key] = _changed_fields(a, b)
     if not seen_target or not (additions or added_fixtures or future):
         raise RoadmapAmendmentError("ROADMAP_AMENDMENT_NO_COMPATIBLE_CHANGE")
     return additions, added_fixtures, future
@@ -192,16 +197,23 @@ def _additive_checks(before: dict, after: dict, *, error: str) -> dict:
     """Retain command order and all acceptance; permit only tighter ownership."""
     a, b = _semantic_pr(before), _semantic_pr(after)
     old_checks, new_checks = a.pop("checks"), b.pop("checks")
+    old_probes, new_probes = a.pop("coding_host_checks", []), b.pop("coding_host_checks", [])
     old_acceptance, new_acceptance = a.pop("acceptance"), b.pop("acceptance")
     if a != b or new_acceptance[:len(old_acceptance)] != old_acceptance or old_checks == new_checks:
         raise RoadmapAmendmentError(error + "_NOT_ADDITIVE: " + before["id"])
     old_commands = [check_command(item) for item in old_checks]
     new_commands = [check_command(item) for item in new_checks]
+    # New gates may opt in. Existing command permissions are pinned, including VERIFY-only.
+    if [cmd for cmd in new_probes if cmd in old_commands] != old_probes:
+        raise RoadmapAmendmentError(error + "_CODING_HOST_CHECKS_CHANGED: " + before["id"])
     if ([item for item in new_commands if item in old_commands] != old_commands
             or any(is_host_only_check(item) and item not in new_checks for item in old_checks)):
         raise RoadmapAmendmentError(error + "_REMOVED_OR_REORDERED: " + before["id"])
-    return {"old_checks": old_checks, "new_checks": new_checks,
-            "added_acceptance": new_acceptance[len(old_acceptance):]}
+    delta = {"old_checks": old_checks, "new_checks": new_checks,
+             "added_acceptance": new_acceptance[len(old_acceptance):]}
+    if new_probes != old_probes:
+        delta["added_coding_host_checks"] = [cmd for cmd in new_probes if cmd not in old_probes]
+    return delta
 
 
 def _check_manifest(old: dict, new: dict, pid: str, changes: dict) -> bytes:
@@ -262,12 +274,12 @@ def initial_check_changes(old: dict, new: dict, state: dict, pid: str) -> tuple[
         statuses = (None, "PENDING", "IN_PROGRESS") if index == start else (None, "PENDING")
         if before.get("status") not in statuses or after.get("status") not in statuses:
             raise RoadmapAmendmentError("ROADMAP_INITIAL_CHECKS_STATUS_INVALID: " + key)
-        if _semantic_pr(before) == _semantic_pr(after):
+        fields = _changed_fields(_semantic_pr(before), _semantic_pr(after))
+        if not fields:
             continue
         changes[key] = _additive_checks(before, after, error="ROADMAP_INITIAL_CHECKS")
         if index > start:
-            future[key] = sorted(k for k in _semantic_pr(before)
-                                 if before[k] != after[k])
+            future[key] = fields
     if pid not in changes:
         raise RoadmapAmendmentError("ROADMAP_INITIAL_CHECKS_NO_ACTIVE_CHANGE")
     return future, _check_manifest(old, new, pid, changes)

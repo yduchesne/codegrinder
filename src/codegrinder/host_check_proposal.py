@@ -3,32 +3,13 @@ from __future__ import annotations
 
 import base64
 import json
-from pathlib import Path
 import re
-import shlex
 import subprocess
 from typing import Any
 
 from . import host_check_builder as builder, host_check_vm as vm, managed_guest, probe_authorization, runner_lock
+from .roadmap import host_script_checks
 from .selection import HOLD_STATUSES, is_completed
-from .roadmap import check_command, is_host_only_check
-
-
-def _root(command: str) -> str | None:
-    # Only literal script invocations. Shell programs, redirections and substitutions
-    # are still mandatory in VERIFY but never become development requests.
-    if not re.fullmatch(r"[a-zA-Z0-9_./:=@+, -]+", command):
-        return None
-    words = shlex.split(command)
-    if not words:
-        return None
-    if words[0] in ("python", "python3", "bash", "sh"):
-        words = words[1:]
-    if (not words or not re.fullmatch(r"(?:[.]/)?[A-Za-z0-9_][a-zA-Z0-9_./+-]*[.](?:py|sh)", words[0])
-            or any(p in ("", "..", ".", ".git") for p in words[0].removeprefix("./").split("/"))):
-        return None
-    path = Path(words[0])
-    return str(path.parent if path.parent != Path(".") else path)
 
 
 def _pins(source: bytes, scripts: tuple[str, ...] = ()) -> tuple[str, ...]:
@@ -53,16 +34,10 @@ def _pins(source: bytes, scripts: tuple[str, ...] = ()) -> tuple[str, ...]:
 
 
 def eligible(pr: dict) -> tuple[tuple[int, str, str], ...]:
-    if pr.get("fixtures"):
+    selected = pr.get("coding_host_checks")
+    if not selected:
         return ()
-    result = []
-    for index, text in enumerate(pr["checks"]):
-        if is_host_only_check(text):
-            command = check_command(text)
-            root = _root(command)
-            if root:
-                result.append((index, command, root))
-    return tuple(result)
+    return tuple(item for item in host_script_checks(pr) if item[1] in selected)
 
 
 def pending(prs: list[dict], entries: dict, scope: tuple[str, ...] = ()) -> list[dict]:

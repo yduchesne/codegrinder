@@ -298,6 +298,10 @@ VERIFY and `grind init` do not require this optional guest infrastructure.
 | Authorize a preinstalled host without sudo | `grind setup --coding-host-checks --yes --no-install` |
 | Revoke this checkout's grant | `grind setup --revoke-coding-host-checks` |
 
+Only PRs with an explicit [Coding Host Checks selection](CODING_HOST_CHECKS.md#select-checks-in-the-roadmap)
+need this setup. With ordinary `host-only:` checks alone, skip this section
+and run Codegrinder without a bypass flag.
+
 Run setup inside each trusted checkout as the account that runs Codegrinder.
 Setup reuses healthy tools and supports APT, DNF, YUM, Zypper and Pacman.
 Setup also creates or repairs the [QEMU resource profile](CODING_HOST_CHECKS.md#qemu-resource-profile).
@@ -306,7 +310,7 @@ The host must expose KVM. Only setup can install packages or invoke sudo.
 No manual image download is required. A previous invocation-scoped approval
 does not grant continuing access. Run setup once after upgrading.
 
-Normal `run` and `resume` check prerequisites before recovery or agent work.
+For selected probes, `run` and `resume` check prerequisites before recovery or agent work.
 Use `--skip-coding-host-checks` for one invocation if needed. See
 [managed guest setup](CODING_HOST_CHECKS.md) for eligibility, deployment
 examples, limits and recovery.

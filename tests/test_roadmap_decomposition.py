@@ -476,6 +476,17 @@ def test_initial_plan_check_resume(tmp_path, already_on_new_base, after_refresh)
             worker.logs.close()
 
 
+def test_initial_plan_check_amendment_records_new_coding_permissions():
+    command = "bash scripts/qualify.sh"
+    proposed = QUALIFIED.replace(f"- host-only: {command}", f"- host-only: {command}\n\n### Coding Host Checks\n- {command}")
+    state = {"prs": {PID: stopped()}}
+    future, manifest = amend.initial_check_changes(parse_roadmap(OLD), parse_roadmap(proposed), state, PID)
+    assert future == {"PR-002": ["checks", "coding_host_checks"]}
+    changes = json.loads(manifest)["changes"]
+    for pid in (PID, "PR-002"):
+        assert changes[pid]["added_coding_host_checks"] == [command]
+
+
 def test_initial_plan_check_amendment_rejects_nonadditive_changes():
     old, new = parse_roadmap(OLD), parse_roadmap(QUALIFIED)
     state = {"prs": {PID: stopped()}}

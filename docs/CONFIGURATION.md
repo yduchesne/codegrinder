@@ -1116,8 +1116,11 @@ and [Host-only verification failures](TROUBLESHOOTING.md#host-only-verification-
 
 ### Optional development checks during coding
 
-Eligible host-only scripts automatically enable development checks for
-`grind run` and `grind resume`. Run `grind setup --coding-host-checks` once
+Select development checks in the PR’s optional
+[`### Coding Host Checks` section](ROADMAP.md#host-only-verification-checks).
+Without a selection, all `host-only:` commands stay exclusive to VERIFY.
+Neither `additional_sources` nor a checkout grant selects any command.
+For opted-in checks, run `grind setup --coding-host-checks` once
 per checkout. Use `--yes` to authorize unattended and add `--no-install`
 to require a preconfigured host. Use `grind setup --revoke-coding-host-checks`
 to remove the grant. Inspect it with `grind explain -c coding-host-checks -d`.

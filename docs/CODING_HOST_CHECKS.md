@@ -7,8 +7,13 @@ the observations to repair the candidate before running the full local
 suite. **The real host still has to pass independent VERIFY.** Hosted CI,
 review, publication and merge gates still apply.
 
-This feature is optional. Existing commands, roadmaps, configuration files
-and saved attempts need no migration. Use it only for commands that can run
+**By default, every `host-only:` command runs exclusively in VERIFY.**
+If no pending PR in scope selects a coding check, use plain `grind run` or
+`grind resume`. You need no checkout grant, KVM, guest tools or
+`--skip-coding-host-checks`. The real host checks still need their usual
+prerequisites. Existing roadmaps and saved attempts need no edits.
+
+Use [explicit selection](#select-checks-in-the-roadmap) only for commands that can run
 offline on a copy of selected source files, with a private disposable disk
 and without fixtures, credentials, external services or a writable checkout.
 For example, a probe that creates and removes its own rootless containers
@@ -32,7 +37,7 @@ Ordinary verification and BLOCKER investigation work without KVM.
 
 ## Check or prepare the host
 
-Run these commands as the usual non-root operator in the original Git checkout.
+For opted-in checks, run these commands as the usual non-root operator in the original Git checkout.
 Use the same configuration options you normally use with `explain` and `run`.
 Setup needs no roadmap path.
 
@@ -124,22 +129,41 @@ runner checks the exact recipe, file ownership and integrity and checks KVM
 user memory support without creating a VM. A missing guest is normal. For a damaged cache, inspect the
 reported files and move the affected entry aside while no runner is using it.
 
-## What qualifies automatically
+## Select checks in the roadmap
 
-For example, this fixture-free PR check can provide earlier feedback.
+For each fixture-free PR, list only the commands safe to repeat offline.
+Copy the exact script and arguments from its `### Checks` list without
+the `host-only: ` marker.
 
 ```markdown
 ### Checks
 - python3 -m unittest discover
 - host-only: python3 tests/fixture/qualify_storage.py --runtime podman
+- host-only: bash scripts/qualify-native.sh
+
+### Coding Host Checks
+- python3 tests/fixture/qualify_storage.py --runtime podman
 ```
 
-Codegrinder preserves the index (1 here) and exact command. Eligible forms
-are literal repository-relative Python or shell scripts ending in `.py` or
-`.sh`, optionally prefixed by python, python3, bash or sh, with simple
-literal arguments. Compound commands, substitutions, quoted arguments,
-paths outside the checkout and PRs using workflow fixtures are excluded.
-All host-only declarations still run in independent VERIFY.
+During CODE or CODE_FIXUP the agent can request CHECK-1. Only the
+orchestrator can execute it. CHECK-2 stays exclusive to the real host,
+even though its command also names a shell script. Both host gates and
+the unit tests must pass in independent VERIFY in the original order.
+
+The optional section accepts one to eight distinct exact matches per PR.
+Use repository-relative `.py` or `.sh` scripts, optionally prefixed by
+`python`, `python3`, `bash` or `sh`, with simple literal arguments.
+The parser rejects empty sections, duplicates, unknown or unmarked checks,
+compound commands, substitutions, quoted arguments and paths outside
+the checkout. A PR declaring `### Fixtures` cannot opt in. Adding workflow
+fixtures via the CLI also disables probes for the affected work.
+
+**Upgrading from automatic script detection.** A checkout grant remains
+valid, but existing host-only scripts now run only in VERIFY. To keep
+using probes, select the commands in a reviewed roadmap before starting
+the PR. Changing the selection changes the pinned roadmap definition.
+Do not edit an active workflow's roadmap to enable a probe.
+See [roadmap syntax and amendments](ROADMAP.md#host-only-verification-checks).
 
 Use only repeatable, self-cleaning scripts suitable for a disposable offline
 VM. The script directory, or the file itself for a root-level script, is
@@ -192,7 +216,7 @@ to see the configured additions. It does not launch the probe.
 Remove the old `--coding-host-checks` argument and any policy path from
 workflow commands. Prior per-run approval and external policies do not
 grant continuing permission. Custom guest paths are no longer CLI inputs.
-Run setup once even if the machine already has the required tools.
+For opted-in work, run setup once even if the machine already has the required tools.
 
 When the roadmap needs probes, `run` and `resume` log a
 `CODING_HOST_PREFLIGHT` warning before checking authorization, inputs and VM
@@ -291,7 +315,7 @@ the workflow stops without trying to install anything mid-run.
 ## How CI checks the probe VM
 
 The `coding-guest-kvm` job runs on its own disposable Ubuntu runner.
-It tests unattended setup, reuse, automatic selection and revocation with closed stdin using
+It tests unattended setup, reuse, selection from a mixed roadmap and revocation with closed stdin using
 `scripts/qualify-coding-guest.py` with a private, empty cache. It requires
 real hardware acceleration, a verified Ubuntu image, rootless Podman
 and the pinned public fixture image. Missing prerequisites fail the job.
@@ -414,8 +438,10 @@ grind resume --pr PR-001 --conf out/grind.toml
 
 No correction file is needed to request the investigation. Codegrinder
 validates the original plan, attempt, guest exit, candidate at the time of
-the request and the original input snapshot. Added files apply to future
-probes. The failed request is never replayed. Existing attempt counts,
+the request and the original input snapshot. For a stop recorded before
+explicit selection, the saved managed commands must match the full original
+script selection. This permits read-only investigation without granting
+permission for a new probe. Added files apply to future probes. The failed request is never replayed. Existing attempt counts,
 parked work and all gates remain in force. Check the remaining blocker,
 plan, code and review budgets before continuing.
 

@@ -13,14 +13,13 @@ import time
 import tomllib
 from typing import Any
 
-from . import check_artifacts, host_check_vm as vm, managed_guest, runner_lock
+from . import check_artifacts, host_check_proposal, host_check_vm as vm, managed_guest, runner_lock
 from .coding_reports import report_path, verified_report
 from .host_check_monitor import QemuMonitor, TAIL_BYTES, valid_summary
 from .interfaces import CodingResult, CodingStep, CodingTask
 from .pr_identifiers import validate_pr_identifier
 from .prompt_artifacts import fingerprint, json_bytes, persist_prompt, read_pinned, read_snapshot, source_entry, write_once
 from .recovery import process_identity, process_status, worktree_snapshot
-from .roadmap import check_command, is_host_only_check
 from .run_logging import safe_error_code
 
 MARKER = "CODEGRINDER_HOST_CHECK"
@@ -46,10 +45,9 @@ class Policy:
         if (pr["id"] != self.pr_id or pr.get("fixtures") or not self.checks
                 or len(dict(self.checks)) != len(self.checks)):
             raise vm.CheckRefused("HOST_CHECK_SELECTION_INVALID")
+        authorized = {i: cmd for i, cmd, _ in host_check_proposal.eligible(pr)}
         for index, command in self.checks:
-            if (type(index) is not int or not 0 <= index < len(pr["checks"])
-                    or not is_host_only_check(pr["checks"][index])
-                    or check_command(pr["checks"][index]) != command):
+            if type(index) is not int or index not in authorized or authorized[index] != command:
                 raise vm.CheckRefused("HOST_CHECK_DECLARATION_MISMATCH")
 
     def instructions(self) -> str:
@@ -67,6 +65,7 @@ class Policy:
             "report the blocker. Repair before requesting the same check again. An advisory pass "
             "does not qualify the host or replace any local check. Run all mandatory unmarked checks on "
             "the final candidate before your normal coding report. Report host gates pending VERIFY.\n"
+            "All other host-only checks are reserved exclusively for independent VERIFY. "
             f"Authorized indices: {json.dumps(dict(self.checks))}. "
             f"Source paths: {json.dumps(self.sources)}. At most {self.max_requests} requests, "
             f"{self.timeout_seconds}s each, {self.total_seconds}s combined.\n"

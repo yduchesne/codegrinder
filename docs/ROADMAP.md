@@ -219,8 +219,10 @@ Markdown sections. Use their exact titles.
 
 Checks must be deterministic, repeatable on the same candidate, and fail with meaningful diagnostics and nonzero status. Include the actual toolchain, features, prerequisites and required test/coverage topology (using owned fixture setup/cleanup where needed). Do not include credentials in shell commands; exact commands and output are retained in private verification artifacts. A coverage floor is a requirement, not a hint. The coding agent must add meaningful tests or correct ordinary defects within the authorized design and paths, without returning merely to report a shortfall. Only the orchestrator owns publication, hosted CI coordination, independent review and merge.
 
-The optional `### Status` section is described below. The optional
-`### Fixtures` section declares a nonempty bullet list of logical test-fixture
+The optional [`### Coding Host Checks` section](#host-only-verification-checks)
+selects host scripts for early feedback. Omit it to reserve all host gates
+for independent VERIFY. The optional `### Status` section is described below.
+The optional `### Fixtures` section declares a nonempty bullet list of logical test-fixture
 IDs (lowercase ASCII letter followed by up to 63 letters, digits, underscores
 or hyphens; `none` is reserved). Omit the section for no requirements.
 Fixture declarations are parsed in FIXTURE-01 but execution is deliberately
@@ -258,7 +260,8 @@ coding agent. The prefix is a roadmap marker, not shell syntax.
 | Check type | CODE / CODE_FIXUP | Independent VERIFY |
 | --- | --- | --- |
 | Unmarked | Must pass before normal coding handoff | Must pass again |
-| `host-only: <command>` | Implement and inspect; report pending | Execute and require passing evidence |
+| `host-only:` only | Implement and inspect, report pending | Execute and require passing evidence |
+| `host-only:` also listed in `### Coding Host Checks` | May request an offline probe by index, report host result pending | Execute and require fresh passing evidence |
 | Hosted `required-checks` | Not executed by the agent | Separate hosted CI gate after PUBLISH |
 
 The example assumes the project supplies the indicated script. PLAN and
@@ -271,16 +274,37 @@ the original list order and with the existing command timeout. All checks
 must pass before publication. A new candidate must earn new verification
 evidence; earlier passing results do not authorize publishing it.
 
-After [repository setup](CODING_HOST_CHECKS.md), literal Python and shell
-script declarations under `host-only:` are automatically eligible for
-offline development probes on fixture-free PRs. Review them for safe
-repetition and non-secret inputs. Shell pipelines and unsupported command
-forms remain verification-only. For unsuitable workloads use
-`--skip-coding-host-checks` on the workflow command. The agent can request
-an index and only the orchestrator runs the disposable guest. The real
-host and hosted CI gates remain pending.
+**Host-only checks are VERIFY-only by default.** A script name, checkout
+authorization or TOML source list cannot enable a probe. When no PR in
+scope opts in, ordinary `grind run` and `grind resume` need no guest setup
+and no `--skip-coding-host-checks`.
 
-No new roadmap field or change to the pinned command list is needed.
+For a fixture-free PR, use a separate level-three section to allow the
+coding agent to request selected checks from the orchestrator. For example,
+
+```markdown
+### Checks
+- uv run --no-sync pytest
+- host-only: python3 qa/storage.py --offline
+- host-only: bash scripts/qualify-native.sh
+
+### Coding Host Checks
+- python3 qa/storage.py --offline
+```
+
+Only CHECK-1 is available for early feedback after [checkout setup](CODING_HOST_CHECKS.md).
+The native gate remains exclusive to VERIFY. Copy one to eight distinct
+commands from this PR's `Checks` list exactly, including arguments and
+omitting `host-only: `. Use literal repository-relative `.py` or `.sh`
+scripts with simple arguments. Unknown, unmarked, duplicate or unsupported
+commands, an empty list and combining the section with `### Fixtures` are
+invalid. The guest request uses the original zero-based Checks index.
+This section never adds, reorders or satisfies VERIFY checks.
+
+The selection is part of the pinned PR definition. Omitting it preserves
+existing roadmap fingerprints. In the additive qualification procedures
+below, only newly added checks can also opt in. Existing commands retain
+their coding permissions. Leave an active PR’s pinned inputs intact.
 
 Write one bullet per command. The marker is case-sensitive and requires
 a space and a nonempty command. Do not repeat the marker or declare the

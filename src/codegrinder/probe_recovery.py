@@ -11,6 +11,7 @@ from .host_check_proposal import eligible as eligible_checks
 from .operator_resume import ResumeError, _attempt_id, _validate_admissions
 from .prompt_artifacts import fingerprint, json_bytes, read_pinned, validate_prompt_input
 from .recovery import process_status
+from .roadmap import host_script_checks
 from .selection_override import selected_pr
 
 STAGES = ("CODE", "CODE_FIXUP")
@@ -139,10 +140,17 @@ def validate_live(orch: Any, pid: str, source: dict, revision: int, facts: dict,
         item = validate_prompt_input(orch._input_dir(pid), attempt_id=source["id"], pr_id=pid,
                                      stage=source["stage"], raw=source["prompt_input"])
         manifest = json.loads(read_pinned(Path(item.manifest_path), item.manifest_pin()))
+    candidates = eligible_checks(pr)
+    if "coding_host_checks" not in pr:
+        # A stopped pre-opt-in probe can still be investigated read-only. Require
+        # the complete old auto-selection, never recreate a policy for execution.
+        candidates = host_script_checks(pr)
+        if source["development_policy"]["checks"] != [[i, cmd] for i, cmd, _ in candidates]:
+            raise ResumeError("PROBE_SCOPE_INVALID")
     if (orch._fixture_requirements(pid) or process_status(source["process"]) != "EXITED"
             or manifest["adapter"]["adapter"] not in ("pi", "codex")
             or not any([facts["index"], cmd] in source["development_policy"]["checks"]
-                       for idx, cmd, _ in eligible_checks(pr) if idx == facts["index"])):
+                       for idx, cmd, _ in candidates if idx == facts["index"])):
         raise ResumeError("PROBE_SCOPE_INVALID")
     original = {**entry, "execution": source}
     coding_recovery._check_inputs(orch, pid, original, manifest, revision, manifest["adapter"]["adapter"])
@@ -153,12 +161,16 @@ def validate_live(orch: Any, pid: str, source: dict, revision: int, facts: dict,
 
 def admit(orch: Any, pid: str, source: dict) -> dict:
     policy = orch.coding_policies.get(pid) or orch.coding_policy
-    if not policy or not policy.managed:
+    pr = selected_pr(orch.config, orch.state, pid)
+    if policy is None and ("coding_host_checks" in pr or orch.context.skip_coding_host_checks):
+        raise ResumeError("PROBE_POLICY_REQUIRED")
+    if policy is not None and not policy.managed:
         raise ResumeError("PROBE_POLICY_REQUIRED")
     facts = evidence(orch, pid, source)
-    policy.validate(selected_pr(orch.config, orch.state, pid))
-    if facts["index"] not in dict(policy.checks):
-        raise ResumeError("PROBE_SCOPE_INVALID")
+    if policy is not None:
+        policy.validate(pr)
+        if facts["index"] not in dict(policy.checks):
+            raise ResumeError("PROBE_SCOPE_INVALID")
     validate_live(orch, pid, source, orch.entry(pid)["fixups"], facts, initial=True)
     return facts
 

@@ -22,8 +22,8 @@ def checkout(tmp_path, monkeypatch):
     monkeypatch.chdir(repo)
     subprocess.run(["git", "init", "-q"], check=True)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    (repo / "roadmap.md").write_text(SAMPLE.read_text().replace("REPLACE_WITH_REAL_TEST_COMMAND",
-                                                               "true\n- host-only: " + COMMAND))
+    checks = f"true\n- host-only: {COMMAND}\n- host-only: bash native/gate.sh\n\n### Coding Host Checks\n- {COMMAND}"
+    (repo / "roadmap.md").write_text(SAMPLE.read_text().replace("REPLACE_WITH_REAL_TEST_COMMAND", checks))
     (repo / "grind.toml").write_text('[plan.roadmap]\npath = "roadmap.md"\n')
     monkeypatch.setattr(deps, "_device", lambda: True)
     monkeypatch.setattr(deps, "tool", lambda role: deps.TOOLS[role][0])
@@ -208,7 +208,7 @@ def test_implicit_selection_all_prs_and_temporary_skip(checkout, monkeypatch, ca
 def test_no_probe_for_fixture_completed_held_or_arbitrary_shell(checkout):
     checks = ["host-only: " + COMMAND, "host-only: echo arbitrary", "host-only: bash x.sh && echo next",
               "host-only: python3 ../outside.py", "host-only: sh run.sh > output"]
-    pr = {"id": "PR-001", "checks": checks}
+    pr = {"id": "PR-001", "checks": checks, "coding_host_checks": [COMMAND]}
     assert discovery.eligible(pr) == ((0, COMMAND, "tests/fixture"),)
     assert not discovery.pending([dict(pr, fixtures=["db"])], {})
     assert not discovery.pending([dict(pr, status="DONE")], {})
@@ -297,3 +297,76 @@ def test_additional_dependencies_and_preflight_messages(checkout, command, monke
     assert "disposition=FAILED" in failed.out and "verification has passed" not in failed.out
     assert cli.main([*args, "--skip-coding-host-checks"]) == 0
     assert "CODING_HOST_PREFLIGHT" not in capsys.readouterr().out and calls == ["preflight"]
+
+
+@pytest.mark.parametrize("args", [["run"], ["run", "--pr", "PR-001"], ["resume", "--pr", "PR-001"]])
+def test_verify_only_needs_no_setup_or_skip_flag(checkout, monkeypatch, capsys, args):
+    roadmap = checkout / "roadmap.md"
+    roadmap.write_text(roadmap.read_text().replace(f"\n\n### Coding Host Checks\n- {COMMAND}", ""))
+    with (checkout / "grind.toml").open("a") as conf:
+        conf.write('[coding.host_checks]\nadditional_sources=["unused/missing.py"]\n')
+
+    def unexpected(*a, **kw):
+        pytest.fail("VERIFY-only checks must not touch authorization, inputs or the VM")
+
+    for module, name in ((auth, "require"), (auth, "status"), (deps, "readiness"),
+                         (deps.vm, "snapshot"), (managed_guest, "startup")):
+        monkeypatch.setattr(module, name, unexpected)
+
+    def record(self, **kwargs):
+        assert not self.coding_policies and not self.context.skip_coding_host_checks
+        assert self.config["prs"][0]["checks"] == ["true", "host-only: " + COMMAND, "host-only: bash native/gate.sh"]
+        self.logs.close()
+        return 0
+
+    monkeypatch.setattr(engine.DefaultOrchestrator, args[0], record)
+    assert cli.main(args) == 0
+    assert cli.main(["explain"]) == 0
+    out, err = capsys.readouterr()
+    assert "CODING_HOST_PREFLIGHT" not in out + err and auth.WARNING not in out + err
+
+
+def test_explicit_inventory_without_selected_probes(checkout, monkeypatch, capsys):
+    roadmap = checkout / "roadmap.md"
+    roadmap.write_text(roadmap.read_text().replace(f"\n\n### Coding Host Checks\n- {COMMAND}", ""))
+    args = ["explain", "-c", "coding-host-checks", "-d"]
+    monkeypatch.setattr(deps, "_device", lambda: False)
+    assert cli.main(args) == 0
+    output = capsys.readouterr().out
+    assert "No setup required" in output and "WARNING" not in output
+    assert "/dev/kvm  MISSING" in output and "Repository authorization  MISSING" in output
+    monkeypatch.setattr(deps, "_device", lambda: True)
+    assert cli.main([*SETUP, "--yes", "--no-install"]) == 0
+    assert cli.main(args) == 0
+    output = capsys.readouterr().out
+    assert "/dev/kvm  READY" in output and "Repository authorization  AUTHORIZED" in output
+    assert "WARNING" not in output and "No setup required" in output
+
+
+def test_selected_pr_ignores_later_opt_in(checkout, monkeypatch, capsys):
+    roadmap = checkout / "roadmap.md"
+    roadmap.write_text(roadmap.read_text().replace(f"\n\n### Coding Host Checks\n- {COMMAND}", "", 1))
+
+    def record(self, **kwargs):
+        assert not self.coding_policies
+        self.logs.close()
+        return 0
+
+    monkeypatch.setattr(engine.DefaultOrchestrator, "run", record)
+    monkeypatch.setattr(engine.DefaultOrchestrator, "resume", record)
+    assert cli.main(["run", "--pr", "PR-001"]) == 0
+    assert cli.main(["resume", "--pr", "PR-001"]) == 0
+    assert cli.main(["explain", "-c", "coding-host-checks", "-d"]) == 0
+    output = capsys.readouterr().out
+    assert "PR-002  CHECK-1" in output and "PR-001" not in output
+    assert cli.main(["run"]) == 2
+    assert "AUTHORIZATION_MISSING" in capsys.readouterr().err
+
+
+def test_fixture_qualification_does_not_require_a_guest():
+    from codegrinder.roadmap import parse_roadmap
+
+    roadmap = parse_roadmap((SAMPLE.parents[1] / "docs/roadmap/fixtures/ROADMAP.md").read_text())
+    qualification = next(pr for pr in roadmap["prs"] if pr["id"] == "FIXTURE-07-C")
+    assert "host-only: bash scripts/qualify-fixtures-e2e.sh" in qualification["checks"]
+    assert not discovery.eligible(qualification)
