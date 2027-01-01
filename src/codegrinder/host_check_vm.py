@@ -146,8 +146,10 @@ def _argv(disks: tuple[int, int, int]) -> list[str]:
             "-smp", "2", "-m", "4096", "-nic", "none", "-display", "none", "-monitor", "none",
             "-serial", "none", "-no-reboot", "-sandbox",
             "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"]
-    for i, (fd, role, mode) in enumerate(zip(disks, ("base", "input", "output"),
-                                           (",snapshot=on", ",readonly=on", ""), strict=True), 1):
+    # QEMU's default auto-read-only opens a disk read-only until it has a writer.
+    # fdset requires an exact mode match. Only the bounded result FD is O_RDWR.
+    modes = (",snapshot=on", ",readonly=on", ",auto-read-only=off")
+    for i, (fd, role, mode) in enumerate(zip(disks, ("base", "input", "output"), modes, strict=True), 1):
         boot = ",bootindex=1" if role == "base" else ""
         args.extend(["-add-fd", f"fd={fd},set={i}", "-drive",
                      f"file=/dev/fdset/{i},format=raw,if=none,id={role}{mode}",
@@ -180,7 +182,8 @@ def execute(image: Path, digest: str, source: bytes, command: str, deadline: flo
                 categories = {b"Permission denied": "access", b"Invalid argument": "option",
                               b"No such file": "path", b"fdset": "fdset", b"Could not open": "open",
                               b"Cannot allocate memory": "memory", b"seccomp": "seccomp", b"KVM": "kvm",
-                              b"read-only": "readonly", b"Failed to get": "lock", b"not supported": "unsupported"}
+                              b"read-only": "readonly", b"Failed to get": "lock", b"not supported": "unsupported",
+                              b"/dev/fdset/1": "base", b"/dev/fdset/2": "source", b"/dev/fdset/3": "result"}
                 facts = ",".join(tag for pattern, tag in categories.items() if pattern in message)
                 print(f"QEMU exit {status}, observations {facts or 'none'}", file=sys.stderr, flush=True)
                 raise CheckRefused("HOST_CHECK_GUEST_FAILED")

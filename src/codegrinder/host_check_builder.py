@@ -61,11 +61,13 @@ SMOKE = b'''import json, os, pathlib, subprocess
 assert os.getuid() != 0
 assert not os.access(__file__, os.W_OK)
 assert set(os.listdir("/sys/class/net")) == {"lo"}
+print("GRIND_SMOKE_RUNTIME", flush=True)
 version = subprocess.check_output(["podman", "--version"], text=True)
 subprocess.run(["podman", "info"], check=True, stdout=subprocess.DEVNULL)
 for original, pinned in json.loads(pathlib.Path("images.json").read_bytes()):
     ids = []
     for ref in (pinned, original):
+        print("GRIND_SMOKE_ORIGINAL" if ids else "GRIND_SMOKE_PINNED", flush=True)
         item, = json.loads(subprocess.check_output(["podman", "image", "inspect", ref]))
         ids.append(item.get("Id") or item.get("ID"))
     if not ids[0] or ids[0] != ids[1]:
@@ -215,13 +217,17 @@ def build(base, expected, output, images, *, deadline=None, managed=False):
         print("Starting offline Podman smoke test", file=sys.stderr, flush=True)
         snapshot = vm.execute(disk, digest, source, "python3 smoke.py", min(deadline, time.monotonic()+300), lambda pid: None)
         if "result.json" not in snapshot["files"]:
+            output_tail = base64.b64decode(snapshot["files"].get("stdout", ""), validate=True)
+            phases = [name for name in ("RUNTIME", "PINNED", "ORIGINAL")
+                      if ("GRIND_SMOKE_" + name).encode() in output_tail.splitlines()]
+            print("Offline smoke reached " + (",".join(phases) or "no runtime marker"), file=sys.stderr)
             raise vm.CheckRefused("HOST_CHECK_GUEST_SMOKE_INCOMPLETE")
         result = json.loads(base64.b64decode(snapshot["files"]["result.json"]))
         expected_result = {"version": 1, "outcome": "PASS", "exit_code": 0, "reason_code": "SMOKE_PASS"}
         if snapshot["exit_code"] != 0 or result != expected_result or sha256(disk) != digest:
             raise vm.CheckRefused("HOST_CHECK_GUEST_SMOKE_FAILED")
         if not managed:
-            print("Guest runtime", base64.b64decode(snapshot["files"]["stdout"]).decode().strip())
+            print("Guest runtime", base64.b64decode(snapshot["files"]["stdout"]).decode().strip().splitlines()[-1])
         os.link(disk, output)
         if not managed:
             print(f'image = {json.dumps(str(output))}\nimage_sha256 = "{digest}"')

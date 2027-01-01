@@ -266,6 +266,13 @@ def test_no_command_or_host_environment_crosses_qemu_argv(tmp_path, monkeypatch)
         assert not any("probe" in arg or "virtfs" in arg or "socket" in arg for arg in args)
         assert set(kwargs["env"]) == {"PATH", "HOME", "TMPDIR"}
         base, request, output = kwargs["pass_fds"]
+        assert [fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE for fd in (base, request, output)] == [
+            os.O_RDONLY, os.O_RDONLY, os.O_RDWR]
+        assert [arg for arg in args if arg.startswith("file=/dev/fdset/")] == [
+            "file=/dev/fdset/1,format=raw,if=none,id=base,snapshot=on",
+            "file=/dev/fdset/2,format=raw,if=none,id=input,readonly=on",
+            "file=/dev/fdset/3,format=raw,if=none,id=output,auto-read-only=off",
+        ]
         assert fcntl.fcntl(request, vm.GET_SEALS) & vm.WRITE_SEAL
         assert os.pread(base, 7, 0) == b"trusted"
         size = int.from_bytes(os.pread(request, 8, 0))
