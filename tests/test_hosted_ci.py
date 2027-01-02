@@ -815,6 +815,160 @@ class TestHostedCI(unittest.TestCase):
         self.assertEqual("STOP", record["step_result"]["verdict"])
         return record
 
+    def repeated_history(self, *, defer=True):
+        self.enable_review_blocker(defer=defer)
+        self.enterContext(patch("codegrinder.review_recurrence.worktree_snapshot", return_value=BASELINE))
+        self.planner.execute.side_effect = lambda task: self.respond(task, self.planner.execute.return_value)
+        original = {**REVIEW_FINDING, "id": "review-1:F2", "file": "<repository>",
+                    "defect_class": "unexplained-gate-failure", "relationship": "new",
+                    "relationship_evidence": "Original observation", "related_findings": []}
+        for revision in (1, 2):
+            self.worker._start_replan(PID, source="codex_review", summary="original", reviewed_head=HEAD,
+                                      review_markdown=PLAN, review_findings=[{**original, "id": f"review-{revision}:F2"}])
+        self.worker._start_replan(PID, source="deterministic_checks", findings=[{"id": "CHECK-0"}])
+        prior = {**original, "id": "review-4:F1", "relationship": "incomplete_prior_fix",
+                 "related_findings": ["review-1:review-1:F2", "review-2:review-2:F2"],
+                 "relationship_evidence": "Earlier authority, placement, writer, R09 and listener failures remain UNKNOWN"}
+        child = {**original, "id": "review-5:F1", "defect_class": "unbounded-diagnostic-child-wait",
+                 "description": "Bound R09 child output and wait"}
+        current = {**prior, "id": "review-5:F2", "related_findings": [*prior["related_findings"], "review-4:review-4:F1"]}
+        for revision, findings in ((4, [prior]), (5, [child, current])):
+            self.entry["stage"] = "REVIEW"
+            self.entry.pop("review_observation", None)
+            self.review_stop = {"verdict": "CHANGES_REQUIRED", "summary": "review issues",
+                                "plan_markdown": PLAN, "findings": findings}
+            self.worker.advance(self.pr)
+            self.worker.advance(self.pr)
+            self.assertEqual("REPLAN", self.entry["stage"])
+            if revision == 4:
+                self.worker.advance(self.pr)
+                self.assertIn("CONVERGENCE REASSESSMENT REQUIRED", self.planner.execute.call_args.args[0].prompt)
+                self.assertEqual("CODE_FIXUP", self.entry["stage"])
+                self.blocker.execute.assert_not_called()
+        self.disposition = ("5", "review-5:F2", HEAD, "Authority, placement, writer, R09 and listener rebind only")
+        return self.entry["execution"]
+
+    def recurring_handler(self, *, defer=True):
+        source = self.repeated_history(defer=defer)
+        self.reload_review_blocker()
+        self.worker.advance(self.pr)
+        self.assertEqual("BLOCKER", self.entry["stage"])
+        self.assertEqual(["review-5:review-5:F2"], self.entry["active_blocker"]["recurring_findings"])
+        self.worker.advance(self.pr)
+        prompt = self.blocker.execute.call_args.args[0].prompt
+        self.assertIn("review-4:review-4:F1", prompt)
+        self.assertIn("Bound R09 child output and wait", prompt)
+        self.assertIn("irretrievable evidence", prompt)
+        self.reload_review_blocker()
+        self.worker.advance(self.pr)
+        self.assertEqual("STOPPED" if defer else "REPLAN", self.entry["stage"])
+        self.assertEqual(5, self.entry["fixups"])
+        self.assertEqual(source, json.loads(self.worker._attempt_path(PID, source["id"]).read_bytes()))
+        self.assertEqual(1, self.blocker.execute.call_count)
+        self.coder.execute.assert_not_called()
+
+    def test_repeated_incomplete_repair_mitigation_requires_replan(self):
+        self.recurring_handler(defer=False)
+        self.worker.advance(self.pr)
+        self.assertEqual("CODE_FIXUP", self.entry["stage"])
+        self.assertEqual(5, self.entry["fixups"])
+        self.assertIn(self.mitigation["resolution_prompt"], self.planner.execute.call_args.args[0].prompt)
+        self.assertNotIn("accepted_head", self.entry)
+
+    def test_recurring_deferral_and_disposition_survive_restart(self):
+        from codegrinder import maintainer
+
+        self.recurring_handler()
+        self.assertEqual("RECURRING_REVIEW_OPERATOR_REQUIRED", recovery_guidance.entry_hint(PID, self.entry).code)
+        self.assertFalse(self.worker.advance(self.pr))
+        with engine.single_runner(self.state):
+            for bad in (("5", "review-5:F1", HEAD, "wrong target"), ("5", "review-5:F2", "b" * 40, "stale"),
+                        ("4", "review-4:F1", HEAD, "earlier finding"), (*self.disposition[:3], "   ")):
+                with self.assertRaises(ValueError):
+                    maintainer.admit(self.worker, PID, bad, None)
+                self.assertEqual("STOPPED", self.entry["stage"])
+                self.assertNotIn(maintainer.KEY, self.entry)
+            maintainer.admit(self.worker, PID, self.disposition, None)
+        self.reload_review_blocker()
+        self.assertEqual("REPLAN", self.entry["stage"])
+        self.worker.advance(self.pr)
+        self.assertEqual("CODE_FIXUP", self.entry["stage"])
+        prompt = self.planner.execute.call_args.args[0].prompt
+        self.assertIn(self.disposition[3], prompt)
+        self.assertIn("Bound R09 child output and wait", prompt)
+        self.assertIn("DEFER HISTORICAL CAUSE ONLY", prompt)
+        self.assertNotIn("active_blocker", self.entry)
+        self.assertNotIn("accepted_head", self.entry)
+        path, = (self.worker.artifact(PID) / "maintainer-decisions").glob("*.json")
+        path.write_text("{}")
+        with self.assertRaises(ValueError):
+            maintainer.append_decisions(self.worker, PID, "", [])
+
+    def test_disposition_recovers_interrupted_verify_and_preserves_independent_review(self):
+        from codegrinder import maintainer
+
+        self.repeated_history()
+        # Old version had already entered coding. Preserve the unpublished candidate.
+        self.entry["stage"] = "VERIFY"
+        record = self.worker._begin_attempt(PID, "VERIFY")
+        self.worker._capture_baseline(PID, self.wt)
+        counts = dict(self.entry["step_attempt_counts"])
+        self.reload_review_blocker()
+        with engine.single_runner(self.state), patch.object(self.worker, "preflight"), \
+                patch.object(self.worker, "reconcile_completed"), patch.object(self.worker, "process", return_value=0):
+            self.assertEqual(0, self.worker.resume(pr_id=PID, disposition=self.disposition))
+            self.assertEqual("VERIFY", self.entry["stage"])
+            self.assertEqual("INTERRUPTED", self.entry["execution"]["status"])
+            self.assertEqual(record["id"], self.entry["execution"]["id"])
+            self.assertEqual(counts, self.entry["step_attempt_counts"])
+            maintainer.admit(self.worker, PID, self.disposition, None)
+            self.assertEqual(1, len(self.entry[maintainer.KEY]))
+            with self.assertRaisesRegex(ValueError, "CONFLICT"):
+                maintainer.admit(self.worker, PID, (*self.disposition[:3], "expand"), None)
+        self.reload_review_blocker()
+        self.entry["stage"] = "REVIEW"
+        self.entry.pop("review_observation", None)
+        self.review_stop["findings"] = [self.review_stop["findings"][0]]
+        self.worker.advance(self.pr)
+        prompt = self.reviewer.execute.call_args.args[0].prompt
+        self.assertIn(self.disposition[3], prompt)
+        self.assertIn("New evidence or recurrence reopens", prompt)
+        self.assertEqual("CHANGES_REQUIRED", self.entry["review_observation"]["verdict"])
+        self.assertNotIn("accepted_head", self.entry)
+
+    def test_recurring_review_admission_revalidates_evidence_and_budget(self):
+        self.repeated_history()
+        with patch.dict(self.worker.attempt_limits, blocker=0), self.assertRaisesRegex(
+                ValueError, "RECURRING_REVIEW_BUDGET_EXHAUSTED"):
+            self.worker.advance(self.pr)
+        self.assertEqual("REPLAN", self.entry["stage"])
+        with patch.dict(self.entry["execution"], pending_replan={}), self.assertRaisesRegex(
+                ValueError, "RECURRING_REVIEW_SOURCE_INVALID"):
+            self.worker.advance(self.pr)
+        self.worker.advance(self.pr)
+        with patch.dict(self.entry["active_blocker"], recurring_findings=[]), self.assertRaisesRegex(
+                ValueError, "RECURRING_REVIEW_SOURCE_INVALID"):
+            self.worker.advance(self.pr)
+        with patch("codegrinder.review_recurrence.worktree_snapshot", return_value={}), self.assertRaisesRegex(
+                ValueError, "RECURRING_REVIEW_CHECKPOINT_CHANGED"):
+            self.worker.advance(self.pr)
+        self.blocker.execute.assert_not_called()
+
+    def test_recurring_operator_can_supply_evidence_without_a_disposition(self):
+        from codegrinder import maintainer
+
+        self.recurring_handler()
+        with engine.single_runner(self.state):
+            with self.assertRaisesRegex(ValueError, "OPERATOR_INPUT_REQUIRED"):
+                maintainer.admit(self.worker, PID, None, None)
+            maintainer.admit(self.worker, PID, None, b"Inspect new socket ownership records.")
+        self.reload_review_blocker()
+        self.worker.advance(self.pr)
+        prompt = self.planner.execute.call_args.args[0].prompt
+        self.assertIn("Inspect new socket ownership records.", prompt)
+        self.assertNotIn("DEFER HISTORICAL CAUSE ONLY", prompt)
+        self.assertEqual("CODE_FIXUP", self.entry["stage"])
+
     def test_review_blocker_mitigation_requires_fresh_review_and_normal_replan(self):
         self.enable_review_blocker()
         source = self.finish_review_stop()

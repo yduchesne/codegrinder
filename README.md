@@ -624,6 +624,12 @@ stage from previous versions requires explicit state reconciliation; it
 cannot silently bypass the new planning requirement. Every corrective
 attempt preserves its own versioned feedback and plan artifacts.
 
+Repeated, explicitly linked incomplete repairs trigger read-only BLOCKER
+investigation before another REPLAN. A maintainer can record a conditional
+decision about a missing historical cause with
+`grind resume --pr … --defer-historical-cause …`. Every current defect and
+mandatory check remains in scope. See [resolving recurring review findings](docs/TROUBLESHOOTING.md#resolve-a-recurring-review-finding).
+
 ## Pre-commit security policy and CycloneDX SBOM
 
 Run `uv run --no-sync pre-commit run --all-files` to execute Ruff, mypy, Bandit,

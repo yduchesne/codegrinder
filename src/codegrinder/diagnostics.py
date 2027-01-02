@@ -581,6 +581,10 @@ def _entry_details(pid: str, entry: dict, config: GrindConfig, state_dir: Path |
                 lines.append(f"  Blocker source stage: {safe_text(context.get('source_stage'))}")
                 lines.append(f"  Blocker source attempt: {safe_text(context.get('source_attempt_id'))}")
             lines.append("  Blocker artifacts: artifacts/<worktree label>/blockers/ (private; not reverified)")
+    decisions = entry.get("maintainer_decisions")
+    if isinstance(decisions, list) and decisions:
+        lines.append(f"  Maintainer decisions: {len(decisions)} (private, not reverified)")
+        lines.append("  Decision artifacts: artifacts/<worktree label>/maintainer-decisions/")
     resume_prompts = entry.get("resume_prompts")
     if isinstance(resume_prompts, list) and resume_prompts:
         lines.append(f"  Operator supplemental prompts: {len(resume_prompts)} (saved metadata, not reverified)")

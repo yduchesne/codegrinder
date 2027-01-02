@@ -2565,7 +2565,7 @@ The structured review schema captures a defect class, relationship (new,
 same_class, incomplete_prior_fix, regression or uncertain), prior references and
 source/evidence rationale. New correlation metadata is validated and a new review
 may not cite unknown historical references. Older six-field findings remain
-readable without fabricated relationships. Correlation is advisory and does not
+readable without fabricated relationships. Correlation guides investigation and does not
 establish closure, suppress findings or authorize a PASS. STOP retains its meaning.
 
 The orchestrator verifies the existing pinned feedback and referenced review plans,
@@ -2578,13 +2578,41 @@ feedback remains exact and appears once in REPLAN; the active prior plan remains
 complete. All original artifacts and their provenance remain intact for inspection.
 The projection is not a certification ledger or a new durable authority.
 
-At the configured threshold (default 5 Correction Cycles; 0 disables),
+At the configured threshold (default 5 Correction Cycles, 0 disables the count trigger),
 each subsequent REPLAN receives a reassessment directive and an INFO
 `CONVERGENCE_REASSESSMENT` event identifies the cycle. The planner considers the
 whole authorized PR and common root causes before selecting a consolidated or
 localized repair. It may not reset attempts, bypass evidence checks or modify
 roadmap scope. Recovery continues to use the existing pinned artifacts and
 attempt counters; the threshold is evaluated for the next planning invocation.
+
+### Linked incomplete repairs
+
+An `incomplete_prior_fix` triggers reassessment at any cycle. Two consecutive
+rejected reviews trigger investigation when the latter explicitly cites an
+incomplete finding of the same defect class in the former and is itself
+incomplete. Intervening non-review feedback is preserved. Similar wording,
+reused IDs, legacy findings and class equality alone never trigger this path.
+
+The join first commits the negative review and its CI snapshot as usual.
+Before the next planning admission the controller validates that WAIT_CI
+journal, the original independent decision, feedback and published worktree.
+It enters BLOCKER from REPLAN with the exact recurring references. The
+read-only handler consumes its normal budget and sees the pinned history
+including concurrent new defects. A proposed mitigation returns to the same
+REPLAN revision. An operator deferral stops until explicit scoped input.
+Neither path creates a new rejection, resets counters or authorizes coding.
+
+During locked resume a maintainer may also attach a conditional historical
+disposition to work already underway. The private write-once record binds
+the PR, checkpoint, review attempt, feedback pin, exact local finding,
+reviewed HEAD, policy and named observations. Its digest is committed with
+the history transition. Later planning, review and blocker prompts validate
+the binding and include the decision in their source manifests. The original
+finding remains visible. The reviewer independently evaluates whether the
+same historical evidence still qualifies. New evidence and recurrences must
+be investigated. All normal comparison, verification, CI and merge gates apply.
+See [operator instructions](TROUBLESHOOTING.md#resolve-a-recurring-review-finding).
 
 ### Repeated required check names
 

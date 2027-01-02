@@ -777,3 +777,48 @@ def test_nested_crash_restarts_in_order(workflow, window):
     assert all(e["stage"] == "DONE" for e in again.state["prs"].values())
     assert len(again.entry("FIX-B")["suspension_history"]) == len(again.entry(PID)["suspension_history"]) == 1
     assert [t.pr_id for t in workflow.reviewer.calls].count("SYNC-B") == 1
+
+
+def test_nested_disposition_reconciles_verify_before_returning_to_both_parents(workflow):
+    pause_corrective(workflow)
+    worker = workflow.worker()
+    original = workflow.reviewer.execute
+    update = worker._update_attempt
+
+    def review(task):
+        if task.pr_id != "SYNC-B" or task.phase not in ("review-0", "review-1"):
+            return original(task)
+        repeated = task.phase == "review-1"
+        finding = {"id": "F2", "severity": "high", "file": "<repository>", "line": None,
+                   "description": "Historical listener failure is UNKNOWN", "required_fix": "Retain observations",
+                   "relationship": "incomplete_prior_fix" if repeated else "new",
+                   "related_findings": ["review-1:F2"] if repeated else [],
+                   "defect_class": "unexplained-gate-failure", "relationship_evidence": "Same failed listener"}
+        return {"verdict": "CHANGES_REQUIRED", "plan_markdown": VALID_PLAN,
+                "summary": "Retain listener evidence", "findings": [finding]}
+
+    def pause(pid, **kwargs):
+        update(pid, **kwargs)
+        entry = worker.entry(pid)
+        if (pid == "SYNC-B" and entry["fixups"] == 2 and entry["stage"] == "VERIFY"
+                and kwargs.get("launch_state") == "NOT_STARTED"):
+            raise KeyboardInterrupt
+
+    with (engine.single_runner(worker.state_dir), patch.object(workflow.reviewer, "execute", review),
+          patch.object(worker, "_update_attempt", pause), pytest.raises(KeyboardInterrupt)):
+        worker.run()
+    parents = {pid: deepcopy(worker.entry(pid)) for pid in (PID, "FIX-B")}
+    head = worker.entry("SYNC-B")["published_head"]
+    disposition = ("2", "F2", head, "Historical listener rebind only")
+    restarted = workflow.worker()
+    with engine.single_runner(restarted.state_dir):
+        assert restarted.resume(pr_id="SYNC-B", disposition=disposition) == 0
+    assert restarted.entry("SYNC-B")["stage"] == "DONE"
+    assert restarted.entry("SYNC-B")["fixups"] == 2
+    assert all(restarted.entry(pid) == old for pid, old in parents.items())
+    assert disposition[-1] in workflow.reviewer.calls[-1].prompt
+    after = workflow.worker()
+    with engine.single_runner(after.state_dir):
+        assert after.run() == 0
+    assert all(entry["stage"] == "DONE" for entry in after.state["prs"].values())
+    assert all(disposition[-1] not in task.prompt for task in workflow.reviewer.calls if task.pr_id != "SYNC-B")

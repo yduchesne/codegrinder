@@ -54,6 +54,12 @@ Never infer relationships merely from reused IDs or similar wording. Correlation
 never suppresses a valid finding or authorizes PASS. Do not invent requirements
 or assume malicious behavior outside the binding trust model. For CHANGES_REQUIRED
 include the closure matrix in the proposed plan; challenge test discrimination.
+Distinguish a demonstrated defect, an actionable diagnostic gap and unavailable
+historical observations. Never infer a cause from later passing runs. Identify
+each retained failure, changed evidence and outstanding decision separately.
+If only an indispensable maintainer decision remains, report it explicitly
+instead of prescribing another identical attempt. Evaluate any pinned maintainer
+disposition against its exact original scope and all of its conditions.
 """
 
 REASSESSMENT_CONTRACT = """CONVERGENCE REASSESSMENT REQUIRED:
@@ -62,6 +68,10 @@ historical findings before another fixup. Identify recurring classes, incomplete
 fixes, regressions, duplicated invariants and underlying design assumptions.
 Compare a consolidated in-scope refactoring with localized repair, then justify
 the smallest design that closes affected classes and preserves prior obligations.
+For an incomplete prior fix, identify why the earlier design failed and what
+new evidence or different mechanism makes the next attempt discriminating.
+Do not assign a historical root cause from successful reruns or ask the coder
+to recreate unavailable observations. Preserve independent actionable defects.
 If safe correction needs an unapproved architecture or scope decision, return
 BLOCKED with evidence and alternatives. No additional attempt, reset of budgets,
 acceptance relaxation or review waiver is authorized by this threshold.
@@ -127,3 +137,23 @@ def references_known(findings: list[dict], history: list[dict]) -> bool:
         for finding in feedback.get("review_findings", [])
     }
     return all(set(finding.get("related_findings", [])) <= known for finding in findings)
+
+
+def recurring_findings(history: list[dict]) -> list[str]:
+    """Require an explicit same-class edge across consecutive review rejections.
+
+    A correction revision may instead be a VERIFY/CI failure. Never infer a
+    match from similar text, identical local IDs or the cycle number.
+    """
+    if not history or history[-1]["source"] != "codex_review":
+        return []
+    prior: dict = next((item for item in reversed(history[:-1]) if item["source"] == "codex_review"), {})
+    incomplete = {
+        (f["reference"], f["defect_class"]) for f in prior.get("review_findings", [])
+        if f.get("relationship") == "incomplete_prior_fix" and valid_correlation(f)
+    }
+    return [
+        f["reference"] for f in history[-1].get("review_findings", [])
+        if f.get("relationship") == "incomplete_prior_fix" and valid_correlation(f)
+        and any((ref, f["defect_class"]) in incomplete for ref in f["related_findings"])
+    ]

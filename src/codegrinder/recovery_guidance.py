@@ -278,6 +278,14 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "Run again to start a fresh bounded recovery window." if exhausted else
                             "Run again to continue the saved provider wait. Preserve state and the worktree.",
                             pid, stage, "PENDING (provider availability and normal recovery checks required)")
+    if (stage == "STOPPED" and entry.get("stopped_reason") == "RECURRING_REVIEW_FINDINGS"
+            and isinstance(entry.get("active_blocker"), dict)
+            and entry["active_blocker"].get("source_stage") == "WAIT_CI"):
+        return RecoveryHint("plan", "RECURRING_REVIEW_OPERATOR_REQUIRED",
+                            "Inspect the BLOCKER decision and pinned feedback. Supply new evidence or a bounded "
+                            "repair direction. Only for missing historical evidence, a maintainer may instead use "
+                            "--defer-historical-cause REVISION FINDING_ID REVIEWED_HEAD SCOPE with --pr.",
+                            pid, stage, "PENDING (explicit maintainer input required)")
     if probe_recovery.candidate(entry):
         if probe_cleanup.legacy(entry["execution"]):
             return RecoveryHint("run", "PROBE_CLEANUP_RECONCILIATION",
