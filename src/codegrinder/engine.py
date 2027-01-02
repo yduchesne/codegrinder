@@ -1150,40 +1150,98 @@ class DefaultOrchestrator:
                 raise StopWorkflow(str(exc)) from exc
             self._update_attempt(pid, baseline=baseline, worktree=str(wt))
 
+    def _observation_artifacts_name(self, pid: str) -> str:
+        try:
+            return self._work_name(pid)
+        except StopWorkflow:
+            return pid
+
+    def _validate_observation_admission(
+        self, pid: str, record: object, *, expected_stage: str | None = None,
+    ) -> dict | None:
+        if not isinstance(record, dict):
+            return None
+        stage = record.get("stage")
+        if not isinstance(stage, str) or stage not in attempt_observation.COVERED_STAGES:
+            return None
+        attempt_id = record.get("id")
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise attempt_observation.ObservationError("MARKER_INVALID")
+        checked_stage = expected_stage if expected_stage is not None else stage
+        _status, marker = attempt_observation.validate_admitted_marker(
+            self.state_dir, record, pr_id=pid, stage=checked_stage,
+            attempt_id=attempt_id,
+            artifacts_name=self._observation_artifacts_name(pid),
+        )
+        return marker
+
     def _observation_record(self, pid: str) -> tuple[dict | None, dict | None]:
         entry = self.state.get("prs", {}).get(pid)
         record = entry.get("execution") if isinstance(entry, dict) else None
         if not isinstance(record, dict) or record.get("status") != "RUNNING":
             return None, None
         stage = record.get("stage")
-        attempt_id = record.get("id")
         if not isinstance(stage, str) or stage not in attempt_observation.COVERED_STAGES:
             return None, None
-        if not isinstance(attempt_id, str) or not attempt_id:
-            return None, None
-        marker = record.get(attempt_observation.MARKER_KEY)
-        if marker is None:
-            return record, None  # legacy running attempt without observation marker
-        try:
-            attempt_observation.validate_marker(
-                marker, state_dir=self.state_dir, pr_id=pid,
-                stage=stage, attempt_id=attempt_id,
-            )
-        except (ValueError, TypeError):
-            return record, None
+        marker = self._validate_observation_admission(pid, record)
         return record, marker
 
     def _observation_identity(self, pid: str, check_index: int | None = None) -> dict | None:
         record, marker = self._observation_record(pid)
         if record is None or marker is None:
             return None
+        return attempt_observation.identity_from_marker(
+            self.state_dir, marker, pr_id=pid, stage=record["stage"],
+            attempt_id=record["id"], check_index=check_index,
+        )
+
+    def _observation_marker_unchanged(
+        self, pid: str, record: dict, marker: dict,
+    ) -> bool:
         try:
-            return attempt_observation.identity_from_marker(
-                self.state_dir, marker, pr_id=pid, stage=record["stage"],
-                attempt_id=record["id"], check_index=check_index,
-            )
+            current_record, current_marker = self._observation_record(pid)
         except (ValueError, TypeError):
-            return None
+            return False
+        if current_record is None or current_marker is None:
+            return False
+        return (
+            current_record.get("id") == record.get("id")
+            and current_marker.get("version") == marker.get("version")
+            and current_marker.get("workflow_digest") == marker.get("workflow_digest")
+            and current_marker.get("nonce") == marker.get("nonce")
+        )
+
+    def _record_invalid_observation_incomplete(
+        self, pid: str, filename: str, check_index: int | None = None,
+    ) -> None:
+        entry = self.state.get("prs", {}).get(pid)
+        record = entry.get("execution") if isinstance(entry, dict) else None
+        if not isinstance(record, dict):
+            return
+        stage = record.get("stage")
+        attempt_id = record.get("id")
+        if (
+            not isinstance(stage, str)
+            or stage not in attempt_observation.COVERED_STAGES
+            or not isinstance(attempt_id, str)
+            or not attempt_id
+        ):
+            return
+        journal_marker = attempt_observation.retained_journal_marker(
+            self.state_dir, pr_id=pid, stage=stage, attempt_id=attempt_id,
+        )
+        if journal_marker is None:
+            return
+        try:
+            identity = attempt_observation.identity_from_marker(
+                self.state_dir, journal_marker, pr_id=pid, stage=stage,
+                attempt_id=attempt_id, check_index=check_index,
+            )
+            attempt_observation.write_incomplete(
+                self.state_dir, identity, filename, "MARKER_INVALID",
+            )
+        except Exception:
+            return
 
     def _replace_attempt_observation(self, pid: str, updated: dict) -> None:
         record = self.entry(pid).get("execution")
@@ -1203,7 +1261,10 @@ class DefaultOrchestrator:
     def _record_observation_incomplete(
         self, pid: str, filename: str, code: str, check_index: int | None = None,
     ) -> None:
-        identity = self._observation_identity(pid, check_index)
+        try:
+            identity = self._observation_identity(pid, check_index)
+        except (ValueError, TypeError):
+            return
         if identity is None:
             return
         try:
@@ -1214,19 +1275,25 @@ class DefaultOrchestrator:
             pass
 
     def _capture_attempt_observation_baseline(self, pid: str, wt: Path) -> None:
-        record, marker = self._observation_record(pid)
-        if record is None or marker is None:
-            return
-        identity = self._observation_identity(pid)
-        if identity is None:
-            self._record_observation_incomplete(
-                pid, attempt_observation.attempt_name("baseline"),
-                "MARKER_INVALID",
-            )
+        try:
+            record, marker = self._observation_record(pid)
+        except (ValueError, TypeError):
             raise StepExecutionError(
                 attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
-                "attempt observation identity is unavailable",
+                "attempt observation identity is invalid",
+            ) from None
+        if record is None or marker is None:
+            return
+        try:
+            identity = attempt_observation.identity_from_marker(
+                self.state_dir, marker, pr_id=pid, stage=record["stage"],
+                attempt_id=record["id"],
             )
+        except (ValueError, TypeError):
+            raise StepExecutionError(
+                attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
+                "attempt observation identity is invalid",
+            ) from None
         name = attempt_observation.attempt_name("baseline")
         try:
             pin, _envelope = attempt_observation.capture_and_write_snapshot(
@@ -1248,16 +1315,22 @@ class DefaultOrchestrator:
     def _capture_attempt_observation_final(
         self, pid: str, wt: Path, *, suppress_base: bool = False,
     ) -> None:
-        record, marker = self._observation_record(pid)
+        name = attempt_observation.attempt_name("final")
+        try:
+            record, marker = self._observation_record(pid)
+        except (ValueError, TypeError):
+            self._record_invalid_observation_incomplete(pid, name)
+            return
         if record is None or marker is None:
             return
-        identity = self._observation_identity(pid)
-        if identity is None:
-            self._record_observation_incomplete(
-                pid, attempt_observation.attempt_name("final"), "MARKER_INVALID",
+        try:
+            identity = attempt_observation.identity_from_marker(
+                self.state_dir, marker, pr_id=pid, stage=record["stage"],
+                attempt_id=record["id"],
             )
+        except (ValueError, TypeError):
+            self._record_invalid_observation_incomplete(pid, name)
             return
-        name = attempt_observation.attempt_name("final")
         comparison_name = attempt_observation.attempt_name("comparison")
         baseline_name = attempt_observation.attempt_name("baseline")
         baseline_pin = marker.get("baseline") or marker.get("baseline_pin")
@@ -1285,6 +1358,9 @@ class DefaultOrchestrator:
                         getattr(exc, "code", None), "FINAL_INVALID",
                     ),
                 )
+            return
+        if not self._observation_marker_unchanged(pid, record, marker):
+            self._record_invalid_observation_incomplete(pid, name)
             return
         try:
             updated = attempt_observation.set_attempt_final_pin(marker, final_pin)
@@ -1351,19 +1427,26 @@ class DefaultOrchestrator:
     def _capture_check_observation_baseline(
         self, pid: str, wt: Path, index: int, directory: Path,
     ) -> None:
-        record, marker = self._observation_record(pid)
-        if record is None or marker is None:
-            return
-        identity = self._observation_identity(pid, index)
-        name = attempt_observation.attempt_name("baseline", index)
-        if identity is None:
-            self._record_observation_incomplete(
-                pid, name, "MARKER_INVALID", index,
-            )
+        try:
+            record, marker = self._observation_record(pid)
+        except (ValueError, TypeError):
             raise StepExecutionError(
                 attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
-                f"CHECK-{index} observation baseline identity is unavailable",
+                f"CHECK-{index} observation baseline identity is invalid",
+            ) from None
+        if record is None or marker is None:
+            return
+        name = attempt_observation.attempt_name("baseline", index)
+        try:
+            identity = attempt_observation.identity_from_marker(
+                self.state_dir, marker, pr_id=pid, stage=record["stage"],
+                attempt_id=record["id"], check_index=index,
             )
+        except (ValueError, TypeError):
+            raise StepExecutionError(
+                attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
+                f"CHECK-{index} observation baseline identity is invalid",
+            ) from None
         try:
             pin, _envelope = attempt_observation.capture_and_write_snapshot(
                 self.state_dir, identity, name,
@@ -1388,7 +1471,13 @@ class DefaultOrchestrator:
             ) from None
 
     def _mark_check_observation_launching(self, pid: str, index: int) -> dict | None:
-        record, marker = self._observation_record(pid)
+        try:
+            record, marker = self._observation_record(pid)
+        except (ValueError, TypeError):
+            raise StepExecutionError(
+                attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
+                f"CHECK-{index} observation launch identity is invalid",
+            ) from None
         if record is None or marker is None:
             return None
         return attempt_observation.set_check_entry(
@@ -1396,7 +1485,13 @@ class DefaultOrchestrator:
         )
 
     def _mark_check_observation_launched(self, pid: str, index: int) -> dict | None:
-        record, marker = self._observation_record(pid)
+        try:
+            record, marker = self._observation_record(pid)
+        except (ValueError, TypeError):
+            raise StepExecutionError(
+                attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
+                f"CHECK-{index} observation launch identity is invalid",
+            ) from None
         if record is None or marker is None:
             return None
         return attempt_observation.set_check_entry(
@@ -1407,17 +1502,23 @@ class DefaultOrchestrator:
         self, pid: str, wt: Path, index: int, directory: Path,
         *, suppress_base: bool = False,
     ) -> None:
-        record, marker = self._observation_record(pid)
+        final_name = attempt_observation.attempt_name("final", index)
+        try:
+            record, marker = self._observation_record(pid)
+        except (ValueError, TypeError):
+            self._record_invalid_observation_incomplete(pid, final_name, index)
+            return
         if record is None or marker is None:
             return
-        identity = self._observation_identity(pid, index)
         baseline_name = attempt_observation.attempt_name("baseline", index)
-        final_name = attempt_observation.attempt_name("final", index)
         comparison_name = attempt_observation.attempt_name("comparison", index)
-        if identity is None:
-            self._record_observation_incomplete(
-                pid, final_name, "MARKER_INVALID", index,
+        try:
+            identity = attempt_observation.identity_from_marker(
+                self.state_dir, marker, pr_id=pid, stage=record["stage"],
+                attempt_id=record["id"], check_index=index,
             )
+        except (ValueError, TypeError):
+            self._record_invalid_observation_incomplete(pid, final_name, index)
             return
         try:
             entry = attempt_observation.marker_check_entry(marker, index) or {}
@@ -1452,6 +1553,9 @@ class DefaultOrchestrator:
                     ),
                     index,
                 )
+            return
+        if not self._observation_marker_unchanged(pid, record, marker):
+            self._record_invalid_observation_incomplete(pid, final_name, index)
             return
         try:
             updated = attempt_observation.set_check_entry(
@@ -1648,13 +1752,21 @@ class DefaultOrchestrator:
     def _admitted_verify_observation_identity(
         self, pid: str, record: object, attempt_id: str,
     ) -> dict | None:
-        if not isinstance(record, dict) or attempt_observation.MARKER_KEY not in record:
+        if not isinstance(record, dict):
             return None
-        marker = record.get(attempt_observation.MARKER_KEY)
-        if not isinstance(marker, dict):
+        stage = record.get("stage")
+        if not isinstance(stage, str) or stage not in attempt_observation.COVERED_STAGES:
+            return None
+        try:
+            marker = self._validate_observation_admission(
+                pid, record, expected_stage="VERIFY",
+            )
+        except (ValueError, TypeError):
             raise FixtureVerifyError(
                 "FIXTURE_VALIDATION_FAILED: admitted VERIFY observation identity is invalid"
-            )
+            ) from None
+        if marker is None:
+            return None
         try:
             return attempt_observation.identity_from_marker(
                 self.state_dir, marker, pr_id=pid, stage="VERIFY",
@@ -2794,15 +2906,26 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             "checks": checks,
         }
         record = self.entry(pid).get("execution")
-        if isinstance(record, dict) and attempt_observation.MARKER_KEY in record:
-            marker = record.get(attempt_observation.MARKER_KEY)
+        try:
+            marker = self._validate_observation_admission(
+                pid, record, expected_stage="VERIFY",
+            )
+        except (ValueError, TypeError):
+            raise StepExecutionError(
+                attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
+                "attempt observation identity is invalid",
+            ) from None
+        if marker is not None:
             try:
                 manifest["observation"] = attempt_observation.manifest_observation_identity(
                     self.state_dir, marker, pr_id=pid, stage="VERIFY",
                     attempt_id=attempt_id,
                 )
             except (ValueError, TypeError):
-                raise StopWorkflow("ATTEMPT_OBSERVATION_INVALID: check observation identity is invalid") from None
+                raise StepExecutionError(
+                    attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
+                    "attempt observation identity is invalid",
+                ) from None
         manifest_digest = write_manifest(manifest_path, manifest)
         return manifest_path, checks, manifest_digest
 
@@ -2839,8 +2962,9 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                 pid, self.entry(pid).get("execution"), attempt_id,
             )
         except FixtureVerifyError:
-            raise StopWorkflow(
-                "ATTEMPT_OBSERVATION_INVALID: check observation identity is invalid"
+            raise StepExecutionError(
+                attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
+                "attempt observation identity is invalid",
             ) from None
         manifest_path, manifest_checks, manifest_digest = self._fixture_check_manifest(
             pid, pr, wt, attempt_id, requirements, specs,
@@ -2914,9 +3038,8 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
                         pid, self.entry(pid).get("execution"), attempt_id,
                     )
                 except FixtureVerifyError:
-                    raise FixtureVerifyError(
-                        "FIXTURE_VALIDATION_FAILED: admitted VERIFY observation identity is invalid"
-                    ) from None
+                    captured["observation_marker_invalid"] = True
+                    raise
                 if current_identity != initial_identity:
                     raise FixtureVerifyError(
                         "FIXTURE_VALIDATION_FAILED: admitted VERIFY observation identity changed before launch"
@@ -3038,6 +3161,11 @@ executes VERIFY, then owns commits, pushes, review coordination and merge."""
             self._update_attempt(pid, fixture_operation=outcome.redacted)
         except BaseException as exc:
             self._record_fixture_failure(pid, exc, session)
+            if captured.get("observation_marker_invalid"):
+                raise StepExecutionError(
+                    attempt_observation.PERSISTENCE_CODE, "ENVIRONMENT",
+                    "attempt observation identity is invalid",
+                ) from None
             quiesce_interrupt = captured.get("quiesce_error")
             if (
                 isinstance(quiesce_interrupt, (KeyboardInterrupt, SystemExit))

@@ -3323,9 +3323,10 @@ def test_f1_engine_pending_validation_binds_marker_identity(
         orchestrator._validate_pending_verify_result(pr, repo.root, bad_marker, pending)
     with pytest.raises(fixture_verify.FixtureVerifyError, match="observation identity is invalid"):
         orchestrator._admitted_verify_observation_identity("P1", bad_marker, attempt_id)
-    assert orchestrator._admitted_verify_observation_identity(
-        "P1", no_marker, attempt_id,
-    ) is None
+    with pytest.raises(fixture_verify.FixtureVerifyError, match="observation identity is invalid"):
+        orchestrator._admitted_verify_observation_identity(
+            "P1", no_marker, attempt_id,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -3680,3 +3681,828 @@ def test_f2_present_invalid_manifest_marks_configured_slots_incomplete(
                 assert manifest_path.read_bytes() == manifest_expected, name
             finally:
                 manifest_path.chmod(0o000)
+
+
+# ---------------------------------------------------------------------------
+# FIXTURE-07-C fixup 10: invalid admitted markers cannot downgrade to legacy.
+# ---------------------------------------------------------------------------
+
+
+def _journaled_invalid_marker_case(tmp_path, monkeypatch, stage="CODE"):
+    _patch_scope(monkeypatch)
+    repo = make_repo(tmp_path)
+    coder = RecordingCoder()
+    orchestrator = _orchestrator(
+        tmp_path, repo, _spec(), None, coder,
+        checks=[_py("print('ok')")], fixtures=False,
+    )
+    _seed_planned(orchestrator, stage)
+    events: list[str] = []
+    original_execute = coder.execute
+
+    def execute(task):
+        events.append("adapter")
+        return original_execute(task)
+
+    monkeypatch.setattr(coder, "execute", execute)
+
+    def prepare(pid):
+        events.append("prepared")
+        return repo.root, "prflow/P1"
+
+    monkeypatch.setattr(orchestrator, "prepare", prepare)
+    return orchestrator, coder, repo, events
+
+
+def test_review10_f1_invalid_state_marker_refuses_code_launch_before_adapter(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    orchestrator, coder, repo, events = _journaled_invalid_marker_case(
+        tmp_path, monkeypatch, "CODE",
+    )
+    original_capture_baseline = orchestrator._capture_baseline
+    injected: dict[str, object] = {}
+
+    def capture_then_corrupt(pid, wt):
+        original_capture_baseline(pid, wt)
+        record = orchestrator.entry(pid)["execution"]
+        journal = orchestrator._attempt_path(pid, record["id"])
+        journal_record = json.loads(journal.read_text(encoding="utf-8"))
+        assert journal_record["id"] == record["id"]
+        assert journal_record["pr_id"] == pid
+        assert journal_record["stage"] == record["stage"] == "CODE"
+        original_marker = record["attempt_observation"]
+        attempt_observation.validate_marker(
+            original_marker, state_dir=orchestrator.state_dir,
+            pr_id=pid, stage="CODE", attempt_id=record["id"],
+        )
+        attempt_observation.validate_marker(
+            journal_record["attempt_observation"],
+            state_dir=orchestrator.state_dir,
+            pr_id=pid, stage="CODE", attempt_id=record["id"],
+        )
+        injected["attempt_id"] = record["id"]
+        # Inject a malformed marker into live state only; the journaled
+        # admission identity remains valid and unchanged.
+        record["attempt_observation"] = {
+            **original_marker, "nonce": "not-a-nonce",
+        }
+
+    monkeypatch.setattr(orchestrator, "_capture_baseline", capture_then_corrupt)
+    calls_before = len(fast_collectors)
+    failure: engine.StepExecutionError | None = None
+    with engine.single_runner(orchestrator.state_dir):
+        try:
+            orchestrator.advance(orchestrator.config["prs"][0])
+        except engine.StepExecutionError as exc:
+            failure = exc
+    record = orchestrator.entry("P1")["execution"]
+    attempt_id = str(injected["attempt_id"])
+    directory = orchestrator.state_dir / "attempt-observations" / "P1" / attempt_id
+    if failure is None:
+        pytest.fail(
+            "invalid admitted marker silently permitted covered CODE launch: "
+            f"events={events!r} collector_calls={len(fast_collectors) - calls_before} "
+            f"baseline={record.get('attempt_observation', {}).get('baseline')!r} "
+            f"baseline_file={(directory / 'attempt-baseline.json').is_file()} "
+            f"status={record.get('status')!r}"
+        )
+    assert failure.code == attempt_observation.PERSISTENCE_CODE
+    assert failure.failure_category == "ENVIRONMENT"
+    assert events == ["prepared"]
+    assert coder.tasks == []
+    assert len(fast_collectors) == calls_before
+    assert record["status"] == "FAILED"
+    assert record["step_result"]["error_code"] == attempt_observation.PERSISTENCE_CODE
+    assert record["step_result"]["failure_category"] == "ENVIRONMENT"
+    assert not (directory / "attempt-baseline.json").exists()
+    assert not (directory / "attempt-final.json").exists()
+    assert not (directory / "attempt-comparison.json").exists()
+
+
+def _clone_json(value):
+    return json.loads(json.dumps(value))
+
+
+def _write_private_json(path: Path, value) -> None:
+    path.write_text(json.dumps(value, sort_keys=True) + "\n", encoding="utf-8")
+    path.chmod(0o600)
+
+
+def test_review10_f1_admitted_marker_validator_matrix(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    case = tmp_path / "marker-matrix"
+    case.mkdir()
+    orchestrator, _repo, record, _identity, _directory = _full_reconcile_case(
+        case, monkeypatch, stage="CODE",
+    )
+    attempt_id = record["id"]
+    journal_path = orchestrator._attempt_path("P1", attempt_id)
+    original_journal = journal_path.read_bytes()
+    marker = record["attempt_observation"]
+
+    status, checked = attempt_observation.validate_admitted_marker(
+        orchestrator.state_dir, record, pr_id="P1", stage="CODE",
+        attempt_id=attempt_id,
+    )
+    assert status == attempt_observation.ADMITTED
+    assert checked["nonce"] == marker["nonce"]
+    assert checked["baseline"] == marker["baseline"]
+
+    def expect_invalid(state_record, *, stage="CODE", pr_id="P1"):
+        with pytest.raises(attempt_observation.ObservationError, match="MARKER_INVALID"):
+            attempt_observation.validate_admitted_marker(
+                orchestrator.state_dir, state_record, pr_id=pr_id,
+                stage=stage, attempt_id=attempt_id,
+            )
+
+    try:
+        # State-only defects against a valid retained journal.
+        state_null = _clone_json(record)
+        state_null[attempt_observation.MARKER_KEY] = None
+        expect_invalid(state_null)
+
+        state_loss = _clone_json(record)
+        state_loss.pop(attempt_observation.MARKER_KEY)
+        expect_invalid(state_loss)
+
+        state_foreign = _clone_json(record)
+        state_foreign[attempt_observation.MARKER_KEY]["nonce"] = "0" * 32
+        expect_invalid(state_foreign)
+
+        state_malformed = _clone_json(record)
+        state_malformed[attempt_observation.MARKER_KEY]["nonce"] = "not-a-nonce"
+        expect_invalid(state_malformed)
+
+        state_wrong_pr = _clone_json(record)
+        state_wrong_pr["pr_id"] = "P2"
+        expect_invalid(state_wrong_pr)
+        state_wrong_stage = _clone_json(record)
+        state_wrong_stage["stage"] = "CODE_FIXUP"
+        expect_invalid(state_wrong_stage)
+        state_wrong_attempt = _clone_json(record)
+        state_wrong_attempt["id"] = "P1-99999999"
+        expect_invalid(state_wrong_attempt)
+        expect_invalid(record, stage="CODE_FIXUP")
+        expect_invalid(record, pr_id="P2")
+
+        # Journal-only defects against valid current state.
+        journal_value = _clone_json(json.loads(original_journal))
+        journal_value[attempt_observation.MARKER_KEY] = None
+        _write_private_json(journal_path, journal_value)
+        expect_invalid(record)
+
+        journal_value = _clone_json(json.loads(original_journal))
+        journal_value.pop(attempt_observation.MARKER_KEY)
+        _write_private_json(journal_path, journal_value)
+        expect_invalid(record)
+
+        journal_value = _clone_json(json.loads(original_journal))
+        journal_value[attempt_observation.MARKER_KEY]["nonce"] = "0" * 32
+        _write_private_json(journal_path, journal_value)
+        expect_invalid(record)
+
+        journal_value = _clone_json(json.loads(original_journal))
+        journal_value[attempt_observation.MARKER_KEY]["nonce"] = "not-a-nonce"
+        _write_private_json(journal_path, journal_value)
+        expect_invalid(record)
+
+        for field, value in (("pr_id", "P2"), ("stage", "CODE_FIXUP"),
+                             ("id", "P1-99999999")):
+            journal_value = _clone_json(json.loads(original_journal))
+            journal_value[field] = value
+            _write_private_json(journal_path, journal_value)
+            expect_invalid(record)
+
+        journal_path.write_bytes(b"{not-json\n")
+        journal_path.chmod(0o600)
+        expect_invalid(record)
+
+        journal_path.write_bytes(original_journal + b" " * (1024 * 1024))
+        journal_path.chmod(0o600)
+        expect_invalid(record)
+
+        journal_path.unlink()
+        expect_invalid(record)
+
+        journal_path.write_bytes(original_journal)
+        journal_path.chmod(0o600)
+        foreign_target = case / "foreign-journal.json"
+        foreign_target.write_bytes(original_journal)
+        foreign_target.chmod(0o600)
+        journal_path.unlink()
+        journal_path.symlink_to(foreign_target)
+        expect_invalid(record)
+        journal_path.unlink()
+
+        journal_path.mkdir()
+        expect_invalid(record)
+        journal_path.rmdir()
+
+        journal_path.write_bytes(original_journal)
+        journal_path.chmod(0o600)
+        if os.geteuid() != 0:
+            journal_path.chmod(0o000)
+            expect_invalid(record)
+            journal_path.chmod(0o600)
+
+        # A marker-free pair accompanied by the existing observation directory
+        # is a conflict, not cleanup proof. The evidence-free legacy control is
+        # exercised separately below.
+        journal_value = _clone_json(json.loads(original_journal))
+        legacy_state = _clone_json(record)
+        legacy_state.pop(attempt_observation.MARKER_KEY)
+        journal_value.pop(attempt_observation.MARKER_KEY)
+        _write_private_json(journal_path, journal_value)
+        with pytest.raises(attempt_observation.ObservationError, match="MARKER_INVALID"):
+            attempt_observation.validate_admitted_marker(
+                orchestrator.state_dir, legacy_state, pr_id="P1", stage="CODE",
+                attempt_id=attempt_id,
+            )
+        _directory.chmod(0o000)
+        with pytest.raises(attempt_observation.ObservationError, match="MARKER_INVALID"):
+            attempt_observation.validate_admitted_marker(
+                orchestrator.state_dir, legacy_state, pr_id="P1", stage="CODE",
+                attempt_id=attempt_id,
+            )
+        _directory.chmod(0o700)
+    finally:
+        if journal_path.exists() and not journal_path.is_dir():
+            journal_path.chmod(0o600)
+            journal_path.write_bytes(original_journal)
+            journal_path.chmod(0o600)
+        if _directory.exists():
+            _directory.chmod(0o700)
+
+
+def test_review10_f1_legacy_marker_free_case_is_not_conflicted_by_attempt_only(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    repo = make_repo(tmp_path)
+    orchestrator = _orchestrator(
+        tmp_path, repo, _spec(), None, RecordingCoder(), checks=["true"], fixtures=False,
+    )
+    orchestrator.transition("P1", "VERIFY", "test")
+    record = orchestrator._begin_attempt("P1", "VERIFY")
+    attempt_id = record["id"]
+    journal_path = orchestrator._attempt_path("P1", attempt_id)
+    record.pop(attempt_observation.MARKER_KEY)
+    journal_value = json.loads(journal_path.read_text(encoding="utf-8"))
+    journal_value.pop(attempt_observation.MARKER_KEY)
+    orchestrator._save_attempt("P1")
+    _write_private_json(journal_path, journal_value)
+    status, marker = attempt_observation.validate_admitted_marker(
+        orchestrator.state_dir, record, pr_id="P1", stage="VERIFY",
+        attempt_id=attempt_id,
+    )
+    assert status == attempt_observation.LEGACY and marker is None
+    artifact_folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    artifact_folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    artifact_folder.chmod(0o700)
+    legacy_manifest = artifact_folder / "checks.json"
+    _write_private_json(legacy_manifest, {"version": 1})
+    status, marker = attempt_observation.validate_admitted_marker(
+        orchestrator.state_dir, record, pr_id="P1", stage="VERIFY",
+        attempt_id=attempt_id,
+    )
+    assert status == attempt_observation.LEGACY and marker is None
+    _write_private_json(legacy_manifest, {"version": 2, "observation": None})
+    with pytest.raises(attempt_observation.ObservationError, match="MARKER_INVALID"):
+        attempt_observation.validate_admitted_marker(
+            orchestrator.state_dir, record, pr_id="P1", stage="VERIFY",
+            attempt_id=attempt_id,
+        )
+    legacy_manifest.unlink()
+    attempt_directory = (
+        orchestrator.state_dir / "attempt-observations" / "P1" / attempt_id
+    )
+    for parent in (
+        orchestrator.state_dir / "attempt-observations",
+        orchestrator.state_dir / "attempt-observations" / "P1",
+    ):
+        parent.mkdir(mode=0o700, exist_ok=True)
+        parent.chmod(0o700)
+    attempt_directory.mkdir(mode=0o700, exist_ok=True)
+    attempt_directory.chmod(0o700)
+    with pytest.raises(attempt_observation.ObservationError, match="MARKER_INVALID"):
+        attempt_observation.validate_admitted_marker(
+            orchestrator.state_dir, record, pr_id="P1", stage="VERIFY",
+            attempt_id=attempt_id,
+        )
+
+
+def test_review10_f1_valid_lagging_journal_pins_are_accepted_and_final_captures(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    case = tmp_path / "lagging-journal"
+    case.mkdir()
+    orchestrator, repo, record, _identity, directory = _full_reconcile_case(
+        case, monkeypatch, stage="CODE",
+    )
+    attempt_id = record["id"]
+    journal_path = orchestrator._attempt_path("P1", attempt_id)
+    current_journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    lagging_journal = _clone_json(current_journal)
+    lagging_marker = lagging_journal[attempt_observation.MARKER_KEY]
+    lagging_marker["baseline"] = None
+    lagging_marker["baseline_pin"] = None
+    _write_private_json(journal_path, lagging_journal)
+    status, marker = attempt_observation.validate_admitted_marker(
+        orchestrator.state_dir, record, pr_id="P1", stage="CODE",
+        attempt_id=attempt_id,
+    )
+    assert status == attempt_observation.ADMITTED
+    assert marker["baseline"] == record["attempt_observation"]["baseline"]
+    assert marker["baseline"] is not None
+    calls_before = len(fast_collectors)
+    orchestrator._capture_attempt_observation_final("P1", repo.root)
+    assert len(fast_collectors) == calls_before + 2
+    assert (directory / "attempt-final.json").is_file()
+    assert (directory / "attempt-comparison.json").is_file()
+    refreshed = json.loads(journal_path.read_text(encoding="utf-8"))
+    assert refreshed["attempt_observation"]["nonce"] == marker["nonce"]
+    updated = orchestrator.entry("P1")["execution"]["attempt_observation"]
+    assert updated["baseline"] == marker["baseline"]
+    assert updated["final"] is not None
+
+
+def test_review10_f1_invalid_markers_refuse_code_and_fixup_launches(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    for stage in ("CODE", "CODE_FIXUP"):
+        for defect in (
+            "state_null", "state_loss", "state_foreign_nonce",
+            "journal_loss", "journal_foreign_nonce", "journal_malformed",
+        ):
+            case = tmp_path / f"{stage}-{defect}"
+            case.mkdir()
+            orchestrator, coder, repo, events = _journaled_invalid_marker_case(
+                case, monkeypatch, stage,
+            )
+            original_capture_baseline = orchestrator._capture_baseline
+            injected: dict[str, object] = {}
+
+            def capture_then_corrupt(pid, wt):
+                original_capture_baseline(pid, wt)
+                record = orchestrator.entry(pid)["execution"]
+                journal_path = orchestrator._attempt_path(pid, record["id"])
+                original_marker = record["attempt_observation"]
+                attempt_observation.validate_marker(
+                    original_marker, state_dir=orchestrator.state_dir,
+                    pr_id=pid, stage=stage, attempt_id=record["id"],
+                )
+                injected["attempt_id"] = record["id"]
+                if defect == "state_null":
+                    record[attempt_observation.MARKER_KEY] = None
+                elif defect == "state_loss":
+                    record.pop(attempt_observation.MARKER_KEY)
+                elif defect == "state_foreign_nonce":
+                    record[attempt_observation.MARKER_KEY] = {
+                        **original_marker, "nonce": "0" * 32,
+                    }
+                elif defect == "journal_loss":
+                    value = json.loads(journal_path.read_text(encoding="utf-8"))
+                    value.pop(attempt_observation.MARKER_KEY)
+                    _write_private_json(journal_path, value)
+                elif defect == "journal_foreign_nonce":
+                    value = json.loads(journal_path.read_text(encoding="utf-8"))
+                    value[attempt_observation.MARKER_KEY]["nonce"] = "0" * 32
+                    _write_private_json(journal_path, value)
+                else:
+                    journal_path.write_bytes(b"{malformed")
+                    journal_path.chmod(0o600)
+
+            monkeypatch.setattr(
+                orchestrator, "_capture_baseline", capture_then_corrupt,
+            )
+            calls_before = len(fast_collectors)
+            with engine.single_runner(orchestrator.state_dir):
+                with pytest.raises(engine.StepExecutionError) as caught:
+                    orchestrator.advance(orchestrator.config["prs"][0])
+            assert caught.value.code == attempt_observation.PERSISTENCE_CODE
+            assert caught.value.failure_category == "ENVIRONMENT"
+            assert events == ["prepared"], (stage, defect)
+            assert coder.tasks == [], (stage, defect)
+            assert len(fast_collectors) == calls_before, (stage, defect)
+            record = orchestrator.entry("P1")["execution"]
+            assert record["status"] == "FAILED"
+            assert record["step_result"]["error_code"] == attempt_observation.PERSISTENCE_CODE
+            directory = (
+                orchestrator.state_dir / "attempt-observations" / "P1" /
+                str(injected["attempt_id"])
+            )
+            assert not (directory / "attempt-baseline.json").exists(), (stage, defect)
+            assert not (directory / "attempt-final.json").exists(), (stage, defect)
+            assert not (directory / "attempt-comparison.json").exists(), (stage, defect)
+
+
+def test_review10_f1_fixture_free_verify_refuses_invalid_marker_before_check_launch(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    for mode in ("before_baseline", "after_baseline"):
+        case = tmp_path / mode
+        case.mkdir()
+        _patch_scope(monkeypatch)
+        check_marker = case / "check-ran"
+        check = _py(
+            "import pathlib; pathlib.Path("
+            + repr(str(check_marker))
+            + ").write_text('ran'); print('ok')"
+        )
+        repo = make_repo(case)
+        orchestrator = _orchestrator(
+            case, repo, _spec(), None, RecordingCoder(),
+            checks=[check], fixtures=False,
+        )
+        orchestrator.transition("P1", "VERIFY", "test")
+        orchestrator._begin_attempt("P1", "VERIFY")
+        orchestrator._capture_baseline("P1", repo.root)
+        orchestrator._capture_attempt_observation_baseline("P1", repo.root)
+        record = orchestrator.entry("P1")["execution"]
+        attempt_id = record["id"]
+        directory = (
+            orchestrator.state_dir / "attempt-observations" / "P1" / attempt_id
+        )
+        folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+        if mode == "before_baseline":
+            record[attempt_observation.MARKER_KEY] = {
+                **record[attempt_observation.MARKER_KEY],
+                "nonce": "not-a-nonce",
+            }
+        else:
+            original_check_baseline = orchestrator._capture_check_observation_baseline
+
+            after_baseline_calls: list[int] = []
+
+            def baseline_then_corrupt(pid, wt, index, check_directory):
+                original_check_baseline(pid, wt, index, check_directory)
+                after_baseline_calls.append(len(fast_collectors))
+                current = orchestrator.entry(pid)["execution"]
+                current[attempt_observation.MARKER_KEY] = {
+                    **current[attempt_observation.MARKER_KEY],
+                    "nonce": "0" * 32,
+                }
+
+            monkeypatch.setattr(
+                orchestrator, "_capture_check_observation_baseline",
+                baseline_then_corrupt,
+            )
+        calls_before = len(fast_collectors)
+        with engine.single_runner(orchestrator.state_dir):
+            with pytest.raises(engine.StepExecutionError) as caught:
+                orchestrator.verify(orchestrator.config["prs"][0], repo.root)
+        assert caught.value.code == attempt_observation.PERSISTENCE_CODE, mode
+        assert caught.value.failure_category == "ENVIRONMENT", mode
+        assert not check_marker.exists(), mode
+        assert not (folder / "check-0.json").exists(), mode
+        assert not (folder / "check-0.stdout").exists(), mode
+        assert not (folder / "check-0.stderr").exists(), mode
+        assert not (directory / "check-0-final.json").exists(), mode
+        assert not (directory / "check-0-comparison.json").exists(), mode
+        if mode == "before_baseline":
+            assert len(fast_collectors) == calls_before, mode
+            assert not (directory / "check-0-baseline.json").exists(), mode
+        else:
+            # The check baseline ran before the later corruption; no further
+            # collector call or launch occurred afterward.
+            assert after_baseline_calls
+            assert len(fast_collectors) == after_baseline_calls[0], mode
+            assert (directory / "check-0-baseline.json").is_file(), mode
+
+
+def test_review10_f1_fixture_aware_verify_refuses_invalid_marker_before_manifest(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    case = tmp_path / "fixture-before-manifest"
+    case.mkdir()
+    check_marker = case / "check-ran"
+    check = _py(
+        "import pathlib; pathlib.Path("
+        + repr(str(check_marker))
+        + ").write_text('ran'); print('ok')"
+    )
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        repo = make_repo(case)
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        orchestrator = _orchestrator(
+            case, repo, _spec(), runtime, RecordingCoder(),
+            checks=[check], fixtures=True,
+        )
+        orchestrator.transition("P1", "VERIFY", "test")
+        orchestrator._begin_attempt("P1", "VERIFY")
+        orchestrator._capture_baseline("P1", repo.root)
+        orchestrator._capture_attempt_observation_baseline("P1", repo.root)
+        record = orchestrator.entry("P1")["execution"]
+        attempt_id = record["id"]
+        directory = (
+            orchestrator.state_dir / "attempt-observations" / "P1" / attempt_id
+        )
+        folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+        state_path = orchestrator.state_dir / "state.json"
+        journal_path = orchestrator._attempt_path("P1", attempt_id)
+        state_before = state_path.read_bytes()
+        journal_before = journal_path.read_bytes()
+        record[attempt_observation.MARKER_KEY] = {
+            **record[attempt_observation.MARKER_KEY],
+            "nonce": "0" * 32,
+        }
+        calls_before = len(fast_collectors)
+        with engine.single_runner(orchestrator.state_dir):
+            with pytest.raises(engine.StepExecutionError) as caught:
+                orchestrator.verify(orchestrator.config["prs"][0], repo.root)
+        assert caught.value.code == attempt_observation.PERSISTENCE_CODE
+        assert caught.value.failure_category == "ENVIRONMENT"
+        assert not check_marker.exists()
+        assert provider.calls == []
+        assert not (folder / "checks.json").exists()
+        assert not (folder / "check-0.json").exists()
+        assert not (folder / "result.json").exists()
+        assert not (directory / "attempt-final.json").exists()
+        assert not (directory / "attempt-comparison.json").exists()
+        assert len(fast_collectors) == calls_before
+        assert state_path.read_bytes() == state_before
+        assert journal_path.read_bytes() == journal_before
+
+
+def test_review10_f1_fixture_aware_verify_refuses_invalid_marker_before_worker_launch(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    case = tmp_path / "fixture-before-launch"
+    case.mkdir()
+    check_marker = case / "check-ran"
+    check = _py(
+        "import pathlib; pathlib.Path("
+        + repr(str(check_marker))
+        + ").write_text('ran'); print('ok')"
+    )
+    with HealthServer() as health:
+        provider = FakeExternalProvider()
+        repo = make_repo(case)
+        runtime = _runtime(case, repo, provider, _ambient(health.endpoint))
+        orchestrator = _orchestrator(
+            case, repo, _spec(), runtime, RecordingCoder(),
+            checks=[check], fixtures=True,
+        )
+        orchestrator.transition("P1", "VERIFY", "test")
+        orchestrator._begin_attempt("P1", "VERIFY")
+        orchestrator._capture_baseline("P1", repo.root)
+        orchestrator._capture_attempt_observation_baseline("P1", repo.root)
+        record = orchestrator.entry("P1")["execution"]
+        attempt_id = record["id"]
+        directory = (
+            orchestrator.state_dir / "attempt-observations" / "P1" / attempt_id
+        )
+        folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+        original_update = orchestrator._update_attempt
+
+        def update_then_corrupt(pid, **fields):
+            result = original_update(pid, **fields)
+            if fields.get("fixture_verify_admission") is not None:
+                current = orchestrator.entry(pid)["execution"]
+                current[attempt_observation.MARKER_KEY] = {
+                    **current[attempt_observation.MARKER_KEY],
+                    "nonce": "0" * 32,
+                }
+            return result
+
+        monkeypatch.setattr(orchestrator, "_update_attempt", update_then_corrupt)
+        calls_before = len(fast_collectors)
+        with engine.single_runner(orchestrator.state_dir):
+            with pytest.raises(engine.StepExecutionError) as caught:
+                orchestrator.verify(orchestrator.config["prs"][0], repo.root)
+        assert caught.value.code == attempt_observation.PERSISTENCE_CODE
+        assert caught.value.failure_category == "ENVIRONMENT"
+        assert (folder / "checks.json").is_file()
+        assert not check_marker.exists()
+        assert not (folder / "check-0-artifacts").exists()
+        assert not (folder / "check-0.json").exists()
+        assert not (folder / "result.json").exists()
+        assert not (directory / "attempt-final.json").exists()
+        assert not (directory / "attempt-comparison.json").exists()
+        assert len(fast_collectors) == calls_before
+
+
+@pytest.mark.parametrize("status", ["RUNNING", "FAILED"])
+@pytest.mark.parametrize("defect", [
+    "state_null", "state_loss", "state_foreign_nonce",
+    "journal_loss", "journal_foreign_nonce", "journal_malformed",
+    "journal_wrong_pr", "journal_wrong_stage", "journal_wrong_id",
+])
+def test_review10_f1_locked_recovery_refuses_invalid_markers_read_only(
+    tmp_path, monkeypatch, fast_collectors, status, defect,
+):
+    _patch_scope(monkeypatch)
+    case = tmp_path / f"recovery-{status}-{defect}"
+    case.mkdir()
+    orchestrator, _repo, record, _identity, directory = _full_reconcile_case(
+        case, monkeypatch, stage="CODE",
+    )
+    attempt_id = record["id"]
+    journal_path = orchestrator._attempt_path("P1", attempt_id)
+    state_path = orchestrator.state_dir / "state.json"
+    if status == "FAILED":
+        record["status"] = "FAILED"
+        record["result"] = {"preserved": "failed-original-result"}
+        record["reason_code"] = "ORIGINAL_FAILURE"
+        orchestrator.save()
+    original_marker = record["attempt_observation"]
+    if defect == "state_null":
+        record[attempt_observation.MARKER_KEY] = None
+        orchestrator.save()
+    elif defect == "state_loss":
+        record.pop(attempt_observation.MARKER_KEY)
+        orchestrator.save()
+    elif defect == "state_foreign_nonce":
+        record[attempt_observation.MARKER_KEY] = {
+            **original_marker, "nonce": "0" * 32,
+        }
+        orchestrator.save()
+    elif defect == "journal_loss":
+        value = json.loads(journal_path.read_text(encoding="utf-8"))
+        value.pop(attempt_observation.MARKER_KEY)
+        _write_private_json(journal_path, value)
+    elif defect == "journal_foreign_nonce":
+        value = json.loads(journal_path.read_text(encoding="utf-8"))
+        value[attempt_observation.MARKER_KEY]["nonce"] = "0" * 32
+        _write_private_json(journal_path, value)
+    elif defect == "journal_malformed":
+        journal_path.write_bytes(b"{malformed\n")
+        journal_path.chmod(0o600)
+    else:
+        field, value = {
+            "journal_wrong_pr": ("pr_id", "P2"),
+            "journal_wrong_stage": ("stage", "CODE_FIXUP"),
+            "journal_wrong_id": ("id", "P1-99999999"),
+        }[defect]
+        journal_value = json.loads(journal_path.read_text(encoding="utf-8"))
+        journal_value[field] = value
+        _write_private_json(journal_path, journal_value)
+
+    state_before = state_path.read_bytes()
+    journal_before = journal_path.read_bytes()
+    directory_before = _f2_tree_bytes(directory)
+    counts_before = (
+        orchestrator.entry("P1").get("attempt_counter"),
+        _clone_json(orchestrator.entry("P1").get("step_attempt_counts")),
+        _clone_json(orchestrator.entry("P1").get("step_attempt_admissions")),
+    )
+    calls_before = len(fast_collectors)
+    coordinator = RecoveryCoordinator(orchestrator)
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("recovery mismatch performed a forbidden effect")
+
+    monkeypatch.setattr(orchestrator, "_save_attempt", forbidden)
+    monkeypatch.setattr(coordinator, "block", forbidden)
+    monkeypatch.setattr(coordinator, "_reconcile_workflow_fixtures", forbidden)
+    monkeypatch.setattr(RecoveryCoordinator, "retry_failed_stage", forbidden)
+    monkeypatch.setattr(attempt_observation, "write_incomplete", forbidden)
+
+    with engine.single_runner(orchestrator.state_dir):
+        with pytest.raises(
+            engine.StopWorkflow,
+            match="RECOVERY_ATTEMPT_OBSERVATION_INVALID",
+        ):
+            coordinator.reconcile()
+    with engine.single_runner(orchestrator.state_dir):
+        with pytest.raises(
+            engine.StopWorkflow,
+            match="RECOVERY_ATTEMPT_OBSERVATION_INVALID",
+        ):
+            coordinator._reconcile_attempt_observations()
+    with engine.single_runner(orchestrator.state_dir):
+        with pytest.raises(
+            engine.StopWorkflow,
+            match="RECOVERY_ATTEMPT_OBSERVATION_INVALID",
+        ):
+            coordinator._reconcile_attempt_observation("P1", record)
+
+    assert state_path.read_bytes() == state_before
+    assert journal_path.read_bytes() == journal_before
+    assert _f2_tree_bytes(directory) == directory_before
+    assert (
+        orchestrator.entry("P1").get("attempt_counter"),
+        orchestrator.entry("P1").get("step_attempt_counts"),
+        orchestrator.entry("P1").get("step_attempt_admissions"),
+    ) == counts_before
+    assert len(fast_collectors) == calls_before
+    assert not (directory / "attempt-recovery-final.json").exists()
+    assert not (directory / "attempt-comparison.json").exists()
+    if status == "FAILED":
+        assert orchestrator.entry("P1")["execution"]["result"] == {
+            "preserved": "failed-original-result",
+        }
+        assert orchestrator.entry("P1")["execution"]["reason_code"] == "ORIGINAL_FAILURE"
+
+
+def test_review10_f1_final_capture_with_invalid_state_marker_retains_result(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    for journal_state in ("valid", "invalid"):
+        case = tmp_path / f"final-{journal_state}"
+        case.mkdir()
+        orchestrator, repo, record, identity, directory = _full_reconcile_case(
+            case, monkeypatch, stage="CODE",
+        )
+        attempt_id = record["id"]
+        journal_path = orchestrator._attempt_path("P1", attempt_id)
+        orchestrator._update_attempt(
+            "P1", result={"preserved": "original-result"},
+        )
+        record = orchestrator.entry("P1")["execution"]
+        original_marker = record["attempt_observation"]
+        if journal_state == "invalid":
+            journal_path.write_bytes(b"{malformed\n")
+            journal_path.chmod(0o600)
+        else:
+            attempt_observation.validate_marker(
+                original_marker, state_dir=orchestrator.state_dir,
+                pr_id="P1", stage="CODE", attempt_id=attempt_id,
+            )
+        record[attempt_observation.MARKER_KEY] = {
+            **original_marker, "nonce": "0" * 32,
+        }
+        orchestrator._capture_attempt_observation_final("P1", repo.root)
+        assert orchestrator.entry("P1")["execution"]["result"] == {
+            "preserved": "original-result",
+        }
+        assert not (directory / "attempt-final.json").exists(), journal_state
+        assert not (directory / "attempt-comparison.json").exists(), journal_state
+        incomplete_path = directory / "attempt-final-incomplete.json"
+        if journal_state == "valid":
+            assert incomplete_path.is_file()
+            incomplete = attempt_observation.read_incomplete(
+                orchestrator.state_dir, identity, "attempt-final.json",
+            )
+            assert incomplete is not None
+            assert incomplete["reason_code"] == "MARKER_INVALID"
+            assert incomplete["nonce"] == original_marker["nonce"]
+        else:
+            assert not incomplete_path.exists()
+
+
+def test_review10_f1_fixture_free_check_final_capture_retains_pass_result(
+    tmp_path, monkeypatch, fast_collectors,
+):
+    _patch_scope(monkeypatch)
+    case = tmp_path / "check-final-invalid-marker"
+    case.mkdir()
+    check_marker = case / "check-ran"
+    check = _py(
+        "import pathlib; pathlib.Path("
+        + repr(str(check_marker))
+        + ").write_text('ran'); print('ok')"
+    )
+    repo = make_repo(case)
+    orchestrator = _orchestrator(
+        case, repo, _spec(), None, RecordingCoder(),
+        checks=[check], fixtures=False,
+    )
+    orchestrator.transition("P1", "VERIFY", "test")
+    orchestrator._begin_attempt("P1", "VERIFY")
+    orchestrator._capture_baseline("P1", repo.root)
+    orchestrator._capture_attempt_observation_baseline("P1", repo.root)
+    record = orchestrator.entry("P1")["execution"]
+    attempt_id = record["id"]
+    identity = attempt_observation.identity_from_marker(
+        orchestrator.state_dir, record["attempt_observation"],
+        pr_id="P1", stage="VERIFY", attempt_id=attempt_id,
+    )
+    directory = (
+        orchestrator.state_dir / "attempt-observations" / "P1" / attempt_id
+    )
+    folder = orchestrator.artifact("P1") / f"verify-{attempt_id}"
+    original_update = orchestrator._update_attempt
+
+    def update_then_corrupt(pid, **fields):
+        result = original_update(pid, **fields)
+        if fields.get("launch_state") == "LAUNCHED" and fields.get("process") is not None:
+            current = orchestrator.entry(pid)["execution"]
+            current[attempt_observation.MARKER_KEY] = {
+                **current[attempt_observation.MARKER_KEY], "nonce": "0" * 32,
+            }
+        return result
+
+    monkeypatch.setattr(orchestrator, "_update_attempt", update_then_corrupt)
+    with engine.single_runner(orchestrator.state_dir):
+        orchestrator.verify(orchestrator.config["prs"][0], repo.root)
+    assert check_marker.exists()
+    assert orchestrator.entry("P1")["stage"] == "PUBLISH"
+    metadata = json.loads((folder / "check-0.json").read_text(encoding="utf-8"))
+    assert metadata["classification"] == "PASS"
+    assert not (directory / "check-0-final.json").exists()
+    assert not (directory / "check-0-comparison.json").exists()
+    check_identity = attempt_observation.check_identity(identity, 0)
+    incomplete = attempt_observation.read_incomplete(
+        orchestrator.state_dir, check_identity, "check-0-final.json",
+    )
+    assert incomplete is not None
+    assert incomplete["reason_code"] == "MARKER_INVALID"
+    assert incomplete["nonce"] == identity["nonce"]

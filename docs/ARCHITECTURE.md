@@ -1791,11 +1791,26 @@ PASS or a fabricated result. The worker does not expose the observation
 directory to the check subprocess and preserves the worker summary, per-check
 metadata, check protocol and classifications unchanged.
 
-Under the live workflow runner lock, `RecoveryCoordinator` runs existing
-fixture reconciliation first and reconciles observations only for the current
-covered attempt after the existing attempt/journal validation, saved-process
-status guard and applicable fixture-cleanup/recovery decision, before any
-workload admission or resolution. Lock authority is required unconditionally
+Current covered attempts are bound to their exact retained attempt journal.
+The shared admission validator requires matching attempt ID, PR, stage,
+version, workflow digest and nonce in both records, rejecting a present-null,
+malformed, foreign, one-sided, unsafe, unreadable or missing journal rather
+than downgrading it to legacy. Only an attempt with the marker key absent from
+both records and no observation directory or observation-bearing manifest
+retains legacy behavior; mutable pins, check entries and journal status may lag
+state. Prelaunch marker refusal stops covered launches with the existing
+`ATTEMPT_OBSERVATION_BASELINE_FAILED` environment failure, while final capture
+retains the original workload or check result and records `MARKER_INVALID`
+incomplete evidence only from a trustworthy journal identity and safe evidence
+path. Under the live workflow runner lock, `RecoveryCoordinator` performs this
+check read-only before fixture reconciliation can rewrite a current attempt
+journal; a mismatch raises fixed `RECOVERY_ATTEMPT_OBSERVATION_INVALID` without
+blocking, saving, scanning, admitting or writing observation evidence, leaving
+fixture cleanup unresolved to its existing owner. On valid evidence,
+`RecoveryCoordinator` runs existing fixture reconciliation first and reconciles
+observations only for the current covered attempt after the existing
+attempt/journal validation, saved-process status guard and applicable
+fixture-cleanup/recovery decision, before any workload admission or resolution. Lock authority is required unconditionally
 for pending observation work even when `runner.lock` is absent or displaced. A
 saved `ACTIVE` or `UNKNOWN` process preserves its existing refusal and receives
 no missing-final capture or comparison; a launch without saved process identity

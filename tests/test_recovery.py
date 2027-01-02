@@ -472,7 +472,9 @@ class TestRecovery(unittest.TestCase):
         rec = self.begin(launched=True)
         self.worker._attempt_path(self.pid, rec["id"]).unlink()
         resumed = self.resumed()
-        with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_AUDIT_MISSING"):
+        with self.assertRaisesRegex(
+            engine.StopWorkflow, "RECOVERY_ATTEMPT_OBSERVATION_INVALID",
+        ):
             self.reconcile(resumed)
         self.coder.execute.assert_not_called()
 
@@ -1059,7 +1061,8 @@ class TestRecovery(unittest.TestCase):
         for fault, code in (
             ("tree", "WORKTREE_CHANGED"), ("branch", "WORKTREE_CHANGED"),
             ("plan", "PLAN_INVALID"), ("report", "CODING_EVIDENCE_INVALID"),
-            ("coding_journal", "CODING_EVIDENCE_INVALID"), ("verify_journal", "AUDIT_MISMATCH"),
+            ("coding_journal", "CODING_EVIDENCE_INVALID"),
+            ("verify_journal", "AUDIT_MISMATCH"),
         ):
             with self.subTest(fault=fault):
                 self.setUp()
@@ -1074,7 +1077,11 @@ class TestRecovery(unittest.TestCase):
                 elif fault == "verify_journal":
                     self.worker._attempt_path(self.pid, failed["id"]).write_text("{}")
                 resumed = self.resumed()
-                with self.assertRaisesRegex(engine.StopWorkflow, "RECOVERY_VERIFY_" + code):
+                expected = (
+                    "RECOVERY_ATTEMPT_OBSERVATION_INVALID"
+                    if fault == "verify_journal" else "RECOVERY_VERIFY_" + code
+                )
+                with self.assertRaisesRegex(engine.StopWorkflow, expected):
                     self.retry_preflight(resumed, snapshot=BASELINE if fault == "tree" else EDITED,
                                          branch="different" if fault == "branch" else None)
                 self.assertEqual("STOPPED", resumed.entry(self.pid)["stage"])

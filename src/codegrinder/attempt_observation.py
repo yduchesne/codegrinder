@@ -51,7 +51,12 @@ MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024 + 4096
 MAX_COMPARISON_BYTES = 4 * 1024 * 1024
 MAX_INCOMPLETE_BYTES = 4096
 MAX_MARKER_BYTES = 64 * 1024
+MAX_JOURNAL_BYTES = 1024 * 1024
+MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_JSON_BYTES = MAX_COMPARISON_BYTES
+
+ADMITTED = "ADMITTED"
+LEGACY = "LEGACY"
 
 PHASE_BASELINE = "BASELINE"
 PHASE_FINAL = "FINAL"
@@ -524,6 +529,245 @@ def validate_marker_lenient(marker: object) -> dict[str, Any]:
         "final_pin": resolved_final,
         "checks": checks,
     }
+
+
+def _checked_attempt_context(pr_id: object, stage: object, attempt_id: object) -> None:
+    try:
+        checked_pr = validate_pr_identifier(pr_id)
+    except (TypeError, ValueError):
+        raise ObservationError("MARKER_INVALID") from None
+    if checked_pr != pr_id:
+        raise ObservationError("MARKER_INVALID")
+    if not isinstance(stage, str) or stage not in COVERED_STAGES:
+        raise ObservationError("MARKER_INVALID")
+    if (
+        not isinstance(attempt_id, str)
+        or _ATTEMPT_ID.fullmatch(attempt_id) is None
+        or "/" in attempt_id
+        or "\\" in attempt_id
+        or attempt_id in (".", "..")
+    ):
+        raise ObservationError("MARKER_INVALID")
+
+
+def _validate_record_context(
+    record: object, *, pr_id: str, stage: str, attempt_id: str,
+) -> None:
+    if not isinstance(record, Mapping):
+        raise ObservationError("MARKER_INVALID")
+    if (
+        record.get("id") != attempt_id
+        or record.get("pr_id") != pr_id
+        or record.get("stage") != stage
+    ):
+        raise ObservationError("MARKER_INVALID")
+
+
+def _read_bounded_nofollow_file(
+    root_state: Path, parts: tuple[str, ...], *, limit: int,
+) -> bytes | None:
+    """Read a bounded regular leaf without following any path symlink."""
+    if not parts or any(
+        not isinstance(part, str)
+        or part in ("", ".", "..")
+        or "/" in part
+        or "\\" in part
+        or "\0" in part
+        for part in parts
+    ):
+        raise ObservationError("PATH_UNSAFE")
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        current = os.open(root_state, directory_flags)
+    except OSError:
+        raise ObservationError("PATH_UNSAFE") from None
+    descriptors = [current]
+    try:
+        for part in parts[:-1]:
+            try:
+                current = os.open(part, directory_flags, dir_fd=current)
+            except FileNotFoundError:
+                return None
+            except OSError:
+                raise ObservationError("PATH_UNSAFE") from None
+            descriptors.append(current)
+        try:
+            descriptor = os.open(
+                parts[-1],
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=current,
+            )
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise ObservationError("PATH_UNSAFE") from None
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                raise ObservationError("EVIDENCE_INVALID")
+            chunks = bytearray()
+            while True:
+                block = os.read(descriptor, min(65536, limit + 1 - len(chunks)))
+                if not block:
+                    break
+                chunks.extend(block)
+                if len(chunks) > limit:
+                    raise ObservationError("EVIDENCE_INVALID")
+            return bytes(chunks)
+        except OSError:
+            raise ObservationError("READ_FAILED") from None
+        finally:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+    finally:
+        for descriptor in reversed(descriptors):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
+def _read_attempt_journal_record(
+    state_dir: Path | str, *, pr_id: str, stage: str, attempt_id: str,
+) -> dict[str, Any]:
+    _checked_attempt_context(pr_id, stage, attempt_id)
+    try:
+        root = _validate_components(state_dir)
+        raw = _read_bounded_nofollow_file(
+            root, ("attempts", pr_id, attempt_id + ".json"),
+            limit=MAX_JOURNAL_BYTES,
+        )
+    except ObservationError:
+        raise ObservationError("MARKER_INVALID") from None
+    if raw is None:
+        raise ObservationError("MARKER_INVALID")
+    try:
+        journal = _decode_json(raw)
+    except ObservationError:
+        raise ObservationError("MARKER_INVALID") from None
+    _validate_record_context(
+        journal, pr_id=pr_id, stage=stage, attempt_id=attempt_id,
+    )
+    return journal
+
+
+def _reject_marker_free_evidence(
+    state_dir: Path | str, *,
+    pr_id: str, attempt_id: str, artifacts_name: str | None,
+) -> None:
+    try:
+        directory = evidence_directory(state_dir, pr_id, attempt_id, create=False)
+        if directory.exists() or directory.is_symlink():
+            raise ObservationError("MARKER_INVALID")
+    except ObservationError:
+        raise ObservationError("MARKER_INVALID") from None
+    label = artifacts_name if artifacts_name is not None else pr_id
+    if (
+        not isinstance(label, str)
+        or not label
+        or label in (".", "..")
+        or "/" in label
+        or "\\" in label
+        or "\0" in label
+    ):
+        raise ObservationError("MARKER_INVALID")
+    try:
+        root = _validate_components(state_dir)
+        raw = _read_bounded_nofollow_file(
+            root,
+            ("artifacts", label, f"verify-{attempt_id}", "checks.json"),
+            limit=MAX_MANIFEST_BYTES,
+        )
+    except ObservationError:
+        raise ObservationError("MARKER_INVALID") from None
+    if raw is None:
+        return
+    try:
+        manifest = _decode_json(raw)
+    except ObservationError:
+        raise ObservationError("MARKER_INVALID") from None
+    if "observation" in manifest:
+        raise ObservationError("MARKER_INVALID")
+
+
+def validate_admitted_marker(
+    state_dir: Path | str,
+    record: object,
+    *,
+    pr_id: str,
+    stage: str,
+    attempt_id: str,
+    artifacts_name: str | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Validate one current covered attempt against its exact retained journal.
+
+    Returns ``(ADMITTED, validated_state_marker)`` when both records carry the
+    same immutable admission identity, or ``(LEGACY, None)`` only when the
+    marker key is absent in both records and no observation evidence claims
+    the attempt. Present-null, malformed, foreign, one-sided, missing or
+    unreadable evidence is a fixed ``MARKER_INVALID`` refusal. Mutable pins,
+    check entries and journal status may legitimately lag state and are not
+    compared across records.
+    """
+    _checked_attempt_context(pr_id, stage, attempt_id)
+    if not isinstance(record, Mapping):
+        raise ObservationError("MARKER_INVALID")
+    state_record = dict(record)
+    _validate_record_context(
+        state_record, pr_id=pr_id, stage=stage, attempt_id=attempt_id,
+    )
+    journal = _read_attempt_journal_record(
+        state_dir, pr_id=pr_id, stage=stage, attempt_id=attempt_id,
+    )
+    state_has = MARKER_KEY in state_record
+    journal_has = MARKER_KEY in journal
+    if not state_has and not journal_has:
+        _reject_marker_free_evidence(
+            state_dir, pr_id=pr_id, attempt_id=attempt_id,
+            artifacts_name=artifacts_name,
+        )
+        return LEGACY, None
+    if state_has != journal_has:
+        raise ObservationError("MARKER_INVALID")
+    state_marker = validate_marker(
+        state_record[MARKER_KEY], state_dir=state_dir, pr_id=pr_id,
+        stage=stage, attempt_id=attempt_id,
+    )
+    journal_marker = validate_marker(
+        journal[MARKER_KEY], state_dir=state_dir, pr_id=pr_id,
+        stage=stage, attempt_id=attempt_id,
+    )
+    if (
+        state_marker["version"] != journal_marker["version"]
+        or state_marker["workflow_digest"] != journal_marker["workflow_digest"]
+        or state_marker["nonce"] != journal_marker["nonce"]
+    ):
+        raise ObservationError("MARKER_INVALID")
+    return ADMITTED, state_marker
+
+
+def retained_journal_marker(
+    state_dir: Path | str,
+    *,
+    pr_id: str,
+    stage: str,
+    attempt_id: str,
+) -> dict[str, Any] | None:
+    """Return the strictly validated retained journal marker, if trustworthy."""
+    try:
+        journal = _read_attempt_journal_record(
+            state_dir, pr_id=pr_id, stage=stage, attempt_id=attempt_id,
+        )
+        if MARKER_KEY not in journal:
+            return None
+        return validate_marker(
+            journal[MARKER_KEY], state_dir=state_dir, pr_id=pr_id,
+            stage=stage, attempt_id=attempt_id,
+        )
+    except (ObservationError, TypeError, ValueError):
+        return None
 
 
 def set_check_entry(

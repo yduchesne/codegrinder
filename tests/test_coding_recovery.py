@@ -483,7 +483,11 @@ def test_refuse_unsafe_recovery_without_consuming_another_attempt(scenario, prob
         engine.git(scenario.wt, "commit", "--allow-empty", "-m", "unexpected")
     again = scenario.worker()
     assert again.run() == 2
-    assert "RECOVERY_CODING_RETRY_REFUSED" in capsys.readouterr().err
+    expected_refusal = (
+        "RECOVERY_ATTEMPT_OBSERVATION_INVALID"
+        if problem == "audit" else "RECOVERY_CODING_RETRY_REFUSED"
+    )
+    assert expected_refusal in capsys.readouterr().err
     assert again.entry(PID)["stage"] == "STOPPED"
     assert again.entry(PID)["step_attempt_admissions"] == before["step_attempt_admissions"]
     assert again.entry(PID)["execution"] == record

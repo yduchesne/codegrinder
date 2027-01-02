@@ -1986,15 +1986,63 @@ class RecoveryCoordinator:
         except Exception:
             incomplete(comparison_name, "COMPARISON_INVALID")
 
+    def _observation_refusal(self, pid: str):
+        from .engine import StopWorkflow
+
+        return StopWorkflow(f"RECOVERY_ATTEMPT_OBSERVATION_INVALID: {pid}")
+
+    def _observation_artifacts_name(self, pid: str) -> str:
+        try:
+            return self.c._work_name(pid)
+        except Exception:
+            return pid
+
+    def _validate_observation_admission(
+        self, pid: str, record: object,
+    ) -> dict | None:
+        if not isinstance(record, dict):
+            return None
+        stage = record.get("stage")
+        if not isinstance(stage, str) or stage not in attempt_observation.COVERED_STAGES:
+            return None
+        attempt_id = record.get("id")
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise self._observation_refusal(pid)
+        try:
+            _status, marker = attempt_observation.validate_admitted_marker(
+                self.c.state_dir, record, pr_id=pid, stage=stage,
+                attempt_id=attempt_id,
+                artifacts_name=self._observation_artifacts_name(pid),
+            )
+        except (ValueError, TypeError):
+            raise self._observation_refusal(pid) from None
+        return marker
+
+    def _preflight_current_attempt_observations(self) -> None:
+        """Read-only consistency check before fixture recovery can rewrite a journal."""
+        for pr in self.c.config["prs"]:
+            pid = pr["id"]
+            entry = self.c.state.get("prs", {}).get(pid)
+            record = entry.get("execution") if isinstance(entry, dict) else None
+            if not isinstance(record, dict):
+                continue
+            stage = record.get("stage")
+            if not isinstance(stage, str) or stage not in attempt_observation.COVERED_STAGES:
+                continue
+            self._validate_observation_admission(pid, record)
+
     def _observation_has_pending(self, pid: str, record: dict) -> bool:
         if not isinstance(record, dict):
             return False
-        marker = record.get(attempt_observation.MARKER_KEY)
-        if not isinstance(marker, dict):
+        stage = record.get("stage")
+        if not isinstance(stage, str) or stage not in attempt_observation.COVERED_STAGES:
+            return False
+        marker = self._validate_observation_admission(pid, record)
+        if marker is None:
             return False
         attempt_id = record.get("id")
-        if not isinstance(attempt_id, str):
-            return False
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise self._observation_refusal(pid)
         baseline = marker.get("baseline") or marker.get("baseline_pin")
         if baseline is not None:
             return True
@@ -2011,41 +2059,15 @@ class RecoveryCoordinator:
         if not isinstance(record, dict):
             return
         stage = record.get("stage")
-        if stage not in attempt_observation.COVERED_STAGES:
+        if not isinstance(stage, str) or stage not in attempt_observation.COVERED_STAGES:
             return
-        marker = record.get(attempt_observation.MARKER_KEY)
-        if not isinstance(marker, dict):
+        marker = self._validate_observation_admission(pid, record)
+        if marker is None:
             return
         attempt_id = record.get("id")
-        if not isinstance(attempt_id, str) or not isinstance(stage, str):
-            return
-        try:
-            validated = attempt_observation.validate_marker(
-                marker, state_dir=self.c.state_dir, pr_id=pid,
-                stage=stage, attempt_id=attempt_id,
-            )
-        except (ValueError, TypeError):
-            try:
-                lenient = attempt_observation.validate_marker_lenient(marker)
-                identity = attempt_observation._identity({
-                    "workflow_digest": lenient["workflow_digest"],
-                    "nonce": lenient["nonce"],
-                    "pr_id": pid,
-                    "stage": stage,
-                    "attempt_id": attempt_id,
-                    "check_index": None,
-                })
-            except Exception:
-                return
-            try:
-                attempt_observation.write_incomplete(
-                    self.c.state_dir, identity,
-                    attempt_observation.attempt_name("baseline"),
-                    "MARKER_INVALID",
-                )
-            except Exception:
-                pass
-            return
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise self._observation_refusal(pid)
+        validated = marker
         attempt_identity = attempt_observation.identity_from_marker(
             self.c.state_dir, marker, pr_id=pid,
             stage=stage, attempt_id=attempt_id,
@@ -2173,6 +2195,7 @@ class RecoveryCoordinator:
 
             raise StopWorkflow(str(exc)) from None
         parked = roadmap_suspension.suspended(self.c)
+        self._preflight_current_attempt_observations()
         self._reconcile_workflow_fixtures()
         for pr in self.c.config["prs"]:
             pid = pr["id"]
