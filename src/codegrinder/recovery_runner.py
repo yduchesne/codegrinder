@@ -15,7 +15,7 @@ from typing import Any, NoReturn
 from .interfaces import CodingResult
 from . import (
     base_reconciliation, blocker_handler, coding_recovery, config_history, hosted_ci, merge_execution,
-    parallel_review, probe_recovery, protocol_retry, provider_backoff, publication, verification_recovery, roadmap_suspension,
+    parallel_review, probe_cleanup, probe_recovery, protocol_retry, provider_backoff, publication, verification_recovery, roadmap_suspension,
 )
 from .coding_reports import CodingReportError, verified_report
 from .fixture_coding import cleaned_pre_admission_retry
@@ -1486,6 +1486,12 @@ class RecoveryCoordinator:
                             and blocker_handler.schedule(self.c, pid, record["reason_code"])):
                         continue
                     self.retry_failed_stage(pr, record)
+                continue
+            if (probe_recovery.candidate(ent) and probe_cleanup.legacy(record)
+                    and pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None):
+                if not blocker_handler.schedule(self.c, pid, record["reason_code"], resume_probe=True):
+                    from .engine import StopWorkflow
+                    raise StopWorkflow("PROBE_CLEANUP_INVESTIGATION_REFUSED")
                 continue
             if ent.get("stage") in probe_recovery.STAGES and probe_recovery.eligible(record):
                 if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:

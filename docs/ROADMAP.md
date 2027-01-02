@@ -582,7 +582,12 @@ FIX-C. FIX-A has merged and FIX-B needs SYNC before it can pass VERIFY.
    grind run --conf out/grind.toml
    ```
 
-Ordinary run validates both checkpoints under the runner lock. In addition
+Ordinary run validates both checkpoints under the runner lock. An
+[eligible stopped guest cleanup](CODING_HOST_CHECKS.md#recover-an-older-pending-cleanup-failure)
+can also be retained. Codegrinder rechecks the failure evidence before
+returning to fresh planning. No probe is replayed during the insertion.
+
+In addition
 to the eligible stops above, an unpublished corrective PR may be interrupted
 in VERIFY or in REPLAN following negative deterministic checks. The completed
 negative VERIFY awaiting that REPLAN is also eligible. The candidate must

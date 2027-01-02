@@ -305,8 +305,14 @@ Intermediate reports stay below the development directory. The ordinary
 coding result appears only after a final validated handoff. Recovery
 checks the attempt journal, guest identity and pinned evidence and
 refuses uncertain in-flight requests. For managed guest protocol or environment stops, a reaped guest and
-complete pinned request allow read-only BLOCKER investigation. An eligible
-older STOPPED record requires explicit prompt-free resume. The baseline for
+complete pinned request allow read-only BLOCKER investigation. Most eligible
+older STOPPED records require explicit prompt-free resume. An
+[older pending cleanup failure](CODING_HOST_CHECKS.md#recover-an-older-pending-cleanup-failure)
+has a separate ordinary-run admission. The runner verifies the failed
+attempt, pending request, process and group exit, candidate and source,
+then captures private negative guest observations in the suspension receipt
+or BLOCKER context. Revalidation compares those fingerprints. A reviewed
+insertion takes priority over scheduling an investigation. The baseline for
 the handler is the candidate captured at yield, including partial coding
 edits. Recheck its original snapshot separately from the startup policy,
 which can include TOML `additional_sources`. Only script roots select image
