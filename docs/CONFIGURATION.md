@@ -1239,7 +1239,7 @@ reassessment_after_cycles = 5
 ```
 
 The default is **5**; use an integer from 1 through 100, or 0 to disable
-the additional reassessment. It applies to the next REPLAN at or above
+the cycle-count trigger. It applies to the next REPLAN at or above
 that PR Cycle's saved Correction Cycle number, including after restart.
 It is not a separate attempt, retry budget or merge policy. Changes
 apply to future invocations and are recorded with operational configuration;
@@ -1251,6 +1251,13 @@ prior corrective designs, shared invariants and whether an in-scope consolidated
 repair is preferable. It may return BLOCKED only under the existing operator
 decision/prerequisite contract. No acceptance, attempt-budget, local VERIFY,
 independent REVIEW, hosted CI or merge gate is waived.
+
+An explicit `incomplete_prior_fix` requires immediate reassessment even
+when the cycle-count trigger is disabled. Two consecutive rejected reviews
+with explicitly linked incomplete fixes of the same class use the existing
+`steps.blocker` adapter and budget before REPLAN. A historical disposition
+is a PR-specific operator decision. It has no TOML default or automatic
+approval setting. See [operator instructions](TROUBLESHOOTING.md#resolve-a-recurring-review-finding).
 
 See [Architecture](ARCHITECTURE.md) for the historical finding index and
 [Diagnostics](DIAGNOSTICS.md) for inspection.

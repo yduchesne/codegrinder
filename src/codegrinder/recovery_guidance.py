@@ -20,7 +20,7 @@ from .recovery import (
 )
 from .selection import is_completed, roadmap_hold_reason
 from .step_results import StepResult
-from . import fixture_selection
+from . import fixture_selection, profile_recovery
 
 ACTIVE_STAGES = frozenset({
     "PLAN", "CODE", "VERIFY", "PUBLISH", "WAIT_CI", "REVIEW", "REPLAN",
@@ -253,6 +253,18 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
             return RecoveryHint("run", "BASE_RECONCILIATION_PUBLICATION_PENDING",
                                 "Reconcile the exact journaled merge commit and existing PR; do not push manually.",
                                 pid, stage, "PENDING (live publication evidence required)")
+    if (stage == "STOPPED" and isinstance(record, dict) and record.get("stage") == "PUBLISH"
+            and record.get("status") == "FAILED" and record.get("reason_code") == "SCOPE_VIOLATION"
+            and "publication" not in record and entry.get("published_head")
+            and profile_recovery.paths(entry.get("stopped_reason"))):
+        return manual("PUBLISH_PROFILE_SCOPE_STOP",
+                      "Inspect the listed files. If all are disposable LLVM coverage output, preserve them "
+                      "outside the worktree with grind resume --pr " + pid + " --quarantine-profraw "
+                      "and the original options. The restored candidate must match VERIFY exactly.", pid, stage)
+    if profile_recovery.KEY in entry and stage == "PUBLISH":
+        return RecoveryHint("run", "PUBLISH_PROFILE_QUARANTINE_PENDING",
+                            "Continue the admitted profile moves and revalidate the original VERIFY snapshot.",
+                            pid, stage, "PENDING (live checks required)")
     if planning_resume_candidate(entry):
         message = ("Resolve the planning blocker, create correction.md with supplemental instructions, "
                    "then explicitly continue the same PR.")
@@ -278,6 +290,14 @@ def _entry_hint(pid: str, entry: dict, *, observed: str | None = None,
                             "Run again to start a fresh bounded recovery window." if exhausted else
                             "Run again to continue the saved provider wait. Preserve state and the worktree.",
                             pid, stage, "PENDING (provider availability and normal recovery checks required)")
+    if (stage == "STOPPED" and entry.get("stopped_reason") == "RECURRING_REVIEW_FINDINGS"
+            and isinstance(entry.get("active_blocker"), dict)
+            and entry["active_blocker"].get("source_stage") == "WAIT_CI"):
+        return RecoveryHint("plan", "RECURRING_REVIEW_OPERATOR_REQUIRED",
+                            "Inspect the BLOCKER decision and pinned feedback. Supply new evidence or a bounded "
+                            "repair direction. Only for missing historical evidence, a maintainer may instead use "
+                            "--defer-historical-cause REVISION FINDING_ID REVIEWED_HEAD SCOPE with --pr.",
+                            pid, stage, "PENDING (explicit maintainer input required)")
     if probe_recovery.candidate(entry):
         if probe_cleanup.legacy(entry["execution"]):
             return RecoveryHint("run", "PROBE_CLEANUP_RECONCILIATION",

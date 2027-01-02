@@ -19,7 +19,7 @@ from . import (
 )
 from .coding_reports import CodingReportError, verified_report
 from .fixture_coding import cleaned_pre_admission_retry
-from . import fixture_selection, no_change
+from . import fixture_selection, no_change, profile_recovery
 from .fixture_lifecycle import (
     SCHEMA_V2, FixtureLifecycleError, FixturePhase, FixtureRecovery,
 )
@@ -231,8 +231,8 @@ class RecoveryCoordinator:
         else:
             self.c.save()
 
-    def recover_failed_publication(self, pr: dict, record: dict) -> None:
-        """Adopt a completed legacy/new failed publication; preserve FAILED audit."""
+    def validate_failed_publication(self, pr: dict, record: dict) -> None:
+        """Authenticate the stopped attempt before any publication recovery action."""
         from .engine import StopWorkflow
         pid = pr["id"]
         ent = self.c.entry(pid)
@@ -279,6 +279,20 @@ class RecoveryCoordinator:
                 refuse("RECOVERY_PUBLISH_STOP_UNPROVEN")
         elif ent["stage"] != "PUBLISH" or ent.get("stopped_reason") is not None:
             refuse("RECOVERY_PUBLISH_STOP_UNPROVEN")
+
+    def recover_failed_publication(self, pr: dict, record: dict) -> None:
+        """Adopt a completed legacy/new failed publication; preserve FAILED audit."""
+        from .engine import StopWorkflow
+        pid = pr["id"]
+        ent = self.c.entry(pid)
+        attempt_id = record.get("id")
+
+        def refuse(code: str) -> NoReturn:
+            self.c.logs.emit("RECOVERY_BLOCKED", pr_id=pid, step="publish",
+                             state=ent["stage"], disposition="FAILED", level="ERROR", error_code=code)
+            raise StopWorkflow(f"{code}: {pid} requires manual publication reconciliation")
+
+        self.validate_failed_publication(pr, record)
         if initial_publication_retry_candidate(ent):
             # The former lookup rejected historical CLOSED rows before
             # staging or pushing. Re-admit only the exact verified candidate
@@ -1457,6 +1471,18 @@ class RecoveryCoordinator:
                     except (ValueError, OSError, RuntimeError, KeyError, TypeError,
                             subprocess.TimeoutExpired) as exc:
                         raise StopWorkflow(f"RECOVERY_PROVIDER_BACKOFF_REFUSED: {pid}: {exc}") from exc
+            if profile_recovery.KEY in ent:
+                if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
+                    from .engine import StopWorkflow
+                    try:
+                        if not isinstance(record, dict):
+                            raise ValueError("PROFILE_QUARANTINE_ATTEMPT_INVALID")
+                        self.validate_failed_publication(pr, record)
+                        profile_recovery.finish(self.c, pr, record)
+                        self.c._failed_attempt_retries[pid] = record["id"]
+                    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+                        raise StopWorkflow(f"PROFILE_QUARANTINE_RECONCILIATION_REFUSED: {pid}: {exc}") from exc
+                continue
             if publication_recovery_candidate(ent):
                 if pr.get("status") != "DONE" and roadmap_hold_reason(pr, ent) is None:
                     self.recover_failed_publication(pr, record)

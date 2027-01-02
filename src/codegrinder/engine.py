@@ -80,7 +80,7 @@ from .recovery_runner import RecoveryCoordinator
 from .operator_resume import admit_resume, append_resume_prompts, check_pending_resume, pending_prompt, validate_resume
 from . import roadmap_amendment, roadmap_decomposition, base_reconciliation, roadmap_suspension
 from . import (
-    blocker_handler, budget_recovery, coding_recovery, convergence, hosted_ci, merge_execution, parallel_review,
+    blocker_handler, budget_recovery, coding_recovery, convergence, hosted_ci, maintainer, merge_execution, parallel_review, profile_recovery,
     protocol_retry, provider_backoff, recovery_guidance, verification_recovery, check_artifacts, verification_prompts,
 )
 from .preflight import preflight_failure_message, preflight_failure_reason, safe_preflight_code
@@ -1112,6 +1112,8 @@ class DefaultOrchestrator:
             record["probe_blocker_replan"] = ent.pop(blocker_handler.PROBE_REPLAN_KEY)
         if blocker_handler.VERIFY_REPLAN_KEY in ent:
             record["verify_blocker_replan"] = ent.pop(blocker_handler.VERIFY_REPLAN_KEY)
+        if stage == "PUBLISH" and profile_recovery.KEY in ent:
+            record["profile_quarantine"] = ent.pop(profile_recovery.KEY)
         if stage == "VERIFY" and blocker_handler.verify_context(ent):
             record["verify_blocker_retry"] = ent.pop("active_blocker")
         if refresh is not None:
@@ -1526,6 +1528,7 @@ class DefaultOrchestrator:
             prompt = blocker_handler.append_findings(self, pid, prompt, sources)
         if step is not None:
             sources = list(sources or [])
+            prompt = maintainer.append_decisions(self, pid, prompt, sources)
             example_step = "replan" if kind.startswith("replan-") else step
             # Core demonstrations cannot be shadowed by supplemental templates.
             # Freeze the rendered examples and source digest with this attempt.
@@ -2181,7 +2184,10 @@ Base branch: {self.config['base_branch']}."""
                 raise StopWorkflow("REPLAN_REVIEWED_HEAD_CHANGED")
         history = self._feedback_history(pid, revision - 1, sources)
         threshold = self.context.reassessment_after_cycles
-        reassess = convergence.reassessment_required(revision, threshold)
+        reassess = convergence.reassessment_required(revision, threshold) or any(
+            finding.get("relationship") == "incomplete_prior_fix"
+            for finding in feedback.get("review_findings", [])
+        )
         if reassess:
             self.logs.emit("CONVERGENCE_REASSESSMENT", pr_id=pid, step="replan",
                            state="REPLAN", disposition="REQUIRED", correction_cycle=revision)
@@ -3297,6 +3303,8 @@ Original guide sources in priority order:
                 return True
             check_pending_resume(self, pid)
             blocker_handler.check_pending_planning(self, pid)
+            if stage == "REPLAN" and blocker_handler.schedule_recurrence(self, pid):
+                return True
         if base_reconciliation.KEY in self.entry(pid):
             base_reconciliation.check_candidate(self, pid, self.wt(pid))
             validate_paths(base_reconciliation.modified_paths(self, pid, self.wt(pid)), pr["allowed_paths"])
@@ -3562,9 +3570,11 @@ Original guide sources in priority order:
                            state="PREFLIGHT", disposition="SUCCEEDED",
                            duration_ms=int((time.monotonic()-started)*1000))
 
-    def resume(self, *, pr_id: str, prompt: bytes | None = None) -> int:
-        """Continue planning, investigate a stopped check or request a correction."""
-        return self.run(pr_id=pr_id, resume_prompt=prompt, resume_planning=True)
+    def resume(self, *, pr_id: str, prompt: bytes | None = None,
+               disposition: tuple[str, ...] | None = None, quarantine_profraw: bool = False) -> int:
+        """Continue planning, investigate a stopped check or record a historical decision."""
+        return self.run(pr_id=pr_id, resume_prompt=prompt, resume_planning=True, disposition=disposition,
+                        quarantine_profraw=quarantine_profraw)
 
     def resume_ci(self, *, pr_id: str) -> int:
         """Re-enter hosted qualification after an explicitly authorized stop."""
@@ -3576,7 +3586,8 @@ Original guide sources in priority order:
 
     def run(self, *, pr_id: str | None = None, force: bool = False,
             resume_prompt: bytes | None = None, resume_hosted_ci: bool = False,
-            resume_planning: bool = False, reconcile_base: bool = False) -> int:
+            resume_planning: bool = False, reconcile_base: bool = False,
+            disposition: tuple[str, ...] | None = None, quarantine_profraw: bool = False) -> int:
         """Preflight, optional explicit selection/supersession/continuation, then run."""
         planning = resume_planning or (resume_prompt is not None and not reconcile_base)
         if reconcile_base and (pr_id is None or force or planning or resume_hosted_ci
@@ -3587,6 +3598,8 @@ Original guide sources in priority order:
         if planning and (pr_id is None or force):
             raise StopWorkflow("RESUME_SELECTION_INVALID")
         amendment = self.pending_roadmap_amendment
+        if (disposition is not None or quarantine_profraw) and (not planning or resume_prompt is not None or amendment is not None):
+            raise StopWorkflow("MAINTAINER_DISPOSITION_SELECTION_INVALID")
         if amendment is not None and (not planning or amendment.pr_id != pr_id):
             raise StopWorkflow("ROADMAP_AMENDMENT_EXPLICIT_RESUME_REQUIRED")
         if force and pr_id is None:
@@ -3657,6 +3670,18 @@ Original guide sources in priority order:
                         self, pr_id,
                         on_admit=fixture_selection.selection_callback(self, pr_id),
                     )
+                elif planning and (disposition is not None or quarantine_profraw or maintainer.deferred(self.state["prs"].get(pr_id, {}))):
+                    assert pr_id is not None
+                    runner_lock.require(self.state_dir)
+                    if amendment is not None or self.context.roadmap_decomposition is not None or self.context.fixture_selection:
+                        raise StopWorkflow("MAINTAINER_DISPOSITION_SELECTION_INVALID")
+                    selected_pr(self.config, self.state, pr_id, check_dependencies=False)
+                    self._check_authentication((GITHUB,), refresh=False, force=True)
+                    self.recover_interrupted()
+                    self._check_authentication(self._auth_targets(), refresh=True, force=True)
+                    self.preflight()
+                    self.reconcile_completed()
+                    maintainer.admit(self, pr_id, disposition, resume_prompt, quarantine_profraw=quarantine_profraw)
                 elif planning and (verification_recovery.operator_candidate(self.state["prs"].get(pr_id, {}))
                                    or blocker_handler.verify_deferred(self.state["prs"].get(pr_id, {}))):
                     assert pr_id is not None
@@ -3953,6 +3978,7 @@ Original guide sources in priority order:
                             RecoveryError, KeyError, TypeError, subprocess.TimeoutExpired) as retry_error:
                         print(f"Provider backoff refused: {safe_error_code(retry_error)}", file=sys.stderr)
                 if (roadmap_suspension.RETURN in self.entry(pid)
+                        or str(e).startswith("RECURRING_REVIEW_BUDGET_EXHAUSTED")
                         or self.entry(pid).get("decomposition_refresh") is not None
                         or verification_recovery.KEY in self.entry(pid)
                         or blocker_handler.VERIFY_REPLAN_KEY in self.entry(pid)

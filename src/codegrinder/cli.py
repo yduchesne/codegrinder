@@ -113,8 +113,16 @@ def parser() -> argparse.ArgumentParser:
     supplemental = resume.add_mutually_exclusive_group()
     supplemental.add_argument("--prompt", metavar="CONTENT", help="Supplemental planning instructions (optional for an additive scope amendment)")
     supplemental.add_argument("--prompt-file", type=Path, metavar="PATH", help="UTF-8 file with supplemental instructions")
+    supplemental.add_argument(
+        "--defer-historical-cause", nargs=4, metavar=("REVISION", "FINDING_ID", "REVIEWED_HEAD", "SCOPE"),
+        help="Record a conditional maintainer disposition for one incomplete review finding and continue the "
+             "saved PR. Requires --pr. Retain UNKNOWN causes, verify diagnostics and run all gates.",
+    )
     supplemental.add_argument("--ci", action="store_true",
                               help="Reconcile an eligible REVIEW_STOP or CI stop and wait for hosted CI again")
+    resume.add_argument("--quarantine-profraw", action="store_true",
+                        help="Preserve untracked default LLVM profiles named by a pre-staging PUBLISH scope stop "
+                             "outside the worktree and restore only the exact verified candidate. Requires --pr.")
     resume.add_argument("--reconcile-base", action="store_true",
                         help="Integrate the current base into an eligible published PR, including a stopped "
                              "blocked REPLAN or a failed VERIFY on a staged reconciliation (optional --prompt or --prompt-file)")
@@ -390,6 +398,12 @@ def main(argv: list[str] | None = None) -> int:
             recovery_options = tuple(options)
         if args.command == "run" and args.force and args.pr is None:
             raise ConfigurationError("FORCE_REQUIRES_PR: -f/--force requires --pr")
+        if args.command == "resume" and (args.defer_historical_cause or args.quarantine_profraw) and (
+            args.pr is None or args.ci or args.prompt is not None or args.prompt_file is not None
+            or args.reconcile_base or args.decomposition_file is not None or fixture_selection
+        ):
+            raise ConfigurationError("MAINTAINER_DISPOSITION_SELECTION_INVALID: use --pr without --prompt, "
+                                     "--prompt-file, --ci, --fixtures, --reconcile-base or --decomposition-file")
         if args.command == "resume" and args.reconcile_base and (
             args.pr is None or args.ci or args.decomposition_file is not None
         ):
@@ -475,7 +489,8 @@ def main(argv: list[str] | None = None) -> int:
                 preflight_settings=configuration.preflight_settings,
                 configuration_merge_mode=configuration.merge_mode, cli_merge_mode=args.merge_mode,
                 recovery_cli_options=recovery_options,
-                roadmap_resume_pr=args.pr if args.command == "resume" and not args.ci and not args.reconcile_base else None,
+                roadmap_resume_pr=(args.pr if args.command == "resume" and not args.ci and not args.reconcile_base
+                                   and not args.defer_historical_cause and not args.quarantine_profraw else None),
                 roadmap_decomposition=decomposition,
                 coding_host_scope=(() if args.pr is None or getattr(args, "reconcile_base", False) else (args.pr,)),
                 coding_host_additional_sources=configuration.coding_host_additional_sources,
@@ -487,6 +502,11 @@ def main(argv: list[str] | None = None) -> int:
                 authentication=AuthenticationMonitor(repo, configuration.authentication),
                 fixture_runtime=_workflow_fixture_runtime(state_dir),
             )
+            if args.command == "resume" and (args.defer_historical_cause or args.quarantine_profraw):
+                return orchestrator.resume(
+                    pr_id=args.pr, disposition=tuple(args.defer_historical_cause) if args.defer_historical_cause else None,
+                    quarantine_profraw=args.quarantine_profraw,
+                )
             if args.command == "resume" and args.reconcile_base:
                 return orchestrator.resume_base(pr_id=args.pr, prompt=supplemental_input)
             if args.command == "resume" and args.ci:

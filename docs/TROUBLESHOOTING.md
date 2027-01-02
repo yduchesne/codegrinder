@@ -1522,6 +1522,130 @@ transport failure or provider context limit still stops the workflow.
 Do not expose the saved prompts or raw event files in operational logs.
 
 
+## Recover a PUBLISH scope stop caused by LLVM profiles
+
+A coverage-instrumented process can leave raw profile data in the worktree
+during VERIFY. Even if every check passed, a new out-of-scope path prevents
+publication. Check the saved scope error and confirm the listed paths are
+coverage output. Keep the files in place. Do not widen Allowed Paths, stage
+the files, change ignore rules or edit state.
+
+If this is a correction to an existing open PR and **all** the reported
+paths are untracked files named `default_<number>_<number>_<number>.profraw`,
+you can authorize Codegrinder to preserve exactly those files in the
+private artifact directory. Run from the original checkout after the
+previous runner exits.
+
+```bash
+grind resume --conf out/grind.toml --pr PR-001 --quarantine-profraw
+```
+
+If the same PR also needs a [historical maintainer disposition](#resolve-a-recurring-review-finding),
+include both options in **one** invocation. Replace all example values with
+the original review's revision, local finding ID, full commit and scope.
+
+```bash
+grind resume --conf out/grind.toml --pr PR-001 --quarantine-profraw \
+  --defer-historical-cause 5 'review-5:F2' \
+  0123456789abcdef0123456789abcdef01234567 \
+  'Only the original listener rebind observation from check 2.'
+```
+
+Codegrinder checks the failed pre-staging PUBLISH journal, published
+branch, open PR, original successful VERIFY and every check result. It
+requires both the exact stopped worktree and an exact match to VERIFY
+with just the listed profiles excluded. Tracked files, links, other
+scope violations and changed source all prevent admission.
+
+The controller pins a manifest before moving files to
+`artifacts/<worktree-label>/profiles-<publish-attempt>/`. It checks the
+full unfiltered snapshot and normal scope again before retrying PUBLISH.
+The old failed journal and all profile bytes are retained. If interrupted
+after admission, use ordinary `grind run` with the original configuration.
+A file must match its manifest in exactly one location. If reconciliation
+fails, preserve both locations for investigation.
+
+This option covers a pre-staging scope stop only. It does not change
+where a repository's tests write profiles. Investigate the environment of
+the coverage-instrumented child before changing that repository's runner.
+
+## Resolve a recurring review finding
+
+A reviewer can identify a previous fix that left an obligation open. The
+first `incomplete_prior_fix` requires REPLAN to reassess the repair even
+before the configured cycle threshold. When the next rejected review
+explicitly links the same defect class to that incomplete fix, Codegrinder
+sends the saved rejection to read-only BLOCKER before another REPLAN.
+A proposed mitigation still needs an independent READY plan. When BLOCKER
+returns `OPERATOR_REQUIRED`, ordinary run keeps the stop in place.
+
+### Decide whether the missing evidence can be deferred
+
+Inspect the private `blockers/<attempt-id>/decision.json` and the current
+`feedback-N.json` under the PR's artifact directory. Run
+`grind explain -c state -d --conf out/grind.toml` to locate the saved state.
+Use the original review's `revision`, exact `review_findings[].id` and
+`reviewed_head`. A local ID such as `review-5:F2` stays exactly that, even
+if the history index displays `review-5:review-5:F2`.
+
+If you have new evidence or a concrete in-scope repair direction, give it
+to the planner at the recurring review stop. For example, after confirming
+that the retained record exists, run
+
+```bash
+grind resume --conf out/grind.toml --pr PR-001 \
+  --prompt 'Inspect the retained listener-owner record before attributing the bind failure.'
+```
+
+If a past failure lacks observations that can no longer be recovered, a
+maintainer may explicitly defer **only the historical cause**. Identify
+the affected cases precisely. Preserve their identities, all available
+evidence, the exact gaps and `UNKNOWN` causes. A later pass proves nothing
+about the original cause. Require tested diagnostics that distinguish a
+future recurrence, correction of every demonstrated defect, fresh mandatory
+verification on the final candidate, independent review and hosted CI.
+New evidence or a recurrence requires renewed investigation. A disposition
+cannot classify an event as flaky, pre-existing, environmental or fixed,
+relax a binding requirement or resolve a different issue in the same review.
+
+### Record the decision and continue
+
+Wait for the previous runner to exit. In the original checkout, substitute
+the actual PR, revision, **local** finding ID, full reviewed commit and
+scope for these example values.
+
+```bash
+grind resume --conf out/grind.toml --pr PR-001 \
+  --defer-historical-cause 5 'review-5:F2' \
+  0123456789abcdef0123456789abcdef01234567 \
+  'Only the original listener rebind failure from check 2. Exclude the child-process defect and later failures.'
+```
+
+The same command works during an upgrade when coding has advanced past
+the rejection and the runner was interrupted, for example during VERIFY.
+Codegrinder reconciles the interruption first. It can attach the decision
+to a continuing REPLAN, CODE_FIXUP, VERIFY, PUBLISH, REVIEW or pending
+rejected review join. The current stage and counters are preserved.
+At a recurring review stop, only a finding triggering that stop is
+eligible. Explicit input returns to the already allocated REPLAN. Other
+stops retain their own recovery paths. No correction file, force reset,
+roadmap edit or manual state change is needed for this option.
+
+The option requires `--pr`. Use it separately from `--prompt`, `--prompt-file`,
+`--ci`, `--fixtures`, decomposition and base reconciliation. Use nonsecret
+case names because command arguments may appear in shell history. Read
+`grind explain -c state -d` with the original configuration to check
+the recorded decision count. Only the selected PR runs. After it merges,
+use ordinary `grind run --conf out/grind.toml` to continue in roadmap
+order, including any suspended parents.
+
+A mismatched commit, missing or changed evidence, an unrelated finding
+or a conflicting decision is refused. Recheck the original pinned feedback
+and decision before proceeding. Keep existing records intact. If the
+BLOCKER budget is exhausted, raise `steps.blocker.max_attempts` in the
+original configuration and run again. Never substitute a different
+finding ID to get past a refusal.
+
 ## Resume a stopped review or hosted CI gate
 
 A completed `REVIEW_STOP` is not an adapter crash. It means the reviewer cannot design a safe correction within the binding contract and authorized paths without an indispensable operator decision or prerequisite. Critical defects that can be repaired within scope require CHANGES_REQUIRED instead.

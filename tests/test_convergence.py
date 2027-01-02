@@ -85,3 +85,63 @@ def test_correlation_validation_and_references():
                 {key: value for key, value in correlated.items() if key != "defect_class"}):
         with pytest.raises(engine.StopWorkflow, match="REVIEW_SCHEMA_INVALID"):
             engine.validate_review({**review, "findings": [bad]})
+
+
+def test_recurrence_requires_explicit_consecutive_same_class_link():
+    def rejection(n, relation, related, label="missing-evidence"):
+        issue = finding(id=f"review-{n}:F1", defect_class=label, relationship=relation,
+                        related_findings=related, relationship_evidence="Unresolved original observation")
+        return convergence.compact_feedback(n, feedback(review_findings=[issue]))
+
+    origin = rejection(1, "new", [])
+    first = rejection(2, "incomplete_prior_fix", ["review-1:review-1:F1"])
+    other = {"source": "deterministic_checks"}
+    refs = ["review-2:review-2:F1"]
+    repeat = rejection(4, "incomplete_prior_fix", refs)
+    assert convergence.recurring_findings([origin, first]) == []
+    assert convergence.recurring_findings([origin, first, other, repeat]) == ["review-4:review-4:F1"]
+    for last in (other, rejection(4, "incomplete_prior_fix", ["review-1:review-1:F1"]),
+                 rejection(4, "incomplete_prior_fix", refs, "different-mechanism"),
+                 rejection(4, "regression", refs), rejection(4, "same_class", refs),
+                 rejection(4, "uncertain", refs), rejection(4, "new", [])):
+        assert convergence.recurring_findings([origin, first, last]) == []
+    assert convergence.recurring_findings([origin, first, {"source": "codex_review"}, repeat]) == []
+
+
+def test_conditional_disposition_requires_exact_selection_and_exclusive_input():
+    from codegrinder import cli
+
+    values = ["5", "review-5:F2", "a" * 40, "Only the named historical observations"]
+    args = ["resume", "--defer-historical-cause", *values]
+    assert cli.main(args) == 2
+    args.extend(["--pr", "PR-001"])
+    assert cli.parser().parse_args(args).defer_historical_cause == values
+    for extra in (["--prompt", "approve"], ["--ci"], ["--reconcile-base"],
+                  ["--decomposition-file", "split.md"], ["--fixtures", "storage"]):
+        assert cli.main(args + extra) == 2
+
+
+def test_scope_recovery_requires_explicit_selection_and_exact_profile_names(tmp_path):
+    from codegrinder import cli, profile_recovery
+
+    name = "crates/my-crate/default_15715681563352405723_0_2254114.profraw"
+    prefix = "StopWorkflow: SCOPE_VIOLATION: "
+    assert profile_recovery.paths(prefix + name) == [name]
+    for bad in ("file.profraw", "../" + name, "/" + name, name + ", " + name,
+                name + ", extra", name + ".rs", name.replace("_0_", "_*_")):
+        assert not profile_recovery.paths(prefix + bad)
+    assert not profile_recovery.paths("SCOPE_VIOLATION_OTHER: " + name)
+    option = ["resume", "--quarantine-profraw"]
+    assert cli.main(option) == 2
+    for extra in (["--ci"], ["--prompt", "ignore scope"], ["--fixtures", "tmp"]):
+        assert cli.main([*option, "--pr", "PR-001", *extra]) == 2
+    file = tmp_path / "source"
+    file.write_bytes(b"profile")
+    link = tmp_path / "link"
+    link.symlink_to(file)
+    with pytest.raises(ValueError):
+        profile_recovery._pin(link)
+    link.unlink()
+    link.hardlink_to(file)
+    with pytest.raises(ValueError):
+        profile_recovery._pin(file)

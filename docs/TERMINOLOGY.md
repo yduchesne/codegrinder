@@ -64,7 +64,7 @@ functional verdict and does not prove a remote operation completed.
 | `PUBLISH` | Commit/push the branch and create or reconcile the GitHub PR |
 | `REVIEW` | Independently inspect the published PR and return a structured verdict |
 | `REPLAN` | Produce a revised, bounded correction plan using prior findings/evidence |
-| `BLOCKER` | Inspect a blocked plan, review STOP or eligible failed verification read-only. Propose a safe next step or defer to the operator |
+| `BLOCKER` | Investigate a blocked plan, review STOP, linked incomplete repairs or eligible failed verification read-only. Propose a safe next step or defer to the operator |
 | `CODE_FIXUP` | Execute the validated correction plan, including any authorized investigation and in-scope repair |
 | `WAIT_CI` | Reconcile independent review and hosted CI for the exact published HEAD; wait after review PASS or collect diagnostics and cancel obsolete runs after review rejection; failures enter REPLAN |
 | `WAIT_MERGE` | Check required CI and wait for evidence of a GitHub merge |
@@ -282,7 +282,7 @@ skip the normal attempt, verification, review or merge contracts.
 ### Blocker handler
 
 The read-only `BLOCKER` step investigates a blocked PLAN or REPLAN, a
-REVIEW stop or an eligible VERIFY failure within the same PR Cycle.
+REVIEW stop, linked incomplete repairs or an eligible VERIFY failure within the same PR Cycle.
 VERIFY failures include completed checks and the pre-check `NO_CHANGE`
 guard when a failed tool is proven for the preceding coding turn.
 `MITIGATION_PROPOSED` provides advice for independent assessment. For VERIFY
@@ -355,5 +355,11 @@ reference** (`review-N:ID`) identifies an original review finding within one PR
 Cycle using its feedback revision, not a reused review-local ID. A correlation
 is a review judgment supported by source evidence, not automatic closure or a
 merge disposition. **Convergence reassessment** is an instruction within an
-existing REPLAN at/above the configured Correction Cycle threshold; it does not
-allocate a new Step Attempt or change an acceptance gate.
+existing REPLAN triggered by an incomplete prior fix or the configured
+Correction Cycle threshold. It preserves attempt counts and acceptance gates.
+
+A **maintainer disposition** records the conditional decision to defer the
+unavailable historical cause of named observations in one review finding.
+It preserves the unknown cause and evidence, requires tested diagnostics and
+leaves current defects, new observations and acceptance gates open to independent
+assessment.

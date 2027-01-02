@@ -16,7 +16,7 @@ from .operator_resume import (
     ResumeError, _attempt_id, _blocked_planning, _validate_admissions, validate_blocked_source, validate_resume,
 )
 from .config_identity import historical_budget_valid
-from . import config_history
+from . import config_history, review_recurrence
 from .prompt_artifacts import (
     fingerprint, json_bytes, read_pinned, source_entry, utf8,
     valid_fingerprint, validate_prompt_input, write_once,
@@ -119,6 +119,8 @@ def _baseline(source: dict, context: dict) -> dict:
 
 
 def _reason(source: dict) -> str:
+    if review_recurrence.rejected(source):
+        return review_recurrence.REASON
     if _corrective(source):
         return source["reason_code"]
     return source["review_stop"] if source["stage"] == "REVIEW" else source["planning_blocker"]
@@ -127,7 +129,7 @@ def _reason(source: dict) -> str:
 def _target(source: dict, event: dict) -> str:
     if event["verdict"] != "MITIGATION_PROPOSED":
         return "STOPPED"
-    return "REPLAN" if _corrective(source) else source["stage"]
+    return "REPLAN" if _corrective(source) or review_recurrence.rejected(source) else source["stage"]
 
 
 def _review_response(orch: Any, pid: str, source: dict) -> tuple[Path, bytes]:
@@ -208,13 +210,15 @@ def _source(orch: Any, pid: str, context: object) -> dict:
     if not isinstance(context, dict):
         raise ResumeError("BLOCKER_SOURCE_INVALID")
     fields = {"source_attempt_id", "source_stage", "source_pin", "fixups"}
+    if context.get("source_stage") == "WAIT_CI":
+        fields.add("recurring_findings")
     if context.get("source_stage") in ("VERIFY", *probe_recovery.STAGES):
         fields.add("verify_evidence" if context["source_stage"] == "VERIFY" else "probe_evidence")
         if "stop_pin" in context:
             fields.add("stop_pin")
     if (set(context) != fields
             or not _attempt_id(pid, context.get("source_attempt_id"))
-            or context.get("source_stage") not in ("PLAN", "REPLAN", "REVIEW", "VERIFY", *probe_recovery.STAGES)
+            or context.get("source_stage") not in ("PLAN", "REPLAN", "REVIEW", "VERIFY", "WAIT_CI", *probe_recovery.STAGES)
             or type(context.get("fixups")) is not int or context["fixups"] < 0
             or not valid_fingerprint(context.get("source_pin"))):
         raise ResumeError("BLOCKER_SOURCE_INVALID")
@@ -222,7 +226,11 @@ def _source(orch: Any, pid: str, context: object) -> dict:
     if (fingerprint(json_bytes(source)) != context["source_pin"]
             or source.get("stage") != context["source_stage"]):
         raise ResumeError("BLOCKER_SOURCE_INVALID")
-    if source["stage"] == "REVIEW":
+    if source["stage"] == "WAIT_CI":
+        refs, _ = review_recurrence.evidence(orch, pid, source, context["fixups"], [])
+        if not refs or context["recurring_findings"] != refs:
+            raise ResumeError("RECURRING_REVIEW_SOURCE_INVALID")
+    elif source["stage"] == "REVIEW":
         if not review_stopped(source):
             raise ResumeError("REVIEW_BLOCKER_SOURCE_INVALID")
         _review_response(orch, pid, source)
@@ -263,6 +271,8 @@ def validate_active_source(orch: Any, pid: str, *, prepared: dict | None = None)
     history = entry.get("history")
     revision = context["fixups"] + (1 if _corrective(source) and entry.get("stage") == "REPLAN" else 0)
     origin = "STOPPED" if "stop_pin" in context else source["stage"]
+    if review_recurrence.rejected(source):
+        origin = "REPLAN"
     if (revision != entry.get("fixups") or not isinstance(history, list)
             or any(not isinstance(item, dict) for item in history)
             or len([item for item in history if item.get("from") == origin
@@ -270,7 +280,9 @@ def validate_active_source(orch: Any, pid: str, *, prepared: dict | None = None)
                     and item.get("source_attempt_id") == source["id"]
                     and item.get("reason") == _reason(source)]) != 1):
         raise ResumeError("BLOCKER_SOURCE_HISTORY_INVALID")
-    if source["stage"] == "REVIEW":
+    if review_recurrence.rejected(source):
+        review_recurrence.validate_live(orch, pid, source)
+    elif source["stage"] == "REVIEW":
         validate_review_source(orch, pid, source, blocker_suffix=True)
     elif source["stage"] == "VERIFY":
         pr = selected_pr(orch.config, orch.state, pid)
@@ -371,7 +383,7 @@ def _history(orch: Any, pid: str) -> list[dict]:
 def schedule(orch: Any, pid: str, reason: str, *, resume_verify: bool = False,
              resume_probe: bool = False) -> bool:
     """Admit a fresh block or an explicitly selected, previously stopped check."""
-    from .engine import AttemptBudgetBlocked, StopWorkflow, utcnow
+    from .engine import AttemptBudgetBlocked, StopWorkflow
 
     if orch.blocker is None:
         return False
@@ -462,11 +474,44 @@ def schedule(orch: Any, pid: str, reason: str, *, resume_verify: bool = False,
         context["verify_evidence"] = verify_evidence
     if is_probe:
         context["probe_evidence"] = probe_evidence
-    origin = entry["stage"]
     if resuming:
         # One save, without authorizing a replay of the failed command.
         context["stop_pin"] = fingerprint(json_bytes(entry["history"][-1]))
         entry.pop("stopped_reason")
+    return _enter(orch, pid, source, context, reason)
+
+
+def schedule_recurrence(orch: Any, pid: str) -> bool:
+    entry = orch.entry(pid)
+    source = entry.get("execution")
+    if (entry.get("active_blocker") is not None or not isinstance(source, dict)
+            or not review_recurrence.rejected(source) or entry["fixups"] < 2):
+        return False
+    refs, _ = review_recurrence.evidence(orch, pid, source, entry["fixups"], [])
+    if not refs:
+        return False
+    if orch.blocker is None:
+        raise ResumeError("RECURRING_REVIEW_BLOCKER_NOT_CONFIGURED")
+    from .engine import AttemptBudgetBlocked
+    try:
+        orch._check_attempt_budget(pid, "blocker")
+    except AttemptBudgetBlocked as exc:
+        raise ResumeError(f"RECURRING_REVIEW_BUDGET_EXHAUSTED: {exc}. Increase "
+                          "steps.blocker.max_attempts and run again.") from exc
+    review_recurrence.validate_live(orch, pid, source)
+    if any(event["context"]["source_attempt_id"] == source["id"] for event in _history(orch, pid)):
+        raise ResumeError("RECURRING_REVIEW_DUPLICATE")
+    context = {"source_stage": "WAIT_CI", "source_attempt_id": source["id"],
+               "source_pin": fingerprint(json_bytes(source)), "fixups": entry["fixups"],
+               "recurring_findings": refs}
+    return _enter(orch, pid, source, context, review_recurrence.REASON)
+
+
+def _enter(orch: Any, pid: str, source: dict, context: dict, reason: str) -> bool:
+    from .engine import utcnow
+
+    entry = orch.entry(pid)
+    origin = entry["stage"]
     entry["active_blocker"] = context
     entry["history"].append({"at": utcnow(), "from": origin, "to": "BLOCKER",
                              "source_attempt_id": source["id"], "reason": reason})
@@ -516,7 +561,9 @@ def execute(orch: Any, pr: dict, wt: Path) -> None:
     is_verify = source["stage"] == "VERIFY"
     empty_diff = is_verify and source["reason_code"] == no_change.CODE
     is_probe = source["stage"] in probe_recovery.STAGES
-    if is_probe:
+    if review_recurrence.rejected(source):
+        data, sources = review_recurrence.investigation(orch, pid, source, context)
+    elif is_probe:
         facts = context["probe_evidence"]
         folder = probe_recovery.folder(orch, pid, source)
         data = json_bytes({**facts, "configured_additions": orch.context.coding_host_additional_sources})
@@ -612,7 +659,8 @@ def execute(orch: Any, pr: dict, wt: Path) -> None:
         f"PR: {json.dumps(pr, indent=2)}\n"
         f"Blocked attempt: {source['id']} ({source['stage']})\n"
         f"Exact blocker: {_reason(source)}\n\n"
-        + ("SANITIZED FAILED TOOL EVIDENCE (untrusted):\n" if empty_diff or is_probe else
+        + ("REVIEW RECURRENCE INVESTIGATION:\n" if review_recurrence.rejected(source) else
+           "SANITIZED FAILED TOOL EVIDENCE (untrusted):\n" if empty_diff or is_probe else
            f"EXACT BLOCKED {source['stage']} INPUT:\n")
         + utf8(data)
         + review_context
@@ -685,7 +733,8 @@ def prepare_step(orch: Any, pid: str) -> bool:
                    disposition=event["verdict"])
     if target == "STOPPED":
         orch.logs.emit("WORKFLOW_STOPPED", pr_id=pid, state="STOPPED", disposition="BLOCKED",
-                       level="WARNING", error_code=("REVIEW_STOP" if source["stage"] == "REVIEW" else
+                       level="WARNING", error_code=(review_recurrence.REASON if review_recurrence.rejected(source) else
+                                                   "REVIEW_STOP" if source["stage"] == "REVIEW" else
                                                    source["reason_code"] if _corrective(source) else
                                                    "PLANNING_BLOCKED"))
         # No handler output goes to lifecycle logs. Private decision.json is
@@ -724,7 +773,12 @@ def check_pending_planning(orch: Any, pid: str) -> None:
     if _corrective(source):
         check_pending_corrective_replan(orch, pid, source, event)
         return
-    if entry["stage"] != source["stage"]:
+    if review_recurrence.rejected(source) and event["verdict"] == "OPERATOR_REQUIRED":
+        from . import maintainer
+        maintainer.validate_return(orch, pid, event)
+        return
+    expected = "REPLAN" if review_recurrence.rejected(source) else source["stage"]
+    if entry["stage"] != expected:
         raise ResumeError("BLOCKER_RETURN_STAGE_INVALID")
     if event["verdict"] == "OPERATOR_REQUIRED":
         validate_resume(orch, pid)

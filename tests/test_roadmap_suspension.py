@@ -777,3 +777,97 @@ def test_nested_crash_restarts_in_order(workflow, window):
     assert all(e["stage"] == "DONE" for e in again.state["prs"].values())
     assert len(again.entry("FIX-B")["suspension_history"]) == len(again.entry(PID)["suspension_history"]) == 1
     assert [t.pr_id for t in workflow.reviewer.calls].count("SYNC-B") == 1
+
+
+@pytest.mark.parametrize("profile_stop", [False, True, "interrupted"])
+def test_nested_disposition_reconciles_verify_before_returning_to_both_parents(workflow, profile_stop):
+    pause_corrective(workflow)
+    worker = workflow.worker()
+    original = workflow.reviewer.execute
+    update = worker._update_attempt
+
+    def review(task):
+        if task.pr_id != "SYNC-B" or task.phase not in ("review-0", "review-1"):
+            return original(task)
+        repeated = task.phase == "review-1"
+        finding = {"id": "F2", "severity": "high", "file": "<repository>", "line": None,
+                   "description": "Historical listener failure is UNKNOWN", "required_fix": "Retain observations",
+                   "relationship": "incomplete_prior_fix" if repeated else "new",
+                   "related_findings": ["review-1:F2"] if repeated else [],
+                   "defect_class": "unexplained-gate-failure", "relationship_evidence": "Same failed listener"}
+        return {"verdict": "CHANGES_REQUIRED", "plan_markdown": VALID_PLAN,
+                "summary": "Retain listener evidence", "findings": [finding]}
+
+    def pause(pid, **kwargs):
+        update(pid, **kwargs)
+        entry = worker.entry(pid)
+        if (pid == "SYNC-B" and entry["fixups"] == 2 and entry["stage"] == "VERIFY"
+                and kwargs.get("launch_state") == "NOT_STARTED"):
+            if not profile_stop:
+                raise KeyboardInterrupt
+            folder = worker.wt(pid) / "crates" / "example"
+            folder.mkdir(parents=True, exist_ok=True)
+            for index in range(3):
+                (folder / f"default_15715681563352405723_0_{index}.profraw").write_bytes(bytes([index]))
+
+    with (engine.single_runner(worker.state_dir), patch.object(workflow.reviewer, "execute", review),
+          patch.object(worker, "_update_attempt", pause)):
+        if profile_stop:
+            assert worker.run() == 2
+            stopped = worker.entry("SYNC-B")
+            assert stopped["execution"]["reason_code"] == "SCOPE_VIOLATION"
+            assert recovery_guidance.entry_hint("SYNC-B", stopped).code == "PUBLISH_PROFILE_SCOPE_STOP"
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                worker.run()
+    parents = {pid: deepcopy(worker.entry(pid)) for pid in (PID, "FIX-B")}
+    head = worker.entry("SYNC-B")["published_head"]
+    disposition = ("2", "F2", head, "Historical listener rebind only")
+    restarted = workflow.worker()
+    with engine.single_runner(restarted.state_dir):
+        if profile_stop:
+            wt = restarted.wt("SYNC-B")
+            extra = wt / "extra"
+            extra.write_text("unrelated file")
+            assert restarted.resume(pr_id="SYNC-B", disposition=disposition, quarantine_profraw=True) == 2
+            assert restarted.entry("SYNC-B") == stopped
+            assert len(list(wt.rglob("*.profraw"))) == 3
+            extra.unlink()
+        if profile_stop == "interrupted":
+            from pathlib import Path
+
+            rename = Path.rename
+
+            def interrupt(src, dst):
+                rename(src, dst)
+                raise KeyboardInterrupt
+
+            with patch.object(Path, "rename", interrupt), pytest.raises(KeyboardInterrupt):
+                restarted.resume(pr_id="SYNC-B", disposition=disposition, quarantine_profraw=True)
+            assert len(list(wt.rglob("*.profraw"))) == 2
+            restarted = workflow.worker()
+            moved, = restarted.artifact("SYNC-B").glob("profiles-*/*.profraw")
+            saved = moved.read_bytes()
+            moved.write_bytes(b"modified")
+            with pytest.raises(engine.StopWorkflow, match="PROFILE_QUARANTINE_RECONCILIATION_REFUSED"):
+                restarted.recover_interrupted()
+            assert len(list(wt.rglob("*.profraw"))) == 2
+            moved.write_bytes(saved)
+            assert restarted.process(follow=True, selected_pr_id="SYNC-B") == 0
+        else:
+            assert restarted.resume(pr_id="SYNC-B", disposition=disposition, quarantine_profraw=profile_stop) == 0
+        if profile_stop:
+            assert not list(wt.rglob("*.profraw"))
+            outputs = sorted(restarted.artifact("SYNC-B").glob("profiles-*/*.profraw"))
+            assert [f.read_bytes() for f in outputs] == [bytes([n]) for n in range(3)]
+            audit = restarted._attempt_path("SYNC-B", stopped["execution"]["id"])
+            assert json.loads(audit.read_bytes()) == stopped["execution"]
+    assert restarted.entry("SYNC-B")["stage"] == "DONE"
+    assert restarted.entry("SYNC-B")["fixups"] == 2
+    assert all(restarted.entry(pid) == old for pid, old in parents.items())
+    assert disposition[-1] in workflow.reviewer.calls[-1].prompt
+    after = workflow.worker()
+    with engine.single_runner(after.state_dir):
+        assert after.run() == 0
+    assert all(entry["stage"] == "DONE" for entry in after.state["prs"].values())
+    assert all(disposition[-1] not in task.prompt for task in workflow.reviewer.calls if task.pr_id != "SYNC-B")
