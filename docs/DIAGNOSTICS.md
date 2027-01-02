@@ -536,6 +536,13 @@ Inspect the pinned feedback, review-plan and plan-attempt artifacts for the actu
 source-backed diagnosis and corrective design.
 
 
+An incomplete prior fix also requires reassessment below the configured
+threshold. For a recurring review stop, inspect the BLOCKER decision and
+the original feedback revision. Detailed state reports the number of
+saved maintainer decisions without printing their private scope text.
+A PUBLISH scope refusal listing only default LLVM profiles can show
+`PUBLISH_PROFILE_SCOPE_STOP`. See [operator recovery](TROUBLESHOOTING.md#recover-a-publish-scope-stop-caused-by-llvm-profiles).
+
 For Pi coding attempts, `grind diagnose --pr PR_ID --local-only` can report
 `PROVIDER_CREDIT_EXHAUSTED` when retained root terminal events establish
 the recognized insufficient-balance response, including legacy checkpoints.

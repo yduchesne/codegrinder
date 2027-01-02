@@ -2614,6 +2614,19 @@ same historical evidence still qualifies. New evidence and recurrences must
 be investigated. All normal comparison, verification, CI and merge gates apply.
 See [operator instructions](TROUBLESHOOTING.md#resolve-a-recurring-review-finding).
 
+### Profile quarantine before publication
+
+A failed pre-staging PUBLISH can be explicitly reconciled when the only
+out-of-scope paths are untracked default LLVM profiles introduced after
+the VERIFY snapshot. A locked admission validates the immutable failed
+attempt, check results, branch and existing PR, full stopped snapshot and
+projected verified snapshot. The controller saves a manifest pin with the
+transition and any concurrent operator disposition before moving files.
+Recovery compares the source and destination of each rename with the
+manifest. The unfiltered worktree must match the successful VERIFY and
+pass the original scope policy. Normal PUBLISH then repeats its own guards.
+See [profile recovery](TROUBLESHOOTING.md#recover-a-publish-scope-stop-caused-by-llvm-profiles).
+
 ### Repeated required check names
 
 WAIT_CI and WAIT_MERGE share a conservative required-check normalization

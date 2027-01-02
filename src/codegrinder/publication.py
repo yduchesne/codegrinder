@@ -229,6 +229,11 @@ def read_audit(orch, pid: str, attempt_id: str) -> dict:
 
 def verified_baseline(orch, pr: dict, record: dict) -> tuple[str, dict]:
     """Match the last successful VERIFY journal to the pre-publish snapshot."""
+    return match_verified_snapshot(orch, pr, record, record.get("baseline"))
+
+
+def match_verified_snapshot(orch, pr: dict, record: dict, snapshot: object) -> tuple[str, dict]:
+    """Require byte-for-byte agreement with the original successful VERIFY input."""
     pid = pr["id"]
     entry = orch.entry(pid)
     verify_id = entry.get("latest_verify_attempt")
@@ -250,8 +255,8 @@ def verified_baseline(orch, pr: dict, record: dict) -> tuple[str, dict]:
             or (result.execution_status, result.functional_outcome, result.verdict)
                 != ("SUCCEEDED", "POSITIVE", "CHECKS_PASSED")
             or [item for item in history if item.get("attempt_id") == verify_id] != [verify["step_result"]]
-            or not isinstance(record.get("baseline"), dict)
-            or verify.get("baseline") != record["baseline"]
+            or not isinstance(snapshot, dict)
+            or verify.get("baseline") != snapshot
             or verify.get("worktree") != record.get("worktree")
             or record.get("worktree") != str(orch.wt(pid))):
         raise PublicationError("PUBLISH_VERIFY_EVIDENCE_MISMATCH")
@@ -277,7 +282,7 @@ def verified_baseline(orch, pr: dict, record: dict) -> tuple[str, dict]:
                     or type(metadata.get("exit_code")) is not int
                     or metadata["exit_code"] != 0 or metadata.get("classification") != "PASS"):
                 raise PublicationError("PUBLISH_CHECK_EVIDENCE_INVALID")
-    return verify_id, record["baseline"]
+    return verify_id, snapshot
 
 
 def prove_legacy_commit(wt: Path, baseline: dict, sha: str, git_fn: Callable) -> None:

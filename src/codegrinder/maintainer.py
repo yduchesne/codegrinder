@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import blocker_handler, convergence, parallel_review, publication, review_recurrence, runner_lock
+from . import blocker_handler, convergence, parallel_review, publication, review_recurrence, runner_lock, profile_recovery
 from .operator_resume import ResumeError, _attempt_id, validate_prompt
 from .prompt_artifacts import fingerprint, json_bytes, read_pinned, source_entry, utf8, write_once
 from .selection_override import selected_pr, selection_conflicts
@@ -76,7 +76,7 @@ def _read(orch: Any, pid: str, sources: list[dict]) -> list[dict]:
     history = entry.get("history", [])
     if (not isinstance(events, list) or not isinstance(history, list)
             or [h.get("maintainer_decision") for h in history if isinstance(h, dict)
-                and h.get("reason") == "MAINTAINER_DECISION"] != events):
+                and "maintainer_decision" in h] != events):
         raise ResumeError("MAINTAINER_DECISION_HISTORY_INVALID")
     decisions = []
     for event in events:
@@ -109,20 +109,25 @@ def _read(orch: Any, pid: str, sources: list[dict]) -> list[dict]:
     return decisions
 
 
-def admit(orch: Any, pid: str, disposition: tuple[str, ...] | None, prompt: bytes | None) -> None:
+def admit(orch: Any, pid: str, disposition: tuple[str, ...] | None, prompt: bytes | None,
+          *, quarantine_profraw: bool = False) -> None:
     from .engine import utcnow
 
     runner_lock.require(orch.state_dir)
-    selected_pr(orch.config, orch.state, pid)
+    pr = selected_pr(orch.config, orch.state, pid)
     entry = orch.state["prs"].get(pid, {})
     source = entry.get("execution", {})
     stopped = deferred(entry)
-    if (not isinstance(source, dict) or source.get("status") not in ("INTERRUPTED", "SUCCEEDED", "RECOVERED")
+    if quarantine_profraw and (stopped or prompt is not None or entry.get("stage") != "STOPPED"
+                               or entry.get("active_blocker") is not None):
+        raise ResumeError("PROFILE_QUARANTINE_SELECTION_INVALID")
+    statuses = ("FAILED",) if quarantine_profraw else ("INTERRUPTED", "SUCCEEDED", "RECOVERED")
+    active = entry.get("stage") in ("REPLAN", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "WAIT_CI")
+    if (not isinstance(source, dict) or source.get("status") not in statuses
             or entry.get("superseded_by") or entry.get("accepted_head") or entry.get("merge_requested")
             or entry.get("stage") == "WAIT_CI" and entry.get("review_observation", {}).get("verdict") == "PASS"
             or any(c["pr_id"] != pid for c in selection_conflicts(orch.config, orch.state, pid))
-            or not stopped and (entry.get("stage") not in ("REPLAN", "CODE_FIXUP", "VERIFY", "PUBLISH", "REVIEW", "WAIT_CI")
-                                or entry.get("active_blocker") is not None)
+            or not stopped and not quarantine_profraw and (not active or entry.get("active_blocker") is not None)
             or not _attempt_id(pid, source.get("id")) or publication.read_audit(orch, pid, source["id"]) != source):
         raise ResumeError("MAINTAINER_DISPOSITION_CHECKPOINT_INVALID")
     handler = None
@@ -136,6 +141,7 @@ def admit(orch: Any, pid: str, disposition: tuple[str, ...] | None, prompt: byte
             orch._check_attempt_budget(pid, step)
     previous = _read(orch, pid, [])
     target = None
+    scope = ""
     if disposition is not None:
         if (prompt is not None or len(disposition) != 4 or not re.fullmatch("[1-9][0-9]*", disposition[0])):
             raise ResumeError("MAINTAINER_DISPOSITION_INVALID")
@@ -148,26 +154,37 @@ def admit(orch: Any, pid: str, disposition: tuple[str, ...] | None, prompt: byte
             if old["target"] == target:
                 if old["scope"] != scope or old["handler"] != handler:
                     raise ResumeError("MAINTAINER_DISPOSITION_CONFLICT")
-                return
+                if not quarantine_profraw:
+                    return
+                scope = ""
+                break
     elif stopped and prompt is not None:
         scope = utf8(validate_prompt(prompt))
-    else:
+    elif not quarantine_profraw:
         raise ResumeError("RECURRING_REVIEW_OPERATOR_INPUT_REQUIRED")
-    decision = {"version": 1, "pr": pid, "checkpoint": source["id"], "handler": handler,
-                "checkpoint_pin": fingerprint(json_bytes(source)), "target": target, "scope": scope,
-                "policy": POLICY if target else "SUPPLEMENTAL_INSTRUCTIONS"}
-    data = json_bytes(decision)
-    pin = write_once(_path(orch, pid, fingerprint(data)["sha256"]), data)
-    admission = {"at": utcnow(), "handler": handler, "pin": pin}
-    entry.setdefault(KEY, []).append(admission)
     stage = entry["stage"]
-    if stopped:
+    transition: dict[str, Any] = {"at": utcnow(), "from": stage, "to": "REPLAN" if stopped else stage,
+                                  "reason": "MAINTAINER_DECISION"}
+    if quarantine_profraw:
+        pending = profile_recovery.prepare(orch, pr, source)
+        transition.update({"to": "PUBLISH", "reason": profile_recovery.REASON, profile_recovery.KEY: pending})
+    if scope:
+        decision = {"version": 1, "pr": pid, "checkpoint": source["id"], "handler": handler,
+                    "checkpoint_pin": fingerprint(json_bytes(source)), "target": target, "scope": scope,
+                    "policy": POLICY if target else "SUPPLEMENTAL_INSTRUCTIONS"}
+        data = json_bytes(decision)
+        pin = write_once(_path(orch, pid, fingerprint(data)["sha256"]), data)
+        admission = {"at": transition["at"], "handler": handler, "pin": pin}
+        entry.setdefault(KEY, []).append(admission)
+        transition["maintainer_decision"] = admission
+    if quarantine_profraw:
+        entry[profile_recovery.KEY] = transition[profile_recovery.KEY]
+    if stage == "STOPPED":
         entry.pop("stopped_reason")
-        entry["stage"] = "REPLAN"
-    entry["history"].append({"at": admission["at"], "from": stage, "to": entry["stage"],
-                             "reason": "MAINTAINER_DECISION", "maintainer_decision": admission})
+    entry["stage"] = transition["to"]
+    entry["history"].append(transition)
     orch.save()
-    orch.logs.emit("MAINTAINER_DECISION", pr_id=pid, state=entry["stage"], disposition="RECORDED")
+    orch.logs.emit(transition["reason"], pr_id=pid, state=entry["stage"], disposition="RECORDED")
 
 
 def validate_return(orch: Any, pid: str, event: dict) -> None:

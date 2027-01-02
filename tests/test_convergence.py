@@ -119,3 +119,29 @@ def test_conditional_disposition_requires_exact_selection_and_exclusive_input():
     for extra in (["--prompt", "approve"], ["--ci"], ["--reconcile-base"],
                   ["--decomposition-file", "split.md"], ["--fixtures", "storage"]):
         assert cli.main(args + extra) == 2
+
+
+def test_scope_recovery_requires_explicit_selection_and_exact_profile_names(tmp_path):
+    from codegrinder import cli, profile_recovery
+
+    name = "crates/my-crate/default_15715681563352405723_0_2254114.profraw"
+    prefix = "StopWorkflow: SCOPE_VIOLATION: "
+    assert profile_recovery.paths(prefix + name) == [name]
+    for bad in ("file.profraw", "../" + name, "/" + name, name + ", " + name,
+                name + ", extra", name + ".rs", name.replace("_0_", "_*_")):
+        assert not profile_recovery.paths(prefix + bad)
+    assert not profile_recovery.paths("SCOPE_VIOLATION_OTHER: " + name)
+    option = ["resume", "--quarantine-profraw"]
+    assert cli.main(option) == 2
+    for extra in (["--ci"], ["--prompt", "ignore scope"], ["--fixtures", "tmp"]):
+        assert cli.main([*option, "--pr", "PR-001", *extra]) == 2
+    file = tmp_path / "source"
+    file.write_bytes(b"profile")
+    link = tmp_path / "link"
+    link.symlink_to(file)
+    with pytest.raises(ValueError):
+        profile_recovery._pin(link)
+    link.unlink()
+    link.hardlink_to(file)
+    with pytest.raises(ValueError):
+        profile_recovery._pin(file)

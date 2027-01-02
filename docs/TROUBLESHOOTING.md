@@ -1522,6 +1522,53 @@ transport failure or provider context limit still stops the workflow.
 Do not expose the saved prompts or raw event files in operational logs.
 
 
+## Recover a PUBLISH scope stop caused by LLVM profiles
+
+A coverage-instrumented process can leave raw profile data in the worktree
+during VERIFY. Even if every check passed, a new out-of-scope path prevents
+publication. Check the saved scope error and confirm the listed paths are
+coverage output. Keep the files in place. Do not widen Allowed Paths, stage
+the files, change ignore rules or edit state.
+
+If this is a correction to an existing open PR and **all** the reported
+paths are untracked files named `default_<number>_<number>_<number>.profraw`,
+you can authorize Codegrinder to preserve exactly those files in the
+private artifact directory. Run from the original checkout after the
+previous runner exits.
+
+```bash
+grind resume --conf out/grind.toml --pr PR-001 --quarantine-profraw
+```
+
+If the same PR also needs a [historical maintainer disposition](#resolve-a-recurring-review-finding),
+include both options in **one** invocation. Replace all example values with
+the original review's revision, local finding ID, full commit and scope.
+
+```bash
+grind resume --conf out/grind.toml --pr PR-001 --quarantine-profraw \
+  --defer-historical-cause 5 'review-5:F2' \
+  0123456789abcdef0123456789abcdef01234567 \
+  'Only the original listener rebind observation from check 2.'
+```
+
+Codegrinder checks the failed pre-staging PUBLISH journal, published
+branch, open PR, original successful VERIFY and every check result. It
+requires both the exact stopped worktree and an exact match to VERIFY
+with just the listed profiles excluded. Tracked files, links, other
+scope violations and changed source all prevent admission.
+
+The controller pins a manifest before moving files to
+`artifacts/<worktree-label>/profiles-<publish-attempt>/`. It checks the
+full unfiltered snapshot and normal scope again before retrying PUBLISH.
+The old failed journal and all profile bytes are retained. If interrupted
+after admission, use ordinary `grind run` with the original configuration.
+A file must match its manifest in exactly one location. If reconciliation
+fails, preserve both locations for investigation.
+
+This option covers a pre-staging scope stop only. It does not change
+where a repository's tests write profiles. Investigate the environment of
+the coverage-instrumented child before changing that repository's runner.
+
 ## Resolve a recurring review finding
 
 A reviewer can identify a previous fix that left an obligation open. The
